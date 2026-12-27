@@ -243,6 +243,7 @@ fn ecommerce_policy(lookup_mode: LookupTableMode) -> PolicySpec {
             cycle_break_edges: vec![],
             virtual_foreign_keys: vec![],
         }),
+        virtual_foreign_keys: Vec::new(),
     }
 }
 
@@ -457,6 +458,7 @@ fn cyclic_foreign_keys_are_rejected_until_broken_by_edge_or_truncate() {
             cycle_break_edges: vec![],
             virtual_foreign_keys: vec![],
         }),
+        virtual_foreign_keys: Vec::new(),
     };
 
     // 1. Unresolved cycle fails with actionable ForeignKeyCycle error.
@@ -559,12 +561,13 @@ fn invalid_subsetting_configs_are_rejected() {
         Err(PolicyError::UnknownColumn { .. })
     ));
 
-    // JSON/YAML round-trip preserves mode & subsetting
+    // JSON round-trip preserves mode & subsetting
     let orig = ecommerce_policy(LookupTableMode::ReferencedOnly);
-    let json = orig.to_json().expect("to_json");
-    assert_eq!(PolicySpec::from_json(&json).expect("from_json"), orig);
-    let yaml = orig.to_yaml().expect("to_yaml");
-    assert_eq!(PolicySpec::from_yaml(&yaml).expect("from_yaml"), orig);
+    let json = serde_json::to_string_pretty(&orig).expect("to_json");
+    assert_eq!(
+        serde_json::from_str::<PolicySpec>(&json).expect("from_json"),
+        orig
+    );
 }
 
 #[test]
@@ -631,11 +634,12 @@ fn virtual_foreign_keys_compile_waves_on_bak_catalog_without_physical_fks() {
         SubsetTableRole::UpstreamLookup { .. }
     ));
 
-    // JSON/YAML round-trip preserves virtual_foreign_keys.
-    let json = policy.to_json().expect("to_json");
-    assert_eq!(PolicySpec::from_json(&json).expect("from_json"), policy);
-    let yaml = policy.to_yaml().expect("to_yaml");
-    assert_eq!(PolicySpec::from_yaml(&yaml).expect("from_yaml"), policy);
+    // JSON round-trip preserves virtual_foreign_keys.
+    let json = serde_json::to_string_pretty(&policy).expect("to_json");
+    assert_eq!(
+        serde_json::from_str::<PolicySpec>(&json).expect("from_json"),
+        policy
+    );
 
     // Existing serialized JSON without `virtual_foreign_keys` deserializes cleanly.
     let mut raw_val: serde_json::Value = serde_json::from_str(&json).expect("parse json");
@@ -643,8 +647,8 @@ fn virtual_foreign_keys_compile_waves_on_bak_catalog_without_physical_fks() {
         .as_object_mut()
         .unwrap()
         .remove("virtual_foreign_keys");
-    let legacy_policy =
-        PolicySpec::from_json(&serde_json::to_string(&raw_val).unwrap()).expect("legacy");
+    let legacy_policy: PolicySpec =
+        serde_json::from_str(&serde_json::to_string(&raw_val).unwrap()).expect("legacy");
     assert!(
         legacy_policy
             .subsetting
@@ -747,6 +751,7 @@ fn composite_virtual_foreign_keys_and_validation_errors() {
                 parent_columns: vec!["tenant_id".to_owned(), "user_id".to_owned()],
             }],
         }),
+        virtual_foreign_keys: Vec::new(),
     };
 
     // Valid composite virtual FK compiles into 2 waves and injects hidden helper columns.
@@ -893,14 +898,15 @@ fn preserve_destination_table_compiles_without_helpers_excludes_fk_graph_and_rej
 }
 
 #[test]
-fn legacy_single_target_json_and_yaml_deserialize_and_compile_identically() {
+fn legacy_single_target_json_deserializes_and_compiles_identically() {
     let catalog = ecommerce_catalog();
     let cls = ecommerce_classifications();
     let expected = ecommerce_policy(LookupTableMode::ReferencedOnly);
 
     // Replace the canonical `targets` array in serialized JSON with legacy scalar fields.
     let mut json_val: serde_json::Value =
-        serde_json::from_str(&expected.to_json().expect("to_json")).expect("parse json");
+        serde_json::from_str(&serde_json::to_string_pretty(&expected).expect("to_json"))
+            .expect("parse json");
     let sub_obj = json_val["subsetting"].as_object_mut().unwrap();
     sub_obj.remove("targets");
     sub_obj.insert(
@@ -914,23 +920,12 @@ fn legacy_single_target_json_and_yaml_deserialize_and_compile_identically() {
     );
     let legacy_json = serde_json::to_string(&json_val).expect("serialize legacy json");
 
-    let from_legacy_json = PolicySpec::from_json(&legacy_json).expect("legacy json");
+    let from_legacy_json: PolicySpec = serde_json::from_str(&legacy_json).expect("legacy json");
     assert_eq!(from_legacy_json, expected);
     let plan_legacy =
         PolicyCompiler::compile_policy(&from_legacy_json, &catalog, &cls).expect("compile legacy");
     let plan_new = PolicyCompiler::compile_policy(&expected, &catalog, &cls).expect("compile new");
     assert_eq!(plan_legacy.waves, plan_new.waves);
-
-    let canonical_yaml = expected.to_yaml().expect("to_yaml");
-    let prefix = canonical_yaml
-        .split_once("\nsubsetting:\n")
-        .expect("subsetting section")
-        .0;
-    let legacy_yaml = format!(
-        "{prefix}\nsubsetting:\n  target_table: dbo.customers\n  sample_percent: 10\n  root_predicate: \"region_code = 'US'\"\n  seed_ref: staging-seed-2026\n  lookup_mode: referenced_only\n"
-    );
-    let from_legacy_yaml = PolicySpec::from_yaml(&legacy_yaml).expect("legacy yaml");
-    assert_eq!(from_legacy_yaml, expected);
 }
 
 #[test]
@@ -1050,6 +1045,7 @@ fn multi_target_disconnected_roots_schedule_in_wave_zero_and_leave_unrelated_ful
             cycle_break_edges: vec![],
             virtual_foreign_keys: vec![],
         }),
+        virtual_foreign_keys: Vec::new(),
     };
 
     let plan = PolicyCompiler::compile_policy(&policy, &catalog, &cls).expect("compile");
@@ -1172,13 +1168,10 @@ fn decimal_and_sub_one_percent_sample_percent_validation() {
             other => panic!("expected Root role, got {other:?}"),
         }
 
-        // JSON and YAML round-trip preserve fractional sample_percent.
-        let json = policy.to_json().expect("to_json");
-        let from_json = PolicySpec::from_json(&json).expect("from_json");
+        // JSON round-trip preserves fractional sample_percent.
+        let json = serde_json::to_string_pretty(&policy).expect("to_json");
+        let from_json: PolicySpec = serde_json::from_str(&json).expect("from_json");
         assert_eq!(from_json, policy);
-        let yaml = policy.to_yaml().expect("to_yaml");
-        let from_yaml = PolicySpec::from_yaml(&yaml).expect("from_yaml");
-        assert_eq!(from_yaml, policy);
     }
 
     for invalid in [
@@ -1290,12 +1283,14 @@ fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_tr
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
+                fk_override: false,
             },
             ColumnPolicy {
                 name: "category_name".to_owned(),
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
+                fk_override: false,
             },
         ],
         row_rules: vec![],
@@ -1311,12 +1306,14 @@ fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_tr
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
+                fk_override: false,
             },
             ColumnPolicy {
                 name: "payload".to_owned(),
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
+                fk_override: false,
             },
         ],
         row_rules: vec![],
@@ -1331,6 +1328,7 @@ fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_tr
             rule: ColumnRule::Keep,
             entity_override: None,
             comment: None,
+            fk_override: false,
         }],
         row_rules: vec![],
         entity_binding: None,
@@ -1607,6 +1605,7 @@ fn wide_tables_with_multiple_physical_and_virtual_fks_compile_identically() {
                 },
             ],
         }),
+        virtual_foreign_keys: Vec::new(),
     };
 
     let approved = PolicyCompiler::compile_policy(&policy, &catalog, &cls).expect("approved");
@@ -1680,6 +1679,7 @@ fn self_referential_fks_validate_columns_and_match_preview() {
             }],
             virtual_foreign_keys: vec![],
         }),
+        virtual_foreign_keys: Vec::new(),
     };
 
     // Valid broken self-referential physical FK compiles identically in approved and preview modes.
@@ -1761,6 +1761,7 @@ fn virtual_fk_invalid_columns_rejected_for_active_and_inactive_tables() {
                     parent_columns: vec!["id".to_owned()],
                 }],
             }),
+            virtual_foreign_keys: Vec::new(),
         };
 
         let err = assert_identical_compile_error(&policy, &catalog, &cls);

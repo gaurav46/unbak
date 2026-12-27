@@ -17,29 +17,31 @@ use sha2::{Digest, Sha256};
 use unbak_core::{ColumnMeta, SecretBytes, Sensitive, TableId, TableMeta, Zeroizing};
 use unbak_deid::{
     CategoricalProfiler, DEFAULT_REFERENCE_DATE_DAYS, DeidError, MICROS_PER_DAY,
-    SemiStructuredFormat, cast_array, categorical_array, character_scramble_array, civil_from_days,
-    constant_array, custom_categorical_array, date_shift_array, days_from_civil,
-    evaluate_template_row, fake_array_with_link_group, generalize_array,
-    mask_semi_structured_array, noise_array, null_array, redact_array, regex_mask_array,
-    tokenize_array,
+    SemiStructuredFormat, cast_array, categorical_array, categorical_array_partitioned,
+    character_scramble_array, civil_from_days, constant_array, custom_categorical_array,
+    date_shift_array, days_from_civil, evaluate_template_row, fake_array_with_link_group,
+    generalize_array, mask_semi_structured_array, noise_array, null_array, redact_array,
+    regex_mask_array, tokenize_array,
 };
 use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
-    ColumnPolicy, ColumnRule, DEFAULT_MAX_CATEGORICAL_DISTINCT, EntityBinding, EntityType,
-    EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode,
-    ParseErrorFallback, ParsedConstant, PathMaskRule, PolicyCompiler, PolicySpec, PolicyState,
-    RegexMaskRule, RowPredicate, RowRule, TablePolicy, parse_constant_literal,
+    ColumnPolicy, ColumnRule, DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS,
+    EntityBinding, EntityType, EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode,
+    NoMatchFallback, NoiseMode, ParseErrorFallback, ParsedConstant, PathMaskRule, PolicyCompiler,
+    PolicySpec, PolicyState, RegexMaskRule, RowPredicate, RowRule, TablePolicy,
+    parse_constant_literal,
 };
 use unbak_types::LogicalType;
 use uuid::Uuid;
 
 use crate::error::{Result, ServerError};
 use crate::models::{
-    CatalogColumnDto, ClassificationLabel, ColumnAction, ColumnPreviewResult, MAX_PREVIEW_COLUMNS,
-    MAX_PREVIEW_IDENTIFIER_BYTES, MAX_PREVIEW_REASON_BYTES, MAX_PREVIEW_ROW_FILTER_BYTES,
-    MAX_PREVIEW_ROWS, MAX_PREVIEW_SAMPLES, PathRuleParam, PolicyColumnRule, PolicyEnvironment,
-    PolicyPreviewRequest, PolicyPreviewResponse, PolicyTableRule, PreviewRow, PreviewRowCell,
-    PreviewSamplePair, PreviewSampleSource, RegexRuleParam, RowColumnOverride, TransformParams,
+    CatalogColumnDto, CategoricalPartitionPreviewSummary, ClassificationLabel, ColumnAction,
+    ColumnPreviewResult, MAX_PREVIEW_COLUMNS, MAX_PREVIEW_IDENTIFIER_BYTES,
+    MAX_PREVIEW_REASON_BYTES, MAX_PREVIEW_ROW_FILTER_BYTES, MAX_PREVIEW_ROWS, MAX_PREVIEW_SAMPLES,
+    PathRuleParam, PolicyColumnRule, PolicyEnvironment, PolicyPreviewRequest,
+    PolicyPreviewResponse, PolicyTableRule, PreviewRow, PreviewRowCell, PreviewSamplePair,
+    PreviewSampleSource, RegexRuleParam, RowColumnOverride, TransformParams,
 };
 
 /// Default ephemeral key reference name when a keyed action has no explicit `key_name`.
@@ -576,6 +578,18 @@ pub(crate) fn collect_preview_accessed_columns(
                 columns.insert(dep.to_owned());
             }
         }
+        if let Some(part_cols) = col
+            .transform_params
+            .as_ref()
+            .and_then(|p| p.partition_by.as_ref())
+        {
+            for part_col in part_cols {
+                let trimmed = part_col.trim();
+                if !trimmed.is_empty() {
+                    columns.insert(trimmed.to_owned());
+                }
+            }
+        }
     }
 
     for rr in &req.table_rule.rows {
@@ -596,6 +610,17 @@ pub(crate) fn collect_preview_accessed_columns(
             {
                 for dep in compiled.referenced_columns() {
                     columns.insert(dep.to_owned());
+                }
+            }
+            if let Some(part_cols) = override_spec
+                .transform_params()
+                .and_then(|p| p.partition_by.as_ref())
+            {
+                for part_col in part_cols {
+                    let trimmed = part_col.trim();
+                    if !trimmed.is_empty() {
+                        columns.insert(trimmed.to_owned());
+                    }
                 }
             }
         }
@@ -643,11 +668,20 @@ pub fn execute_policy_preview(
             })
     });
 
+    let target_has_partition_by = target_columns.iter().any(|c| {
+        c.transform_params
+            .as_ref()
+            .and_then(|p| p.partition_by.as_ref())
+            .is_some_and(|cols| cols.iter().any(|name| !name.trim().is_empty()))
+    });
+
     // Preserve legacy single-column behavior when `req.column` is set, no `row_filter` is active,
-    // no row-aligned `table_rows` are cached, per-column `column_samples` are available, and
-    // no target column uses `template` (which requires row-aligned sibling evaluation).
+    // no `partition_by` sibling columns are required, no row-aligned `table_rows` are cached,
+    // per-column `column_samples` are available, and no target column uses `template` (which
+    // requires row-aligned sibling evaluation).
     if let Some(filter_col) = req.column.as_deref()
         && !has_template_target
+        && !target_has_partition_by
         && row_filter_trimmed.is_none()
         && ctx.table_rows.as_ref().is_none_or(|t| t.rows().is_empty())
         && ctx.column_samples.contains_key(filter_col)
@@ -1052,19 +1086,50 @@ fn execute_row_aligned_preview(
             }
         }
 
+        let mut partition_summary: Option<CategoricalPartitionPreviewSummary> = None;
+
         if !base_inputs.is_empty() {
-            let pairs = apply_preview_transform_with_entity_keys(
-                ctx.policy_id,
-                table_ref,
-                &col_rule.column,
-                &resolved.logical_type,
-                &resolved.entity_type,
-                &resolved.rule,
-                resolved.key_name.as_deref(),
-                &base_inputs,
-                &base_entity_keys,
-                &mut resolved.warnings,
-            )?;
+            let pairs = if let ColumnRule::Categorical {
+                key_ref,
+                max_categories,
+                partition_by,
+                max_partitions,
+                ..
+            } = &resolved.rule
+                && !partition_by.is_empty()
+            {
+                let (pairs, summary) = apply_partitioned_categorical_preview(
+                    ctx.policy_id,
+                    table_ref,
+                    &col_rule.column,
+                    &resolved.entity_type,
+                    key_ref.as_deref(),
+                    *max_categories,
+                    partition_by,
+                    *max_partitions,
+                    &base_inputs,
+                    &base_entity_keys,
+                    &base_row_positions,
+                    &filtered_rows,
+                    &source_col_index,
+                    &mut resolved.warnings,
+                )?;
+                partition_summary = summary;
+                pairs
+            } else {
+                apply_preview_transform_with_entity_keys(
+                    ctx.policy_id,
+                    table_ref,
+                    &col_rule.column,
+                    &resolved.logical_type,
+                    &resolved.entity_type,
+                    &resolved.rule,
+                    resolved.key_name.as_deref(),
+                    &base_inputs,
+                    &base_entity_keys,
+                    &mut resolved.warnings,
+                )?
+            };
             for (pos, pair) in base_row_positions.into_iter().zip(pairs) {
                 cell_outputs[pos] = pair.output;
             }
@@ -1118,6 +1183,7 @@ fn execute_row_aligned_preview(
                     samples: col_samples,
                     dropped: resolved.action == ColumnAction::Drop,
                     warnings: resolved.warnings,
+                    partition_summary,
                 },
             );
         }
@@ -1271,6 +1337,112 @@ fn resolve_preview_eval_order<'a>(
     }
 
     (ordered, cycle_cols)
+}
+
+#[expect(clippy::too_many_arguments)]
+fn apply_partitioned_categorical_preview(
+    policy_id: Uuid,
+    table_ref: &str,
+    column: &str,
+    entity_type: &EntityType,
+    key_ref: Option<&str>,
+    max_categories: Option<usize>,
+    partition_by: &[String],
+    max_partitions: Option<usize>,
+    inputs: &[String],
+    entity_keys: &[Option<Sensitive<String>>],
+    row_positions: &[usize],
+    filtered_rows: &[&Vec<Option<String>>],
+    source_col_index: &BTreeMap<&str, usize>,
+    warnings: &mut Vec<String>,
+) -> Result<(
+    Vec<PreviewSamplePair>,
+    Option<CategoricalPartitionPreviewSummary>,
+)> {
+    let key = match key_ref {
+        Some(kr) => Some(derive_ephemeral_preview_key(
+            policy_id, table_ref, column, kr,
+        )?),
+        None => None,
+    };
+
+    let mut partition_arrays: Vec<ArrayRef> = Vec::with_capacity(partition_by.len());
+    for part_col in partition_by {
+        let Some(&ci) = source_col_index.get(part_col.as_str()) else {
+            warnings.push(format!(
+                "preview partition column `{part_col}` is not available in cached sample rows; using synthetic partition values"
+            ));
+            let synth: Vec<Option<String>> = row_positions
+                .iter()
+                .map(|&r| Some(format!("group_{}", r % 3)))
+                .collect();
+            partition_arrays.push(Arc::new(StringArray::from(synth)));
+            continue;
+        };
+        let values: Vec<Option<String>> = row_positions
+            .iter()
+            .map(|&r| filtered_rows[r].get(ci).cloned().flatten())
+            .collect();
+        partition_arrays.push(Arc::new(StringArray::from(values)));
+    }
+
+    let partition_refs: Vec<&dyn Array> = partition_arrays.iter().map(Arc::as_ref).collect();
+    let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
+    let effective_max_categories = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
+    let effective_max_partitions = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
+
+    let mut profiler =
+        CategoricalProfiler::new_partitioned(effective_max_categories, effective_max_partitions);
+    if let Err(err) = profiler.observe_array_with_partitions(column, arr.as_ref(), &partition_refs)
+    {
+        warnings.push(format!("preview categorical profiling failed: {err}"));
+        let empty_pairs = inputs
+            .iter()
+            .map(|input| PreviewSamplePair {
+                input: input.clone(),
+                output: None,
+            })
+            .collect();
+        return Ok((empty_pairs, None));
+    }
+
+    let profile = profiler.finish();
+    let stats = profile.partition_stats();
+    let summary = CategoricalPartitionPreviewSummary {
+        observed_partitions: stats.observed_partitions,
+        max_partitions: effective_max_partitions,
+        largest_group_size: usize::try_from(stats.largest_group_size).unwrap_or(usize::MAX),
+        smallest_group_size: usize::try_from(stats.smallest_group_size).unwrap_or(usize::MAX),
+    };
+    if stats.observed_partitions.saturating_mul(10) >= effective_max_partitions.saturating_mul(8) {
+        warnings.push(format!(
+            "preview observed {} of {} max_partitions on column `{column}`; consider reducing partition columns or increasing max_partitions",
+            stats.observed_partitions, effective_max_partitions
+        ));
+    }
+
+    match categorical_array_partitioned(
+        column,
+        arr.as_ref(),
+        &profile,
+        &partition_refs,
+        entity_type,
+        Some(entity_keys),
+        key.as_ref(),
+    ) {
+        Ok(out) => Ok((pair_inputs_and_outputs(inputs, out.as_ref()), Some(summary))),
+        Err(err) => {
+            warnings.push(format!("preview categorical failed: {err}"));
+            let empty_pairs = inputs
+                .iter()
+                .map(|input| PreviewSamplePair {
+                    input: input.clone(),
+                    output: None,
+                })
+                .collect();
+            Ok((empty_pairs, Some(summary)))
+        }
+    }
 }
 
 fn table_rows_need_masking(
@@ -1805,6 +1977,7 @@ fn preview_single_column(
         samples,
         dropped: resolved.action == ColumnAction::Drop,
         warnings: resolved.warnings,
+        partition_summary: None,
     })
 }
 
@@ -2054,11 +2227,22 @@ fn to_policy_scalar_rule(
         },
         ColumnAction::Categorical => {
             let consistent = params.and_then(|p| p.consistent).unwrap_or(false);
+            let partition_by = params
+                .and_then(|p| p.partition_by.as_ref())
+                .map(|cols| {
+                    cols.iter()
+                        .map(|c| c.trim().to_owned())
+                        .filter(|c| !c.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
             ColumnRule::Categorical {
                 consistent,
                 key_ref: consistent.then_some(key_ref),
                 consistent_with: if consistent { consistent_with } else { None },
                 max_categories: params.and_then(|p| p.max_categories),
+                partition_by,
+                max_partitions: params.and_then(|p| p.max_partitions),
             }
         }
         ColumnAction::CustomCategorical => {
@@ -2379,6 +2563,7 @@ impl PreparedTableCompilerInput {
                     .filter(|s| !s.is_empty())
                     .and_then(|s| EntityType::custom(s).ok()),
                 comment: crate::store::normalize_policy_column_comment(col_rule.comment.as_deref()),
+                fk_override: false,
             });
         }
 
@@ -2527,6 +2712,7 @@ impl PreparedTableCompilerInput {
                 columns,
                 row_rules: compiled_row_rules,
             }],
+            virtual_foreign_keys: Vec::new(),
         }
     }
 
@@ -3143,7 +3329,17 @@ fn build_array_for_generalize(
 ) -> Option<ArrayRef> {
     match mode {
         GeneralizeMode::Zip3SafeHarbor => Some(Arc::new(StringArray::from(inputs.to_vec()))),
-        GeneralizeMode::YearOnly => build_temporal_array(inputs, logical_type),
+        GeneralizeMode::YearOnly | GeneralizeMode::MonthOnly | GeneralizeMode::DayOnly => {
+            build_temporal_array(inputs, logical_type)
+        }
+        GeneralizeMode::HourOnly | GeneralizeMode::MinuteOnly | GeneralizeMode::SecondOnly => {
+            if matches!(logical_type, LogicalType::Date32) {
+                None
+            } else {
+                build_temporal_array(inputs, logical_type)
+                    .filter(|arr| !matches!(arr.data_type(), DataType::Date32))
+            }
+        }
         GeneralizeMode::Bucket(_) => {
             if inputs.iter().all(|s| s.parse::<i64>().is_ok()) {
                 let vals: Vec<i64> = inputs
@@ -3212,11 +3408,24 @@ fn parse_iso_timestamp_micros(s: &str) -> Option<i64> {
     let hour: i64 = parts.next()?.parse().ok()?;
     let minute: i64 = parts.next()?.parse().ok()?;
     let sec_part = parts.next().unwrap_or("0");
-    let sec_whole: i64 = sec_part.split('.').next()?.parse().ok()?;
+    let mut sec_split = sec_part.splitn(2, '.');
+    let sec_whole: i64 = sec_split.next()?.parse().ok()?;
     if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..60).contains(&sec_whole) {
         return None;
     }
-    let time_micros = (hour * 3_600 + minute * 60 + sec_whole) * 1_000_000;
+    let frac_micros: i64 = if let Some(frac) = sec_split.next() {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut padded = [b'0'; 6];
+        for (slot, b) in padded.iter_mut().zip(frac.bytes()) {
+            *slot = b;
+        }
+        std::str::from_utf8(&padded).ok()?.parse().ok()?
+    } else {
+        0
+    };
+    let time_micros = (hour * 3_600 + minute * 60 + sec_whole) * 1_000_000 + frac_micros;
     day_micros.checked_add(time_micros)
 }
 
@@ -3331,8 +3540,12 @@ pub fn parse_logical_type(raw: &str) -> (LogicalType, Option<String>) {
         "large_binary" | "largebinary" => (LogicalType::LargeBinary, None),
         "date32" | "date" => (LogicalType::Date32, None),
         "time64[ns]" | "time64nanosecond" => (LogicalType::Time64Nanosecond, None),
-        "timestamp[us]" | "timestampmicrosecond" => (LogicalType::TimestampMicrosecond, None),
-        "timestamp[ns]" | "timestampnanosecond" => (LogicalType::TimestampNanosecond, None),
+        "timestamp[us]" | "timestamp_us" | "timestampmicrosecond" => {
+            (LogicalType::TimestampMicrosecond, None)
+        }
+        "timestamp[ns]" | "timestamp_ns" | "timestampnanosecond" => {
+            (LogicalType::TimestampNanosecond, None)
+        }
         "uuid" => (LogicalType::Uuid, None),
         s if s.starts_with("decimal(") && s.ends_with(')') => {
             let inner = &s["decimal(".len()..s.len() - 1];
@@ -3678,6 +3891,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -3786,6 +4000,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -3849,6 +4064,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -3898,6 +4114,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -3933,6 +4150,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -3986,6 +4204,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -4046,6 +4265,7 @@ mod tests {
             transform_params: None,
             preset_id: None,
             comment: None,
+            fk_override: false,
         };
 
         // Too many columns (> MAX_PREVIEW_COLUMNS).
@@ -4158,6 +4378,7 @@ mod tests {
             }),
             preset_id: None,
             comment: None,
+            fk_override: false,
         };
 
         let req = PolicyPreviewRequest {
@@ -4258,6 +4479,7 @@ mod tests {
                     }),
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -4311,6 +4533,7 @@ mod tests {
                     }),
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -4361,6 +4584,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "zip_code".to_owned(),
@@ -4371,6 +4595,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: vec![PolicyRowRule {
@@ -4541,6 +4766,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 },
                 PolicyColumnRule {
                     column: "first_name".to_owned(),
@@ -4555,6 +4781,7 @@ mod tests {
                     }),
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 },
                 PolicyColumnRule {
                     column: "last_name".to_owned(),
@@ -4569,6 +4796,7 @@ mod tests {
                     }),
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 },
                 PolicyColumnRule {
                     column: "state".to_owned(),
@@ -4579,6 +4807,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 },
             ],
             rows: vec![
@@ -4694,6 +4923,7 @@ mod tests {
                     }),
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -4760,6 +4990,7 @@ mod tests {
                     }),
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -4854,6 +5085,7 @@ mod tests {
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             });
         }
 
@@ -4974,6 +5206,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "unclassified_col".to_owned(),
@@ -4984,6 +5217,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "zip_code".to_owned(),
@@ -4994,6 +5228,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -5051,6 +5286,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "zip_code".to_owned(),
@@ -5061,6 +5297,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: vec![
@@ -5202,6 +5439,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 },
                 PolicyColumnRule {
                     column: "zip_code".to_owned(),
@@ -5212,6 +5450,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 },
             ],
             rows: vec![PolicyRowRule {
@@ -5294,6 +5533,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "zip_code".to_owned(),
@@ -5304,6 +5544,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -5413,6 +5654,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -5457,6 +5699,7 @@ mod tests {
             transform_params: None,
             preset_id: None,
             comment: None,
+            fk_override: false,
         };
 
         // Row rule 0: override with no key_name emits conditional override fallback warning
@@ -5617,6 +5860,7 @@ mod tests {
                         }),
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "last_name".to_owned(),
@@ -5631,6 +5875,7 @@ mod tests {
                         }),
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "middle_name".to_owned(),
@@ -5645,6 +5890,7 @@ mod tests {
                         }),
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -5717,6 +5963,7 @@ mod tests {
                         }),
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "last_name".to_owned(),
@@ -5731,6 +5978,7 @@ mod tests {
                         }),
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -5792,6 +6040,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "unused_rule_col".to_owned(),
@@ -5802,6 +6051,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: vec![
@@ -5904,6 +6154,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "custom_note".to_owned(),
@@ -5914,6 +6165,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "unflagged_note".to_owned(),
@@ -5924,6 +6176,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "api_credential".to_owned(),
@@ -5934,6 +6187,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "clinical_note".to_owned(),
@@ -5944,6 +6198,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -6070,6 +6325,7 @@ mod tests {
                         }),
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "status_code".to_owned(),
@@ -6084,6 +6340,7 @@ mod tests {
                         }),
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -6192,6 +6449,7 @@ mod tests {
                         }),
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -6259,6 +6517,7 @@ mod tests {
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             }],
             rows: Vec::new(),
         };
@@ -6331,6 +6590,7 @@ mod tests {
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             })
             .collect();
         let wide_req = PolicyPreviewRequest {
@@ -6387,6 +6647,7 @@ mod tests {
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             }],
             rows: Vec::new(),
         };
@@ -6460,6 +6721,7 @@ mod tests {
                     }),
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 },
                 PolicyColumnRule {
                     column: "first_name".to_owned(),
@@ -6473,6 +6735,7 @@ mod tests {
                     }),
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 },
                 PolicyColumnRule {
                     column: "last_name".to_owned(),
@@ -6486,6 +6749,7 @@ mod tests {
                     }),
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 },
             ],
             rows: Vec::new(),
@@ -6622,6 +6886,8 @@ mod tests {
                 key_ref: Some("key_categorical_excluded".to_owned()),
                 consistent_with: None,
                 max_categories: None,
+                partition_by: Vec::new(),
+                max_partitions: None,
             },
         ];
 
@@ -6678,6 +6944,145 @@ mod tests {
         for (pair, expected_input) in pairs.iter().zip(&inputs) {
             assert_eq!(&pair.input, expected_input);
             assert_eq!(pair.output, None);
+        }
+    }
+
+    #[test]
+    fn partitioned_categorical_preview_separates_groups_and_emits_scrubbed_summary() {
+        let mut ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let columns = vec!["department".to_owned(), "diagnosis_code".to_owned()];
+        let rows = vec![
+            vec![Some("Cardiology".to_owned()), Some("I10".to_owned())],
+            vec![Some("Cardiology".to_owned()), Some("I20".to_owned())],
+            vec![Some("Cardiology".to_owned()), Some("I10".to_owned())],
+            vec![Some("Oncology".to_owned()), Some("C50".to_owned())],
+            vec![Some("Oncology".to_owned()), Some("C51".to_owned())],
+        ];
+        let shared = Arc::new(StoredTableSampleRows {
+            columns,
+            rows: Sensitive::new(Zeroizing::new(rows)),
+        });
+        ctx.table_rows = Some(TableCachedRows::from_shared(
+            PreviewSampleSource::CatalogUnmasked,
+            shared,
+        ));
+        ctx.catalog_columns = BTreeMap::from([
+            (
+                "department".to_owned(),
+                CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    name: "department".to_owned(),
+                    ordinal: 0,
+                    native_type: "varchar(64)".to_owned(),
+                    logical_type: "utf8".to_owned(),
+                    nullable: false,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: Some("public".to_owned()),
+                    description: None,
+                },
+            ),
+            (
+                "diagnosis_code".to_owned(),
+                CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    name: "diagnosis_code".to_owned(),
+                    ordinal: 1,
+                    native_type: "varchar(32)".to_owned(),
+                    logical_type: "utf8".to_owned(),
+                    nullable: false,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: Some("phi.quasi".to_owned()),
+                    description: None,
+                },
+            ),
+        ]);
+
+        let req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                schema_name: "dbo".to_owned(),
+                table_name: "Encounters".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "department".to_owned(),
+                        classification: Some(ClassificationLabel::Public),
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    },
+                    PolicyColumnRule {
+                        column: "diagnosis_code".to_owned(),
+                        classification: Some(ClassificationLabel::PhiQuasi),
+                        action: ColumnAction::Categorical,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: Some(TransformParams {
+                            partition_by: Some(vec!["department".to_owned()]),
+                            max_partitions: Some(2),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    },
+                ],
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: true,
+            reason: Some("partition preview verification".to_owned()),
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("preview succeeds");
+        let diag_col = resp
+            .columns
+            .iter()
+            .find(|c| c.column == "diagnosis_code")
+            .expect("diagnosis_code result");
+
+        let summary = diag_col
+            .partition_summary
+            .expect("partition_summary must be populated");
+        assert_eq!(summary.observed_partitions, 2);
+        assert_eq!(summary.max_partitions, 2);
+        assert_eq!(summary.largest_group_size, 3);
+        assert_eq!(summary.smallest_group_size, 2);
+
+        // 2 / 2 == 100% >= 80% cap triggers a scrubbed warning without raw values.
+        assert!(
+            diag_col
+                .warnings
+                .iter()
+                .any(|w| w.contains("observed 2 of 2 max_partitions")),
+            "expected near-cap warning, got {:?}",
+            diag_col.warnings
+        );
+        for w in &diag_col.warnings {
+            assert!(!w.contains("Cardiology"));
+            assert!(!w.contains("Oncology"));
+            assert!(!w.contains("I10"));
+            assert!(!w.contains("C50"));
+        }
+
+        // Partitioned outputs stay within each row's department diagnosis domain.
+        for (idx, sample) in diag_col.samples.iter().enumerate().take(3) {
+            let out = sample.output.as_deref().expect("output");
+            assert!(out == "I10" || out == "I20", "row {idx} got {out}");
+        }
+        for (idx, sample) in diag_col.samples.iter().enumerate().take(5).skip(3) {
+            let out = sample.output.as_deref().expect("output");
+            assert!(out == "C50" || out == "C51", "row {idx} got {out}");
         }
     }
 }

@@ -59,6 +59,8 @@ fn build_failed_run(
             write_manifest: None,
             error_kind: Some("transient".to_owned()),
             error_detail: Some("synthetic timeout".to_owned()),
+            failure_origin: None,
+            error_category: None,
             started_at: Some(now),
             finished_at: Some(now),
             wave_index: None,
@@ -70,6 +72,9 @@ fn build_failed_run(
         id: run_id,
         pipeline_id: template.pipeline_id,
         pipeline_name: template.pipeline_name.clone(),
+        connection_id: None,
+        sink_id: None,
+        policy_id: None,
         snapshot_id: None,
         policy_version_id: template.policy_version_id,
         status,
@@ -98,6 +103,7 @@ fn build_failed_run(
         selected_tables: None,
         policy_tables_total: None,
         clear_only: false,
+        failure_reason: None,
         partitions: stored_parts,
     };
     (run, keys)

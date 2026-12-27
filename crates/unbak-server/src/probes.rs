@@ -18,7 +18,7 @@ use uuid::Uuid;
 
 use crate::models::{
     ConnectionTestResponse, ProbeJob, ProbeJobTargetKind, ProbeStepResult, ProbeStepStatus,
-    TestConnectionRequest, TestSinkRequest,
+    SecretRef, TestConnectionRequest, TestSinkRequest,
 };
 use crate::store::{
     MetadataStore, allowed_credential_secret_purposes_for_target, connector_supports_ssh_tunnel,
@@ -197,14 +197,29 @@ async fn run_preflight_probe(
         }
     };
 
-    let secret_step =
-        check_secret_reference(store, secret_id, target_kind, kind, can_read_keys).await;
-    let mut secret_fatal = secret_step.status == ProbeStepStatus::Fatal;
-    steps.push(secret_step);
+    let mut secret_fatal = false;
+    if let Some(secret_step) = check_secret_reference(
+        store,
+        secret_id,
+        SecretReferenceCheck::Credential { target_kind, kind },
+        can_read_keys,
+    )
+    .await
+    {
+        if secret_step.status == ProbeStepStatus::Fatal {
+            secret_fatal = true;
+        }
+        steps.push(secret_step);
+    }
 
-    if let Some(tls_sid) = tls_client_secret_id {
-        let tls_secret_step =
-            check_tls_client_secret_reference(store, tls_sid, can_read_keys).await;
+    if let Some(tls_secret_step) = check_secret_reference(
+        store,
+        tls_client_secret_id,
+        SecretReferenceCheck::TlsClientCert,
+        can_read_keys,
+    )
+    .await
+    {
         if tls_secret_step.status == ProbeStepStatus::Fatal {
             secret_fatal = true;
         }
@@ -218,8 +233,13 @@ async fn run_preflight_probe(
     let mut ssh_secret_fatal = false;
     if !config_fatal
         && ssh_tunnel.is_some()
-        && let Some(err_step) =
-            check_ssh_tunnel_secret_reference(store, ssh_tunnel_secret_id, can_read_keys).await
+        && let Some(err_step) = check_secret_reference(
+            store,
+            ssh_tunnel_secret_id,
+            SecretReferenceCheck::SshTunnel,
+            can_read_keys,
+        )
+        .await
     {
         ssh_secret_fatal = true;
         steps.push(err_step);
@@ -1179,120 +1199,99 @@ fn validate_sink_config(
     }
 }
 
-async fn check_secret_reference(
-    store: &dyn MetadataStore,
-    secret_id: Option<Uuid>,
-    target_kind: ProbeJobTargetKind,
-    kind: &str,
-    can_read_keys: bool,
-) -> ProbeStepResult {
-    let step_start = Instant::now();
-    match secret_id {
-        Some(id) => match store.get_secret_metadata(id).await {
-            Ok(Some(found)) => {
-                if !is_allowed_credential_secret_purpose_for_target(
-                    target_kind,
-                    kind,
-                    &found.purpose,
-                ) {
-                    let expected =
-                        allowed_credential_secret_purposes_for_target(target_kind, kind)
-                            .iter()
-                            .map(|p| format!("`{p}`"))
-                            .collect::<Vec<_>>()
-                            .join(", ");
-                    let message = if can_read_keys {
-                        format!(
-                            "Secret `{}` (v{}) has purpose `{}` which is not permitted for `{kind}` credentials; expected one of {expected}",
-                            found.name, found.version, found.purpose
-                        )
-                    } else {
-                        format!(
-                            "Referenced secret is not permitted for `{kind}` credentials; expected one of {expected}"
-                        )
-                    };
-                    return ProbeStepResult {
-                        name: "Secret reference".to_owned(),
-                        status: ProbeStepStatus::Fatal,
-                        message,
-                        hint: Some(format!(
-                            "Attach a permitted credential secret ({expected}) rather than a de-identification or signing key."
-                        )),
-                        latency_ms: Some(elapsed_ms(step_start)),
-                    };
-                }
-                let message = if can_read_keys {
-                    format!(
-                        "Envelope-encrypted key `{}` (v{}) verified",
-                        found.name, found.version
-                    )
-                } else {
-                    "Envelope-encrypted credential key verified".to_owned()
-                };
-                ProbeStepResult {
-                    name: "Secret reference".to_owned(),
-                    status: ProbeStepStatus::Pass,
-                    message,
-                    hint: None,
-                    latency_ms: Some(elapsed_ms(step_start)),
-                }
-            }
-            Ok(None) => ProbeStepResult {
-                name: "Secret reference".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: "Secret reference was not found in Keys".to_owned(),
-                hint: Some(
-                    "Select an existing credential key from the Secret Key dropdown or register one in Keys before saving."
-                        .to_owned(),
-                ),
-                latency_ms: Some(elapsed_ms(step_start)),
-            },
-            Err(_) => ProbeStepResult {
-                name: "Secret reference".to_owned(),
-                status: ProbeStepStatus::Fatal,
-                message: "Unable to query metadata key store to verify secret reference".to_owned(),
-                hint: Some(
-                    "Retry the test or inspect control-plane server logs for metadata store errors."
-                        .to_owned(),
-                ),
-                latency_ms: Some(elapsed_ms(step_start)),
-            },
-        },
-        None => ProbeStepResult {
-            name: "Secret reference".to_owned(),
-            status: ProbeStepStatus::Warning,
-            message: format!("No Secret Key attached for `{kind}`"),
-            hint: Some(
-                "Attach an envelope-encrypted Secret Key if this endpoint requires credentials or pinned TLS certificates."
-                    .to_owned(),
-            ),
-            latency_ms: Some(elapsed_ms(step_start)),
-        },
-    }
+#[derive(Clone, Copy)]
+enum SecretReferenceCheck<'a> {
+    Credential {
+        target_kind: ProbeJobTargetKind,
+        kind: &'a str,
+    },
+    TlsClientCert,
+    SshTunnel,
 }
 
-async fn check_ssh_tunnel_secret_reference(
-    store: &dyn MetadataStore,
-    ssh_tunnel_secret_id: Option<Uuid>,
-    can_read_keys: bool,
-) -> Option<ProbeStepResult> {
-    let step_start = Instant::now();
-    let Some(id) = ssh_tunnel_secret_id else {
-        return Some(ProbeStepResult {
-            name: "SSH Tunnel".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: "SSH tunneling requires an envelope-encrypted SSH Tunnel Secret (`ssh_tunnel_credential`)"
-                .to_owned(),
-            hint: Some(
-                "Select or create an `ssh_tunnel_credential` secret containing the bastion private key or password."
+impl SecretReferenceCheck<'_> {
+    const fn step_name(self) -> &'static str {
+        match self {
+            Self::Credential { .. } => "Secret reference",
+            Self::TlsClientCert => "TLS Client Certificate",
+            Self::SshTunnel => "SSH Tunnel",
+        }
+    }
+
+    fn missing_id_step(self, step_start: Instant) -> Option<ProbeStepResult> {
+        match self {
+            Self::Credential { kind, .. } => Some(ProbeStepResult {
+                name: self.step_name().to_owned(),
+                status: ProbeStepStatus::Warning,
+                message: format!("No Secret Key attached for `{kind}`"),
+                hint: Some(
+                    "Attach an envelope-encrypted Secret Key if this endpoint requires credentials or pinned TLS certificates."
+                        .to_owned(),
+                ),
+                latency_ms: Some(elapsed_ms(step_start)),
+            }),
+            Self::TlsClientCert => None,
+            Self::SshTunnel => Some(ProbeStepResult {
+                name: self.step_name().to_owned(),
+                status: ProbeStepStatus::Fatal,
+                message: "SSH tunneling requires an envelope-encrypted SSH Tunnel Secret (`ssh_tunnel_credential`)"
                     .to_owned(),
-            ),
-            latency_ms: Some(elapsed_ms(step_start)),
-        });
-    };
-    match store.get_secret_metadata(id).await {
-        Ok(Some(found)) => {
-            if !is_allowed_ssh_tunnel_secret_purpose(&found.purpose) {
+                hint: Some(
+                    "Select or create an `ssh_tunnel_credential` secret containing the bastion private key or password."
+                        .to_owned(),
+                ),
+                latency_ms: Some(elapsed_ms(step_start)),
+            }),
+        }
+    }
+
+    fn is_allowed_purpose(self, purpose: &str) -> bool {
+        match self {
+            Self::Credential { target_kind, kind } => {
+                is_allowed_credential_secret_purpose_for_target(target_kind, kind, purpose)
+            }
+            Self::TlsClientCert => is_allowed_tls_client_secret_purpose(purpose),
+            Self::SshTunnel => is_allowed_ssh_tunnel_secret_purpose(purpose),
+        }
+    }
+
+    fn purpose_mismatch(self, found: &SecretRef, can_read_keys: bool) -> (String, String) {
+        match self {
+            Self::Credential { target_kind, kind } => {
+                let expected = allowed_credential_secret_purposes_for_target(target_kind, kind)
+                    .iter()
+                    .map(|p| format!("`{p}`"))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let message = if can_read_keys {
+                    format!(
+                        "Secret `{}` (v{}) has purpose `{}` which is not permitted for `{kind}` credentials; expected one of {expected}",
+                        found.name, found.version, found.purpose
+                    )
+                } else {
+                    format!(
+                        "Referenced secret is not permitted for `{kind}` credentials; expected one of {expected}"
+                    )
+                };
+                let hint = format!(
+                    "Attach a permitted credential secret ({expected}) rather than a de-identification or signing key."
+                );
+                (message, hint)
+            }
+            Self::TlsClientCert => {
+                let message = if can_read_keys {
+                    format!(
+                        "mTLS secret `{}` (v{}) has purpose `{}` which is not permitted for TLS client authentication; expected `tls_client_cert`",
+                        found.name, found.version, found.purpose
+                    )
+                } else {
+                    "Referenced mTLS secret does not have purpose `tls_client_cert`".to_owned()
+                };
+                let hint = "Attach a secret with purpose `tls_client_cert` containing the client PEM certificate and private key."
+                    .to_owned();
+                (message, hint)
+            }
+            Self::SshTunnel => {
                 let message = if can_read_keys {
                     format!(
                         "SSH tunnel secret `{}` (v{}) has purpose `{}` which is not permitted; expected `ssh_tunnel_credential`",
@@ -1302,108 +1301,122 @@ async fn check_ssh_tunnel_secret_reference(
                     "Referenced SSH tunnel secret is not permitted; expected purpose `ssh_tunnel_credential`"
                         .to_owned()
                 };
-                return Some(ProbeStepResult {
-                    name: "SSH Tunnel".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message,
-                    hint: Some(
-                        "Attach an envelope-encrypted secret with purpose `ssh_tunnel_credential`."
-                            .to_owned(),
-                    ),
-                    latency_ms: Some(elapsed_ms(step_start)),
-                });
+                let hint =
+                    "Attach an envelope-encrypted secret with purpose `ssh_tunnel_credential`."
+                        .to_owned();
+                (message, hint)
             }
-            None
         }
-        Ok(None) => Some(ProbeStepResult {
-            name: "SSH Tunnel".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: "SSH tunnel secret reference was not found in Keys".to_owned(),
-            hint: Some(
-                "Select an existing `ssh_tunnel_credential` secret or create one before testing."
-                    .to_owned(),
-            ),
-            latency_ms: Some(elapsed_ms(step_start)),
-        }),
-        Err(_) => Some(ProbeStepResult {
-            name: "SSH Tunnel".to_owned(),
-            status: ProbeStepStatus::Fatal,
-            message: "Unable to query metadata key store to verify SSH tunnel secret reference"
-                .to_owned(),
-            hint: Some(
-                "Retry the test or inspect control-plane server logs for metadata store errors."
-                    .to_owned(),
-            ),
-            latency_ms: Some(elapsed_ms(step_start)),
-        }),
     }
-}
 
-async fn check_tls_client_secret_reference(
-    store: &dyn MetadataStore,
-    tls_secret_id: Uuid,
-    can_read_keys: bool,
-) -> ProbeStepResult {
-    let step_start = Instant::now();
-    match store.get_secret_metadata(tls_secret_id).await {
-        Ok(Some(found)) => {
-            if !is_allowed_tls_client_secret_purpose(&found.purpose) {
-                let message = if can_read_keys {
-                    format!(
-                        "mTLS secret `{}` (v{}) has purpose `{}` which is not permitted for TLS client authentication; expected `tls_client_cert`",
-                        found.name, found.version, found.purpose
-                    )
-                } else {
-                    "Referenced mTLS secret does not have purpose `tls_client_cert`".to_owned()
-                };
-                return ProbeStepResult {
-                    name: "TLS Client Certificate".to_owned(),
-                    status: ProbeStepStatus::Fatal,
-                    message,
-                    hint: Some(
-                        "Attach a secret with purpose `tls_client_cert` containing the client PEM certificate and private key."
-                            .to_owned(),
-                    ),
-                    latency_ms: Some(elapsed_ms(step_start)),
-                };
-            }
-            let message = if can_read_keys {
+    fn pass_message(self, found: &SecretRef, can_read_keys: bool) -> Option<String> {
+        match self {
+            Self::Credential { .. } => Some(if can_read_keys {
+                format!(
+                    "Envelope-encrypted key `{}` (v{}) verified",
+                    found.name, found.version
+                )
+            } else {
+                "Envelope-encrypted credential key verified".to_owned()
+            }),
+            Self::TlsClientCert => Some(if can_read_keys {
                 format!(
                     "Envelope-encrypted mTLS secret `{}` (v{}) verified",
                     found.name, found.version
                 )
             } else {
                 "Envelope-encrypted mTLS client certificate secret verified".to_owned()
-            };
-            ProbeStepResult {
-                name: "TLS Client Certificate".to_owned(),
-                status: ProbeStepStatus::Pass,
-                message,
-                hint: None,
-                latency_ms: Some(elapsed_ms(step_start)),
+            }),
+            Self::SshTunnel => None,
+        }
+    }
+
+    const fn not_found_message(self) -> &'static str {
+        match self {
+            Self::Credential { .. } => "Secret reference was not found in Keys",
+            Self::TlsClientCert => "mTLS client certificate secret reference was not found in Keys",
+            Self::SshTunnel => "SSH tunnel secret reference was not found in Keys",
+        }
+    }
+
+    const fn not_found_hint(self) -> &'static str {
+        match self {
+            Self::Credential { .. } => {
+                "Select an existing credential key from the Secret Key dropdown or register one in Keys before saving."
+            }
+            Self::TlsClientCert => {
+                "Select an existing `tls_client_cert` secret or create one in Keys & Secrets."
+            }
+            Self::SshTunnel => {
+                "Select an existing `ssh_tunnel_credential` secret or create one before testing."
             }
         }
-        Ok(None) => ProbeStepResult {
-            name: "TLS Client Certificate".to_owned(),
+    }
+
+    const fn store_error_message(self) -> &'static str {
+        match self {
+            Self::Credential { .. } => {
+                "Unable to query metadata key store to verify secret reference"
+            }
+            Self::TlsClientCert => {
+                "Unable to query metadata key store to verify mTLS secret reference"
+            }
+            Self::SshTunnel => {
+                "Unable to query metadata key store to verify SSH tunnel secret reference"
+            }
+        }
+    }
+}
+
+async fn check_secret_reference(
+    store: &dyn MetadataStore,
+    secret_id: Option<Uuid>,
+    check: SecretReferenceCheck<'_>,
+    can_read_keys: bool,
+) -> Option<ProbeStepResult> {
+    let step_start = Instant::now();
+    let Some(id) = secret_id else {
+        return check.missing_id_step(step_start);
+    };
+    match store.get_secret_metadata(id).await {
+        Ok(Some(found)) => {
+            if !check.is_allowed_purpose(&found.purpose) {
+                let (message, hint) = check.purpose_mismatch(&found, can_read_keys);
+                return Some(ProbeStepResult {
+                    name: check.step_name().to_owned(),
+                    status: ProbeStepStatus::Fatal,
+                    message,
+                    hint: Some(hint),
+                    latency_ms: Some(elapsed_ms(step_start)),
+                });
+            }
+            check
+                .pass_message(&found, can_read_keys)
+                .map(|message| ProbeStepResult {
+                    name: check.step_name().to_owned(),
+                    status: ProbeStepStatus::Pass,
+                    message,
+                    hint: None,
+                    latency_ms: Some(elapsed_ms(step_start)),
+                })
+        }
+        Ok(None) => Some(ProbeStepResult {
+            name: check.step_name().to_owned(),
             status: ProbeStepStatus::Fatal,
-            message: "mTLS client certificate secret reference was not found in Keys".to_owned(),
-            hint: Some(
-                "Select an existing `tls_client_cert` secret or create one in Keys & Secrets."
-                    .to_owned(),
-            ),
+            message: check.not_found_message().to_owned(),
+            hint: Some(check.not_found_hint().to_owned()),
             latency_ms: Some(elapsed_ms(step_start)),
-        },
-        Err(_) => ProbeStepResult {
-            name: "TLS Client Certificate".to_owned(),
+        }),
+        Err(_) => Some(ProbeStepResult {
+            name: check.step_name().to_owned(),
             status: ProbeStepStatus::Fatal,
-            message: "Unable to query metadata key store to verify mTLS secret reference"
-                .to_owned(),
+            message: check.store_error_message().to_owned(),
             hint: Some(
                 "Retry the test or inspect control-plane server logs for metadata store errors."
                     .to_owned(),
             ),
             latency_ms: Some(elapsed_ms(step_start)),
-        },
+        }),
     }
 }
 
@@ -2128,92 +2141,282 @@ mod tests {
             .await
             .expect("create tokenization secret");
 
-        // None -> Warning
-        let none_res = check_secret_reference(
-            &store,
-            None,
-            ProbeJobTargetKind::Connection,
-            "postgres",
-            true,
-        )
-        .await;
+        let ssh_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "bastion-ssh-secret".to_owned(),
+                    purpose: "ssh_tunnel_credential".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create ssh tunnel secret");
+        let tls_secret = store
+            .create_secret(
+                &admin,
+                CreateSecretRequest {
+                    name: "pg-mtls-client-secret".to_owned(),
+                    purpose: "tls_client_cert".to_owned(),
+                    kek_id: Some("default".to_owned()),
+                    ciphertext_hex: Some("deadbeef".to_owned()),
+                    wrapped_dek_hex: Some("cafebabe".to_owned()),
+                    pqc_encrypted_secret: None,
+                },
+            )
+            .await
+            .expect("create tls client cert secret");
+
+        let cred_check = SecretReferenceCheck::Credential {
+            target_kind: ProbeJobTargetKind::Connection,
+            kind: "postgres",
+        };
+
+        // Credential: None -> Warning
+        let none_res = check_secret_reference(&store, None, cred_check, true)
+            .await
+            .expect("credential warning step");
+        assert_eq!(none_res.name, "Secret reference");
         assert_eq!(none_res.status, ProbeStepStatus::Warning);
         assert_eq!(none_res.message, "No Secret Key attached for `postgres`");
 
-        // Unknown UUID -> Fatal missing message
-        let missing_res = check_secret_reference(
-            &store,
-            Some(Uuid::new_v4()),
-            ProbeJobTargetKind::Connection,
-            "postgres",
-            true,
-        )
-        .await;
+        // Credential: Unknown UUID -> Fatal missing message
+        let missing_res = check_secret_reference(&store, Some(Uuid::new_v4()), cred_check, true)
+            .await
+            .expect("credential missing step");
+        assert_eq!(missing_res.name, "Secret reference");
         assert_eq!(missing_res.status, ProbeStepStatus::Fatal);
         assert_eq!(
             missing_res.message,
             "Secret reference was not found in Keys"
         );
 
-        // Wrong purpose with can_read_keys = true -> Fatal with name/version/purpose
-        let wrong_admin = check_secret_reference(
-            &store,
-            Some(tok_secret.id),
-            ProbeJobTargetKind::Connection,
-            "postgres",
-            true,
-        )
-        .await;
+        // Credential: Wrong purpose with can_read_keys = true -> Fatal with name/version/purpose
+        let wrong_admin = check_secret_reference(&store, Some(tok_secret.id), cred_check, true)
+            .await
+            .expect("credential wrong purpose admin step");
+        assert_eq!(wrong_admin.name, "Secret reference");
         assert_eq!(wrong_admin.status, ProbeStepStatus::Fatal);
         assert!(wrong_admin.message.contains("tok-non-cred"));
         assert!(wrong_admin.message.contains("v1"));
         assert!(wrong_admin.message.contains("tokenization"));
 
-        // Wrong purpose with can_read_keys = false -> Fatal redacted
-        let wrong_redacted = check_secret_reference(
-            &store,
-            Some(tok_secret.id),
-            ProbeJobTargetKind::Connection,
-            "postgres",
-            false,
-        )
-        .await;
+        // Credential: Wrong purpose with can_read_keys = false -> Fatal redacted
+        let wrong_redacted = check_secret_reference(&store, Some(tok_secret.id), cred_check, false)
+            .await
+            .expect("credential wrong purpose redacted step");
+        assert_eq!(wrong_redacted.name, "Secret reference");
         assert_eq!(wrong_redacted.status, ProbeStepStatus::Fatal);
         assert!(!wrong_redacted.message.contains("tok-non-cred"));
+        assert!(!wrong_redacted.message.contains("v1"));
+        assert!(!wrong_redacted.message.contains("tokenization"));
         assert!(
             wrong_redacted
                 .message
                 .starts_with("Referenced secret is not permitted for `postgres` credentials")
         );
 
-        // Valid credential purpose with can_read_keys = true -> Pass with name/version
-        let ok_admin = check_secret_reference(
-            &store,
-            Some(cred_secret.id),
-            ProbeJobTargetKind::Connection,
-            "postgres",
-            true,
-        )
-        .await;
+        // Credential: Valid purpose with can_read_keys = true -> Pass with name/version
+        let ok_admin = check_secret_reference(&store, Some(cred_secret.id), cred_check, true)
+            .await
+            .expect("credential pass admin step");
+        assert_eq!(ok_admin.name, "Secret reference");
         assert_eq!(ok_admin.status, ProbeStepStatus::Pass);
         assert_eq!(
             ok_admin.message,
             "Envelope-encrypted key `pg-cred-secret` (v1) verified"
         );
 
-        // Valid credential purpose with can_read_keys = false -> Pass redacted
-        let ok_redacted = check_secret_reference(
-            &store,
-            Some(cred_secret.id),
-            ProbeJobTargetKind::Connection,
-            "postgres",
-            false,
-        )
-        .await;
+        // Credential: Valid purpose with can_read_keys = false -> Pass redacted
+        let ok_redacted = check_secret_reference(&store, Some(cred_secret.id), cred_check, false)
+            .await
+            .expect("credential pass redacted step");
+        assert_eq!(ok_redacted.name, "Secret reference");
         assert_eq!(ok_redacted.status, ProbeStepStatus::Pass);
+        assert!(!ok_redacted.message.contains("pg-cred-secret"));
+        assert!(!ok_redacted.message.contains("v1"));
         assert_eq!(
             ok_redacted.message,
             "Envelope-encrypted credential key verified"
+        );
+
+        // SSH Tunnel: None -> Fatal
+        let ssh_none = check_secret_reference(&store, None, SecretReferenceCheck::SshTunnel, true)
+            .await
+            .expect("ssh missing id step");
+        assert_eq!(ssh_none.name, "SSH Tunnel");
+        assert_eq!(ssh_none.status, ProbeStepStatus::Fatal);
+        assert_eq!(
+            ssh_none.message,
+            "SSH tunneling requires an envelope-encrypted SSH Tunnel Secret (`ssh_tunnel_credential`)"
+        );
+
+        // SSH Tunnel: Unknown UUID -> Fatal missing message
+        let ssh_missing = check_secret_reference(
+            &store,
+            Some(Uuid::new_v4()),
+            SecretReferenceCheck::SshTunnel,
+            true,
+        )
+        .await
+        .expect("ssh missing secret step");
+        assert_eq!(ssh_missing.name, "SSH Tunnel");
+        assert_eq!(ssh_missing.status, ProbeStepStatus::Fatal);
+        assert_eq!(
+            ssh_missing.message,
+            "SSH tunnel secret reference was not found in Keys"
+        );
+
+        // SSH Tunnel: Wrong purpose with can_read_keys = true -> Fatal with name/version/purpose
+        let ssh_wrong_admin = check_secret_reference(
+            &store,
+            Some(tok_secret.id),
+            SecretReferenceCheck::SshTunnel,
+            true,
+        )
+        .await
+        .expect("ssh wrong purpose admin step");
+        assert_eq!(ssh_wrong_admin.name, "SSH Tunnel");
+        assert_eq!(ssh_wrong_admin.status, ProbeStepStatus::Fatal);
+        assert_eq!(
+            ssh_wrong_admin.message,
+            "SSH tunnel secret `tok-non-cred` (v1) has purpose `tokenization` which is not permitted; expected `ssh_tunnel_credential`"
+        );
+
+        // SSH Tunnel: Wrong purpose with can_read_keys = false -> Fatal redacted
+        let ssh_wrong_redacted = check_secret_reference(
+            &store,
+            Some(tok_secret.id),
+            SecretReferenceCheck::SshTunnel,
+            false,
+        )
+        .await
+        .expect("ssh wrong purpose redacted step");
+        assert_eq!(ssh_wrong_redacted.name, "SSH Tunnel");
+        assert_eq!(ssh_wrong_redacted.status, ProbeStepStatus::Fatal);
+        assert!(!ssh_wrong_redacted.message.contains("tok-non-cred"));
+        assert!(!ssh_wrong_redacted.message.contains("v1"));
+        assert!(!ssh_wrong_redacted.message.contains("tokenization"));
+        assert_eq!(
+            ssh_wrong_redacted.message,
+            "Referenced SSH tunnel secret is not permitted; expected purpose `ssh_tunnel_credential`"
+        );
+
+        // SSH Tunnel: Valid purpose with can_read_keys = true/false -> None (no pass step)
+        assert!(
+            check_secret_reference(
+                &store,
+                Some(ssh_secret.id),
+                SecretReferenceCheck::SshTunnel,
+                true,
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            check_secret_reference(
+                &store,
+                Some(ssh_secret.id),
+                SecretReferenceCheck::SshTunnel,
+                false,
+            )
+            .await
+            .is_none()
+        );
+
+        // TLS Client Certificate: None -> None (skipped)
+        assert!(
+            check_secret_reference(&store, None, SecretReferenceCheck::TlsClientCert, true)
+                .await
+                .is_none()
+        );
+
+        // TLS Client Certificate: Unknown UUID -> Fatal missing message
+        let tls_missing = check_secret_reference(
+            &store,
+            Some(Uuid::new_v4()),
+            SecretReferenceCheck::TlsClientCert,
+            true,
+        )
+        .await
+        .expect("tls missing secret step");
+        assert_eq!(tls_missing.name, "TLS Client Certificate");
+        assert_eq!(tls_missing.status, ProbeStepStatus::Fatal);
+        assert_eq!(
+            tls_missing.message,
+            "mTLS client certificate secret reference was not found in Keys"
+        );
+
+        // TLS Client Certificate: Wrong purpose with can_read_keys = true -> Fatal with name/version/purpose
+        let tls_wrong_admin = check_secret_reference(
+            &store,
+            Some(tok_secret.id),
+            SecretReferenceCheck::TlsClientCert,
+            true,
+        )
+        .await
+        .expect("tls wrong purpose admin step");
+        assert_eq!(tls_wrong_admin.name, "TLS Client Certificate");
+        assert_eq!(tls_wrong_admin.status, ProbeStepStatus::Fatal);
+        assert_eq!(
+            tls_wrong_admin.message,
+            "mTLS secret `tok-non-cred` (v1) has purpose `tokenization` which is not permitted for TLS client authentication; expected `tls_client_cert`"
+        );
+
+        // TLS Client Certificate: Wrong purpose with can_read_keys = false -> Fatal redacted
+        let tls_wrong_redacted = check_secret_reference(
+            &store,
+            Some(tok_secret.id),
+            SecretReferenceCheck::TlsClientCert,
+            false,
+        )
+        .await
+        .expect("tls wrong purpose redacted step");
+        assert_eq!(tls_wrong_redacted.name, "TLS Client Certificate");
+        assert_eq!(tls_wrong_redacted.status, ProbeStepStatus::Fatal);
+        assert!(!tls_wrong_redacted.message.contains("tok-non-cred"));
+        assert!(!tls_wrong_redacted.message.contains("v1"));
+        assert!(!tls_wrong_redacted.message.contains("tokenization"));
+        assert_eq!(
+            tls_wrong_redacted.message,
+            "Referenced mTLS secret does not have purpose `tls_client_cert`"
+        );
+
+        // TLS Client Certificate: Valid purpose with can_read_keys = true -> Pass with name/version
+        let tls_ok_admin = check_secret_reference(
+            &store,
+            Some(tls_secret.id),
+            SecretReferenceCheck::TlsClientCert,
+            true,
+        )
+        .await
+        .expect("tls pass admin step");
+        assert_eq!(tls_ok_admin.name, "TLS Client Certificate");
+        assert_eq!(tls_ok_admin.status, ProbeStepStatus::Pass);
+        assert_eq!(
+            tls_ok_admin.message,
+            "Envelope-encrypted mTLS secret `pg-mtls-client-secret` (v1) verified"
+        );
+
+        // TLS Client Certificate: Valid purpose with can_read_keys = false -> Pass redacted
+        let tls_ok_redacted = check_secret_reference(
+            &store,
+            Some(tls_secret.id),
+            SecretReferenceCheck::TlsClientCert,
+            false,
+        )
+        .await
+        .expect("tls pass redacted step");
+        assert_eq!(tls_ok_redacted.name, "TLS Client Certificate");
+        assert_eq!(tls_ok_redacted.status, ProbeStepStatus::Pass);
+        assert!(!tls_ok_redacted.message.contains("pg-mtls-client-secret"));
+        assert!(!tls_ok_redacted.message.contains("v1"));
+        assert_eq!(
+            tls_ok_redacted.message,
+            "Envelope-encrypted mTLS client certificate secret verified"
         );
     }
 

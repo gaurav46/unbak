@@ -118,6 +118,15 @@ pub enum DeidError {
         max_bytes: usize,
     },
 
+    /// Categorical partitioned profiling exceeded the configured maximum distinct partition limit.
+    #[error("categorical partition limit ({max_partitions}) exceeded on column `{column}`")]
+    CategoricalPartitionLimitExceeded {
+        /// Column name.
+        column: String,
+        /// Configured maximum number of distinct partition tuples.
+        max_partitions: usize,
+    },
+
     /// Policy evaluation or schema error.
     #[error(transparent)]
     Policy(#[from] unbak_policy::PolicyError),

@@ -190,7 +190,12 @@ pub fn generalize_zip3_safe_harbor(value: &str) -> String {
 pub fn generalize_array(column: &str, array: &dyn Array, mode: GeneralizeMode) -> Result<ArrayRef> {
     match mode {
         GeneralizeMode::Zip3SafeHarbor => generalize_zip_array(column, array),
-        GeneralizeMode::YearOnly => generalize_year_only_array(column, array),
+        GeneralizeMode::YearOnly
+        | GeneralizeMode::MonthOnly
+        | GeneralizeMode::DayOnly
+        | GeneralizeMode::HourOnly
+        | GeneralizeMode::MinuteOnly
+        | GeneralizeMode::SecondOnly => generalize_temporal_array(column, array, mode),
         GeneralizeMode::Bucket(width) => generalize_bucket_array(column, array, width),
     }
 }
@@ -235,75 +240,162 @@ fn generalize_zip_utf8_array<O: OffsetSizeTrait>(
     Ok(Arc::new(builder.finish()))
 }
 
-fn generalize_year_only_array(column: &str, array: &dyn Array) -> Result<ArrayRef> {
+const MICROS_PER_SECOND: i64 = 1_000_000;
+const MICROS_PER_MINUTE: i64 = 60 * MICROS_PER_SECOND;
+const MICROS_PER_HOUR: i64 = 60 * MICROS_PER_MINUTE;
+
+const NANOS_PER_SECOND: i64 = 1_000_000_000;
+const NANOS_PER_MINUTE: i64 = 60 * NANOS_PER_SECOND;
+const NANOS_PER_HOUR: i64 = 60 * NANOS_PER_MINUTE;
+
+fn temporal_operation_name(mode: GeneralizeMode) -> &'static str {
+    match mode {
+        GeneralizeMode::YearOnly => "generalize_year_only",
+        GeneralizeMode::MonthOnly => "generalize_month_only",
+        GeneralizeMode::DayOnly => "generalize_day_only",
+        GeneralizeMode::HourOnly => "generalize_hour_only",
+        GeneralizeMode::MinuteOnly => "generalize_minute_only",
+        GeneralizeMode::SecondOnly => "generalize_second_only",
+        GeneralizeMode::Zip3SafeHarbor => "generalize_zip3",
+        GeneralizeMode::Bucket(_) => "generalize_bucket",
+    }
+}
+
+fn truncate_timestamp_units(
+    value: i64,
+    mode: GeneralizeMode,
+    units_per_second: i64,
+    units_per_minute: i64,
+    units_per_hour: i64,
+    units_per_day: i64,
+    column: &str,
+) -> Result<i64> {
+    let overflow = || DeidError::DateOverflow {
+        column: column.to_owned(),
+    };
+    match mode {
+        GeneralizeMode::YearOnly => {
+            let day = i32::try_from(value.div_euclid(units_per_day)).map_err(|_| overflow())?;
+            let (year, _, _) = civil_from_days(day);
+            i64::from(days_from_civil(year, 1, 1))
+                .checked_mul(units_per_day)
+                .ok_or_else(overflow)
+        }
+        GeneralizeMode::MonthOnly => {
+            let day = i32::try_from(value.div_euclid(units_per_day)).map_err(|_| overflow())?;
+            let (year, month, _) = civil_from_days(day);
+            i64::from(days_from_civil(year, month, 1))
+                .checked_mul(units_per_day)
+                .ok_or_else(overflow)
+        }
+        GeneralizeMode::DayOnly => value
+            .div_euclid(units_per_day)
+            .checked_mul(units_per_day)
+            .ok_or_else(overflow),
+        GeneralizeMode::HourOnly => value
+            .div_euclid(units_per_hour)
+            .checked_mul(units_per_hour)
+            .ok_or_else(overflow),
+        GeneralizeMode::MinuteOnly => value
+            .div_euclid(units_per_minute)
+            .checked_mul(units_per_minute)
+            .ok_or_else(overflow),
+        GeneralizeMode::SecondOnly => value
+            .div_euclid(units_per_second)
+            .checked_mul(units_per_second)
+            .ok_or_else(overflow),
+        GeneralizeMode::Zip3SafeHarbor | GeneralizeMode::Bucket(_) => unreachable!(),
+    }
+}
+
+fn generalize_temporal_array(
+    column: &str,
+    array: &dyn Array,
+    mode: GeneralizeMode,
+) -> Result<ArrayRef> {
+    let operation = temporal_operation_name(mode);
     let n = array.len();
     match array.data_type() {
         DataType::Date32 => {
-            let typed = downcast::<Date32Array>(array, column, "generalize_year_only")?;
+            if matches!(
+                mode,
+                GeneralizeMode::HourOnly | GeneralizeMode::MinuteOnly | GeneralizeMode::SecondOnly
+            ) {
+                return Err(DeidError::UnsupportedType {
+                    column: column.to_owned(),
+                    operation,
+                    data_type: format!("{:?}", array.data_type()),
+                });
+            }
+            let typed = downcast::<Date32Array>(array, column, operation)?;
             let mut builder = Date32Builder::with_capacity(n);
             for i in 0..n {
                 if typed.is_null(i) {
                     builder.append_null();
                 } else {
-                    let (year, _, _) = civil_from_days(typed.value(i));
-                    builder.append_value(days_from_civil(year, 1, 1));
+                    let days = typed.value(i);
+                    let truncated = match mode {
+                        GeneralizeMode::YearOnly => {
+                            let (year, _, _) = civil_from_days(days);
+                            days_from_civil(year, 1, 1)
+                        }
+                        GeneralizeMode::MonthOnly => {
+                            let (year, month, _) = civil_from_days(days);
+                            days_from_civil(year, month, 1)
+                        }
+                        GeneralizeMode::DayOnly => days,
+                        _ => unreachable!(),
+                    };
+                    builder.append_value(truncated);
                 }
             }
             Ok(Arc::new(builder.finish()))
         }
         DataType::Timestamp(TimeUnit::Microsecond, None) => {
-            let typed =
-                downcast::<TimestampMicrosecondArray>(array, column, "generalize_year_only")?;
+            let typed = downcast::<TimestampMicrosecondArray>(array, column, operation)?;
             let mut builder = TimestampMicrosecondBuilder::with_capacity(n);
             for i in 0..n {
                 if typed.is_null(i) {
                     builder.append_null();
                 } else {
-                    let day =
-                        i32::try_from(typed.value(i).div_euclid(MICROS_PER_DAY)).map_err(|_| {
-                            DeidError::DateOverflow {
-                                column: column.to_owned(),
-                            }
-                        })?;
-                    let (year, _, _) = civil_from_days(day);
-                    let jan1 = i64::from(days_from_civil(year, 1, 1))
-                        .checked_mul(MICROS_PER_DAY)
-                        .ok_or_else(|| DeidError::DateOverflow {
-                            column: column.to_owned(),
-                        })?;
-                    builder.append_value(jan1);
+                    let truncated = truncate_timestamp_units(
+                        typed.value(i),
+                        mode,
+                        MICROS_PER_SECOND,
+                        MICROS_PER_MINUTE,
+                        MICROS_PER_HOUR,
+                        MICROS_PER_DAY,
+                        column,
+                    )?;
+                    builder.append_value(truncated);
                 }
             }
             Ok(Arc::new(builder.finish()))
         }
         DataType::Timestamp(TimeUnit::Nanosecond, None) => {
-            let typed =
-                downcast::<TimestampNanosecondArray>(array, column, "generalize_year_only")?;
+            let typed = downcast::<TimestampNanosecondArray>(array, column, operation)?;
             let mut builder = TimestampNanosecondBuilder::with_capacity(n);
             for i in 0..n {
                 if typed.is_null(i) {
                     builder.append_null();
                 } else {
-                    let day =
-                        i32::try_from(typed.value(i).div_euclid(NANOS_PER_DAY)).map_err(|_| {
-                            DeidError::DateOverflow {
-                                column: column.to_owned(),
-                            }
-                        })?;
-                    let (year, _, _) = civil_from_days(day);
-                    let jan1 = i64::from(days_from_civil(year, 1, 1))
-                        .checked_mul(NANOS_PER_DAY)
-                        .ok_or_else(|| DeidError::DateOverflow {
-                            column: column.to_owned(),
-                        })?;
-                    builder.append_value(jan1);
+                    let truncated = truncate_timestamp_units(
+                        typed.value(i),
+                        mode,
+                        NANOS_PER_SECOND,
+                        NANOS_PER_MINUTE,
+                        NANOS_PER_HOUR,
+                        NANOS_PER_DAY,
+                        column,
+                    )?;
+                    builder.append_value(truncated);
                 }
             }
             Ok(Arc::new(builder.finish()))
         }
         other => Err(DeidError::UnsupportedType {
             column: column.to_owned(),
-            operation: "generalize_year_only",
+            operation,
             data_type: format!("{other:?}"),
         }),
     }

@@ -2461,6 +2461,26 @@ fn insert_pipeline_retry_properties(props: &mut serde_json::Map<String, Value>) 
     );
 }
 
+fn insert_pipeline_execution_limit_properties(props: &mut serde_json::Map<String, Value>) {
+    insert_properties(
+        props,
+        [
+            (
+                "max_concurrent_partitions",
+                json!({ "type": ["integer", "null"], "minimum": 1, "maximum": 1000 }),
+            ),
+            (
+                "run_timeout_secs",
+                json!({ "type": ["integer", "null"], "minimum": 60, "maximum": 604800 }),
+            ),
+            (
+                "partition_timeout_secs",
+                json!({ "type": ["integer", "null"], "minimum": 30, "maximum": 86400 }),
+            ),
+        ],
+    );
+}
+
 fn pipeline_mutation_properties() -> Value {
     let mut props = serde_json::Map::new();
     insert_pipeline_core_properties(&mut props);
@@ -2485,6 +2505,7 @@ fn pipeline_mutation_properties() -> Value {
         }),
     );
     insert_pipeline_retry_properties(&mut props);
+    insert_pipeline_execution_limit_properties(&mut props);
     Value::Object(props)
 }
 
@@ -4091,7 +4112,18 @@ fn build_schemas() -> Value {
         "GeneralizeMode",
         json!({
             "oneOf": [
-                { "type": "string", "enum": ["zip3_safe_harbor", "year_only"] },
+                {
+                    "type": "string",
+                    "enum": [
+                        "zip3_safe_harbor",
+                        "year_only",
+                        "month_only",
+                        "day_only",
+                        "hour_only",
+                        "minute_only",
+                        "second_only"
+                    ]
+                },
                 {
                     "type": "object",
                     "required": ["bucket"],
@@ -4222,7 +4254,17 @@ fn build_schemas() -> Value {
                 },
                 "max_categories": { "type": ["integer", "null"], "minimum": 1, "maximum": 100000 },
                 "template": { "type": ["string", "null"], "maxLength": 4096 },
-                "on_null_reference": { "oneOf": [ref_schema("NullReferenceBehavior"), { "type": "null" }] }
+                "on_null_reference": { "oneOf": [ref_schema("NullReferenceBehavior"), { "type": "null" }] },
+                "partition_by": {
+                    "oneOf": [
+                        {
+                            "type": "array",
+                            "items": { "type": "string", "minLength": 1 }
+                        },
+                        { "type": "null" }
+                    ]
+                },
+                "max_partitions": { "type": ["integer", "null"], "minimum": 1, "maximum": 10000 }
             }
         }),
     );
@@ -4507,7 +4549,8 @@ fn build_schemas() -> Value {
                 "comment": {
                     "type": ["string", "null"],
                     "maxLength": crate::store::MAX_POLICY_COLUMN_COMMENT_LEN
-                }
+                },
+                "fk_override": { "type": "boolean" }
             }
         }),
     );
@@ -4651,7 +4694,8 @@ fn build_schemas() -> Value {
             "required": ["tables"],
             "properties": {
                 "tables": { "type": "array", "items": ref_schema("PolicyTableRule") },
-                "subsetting": { "anyOf": [ref_schema("PolicySubsettingConfig"), { "type": "null" }] }
+                "subsetting": { "anyOf": [ref_schema("PolicySubsettingConfig"), { "type": "null" }] },
+                "virtual_foreign_keys": { "type": "array", "items": ref_schema("PolicyVirtualForeignKey") }
             }
         }),
     );
@@ -4939,6 +4983,24 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "CategoricalPartitionPreviewSummary",
+        json!({
+            "type": "object",
+            "required": [
+                "observed_partitions",
+                "max_partitions",
+                "largest_group_size",
+                "smallest_group_size"
+            ],
+            "properties": {
+                "observed_partitions": { "type": "integer", "minimum": 0 },
+                "max_partitions": { "type": "integer", "minimum": 1, "maximum": 10000 },
+                "largest_group_size": { "type": "integer", "minimum": 0 },
+                "smallest_group_size": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
         "ColumnPreviewResult",
         json!({
             "type": "object",
@@ -4962,7 +5024,8 @@ fn build_schemas() -> Value {
                 "sample_source": ref_schema("PreviewSampleSource"),
                 "samples": { "type": "array", "items": ref_schema("PreviewSamplePair") },
                 "dropped": { "type": "boolean" },
-                "warnings": { "type": "array", "items": { "type": "string" } }
+                "warnings": { "type": "array", "items": { "type": "string" } },
+                "partition_summary": { "anyOf": [ref_schema("CategoricalPartitionPreviewSummary"), { "type": "null" }] }
             }
         }),
     );
@@ -5198,6 +5261,42 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "FkInheritanceStatus",
+        json!({
+            "type": "string",
+            "enum": ["inherited", "overridden", "conflict"]
+        }),
+    );
+    add(
+        "ColumnFkInheritanceDto",
+        json!({
+            "type": "object",
+            "required": [
+                "status",
+                "source_schema",
+                "source_table",
+                "source_table_ref",
+                "source_column",
+                "constraint_name",
+                "is_virtual",
+                "inherited_action"
+            ],
+            "properties": {
+                "status": ref_schema("FkInheritanceStatus"),
+                "source_schema": { "type": "string" },
+                "source_table": { "type": "string" },
+                "source_table_ref": { "type": "string" },
+                "source_column": { "type": "string" },
+                "constraint_name": { "type": "string" },
+                "is_virtual": { "type": "boolean" },
+                "inherited_action": ref_schema("ColumnAction"),
+                "inherited_key_name": { "type": ["string", "null"] },
+                "inherited_transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] },
+                "conflict_reason": { "type": ["string", "null"] }
+            }
+        }),
+    );
+    add(
         "ColumnPrivacyStatus",
         json!({
             "type": "object",
@@ -5230,7 +5329,8 @@ fn build_schemas() -> Value {
                 "recommended_action": { "anyOf": [ref_schema("ColumnAction"), { "type": "null" }] },
                 "detector": { "type": ["string", "null"] },
                 "confidence_score": { "type": ["number", "null"] },
-                "policy_comment": { "type": ["string", "null"] }
+                "policy_comment": { "type": ["string", "null"] },
+                "fk_inheritance": { "anyOf": [ref_schema("ColumnFkInheritanceDto"), { "type": "null" }] }
             }
         }),
     );
@@ -5612,6 +5712,7 @@ fn build_schemas() -> Value {
     insert_pipeline_core_properties(&mut pipeline_props);
     insert_pipeline_failure_threshold_properties(&mut pipeline_props);
     insert_pipeline_retry_properties(&mut pipeline_props);
+    insert_pipeline_execution_limit_properties(&mut pipeline_props);
     insert_properties(
         &mut pipeline_props,
         [
@@ -5880,6 +5981,7 @@ fn build_schemas() -> Value {
     insert_pipeline_core_properties(&mut pipeline_export_config_props);
     insert_pipeline_failure_threshold_properties(&mut pipeline_export_config_props);
     insert_pipeline_retry_properties(&mut pipeline_export_config_props);
+    insert_pipeline_execution_limit_properties(&mut pipeline_export_config_props);
     insert_properties(
         &mut pipeline_export_config_props,
         [
@@ -5988,6 +6090,7 @@ fn build_schemas() -> Value {
     );
     insert_pipeline_failure_threshold_properties(&mut update_pipeline_schedule_props);
     insert_pipeline_retry_properties(&mut update_pipeline_schedule_props);
+    insert_pipeline_execution_limit_properties(&mut update_pipeline_schedule_props);
     add(
         "UpdatePipelineScheduleRequest",
         json!({
@@ -6240,6 +6343,8 @@ fn build_schemas() -> Value {
                 "write_manifest": { "anyOf": [ref_schema("PartitionWriteManifest"), { "type": "null" }] },
                 "error_kind": { "type": ["string", "null"] },
                 "error_detail": { "type": ["string", "null"] },
+                "failure_origin": { "type": ["string", "null"] },
+                "error_category": { "type": ["string", "null"] },
                 "started_at": { "type": ["string", "null"], "format": "date-time" },
                 "finished_at": { "type": ["string", "null"], "format": "date-time" },
                 "wave_index": { "type": ["integer", "null"], "minimum": 0 },
@@ -6256,6 +6361,9 @@ fn build_schemas() -> Value {
                 "id": { "type": "string", "format": "uuid" },
                 "pipeline_id": { "type": ["string", "null"], "format": "uuid" },
                 "pipeline_name": { "type": ["string", "null"] },
+                "connection_id": { "type": ["string", "null"], "format": "uuid" },
+                "sink_id": { "type": ["string", "null"], "format": "uuid" },
+                "policy_id": { "type": ["string", "null"], "format": "uuid" },
                 "snapshot_id": { "type": ["string", "null"], "format": "uuid" },
                 "policy_version_id": { "type": "string", "format": "uuid" },
                 "status": ref_schema("RunStatus"),
@@ -6284,6 +6392,7 @@ fn build_schemas() -> Value {
                 "selected_tables": { "type": ["array", "null"], "items": { "type": "string" } },
                 "policy_tables_total": { "type": ["integer", "null"], "minimum": 0 },
                 "clear_only": { "type": "boolean" },
+                "failure_reason": { "type": ["string", "null"] },
                 "partitions": { "type": "array", "items": ref_schema("RunPartition") }
             }
         }),
@@ -6494,6 +6603,8 @@ fn build_schemas() -> Value {
                 "error_kind": { "type": "string" },
                 "error_detail": { "type": "string" },
                 "retryable": { "type": "boolean" },
+                "failure_origin": { "type": ["string", "null"] },
+                "error_category": { "type": ["string", "null"] },
                 "log_entries": { "type": "array", "items": ref_schema("PushPartitionLogItem") }
             }
         }),

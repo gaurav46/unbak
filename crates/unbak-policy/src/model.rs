@@ -1,4 +1,4 @@
-//! Canonical governance policy model with JSON and YAML import/export.
+//! Canonical governance policy model with serde serialization.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -178,6 +178,12 @@ pub const DEFAULT_MAX_CATEGORICAL_DISTINCT: usize = 10_000;
 /// Hard upper bound for `max_categories` on [`ColumnRule::Categorical`].
 pub const MAX_CATEGORICAL_DISTINCT_LIMIT: usize = 100_000;
 
+/// Default maximum distinct partition tuples tracked during partitioned [`ColumnRule::Categorical`] profiling.
+pub const DEFAULT_MAX_CATEGORICAL_PARTITIONS: usize = 1_024;
+
+/// Hard upper bound for `max_partitions` on [`ColumnRule::Categorical`].
+pub const MAX_CATEGORICAL_PARTITIONS_LIMIT: usize = 10_000;
+
 /// Maximum number of custom category entries allowed in [`ColumnRule::CustomCategorical`].
 pub const MAX_CUSTOM_CATEGORIES: usize = 1_024;
 
@@ -255,6 +261,26 @@ pub fn validate_max_categories(
     Ok(limit)
 }
 
+/// Validate optional `max_partitions` bound for [`ColumnRule::Categorical`].
+///
+/// # Errors
+/// Returns an actionable validation error string when `max_partitions` is `0` or exceeds
+/// [`MAX_CATEGORICAL_PARTITIONS_LIMIT`].
+pub fn validate_max_partitions(
+    max_partitions: Option<usize>,
+) -> std::result::Result<usize, String> {
+    let limit = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
+    if limit == 0 {
+        return Err("`categorical` max_partitions must be >= 1 (got 0)".to_owned());
+    }
+    if limit > MAX_CATEGORICAL_PARTITIONS_LIMIT {
+        return Err(format!(
+            "`categorical` max_partitions must be <= {MAX_CATEGORICAL_PARTITIONS_LIMIT} (got {limit})"
+        ));
+    }
+    Ok(limit)
+}
+
 /// Synthetic data category produced by [`ColumnRule::Fake`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -301,6 +327,16 @@ pub enum GeneralizeMode {
     Zip3SafeHarbor,
     /// Truncate date/timestamp values to January 1st of the same year (`YYYY-01-01`).
     YearOnly,
+    /// Truncate date/timestamp values to the first day of the same month (`YYYY-MM-01`).
+    MonthOnly,
+    /// Truncate date/timestamp values to midnight of the same day (`YYYY-MM-DD`).
+    DayOnly,
+    /// Truncate timestamp values to the start of the same hour (`YYYY-MM-DD HH:00:00`).
+    HourOnly,
+    /// Truncate timestamp values to the start of the same minute (`YYYY-MM-DD HH:MM:00`).
+    MinuteOnly,
+    /// Truncate timestamp values to the start of the same second (`YYYY-MM-DD HH:MM:SS`).
+    SecondOnly,
     /// Floor-bucket integer or floating-point values to multiples of the positive bucket width.
     Bucket(i64),
 }
@@ -473,6 +509,11 @@ pub struct RegexMaskRule {
 
 const fn default_true() -> bool {
     true
+}
+
+#[expect(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
 }
 
 /// Behavior when a sibling column referenced by [`ColumnRule::Template`] evaluates to `NULL`
@@ -680,6 +721,13 @@ pub enum ColumnRule {
         /// `consistent` is `true`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         consistent_with: Option<String>,
+        /// Optional list of sibling column names used to partition category frequency profiling.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        partition_by: Vec<String>,
+        /// Optional maximum number of distinct partition tuples tracked during profiling
+        /// (defaults to [`DEFAULT_MAX_CATEGORICAL_PARTITIONS`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_partitions: Option<usize>,
     },
     /// Single-pass weighted sampling from an approved ordered list of custom category values.
     CustomCategorical {
@@ -761,6 +809,10 @@ pub struct ColumnPolicy {
     /// Optional steward or reviewer comment documenting the masking rationale for this column.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// Explicit operator opt-out from automatic parent primary-key generator propagation across
+    /// referencing foreign keys.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fk_override: bool,
 }
 
 impl ColumnPolicy {
@@ -772,6 +824,7 @@ impl ColumnPolicy {
             rule,
             entity_override: None,
             comment: None,
+            fk_override: false,
         }
     }
 
@@ -788,6 +841,13 @@ impl ColumnPolicy {
         let trimmed = comment.into();
         let trimmed = trimmed.trim();
         self.comment = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
+    }
+
+    /// Mark whether this column explicitly overrides inherited parent primary-key propagation.
+    #[must_use]
+    pub const fn with_fk_override(mut self, fk_override: bool) -> Self {
+        self.fk_override = fk_override;
         self
     }
 }
@@ -1012,7 +1072,7 @@ pub struct TablePolicy {
     pub extra_entity_keys: BTreeMap<EntityType, String>,
 }
 
-/// Versioned governance policy specification supporting JSON and YAML export/import.
+/// Versioned governance policy specification.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PolicySpec {
     /// Stable policy identifier.
@@ -1028,51 +1088,22 @@ pub struct PolicySpec {
     /// Optional policy-level FK-graph percentage subsetting configuration.
     #[serde(default)]
     pub subsetting: Option<SubsettingConfig>,
+    /// Policy-level virtual foreign-key relationships used for primary-key generator propagation
+    /// and FK-graph subsetting even when `subsetting` is not configured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtual_foreign_keys: Vec<VirtualForeignKey>,
 }
 
 impl PolicySpec {
-    /// Serialize this policy to canonical pretty-printed JSON.
-    ///
-    /// # Errors
-    /// Returns [`PolicyError::Serialization`] on JSON encoding failure.
-    pub fn to_json(&self) -> Result<String> {
-        serde_json::to_string_pretty(self).map_err(|err| PolicyError::Serialization {
-            format: "json",
-            reason: err.to_string(),
-        })
-    }
-
-    /// Parse a [`PolicySpec`] from JSON.
-    ///
-    /// # Errors
-    /// Returns [`PolicyError::Serialization`] on invalid JSON or schema mismatch.
-    pub fn from_json(json: &str) -> Result<Self> {
-        serde_json::from_str(json).map_err(|err| PolicyError::Serialization {
-            format: "json",
-            reason: err.to_string(),
-        })
-    }
-
-    /// Serialize this policy to YAML.
-    ///
-    /// # Errors
-    /// Returns [`PolicyError::Serialization`] on YAML encoding failure.
-    pub fn to_yaml(&self) -> Result<String> {
-        yaml_serde::to_string(self).map_err(|err| PolicyError::Serialization {
-            format: "yaml",
-            reason: err.to_string(),
-        })
-    }
-
-    /// Parse a [`PolicySpec`] from YAML.
-    ///
-    /// # Errors
-    /// Returns [`PolicyError::Serialization`] on invalid YAML or schema mismatch.
-    pub fn from_yaml(yaml: &str) -> Result<Self> {
-        yaml_serde::from_str(yaml).map_err(|err| PolicyError::Serialization {
-            format: "yaml",
-            reason: err.to_string(),
-        })
+    /// Return all effective virtual foreign keys declared at the policy level plus any legacy
+    /// entries nested under `subsetting.virtual_foreign_keys`.
+    #[must_use]
+    pub fn effective_virtual_foreign_keys(&self) -> Vec<&VirtualForeignKey> {
+        let mut combined: Vec<&VirtualForeignKey> = self.virtual_foreign_keys.iter().collect();
+        if let Some(sub) = self.subsetting.as_ref() {
+            combined.extend(sub.virtual_foreign_keys.iter());
+        }
+        combined
     }
 }
 

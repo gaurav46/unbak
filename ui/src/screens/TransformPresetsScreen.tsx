@@ -394,7 +394,7 @@ function PresetCatalogTable({
                     type="button"
                     onClick={() => onSelectPreset(preset.id)}
                     aria-current={isSelected ? 'true' : undefined}
-                    className="group w-full text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 rounded"
+                    className="group w-full text-left focus:outline-hidden focus-visible:ring-2 focus-visible:ring-indigo-600 rounded"
                   >
                     <div className="font-medium text-slate-900 group-hover:text-indigo-800">
                       {preset.name}
