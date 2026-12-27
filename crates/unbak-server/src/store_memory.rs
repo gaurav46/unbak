@@ -3551,6 +3551,49 @@ impl StoreInner {
         Ok((stored.roles.clone(), perms))
     }
 
+    fn user_with_effective_permissions(
+        &self,
+        user_id: Uuid,
+    ) -> Result<(&StoredUser, Vec<Permission>)> {
+        let user = self.users.get(&user_id).ok_or(ServerError::NotFound {
+            resource: "user",
+            id: user_id.to_string(),
+        })?;
+        let perms = self.effective_permissions_for(&user.roles, &user.permission_overrides, None);
+        Ok((user, perms))
+    }
+
+    fn authorize_user_target_dominance(
+        actor: &AuthUser,
+        actor_perms: &[Permission],
+        user_id: Uuid,
+        target_perms: &[Permission],
+        context: &str,
+    ) -> Result<()> {
+        if user_id == actor.id() {
+            require_permission_subset(actor_perms, target_perms, context)
+        } else {
+            let delegable_perms = delegable_permissions_for(actor_perms);
+            require_permission_subset(&delegable_perms, target_perms, context)
+        }
+    }
+
+    fn authorize_role_target_dominance(
+        &self,
+        actor: &AuthUser,
+        role_id: Uuid,
+        context: &str,
+    ) -> Result<(Vec<String>, Vec<Permission>, &StoredRole)> {
+        let (actor_roles, actor_perms) =
+            self.actor_effective_state(actor, Permission::RolesManage)?;
+        let role = self.roles.get(&role_id).ok_or(ServerError::NotFound {
+            resource: "role",
+            id: role_id.to_string(),
+        })?;
+        require_permission_subset(&actor_perms, &role.permissions, context)?;
+        Ok((actor_roles, actor_perms, role))
+    }
+
     fn index_user_roles(&mut self, user_id: Uuid, role_names: &[String]) {
         for role_name in role_names {
             self.users_by_role
@@ -4134,6 +4177,13 @@ impl StoreInner {
             revoked_sessions,
             revoked_api_tokens,
         }
+    }
+
+    fn revoke_all_user_tokens_count_locked(&mut self, user_id: Uuid) -> u32 {
+        let revoked = self.revoke_user_tokens_locked(user_id, true);
+        revoked
+            .revoked_sessions
+            .saturating_add(revoked.revoked_api_tokens)
     }
 
     fn index_blocking_active_run(
@@ -7041,6 +7091,8 @@ struct AuditVerifyCheckpoint {
     last_entry_hash: String,
     chain_valid: bool,
     pqc_verified: bool,
+    signed_entries: u64,
+    error: Option<String>,
 }
 
 impl Default for AuditVerifyCheckpoint {
@@ -7050,13 +7102,28 @@ impl Default for AuditVerifyCheckpoint {
             last_entry_hash: GENESIS_PREV_HASH.to_owned(),
             chain_valid: true,
             pqc_verified: true,
+            signed_entries: 0,
+            error: None,
+        }
+    }
+}
+
+impl AuditVerifyCheckpoint {
+    fn to_verify_response(&self) -> AuditVerifyResponse {
+        AuditVerifyResponse {
+            chain_valid: self.chain_valid,
+            pqc_signatures_valid: self.pqc_verified,
+            entries_checked: u64::try_from(self.verified_len).unwrap_or(u64::MAX),
+            signed_entries: self.signed_entries,
+            algorithm: PQC_SIG_ALGORITHM.to_owned(),
+            error: self.error.clone(),
         }
     }
 }
 
 #[derive(Default)]
 struct AuditLogState {
-    entries: Vec<AuditEntry>,
+    entries: Vec<Arc<AuditEntry>>,
     by_actor_id: HashMap<Uuid, Vec<usize>>,
     by_actor_role: HashMap<String, Vec<usize>>,
     by_action: BTreeMap<String, Vec<usize>>,
@@ -7126,14 +7193,15 @@ impl AuditLogState {
             .entry(entry.occurred_at)
             .or_default()
             .push(idx);
-        self.entries.push(entry);
+        self.entries.push(Arc::new(entry));
     }
 
     #[cfg(test)]
     fn tamper_action(&mut self, index: usize, new_action: &str) {
-        let Some(entry) = self.entries.get_mut(index) else {
+        let Some(entry_arc) = self.entries.get_mut(index) else {
             return;
         };
+        let entry = Arc::make_mut(entry_arc);
         let old_action = std::mem::replace(&mut entry.action, new_action.to_owned());
         if old_action != new_action {
             if let Some(positions) = self.by_action.get_mut(&old_action) {
@@ -8630,10 +8698,10 @@ impl InMemoryStore {
     async fn verify_audit_segment_and_update_checkpoint(
         &self,
         permit: OwnedSemaphorePermit,
-        entries: Vec<AuditEntry>,
+        entries: Vec<Arc<AuditEntry>>,
         checkpoint: AuditVerifyCheckpoint,
         captured_epoch: u64,
-    ) -> Result<(AuditVerifyResponse, bool, bool)> {
+    ) -> Result<AuditVerifyResponse> {
         let keys = {
             let pqc = self.pqc_read()?;
             pqc.audit_verifying_keys()
@@ -8672,6 +8740,25 @@ impl InMemoryStore {
         let combined_chain_valid = checkpoint.chain_valid && verify.chain_valid;
         let combined_pqc_verified =
             combined_chain_valid && checkpoint.pqc_verified && verify.pqc_signatures_valid;
+        let combined_signed_entries = checkpoint
+            .signed_entries
+            .saturating_add(verify.signed_entries);
+        let combined_error = if !checkpoint.chain_valid {
+            checkpoint.error.or(verify.error)
+        } else if !verify.chain_valid {
+            verify.error.or(checkpoint.error)
+        } else {
+            checkpoint.error.or(verify.error)
+        };
+        let combined_checkpoint = AuditVerifyCheckpoint {
+            verified_len: new_verified_len,
+            last_entry_hash: new_last_hash,
+            chain_valid: combined_chain_valid,
+            pqc_verified: combined_pqc_verified,
+            signed_entries: combined_signed_entries,
+            error: combined_error,
+        };
+        let response = combined_checkpoint.to_verify_response();
 
         {
             let mut log = self.audit_write()?;
@@ -8680,16 +8767,11 @@ impl InMemoryStore {
                 && (log.checkpoint.verified_len > log.entries.len()
                     || log.checkpoint.verified_len < new_verified_len)
             {
-                log.checkpoint = AuditVerifyCheckpoint {
-                    verified_len: new_verified_len,
-                    last_entry_hash: new_last_hash,
-                    chain_valid: combined_chain_valid,
-                    pqc_verified: combined_pqc_verified,
-                };
+                log.checkpoint = combined_checkpoint;
             }
         }
 
-        Ok((verify, combined_chain_valid, combined_pqc_verified))
+        Ok(response)
     }
 
     fn read(&self) -> Result<RwLockReadGuard<'_, StoreInner>> {
@@ -22035,14 +22117,17 @@ impl MetadataStore for InMemoryStore {
                     let start = offset.min(total);
                     let end = start.saturating_add(limit).min(total);
                     let entries = match params.order {
-                        AuditSortOrder::Asc => log.entries[start..end].to_vec(),
+                        AuditSortOrder::Asc => log.entries[start..end]
+                            .iter()
+                            .map(|e| e.as_ref().clone())
+                            .collect(),
                         AuditSortOrder::Desc => {
                             let desc_start = total.saturating_sub(end);
                             let desc_end = total.saturating_sub(start);
                             log.entries[desc_start..desc_end]
                                 .iter()
                                 .rev()
-                                .cloned()
+                                .map(|e| e.as_ref().clone())
                                 .collect()
                         }
                     };
@@ -22058,7 +22143,7 @@ impl MetadataStore for InMemoryStore {
                                     && matches_audit_filters(entry, &params)
                                 {
                                     if total >= offset && entries.len() < limit {
-                                        entries.push(entry.clone());
+                                        entries.push(entry.as_ref().clone());
                                     }
                                     total = total.saturating_add(1);
                                 }
@@ -22070,7 +22155,7 @@ impl MetadataStore for InMemoryStore {
                                     && matches_audit_filters(entry, &params)
                                 {
                                     if total >= offset && entries.len() < limit {
-                                        entries.push(entry.clone());
+                                        entries.push(entry.as_ref().clone());
                                     }
                                     total = total.saturating_add(1);
                                 }
@@ -22099,7 +22184,7 @@ impl MetadataStore for InMemoryStore {
             (checkpoint.chain_valid, checkpoint.pqc_verified)
         } else {
             let permit = self.acquire_audit_verify_permit().await?;
-            let (_, combined_chain_valid, combined_pqc_verified) = self
+            let verify = self
                 .verify_audit_segment_and_update_checkpoint(
                     permit,
                     suffix,
@@ -22107,7 +22192,7 @@ impl MetadataStore for InMemoryStore {
                     captured_epoch,
                 )
                 .await?;
-            (combined_chain_valid, combined_pqc_verified)
+            (verify.chain_valid, verify.pqc_signatures_valid)
         };
 
         Ok(AuditListResponse {
@@ -22133,7 +22218,13 @@ impl MetadataStore for InMemoryStore {
             None => {
                 let total_matching = log.entries.len();
                 let take = cap.min(total_matching);
-                (log.entries[..take].to_vec(), total_matching)
+                (
+                    log.entries[..take]
+                        .iter()
+                        .map(|e| e.as_ref().clone())
+                        .collect(),
+                    total_matching,
+                )
             }
             Some(candidates) => {
                 let mut entries = Vec::with_capacity(cap.min(candidates.len()));
@@ -22144,7 +22235,7 @@ impl MetadataStore for InMemoryStore {
                     {
                         total_matching = total_matching.saturating_add(1);
                         if entries.len() < cap {
-                            entries.push(entry.clone());
+                            entries.push(entry.as_ref().clone());
                         }
                     }
                 }
@@ -22159,21 +22250,30 @@ impl MetadataStore for InMemoryStore {
     }
 
     async fn verify_audit_log(&self) -> Result<AuditVerifyResponse> {
-        let permit = self.acquire_audit_verify_permit().await?;
-        let (entries, captured_epoch) = {
+        let (checkpoint, captured_epoch, suffix) = {
             let log = self.audit_read()?;
-            (log.entries.clone(), log.mutation_epoch)
+            let full_total = log.entries.len();
+            let checkpoint = if log.checkpoint.verified_len <= full_total {
+                log.checkpoint.clone()
+            } else {
+                AuditVerifyCheckpoint::default()
+            };
+            let captured_epoch = log.mutation_epoch;
+            let suffix = if checkpoint.verified_len < full_total {
+                log.entries[checkpoint.verified_len..full_total].to_vec()
+            } else {
+                Vec::new()
+            };
+            (checkpoint, captured_epoch, suffix)
         };
-        let (verify, _, _) = self
-            .verify_audit_segment_and_update_checkpoint(
-                permit,
-                entries,
-                AuditVerifyCheckpoint::default(),
-                captured_epoch,
-            )
-            .await?;
 
-        Ok(verify)
+        if suffix.is_empty() {
+            return Ok(checkpoint.to_verify_response());
+        }
+
+        let permit = self.acquire_audit_verify_permit().await?;
+        self.verify_audit_segment_and_update_checkpoint(permit, suffix, checkpoint, captured_epoch)
+            .await
     }
 
     async fn render_duckdb_views(&self, sink_ref: &str) -> Result<String> {
@@ -23508,10 +23608,7 @@ impl MetadataStore for InMemoryStore {
             if let Some(reset_mut) = guard.password_resets.get_mut(&reset_id) {
                 reset_mut.redeemed_at = Some(now);
             }
-            let revoked = guard.revoke_user_tokens_locked(user_id, true);
-            let revoked_sessions = revoked
-                .revoked_sessions
-                .saturating_add(revoked.revoked_api_tokens);
+            let revoked_sessions = guard.revoke_all_user_tokens_count_locked(user_id);
 
             let response = ConfirmPasswordResetResponse {
                 reset: true,
@@ -23550,15 +23647,7 @@ impl MetadataStore for InMemoryStore {
                 let (_, actor_perms) =
                     guard.actor_effective_state(actor, Permission::UsersManage)?;
                 let (prev_active, prev_roles, prev_overrides, prev_perms, username) = {
-                    let existing = guard.users.get(&user_id).ok_or(ServerError::NotFound {
-                        resource: "user",
-                        id: user_id.to_string(),
-                    })?;
-                    let perms = guard.effective_permissions_for(
-                        &existing.roles,
-                        &existing.permission_overrides,
-                        None,
-                    );
+                    let (existing, perms) = guard.user_with_effective_permissions(user_id)?;
                     (
                         existing.active,
                         existing.roles.clone(),
@@ -23590,24 +23679,22 @@ impl MetadataStore for InMemoryStore {
                             escalated.join(", ")
                         )));
                     }
-                    require_permission_subset(
-                        &actor_perms,
-                        &next_perms,
-                        "privilege escalation blocked: cannot grant permissions you do not hold",
-                    )?;
                 } else {
-                    let delegable_perms = delegable_permissions_for(&actor_perms);
-                    require_permission_subset(
-                        &delegable_perms,
+                    StoreInner::authorize_user_target_dominance(
+                        actor,
+                        &actor_perms,
+                        user_id,
                         &prev_perms,
                         "target-dominance violation: cannot modify a user with permissions you do not hold",
                     )?;
-                    require_permission_subset(
-                        &delegable_perms,
-                        &next_perms,
-                        "privilege escalation blocked: cannot grant permissions you do not hold",
-                    )?;
                 }
+                StoreInner::authorize_user_target_dominance(
+                    actor,
+                    &actor_perms,
+                    user_id,
+                    &next_perms,
+                    "privilege escalation blocked: cannot grant permissions you do not hold",
+                )?;
 
                 // Guardrail 1: Self-lockout protection.
                 if user_id == actor.id() {
@@ -23698,10 +23785,7 @@ impl MetadataStore for InMemoryStore {
                 }
 
                 let revoked_sessions = if downgraded {
-                    let revoked = guard.revoke_user_tokens_locked(user_id, true);
-                    revoked
-                        .revoked_sessions
-                        .saturating_add(revoked.revoked_api_tokens)
+                    guard.revoke_all_user_tokens_count_locked(user_id)
                 } else {
                     0
                 };
@@ -23743,20 +23827,11 @@ impl MetadataStore for InMemoryStore {
         self.audited_write(|guard| {
                 let (_, actor_perms) =
                     guard.actor_effective_state(actor, Permission::UsersManage)?;
-                let target_prev_perms = {
-                    let user = guard.users.get(&user_id).ok_or(ServerError::NotFound {
-                        resource: "user",
-                        id: user_id.to_string(),
-                    })?;
-                    guard.effective_permissions_for(&user.roles, &user.permission_overrides, None)
-                };
-                let allowed_perms = if user_id == actor.id() {
-                    actor_perms.clone()
-                } else {
-                    delegable_permissions_for(&actor_perms)
-                };
-                require_permission_subset(
-                    &allowed_perms,
+                let target_prev_perms = guard.user_with_effective_permissions(user_id)?.1;
+                StoreInner::authorize_user_target_dominance(
+                    actor,
+                    &actor_perms,
+                    user_id,
                     &target_prev_perms,
                     "target-dominance violation: cannot reset password for a user with permissions you do not hold",
                 )?;
@@ -23769,10 +23844,7 @@ impl MetadataStore for InMemoryStore {
                     user.password_hash = secret_string(password_hash);
                     user.username.clone()
                 };
-                let revoked = guard.revoke_user_tokens_locked(user_id, true);
-                let revoked_count = revoked
-                    .revoked_sessions
-                    .saturating_add(revoked.revoked_api_tokens);
+                let revoked_count = guard.revoke_all_user_tokens_count_locked(user_id);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -23805,32 +23877,18 @@ impl MetadataStore for InMemoryStore {
                 let (_, actor_perms) =
                     guard.actor_effective_state(actor, Permission::UsersManage)?;
                 let (username, target_prev_perms) = {
-                    let user = guard.users.get(&user_id).ok_or(ServerError::NotFound {
-                        resource: "user",
-                        id: user_id.to_string(),
-                    })?;
-                    let perms = guard.effective_permissions_for(
-                        &user.roles,
-                        &user.permission_overrides,
-                        None,
-                    );
+                    let (user, perms) = guard.user_with_effective_permissions(user_id)?;
                     (user.username.clone(), perms)
                 };
-                let allowed_perms = if user_id == actor.id() {
-                    actor_perms.clone()
-                } else {
-                    delegable_permissions_for(&actor_perms)
-                };
-                require_permission_subset(
-                    &allowed_perms,
+                StoreInner::authorize_user_target_dominance(
+                    actor,
+                    &actor_perms,
+                    user_id,
                     &target_prev_perms,
                     "target-dominance violation: cannot revoke sessions for a user with permissions you do not hold",
                 )?;
                 let high_risk = target_prev_perms.iter().any(|p| p.is_high_risk());
-                let revoked = guard.revoke_user_tokens_locked(user_id, true);
-                let revoked_count = revoked
-                    .revoked_sessions
-                    .saturating_add(revoked.revoked_api_tokens);
+                let revoked_count = guard.revoke_all_user_tokens_count_locked(user_id);
                 let audit_event = AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
@@ -23979,17 +24037,13 @@ impl MetadataStore for InMemoryStore {
                 ));
             }
             let (existing_username, target_prev_perms) = {
-                let user = guard.users.get(&user_id).ok_or(ServerError::NotFound {
-                    resource: "user",
-                    id: user_id.to_string(),
-                })?;
-                let perms =
-                    guard.effective_permissions_for(&user.roles, &user.permission_overrides, None);
+                let (user, perms) = guard.user_with_effective_permissions(user_id)?;
                 (user.username.clone(), perms)
             };
-            let delegable_perms = delegable_permissions_for(&actor_perms);
-            require_permission_subset(
-                &delegable_perms,
+            StoreInner::authorize_user_target_dominance(
+                actor,
+                &actor_perms,
+                user_id,
                 &target_prev_perms,
                 "target-dominance violation: cannot delete a user with permissions you do not hold",
             )?;
@@ -24002,10 +24056,7 @@ impl MetadataStore for InMemoryStore {
                 ));
             }
 
-            let revoked_tokens = guard.revoke_user_tokens_locked(user_id, true);
-            let revoked = revoked_tokens
-                .revoked_sessions
-                .saturating_add(revoked_tokens.revoked_api_tokens);
+            let revoked = guard.revoke_all_user_tokens_count_locked(user_id);
             guard.remove_user_personal_tokens_locked(user_id);
             guard.remove_user(user_id);
             let audit_event = AuditEvent {
@@ -24119,20 +24170,19 @@ impl MetadataStore for InMemoryStore {
         req: UpdateRoleRequest,
     ) -> Result<RoleRecord> {
         self.audited_write(|guard| {
-                let (actor_roles, actor_perms) =
-                    guard.actor_effective_state(actor, Permission::RolesManage)?;
-                let (role_name, prev_perms) = {
-                    let role = guard.roles.get(&role_id).ok_or(ServerError::NotFound {
-                        resource: "role",
-                        id: role_id.to_string(),
-                    })?;
-                    (role.name.clone(), role.permissions.clone())
+                let (actor_roles, actor_perms, role_name, prev_perms) = {
+                    let (actor_roles, actor_perms, role) = guard.authorize_role_target_dominance(
+                        actor,
+                        role_id,
+                        "target-dominance violation: cannot modify a role with permissions you do not hold",
+                    )?;
+                    (
+                        actor_roles,
+                        actor_perms,
+                        role.name.clone(),
+                        role.permissions.clone(),
+                    )
                 };
-                require_permission_subset(
-                    &actor_perms,
-                    &prev_perms,
-                    "target-dominance violation: cannot modify a role with permissions you do not hold",
-                )?;
 
                 if let Some(ref dn) = req.display_name
                     && dn.trim().is_empty()
@@ -24206,12 +24256,8 @@ impl MetadataStore for InMemoryStore {
                             .map(|ids| ids.iter().copied().collect())
                             .unwrap_or_default();
                         for uid in affected_users {
-                            let revoked = guard.revoke_user_tokens_locked(uid, true);
-                            revoked_sessions_total = revoked_sessions_total.saturating_add(
-                                revoked
-                                    .revoked_sessions
-                                    .saturating_add(revoked.revoked_api_tokens),
-                            );
+                            revoked_sessions_total = revoked_sessions_total
+                                .saturating_add(guard.revoke_all_user_tokens_count_locked(uid));
                         }
                     }
                 }
@@ -24254,20 +24300,14 @@ impl MetadataStore for InMemoryStore {
 
     async fn delete_role(&self, actor: &AuthUser, role_id: Uuid) -> Result<DeleteRoleResponse> {
         self.audited_write(|guard| {
-                let (_, actor_perms) =
-                    guard.actor_effective_state(actor, Permission::RolesManage)?;
-                let (role_name, built_in, prev_perms) = {
-                    let role = guard.roles.get(&role_id).ok_or(ServerError::NotFound {
-                        resource: "role",
-                        id: role_id.to_string(),
-                    })?;
-                    (role.name.clone(), role.built_in, role.permissions.clone())
+                let (role_name, built_in) = {
+                    let (_, _, role) = guard.authorize_role_target_dominance(
+                        actor,
+                        role_id,
+                        "target-dominance violation: cannot delete a role with permissions you do not hold",
+                    )?;
+                    (role.name.clone(), role.built_in)
                 };
-                require_permission_subset(
-                    &actor_perms,
-                    &prev_perms,
-                    "target-dominance violation: cannot delete a role with permissions you do not hold",
-                )?;
 
                 if built_in {
                     return Err(ServerError::Conflict(format!(
@@ -26860,6 +26900,106 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repeated_verify_audit_log_reuses_checkpoint_without_rerunning_pqc() {
+        let store = InMemoryStore::with_audit_verify_limits_for_test(1, Duration::ZERO);
+        let steward = mk_user(&store, "steward.verify_reuse", vec![Role::DataSteward]).await;
+
+        for idx in 0..6 {
+            store
+                .upsert_doc(
+                    &steward,
+                    UpsertDocRequest {
+                        object_kind: DocObjectKind::Table,
+                        object_ref: format!("dbo.verify_reuse_{idx}"),
+                        description: format!("Verify reuse {idx}"),
+                        owner: None,
+                        tags: vec![],
+                    },
+                )
+                .await
+                .expect("upsert doc");
+        }
+
+        let first = store.verify_audit_log().await.expect("first verify");
+        assert!(first.chain_valid);
+        assert!(first.pqc_signatures_valid);
+        assert_eq!(first.entries_checked, 6);
+        assert_eq!(first.signed_entries, 6);
+        assert!(first.error.is_none());
+
+        // Saturate the semaphore AND install a blocking gate: if repeated `verify_audit_log`
+        // attempted to acquire a permit or re-run blocking ML-DSA-65 verification, it would
+        // either fail with 429 or block on the gate.
+        let held_permit = store
+            .audit_verify_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("saturate semaphore");
+        let never_entered = Arc::new(std::sync::Barrier::new(2));
+        let never_released = Arc::new(std::sync::Barrier::new(2));
+        store.set_audit_verify_blocking_gate_for_test(Some((never_entered, never_released)));
+
+        let warm = store.verify_audit_log().await.expect("warm verify");
+        assert!(warm.chain_valid);
+        assert!(warm.pqc_signatures_valid);
+        assert_eq!(warm.entries_checked, 6);
+        assert_eq!(warm.signed_entries, 6);
+        assert_eq!(warm.algorithm, first.algorithm);
+        assert!(warm.error.is_none());
+
+        store.set_audit_verify_blocking_gate_for_test(None);
+        drop(held_permit);
+
+        // Appending new entries advances the checkpoint and preserves cumulative counts.
+        for idx in 6..9 {
+            store
+                .upsert_doc(
+                    &steward,
+                    UpsertDocRequest {
+                        object_kind: DocObjectKind::Table,
+                        object_ref: format!("dbo.verify_reuse_{idx}"),
+                        description: format!("Verify reuse {idx}"),
+                        owner: None,
+                        tags: vec![],
+                    },
+                )
+                .await
+                .expect("upsert doc");
+        }
+        let incremental = store.verify_audit_log().await.expect("incremental verify");
+        assert!(incremental.chain_valid);
+        assert!(incremental.pqc_signatures_valid);
+        assert_eq!(incremental.entries_checked, 9);
+        assert_eq!(incremental.signed_entries, 9);
+        assert!(incremental.error.is_none());
+
+        // Tampering resets the checkpoint and forces full re-verification from genesis.
+        store.tamper_audit_for_test(0, "tampered.verify_reuse");
+        let after_tamper = store.verify_audit_log().await.expect("after tamper");
+        assert!(!after_tamper.chain_valid);
+        assert!(!after_tamper.pqc_signatures_valid);
+        assert_eq!(after_tamper.entries_checked, 9);
+        assert_eq!(after_tamper.signed_entries, 9);
+        assert!(
+            after_tamper
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("sequence 1")),
+            "expected sequence 1 integrity error, got {:?}",
+            after_tamper.error
+        );
+
+        // Warm call after tamper returns the same cached error and full counts.
+        let warm_after_tamper = store.verify_audit_log().await.expect("warm after tamper");
+        assert!(!warm_after_tamper.chain_valid);
+        assert!(!warm_after_tamper.pqc_signatures_valid);
+        assert_eq!(warm_after_tamper.entries_checked, 9);
+        assert_eq!(warm_after_tamper.signed_entries, 9);
+        assert_eq!(warm_after_tamper.error, after_tamper.error);
+    }
+
+    #[tokio::test]
     async fn list_audit_pagination_clamping_and_incremental_checkpoint() {
         let store = InMemoryStore::new();
         let steward = mk_user(&store, "steward.page", vec![Role::DataSteward]).await;
@@ -27460,7 +27600,13 @@ mod tests {
             }
         }
 
-        let all_entries: Vec<AuditEntry> = store.audit_read().expect("audit read").entries.clone();
+        let all_entries: Vec<AuditEntry> = store
+            .audit_read()
+            .expect("audit read")
+            .entries
+            .iter()
+            .map(|e| e.as_ref().clone())
+            .collect();
 
         let filter_cases: Vec<AuditListParams> = vec![
             // Unfiltered
@@ -27916,6 +28062,77 @@ mod tests {
         assert!(
             matches!(err, ServerError::Unauthorized(_)),
             "expected Unauthorized, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn update_user_validates_roles_before_target_dominance_check() {
+        let store = InMemoryStore::new();
+        let admin = mk_user(&store, "order.admin", vec![Role::Admin]).await;
+        store
+            .create_role(
+                &admin,
+                CreateRoleRequest {
+                    name: "narrow_user_mgr".to_owned(),
+                    display_name: "Narrow User Manager".to_owned(),
+                    description: "Holds only users:manage".to_owned(),
+                    permissions: vec![Permission::UsersManage],
+                },
+            )
+            .await
+            .expect("create narrow_user_mgr role");
+
+        let narrow_user = mk_user(&store, "narrow.mgr", vec![Role::Viewer]).await;
+        let narrow_user_profile = store
+            .update_user(
+                &admin,
+                narrow_user.id(),
+                UpdateUserRequest {
+                    display_name: None,
+                    email: None,
+                    active: None,
+                    roles: Some(vec!["narrow_user_mgr".to_owned()]),
+                    permission_overrides: None,
+                },
+            )
+            .await
+            .expect("assign narrow_user_mgr role");
+        let narrow_actor = AuthUser::interactive(narrow_user_profile);
+
+        // narrow_actor does not dominate `admin`, but invalid role names must still fail with
+        // Validation before target-dominance returns Forbidden.
+        let err = store
+            .update_user(
+                &narrow_actor,
+                admin.id(),
+                UpdateUserRequest {
+                    display_name: None,
+                    email: None,
+                    active: None,
+                    roles: Some(vec!["nonexistent_role".to_owned()]),
+                    permission_overrides: None,
+                },
+            )
+            .await
+            .expect_err("invalid role must be rejected before target-dominance check");
+        assert!(
+            matches!(err, ServerError::Validation(_)),
+            "expected Validation before dominance check, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_user_returns_self_delete_conflict_before_lookup_or_dominance() {
+        let store = InMemoryStore::new();
+        let admin = mk_user(&store, "selfdelete.admin", vec![Role::Admin]).await;
+
+        let err = store
+            .delete_user(&admin, admin.id())
+            .await
+            .expect_err("self-delete must be rejected with Conflict");
+        assert!(
+            matches!(err, ServerError::Conflict(ref msg) if msg.contains("cannot delete your own account")),
+            "expected self-delete Conflict, got {err:?}"
         );
     }
 

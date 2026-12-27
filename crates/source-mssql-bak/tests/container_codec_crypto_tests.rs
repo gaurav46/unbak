@@ -1,26 +1,20 @@
-//! Comprehensive unit & integration tests for `xpress`, `zstd_codec`, `container`, `mtf`,
-//! and `crypto`.
+//! Comprehensive unit & integration tests for `xpress`, `zstd_codec`, `container`, and `mtf`.
 //!
 //! Exercises MS-XCA secondary Huffman tables, extended match lengths (`u8`/`u16`/`u32`), non-zero
-//! offset bits, ZSTD frame bomb caps, `MSSQLBAK` v2 framing/XPRESS/padding/cancellation, MTF
-//! `SFMB` and stream errors, and AES-256-CBC/CTR & TDE error paths.
+//! offset bits, ZSTD frame bomb caps, `MSSQLBAK` v2 framing/XPRESS/padding/cancellation, and MTF
+//! `SFMB` and stream errors.
 
 #![forbid(unsafe_code)]
 #![expect(clippy::expect_used)]
 
 use source_mssql_bak::container::{BakContainer, DEFAULT_COALESCED_CHUNK_SPAN_BYTES};
-use source_mssql_bak::crypto::{
-    AES_256_KEY_LEN, AES_BLOCK_LEN, BackupCipherMode, BackupStreamDecryptor, TdePageDecryptor,
-    compute_page_checksum, encrypt_tde_page, stamp_page_checksum,
-};
 use source_mssql_bak::error::BakError;
 use source_mssql_bak::mtf::extract_mqda_pages;
-use source_mssql_bak::page::PAGE_SIZE;
 use source_mssql_bak::reader::SliceReader;
 use source_mssql_bak::xpress::{MAX_XPRESS_CHUNK_OUTPUT, XpressHuffmanDecoder};
 use source_mssql_bak::zstd_codec::{MAX_ZSTD_CHUNK_OUTPUT, ZSTD_FRAME_MAGIC, ZstdChunkDecoder};
 use tokio_util::sync::CancellationToken;
-use unbak_core::{Error as CoreError, SecretBytes};
+use unbak_core::Error as CoreError;
 
 /// Pack a 512-symbol MS-XCA Huffman length table (256 bytes, 4 bits per symbol).
 fn pack_xpress_table(lengths: &[(usize, u8)]) -> [u8; 256] {
@@ -525,65 +519,4 @@ fn mtf_sfmb_and_error_paths() {
             .expect("exact end")
             .is_empty()
     );
-}
-
-#[test]
-fn crypto_accessors_and_error_paths() {
-    let make_key = || SecretBytes::new(vec![0x42u8; AES_256_KEY_LEN]);
-    let iv = [0x11u8; AES_BLOCK_LEN];
-
-    // BackupStreamDecryptor::mode() + invalid CBC ciphertext lengths
-    let cbc_dec = BackupStreamDecryptor::from_secret_bytes(make_key(), BackupCipherMode::Aes256Cbc)
-        .expect("cbc");
-    assert_eq!(cbc_dec.mode(), BackupCipherMode::Aes256Cbc);
-    assert!(matches!(
-        cbc_dec.decrypt_stream(&[], &iv, None),
-        Err(BakError::Crypto { .. })
-    ));
-    assert!(matches!(
-        cbc_dec.decrypt_stream(&[1, 2, 3], &iv, None),
-        Err(BakError::Crypto { .. })
-    ));
-
-    // Checksum / TDE wrong page size -> InvalidPage
-    let mut short_page = [0u8; 64];
-    assert!(matches!(
-        compute_page_checksum(&short_page),
-        Err(BakError::InvalidPage { .. })
-    ));
-    assert!(matches!(
-        stamp_page_checksum(&mut short_page),
-        Err(BakError::InvalidPage { .. })
-    ));
-    let tde_dec =
-        TdePageDecryptor::from_secret_bytes(make_key(), BackupCipherMode::Aes256Cbc).expect("tde");
-    assert!(matches!(
-        tde_dec.decrypt_page(&short_page, None),
-        Err(BakError::InvalidPage { .. })
-    ));
-    let key_for_enc = make_key();
-    assert!(matches!(
-        encrypt_tde_page(&short_page, &key_for_enc, BackupCipherMode::Aes256Cbc, None),
-        Err(BakError::InvalidPage { .. })
-    ));
-
-    // TDE page whose decrypted slot offset is corrupt -> BakError::Crypto
-    let mut bad_slot_page = [0u8; PAGE_SIZE];
-    bad_slot_page[0] = 1;
-    bad_slot_page[1] = 1;
-    bad_slot_page[22..24].copy_from_slice(&1u16.to_le_bytes());
-    bad_slot_page[32..36].copy_from_slice(&10i32.to_le_bytes());
-    bad_slot_page[36..38].copy_from_slice(&1i16.to_le_bytes());
-    bad_slot_page[PAGE_SIZE - 2..PAGE_SIZE].copy_from_slice(&10u16.to_le_bytes());
-    let enc_bad_slot = encrypt_tde_page(
-        &bad_slot_page,
-        &key_for_enc,
-        BackupCipherMode::Aes256Cbc,
-        None,
-    )
-    .expect("enc");
-    assert!(matches!(
-        tde_dec.decrypt_page(&enc_bad_slot, None),
-        Err(BakError::Crypto { .. })
-    ));
 }

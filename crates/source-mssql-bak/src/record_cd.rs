@@ -13,8 +13,8 @@ use crate::error::{BakError, BakResult};
 use crate::record::VarColumnSlice;
 use crate::values::{
     decode_cp1252_into_scratch, decode_date, decode_datetime_us, decode_datetime2_ns,
-    decode_datetime2_us, decode_smalldatetime_us, decode_time_ns, decode_uniqueidentifier,
-    decode_utf16le_into,
+    decode_datetime2_us, decode_signed_decimal_bytes, decode_smalldatetime_us, decode_time_ns,
+    decode_uniqueidentifier, decode_utf16le_into,
 };
 
 /// Mask selecting the 3-bit CD record format tag in header byte 0.
@@ -924,29 +924,7 @@ pub fn decode_cd_decimal(raw: &[u8], column: &str, sql_type: &str) -> BakResult<
             "CD decimal byte length must be 0 or in 2..=17",
         ));
     }
-    let sign = raw[0];
-    if sign != 0 && sign != 1 {
-        return Err(cd_val_err(
-            column,
-            sql_type,
-            "CD decimal sign byte must be 0 (negative) or 1 (positive)",
-        ));
-    }
-    let mut mag_bytes = [0u8; 16];
-    let mag_slice = raw
-        .get(1..)
-        .ok_or_else(|| cd_val_err(column, sql_type, "missing CD decimal magnitude"))?;
-    mag_bytes[..mag_slice.len()].copy_from_slice(mag_slice);
-    let mag = u128::from_le_bytes(mag_bytes);
-    let signed = i128::try_from(mag)
-        .map_err(|_| cd_val_err(column, sql_type, "CD decimal magnitude overflows i128"))?;
-    if sign == 1 {
-        Ok(signed)
-    } else {
-        signed
-            .checked_neg()
-            .ok_or_else(|| cd_val_err(column, sql_type, "CD decimal negation overflow"))
-    }
+    decode_signed_decimal_bytes(raw, column, sql_type)
 }
 
 const ASCII_SPACES_64: &str = "                                                                ";
