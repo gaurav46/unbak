@@ -892,16 +892,6 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
     }
   }, [announce, revokedRevealNotice]);
 
-  // Warn before closing or reloading the browser tab while an uncopied token secret is visible.
-  useEffect(() => {
-    if (!hasUncopiedToken) return;
-    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-    };
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [hasUncopiedToken]);
-
   function clearRevealedToken() {
     resetCopyFeedback();
     setRevealedToken(null);

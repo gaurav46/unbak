@@ -815,6 +815,12 @@ describe('EditSecretDialog', () => {
     expect(within(dialog).queryByText(/transient-secret-before-removal/)).not.toBeInTheDocument();
     expect(within(dialog).getByRole('button', { name: /save changes/i })).toBeDisabled();
 
+    // ModalDialog automatically recovers focus inside the open dialog instead of dropping to document.body.
+    await waitFor(() => {
+      expect(document.activeElement).not.toBe(document.body);
+      expect(dialog.contains(document.activeElement)).toBe(true);
+    });
+
     await user.click(within(dialog).getByRole('button', { name: /^close$/i }));
     expect(onClose).toHaveBeenCalledTimes(1);
   });

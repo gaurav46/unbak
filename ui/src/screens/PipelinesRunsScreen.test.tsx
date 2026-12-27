@@ -10312,6 +10312,336 @@ describe('PipelinesRunsScreen', () => {
     }
   });
 
+  it('gates ClearDestinationModal selective submit on policy table load for retry-clear flows and reveals stale-table warnings once loaded', async () => {
+    const user = userEvent.setup();
+    const staleClearRunId = '00000000-0000-4000-8040-000000009931';
+    let resolvePolicyExport: () => void = () => {};
+    let clearCalls = 0;
+    let capturedClearBody: Record<string, unknown> | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/policies/${POLICY_CLINICAL}/export`, async () => {
+        await new Promise<void>((resolve) => {
+          resolvePolicyExport = resolve;
+        });
+        return undefined;
+      }),
+      http.get(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/sync-summary`, () =>
+        HttpResponse.json({
+          pipeline_id: PIPELINE_CLINICAL,
+          limit: 8,
+          runs: [],
+          tables: [
+            {
+              table_schema: 'dbo',
+              table_name: 'Patients',
+              latest_status: 'committed',
+              last_committed_at: '2026-12-20T10:00:30Z',
+              latest_run_id: '00000000-0000-4000-8040-000000000001',
+              rows_out: 1000,
+              bytes_written: 65536,
+              error_kind: null,
+            },
+            {
+              table_schema: 'dbo',
+              table_name: 'RemovedTable',
+              latest_status: 'committed',
+              last_committed_at: '2026-12-20T10:00:30Z',
+              latest_run_id: '00000000-0000-4000-8040-000000000001',
+              rows_out: 250,
+              bytes_written: 16384,
+              error_kind: null,
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/runs/${staleClearRunId}`, () =>
+        HttpResponse.json({
+          id: staleClearRunId,
+          pipeline_id: PIPELINE_CLINICAL,
+          pipeline_name: 'clinical-lowerenv-to-clickhouse',
+          policy_version_id: '00000000-0000-4000-8009-000000000002',
+          snapshot_id: null,
+          status: 'failed',
+          read_mode: 'selective',
+          partitions_total: 2,
+          partitions_completed: 0,
+          data_committed: false,
+          post_job_results: [],
+          destination_targets: [],
+          selected_tables: ['dbo.Patients', 'dbo.RemovedTable'],
+          policy_tables_total: 3,
+          clear_only: true,
+          partitions: [],
+          rows_in: 0,
+          rows_out: 0,
+          bytes_written: 0,
+          key_versions: {},
+          triggered_by: '00000000-0000-4000-8001-000000000005',
+          started_at: '2026-12-20T12:00:00Z',
+          finished_at: '2026-12-20T12:00:12Z',
+          commit_id: null,
+          stage_id: null,
+        }),
+      ),
+      http.post(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/clear`, async ({ request }) => {
+        clearCalls += 1;
+        capturedClearBody = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8040-000000009932',
+            pipeline_id: PIPELINE_CLINICAL,
+            pipeline_name: 'clinical-lowerenv-to-clickhouse',
+            policy_version_id: '00000000-0000-4000-8009-000000000002',
+            snapshot_id: null,
+            status: 'planned',
+            read_mode: 'selective',
+            partitions_total: 1,
+            partitions_completed: 0,
+            data_committed: false,
+            post_job_results: [],
+            destination_targets: [],
+            selected_tables: ['dbo.Patients'],
+            policy_tables_total: 2,
+            clear_only: true,
+            partitions: [],
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            key_versions: {},
+            triggered_by: '00000000-0000-4000-8001-000000000005',
+            started_at: '2026-12-20T12:05:00Z',
+            finished_at: null,
+            commit_id: null,
+            stage_id: null,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    try {
+      window.history.replaceState(null, '', `/pipelines?runId=${staleClearRunId}`);
+      const view = renderAppAs('riley.operator');
+      const retryBtn = await screen.findByTestId('run-detail-retry-clear-btn');
+      await user.click(retryBtn);
+
+      const dialog = await screen.findByRole('dialog', { name: /clear destination/i });
+      const tableList = within(dialog).getByTestId('clear-destination-table-list');
+      expect(tableList).toHaveTextContent(/requested tables:\s*dbo\.Patients, dbo\.RemovedTable/i);
+      expect(within(tableList).getByText(/loading policy tables…/i)).toBeInTheDocument();
+      expect(within(tableList).queryAllByRole('checkbox')).toHaveLength(0);
+      expect(within(dialog).getByTestId('clear-destination-status-note')).toHaveTextContent(
+        /waiting for policy tables/i,
+      );
+      expect(within(dialog).getByRole('note')).not.toHaveTextContent(/estimated impact/i);
+
+      // Confirming while policy tables are still loading keeps submit disabled and prevents onSubmit.
+      await user.click(within(dialog).getByTestId('clear-destination-confirm-checkbox'));
+      const submitBtn = within(dialog).getByTestId('clear-destination-submit');
+      expect(submitBtn).toBeDisabled();
+      await user.click(submitBtn);
+      expect(clearCalls).toBe(0);
+
+      // Switching explicitly to All policy tables enables immediate submission.
+      await user.click(within(dialog).getByRole('radio', { name: /all policy tables/i }));
+      expect(submitBtn).toBeEnabled();
+      expect(within(dialog).getByTestId('clear-destination-status-note')).toHaveTextContent('');
+
+      // Switching back to Selected tables re-engages the loading gate.
+      await user.click(within(dialog).getByRole('radio', { name: /selected tables/i }));
+      expect(submitBtn).toBeDisabled();
+      expect(within(dialog).getByTestId('clear-destination-status-note')).toHaveTextContent(
+        /waiting for policy tables/i,
+      );
+
+      // Resolve policy export and verify stale-table warning + validated checklist.
+      resolvePolicyExport();
+      const missingWarning = await within(dialog).findByTestId(
+        'clear-destination-missing-tables-warning',
+      );
+      expect(missingWarning).toHaveTextContent(/dbo\.RemovedTable/i);
+      const resolvedTableList = within(dialog).getByTestId('clear-destination-table-list');
+      expect(
+        within(resolvedTableList).queryByText(/loading policy tables…/i),
+      ).not.toBeInTheDocument();
+      expect(within(dialog).getByTestId('clear-destination-status-note')).toHaveTextContent('');
+
+      const patientsCheckbox = within(resolvedTableList).getByRole('checkbox', {
+        name: /dbo\.Patients/i,
+      });
+      expect(patientsCheckbox).toBeChecked();
+      expect(
+        within(resolvedTableList).queryByRole('checkbox', { name: /dbo\.RemovedTable/i }),
+      ).not.toBeInTheDocument();
+      expect(within(dialog).getByRole('note')).toHaveTextContent(
+        /estimated impact:\s*1,000 rows across 1 selected table\./i,
+      );
+      expect(submitBtn).toBeEnabled();
+
+      await user.click(submitBtn);
+      await waitFor(() =>
+        expect(
+          screen.queryByRole('dialog', { name: /clear destination/i }),
+        ).not.toBeInTheDocument(),
+      );
+      expect(clearCalls).toBe(1);
+      expect(capturedClearBody).toEqual({ selected_tables: ['dbo.Patients'] });
+      view.unmount();
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
+  });
+
+  it('gates ClearDestinationModal selective submit on policy table load and handles load errors for per-table sync-status clears', async () => {
+    const user = userEvent.setup();
+    let resolveFirstPolicyExport: () => void = () => {};
+    let holdFirstRequest = true;
+    let failPolicyExport = true;
+    let capturedClearBody: Record<string, unknown> | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/policies/${POLICY_CLINICAL}/export`, async () => {
+        if (holdFirstRequest) {
+          holdFirstRequest = false;
+          await new Promise<void>((resolve) => {
+            resolveFirstPolicyExport = resolve;
+          });
+        }
+        if (failPolicyExport) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'policy export timed out' } },
+            { status: 500 },
+          );
+        }
+        return undefined;
+      }),
+      http.get(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/sync-summary`, () =>
+        HttpResponse.json({
+          pipeline_id: PIPELINE_CLINICAL,
+          limit: 8,
+          runs: [
+            {
+              run_id: '00000000-0000-4000-8040-000000000001',
+              status: 'committed',
+              started_at: '2026-12-20T10:00:00Z',
+              finished_at: '2026-12-20T10:00:30Z',
+              duration_secs: 30,
+              rows_in: 1000,
+              rows_out: 1000,
+              bytes_written: 65536,
+              tables_total: 2,
+              tables_synced: 2,
+              tables_failed: 0,
+            },
+          ],
+          tables: [
+            {
+              table_schema: 'dbo',
+              table_name: 'Patients',
+              latest_status: 'committed',
+              last_committed_at: '2026-12-20T10:00:30Z',
+              latest_run_id: '00000000-0000-4000-8040-000000000001',
+              rows_out: 1000,
+              bytes_written: 65536,
+              error_kind: null,
+            },
+          ],
+        }),
+      ),
+      http.post(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/clear`, async ({ request }) => {
+        capturedClearBody = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8040-000000009933',
+            pipeline_id: PIPELINE_CLINICAL,
+            pipeline_name: 'clinical-lowerenv-to-clickhouse',
+            policy_version_id: '00000000-0000-4000-8009-000000000002',
+            snapshot_id: null,
+            status: 'planned',
+            read_mode: 'selective',
+            partitions_total: 1,
+            partitions_completed: 0,
+            data_committed: false,
+            post_job_results: [],
+            destination_targets: [],
+            selected_tables: ['dbo.Patients'],
+            policy_tables_total: 2,
+            clear_only: true,
+            partitions: [],
+            rows_in: 0,
+            rows_out: 0,
+            bytes_written: 0,
+            key_versions: {},
+            triggered_by: '00000000-0000-4000-8001-000000000005',
+            started_at: '2026-12-20T12:06:00Z',
+            finished_at: null,
+            commit_id: null,
+            stage_id: null,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    const statusToggle = screen.getByRole('button', {
+      name: /status & history for clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(statusToggle);
+    const tableClearBtn = await screen.findByTestId('clear-table-btn-dbo.Patients');
+    await user.click(tableClearBtn);
+
+    const dialog = await screen.findByRole('dialog', { name: /clear destination/i });
+    const tableList = within(dialog).getByTestId('clear-destination-table-list');
+    expect(tableList).toHaveTextContent(/requested table:\s*dbo\.Patients/i);
+    expect(within(tableList).getByText(/loading policy tables…/i)).toBeInTheDocument();
+    expect(within(tableList).queryAllByRole('checkbox')).toHaveLength(0);
+    expect(within(dialog).getByTestId('clear-destination-status-note')).toHaveTextContent(
+      /waiting for policy tables/i,
+    );
+
+    await user.click(within(dialog).getByTestId('clear-destination-confirm-checkbox'));
+    const submitBtn = within(dialog).getByTestId('clear-destination-submit');
+    expect(submitBtn).toBeDisabled();
+
+    // Policy export fails -> keep selective submit disabled, show QueryErrorBanner, allow switching to All policy tables.
+    resolveFirstPolicyExport();
+    const policyErrorBanner = await within(dialog).findByTestId('clear-destination-policy-error');
+    expect(policyErrorBanner).toHaveTextContent(/policy export timed out/i);
+    expect(within(dialog).getByText(/requested table:/i)).toBeInTheDocument();
+    expect(submitBtn).toBeDisabled();
+    expect(within(dialog).getByTestId('clear-destination-status-note')).toHaveTextContent(
+      /waiting for policy tables/i,
+    );
+
+    await user.click(within(dialog).getByRole('radio', { name: /all policy tables/i }));
+    expect(submitBtn).toBeEnabled();
+    expect(within(dialog).getByTestId('clear-destination-status-note')).toHaveTextContent('');
+
+    await user.click(within(dialog).getByRole('radio', { name: /selected tables/i }));
+    expect(submitBtn).toBeDisabled();
+
+    // Retry succeeds -> interactive checklist loads with dbo.Patients checked and submit enabled.
+    failPolicyExport = false;
+    const activePolicyErrorBanner = within(dialog).getByTestId('clear-destination-policy-error');
+    await user.click(within(activePolicyErrorBanner).getByRole('button', { name: /retry/i }));
+    const resolvedTableList = await within(dialog).findByTestId('clear-destination-table-list');
+    const patientsCheckbox = await within(resolvedTableList).findByRole('checkbox', {
+      name: /dbo\.Patients/i,
+    });
+    expect(patientsCheckbox).toBeChecked();
+    expect(submitBtn).toBeEnabled();
+
+    await user.click(submitBtn);
+    await waitFor(() =>
+      expect(screen.queryByRole('dialog', { name: /clear destination/i })).not.toBeInTheDocument(),
+    );
+    expect(capturedClearBody).toEqual({ selected_tables: ['dbo.Patients'] });
+  });
+
   it('displays schemaless table row counts and aggregate estimated impact in ClearDestinationModal', async () => {
     const user = userEvent.setup();
     const schemalessClearRunId = '00000000-0000-4000-8040-000000009940';

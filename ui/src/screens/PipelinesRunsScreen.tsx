@@ -28,6 +28,7 @@ import {
   Info,
   KeyRound,
   LinkHorizontal,
+  LoaderCircle,
   Pause,
   Pencil,
   Play,
@@ -2770,11 +2771,11 @@ function ClearDestinationModal({
   }, [syncSummaryQuery.data?.tables]);
 
   const effectiveSelectedTables = useMemo(() => {
+    if (policyTableNames.length === 0) {
+      return new Set<string>();
+    }
     if (selectedTablesOverride === null) {
       return new Set(policyTableNames);
-    }
-    if (policyTableNames.length === 0) {
-      return new Set(selectedTablesOverride);
     }
     const allowed = new Set(policyTableNames);
     const next = new Set<string>();
@@ -2812,27 +2813,16 @@ function ClearDestinationModal({
   const totalTableCount = policyTableNames.length;
   const selectedCount = effectiveSelectedTables.size;
   const hasPolicyErrorWithoutTables = Boolean(policyBannerError) && policyTableNames.length === 0;
-  const displayTables =
-    policyTableNames.length > 0
-      ? policyTableNames
-      : initialSelectedTables
-        ? [...initialSelectedTables]
-        : [];
-  const noTablesSelected =
-    scope === 'selected' &&
-    !hasPolicyErrorWithoutTables &&
-    !policyVersionQuery.isLoading &&
-    selectedCount === 0;
-  const submitDisabled =
-    !confirmed ||
-    noTablesSelected ||
-    (scope === 'selected' &&
-      ((policyVersionQuery.isError && policyTableNames.length === 0) ||
-        (policyVersionQuery.isLoading && !initialSelectedTables?.length)));
+  const isLoadingPolicyTables = policyVersionQuery.isLoading && policyTableNames.length === 0;
+  const isAwaitingPolicyTables =
+    scope === 'selected' && (isLoadingPolicyTables || hasPolicyErrorWithoutTables);
+  const displayTables = policyTableNames;
+  const noTablesSelected = scope === 'selected' && !isAwaitingPolicyTables && selectedCount === 0;
+  const submitDisabled = !confirmed || noTablesSelected || isAwaitingPolicyTables;
 
   const impactTargetTables =
     scope === 'selected'
-      ? hasPolicyErrorWithoutTables
+      ? isAwaitingPolicyTables
         ? []
         : Array.from(effectiveSelectedTables)
       : policyTableNames;
@@ -2873,11 +2863,7 @@ function ClearDestinationModal({
 
     const body: ClearPipelineRequest = {};
     if (scope === 'selected') {
-      const ordered =
-        policyTableNames.length > 0
-          ? policyTableNames.filter((name) => effectiveSelectedTables.has(name))
-          : [...effectiveSelectedTables];
-      body.selected_tables = ordered;
+      body.selected_tables = policyTableNames.filter((name) => effectiveSelectedTables.has(name));
     }
 
     onSubmit(pipeline, body, setSubmitError);
@@ -2983,7 +2969,15 @@ function ClearDestinationModal({
 
             {scope === 'selected' &&
               (hasPolicyErrorWithoutTables ? (
-                <div className="ml-6">
+                <div className="ml-6 space-y-2">
+                  {initialRequestedTables.length > 0 && (
+                    <p className="text-[11px] text-slate-600">
+                      Requested {initialRequestedTables.length === 1 ? 'table' : 'tables'}:{' '}
+                      <span className="font-mono font-medium text-slate-900">
+                        {initialRequestedTables.join(', ')}
+                      </span>
+                    </p>
+                  )}
                   <QueryErrorBanner
                     tone="warning"
                     compact
@@ -3003,8 +2997,24 @@ function ClearDestinationModal({
                   data-testid="clear-destination-table-list"
                   className="ml-6 rounded-xl border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/70 max-h-48 overflow-y-auto"
                 >
-                  {policyVersionQuery.isLoading && displayTables.length === 0 ? (
-                    <p className="px-3 py-2.5 text-xs text-slate-500">Loading policy tables…</p>
+                  {isLoadingPolicyTables ? (
+                    <div className="px-3 py-2.5 space-y-1.5">
+                      {initialRequestedTables.length > 0 && (
+                        <p className="text-[11px] text-slate-600">
+                          Requested {initialRequestedTables.length === 1 ? 'table' : 'tables'}:{' '}
+                          <span className="font-mono font-medium text-slate-900">
+                            {initialRequestedTables.join(', ')}
+                          </span>
+                        </p>
+                      )}
+                      <p className="flex items-center gap-1.5 text-xs text-slate-500">
+                        <LoaderCircle
+                          className="h-3.5 w-3.5 shrink-0 animate-spin text-slate-500"
+                          aria-hidden="true"
+                        />
+                        <span>Loading policy tables…</span>
+                      </p>
+                    </div>
                   ) : displayTables.length === 0 ? (
                     <p className="px-3 py-2.5 text-xs text-slate-500">
                       No policy tables available for this pipeline.
@@ -3096,21 +3106,26 @@ function ClearDestinationModal({
           )}
         </div>
 
-        <div className="px-5 py-3.5 bg-slate-50/80 border-t border-slate-100 flex items-center justify-end gap-2.5">
-          <OutlinedButton type="button" disabled={isSubmitting} onClick={onClose}>
-            Cancel
-          </OutlinedButton>
-          <ActionButton
-            type="submit"
-            tone="danger"
-            disabled={submitDisabled}
-            pending={isSubmitting}
-            preserveFocusWhenPending
-            pendingLabel="Clearing…"
-            data-testid="clear-destination-submit"
-          >
-            Clear Destination
-          </ActionButton>
+        <div className="px-5 py-3.5 bg-slate-50/80 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2.5">
+          <span data-testid="clear-destination-status-note" className="text-[11px] text-slate-600">
+            {isAwaitingPolicyTables ? 'Waiting for policy tables' : ''}
+          </span>
+          <div className="flex items-center gap-2.5">
+            <OutlinedButton type="button" disabled={isSubmitting} onClick={onClose}>
+              Cancel
+            </OutlinedButton>
+            <ActionButton
+              type="submit"
+              tone="danger"
+              disabled={submitDisabled}
+              pending={isSubmitting}
+              preserveFocusWhenPending
+              pendingLabel="Clearing…"
+              data-testid="clear-destination-submit"
+            >
+              Clear Destination
+            </ActionButton>
+          </div>
         </div>
       </form>
     </ModalDialog>
@@ -3894,6 +3909,23 @@ function ScheduleEditorFields({
         ))}
     </div>
   );
+}
+
+function sinkConfiguredClickHouseDatabase(
+  sink: SinkRecord | null | undefined,
+): string | null | undefined {
+  if (!sink || sinkKindFromRecord(sink) !== 'clickhouse') return undefined;
+  const cfg = sink.config;
+  if (cfg && typeof cfg === 'object' && !Array.isArray(cfg)) {
+    const rec = cfg as Record<string, unknown>;
+    for (const key of ['database', 'default_database']) {
+      const val = rec[key];
+      if (typeof val === 'string' && val.trim().length > 0) {
+        return val.trim();
+      }
+    }
+  }
+  return null;
 }
 
 interface UsePipelineNamingPolicyTablesOptions {
@@ -4865,6 +4897,10 @@ function EditPipelineForm({
             disabled={update.isPending}
             validation={postJobValidation}
             focusRequest={postJobFocusRequest}
+            sqlDialect={
+              sinkKindFromRecord(selectedSink) === 'clickhouse' ? 'clickhouse' : 'default'
+            }
+            allowedDatabase={sinkConfiguredClickHouseDatabase(selectedSink)}
           />
         </div>
         <div className="sm:col-span-2">
@@ -6719,6 +6755,8 @@ function CreatePipelineForm({
           disabled={create.isPending}
           validation={postJobValidation}
           focusRequest={postJobFocusRequest}
+          sqlDialect={sinkKindFromRecord(selectedSink) === 'clickhouse' ? 'clickhouse' : 'default'}
+          allowedDatabase={sinkConfiguredClickHouseDatabase(selectedSink)}
         />
       </div>
       <div className="sm:col-span-2">
@@ -6934,7 +6972,9 @@ const RunPartitionRow = memo(function RunPartitionRow({
         {display.canRetryRow ? (
           <ActionButton
             tone="outlined-primary"
-            disabled={!canExecute || !hasActiveStage || isRetryPending}
+            disabled={
+              !canExecute || !hasActiveStage || (isRetryPending && !isRetryingThisPartition)
+            }
             disabledReason={retryDisabledReason}
             pending={isRetryPending && isRetryingThisPartition}
             pendingLabel="Retrying…"
@@ -8325,7 +8365,10 @@ function RunDetail({
                                       <ActionButton
                                         tone="outlined-primary"
                                         disabled={
-                                          !canExecute || !hasActiveStage || isRetryFailedPending
+                                          !canExecute ||
+                                          !hasActiveStage ||
+                                          (isRetryFailedPending &&
+                                            retryingTableKey !== table.tableKey)
                                         }
                                         disabledReason={retryDisabledReason}
                                         pending={
@@ -8497,7 +8540,9 @@ function RunDetail({
                                                           disabled={
                                                             !canExecute ||
                                                             !hasActiveStage ||
-                                                            isRetryFailedPending
+                                                            (isRetryFailedPending &&
+                                                              retryingPartitionId !==
+                                                                p.partition_id)
                                                           }
                                                           disabledReason={retryDisabledReason}
                                                           pending={

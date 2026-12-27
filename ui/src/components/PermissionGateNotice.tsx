@@ -1,6 +1,6 @@
 import { Fragment } from 'react';
 import { Lock } from 'lucide-react';
-import { Heading } from './FormControls';
+import { ActionButton, Heading } from './FormControls';
 
 interface PermissionGateNoticeAction {
   label: string;
@@ -66,13 +66,9 @@ export function PermissionGateNotice({
 
       {primaryAction && (
         <div className="pt-1">
-          <button
-            type="button"
-            onClick={primaryAction.onClick}
-            className="inline-flex items-center justify-center rounded-lg bg-primary px-4 py-2 text-sm font-medium text-on-primary transition-colors hover:bg-indigo-700 focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary"
-          >
+          <ActionButton tone="primary" size="md" onClick={primaryAction.onClick}>
             {primaryAction.label}
-          </button>
+          </ActionButton>
         </div>
       )}
     </section>

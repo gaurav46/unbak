@@ -400,8 +400,11 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
           },
         };
       }
-      const isSnapshotEvent =
-        event.kind === 'schema_drift_detected' || event.resource_kind === 'snapshot';
+      const isSchemaDriftEvent =
+        event.kind === 'schema_drift_detected' ||
+        event.kind === 'schema_drift_breaking' ||
+        event.kind === 'schema_drift_non_breaking';
+      const isSnapshotEvent = isSchemaDriftEvent || event.resource_kind === 'snapshot';
       const connectionId = ctxConnectionId ?? (isSnapshotEvent ? parentId : undefined);
       const snapshotId = ctxSnapshotId ?? (isSnapshotEvent ? resourceId : undefined);
       return {
@@ -410,7 +413,7 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
           ...(connectionId ? { connectionId } : {}),
           ...(snapshotId ? { snapshotId } : {}),
           ...(ctxTable ? { table: ctxTable } : {}),
-          ...(event.kind === 'schema_drift_detected' ? { view: 'changes' as const } : {}),
+          ...(isSchemaDriftEvent ? { view: 'changes' as const } : {}),
         },
       };
     }
