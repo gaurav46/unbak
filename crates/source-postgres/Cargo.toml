@@ -10,10 +10,14 @@ description = "Clean-room PostgreSQL COPY binary source connector for unbak with
 [lints]
 workspace = true
 
+[features]
+default = []
+test-support = ["dep:arrow-select"]
+
 [dependencies]
 arrow-array.workspace = true
 arrow-schema.workspace = true
-arrow-select.workspace = true
+arrow-select = { workspace = true, optional = true }
 async-trait.workspace = true
 futures.workspace = true
 thiserror.workspace = true
@@ -25,11 +29,13 @@ unbak-policy.workspace = true
 unbak-types.workspace = true
 
 [dev-dependencies]
+arrow-select.workspace = true
 proptest.workspace = true
+source-postgres = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 unbak-classify = { path = "../unbak-classify" }
 unbak-deid = { path = "../unbak-deid" }
-unbak-keys.workspace = true
+unbak-keys = { workspace = true, features = ["test-support"] }
 unbak-testkit.workspace = true
 
 [[bench]]

@@ -539,7 +539,7 @@ describe('RulePackEditorDrawer', () => {
       }),
     );
 
-    // While saving, all footer actions are disabled.
+    // While saving, sibling actions are natively disabled and the pending button stays focusable via aria-disabled.
     rerender(
       <RulePackEditorDrawer
         open
@@ -555,7 +555,10 @@ describe('RulePackEditorDrawer', () => {
     );
     expect(screen.getByRole('button', { name: /^cancel$/i })).toBeDisabled();
     expect(screen.getByRole('button', { name: /save rule pack/i })).toBeDisabled();
-    expect(screen.getByRole('button', { name: /saving…/i })).toBeDisabled();
+    const savingButton = screen.getByRole('button', { name: /saving…/i });
+    expect(savingButton).not.toBeDisabled();
+    expect(savingButton).toHaveAttribute('aria-disabled', 'true');
+    expect(savingButton).toHaveAttribute('aria-busy', 'true');
   });
 
   it('binds existing presets, allows clearing, and creates and auto-binds a preset inline', async () => {
@@ -1686,14 +1689,20 @@ describe('RulePackEditorDrawer', () => {
     });
 
     // Remove Rule #2 while the retry is in flight, then drop focus to body as if its banner unmounted.
-    fireEvent.click(within(rule2).getByRole('button', { name: 'Remove rule 2' }));
-    (document.activeElement as HTMLElement | null)?.blur();
-    expect(document.activeElement).toBe(document.body);
+    // Defer ModalDialog's MutationObserver rAF recovery so the banner-clear fallback effect itself is verified deterministically.
+    const rafSpy = vi.spyOn(window, 'requestAnimationFrame').mockImplementation(() => 0);
+    try {
+      fireEvent.click(within(rule2).getByRole('button', { name: 'Remove rule 2' }));
+      (document.activeElement as HTMLElement | null)?.blur();
+      expect(document.activeElement).toBe(document.body);
 
-    retryGate.finish?.();
-    await waitFor(() => {
-      expect(screen.queryByTestId('rule-preset-error-0')).not.toBeInTheDocument();
-    });
-    expect(screen.getByRole('button', { name: 'Close rule pack editor' })).toHaveFocus();
+      retryGate.finish?.();
+      await waitFor(() => {
+        expect(screen.queryByTestId('rule-preset-error-0')).not.toBeInTheDocument();
+      });
+      expect(screen.getByRole('button', { name: 'Close rule pack editor' })).toHaveFocus();
+    } finally {
+      rafSpy.mockRestore();
+    }
   });
 });

@@ -1,13 +1,13 @@
 import {
-  AlertTriangle,
   Check,
-  CheckCircle2,
   ChevronDown,
+  CircleCheck,
   Copy,
   KeyRound,
   Monitor,
   Plus,
   Terminal,
+  TriangleExclamationPoint,
   X,
 } from 'lucide-react';
 import {
@@ -331,7 +331,7 @@ function TokenScopesBadge({
         aria-controls={open ? popoverId : undefined}
         aria-describedby={open ? popoverId : undefined}
         onClick={() => setOpen((prev) => !prev)}
-        className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-xs whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 ${
+        className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-xs whitespace-nowrap transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 ${
           open
             ? 'border-primary bg-surface-container-high text-primary'
             : isInactive
@@ -394,7 +394,7 @@ function TokenScopesBadge({
                 ref={closeButtonRef}
                 type="button"
                 onClick={closeAndRestoreFocus}
-                className="cursor-pointer rounded-lg px-2.5 py-1 text-xs font-medium text-on-surface-variant transition-colors hover:bg-surface-container hover:text-on-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1"
+                className="cursor-pointer rounded-lg px-2.5 py-1 text-xs font-medium text-on-surface-variant transition-colors hover:bg-surface-container hover:text-on-surface focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1"
               >
                 Close
               </button>
@@ -642,7 +642,7 @@ function ServerUrlField({
               data-testid="vite-proxy-warning"
               className="mt-1.5 flex items-start gap-1.5 rounded-lg border border-amber-300 bg-amber-50 px-2.5 py-1.5 text-[11px] font-medium text-amber-900"
             >
-              <AlertTriangle
+              <TriangleExclamationPoint
                 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-800"
                 aria-hidden="true"
               />
@@ -891,16 +891,6 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
       announce(revokedRevealNotice);
     }
   }, [announce, revokedRevealNotice]);
-
-  // Warn before closing or reloading the browser tab while an uncopied token secret is visible.
-  useEffect(() => {
-    if (!hasUncopiedToken) return;
-    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-    };
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [hasUncopiedToken]);
 
   function clearRevealedToken() {
     resetCopyFeedback();
@@ -1387,7 +1377,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               id="active-sessions-heading"
               ref={sessionsHeadingRef}
               tabIndex={-1}
-              className="focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+              className="focus:outline-hidden focus-visible:outline-2 focus-visible:outline-solid"
             >
               Active Sessions
             </Heading>
@@ -1603,7 +1593,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               className="flex items-center justify-between gap-4 rounded-xl border border-emerald-300 bg-emerald-50 px-4 py-2.5 text-xs font-medium text-emerald-900"
             >
               <div className="flex items-center gap-2.5 min-w-0">
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+                <CircleCheck className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
                 <span className="wrap-break-word">{revokedConfirmation}</span>
               </div>
               <button
@@ -1627,7 +1617,10 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               className="flex items-center justify-between gap-4 rounded-xl border border-amber-300 bg-amber-50 px-4 py-2.5 text-xs font-medium text-amber-950"
             >
               <div className="flex items-center gap-2.5 min-w-0">
-                <AlertTriangle className="h-4 w-4 shrink-0 text-amber-800" aria-hidden="true" />
+                <TriangleExclamationPoint
+                  className="h-4 w-4 shrink-0 text-amber-800"
+                  aria-hidden="true"
+                />
                 <span className="wrap-break-word">{revokedRevealNotice}</span>
               </div>
               <button
@@ -1660,12 +1653,12 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                   }`}
                 >
                   {copyError ? (
-                    <AlertTriangle className="h-4 w-4 shrink-0 text-amber-800" aria-hidden="true" />
-                  ) : (
-                    <CheckCircle2
-                      className="h-4 w-4 shrink-0 text-emerald-700"
+                    <TriangleExclamationPoint
+                      className="h-4 w-4 shrink-0 text-amber-800"
                       aria-hidden="true"
                     />
+                  ) : (
+                    <CircleCheck className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
                   )}
                   <span>
                     Token created: <span className="font-mono">{revealedToken.token.name}</span> ·

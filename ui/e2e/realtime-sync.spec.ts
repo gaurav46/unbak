@@ -83,6 +83,8 @@ test.describe('Real-time concurrent multi-tab sync and live notifications', () =
 
     await signIn(operatorPage, 'riley.operator');
     await signIn(viewerPage, 'pat.viewer');
+    // Viewer lands on Catalog Explorer (#1176); open Connections in Tab 2 to observe live registration.
+    await viewerPage.getByRole('link', { name: /connections & snapshots/i }).click();
 
     // Operator adds a source connection in Tab 1.
     await operatorPage.getByRole('button', { name: /add source/i }).click();

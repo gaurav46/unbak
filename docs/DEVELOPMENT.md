@@ -39,7 +39,7 @@ cargo install --locked cargo-deny
 ```
 
 ```bash
-rustup toolchain install nightly-2026-12-24 && cargo install cargo-fuzz   # optional, for fuzzing (keep in sync with ci.yml/nightly.yml)
+rustup toolchain install nightly-2026-12-24 && cargo install cargo-fuzz   # optional, for fuzzing (keep in sync with .github/actions/run-fuzz-target/action.yml)
 ```
 
 ## 2. Check out
@@ -66,7 +66,7 @@ rustc --version   # rustc 1.100.1
 | Path | What it is |
 |---|---|
 | `crates/unbak-core`, `crates/unbak-types` | Trait contracts (`Source`, `Sink`, `Transform`, `TypeMapper`, `KeyProvider`), `ByteBudget`, `Sensitive<T>`, logical types |
-| `crates/unbak-keys` | KEK loading (`UNBAK_KEK_FILE`), v1/v2 hybrid envelope encryption, and NIST FIPS 203/204 (`ML-KEM-768`, `ML-DSA-65`) primitives |
+| `crates/unbak-keys` | KEK loading (`UNBAK_KEK_FILE`), v1 `AES-256-GCM` envelope encryption, and NIST FIPS 203/204 (`ML-KEM-768`, `ML-DSA-65`) primitives |
 | `crates/unbak-policy`, `crates/unbak-deid`, `crates/unbak-classify` | Policy compiler, de-identification transforms, classification |
 | `crates/source-mssql-bak`, `crates/source-postgres` | Source connectors (`.bak` decoder, Postgres COPY binary) |
 | `crates/sink-clickhouse`, `crates/sink-iceberg` | Sink connectors |
@@ -462,12 +462,14 @@ cargo test --workspace --all-features --locked -- --ignored   # everything, like
 ### 6.4 Fuzzing (optional)
 
 `fuzz/` is its own workspace and runs on a shared dated nightly toolchain (`nightly-2026-12-24`)
-pinned in `.github/workflows/ci.yml` and `.github/workflows/nightly.yml` (enforced by
-`python3 .github/scripts/check_toolchain_sync.py`). Pass `+nightly-2026-12-24` explicitly because
-the root `rust-toolchain.toml` pins stable `1.100.1` (and we intentionally do not add a
-`fuzz/rust-toolchain.toml` so `fmt` and `clippy` on `fuzz/` continue to run on `1.100.1`). When
-bumping the fuzz nightly date in a PR, update both workflows together; `cache-prune.yml` bounds
-`v0-rust-fuzz-*` caches on `refs/heads/main` to the newest two entries after merge:
+pinned in `.github/actions/run-fuzz-target/action.yml` for both `.github/workflows/ci.yml` and
+`.github/workflows/nightly.yml` (enforced by `python3 .github/scripts/check_toolchain_sync.py`).
+Pass `+nightly-2026-12-24` explicitly because the root `rust-toolchain.toml` pins stable `1.100.1`
+(and we intentionally do not add a `fuzz/rust-toolchain.toml` so `fmt` and `clippy` on `fuzz/`
+continue to run on `1.100.1`). When bumping the fuzz nightly date in a PR, update
+`.github/actions/run-fuzz-target/action.yml` (both the `toolchain:` pin and the
+`cargo +nightly-YYYY-MM-DD` invocation); `cache-prune.yml` bounds `v0-rust-fuzz-*` caches on
+`refs/heads/main` to the newest two entries after merge:
 
 ```bash
 cd fuzz && cargo +nightly-2026-12-24 fuzz list
@@ -505,6 +507,7 @@ cargo bench -p unbak-deid --bench deid_throughput_50k
 cargo bench -p unbak-policy --bench predicate_throughput
 cargo bench -p unbak-server --bench active_runs_latency
 cargo bench -p unbak-server --bench apply_schema_changes_latency
+cargo bench -p unbak-server --bench audit_verify_contention
 cargo bench -p unbak-server --bench list_runs_latency
 cargo bench -p unbak-server --bench lease_partition_contention
 cargo bench -p unbak-server --bench notification_routing_contention
@@ -574,7 +577,7 @@ git config core.hooksPath .githooks
 The hooks run automatically during normal Git workflows:
 - `pre-commit`: checks staged Rust formatting (`cargo fmt --all --check` for workspace and `fuzz/`), `ui/` formatting and lint (`npm run format:check && npm run lint`), `docs/deck/unbak-plan.html` freshness when `docs/deck/source/` is staged, `deploy/dev` Python unit tests (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) when `deploy/dev/*.py` files are staged, doc-sync contracts (`python3 .github/scripts/check_doc_sync.py`) when watched code, docs, or `.github/CODEOWNERS` are staged, and offline Markdown links (`lychee --offline --no-progress`, required) when `.md` files are staged.
 - `commit-msg`: verifies non-merge commits include a DCO `Signed-off-by:` trailer (`git commit -s`).
-- `pre-push`: runs path-scoped static checks before pushing — `python3 .github/scripts/check_ignored_tests.py` when Rust or workflow/script files change (requires only `python3`, without PyYAML, for Rust-only pushes); workspace `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny --all-features --locked check`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `cargo clippy` and `cargo deny` (including when root `Cargo.toml`/`Cargo.lock`, `rust-toolchain.toml`, `clippy.toml`, `crates/*/Cargo.toml`, or fuzz path-dependent crates change); non-mutating UI OpenAPI schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/openapi.json`, `ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change (remediate with `(cd ui && npm run gen:api)`), `(cd ui && npm run check:unused)`, and `(cd ui && npm run typecheck)`; `python3 .github/scripts/check_release_version.py` when `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`, `.github/scripts/check_release_version.py`, or workflow files change (requires only `python3` for manifest-only changes); `.github/scripts/` workflow and container-pin policy checks and unit tests when `.github/workflows/*`, `.github/scripts/*`, `Dockerfile`, `Dockerfile.release`, or `deploy/docker-compose.yml` change (requires `python3` and PyYAML); `python3 .github/scripts/check_toolchain_sync.py` when `rust-toolchain.toml`, `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, `.github/workflows/*`, or `.github/scripts/*` change (requires `python3` and PyYAML); `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` when `deploy/docker-compose.yml` changes (requires Docker with the Compose v2 plugin); and `python3 deploy/helm/verify_render.py` when `deploy/helm/*`, `crates/unbak-server/src/main.rs`, or `crates/unbak-worker/src/main.rs` change (requires `python3`, PyYAML, and `helm`/`HELM_BIN`).
+- `pre-push`: runs path-scoped static checks before pushing — `python3 .github/scripts/check_ignored_tests.py` when Rust or workflow/script files change (requires only `python3`, without PyYAML, for Rust-only pushes); workspace `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo deny --all-features --locked check`, and `RUSTDOCFLAGS="-D warnings" cargo doc --workspace --all-features --no-deps --locked`; `fuzz/` `cargo clippy` and `cargo deny` (including when root `Cargo.toml`/`Cargo.lock`, `rust-toolchain.toml`, `clippy.toml`, `crates/*/Cargo.toml`, or fuzz path-dependent crates change); non-mutating UI OpenAPI schema verification against `ui/src/api/generated/schema.ts` when `ui/src/api/openapi.json`, `ui/src/api/generated/schema.ts`, `ui/package.json`, or `ui/package-lock.json` change (remediate with `(cd ui && npm run gen:api)`), `(cd ui && npm run check:unused)`, and `(cd ui && npm run typecheck)`; `python3 .github/scripts/check_release_version.py` when `Cargo.toml`, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`, `.github/scripts/check_release_version.py`, or workflow files change (requires only `python3` for manifest-only changes); `.github/scripts/` workflow and container-pin policy checks and unit tests when `.github/workflows/*`, `.github/actions/*`, `.github/scripts/*`, `Dockerfile`, `Dockerfile.release`, or `deploy/docker-compose.yml` change (requires `python3` and PyYAML); `python3 .github/scripts/check_toolchain_sync.py` when `rust-toolchain.toml`, `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, `migrations/*`, `.github/workflows/*`, or `.github/scripts/*` change (requires `python3` and PyYAML); `docker compose -f deploy/docker-compose.yml --profile app --profile ui config --quiet` when `deploy/docker-compose.yml` changes (requires Docker with the Compose v2 plugin); and `python3 deploy/helm/verify_render.py` when `deploy/helm/*`, `crates/unbak-server/src/main.rs`, or `crates/unbak-worker/src/main.rs` change (requires `python3`, PyYAML, and `helm`/`HELM_BIN`).
 
 Run the canonical CI-enforced checks in [AGENTS.md](../AGENTS.md#checks-before-every-pr) and
 [ci.md#pre-pr-verification-commands](ci.md#pre-pr-verification-commands) (Rust fmt/clippy/test/doc,

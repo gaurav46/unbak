@@ -1,11 +1,11 @@
 import { memo, useCallback, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import {
-  AlertCircle,
   ArrowRight,
   ChevronDown,
   ChevronUp,
+  CircleExclamationPoint,
   Eye,
-  Loader2,
+  LoaderCircle,
   Lock,
   Sparkles,
   X,
@@ -396,7 +396,10 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
           data-testid={`recommendation-preset-block-${rowKey}`}
           className="ml-6 flex items-start gap-2 rounded border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800"
         >
-          <AlertCircle className="h-3.5 w-3.5 shrink-0 mt-0.5 text-rose-600" aria-hidden="true" />
+          <CircleExclamationPoint
+            className="h-3.5 w-3.5 shrink-0 mt-0.5 text-rose-600"
+            aria-hidden="true"
+          />
           <span>{presetBlockReason} Choose another action or uncheck this row to apply.</span>
         </div>
       )}
@@ -474,7 +477,7 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
                 role="alert"
                 className="flex items-start gap-2 rounded border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800"
               >
-                <AlertCircle
+                <CircleExclamationPoint
                   className="h-3.5 w-3.5 shrink-0 mt-0.5 text-rose-600"
                   aria-hidden="true"
                 />
@@ -1071,7 +1074,7 @@ function RecommendedRulesDrawerContent({
             data-testid="recommended-rules-syncing-notice"
             className="border-b border-indigo-200 bg-indigo-50 px-5 py-3 text-xs text-indigo-900 flex items-center gap-2"
           >
-            <Loader2
+            <LoaderCircle
               className="h-3.5 w-3.5 animate-spin shrink-0 text-indigo-700"
               aria-hidden="true"
             />
@@ -1084,7 +1087,7 @@ function RecommendedRulesDrawerContent({
             testId="recommended-rules-keys-loading"
             className="border-b border-slate-200 bg-slate-50 px-5 py-2.5 text-xs text-slate-700 flex items-center gap-2"
           >
-            <Loader2
+            <LoaderCircle
               className="h-3.5 w-3.5 animate-spin shrink-0 text-slate-600"
               aria-hidden="true"
             />

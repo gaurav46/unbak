@@ -10,7 +10,7 @@ Operators create pipelines that bind a source connection, approved policy, and t
 ## How to get to it (user POV)
 
 - **Web UI:** Click **Pipelines** in the navigation rail (`/pipelines`). Optional query params include `pipelineId`, `runId`, and `policyId`.
-- **REST API:** `GET/POST /api/pipelines`, `POST /api/pipelines/{id}/dry-run`, `GET/POST /api/pipelines/{id}/runs`.
+- **REST API:** `GET/POST /api/pipelines`, `POST /api/pipelines/{id}/dry-run`, `POST /api/pipelines/{id}/runs`, `GET /api/runs`.
 
 ## Driving it with Playwright
 

@@ -1,18 +1,27 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent } from 'react';
+import {
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+  type ReactNode,
+} from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
-  AlertCircle,
   Check,
-  CheckCircle2,
   ChevronRight,
+  CircleCheck,
+  CircleExclamationPoint,
+  CircleX,
   Copy,
   ExternalLink,
   GitCompare,
-  Link2,
+  LinkHorizontal,
   Search,
-  ShieldAlert,
   ShieldCheck,
-  XCircle,
+  ShieldExclamationPoint,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
@@ -106,6 +115,7 @@ function tableModeBadgeClass(mode: TableMode): string {
 export interface ApprovalsScreenProps {
   selectedPolicyId?: string | null;
   selectedVersionId?: string | null;
+  onSelectTarget?: (target: { policyId: string; versionId: string } | null) => void;
   onOpenPolicy?: (policyId: string) => void;
   onSelectScreen?: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute) => boolean;
@@ -114,6 +124,7 @@ export interface ApprovalsScreenProps {
 export function ApprovalsScreen({
   selectedPolicyId = null,
   selectedVersionId = null,
+  onSelectTarget,
   onOpenPolicy,
   onSelectScreen,
   onNavigate,
@@ -422,6 +433,36 @@ export function ApprovalsScreen({
           />
         )}
 
+        {(selectedPolicyId || selectedVersionId) && onSelectTarget && (
+          <div
+            data-testid="approvals-focus-banner"
+            className="mt-4 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-2.5 text-xs text-indigo-950"
+          >
+            <span>
+              {matchedEntry ? (
+                <>
+                  Focused on{' '}
+                  <strong>
+                    {matchedEntry.policy.name} v{matchedEntry.current.version.version}
+                  </strong>
+                </>
+              ) : (
+                'Focused on deep-linked approval target.'
+              )}
+            </span>
+            <OutlinedButton
+              tone="primary"
+              size="sm"
+              onClick={() => {
+                onSelectTarget(null);
+                focusHandoff.requestFocus(['approvals-notice']);
+              }}
+            >
+              Clear focus
+            </OutlinedButton>
+          </div>
+        )}
+
         <LiveStatusRegion
           message={statusMessage}
           tone="success"
@@ -471,6 +512,7 @@ export function ApprovalsScreen({
               entry={entry}
               currentUserId={user.id}
               highlighted={matchedEntry?.current.version.id === entry.current.version.id}
+              onSelectTarget={onSelectTarget}
               exportAuthorized={lazyExportQueue.authorized.has(entry.current.version.id)}
               onRequestExportSlot={handleRequestExportSlot}
               onReleaseExportSlot={handleReleaseExportSlot}
@@ -525,6 +567,7 @@ interface ApprovalCardProps {
   entry: ApprovalQueueEntry;
   currentUserId: string;
   highlighted?: boolean;
+  onSelectTarget?: (target: { policyId: string; versionId: string } | null) => void;
   exportAuthorized: boolean;
   onRequestExportSlot: (cardId: string, priority: boolean) => void;
   onReleaseExportSlot: (cardId: string) => void;
@@ -549,6 +592,7 @@ const ApprovalCard = memo(function ApprovalCard({
   entry,
   currentUserId,
   highlighted = false,
+  onSelectTarget,
   exportAuthorized,
   onRequestExportSlot,
   onReleaseExportSlot,
@@ -837,6 +881,24 @@ const ApprovalCard = memo(function ApprovalCard({
         </div>
 
         <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
+          {onSelectTarget && (
+            <OutlinedButton
+              tone={highlighted ? 'primary' : 'neutral'}
+              aria-pressed={highlighted}
+              aria-label={
+                highlighted
+                  ? `Clear focus on ${policy.name} v${version.version}`
+                  : `Focus ${policy.name} v${version.version}`
+              }
+              onClick={() =>
+                onSelectTarget(highlighted ? null : { policyId: policy.id, versionId: version.id })
+              }
+              size="sm"
+              className={highlighted ? 'bg-indigo-50 text-indigo-800' : undefined}
+            >
+              {highlighted ? 'Focused' : 'Focus'}
+            </OutlinedButton>
+          )}
           <OutlinedButton
             tone={linkCopied ? 'primary' : 'neutral'}
             onClick={() => onCopyLink(shareUrl, `${policy.name} v${version.version}`)}
@@ -850,7 +912,7 @@ const ApprovalCard = memo(function ApprovalCard({
               </>
             ) : (
               <>
-                <Link2 className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                <LinkHorizontal className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 Copy link
               </>
             )}
@@ -874,7 +936,10 @@ const ApprovalCard = memo(function ApprovalCard({
             variant="compact"
             icon={
               blockReason ? (
-                <ShieldAlert className="h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+                <ShieldExclamationPoint
+                  className="h-4 w-4 shrink-0 text-amber-700"
+                  aria-hidden="true"
+                />
               ) : undefined
             }
             testId={
@@ -1495,6 +1560,47 @@ const FullPolicyColumnRow = memo(function FullPolicyColumnRow({
 });
 FullPolicyColumnRow.displayName = 'FullPolicyColumnRow';
 
+interface VirtualizedSpanRowProps {
+  rowIndex: number;
+  start: number;
+  colCount: number;
+  measureRef: (node: HTMLDivElement | null) => void;
+  rowClassName: string;
+  cellClassName: string;
+  children: ReactNode;
+}
+
+function VirtualizedSpanRow({
+  rowIndex,
+  start,
+  colCount,
+  measureRef,
+  rowClassName,
+  cellClassName,
+  children,
+}: VirtualizedSpanRowProps) {
+  return (
+    <div
+      ref={measureRef}
+      role="row"
+      aria-rowindex={rowIndex + 2}
+      data-index={rowIndex}
+      style={{
+        position: 'absolute',
+        top: 0,
+        left: 0,
+        width: '100%',
+        transform: `translateY(${start}px)`,
+      }}
+      className={rowClassName}
+    >
+      <div role="cell" aria-colindex={1} aria-colspan={colCount} className={cellClassName}>
+        {children}
+      </div>
+    </div>
+  );
+}
+
 interface FullPolicyTableListProps {
   tables: readonly PolicyTableRule[];
   policyId: string;
@@ -1669,120 +1775,81 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
             switch (item.kind) {
               case 'table-header':
                 return (
-                  <div
+                  <VirtualizedSpanRow
                     key={item.key}
-                    ref={rowVirtualizer.measureElement}
-                    role="row"
-                    aria-rowindex={virtualRow.index + 2}
-                    data-index={virtualRow.index}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      transform: `translateY(${virtualRow.start}px)`,
-                    }}
-                    className={`border-b border-slate-200 bg-slate-50 text-xs ${
+                    rowIndex={virtualRow.index}
+                    start={virtualRow.start}
+                    colCount={colCount}
+                    measureRef={rowVirtualizer.measureElement}
+                    rowClassName={`border-b border-slate-200 bg-slate-50 text-xs ${
                       item.isFirst ? '' : 'border-t'
                     }`}
+                    cellClassName="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
                   >
-                    <div
-                      role="cell"
-                      aria-colindex={1}
-                      aria-colspan={colCount}
-                      className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5"
-                    >
-                      <div className="flex flex-wrap items-center gap-2">
-                        <span
-                          role="heading"
-                          aria-level={3}
-                          className="font-mono font-semibold text-slate-900"
-                        >
-                          {item.tableName}
-                        </span>
-                        <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600">
-                          {item.columnCount} {item.columnCount === 1 ? 'column' : 'columns'}
-                        </span>
-                        <span
-                          className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${tableModeBadgeClass(item.mode)}`}
-                        >
-                          {formatTableMode(item.mode)}
-                        </span>
-                      </div>
-                      <span className="text-[11px] text-slate-600">
-                        {item.binding ? (
-                          <>
-                            Entity binding:{' '}
-                            <span className="font-mono text-slate-800">{item.binding}</span>
-                          </>
-                        ) : (
-                          'No entity binding'
-                        )}
+                    <div className="flex flex-wrap items-center gap-2">
+                      <span
+                        role="heading"
+                        aria-level={3}
+                        className="font-mono font-semibold text-slate-900"
+                      >
+                        {item.tableName}
+                      </span>
+                      <span className="rounded-full border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                        {item.columnCount} {item.columnCount === 1 ? 'column' : 'columns'}
+                      </span>
+                      <span
+                        className={`rounded-full border px-2 py-0.5 text-[11px] font-medium ${tableModeBadgeClass(item.mode)}`}
+                      >
+                        {formatTableMode(item.mode)}
                       </span>
                     </div>
-                  </div>
+                    <span className="text-[11px] text-slate-600">
+                      {item.binding ? (
+                        <>
+                          Entity binding:{' '}
+                          <span className="font-mono text-slate-800">{item.binding}</span>
+                        </>
+                      ) : (
+                        'No entity binding'
+                      )}
+                    </span>
+                  </VirtualizedSpanRow>
                 );
 
               case 'table-mode-notice':
                 return (
-                  <div
+                  <VirtualizedSpanRow
                     key={item.key}
-                    ref={rowVirtualizer.measureElement}
-                    role="row"
-                    aria-rowindex={virtualRow.index + 2}
-                    data-index={virtualRow.index}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      transform: `translateY(${virtualRow.start}px)`,
-                    }}
-                    className={`border-b text-xs ${
+                    rowIndex={virtualRow.index}
+                    start={virtualRow.start}
+                    colCount={colCount}
+                    measureRef={rowVirtualizer.measureElement}
+                    rowClassName={`border-b text-xs ${
                       item.mode === 'truncate'
                         ? 'border-amber-200 bg-amber-50 text-amber-900'
                         : 'border-sky-200 bg-sky-50 text-sky-950'
                     }`}
+                    cellClassName="px-3.5 py-2"
                   >
-                    <div
-                      role="cell"
-                      aria-colindex={1}
-                      aria-colspan={colCount}
-                      className="px-3.5 py-2"
-                    >
-                      {item.mode === 'truncate'
-                        ? 'Truncate mode skips source row scanning and emits an empty output table matching the allow-listed output schema.'
-                        : 'Preserve destination skips source reads and leaves existing destination rows untouched. Saved column and row rules are kept read-only until switched back to De-identify.'}
-                    </div>
-                  </div>
+                    {item.mode === 'truncate'
+                      ? 'Truncate mode skips source row scanning and emits an empty output table matching the allow-listed output schema.'
+                      : 'Preserve destination skips source reads and leaves existing destination rows untouched. Saved column and row rules are kept read-only until switched back to De-identify.'}
+                  </VirtualizedSpanRow>
                 );
 
               case 'empty-columns':
                 return (
-                  <div
+                  <VirtualizedSpanRow
                     key={item.key}
-                    ref={rowVirtualizer.measureElement}
-                    role="row"
-                    aria-rowindex={virtualRow.index + 2}
-                    data-index={virtualRow.index}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      transform: `translateY(${virtualRow.start}px)`,
-                    }}
-                    className="border-b border-slate-100 bg-white text-xs text-slate-600"
+                    rowIndex={virtualRow.index}
+                    start={virtualRow.start}
+                    colCount={colCount}
+                    measureRef={rowVirtualizer.measureElement}
+                    rowClassName="border-b border-slate-100 bg-white text-xs text-slate-600"
+                    cellClassName="px-3.5 py-2.5"
                   >
-                    <div
-                      role="cell"
-                      aria-colindex={1}
-                      aria-colspan={colCount}
-                      className="px-3.5 py-2.5"
-                    >
-                      No columns allowed in this table.
-                    </div>
-                  </div>
+                    No columns allowed in this table.
+                  </VirtualizedSpanRow>
                 );
 
               case 'column': {
@@ -1807,69 +1874,43 @@ const FullPolicyTableList = memo(function FullPolicyTableList({
 
               case 'row-rules-empty':
                 return (
-                  <div
+                  <VirtualizedSpanRow
                     key={item.key}
-                    ref={rowVirtualizer.measureElement}
-                    role="row"
-                    aria-rowindex={virtualRow.index + 2}
-                    data-index={virtualRow.index}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      transform: `translateY(${virtualRow.start}px)`,
-                    }}
-                    className="bg-slate-50/50 text-xs"
+                    rowIndex={virtualRow.index}
+                    start={virtualRow.start}
+                    colCount={colCount}
+                    measureRef={rowVirtualizer.measureElement}
+                    rowClassName="bg-slate-50/50 text-xs"
+                    cellClassName="px-3.5 py-2"
                   >
-                    <div
-                      role="cell"
-                      aria-colindex={1}
-                      aria-colspan={colCount}
-                      className="px-3.5 py-2"
-                    >
-                      <span className="font-semibold text-slate-700">Row rules: </span>
-                      <span className="text-slate-600">None (all rows included)</span>
-                    </div>
-                  </div>
+                    <span className="font-semibold text-slate-700">Row rules: </span>
+                    <span className="text-slate-600">None (all rows included)</span>
+                  </VirtualizedSpanRow>
                 );
 
               case 'row-rules':
                 return (
-                  <div
+                  <VirtualizedSpanRow
                     key={item.key}
-                    ref={rowVirtualizer.measureElement}
-                    role="row"
-                    aria-rowindex={virtualRow.index + 2}
-                    data-index={virtualRow.index}
-                    style={{
-                      position: 'absolute',
-                      top: 0,
-                      left: 0,
-                      width: '100%',
-                      transform: `translateY(${virtualRow.start}px)`,
-                    }}
-                    className="bg-slate-50/50 text-xs"
+                    rowIndex={virtualRow.index}
+                    start={virtualRow.start}
+                    colCount={colCount}
+                    measureRef={rowVirtualizer.measureElement}
+                    rowClassName="bg-slate-50/50 text-xs"
+                    cellClassName="px-3.5 py-2"
                   >
-                    <div
-                      role="cell"
-                      aria-colindex={1}
-                      aria-colspan={colCount}
-                      className="px-3.5 py-2"
+                    <div className="font-semibold text-slate-700">Row rules:</div>
+                    <ul
+                      aria-label={`Row rules for ${item.tableName}`}
+                      className="mt-1 list-disc space-y-1 pl-4 font-mono text-[11px] text-slate-800"
                     >
-                      <div className="font-semibold text-slate-700">Row rules:</div>
-                      <ul
-                        aria-label={`Row rules for ${item.tableName}`}
-                        className="mt-1 list-disc space-y-1 pl-4 font-mono text-[11px] text-slate-800"
-                      >
-                        {item.descriptions.map((description, ruleIdx) => (
-                          <li key={`${item.key}:${ruleIdx}`} className="wrap-break-word">
-                            {description}
-                          </li>
-                        ))}
-                      </ul>
-                    </div>
-                  </div>
+                      {item.descriptions.map((description, ruleIdx) => (
+                        <li key={`${item.key}:${ruleIdx}`} className="wrap-break-word">
+                          {description}
+                        </li>
+                      ))}
+                    </ul>
+                  </VirtualizedSpanRow>
                 );
 
               default: {
@@ -1993,7 +2034,7 @@ function ApprovalDecisionForm({
               role="alert"
               className="inline-flex items-center gap-1.5 text-xs font-medium text-rose-700"
             >
-              <AlertCircle className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              <CircleExclamationPoint className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
               <span>{commentError}</span>
             </div>
           )}
@@ -2006,7 +2047,7 @@ function ApprovalDecisionForm({
                 setConfirmingDecision(next ? 'approve' : null);
               }}
               triggerLabel={`Approve Policy v${versionNumber}`}
-              triggerIcon={<CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />}
+              triggerIcon={<CircleCheck className="h-3.5 w-3.5" aria-hidden="true" />}
               triggerDisabled={
                 !canDecide ||
                 confirmingDecision === 'reject' ||
@@ -2023,7 +2064,7 @@ function ApprovalDecisionForm({
               cancelClassName="inline-flex min-h-9 items-center justify-center rounded-full border border-outline bg-white px-4 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 transition-colors"
               confirmSummary={
                 <div className="flex items-center gap-2.5 min-w-0 text-xs text-emerald-950">
-                  <CheckCircle2 className="h-4 w-4 text-emerald-700 shrink-0" aria-hidden="true" />
+                  <CircleCheck className="h-4 w-4 text-emerald-700 shrink-0" aria-hidden="true" />
                   <p className="min-w-0">
                     <strong className="font-semibold">Permanent audit decision</strong>{' '}
                     <span className="text-emerald-900">
@@ -2052,7 +2093,7 @@ function ApprovalDecisionForm({
                 setConfirmingDecision(next ? 'reject' : null);
               }}
               triggerLabel={`Reject Policy v${versionNumber}`}
-              triggerIcon={<XCircle className="h-3.5 w-3.5" aria-hidden="true" />}
+              triggerIcon={<CircleX className="h-3.5 w-3.5" aria-hidden="true" />}
               triggerDisabled={
                 !canDecide ||
                 confirmingDecision === 'approve' ||
@@ -2069,7 +2110,10 @@ function ApprovalDecisionForm({
               cancelClassName="inline-flex min-h-9 items-center justify-center rounded-full border border-outline bg-white px-4 py-1.5 text-xs font-medium text-slate-800 hover:bg-slate-50 disabled:opacity-50 transition-colors"
               confirmSummary={
                 <div className="flex items-center gap-2.5 min-w-0 text-xs text-rose-950">
-                  <AlertCircle className="h-4 w-4 text-rose-700 shrink-0" aria-hidden="true" />
+                  <CircleExclamationPoint
+                    className="h-4 w-4 text-rose-700 shrink-0"
+                    aria-hidden="true"
+                  />
                   <p className="min-w-0">
                     <strong className="font-semibold">Permanent audit decision</strong>{' '}
                     <span className="text-rose-900">

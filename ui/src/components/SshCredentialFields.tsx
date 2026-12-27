@@ -146,7 +146,7 @@ export function SshCredentialFields({
             disabled={disabled}
             aria-pressed={value.mode === 'ssh_key'}
             onClick={() => onChange({ ...value, mode: 'ssh_key' })}
-            className={`inline-flex items-center gap-1.5 border-r border-outline px-3.5 py-1.5 text-xs font-medium transition-colors focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-solid focus-visible:outline-indigo-700 disabled:opacity-50 ${
+            className={`inline-flex items-center gap-1.5 border-r border-outline px-3.5 py-1.5 text-xs font-medium transition-colors focus:outline-hidden focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-solid focus-visible:outline-indigo-700 disabled:opacity-50 ${
               value.mode === 'ssh_key'
                 ? 'bg-indigo-100 text-indigo-900 font-semibold'
                 : 'bg-white text-slate-700 hover:bg-slate-50'
@@ -162,7 +162,7 @@ export function SshCredentialFields({
             disabled={disabled}
             aria-pressed={value.mode === 'password'}
             onClick={() => onChange({ ...value, mode: 'password' })}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium transition-colors focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-solid focus-visible:outline-indigo-700 disabled:opacity-50 ${
+            className={`inline-flex items-center gap-1.5 px-3.5 py-1.5 text-xs font-medium transition-colors focus:outline-hidden focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-solid focus-visible:outline-indigo-700 disabled:opacity-50 ${
               value.mode === 'password'
                 ? 'bg-indigo-100 text-indigo-900 font-semibold'
                 : 'bg-white text-slate-700 hover:bg-slate-50'

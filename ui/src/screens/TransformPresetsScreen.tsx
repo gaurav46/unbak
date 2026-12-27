@@ -1,18 +1,18 @@
 import { useVirtualizer, type Rect } from '@tanstack/react-virtual';
 import {
-  AlertTriangle,
   ArrowUpRight,
-  CheckCircle2,
+  CircleCheck,
   Download,
   ExternalLink,
-  FileJson,
+  FileBraces,
   Lock,
   Pencil,
   Plus,
   Search,
   Send,
   Settings2,
-  Trash2,
+  Trash,
+  TriangleExclamationPoint,
   Upload,
   X,
 } from 'lucide-react';
@@ -394,7 +394,7 @@ function PresetCatalogTable({
                     type="button"
                     onClick={() => onSelectPreset(preset.id)}
                     aria-current={isSelected ? 'true' : undefined}
-                    className="group w-full text-left focus:outline-none focus-visible:ring-2 focus-visible:ring-indigo-600 rounded"
+                    className="group w-full text-left focus:outline-hidden focus-visible:ring-2 focus-visible:ring-indigo-600 rounded"
                   >
                     <div className="font-medium text-slate-900 group-hover:text-indigo-800">
                       {preset.name}
@@ -720,6 +720,11 @@ export function TransformPresetsScreen({
     [activeSelectedPolicyIds],
   );
 
+  const selectedOverrideCount = useMemo(
+    () => overrideOccurrences.filter((occ) => activeSelectedPolicyIdSet.has(occ.policy_id)).length,
+    [overrideOccurrences, activeSelectedPolicyIdSet],
+  );
+
   const parsedImport = useMemo(() => parseImportJson(importJsonText), [importJsonText]);
   const existingNameSet = useMemo(
     () => new Set(presets.map((p) => p.name.toLowerCase())),
@@ -904,6 +909,24 @@ export function TransformPresetsScreen({
     }
   };
 
+  const resetImportModalState = () => {
+    setImportJsonText('');
+    setImportConflictMode('skip');
+    setImportResult(null);
+    setImportError(null);
+  };
+
+  const openImportModal = () => {
+    resetImportModalState();
+    setImportOpen(true);
+  };
+
+  const closeImportModal = () => {
+    if (importPresets.isPending) return;
+    resetImportModalState();
+    setImportOpen(false);
+  };
+
   const handleFileUpload = (event: ChangeEvent<HTMLInputElement>) => {
     const file = event.target.files?.[0];
     if (!file) return;
@@ -918,6 +941,14 @@ export function TransformPresetsScreen({
       setImportJsonText(typeof reader.result === 'string' ? reader.result : '');
       setImportResult(null);
       setImportError(null);
+    };
+    reader.onerror = () => {
+      setImportResult(null);
+      setImportError('Could not read the selected file. Please check the file and try again.');
+    };
+    reader.onabort = () => {
+      setImportResult(null);
+      setImportError('Reading the selected file was cancelled. Please try again.');
     };
     reader.readAsText(file);
     event.target.value = '';
@@ -954,10 +985,11 @@ export function TransformPresetsScreen({
     if (!selectedPreset || activeSelectedPolicyIds.length === 0 || propagatePreset.isPending)
       return;
     const targetPresetId = selectedPreset.id;
+    const effectiveIncludeOverrides = selectedOverrideCount > 0 && includeOverrides;
     setPropagationState({
       presetId: targetPresetId,
       selectedPolicyIds: activeSelectedPolicyIds,
-      includeOverrides,
+      includeOverrides: effectiveIncludeOverrides,
       result: null,
       error: null,
     });
@@ -966,7 +998,7 @@ export function TransformPresetsScreen({
         id: targetPresetId,
         body: {
           policy_ids: activeSelectedPolicyIds,
-          include_overrides: includeOverrides,
+          include_overrides: effectiveIncludeOverrides,
         },
       });
       setPropagationState((prev) => ({
@@ -1083,14 +1115,7 @@ export function TransformPresetsScreen({
 
           <div className="flex flex-wrap items-center gap-2">
             {canAuthor && (
-              <OutlinedButton
-                type="button"
-                onClick={() => {
-                  setImportOpen(true);
-                  setImportResult(null);
-                  setImportError(null);
-                }}
-              >
+              <OutlinedButton type="button" onClick={openImportModal}>
                 <Upload className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                 Import JSON
               </OutlinedButton>
@@ -1335,7 +1360,7 @@ export function TransformPresetsScreen({
                         size="sm"
                         className="text-rose-700 border-rose-200 hover:bg-rose-50"
                       >
-                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                        <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                         Delete
                       </OutlinedButton>
                     </div>
@@ -1361,7 +1386,7 @@ export function TransformPresetsScreen({
                     data-testid="legacy-preset-consistent-with-banner"
                     className="mt-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
                   >
-                    <AlertTriangle
+                    <TriangleExclamationPoint
                       className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
                       aria-hidden="true"
                     />
@@ -1620,7 +1645,7 @@ export function TransformPresetsScreen({
                     />
                   </div>
 
-                  {overrideOccurrences.length > 0 && (
+                  {selectedOverrideCount > 0 && (
                     <div className="border-t border-slate-200 pt-2.5">
                       <label className="flex items-center gap-2 text-xs text-slate-700 cursor-pointer">
                         <Checkbox
@@ -1636,8 +1661,8 @@ export function TransformPresetsScreen({
                           }
                         />
                         <span>
-                          Include {overrideOccurrences.length} overridden column
-                          {overrideOccurrences.length === 1 ? '' : 's'}
+                          Include {selectedOverrideCount} overridden column
+                          {selectedOverrideCount === 1 ? '' : 's'}
                         </span>
                       </label>
                     </div>
@@ -1659,7 +1684,7 @@ export function TransformPresetsScreen({
                       className="rounded-lg border border-emerald-200 bg-emerald-50 px-3 py-2.5 text-xs text-emerald-950 space-y-1.5"
                     >
                       <div className="font-semibold flex items-center gap-1.5">
-                        <CheckCircle2
+                        <CircleCheck
                           className="h-3.5 w-3.5 text-emerald-600 shrink-0"
                           aria-hidden="true"
                         />
@@ -1858,7 +1883,7 @@ export function TransformPresetsScreen({
               data-testid="legacy-preset-edit-warning"
               className="mb-3 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
             >
-              <AlertTriangle
+              <TriangleExclamationPoint
                 className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
                 aria-hidden="true"
               />
@@ -1956,7 +1981,7 @@ export function TransformPresetsScreen({
         <div className="p-5 space-y-4">
           <div className="flex items-start gap-3">
             <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-rose-100 text-rose-700">
-              <AlertTriangle className="h-5 w-5" aria-hidden="true" />
+              <TriangleExclamationPoint className="h-5 w-5" aria-hidden="true" />
             </div>
             <div className="space-y-1">
               <h3 id={deleteTitleId} className="text-base font-semibold text-slate-900">
@@ -2036,14 +2061,14 @@ export function TransformPresetsScreen({
       {/* Import JSON Modal */}
       <ModalDialog
         open={importOpen}
-        onClose={() => setImportOpen(false)}
+        onClose={closeImportModal}
         labelledBy={importTitleId}
         preventClose={importPresets.isPending}
         className="w-full max-w-xl rounded-xl border border-slate-200 bg-white shadow-xl"
         header={
           <div className="flex items-center justify-between border-b border-slate-200 px-5 py-4">
             <div className="flex items-center gap-2">
-              <FileJson className="h-5 w-5 text-indigo-700" aria-hidden="true" />
+              <FileBraces className="h-5 w-5 text-indigo-700" aria-hidden="true" />
               <h3 id={importTitleId} className="text-base font-semibold text-slate-900">
                 Import Transform Presets (JSON)
               </h3>
@@ -2052,7 +2077,7 @@ export function TransformPresetsScreen({
               type="button"
               disabled={importPresets.isPending}
               aria-label="Close import dialog"
-              onClick={() => setImportOpen(false)}
+              onClick={closeImportModal}
               className="rounded-md p-1 text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
             >
               <X className="h-4 w-4" aria-hidden="true" />
@@ -2069,7 +2094,7 @@ export function TransformPresetsScreen({
             <OutlinedButton
               type="button"
               disabled={importPresets.isPending}
-              onClick={() => setImportOpen(false)}
+              onClick={closeImportModal}
             >
               Close
             </OutlinedButton>

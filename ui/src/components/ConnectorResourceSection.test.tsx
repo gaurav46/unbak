@@ -78,6 +78,9 @@ function SectionHarness({
   canManageKeys,
   canRegister = true,
   items = [PG_CONNECTION],
+  selectedItemId,
+  getPipelineUsageCount,
+  onOpenPipelines,
   isCreating = false,
   isUpdating = false,
   onUpdate,
@@ -88,6 +91,9 @@ function SectionHarness({
   canManageKeys: boolean;
   canRegister?: boolean;
   items?: readonly Connection[];
+  selectedItemId?: string | null;
+  getPipelineUsageCount?: (item: Connection) => number | null | undefined;
+  onOpenPipelines?: (item: Connection) => void;
   isCreating?: boolean;
   isUpdating?: boolean;
   onUpdate: (vars: unknown) => void;
@@ -192,6 +198,9 @@ function SectionHarness({
           canRegister={canRegister}
           keysById={keysById}
           crud={crud}
+          selectedItemId={selectedItemId}
+          getPipelineUsageCount={getPipelineUsageCount}
+          onOpenPipelines={onOpenPipelines}
           renderFields={({
             mode,
             idPrefix,
@@ -483,5 +492,162 @@ describe('ConnectorResourceSection', () => {
     testButtons.forEach((btn) => {
       expect(btn).toBeDisabled();
     });
+  });
+
+  it('filters connectors by search text (name, kind, config) and kind pills, and resets filters from empty state', async () => {
+    const user = userEvent.setup();
+    const bakConnection: Connection = {
+      id: '00000000-0000-4000-8001-000000000512',
+      name: 'billing-bak-archive',
+      kind: 'mssql-bak',
+      config: { uri: 's3://synthetic-backups/billing-nightly.bak' },
+      secret_id: null,
+      ssh_tunnel_secret_id: null,
+      created_by: '00000000-0000-4000-8001-000000000005',
+      created_at: '2026-11-02T09:46:00Z',
+    };
+    const stagingPgConnection: Connection = {
+      id: '00000000-0000-4000-8001-000000000513',
+      name: 'staging-crm-pg',
+      kind: 'postgres',
+      config: { host: 'crm-staging.synthetic.example', port: 5432, database: 'crm_stage' },
+      secret_id: null,
+      ssh_tunnel_secret_id: null,
+      created_by: '00000000-0000-4000-8001-000000000005',
+      created_at: '2026-11-02T09:46:00Z',
+    };
+
+    render(
+      <SectionHarness
+        canManageKeys={true}
+        items={[PG_CONNECTION, bakConnection, stagingPgConnection]}
+        onUpdate={vi.fn()}
+      />,
+    );
+
+    const searchInput = screen.getByRole('searchbox', { name: /search source connections/i });
+    const kindGroup = screen.getByRole('group', { name: /filter source connections by kind/i });
+    const allPill = screen.getByRole('button', { name: /^all$/i });
+    const pgPill = screen.getByRole('button', { name: /^postgres$/i });
+    const bakPill = screen.getByRole('button', { name: /^mssql-bak$/i });
+
+    expect(kindGroup).toBeInTheDocument();
+    expect(allPill).toHaveAttribute('aria-pressed', 'true');
+    expect(pgPill).toHaveAttribute('aria-pressed', 'false');
+
+    // Filter by kind pill
+    await user.click(bakPill);
+    expect(bakPill).toHaveAttribute('aria-pressed', 'true');
+    expect(screen.getByText('billing-bak-archive')).toBeInTheDocument();
+    expect(screen.queryByText('prod-clinical-pg')).not.toBeInTheDocument();
+    expect(screen.queryByText('staging-crm-pg')).not.toBeInTheDocument();
+
+    // Switch back to All and match by configSummary (case-insensitive)
+    await user.click(allPill);
+    await user.type(searchInput, 'CRM_STAGE');
+    expect(screen.getByText('staging-crm-pg')).toBeInTheDocument();
+    expect(screen.queryByText('prod-clinical-pg')).not.toBeInTheDocument();
+    expect(screen.queryByText('billing-bak-archive')).not.toBeInTheDocument();
+
+    // Zero-match filtered empty state with Clear filters button
+    await user.clear(searchInput);
+    await user.type(searchInput, 'nonexistent-connector');
+    expect(screen.getByText(/no source connections match the current filter/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /clear filters/i }));
+    expect(searchInput).toHaveValue('');
+    expect(searchInput).toHaveFocus();
+    expect(screen.getByText('prod-clinical-pg')).toBeInTheDocument();
+    expect(screen.getByText('billing-bak-archive')).toBeInTheDocument();
+    expect(screen.getByText('staging-crm-pg')).toBeInTheDocument();
+  });
+
+  it('keeps selectedItemId and actively edited rows visible even when filters do not match them', async () => {
+    const user = userEvent.setup();
+    const bakConnection: Connection = {
+      id: '00000000-0000-4000-8001-000000000514',
+      name: 'billing-bak-archive',
+      kind: 'mssql-bak',
+      config: { uri: 's3://synthetic-backups/billing-nightly.bak' },
+      secret_id: null,
+      ssh_tunnel_secret_id: null,
+      created_by: '00000000-0000-4000-8001-000000000005',
+      created_at: '2026-11-02T09:46:00Z',
+    };
+
+    render(
+      <SectionHarness
+        canManageKeys={true}
+        items={[PG_CONNECTION, bakConnection]}
+        selectedItemId={bakConnection.id}
+        onUpdate={vi.fn()}
+      />,
+    );
+
+    // Open inline edit on PG_CONNECTION, then apply a search filter that matches neither.
+    await user.click(screen.getByRole('button', { name: 'Edit prod-clinical-pg' }));
+    const searchInput = screen.getByRole('searchbox', { name: /search source connections/i });
+    await user.type(searchInput, 'zzz-no-match');
+
+    // Both the deep-linked selectedItemId and actively edited row remain visible.
+    expect(screen.getByText('billing-bak-archive')).toBeInTheDocument();
+    expect(screen.getByText('prod-clinical-pg')).toBeInTheDocument();
+    expect(
+      screen.getByRole('form', { name: /edit source connection prod-clinical-pg/i }),
+    ).toBeInTheDocument();
+  });
+
+  it('renders pipeline usage badges (N pipelines, 1 pipeline, Unused) and invokes onOpenPipelines on click', async () => {
+    const user = userEvent.setup();
+    const onOpenPipelines = vi.fn();
+    const bakConnection: Connection = {
+      id: '00000000-0000-4000-8001-000000000515',
+      name: 'billing-bak-archive',
+      kind: 'mssql-bak',
+      config: { uri: 's3://synthetic-backups/billing-nightly.bak' },
+      secret_id: null,
+      ssh_tunnel_secret_id: null,
+      created_by: '00000000-0000-4000-8001-000000000005',
+      created_at: '2026-11-02T09:46:00Z',
+    };
+    const unusedConnection: Connection = {
+      id: '00000000-0000-4000-8001-000000000516',
+      name: 'staging-crm-pg',
+      kind: 'postgres',
+      config: { host: 'crm.synthetic.example', port: 5432, database: 'crm' },
+      secret_id: null,
+      ssh_tunnel_secret_id: null,
+      created_by: '00000000-0000-4000-8001-000000000005',
+      created_at: '2026-11-02T09:46:00Z',
+    };
+    const counts = new Map<string, number>([
+      [PG_CONNECTION.id, 3],
+      [bakConnection.id, 1],
+      [unusedConnection.id, 0],
+    ]);
+
+    render(
+      <SectionHarness
+        canManageKeys={true}
+        items={[PG_CONNECTION, bakConnection, unusedConnection]}
+        getPipelineUsageCount={(item) => counts.get(item.id)}
+        onOpenPipelines={onOpenPipelines}
+        onUpdate={vi.fn()}
+      />,
+    );
+
+    const multiBadge = screen.getByRole('button', {
+      name: /view 3 pipelines using prod-clinical-pg/i,
+    });
+    expect(multiBadge).toHaveTextContent('3 pipelines');
+    await user.click(multiBadge);
+    expect(onOpenPipelines).toHaveBeenCalledWith(PG_CONNECTION);
+
+    const singleBadge = screen.getByRole('button', {
+      name: /view 1 pipeline using billing-bak-archive/i,
+    });
+    expect(singleBadge).toHaveTextContent('1 pipeline');
+
+    expect(screen.getByText('Unused')).toBeInTheDocument();
   });
 });

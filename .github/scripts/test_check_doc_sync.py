@@ -642,7 +642,7 @@ class CheckDocSyncTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0, msg=f"stderr: {proc.stderr}")
         self.assertIn("Doc-sync contract check passed", proc.stdout)
         self.assertIn("25 migration(s)", proc.stdout)
-        self.assertIn("41 workspace benchmark(s)", proc.stdout)
+        self.assertIn("42 workspace benchmark(s)", proc.stdout)
 
     def test_valid_fixture_passes_cli(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -2465,6 +2465,74 @@ class PreCommitHookParityTest(unittest.TestCase):
             self.assertIn("docs/deck/unbak-plan.html is stale or unstaged", proc.stderr)
             self.assertIn("python3 docs/deck/build.py", invocations)
             self.assertNotIn("python3 .github/scripts/check_doc_sync.py", invocations)
+
+    def test_pre_commit_rustfmt_toml_checks_workspace_and_fuzz_formatting(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root, log_path, env = self._init_temp_repo(Path(tmpdir))
+            proc, invocations = self._run_hook_for_staged_path(
+                repo_root, log_path, env, "rustfmt.toml"
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=f"hook failed for rustfmt.toml: stdout={proc.stdout!r} stderr={proc.stderr!r}",
+            )
+            self.assertIn("cargo fmt --all --check", invocations)
+            self.assertIn("cargo fmt --manifest-path fuzz/Cargo.toml --all --check", invocations)
+
+    def test_pre_commit_hand_edited_deck_html_fails_when_rebuild_differs(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root, log_path, env = self._init_temp_repo(Path(tmpdir))
+            python_stub = repo_root / ".stub-bin" / "python3"
+            python_stub.write_text(
+                "#!/usr/bin/env sh\n"
+                f'printf "%s %s\\n" "python3" "$*" >> "{log_path}"\n'
+                'if [ "${1:-}" = "docs/deck/build.py" ]; then\n'
+                '    printf "%s\\n" "<html>generated</html>" > docs/deck/unbak-plan.html\n'
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            python_stub.chmod(
+                python_stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+            )
+
+            proc, invocations = self._run_hook_for_staged_path(
+                repo_root, log_path, env, "docs/deck/unbak-plan.html"
+            )
+            self.assertNotEqual(proc.returncode, 0)
+            self.assertIn("docs/deck/unbak-plan.html is stale or unstaged", proc.stderr)
+            self.assertIn("python3 docs/deck/build.py", invocations)
+
+    def test_pre_commit_rebuilt_deck_html_passes_when_rebuild_matches(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            repo_root, log_path, env = self._init_temp_repo(Path(tmpdir))
+            python_stub = repo_root / ".stub-bin" / "python3"
+            python_stub.write_text(
+                "#!/usr/bin/env sh\n"
+                f'printf "%s %s\\n" "python3" "$*" >> "{log_path}"\n'
+                'if [ "${1:-}" = "docs/deck/build.py" ]; then\n'
+                '    printf "%s\\n" "test content" > docs/deck/unbak-plan.html\n'
+                "fi\n"
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            python_stub.chmod(
+                python_stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH
+            )
+
+            proc, invocations = self._run_hook_for_staged_path(
+                repo_root, log_path, env, "docs/deck/unbak-plan.html"
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                msg=(
+                    "hook failed for up-to-date docs/deck/unbak-plan.html: "
+                    f"stdout={proc.stdout!r} stderr={proc.stderr!r}"
+                ),
+            )
+            self.assertIn("python3 docs/deck/build.py", invocations)
 
 if __name__ == "__main__":
     unittest.main()

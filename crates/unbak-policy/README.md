@@ -16,7 +16,7 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `CustomCategoryValue`, `RowRule`, `EntityBinding`, `EnvironmentTag`, `EntityType`, `PolicyState`,
   `SubsettingConfig`, `LookupTableMode` (`full`, `referenced_only`), `OutOfSubsetTableMode` (`full`, `truncate`), `CycleBreakEdge`, and
   `VirtualForeignKey`) and re-exports `ClassificationLabel` from `unbak-core`, with deterministic
-  JSON and YAML serialization.
+  JSON serialization.
 - Implements shared typed constant literal parsing and validation (`constant_literal.rs`:
   `ParsedConstant` and `parse_constant_literal`, re-exported from `lib.rs`) shared between
   `unbak-policy` compile-time validation and `unbak-deid` runtime Arrow materialization for
@@ -38,7 +38,7 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
 - Implements single-table compilation (`PolicyCompiler::compile` producing a `CompiledTablePlan`
   with the minimal `unbak_core::Selection` required from the source, validating `consistent_with`
   reference columns against the table catalog and compiling them into `consistency_key_column` on
-  `CompiledColumnPlan` / `CompiledColumnOverride`) and multi-table FK-graph
+  `CompiledColumnPlan` / `CompiledConditionalRule`) and multi-table FK-graph
   subsetting compilation (`subset.rs`: `PolicyCompiler::compile_policy` for `PolicyState::Approved`
   policies and `PolicyCompiler::compile_policy_preview` for preview/validation regardless of state,
   validating finite decimal `sample_percent` targets in `0.01..=100.0`),

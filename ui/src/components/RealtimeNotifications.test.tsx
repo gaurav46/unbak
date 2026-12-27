@@ -1002,16 +1002,198 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
     expect(dismissToastSpy).toHaveBeenCalledWith(SAMPLE_EVENT.id);
   });
 
-  it('invokes refreshWorkspace when clicking Refresh now in syncing and sync_failed states and restores focus on recovery', async () => {
-    const user = userEvent.setup();
-    const refreshSpy = vi.fn().mockResolvedValue(undefined);
+  it.each<{
+    label: string;
+    feed: readonly LiveNotificationItem[];
+  }>([
+    {
+      label: 'populated feed',
+      feed: [{ event: SAMPLE_EVENT, read: false }],
+    },
+    {
+      label: 'empty feed',
+      feed: [],
+    },
+  ])(
+    'preserves Refresh now focus across sync_failed -> syncing -> connected ($label), suppresses duplicate refreshes, and announces transitions',
+    async ({ feed }) => {
+      const user = userEvent.setup();
+      let resolveRefresh: (() => void) | undefined;
+      const refreshSpy = vi.fn(
+        () =>
+          new Promise<void>((resolve) => {
+            resolveRefresh = resolve;
+          }),
+      );
 
-    function StatefulSyncRecoveryHarness() {
+      function StatefulSyncRecoveryHarness() {
+        const [connectionState, setConnectionState] =
+          useState<RealtimeConnectionState>('sync_failed');
+        const unreadCount = feed.reduce((acc, item) => acc + (item.read ? 0 : 1), 0);
+
+        const refreshWorkspace = async () => {
+          setConnectionState('syncing');
+          await refreshSpy();
+          setConnectionState('connected');
+        };
+
+        return (
+          <RealtimeTestProviders
+            connectionState={connectionState}
+            feedOverrides={{ feed, unreadCount }}
+            actionOverrides={{ refreshWorkspace }}
+          >
+            <RealtimeHeaderControls onNavigate={vi.fn()} />
+          </RealtimeTestProviders>
+        );
+      }
+
+      render(<StatefulSyncRecoveryHarness />);
+
+      const liveStatus = screen.getByRole('status');
+      expect(liveStatus).toHaveAttribute('aria-live', 'polite');
+      expect(liveStatus).toHaveAttribute('aria-atomic', 'true');
+      expect(liveStatus).toBeEmptyDOMElement();
+
+      const badge = screen.getByRole('group', { name: 'Live sync status: sync_failed' });
+      expect(badge).toHaveTextContent('Sync incomplete');
+
+      await user.click(screen.getByRole('button', { name: /live notifications/i }));
+      const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+      const closeButton = within(dialog).getByRole('button', { name: /close notifications/i });
+      const refreshButton = within(dialog).getByRole('button', { name: /refresh now/i });
+
+      refreshButton.focus();
+      await user.keyboard('{Enter}');
+
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      expect(screen.getByRole('group', { name: 'Live sync status: syncing' })).toHaveTextContent(
+        'Syncing…',
+      );
+      expect(within(dialog).getByRole('button', { name: /refresh now/i })).toBe(refreshButton);
+      expect(refreshButton).toHaveFocus();
+      expect(refreshButton).toHaveAttribute('aria-busy', 'true');
+      expect(refreshButton).toHaveAttribute('aria-disabled', 'true');
+      expect(refreshButton).not.toBeDisabled();
+      expect(liveStatus).toHaveTextContent(/refreshing active views and permissions/i);
+
+      // Duplicate activation while soft-disabled must not trigger another refresh.
+      await user.keyboard('{Enter}');
+      expect(refreshSpy).toHaveBeenCalledTimes(1);
+      expect(refreshButton).toHaveFocus();
+
+      await act(async () => {
+        resolveRefresh?.();
+        await Promise.resolve();
+      });
+
+      expect(screen.getByRole('group', { name: 'Live sync status: connected' })).toHaveTextContent(
+        'Live Sync',
+      );
+      expect(
+        within(dialog).queryByRole('button', { name: /refresh now/i }),
+      ).not.toBeInTheDocument();
+      expect(closeButton).toHaveFocus();
+      expect(liveStatus).toHaveTextContent(/live sync restored/i);
+    },
+  );
+
+  it('keeps focus on Refresh now across sync_failed -> syncing -> sync_failed retries and announces each transition', async () => {
+    const user = userEvent.setup();
+    let finishAttempt: ((outcome: 'connected' | 'sync_failed') => void) | undefined;
+    const refreshSpy = vi.fn(
+      () =>
+        new Promise<'connected' | 'sync_failed'>((resolve) => {
+          finishAttempt = resolve;
+        }),
+    );
+
+    function StatefulSyncRetryHarness() {
       const [connectionState, setConnectionState] =
         useState<RealtimeConnectionState>('sync_failed');
 
       const refreshWorkspace = async () => {
-        await refreshSpy();
+        setConnectionState('syncing');
+        const nextState = await refreshSpy();
+        setConnectionState(nextState);
+      };
+
+      return (
+        <RealtimeTestProviders
+          connectionState={connectionState}
+          feedOverrides={{
+            feed: [{ event: SAMPLE_EVENT, read: false }],
+            unreadCount: 1,
+          }}
+          actionOverrides={{ refreshWorkspace }}
+        >
+          <RealtimeHeaderControls onNavigate={vi.fn()} />
+        </RealtimeTestProviders>
+      );
+    }
+
+    render(<StatefulSyncRetryHarness />);
+
+    const liveStatus = screen.getByRole('status');
+    expect(liveStatus).toBeEmptyDOMElement();
+
+    await user.click(screen.getByRole('button', { name: /live notifications \(1 unread\)/i }));
+    const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
+    const closeButton = within(dialog).getByRole('button', { name: /close notifications/i });
+    const refreshButton = within(dialog).getByRole('button', { name: /refresh now/i });
+
+    refreshButton.focus();
+    await user.keyboard('{Enter}');
+
+    expect(refreshSpy).toHaveBeenCalledTimes(1);
+    expect(refreshButton).toHaveFocus();
+    expect(refreshButton).toHaveAttribute('aria-busy', 'true');
+    expect(refreshButton).toHaveAttribute('aria-disabled', 'true');
+    expect(liveStatus).toHaveTextContent(/refreshing active views and permissions/i);
+
+    await act(async () => {
+      finishAttempt?.('sync_failed');
+      await Promise.resolve();
+    });
+
+    expect(screen.getByRole('group', { name: 'Live sync status: sync_failed' })).toHaveTextContent(
+      'Sync incomplete',
+    );
+    expect(within(dialog).getByRole('button', { name: /refresh now/i })).toBe(refreshButton);
+    expect(refreshButton).toHaveFocus();
+    expect(refreshButton).not.toHaveAttribute('aria-busy');
+    expect(refreshButton).not.toHaveAttribute('aria-disabled');
+    expect(liveStatus).toHaveTextContent(/sync incomplete/i);
+
+    // Retry again and succeed: focus restores to Close notifications.
+    await user.keyboard('{Enter}');
+    expect(refreshSpy).toHaveBeenCalledTimes(2);
+    expect(refreshButton).toHaveFocus();
+    expect(liveStatus).toHaveTextContent(/refreshing active views and permissions/i);
+
+    await act(async () => {
+      finishAttempt?.('connected');
+      await Promise.resolve();
+    });
+
+    expect(within(dialog).queryByRole('button', { name: /refresh now/i })).not.toBeInTheDocument();
+    expect(closeButton).toHaveFocus();
+    expect(liveStatus).toHaveTextContent(/live sync restored/i);
+  });
+
+  it('does not steal focus if the user tabs away from Refresh now before sync recovers', async () => {
+    const user = userEvent.setup();
+    let resolveRefresh: (() => void) | undefined;
+
+    function StatefulBackgroundRecoveryHarness() {
+      const [connectionState, setConnectionState] =
+        useState<RealtimeConnectionState>('sync_failed');
+
+      const refreshWorkspace = async () => {
+        setConnectionState('syncing');
+        await new Promise<void>((resolve) => {
+          resolveRefresh = resolve;
+        });
         setConnectionState('connected');
       };
 
@@ -1029,24 +1211,28 @@ describe('RealtimeHeaderControls per-item read tracking and route-based labels',
       );
     }
 
-    render(<StatefulSyncRecoveryHarness />);
+    render(<StatefulBackgroundRecoveryHarness />);
 
-    const badge = screen.getByRole('group', { name: 'Live sync status: sync_failed' });
-    expect(badge).toHaveTextContent('Sync incomplete');
-
+    const liveStatus = screen.getByRole('status');
     await user.click(screen.getByRole('button', { name: /live notifications \(1 unread\)/i }));
     const dialog = screen.getByRole('dialog', { name: /live activity notifications/i });
-    const closeButton = within(dialog).getByRole('button', { name: /close notifications/i });
+    const keepToastsButton = within(dialog).getByRole('button', { name: /keep toasts open/i });
     const refreshButton = within(dialog).getByRole('button', { name: /refresh now/i });
 
     refreshButton.focus();
     await user.keyboard('{Enter}');
+    expect(refreshButton).toHaveFocus();
 
-    expect(refreshSpy).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('group', { name: 'Live sync status: connected' })).toHaveTextContent(
-      'Live Sync',
-    );
+    keepToastsButton.focus();
+    expect(keepToastsButton).toHaveFocus();
+
+    await act(async () => {
+      resolveRefresh?.();
+      await Promise.resolve();
+    });
+
     expect(within(dialog).queryByRole('button', { name: /refresh now/i })).not.toBeInTheDocument();
-    expect(closeButton).toHaveFocus();
+    expect(keepToastsButton).toHaveFocus();
+    expect(liveStatus).toHaveTextContent(/live sync restored/i);
   });
 });
