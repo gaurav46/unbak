@@ -253,7 +253,7 @@ async fn zstd_mssqlbak_v2_end_to_end_source_discover_plan_read() {
     );
 
     let source = MssqlBakSource::from_bytes(zstd_bak);
-    assert!(source.capabilities().columnstore);
+    assert!(!source.capabilities().columnstore);
     let budget = Arc::new(ByteBudget::new(32 * 1024 * 1024).expect("budget"));
     let ctx = Ctx::new(
         RunId::new("zstd-e2e"),
