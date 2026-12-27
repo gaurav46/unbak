@@ -4189,9 +4189,11 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             }],
                             rows: vec![],
                         }],
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -4238,6 +4240,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -4267,6 +4272,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -4326,9 +4334,11 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
+            virtual_foreign_keys: Vec::new(),
         }
     }
 
@@ -4588,6 +4598,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await

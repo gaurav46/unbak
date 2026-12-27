@@ -16,7 +16,8 @@ use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use unbak_core::{KeyProvider, SecretBytes, Transform};
 use unbak_policy::{
     BoundPredicate, ColumnRule, CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan,
-    DEFAULT_MAX_CATEGORICAL_DISTINCT, EntityType, ParsedConstant, RowPredicate, TableMode,
+    DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityType,
+    ParsedConstant, RowPredicate, TableMode,
 };
 use unbak_types::LogicalType;
 use zeroize::Zeroizing;
@@ -146,6 +147,7 @@ where
 struct BatchDeidContext<'a> {
     batch: &'a RecordBatch,
     entity_keys: BTreeMap<&'a str, EntityKeyColumn<'a>>,
+    evaluated_outputs: BTreeMap<&'a str, ArrayRef>,
     date_offsets: BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>,
     linked_fake_seeds: BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>,
     categorical_rng: CsprngStream,
@@ -160,6 +162,7 @@ impl<'a> BatchDeidContext<'a> {
         Self {
             batch,
             entity_keys: BTreeMap::new(),
+            evaluated_outputs: BTreeMap::new(),
             date_offsets: BTreeMap::new(),
             linked_fake_seeds: BTreeMap::new(),
             categorical_rng: CsprngStream::default(),
@@ -169,6 +172,11 @@ impl<'a> BatchDeidContext<'a> {
             stats: BatchDeidStats::default(),
         }
     }
+}
+
+struct RegisteredCategoricalProfiler {
+    profiler: CategoricalProfiler,
+    partition_by: Vec<String>,
 }
 
 /// Arrow-native deterministic de-identification transform executing a compiled
@@ -197,7 +205,8 @@ pub struct DeidTransform {
     bound_schema: RwLock<Option<Arc<BoundSchemaCache>>>,
     bound_excludes: RwLock<Option<Arc<BoundPredicateCache>>>,
     bound_conditionals: RwLock<Option<Arc<BoundPredicateCache>>>,
-    categorical_profilers: BTreeMap<String, CategoricalProfiler>,
+    column_eval_order: Vec<usize>,
+    categorical_profilers: BTreeMap<String, RegisteredCategoricalProfiler>,
     categorical_profiles: BTreeMap<String, CategoricalProfile>,
     entity_links: Option<EntityLinkMap>,
     date_ref: DateShiftRef,
@@ -266,6 +275,8 @@ impl DeidTransform {
             &mut categorical_profilers,
         )?;
 
+        let column_eval_order = compute_column_eval_order(&plan, &output_col_indices);
+
         Ok(Self {
             plan,
             output_schema,
@@ -286,6 +297,7 @@ impl DeidTransform {
             bound_schema: RwLock::new(None),
             bound_excludes: RwLock::new(None),
             bound_conditionals: RwLock::new(None),
+            column_eval_order,
             categorical_profilers,
             categorical_profiles: BTreeMap::new(),
             entity_links: None,
@@ -359,14 +371,29 @@ impl DeidTransform {
         }
 
         let filtered_index = index_schema_fields(filtered.schema_ref().as_ref());
-        for (col_name, profiler) in &mut self.categorical_profilers {
+        for (col_name, entry) in &mut self.categorical_profilers {
             let col_idx = filtered_index
                 .get(col_name.as_str())
                 .copied()
                 .ok_or_else(|| DeidError::MissingColumn {
                     column: col_name.clone(),
                 })?;
-            profiler.observe_array(col_name, filtered.column(col_idx).as_ref())?;
+            let mut partition_arrays: Vec<&dyn Array> =
+                Vec::with_capacity(entry.partition_by.len());
+            for part_col in &entry.partition_by {
+                let part_idx = filtered_index
+                    .get(part_col.as_str())
+                    .copied()
+                    .ok_or_else(|| DeidError::MissingColumn {
+                        column: part_col.clone(),
+                    })?;
+                partition_arrays.push(filtered.column(part_idx).as_ref());
+            }
+            entry.profiler.observe_array_with_partitions(
+                col_name,
+                filtered.column(col_idx).as_ref(),
+                &partition_arrays,
+            )?;
         }
         Ok(())
     }
@@ -375,9 +402,9 @@ impl DeidTransform {
     /// Pass 2 deterministic resampling inside [`Transform::apply`].
     pub fn finalize_categorical_profiles(&mut self) {
         let profilers = std::mem::take(&mut self.categorical_profilers);
-        for (col_name, profiler) in profilers {
+        for (col_name, entry) in profilers {
             self.categorical_profiles
-                .insert(col_name, profiler.finish());
+                .insert(col_name, entry.profiler.finish());
         }
     }
 
@@ -460,12 +487,36 @@ impl DeidTransform {
             }
         }
 
-        // 4. Transform each output column in exact compiled output order (hidden & Drop columns
-        //    are never emitted).
-        let mut out_arrays: Vec<ArrayRef> = Vec::with_capacity(self.plan.output_columns.len());
+        // 4. Transform each output column in topological dependency order (so chained partitioned
+        //    categorical columns see their parent's resampled values), then assemble in exact
+        //    compiled output order (hidden & Drop columns are never emitted).
+        let out_arrays =
+            self.evaluate_output_columns(&filtered, &bound_schema, &cond_masks, n, &mut ctx)?;
+
+        let out = RecordBatch::try_new(Arc::clone(&self.output_schema), out_arrays)
+            .map_err(|err| DeidError::arrow("build_output_batch", &err))?;
+        #[cfg(test)]
+        if let Some(slot) = stats_out {
+            ctx.stats.categorical_rng_seeds = ctx.categorical_rng.seed_count();
+            ctx.stats.scramble_rng_seeds = ctx.scramble_scratch.seed_count();
+            *slot = ctx.stats;
+        }
+        Ok(out)
+    }
+
+    fn evaluate_output_columns<'a>(
+        &'a self,
+        filtered: &'a RecordBatch,
+        bound_schema: &BoundSchemaCache,
+        cond_masks: &[BooleanArray],
+        n: usize,
+        ctx: &mut BatchDeidContext<'a>,
+    ) -> Result<Vec<ArrayRef>> {
+        let mut out_slots: Vec<Option<ArrayRef>> = vec![None; self.plan.output_columns.len()];
         let mut active_overrides = Vec::new();
         let mut winning_slot = Vec::new();
-        for (col_idx, col_plan) in self.plan.output_columns.iter().enumerate() {
+        for &col_idx in &self.column_eval_order {
+            let col_plan = &self.plan.output_columns[col_idx];
             let input_idx = bound_schema
                 .output_column_indices
                 .get(col_idx)
@@ -502,20 +553,22 @@ impl DeidTransform {
                 &active_overrides,
                 &mut winning_slot,
                 n,
-                &mut ctx,
+                ctx,
             )?;
-            out_arrays.push(out_col);
+            ctx.evaluated_outputs
+                .insert(col_plan.name.as_str(), Arc::clone(&out_col));
+            out_slots[col_idx] = Some(out_col);
         }
 
-        let out = RecordBatch::try_new(Arc::clone(&self.output_schema), out_arrays)
-            .map_err(|err| DeidError::arrow("build_output_batch", &err))?;
-        #[cfg(test)]
-        if let Some(slot) = stats_out {
-            ctx.stats.categorical_rng_seeds = ctx.categorical_rng.seed_count();
-            ctx.stats.scramble_rng_seeds = ctx.scramble_scratch.seed_count();
-            *slot = ctx.stats;
-        }
-        Ok(out)
+        out_slots
+            .into_iter()
+            .enumerate()
+            .map(|(col_idx, slot)| {
+                slot.ok_or_else(|| DeidError::MissingColumn {
+                    column: self.plan.output_columns[col_idx].name.clone(),
+                })
+            })
+            .collect()
     }
 
     fn apply_column_slot<'a>(
@@ -1277,6 +1330,8 @@ impl DeidTransform {
                 consistent,
                 key_ref,
                 max_categories,
+                partition_by,
+                max_partitions,
                 ..
             } => {
                 let key_ctx = self.resolve_optional_consistent_key_context(
@@ -1288,13 +1343,40 @@ impl DeidTransform {
                     ctx.batch,
                     &mut ctx.entity_keys,
                 )?;
+                let mut partition_arrays: Vec<&dyn Array> = Vec::with_capacity(partition_by.len());
+                for part_col in partition_by {
+                    if let Some(evaluated) = ctx.evaluated_outputs.get(part_col.as_str()) {
+                        partition_arrays.push(evaluated.as_ref());
+                    } else if let Some(col_arr) = ctx.batch.column_by_name(part_col) {
+                        partition_arrays.push(col_arr.as_ref());
+                    } else {
+                        return Err(DeidError::MissingColumn {
+                            column: part_col.clone(),
+                        });
+                    }
+                }
                 let owned_profile;
                 let profile = if let Some(profile) = self.categorical_profiles.get(&col_plan.name) {
                     profile
                 } else {
                     let cap = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
-                    let mut profiler = CategoricalProfiler::new(cap);
-                    profiler.observe_array(&col_plan.name, src_arr.as_ref())?;
+                    let max_parts = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
+                    let mut profiler = CategoricalProfiler::new_partitioned(cap, max_parts);
+                    let mut src_part_arrays: Vec<&dyn Array> =
+                        Vec::with_capacity(partition_by.len());
+                    for part_col in partition_by {
+                        let col_arr = ctx.batch.column_by_name(part_col).ok_or_else(|| {
+                            DeidError::MissingColumn {
+                                column: part_col.clone(),
+                            }
+                        })?;
+                        src_part_arrays.push(col_arr.as_ref());
+                    }
+                    profiler.observe_array_with_partitions(
+                        &col_plan.name,
+                        src_arr.as_ref(),
+                        &src_part_arrays,
+                    )?;
                     owned_profile = profiler.finish();
                     &owned_profile
                 };
@@ -1310,6 +1392,7 @@ impl DeidTransform {
                     &col_plan.name,
                     src_arr.as_ref(),
                     profile,
+                    &partition_arrays,
                     key_ctx.entity_type,
                     key_ctx.entity_keys,
                     row_indices,
@@ -1612,16 +1695,76 @@ fn compile_tokenize_for_rule(
 }
 
 fn register_categorical_profiler(
-    profilers: &mut BTreeMap<String, CategoricalProfiler>,
+    profilers: &mut BTreeMap<String, RegisteredCategoricalProfiler>,
     column: &str,
     rule: &ColumnRule,
 ) {
-    if let ColumnRule::Categorical { max_categories, .. } = rule {
+    if let ColumnRule::Categorical {
+        max_categories,
+        partition_by,
+        max_partitions,
+        ..
+    } = rule
+    {
         let cap = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
+        let max_parts = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
         profilers
             .entry(column.to_owned())
-            .or_insert_with(|| CategoricalProfiler::new(cap));
+            .or_insert_with(|| RegisteredCategoricalProfiler {
+                profiler: CategoricalProfiler::new_partitioned(cap, max_parts),
+                partition_by: partition_by.clone(),
+            });
     }
+}
+
+fn compute_column_eval_order(
+    plan: &CompiledTablePlan,
+    output_col_indices: &HashMap<&str, usize>,
+) -> Vec<usize> {
+    fn dfs(idx: usize, deps: &[Vec<usize>], visited: &mut [u8], order: &mut Vec<usize>) {
+        if visited[idx] != 0 {
+            return;
+        }
+        visited[idx] = 1;
+        for &dep in &deps[idx] {
+            dfs(dep, deps, visited, order);
+        }
+        visited[idx] = 2;
+        order.push(idx);
+    }
+
+    let n = plan.output_columns.len();
+    let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut has_any_dep = false;
+    let mut add_deps_for = |idx: usize, rule: &ColumnRule| {
+        if let ColumnRule::Categorical { partition_by, .. } = rule {
+            for part_col in partition_by {
+                if let Some(&dep_idx) = output_col_indices.get(part_col.as_str())
+                    && dep_idx != idx
+                {
+                    deps[idx].push(dep_idx);
+                    has_any_dep = true;
+                }
+            }
+        }
+    };
+    for (idx, col_plan) in plan.output_columns.iter().enumerate() {
+        add_deps_for(idx, &col_plan.rule);
+    }
+    for cond in &plan.conditional_rules {
+        if let Some(&idx) = output_col_indices.get(cond.column.as_str()) {
+            add_deps_for(idx, &cond.rule);
+        }
+    }
+    if !has_any_dep {
+        return (0..n).collect();
+    }
+    let mut visited = vec![0u8; n]; // 0 = unvisited, 1 = visiting, 2 = visited
+    let mut order = Vec::with_capacity(n);
+    for idx in 0..n {
+        dfs(idx, &deps, &mut visited, &mut order);
+    }
+    order
 }
 
 fn compile_column_rule_hmac(
@@ -1727,7 +1870,7 @@ fn compile_base_column_plans<'a>(
     plan: &'a CompiledTablePlan,
     table_name: &str,
     keys: &BTreeMap<String, SecretBytes>,
-    categorical_profilers: &mut BTreeMap<String, CategoricalProfiler>,
+    categorical_profilers: &mut BTreeMap<String, RegisteredCategoricalProfiler>,
 ) -> Result<CompiledBasePlans<'a>> {
     let mut output_col_indices: HashMap<&'a str, usize> =
         HashMap::with_capacity(plan.output_columns.len());
@@ -1806,7 +1949,7 @@ fn compile_conditional_rules(
     table_name: &str,
     output_col_indices: &HashMap<&str, usize>,
     keys: &BTreeMap<String, SecretBytes>,
-    categorical_profilers: &mut BTreeMap<String, CategoricalProfiler>,
+    categorical_profilers: &mut BTreeMap<String, RegisteredCategoricalProfiler>,
 ) -> Result<CompiledConditionalPlans> {
     let mut conditional_rules_by_column: Vec<Vec<usize>> =
         vec![Vec::new(); plan.output_columns.len()];
@@ -2012,6 +2155,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let classifications = BTreeMap::from([
@@ -2205,6 +2349,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let classifications = BTreeMap::from([
@@ -2459,6 +2604,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let classifications = BTreeMap::from([
@@ -2608,6 +2754,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let classifications = BTreeMap::from([
@@ -2984,6 +3131,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let classifications = BTreeMap::from([
@@ -3536,6 +3684,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
@@ -3690,6 +3839,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let classifications = BTreeMap::from([
@@ -3782,6 +3932,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let classifications = BTreeMap::from([
             ("id".to_owned(), ClassificationLabel::Public),
@@ -3855,6 +4006,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let deid_plan =
@@ -3997,6 +4149,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let classifications = BTreeMap::from([
             ("id".to_owned(), ClassificationLabel::Public),
@@ -4122,6 +4275,10 @@ mod tests {
         );
     }
 
+    #[expect(
+        clippy::too_many_lines,
+        reason = "end-to-end batch predicate binding regression test"
+    )]
     #[tokio::test]
     async fn deid_transform_binds_predicates_once_per_schema_across_batches() {
         let col = |name: &str, ordinal: u32, logical_type: LogicalType, pk: bool| ColumnMeta {
@@ -4173,6 +4330,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let classifications = ["id", "status", "region"]
             .into_iter()
@@ -4338,6 +4496,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let classifications = BTreeMap::from([
             ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
@@ -4843,6 +5002,8 @@ mod tests {
                             key_ref: None,
                             consistent_with: None,
                             max_categories: Some(16),
+                            partition_by: Vec::new(),
+                            max_partitions: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -4868,6 +5029,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let classifications = BTreeMap::from([
             ("id".to_owned(), ClassificationLabel::Public),
@@ -5020,6 +5182,8 @@ mod tests {
                             key_ref: Some("k-tok".to_owned()),
                             consistent_with: Some("account_id".to_owned()),
                             max_categories: None,
+                            partition_by: Vec::new(),
+                            max_partitions: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -5045,6 +5209,7 @@ mod tests {
                 row_rules: vec![],
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         let classifications = BTreeMap::from([
@@ -5285,6 +5450,7 @@ mod tests {
                 row_rules: vec![],
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
         let self_compiled =
             PolicyCompiler::compile(&self_spec, &meta, &classifications).expect("self compile");
@@ -5370,6 +5536,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let cls = BTreeMap::from([
             ("flag".to_owned(), ClassificationLabel::Public),
@@ -5462,6 +5629,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let classifications = BTreeMap::from([("count".to_owned(), ClassificationLabel::Public)]);
         let mut plan = PolicyCompiler::compile(&spec, &meta, &classifications).unwrap();
@@ -5533,6 +5701,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let cls = BTreeMap::from([
             ("flag".to_owned(), ClassificationLabel::Public),
@@ -5686,6 +5855,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let cls = BTreeMap::from([("payload".to_owned(), ClassificationLabel::PhiDirect)]);
         let compiled = PolicyCompiler::compile(&spec, &meta, &cls).unwrap();
@@ -5836,6 +6006,8 @@ mod tests {
                     key_ref: Some("k-fake".to_owned()),
                     max_categories: Some(16),
                     consistent_with: None,
+                    partition_by: Vec::new(),
+                    max_partitions: None,
                 },
             ),
             ColumnPolicy::new(
@@ -5915,6 +6087,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let cls = BTreeMap::from([
             ("member_id".to_owned(), ClassificationLabel::PhiDirect),
@@ -6409,6 +6582,7 @@ mod tests {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let cls = BTreeMap::from([
             ("flag".to_owned(), ClassificationLabel::Public),
@@ -6500,5 +6674,249 @@ mod tests {
         .unwrap();
         let (_out, null_stats) = transform.apply_inner_with_stats(&all_null_batch).unwrap();
         assert_eq!(null_stats.scramble_rng_seeds, 0);
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn partitioned_categorical_two_pass_hidden_col_consistent_and_chained() {
+        // Table has:
+        // - `hidden_band`: omitted from policy (hidden source column, projected as helper)
+        // - `department`: Categorical partitioned by `hidden_band` (consistent: true)
+        // - `diagnosis_code`: Categorical partitioned by `department` (chained!)
+        //   declared BEFORE `department` to prove topological evaluation order in Pass 2.
+        let table = TableId::new("dbo", "Encounters");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col_meta(0, "hidden_band", LogicalType::Utf8, true),
+                col_meta(1, "department", LogicalType::Utf8, true),
+                col_meta(2, "diagnosis_code", LogicalType::Utf8, true),
+            ],
+            primary_key: Vec::new(),
+            foreign_keys: Vec::new(),
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let spec = PolicySpec {
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            id: "partitioned-categorical".into(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table,
+                columns: vec![
+                    ColumnPolicy::new(
+                        "diagnosis_code",
+                        ColumnRule::Categorical {
+                            max_categories: Some(64),
+                            consistent: true,
+                            key_ref: Some("k-fake".into()),
+                            consistent_with: None,
+                            partition_by: vec!["department".into()],
+                            max_partitions: Some(16),
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "department",
+                        ColumnRule::Categorical {
+                            max_categories: Some(64),
+                            consistent: true,
+                            key_ref: Some("k-fake".into()),
+                            consistent_with: None,
+                            partition_by: vec!["hidden_band".into()],
+                            max_partitions: Some(16),
+                        },
+                    ),
+                ],
+                row_rules: Vec::new(),
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+
+        let cls = BTreeMap::from([
+            ("hidden_band".to_owned(), ClassificationLabel::PhiQuasi),
+            ("department".to_owned(), ClassificationLabel::PhiQuasi),
+            ("diagnosis_code".to_owned(), ClassificationLabel::PhiQuasi),
+        ]);
+        let table_plan = PolicyCompiler::compile(&spec, &meta, &cls).expect("compile");
+        assert!(
+            table_plan.hidden_columns.iter().any(|c| c == "hidden_band"),
+            "hidden_band must be a hidden helper column"
+        );
+
+        let keys = test_keys().await;
+        let mut transform = DeidTransform::from_plan(table_plan, &keys).await.unwrap();
+        assert!(transform.needs_categorical_profiling());
+
+        let input_schema = Arc::new(Schema::new(vec![
+            Field::new("hidden_band", DataType::Utf8, true),
+            Field::new("department", DataType::Utf8, true),
+            Field::new("diagnosis_code", DataType::Utf8, true),
+        ]));
+
+        // Two batches for Pass 1 profiling.
+        let batch1 = RecordBatch::try_new(
+            Arc::clone(&input_schema),
+            vec![
+                Arc::new(StringArray::from(vec![
+                    Some("peds"),
+                    Some("peds"),
+                    Some("adult"),
+                    Some("adult"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("PedsCardio"),
+                    Some("PedsCardio"),
+                    Some("AdultOnc"),
+                    Some("AdultOnc"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("Q21"),
+                    None,
+                    Some("C50"),
+                    Some("C51"),
+                ])),
+            ],
+        )
+        .unwrap();
+        let batch2 = RecordBatch::try_new(
+            Arc::clone(&input_schema),
+            vec![
+                Arc::new(StringArray::from(vec![Some("peds"), Some("adult")])),
+                Arc::new(StringArray::from(vec![
+                    Some("PedsCardio"),
+                    Some("AdultOnc"),
+                ])),
+                Arc::new(StringArray::from(vec![Some("Q22"), Some("C50")])),
+            ],
+        )
+        .unwrap();
+
+        transform.profile_batch(&batch1).unwrap();
+        transform.profile_batch(&batch2).unwrap();
+        transform.finalize_categorical_profiles();
+
+        // Pass 2: output schema must drop `hidden_band`.
+        let out1 = transform.apply(batch1.clone()).unwrap();
+        let out2 = transform.apply(batch1).unwrap();
+        assert_eq!(out1.num_columns(), 2);
+        assert!(out1.schema().index_of("hidden_band").is_err());
+
+        let dept_idx = out1.schema().index_of("department").unwrap();
+        let diag_idx = out1.schema().index_of("diagnosis_code").unwrap();
+        let dept1 = out1
+            .column(dept_idx)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let diag1 = out1
+            .column(diag_idx)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let diag2 = out2
+            .column(diag_idx)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+
+        // Consistent mode must be deterministic across repeated applies.
+        assert_eq!(diag1, diag2);
+        // NULL diagnosis remains NULL.
+        assert!(diag1.is_null(1));
+        // Chained partition consistency: PedsCardio rows get Q21/Q22, AdultOnc rows get C50/C51.
+        assert_eq!(dept1.value(0), "PedsCardio");
+        assert!(diag1.value(0) == "Q21" || diag1.value(0) == "Q22");
+        assert_eq!(dept1.value(2), "AdultOnc");
+        assert!(diag1.value(2) == "C50" || diag1.value(2) == "C51");
+        assert_eq!(dept1.value(3), "AdultOnc");
+        assert!(diag1.value(3) == "C50" || diag1.value(3) == "C51");
+    }
+
+    #[tokio::test]
+    async fn partitioned_categorical_profile_batch_enforces_max_partitions() {
+        let table = TableId::new("dbo", "Encounters");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col_meta(0, "department", LogicalType::Utf8, false),
+                col_meta(1, "diagnosis_code", LogicalType::Utf8, false),
+            ],
+            primary_key: Vec::new(),
+            foreign_keys: Vec::new(),
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let spec = PolicySpec {
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            id: "partitioned-cap".into(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table,
+                columns: vec![
+                    ColumnPolicy::new("department", ColumnRule::Keep),
+                    ColumnPolicy::new(
+                        "diagnosis_code",
+                        ColumnRule::Categorical {
+                            max_categories: Some(64),
+                            consistent: false,
+                            key_ref: None,
+                            consistent_with: None,
+                            partition_by: vec!["department".into()],
+                            max_partitions: Some(2),
+                        },
+                    ),
+                ],
+                row_rules: Vec::new(),
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let cls = BTreeMap::from([
+            ("department".to_owned(), ClassificationLabel::Public),
+            ("diagnosis_code".to_owned(), ClassificationLabel::PhiQuasi),
+        ]);
+        let table_plan = PolicyCompiler::compile(&spec, &meta, &cls).expect("compile");
+        let keys = test_keys().await;
+        let mut transform = DeidTransform::from_plan(table_plan, &keys).await.unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("department", DataType::Utf8, false),
+            Field::new("diagnosis_code", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["DEPT_1", "DEPT_2", "DEPT_3"])),
+                Arc::new(StringArray::from(vec!["DX_1", "DX_2", "DX_3"])),
+            ],
+        )
+        .unwrap();
+
+        let err = transform
+            .profile_batch(&batch)
+            .expect_err("3 partitions must fail when max_partitions = 2");
+        assert!(
+            matches!(
+                err,
+                DeidError::CategoricalPartitionLimitExceeded {
+                    ref column,
+                    max_partitions: 2,
+                } if column == "diagnosis_code"
+            ),
+            "unexpected error: {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("diagnosis_code"));
+        assert!(!msg.contains("DEPT_1"));
+        assert!(!msg.contains("DX_1"));
     }
 }

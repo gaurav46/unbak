@@ -130,6 +130,36 @@ pub trait PartitionLeaseClient: Send + Sync {
         log_entries: Vec<PushPartitionLogItem>,
     ) -> impl Future<Output = Result<RunPartition>> + Send;
 
+    /// Report a partition failure with structured [`crate::FailureOrigin`] and error category
+    /// metadata alongside optional inline execution logs.
+    ///
+    /// Defaults to delegating to [`Self::fail_with_logs`] for test doubles that do not inspect
+    /// origin metadata.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors fail_with_logs with structured origin and category fields"
+    )]
+    fn fail_with_classification(
+        &self,
+        partition_row_id: Uuid,
+        worker_id: &str,
+        error_kind: &str,
+        error_detail: &str,
+        retryable: bool,
+        _failure_origin: Option<&str>,
+        _error_category: Option<&str>,
+        log_entries: Vec<PushPartitionLogItem>,
+    ) -> impl Future<Output = Result<RunPartition>> + Send {
+        self.fail_with_logs(
+            partition_row_id,
+            worker_id,
+            error_kind,
+            error_detail,
+            retryable,
+            log_entries,
+        )
+    }
+
     /// Push a bounded batch of structured, redacted execution logs for an actively leased partition.
     fn push_partition_logs(
         &self,
@@ -754,11 +784,37 @@ impl PartitionLeaseClient for HttpLeaseClient {
         retryable: bool,
         log_entries: Vec<PushPartitionLogItem>,
     ) -> Result<RunPartition> {
+        self.fail_with_classification(
+            partition_row_id,
+            worker_id,
+            error_kind,
+            error_detail,
+            retryable,
+            None,
+            None,
+            log_entries,
+        )
+        .await
+    }
+
+    async fn fail_with_classification(
+        &self,
+        partition_row_id: Uuid,
+        worker_id: &str,
+        error_kind: &str,
+        error_detail: &str,
+        retryable: bool,
+        failure_origin: Option<&str>,
+        error_category: Option<&str>,
+        log_entries: Vec<PushPartitionLogItem>,
+    ) -> Result<RunPartition> {
         let req = FailPartitionRequest {
             worker_id: worker_id.to_owned(),
             error_kind: error_kind.to_owned(),
             error_detail: error_detail.to_owned(),
             retryable,
+            failure_origin: failure_origin.map(str::to_owned),
+            error_category: error_category.map(str::to_owned),
             log_entries,
         };
         self.post_json(
@@ -975,6 +1031,8 @@ mod tests {
             write_manifest: None,
             error_kind: None,
             error_detail: None,
+            failure_origin: None,
+            error_category: None,
             started_at: None,
             finished_at: None,
             wave_index: None,

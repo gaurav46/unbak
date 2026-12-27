@@ -348,4 +348,158 @@ describe('LeafTransformParamsEditor', () => {
       },
     );
   });
+
+  describe('generalize temporal truncation granularities and inline example output', () => {
+    it.each([
+      {
+        mode: 'year_only' as const,
+        label: 'Year only',
+        before: '2026-08-19 14:37:22',
+        after: '2026-01-01 00:00:00',
+      },
+      {
+        mode: 'month_only' as const,
+        label: 'Month (YYYY-MM-01)',
+        before: '2026-08-19 14:37:22',
+        after: '2026-08-01 00:00:00',
+      },
+      {
+        mode: 'day_only' as const,
+        label: 'Day (YYYY-MM-DD)',
+        before: '2026-08-19 14:37:22',
+        after: '2026-08-19 00:00:00',
+      },
+      {
+        mode: 'hour_only' as const,
+        label: 'Hour (YYYY-MM-DD HH:00)',
+        before: '2026-08-19 14:37:22',
+        after: '2026-08-19 14:00:00',
+      },
+      {
+        mode: 'minute_only' as const,
+        label: 'Minute (YYYY-MM-DD HH:MM)',
+        before: '2026-08-19 14:37:22',
+        after: '2026-08-19 14:37:00',
+      },
+      {
+        mode: 'second_only' as const,
+        label: 'Second (YYYY-MM-DD HH:MM:SS)',
+        before: '2026-08-19 14:37:22.456',
+        after: '2026-08-19 14:37:22.000',
+      },
+    ])(
+      'selects $mode and renders inline before-and-after example preview',
+      async ({ mode, label, before, after }) => {
+        const user = userEvent.setup();
+        const { onChange, rerender } = renderEditor({ action: 'generalize', params: null });
+
+        const select = screen.getByLabelText(/generalization mode/i);
+        expect(within(select).getByRole('option', { name: label })).toBeInTheDocument();
+        expect(screen.queryByTestId('temporal-generalize-example')).not.toBeInTheDocument();
+
+        await user.selectOptions(select, mode);
+        expect(onChange).toHaveBeenLastCalledWith({ mode });
+
+        rerender(
+          <LeafTransformParamsEditor
+            action="generalize"
+            params={{ mode }}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="test-draft"
+            tableColumns={SAMPLE_COLUMNS}
+            currentColumnName="target_col"
+            onChange={onChange}
+          />,
+        );
+
+        const preview = screen.getByTestId('temporal-generalize-example');
+        expect(within(preview).getByText('Example output')).toBeInTheDocument();
+        expect(within(preview).getByText(before)).toBeInTheDocument();
+        expect(within(preview).getByText(after)).toBeInTheDocument();
+      },
+    );
+
+    it.each([
+      { label: 'Auto', params: null },
+      { label: 'ZIP3 Safe Harbor', params: { mode: 'zip3_safe_harbor' } satisfies TransformParams },
+      { label: 'Numeric bucket', params: { mode: { bucket: 10 } } satisfies TransformParams },
+    ])('does not render temporal example output for $label mode', ({ params }) => {
+      renderEditor({ action: 'generalize', params });
+      expect(screen.queryByTestId('temporal-generalize-example')).not.toBeInTheDocument();
+    });
+  });
+
+  describe('categorical partition_by, max_partitions, and cardinality preview', () => {
+    it('allows adding/removing eligible sibling columns, editing max_partitions, and displays scrubbed cardinality preview', async () => {
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+      const columns = [
+        { name: 'diagnosis_code', dataType: 'utf8', action: 'categorical' as const },
+        { name: 'department', dataType: 'utf8', action: 'keep' as const },
+        { name: 'age_band', dataType: 'utf8', action: 'categorical' as const },
+        { name: 'hidden_region', dataType: 'utf8' },
+        { name: 'patient_ssn', dataType: 'utf8', action: 'redact' as const },
+      ];
+
+      const { rerender } = render(
+        <LeafTransformParamsEditor
+          action="categorical"
+          params={null}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="cat-part-test"
+          tableColumns={columns}
+          currentColumnName="diagnosis_code"
+          onChange={onChange}
+        />,
+      );
+
+      // Select dropdown should include Keep, Categorical, and hidden columns, excluding self and redact.
+      const addSelect = screen.getByLabelText('Add partition column');
+      const optionValues = Array.from(addSelect.querySelectorAll('option')).map((o) =>
+        o.getAttribute('value'),
+      );
+      expect(optionValues).toEqual(['', 'department', 'age_band', 'hidden_region']);
+
+      await user.selectOptions(addSelect, 'department');
+      expect(onChange).toHaveBeenLastCalledWith({ partition_by: ['department'] });
+
+      // Rerender with selected partition_by and live partitionSummary.
+      rerender(
+        <LeafTransformParamsEditor
+          action="categorical"
+          params={{ partition_by: ['department'], max_partitions: 20 }}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="cat-part-test"
+          tableColumns={columns}
+          currentColumnName="diagnosis_code"
+          partitionSummary={{
+            observed_partitions: 18,
+            max_partitions: 20,
+            largest_group_size: 412,
+            smallest_group_size: 3,
+          }}
+          onChange={onChange}
+        />,
+      );
+
+      const previewCard = screen.getByTestId('partition-cardinality-preview');
+      expect(previewCard).toHaveTextContent('18 / 20');
+      expect(previewCard).toHaveTextContent('412 rows');
+      expect(previewCard).toHaveTextContent('3 rows');
+      expect(previewCard).toHaveTextContent(/Approaching max_partitions cap/i);
+
+      // Validate max_partitions bounds error.
+      const maxPartInput = screen.getByLabelText('Max partitions');
+      await user.clear(maxPartInput);
+      await user.type(maxPartInput, '10001');
+      expect(screen.getByRole('alert')).toHaveTextContent(/between 1 and 10000/i);
+
+      // Removing chip clears partition_by.
+      await user.click(screen.getByLabelText('Remove partition column department'));
+      expect(onChange).toHaveBeenLastCalledWith({ max_partitions: 20 });
+    });
+  });
 });
