@@ -130,7 +130,11 @@ describe('CreateSecretDialog focus management', () => {
     await user.click(within(dialog).getByRole('button', { name: /generate key/i }));
 
     await waitFor(() => {
-      expect(within(dialog).getByRole('button', { name: /encrypting/i })).toBeDisabled();
+      const encryptingBtn = within(dialog).getByRole('button', { name: /encrypting/i });
+      expect(encryptingBtn).not.toBeDisabled();
+      expect(encryptingBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(encryptingBtn).toHaveAttribute('aria-busy', 'true');
+      expect(encryptingBtn).toHaveFocus();
     });
 
     // While pending, Escape and backdrop clicks must not close the dialog and Tab stays inside.
@@ -824,7 +828,11 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
       await user.paste(`${validCert}\n${validKey}`);
       expect(certArea2).toHaveValue(validCert);
       expect(keyArea2).toHaveValue(validKey);
-      expect(within(reopened).getByRole('status')).toHaveTextContent(/combined pem bundle/i);
+      expect(
+        within(reopened)
+          .getAllByRole('status')
+          .some((el) => /combined pem bundle/i.test(el.textContent ?? '')),
+      ).toBe(true);
 
       await user.click(within(reopened).getByRole('button', { name: /save secret/i }));
       await waitFor(() => {
@@ -1117,11 +1125,16 @@ describe('CreateSecretDialog active KEK discovery and secret preservation', () =
       await user.type(kekInput, 'manual-kek-override');
       expect(kekInput).toHaveValue('manual-kek-override');
 
-      // Clicking Retry re-fetches /keys/metadata and clears the alert without overwriting manual input.
-      await user.click(within(alert).getByRole('button', { name: /retry/i }));
+      // Clicking Retry re-fetches /keys/metadata, clears the alert without overwriting manual input,
+      // and keeps focus inside the open modal rather than dropping to document.body.
+      const retryBtn = within(alert).getByRole('button', { name: /retry/i });
+      retryBtn.focus();
+      await user.keyboard('{Enter}');
       await waitFor(() => {
         expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
       });
+      expect(document.activeElement).not.toBe(document.body);
+      expect(dialog.contains(document.activeElement)).toBe(true);
       expect(metadataAttempts).toBe(2);
       expect(within(dialog).getByText(/dev-kek-recovered/i)).toBeInTheDocument();
       expect(kekInput).toHaveValue('manual-kek-override');

@@ -19,26 +19,50 @@ DOCKER_DIGEST_RE = re.compile(r"^docker://.+@sha256:[0-9a-f]{64}$")
 USES_LINE_RE = re.compile(
     r"^\s*(?:-\s+)?uses:\s*(?P<ref>[^\s#]+)(?:\s+#\s*(?P<comment>\S.*))?\s*$"
 )
+ACTION_FILENAMES = {"action.yml", "action.yaml"}
+
+
+def default_targets() -> list[Path]:
+    """Return the default directories to validate in this repository."""
+    targets = [DEFAULT_WORKFLOWS_DIR]
+    if DEFAULT_ACTIONS_DIR.is_dir():
+        targets.append(DEFAULT_ACTIONS_DIR)
+    return targets
+
+
+def _is_actions_dir(path: Path) -> bool:
+    """Return True if path points to a .github/actions directory."""
+    resolved = path.resolve()
+    return resolved.name == "actions" and resolved.parent.name == ".github"
 
 
 def collect_workflow_files(paths: list[Path]) -> tuple[list[Path], list[str]]:
-    """Expand directories into sorted workflow (*.yml/*.yaml) and composite action (*/action.yml|yaml) files."""
+    """Expand directories into sorted workflow (*.yml/*.yaml) and composite action (action.yml|yaml) files."""
     files: list[Path] = []
     errors: list[str] = []
     for path in paths:
         if path.is_dir():
-            direct = {
-                p for p in path.iterdir() if p.is_file() and p.suffix in {".yml", ".yaml"}
-            }
-            nested_actions = {
-                p
-                for pattern in ("action.yml", "action.yaml")
-                for p in path.rglob(pattern)
-                if p.is_file()
-            }
-            matched = sorted(direct | nested_actions)
-            if not matched:
-                errors.append(f"{path}: no .yml or .yaml workflow or action files found")
+            if _is_actions_dir(path):
+                matched = sorted(
+                    p
+                    for p in path.rglob("*")
+                    if p.is_file() and p.name in ACTION_FILENAMES
+                )
+                if not matched:
+                    errors.append(f"{path}: no action.yml or action.yaml files found")
+            else:
+                direct = {
+                    p for p in path.iterdir() if p.is_file() and p.suffix in {".yml", ".yaml"}
+                }
+                nested_actions = {
+                    p
+                    for pattern in ACTION_FILENAMES
+                    for p in path.rglob(pattern)
+                    if p.is_file()
+                }
+                matched = sorted(direct | nested_actions)
+                if not matched:
+                    errors.append(f"{path}: no .yml or .yaml workflow or action files found")
             files.extend(matched)
         elif path.is_file():
             files.append(path)
@@ -71,7 +95,10 @@ def _check_steps_uses(path: Path, scope: str, steps: list[Any]) -> tuple[int, li
     errors: list[str] = []
     uses_count = 0
     for idx, step in enumerate(steps, start=1):
-        if not isinstance(step, dict) or "uses" not in step:
+        if not isinstance(step, dict):
+            errors.append(f"{path}: {scope} step {idx} must be a YAML mapping")
+            continue
+        if "uses" not in step:
             continue
         uses_count += 1
         step_uses: Any = step["uses"]
@@ -86,8 +113,39 @@ def _check_steps_uses(path: Path, scope: str, steps: list[Any]) -> tuple[int, li
     return uses_count, errors
 
 
+def _check_action_runs(path: Path, runs: Any) -> tuple[int, list[str]]:
+    """Validate an action definition's `runs` mapping. Returns (uses_count, errors)."""
+    if not isinstance(runs, dict):
+        return 0, [f"{path}: action 'runs' must be a YAML mapping"]
+
+    using = runs.get("using")
+    if not isinstance(using, str) or not using.strip():
+        return 0, [f"{path}: action 'runs.using' must be a non-empty string"]
+
+    errors: list[str] = []
+    uses_count = 0
+
+    if using == "composite":
+        steps = runs.get("steps")
+        if not isinstance(steps, list):
+            return 0, [f"{path}: composite action 'runs.steps' must be a YAML list"]
+        uses_count, step_errors = _check_steps_uses(path, "composite action", steps)
+        errors.extend(step_errors)
+    elif using == "docker":
+        image = runs.get("image")
+        if not isinstance(image, str) or not image.strip():
+            errors.append(f"{path}: docker action 'runs.image' must be a non-empty string")
+        elif image.startswith("docker://"):
+            uses_count += 1
+            err = validate_uses_ref(image)
+            if err:
+                errors.append(f"{path}: docker action 'runs.image': {err}")
+
+    return uses_count, errors
+
+
 def check_workflow_file(path: Path) -> tuple[int, list[str]]:
-    """Validate a single workflow or composite action file. Returns (uses_count, errors)."""
+    """Validate a single workflow or action file. Returns (uses_count, errors)."""
     try:
         raw = path.read_text(encoding="utf-8")
         doc = yaml.safe_load(raw)
@@ -95,22 +153,23 @@ def check_workflow_file(path: Path) -> tuple[int, list[str]]:
         return 0, [f"{path}: failed to parse YAML: {exc}"]
 
     if not isinstance(doc, dict):
-        return 0, [f"{path}: workflow root must be a YAML mapping"]
+        return 0, [f"{path}: workflow/action root must be a YAML mapping"]
+
+    has_jobs = "jobs" in doc
+    has_runs = "runs" in doc
+    if has_jobs and has_runs:
+        return 0, [f"{path}: file cannot define both 'jobs' and 'runs'"]
+    if not has_jobs and not has_runs:
+        return 0, [
+            f"{path}: file must define a non-empty 'jobs' mapping or an action 'runs' mapping"
+        ]
 
     errors: list[str] = []
     uses_count = 0
 
-    if "runs" in doc and "jobs" not in doc:
-        runs = doc.get("runs")
-        if not isinstance(runs, dict):
-            return 0, [f"{path}: action 'runs' must be a YAML mapping"]
-        if runs.get("using") == "composite":
-            steps = runs.get("steps")
-            if not isinstance(steps, list):
-                return 0, [f"{path}: composite action must define a 'runs.steps' list"]
-            step_uses_count, step_errors = _check_steps_uses(path, "composite action", steps)
-            uses_count += step_uses_count
-            errors.extend(step_errors)
+    if has_runs:
+        uses_count, run_errors = _check_action_runs(path, doc.get("runs"))
+        errors.extend(run_errors)
     else:
         jobs = doc.get("jobs")
         if not isinstance(jobs, dict) or not jobs:
@@ -159,7 +218,7 @@ def check_workflow_file(path: Path) -> tuple[int, list[str]]:
 
 
 def check_paths(paths: list[Path]) -> tuple[int, int, list[str]]:
-    """Validate all workflow and composite action files under the given paths. Returns (file_count, uses_count, errors)."""
+    """Validate all workflow/action files under the given paths. Returns (file_count, uses_count, errors)."""
     files, errors = collect_workflow_files(paths)
     total_uses = 0
     for wf in files:
@@ -171,19 +230,15 @@ def check_paths(paths: list[Path]) -> tuple[int, int, list[str]]:
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if args:
-        targets = [Path(arg) for arg in args]
-    else:
-        targets = [DEFAULT_WORKFLOWS_DIR]
-        if DEFAULT_ACTIONS_DIR.is_dir():
-            targets.append(DEFAULT_ACTIONS_DIR)
+    targets = [Path(arg) for arg in args] if args else default_targets()
     file_count, uses_count, errors = check_paths(targets)
     if errors:
         for err in errors:
             print(f"ERROR: {err}", file=sys.stderr)
         return 1
     print(
-        f"Workflow pin check passed: {file_count} workflow/action file(s), {uses_count} action reference(s) verified."
+        f"Workflow pin check passed: {file_count} workflow/action file(s), "
+        f"{uses_count} action reference(s) verified."
     )
     return 0
 

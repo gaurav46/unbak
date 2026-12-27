@@ -1,10 +1,11 @@
-import { Suspense, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ScreenLoadingFallback } from './components/ScreenLoadingFallback';
 import { LiveAnnouncerProvider, useLiveAnnounce } from './context/LiveAnnouncerContext';
 import { ThemeProvider } from './context/ThemeContext';
 import { SessionProvider, useSession, type Session } from './context/SessionContext';
+import { pushIndexedHistoryState, replaceIndexedHistoryState } from './lib/historyState';
 import { lazyWithRetry } from './lib/lazyWithRetry';
 import { clearAllPolicyDrafts } from './lib/policyDraftStorage';
 import { queryRetryDelay, shouldRetryQuery } from './lib/queryRetry';
@@ -95,6 +96,11 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   );
   const [preservePublicRouteOnSignOut, setPreservePublicRouteOnSignOut] = useState(false);
   const [focusSignInHeading, setFocusSignInHeading] = useState(false);
+  const activeRouteRef = useRef<AppRoute>(activeRoute);
+
+  useEffect(() => {
+    activeRouteRef.current = activeRoute;
+  }, [activeRoute]);
 
   useEffect(() => {
     const onPopState = () => {
@@ -111,9 +117,9 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
   const handleBackToSignIn = (options?: { preserveHistory?: boolean }) => {
     if (window.location.pathname !== '/') {
       if (options?.preserveHistory) {
-        window.history.pushState(null, '', '/');
+        pushIndexedHistoryState('/');
       } else {
-        window.history.replaceState(null, '', '/');
+        replaceIndexedHistoryState('/');
       }
     }
     setFocusSignInHeading(true);
@@ -124,19 +130,19 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
     setPublicRoute(null);
   };
 
-  const handleStaySignedIn = () => {
+  const handleStaySignedIn = useCallback(() => {
     setPublicRoute(null);
-    const restoreUrl = serializeRoute(activeRoute);
+    const restoreUrl = serializeRoute(activeRouteRef.current);
     const currentUrl = `${window.location.pathname}${window.location.search}`;
     if (restoreUrl !== currentUrl) {
-      window.history.replaceState(null, '', restoreUrl);
+      replaceIndexedHistoryState(restoreUrl);
     }
-  };
+  }, []);
 
-  const handleSignOutAndContinue = () => {
+  const handleSignOutAndContinue = useCallback(() => {
     setPreservePublicRouteOnSignOut(true);
     logout();
-  };
+  }, [logout]);
 
   const nextUserId = user?.id ?? null;
   const [trackedUserId, setTrackedUserId] = useState<string | null>(nextUserId);
@@ -205,7 +211,7 @@ function AuthenticatedApp({ initialScreen }: { initialScreen?: ScreenId }) {
               : serializeRoute({ screen: defaultScreen, params: {} } satisfies AppRoute);
           const currentUrl = `${window.location.pathname}${window.location.search}`;
           if (nextUrl !== currentUrl) {
-            window.history.replaceState(null, '', nextUrl);
+            replaceIndexedHistoryState(nextUrl);
           }
         }
       }
