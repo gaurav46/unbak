@@ -7863,6 +7863,22 @@ describe('ConnectionsSnapshotsScreen', () => {
       expect(toLocaleStringSpy).toHaveBeenCalledTimes(0);
       expect(outlinedButtonSpy).toHaveBeenCalledTimes(0);
 
+      // Subsequent ticks after pendingTimedOut: ConnectionScanActionButton is unsubscribed,
+      // so only ConnectionDiscoveryStatusStrip ticks (1 useLiveClock call per tick) with 0 snapshot-row re-renders.
+      liveClockSpy.mockClear();
+      for (let sec = 16; sec <= 18; sec += 1) {
+        act(() => {
+          vi.advanceTimersByTime(1_000);
+        });
+        expect(screen.getByText(`Queued ${sec}s ago`)).toBeInTheDocument();
+      }
+      expect(toLocaleStringSpy).toHaveBeenCalledTimes(0);
+      expect(outlinedButtonSpy).toHaveBeenCalledTimes(0);
+      expect(liveClockSpy).toHaveBeenCalledTimes(3);
+      expect(liveClockSpy).toHaveBeenNthCalledWith(1, true);
+      expect(liveClockSpy).toHaveBeenNthCalledWith(2, true);
+      expect(liveClockSpy).toHaveBeenNthCalledWith(3, true);
+
       // Transition job to leased: scan button unsubscribes from useLiveClock while status strip keeps ticking.
       const leasedAtMs = Date.now();
       currentJob = {

@@ -1784,8 +1784,16 @@ const ConnectionScanActionButton = memo(function ConnectionScanActionButton({
   isTriggering: boolean;
   onTrigger: () => void;
 }) {
-  const nowMs = useLiveClock(isActiveJob && latestJob?.status === 'pending' && !isTriggering);
-  const pendingTimedOut = isActiveJob && isDiscoveryPendingTimedOut(latestJob, nowMs);
+  const [timedOutJobId, setTimedOutJobId] = useState<string | null>(null);
+  const pendingJobId =
+    isActiveJob && latestJob?.status === 'pending' && !isTriggering ? latestJob.id : null;
+  const alreadyTimedOut = pendingJobId !== null && timedOutJobId === pendingJobId;
+  const nowMs = useLiveClock(pendingJobId !== null && !alreadyTimedOut);
+  const pendingTimedOut =
+    alreadyTimedOut || (isActiveJob && isDiscoveryPendingTimedOut(latestJob, nowMs));
+  if (pendingTimedOut && !alreadyTimedOut && pendingJobId !== null) {
+    setTimedOutJobId(pendingJobId);
+  }
   const isQueuedNoWorker = pendingTimedOut && !isTriggering;
 
   const scanButtonFocusedRef = useRef(false);
