@@ -4143,6 +4143,7 @@ mod semi_structured_tests {
             environment: env,
             tables: vec![TablePolicy {
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 table,
                 columns: vec![ColumnPolicy::new(col_name, rule)],
                 row_rules: vec![],

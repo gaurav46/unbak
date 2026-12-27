@@ -6974,6 +6974,7 @@ mod tests {
             environment: EnvironmentTag::LowerEnv,
             tables: vec![TablePolicy {
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 table,
                 columns: vec![
                     ColumnPolicy::new(
@@ -7089,6 +7090,7 @@ mod tests {
             environment: EnvironmentTag::LowerEnv,
             tables: vec![TablePolicy {
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 table: ov_table,
                 columns: vec![ColumnPolicy::new(
                     "tiny",
@@ -7155,6 +7157,7 @@ mod tests {
             environment: EnvironmentTag::LowerEnv,
             tables: vec![TablePolicy {
                 mode: TableMode::DeIdentify,
+                incremental: None,
                 table,
                 columns: vec![
                     ColumnPolicy::new("patient_key", ColumnRule::Keep),

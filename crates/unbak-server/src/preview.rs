@@ -7057,6 +7057,7 @@ mod tests {
             schema_name: "public".to_owned(),
             table_name: "encounters".to_owned(),
             mode: TableMode::DeIdentify,
+            incremental: None,
             entity_type: None,
             entity_key_column: None,
             columns: vec![
