@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
 import { useQueries, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowRight,
@@ -40,7 +40,7 @@ import {
   useUpdateConnection,
   useUpdateSink,
 } from '../api/hooks';
-import type { Connection, SecretRef } from '../api/types';
+import type { Connection, DiscoveryJob, SecretRef } from '../api/types';
 import { useLiveClock } from '../lib/useLiveClock';
 import type { ScreenId } from '../components/AppShell';
 import { usePickerQueryStatus } from '../components/PickerQueryState';
@@ -1761,6 +1761,149 @@ export function ConnectionsSnapshotsScreen({
   );
 }
 
+const ConnectionScanActionButton = memo(function ConnectionScanActionButton({
+  ref,
+  statusStripRef,
+  headingRef,
+  connectionName,
+  isSample,
+  canScan,
+  latestJob,
+  isActiveJob,
+  isTriggering,
+  onTrigger,
+}: {
+  ref: RefObject<HTMLButtonElement | null>;
+  statusStripRef: RefObject<HTMLDivElement | null>;
+  headingRef: RefObject<HTMLHeadingElement | null>;
+  connectionName: string;
+  isSample: boolean;
+  canScan: boolean;
+  latestJob: DiscoveryJob | undefined;
+  isActiveJob: boolean;
+  isTriggering: boolean;
+  onTrigger: () => void;
+}) {
+  const [timedOutJobId, setTimedOutJobId] = useState<string | null>(null);
+  const pendingJobId =
+    isActiveJob && latestJob?.status === 'pending' && !isTriggering ? latestJob.id : null;
+  const alreadyTimedOut = pendingJobId !== null && timedOutJobId === pendingJobId;
+  const nowMs = useLiveClock(pendingJobId !== null && !alreadyTimedOut);
+  const pendingTimedOut =
+    alreadyTimedOut || (isActiveJob && isDiscoveryPendingTimedOut(latestJob, nowMs));
+  if (pendingTimedOut && !alreadyTimedOut && pendingJobId !== null) {
+    setTimedOutJobId(pendingJobId);
+  }
+  const isQueuedNoWorker = pendingTimedOut && !isTriggering;
+
+  const scanButtonFocusedRef = useRef(false);
+  const prevQueuedNoWorkerRef = useRef(isQueuedNoWorker);
+
+  useEffect(() => {
+    const wasQueued = prevQueuedNoWorkerRef.current;
+    prevQueuedNoWorkerRef.current = isQueuedNoWorker;
+    if (!wasQueued && isQueuedNoWorker && scanButtonFocusedRef.current) {
+      scanButtonFocusedRef.current = false;
+      const active = document.activeElement;
+      const activeIsDisabledScan = active === ref.current && Boolean(ref.current?.disabled);
+      if (active === null || active === document.body || activeIsDisabledScan) {
+        restoreFocusOrFallback(statusStripRef.current ? statusStripRef : headingRef);
+      }
+    }
+  }, [headingRef, isQueuedNoWorker, ref, statusStripRef]);
+
+  if (isQueuedNoWorker) {
+    return (
+      <ActionButton
+        ref={ref}
+        data-scan-trigger="true"
+        tone="outlined"
+        disabled
+        disabledReason="Scan is queued waiting for an active unbak-worker. Cancel the scan to start a new one."
+        aria-label={`Scan queued (no worker) on ${connectionName}`}
+        className="whitespace-nowrap shrink-0"
+      >
+        Queued (no worker)
+      </ActionButton>
+    );
+  }
+
+  return (
+    <ActionButton
+      ref={ref}
+      data-scan-trigger="true"
+      disabled={!canScan || isSample}
+      disabledReason={
+        isSample
+          ? 'Sample dataset snapshots are pre-populated locally and do not run worker discovery.'
+          : 'Scanning sources requires the Operator or Admin role.'
+      }
+      pending={isActiveJob || isTriggering}
+      preserveFocusWhenPending
+      pendingLabel="Scanning…"
+      onFocus={() => {
+        scanButtonFocusedRef.current = true;
+      }}
+      onBlur={(event) => {
+        if (!event.currentTarget.disabled) {
+          scanButtonFocusedRef.current = false;
+        }
+      }}
+      onClick={onTrigger}
+      aria-label={`Scan for snapshots on ${connectionName}`}
+      className="whitespace-nowrap shrink-0"
+    >
+      Scan for Snapshots
+    </ActionButton>
+  );
+});
+
+const ConnectionDiscoveryStatusStrip = memo(function ConnectionDiscoveryStatusStrip({
+  job,
+  canScan,
+  isTriggering,
+  isCancelling,
+  onRetry,
+  onCancel,
+  primaryFocusRef,
+  fallbackFocusRef,
+  stripRef,
+}: {
+  job: DiscoveryJob;
+  canScan: boolean;
+  isTriggering: boolean;
+  isCancelling: boolean;
+  onRetry: () => void;
+  onCancel: () => void;
+  primaryFocusRef: RefObject<HTMLButtonElement | null>;
+  fallbackFocusRef: RefObject<HTMLHeadingElement | null>;
+  stripRef: RefObject<HTMLDivElement | null>;
+}) {
+  const isActiveJob = job.status === 'pending' || job.status === 'leased';
+  const liveNowMs = useLiveClock(isActiveJob);
+  const nowMs = liveNowMs ?? undefined;
+  const pendingTimedOut = isActiveJob && isDiscoveryPendingTimedOut(job, liveNowMs);
+
+  return (
+    <DiscoveryStatusStrip
+      job={job}
+      nowMs={nowMs}
+      pendingTimedOut={pendingTimedOut}
+      canScan={canScan}
+      isTriggering={isTriggering}
+      isCancelling={isCancelling}
+      onRetry={onRetry}
+      onCancel={onCancel}
+      primaryFocusRef={primaryFocusRef}
+      fallbackFocusRef={fallbackFocusRef}
+      stripRef={stripRef}
+      showTriggerBadge
+      keepEmptyStatusRegion
+      bannerSpacingClassName="mb-3 px-3 py-2"
+    />
+  );
+});
+
 function ConnectionSnapshots({
   connection,
   overviewTotalSnapshotCount,
@@ -1849,31 +1992,21 @@ function ConnectionSnapshots({
     snapshotsQuery.isSuccess,
   ]);
 
-  const liveNowMs = useLiveClock(isActiveJob);
-  const nowMs = liveNowMs ?? undefined;
-
-  const pendingTimedOut = isActiveJob && isDiscoveryPendingTimedOut(latestJob, liveNowMs);
-  const isQueuedNoWorker = pendingTimedOut && !triggerDiscovery.isPending;
+  const { mutate: mutateTriggerDiscovery } = triggerDiscovery;
+  const { mutate: mutateCancelDiscovery } = cancelDiscovery;
+  const latestJobId = latestJob?.id;
+  const handleTriggerDiscovery = useCallback(() => {
+    mutateTriggerDiscovery();
+  }, [mutateTriggerDiscovery]);
+  const handleCancelDiscovery = useCallback(() => {
+    if (latestJobId) {
+      mutateCancelDiscovery(latestJobId);
+    }
+  }, [latestJobId, mutateCancelDiscovery]);
 
   const headingRef = useRef<HTMLHeadingElement | null>(null);
   const scanTriggerRef = useRef<HTMLButtonElement | null>(null);
   const statusStripRef = useRef<HTMLDivElement | null>(null);
-  const scanButtonFocusedRef = useRef(false);
-  const prevQueuedNoWorkerRef = useRef(isQueuedNoWorker);
-
-  useEffect(() => {
-    const wasQueued = prevQueuedNoWorkerRef.current;
-    prevQueuedNoWorkerRef.current = isQueuedNoWorker;
-    if (!wasQueued && isQueuedNoWorker && scanButtonFocusedRef.current) {
-      scanButtonFocusedRef.current = false;
-      const active = document.activeElement;
-      const activeIsDisabledScan =
-        active === scanTriggerRef.current && Boolean(scanTriggerRef.current?.disabled);
-      if (active === null || active === document.body || activeIsDisabledScan) {
-        restoreFocusOrFallback(statusStripRef.current ? statusStripRef : headingRef);
-      }
-    }
-  }, [isQueuedNoWorker]);
 
   return (
     <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-4">
@@ -1888,46 +2021,18 @@ function ConnectionSnapshots({
             ({totalSnapshotCount} snapshot{totalSnapshotCount === 1 ? '' : 's'})
           </span>
         </div>
-        {isQueuedNoWorker ? (
-          <ActionButton
-            ref={scanTriggerRef}
-            data-scan-trigger="true"
-            tone="outlined"
-            disabled
-            disabledReason="Scan is queued waiting for an active unbak-worker. Cancel the scan to start a new one."
-            aria-label={`Scan queued (no worker) on ${connection.name}`}
-            className="whitespace-nowrap shrink-0"
-          >
-            Queued (no worker)
-          </ActionButton>
-        ) : (
-          <ActionButton
-            ref={scanTriggerRef}
-            data-scan-trigger="true"
-            disabled={!canScan || connection.is_sample === true}
-            disabledReason={
-              connection.is_sample === true
-                ? 'Sample dataset snapshots are pre-populated locally and do not run worker discovery.'
-                : 'Scanning sources requires the Operator or Admin role.'
-            }
-            pending={isActiveJob || triggerDiscovery.isPending}
-            preserveFocusWhenPending
-            pendingLabel="Scanning…"
-            onFocus={() => {
-              scanButtonFocusedRef.current = true;
-            }}
-            onBlur={(event) => {
-              if (!event.currentTarget.disabled) {
-                scanButtonFocusedRef.current = false;
-              }
-            }}
-            onClick={() => triggerDiscovery.mutate()}
-            aria-label={`Scan for snapshots on ${connection.name}`}
-            className="whitespace-nowrap shrink-0"
-          >
-            Scan for Snapshots
-          </ActionButton>
-        )}
+        <ConnectionScanActionButton
+          ref={scanTriggerRef}
+          statusStripRef={statusStripRef}
+          headingRef={headingRef}
+          connectionName={connection.name}
+          isSample={connection.is_sample === true}
+          canScan={canScan}
+          latestJob={latestJob}
+          isActiveJob={isActiveJob}
+          isTriggering={triggerDiscovery.isPending}
+          onTrigger={handleTriggerDiscovery}
+        />
       </div>
       {triggerDiscovery.error && (
         <div role="alert" className="mb-3 text-xs text-rose-700">
@@ -1951,21 +2056,16 @@ function ConnectionSnapshots({
         />
       ) : (
         latestJob && (
-          <DiscoveryStatusStrip
+          <ConnectionDiscoveryStatusStrip
             job={latestJob}
-            nowMs={nowMs}
-            pendingTimedOut={pendingTimedOut}
             canScan={canScan}
             isTriggering={triggerDiscovery.isPending}
             isCancelling={cancelDiscovery.isPending}
-            onRetry={() => triggerDiscovery.mutate()}
-            onCancel={() => cancelDiscovery.mutate(latestJob.id)}
+            onRetry={handleTriggerDiscovery}
+            onCancel={handleCancelDiscovery}
             primaryFocusRef={scanTriggerRef}
             fallbackFocusRef={headingRef}
             stripRef={statusStripRef}
-            showTriggerBadge
-            keepEmptyStatusRegion
-            bannerSpacingClassName="mb-3 px-3 py-2"
           />
         )
       )}

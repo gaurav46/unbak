@@ -5,10 +5,11 @@
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
-use arrow_array::builder::{LargeStringBuilder, StringBuilder};
-use arrow_array::{Array, ArrayRef, LargeStringArray, StringArray};
+use arrow_array::builder::GenericStringBuilder;
+use arrow_array::{Array, ArrayRef, LargeStringArray, OffsetSizeTrait, StringArray};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::DataType;
 use unbak_core::{BudgetPermit, ByteBudget};
@@ -478,26 +479,51 @@ fn url_encode_liquid_bounded(
     Ok(out)
 }
 
-/// Evaluate a precompiled [`CompiledTemplate`] for a single row given a lookup closure for
-/// transformed sibling column values.
-///
-/// Returns `Ok(None)` when `on_null_reference == NullReferenceBehavior::PropagateNull` and any
-/// referenced sibling column is `None` on this row.
-///
-/// # Errors
-/// Returns [`DeidError::TemplateOutputExceeded`] if any intermediate filter result or the
-/// rendered row exceeds [`MAX_RENDERED_TEMPLATE_BYTES`], or if `split` exceeds
-/// [`MAX_SPLIT_PARTS`].
-pub fn evaluate_template_row<'a, F>(
+/// Source of transformed sibling column values for a single row during template evaluation.
+trait SiblingLookup {
+    fn lookup(&mut self, column: &str) -> Result<Option<&str>>;
+}
+
+/// [`SiblingLookup`] adapter for preview closures.
+struct ClosureSiblingLookup<'a, F> {
+    lookup: F,
+    _marker: PhantomData<&'a str>,
+}
+
+impl<'a, F> SiblingLookup for ClosureSiblingLookup<'a, F>
+where
+    F: FnMut(&str) -> Option<&'a str>,
+{
+    fn lookup(&mut self, column: &str) -> Result<Option<&str>> {
+        Ok((self.lookup)(column))
+    }
+}
+
+/// [`SiblingLookup`] adapter for Arrow batch sibling views backed by a reusable scratch buffer.
+struct ViewsSiblingLookup<'v, 'k, 'a, 's> {
+    views: &'v BTreeMap<&'k str, SiblingColumnView<'a>>,
+    batch_row: usize,
+    scratch: &'s mut String,
+}
+
+impl SiblingLookup for ViewsSiblingLookup<'_, '_, '_, '_> {
+    fn lookup(&mut self, column: &str) -> Result<Option<&str>> {
+        let Some(view) = self.views.get(column) else {
+            return Err(DeidError::MissingColumn {
+                column: column.to_owned(),
+            });
+        };
+        Ok(view.value_at(self.batch_row, self.scratch))
+    }
+}
+
+fn evaluate_template_row_with<L: SiblingLookup>(
     column: &str,
     row_index: usize,
     compiled: &CompiledTemplate,
     on_null_reference: NullReferenceBehavior,
-    mut lookup_sibling: F,
-) -> Result<Option<String>>
-where
-    F: FnMut(&str) -> Option<&'a str>,
-{
+    lookup: &mut L,
+) -> Result<Option<String>> {
     let map_limit = |_: OutputLimitExceeded| DeidError::TemplateOutputExceeded {
         column: column.to_owned(),
         row_index,
@@ -510,7 +536,7 @@ where
                 push_str_bounded(&mut out, lit, MAX_RENDERED_TEMPLATE_BYTES).map_err(map_limit)?;
             }
             TemplateSegment::Placeholder(ph) => {
-                let raw_val = match lookup_sibling(&ph.column) {
+                let raw_val = match lookup.lookup(&ph.column)? {
                     Some(v) => v,
                     None => match on_null_reference {
                         NullReferenceBehavior::Empty => "",
@@ -539,6 +565,33 @@ where
         }
     }
     Ok(Some(out))
+}
+
+/// Evaluate a precompiled [`CompiledTemplate`] for a single row given a lookup closure for
+/// transformed sibling column values.
+///
+/// Returns `Ok(None)` when `on_null_reference == NullReferenceBehavior::PropagateNull` and any
+/// referenced sibling column is `None` on this row.
+///
+/// # Errors
+/// Returns [`DeidError::TemplateOutputExceeded`] if any intermediate filter result or the
+/// rendered row exceeds [`MAX_RENDERED_TEMPLATE_BYTES`], or if `split` exceeds
+/// [`MAX_SPLIT_PARTS`].
+pub fn evaluate_template_row<'a, F>(
+    column: &str,
+    row_index: usize,
+    compiled: &CompiledTemplate,
+    on_null_reference: NullReferenceBehavior,
+    lookup_sibling: F,
+) -> Result<Option<String>>
+where
+    F: FnMut(&str) -> Option<&'a str>,
+{
+    let mut lookup = ClosureSiblingLookup {
+        lookup: lookup_sibling,
+        _marker: PhantomData,
+    };
+    evaluate_template_row_with(column, row_index, compiled, on_null_reference, &mut lookup)
 }
 
 /// Borrowed or formatted view of one transformed sibling Arrow array for template evaluation.
@@ -584,10 +637,7 @@ impl<'a> SiblingColumnView<'a> {
         }
     }
 
-    fn value_at<'b>(&'a self, row_idx: usize, scratch: &'b mut String) -> Option<&'b str>
-    where
-        'a: 'b,
-    {
+    fn value_at<'b>(&'b self, row_idx: usize, scratch: &'b mut String) -> Option<&'b str> {
         match self {
             Self::Utf8(arr) => {
                 if arr.is_null(row_idx) {
@@ -690,9 +740,45 @@ pub fn evaluate_template_array(
         views.insert(ref_col.as_str(), SiblingColumnView::new(sibling.as_ref())?);
     }
 
+    if is_large {
+        evaluate_template_utf8_array::<i64>(
+            column,
+            compiled,
+            target_arr,
+            &views,
+            preserve_nulls,
+            on_null_reference,
+            row_indices,
+            budget,
+        )
+    } else {
+        evaluate_template_utf8_array::<i32>(
+            column,
+            compiled,
+            target_arr,
+            &views,
+            preserve_nulls,
+            on_null_reference,
+            row_indices,
+            budget,
+        )
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn evaluate_template_utf8_array<O: OffsetSizeTrait>(
+    column: &str,
+    compiled: &CompiledTemplate,
+    target_arr: &dyn Array,
+    views: &BTreeMap<&str, SiblingColumnView<'_>>,
+    preserve_nulls: bool,
+    on_null_reference: NullReferenceBehavior,
+    row_indices: Option<&[usize]>,
+    budget: Option<&ByteBudget>,
+) -> Result<ArrayRef> {
     let n = target_arr.len();
     let initial_data_cap = n.saturating_mul(24);
-    let offset_width = if is_large { 8_usize } else { 4_usize };
+    let offset_width = std::mem::size_of::<O>();
     let metadata_bytes = n
         .saturating_add(1)
         .saturating_mul(offset_width)
@@ -706,125 +792,40 @@ pub fn evaluate_template_array(
     let mut reserved_data_bytes = initial_data_cap;
     let mut written_data_bytes = 0_usize;
     let mut scratch = String::new();
+    let mut builder = GenericStringBuilder::<O>::with_capacity(n, initial_data_cap);
 
-    if is_large {
-        let mut builder = LargeStringBuilder::with_capacity(n, initial_data_cap);
-        for i in 0..n {
-            if preserve_nulls && target_arr.is_null(i) {
-                builder.append_null();
-                continue;
-            }
-            let batch_row = row_indices.map_or(i, |rows| rows[i]);
-            let rendered = evaluate_row_with_views(
-                column,
-                compiled,
-                on_null_reference,
-                &views,
-                batch_row,
-                &mut scratch,
-            )?;
-            match rendered {
-                Some(val) => {
-                    written_data_bytes = written_data_bytes.saturating_add(val.len());
-                    if written_data_bytes > reserved_data_bytes {
-                        let extra = written_data_bytes - reserved_data_bytes;
-                        reserve_budget_bytes(budget, &mut held_permit, extra)?;
-                        reserved_data_bytes = written_data_bytes;
-                    }
-                    builder.append_value(val);
-                }
-                None => builder.append_null(),
-            }
+    for i in 0..n {
+        if preserve_nulls && target_arr.is_null(i) {
+            builder.append_null();
+            continue;
         }
-        Ok(Arc::new(builder.finish()))
-    } else {
-        let mut builder = StringBuilder::with_capacity(n, initial_data_cap);
-        for i in 0..n {
-            if preserve_nulls && target_arr.is_null(i) {
-                builder.append_null();
-                continue;
-            }
-            let batch_row = row_indices.map_or(i, |rows| rows[i]);
-            let rendered = evaluate_row_with_views(
-                column,
-                compiled,
-                on_null_reference,
-                &views,
-                batch_row,
-                &mut scratch,
-            )?;
-            match rendered {
-                Some(val) => {
-                    written_data_bytes = written_data_bytes.saturating_add(val.len());
-                    if written_data_bytes > reserved_data_bytes {
-                        let extra = written_data_bytes - reserved_data_bytes;
-                        reserve_budget_bytes(budget, &mut held_permit, extra)?;
-                        reserved_data_bytes = written_data_bytes;
-                    }
-                    builder.append_value(val);
+        let batch_row = row_indices.map_or(i, |rows| rows[i]);
+        let mut lookup = ViewsSiblingLookup {
+            views,
+            batch_row,
+            scratch: &mut scratch,
+        };
+        let rendered = evaluate_template_row_with(
+            column,
+            batch_row,
+            compiled,
+            on_null_reference,
+            &mut lookup,
+        )?;
+        match rendered {
+            Some(val) => {
+                written_data_bytes = written_data_bytes.saturating_add(val.len());
+                if written_data_bytes > reserved_data_bytes {
+                    let extra = written_data_bytes - reserved_data_bytes;
+                    reserve_budget_bytes(budget, &mut held_permit, extra)?;
+                    reserved_data_bytes = written_data_bytes;
                 }
-                None => builder.append_null(),
+                builder.append_value(val);
             }
-        }
-        Ok(Arc::new(builder.finish()))
-    }
-}
-
-fn evaluate_row_with_views(
-    column: &str,
-    compiled: &CompiledTemplate,
-    on_null_reference: NullReferenceBehavior,
-    views: &BTreeMap<&str, SiblingColumnView<'_>>,
-    batch_row: usize,
-    scratch: &mut String,
-) -> Result<Option<String>> {
-    let map_limit = |_: OutputLimitExceeded| DeidError::TemplateOutputExceeded {
-        column: column.to_owned(),
-        row_index: batch_row,
-        max_bytes: MAX_RENDERED_TEMPLATE_BYTES,
-    };
-    let mut out = String::new();
-    for segment in &compiled.segments {
-        match segment {
-            TemplateSegment::Literal(lit) => {
-                push_str_bounded(&mut out, lit, MAX_RENDERED_TEMPLATE_BYTES).map_err(map_limit)?;
-            }
-            TemplateSegment::Placeholder(ph) => {
-                let Some(view) = views.get(ph.column.as_str()) else {
-                    return Err(DeidError::MissingColumn {
-                        column: ph.column.clone(),
-                    });
-                };
-                let raw_opt = view.value_at(batch_row, scratch);
-                let raw_val = match raw_opt {
-                    Some(v) => v,
-                    None => match on_null_reference {
-                        NullReferenceBehavior::Empty => "",
-                        NullReferenceBehavior::PropagateNull => return Ok(None),
-                    },
-                };
-                if raw_val.len() > MAX_RENDERED_TEMPLATE_BYTES {
-                    return Err(map_limit(OutputLimitExceeded));
-                }
-                if ph.filters.is_empty() {
-                    push_str_bounded(&mut out, raw_val, MAX_RENDERED_TEMPLATE_BYTES)
-                        .map_err(map_limit)?;
-                } else {
-                    let mut current = FilterValue::Str(raw_val.to_owned());
-                    for filter in &ph.filters {
-                        current = apply_filter(current, filter, MAX_RENDERED_TEMPLATE_BYTES)
-                            .map_err(map_limit)?;
-                    }
-                    let rendered = current
-                        .into_string_bounded(MAX_RENDERED_TEMPLATE_BYTES)
-                        .map_err(map_limit)?;
-                    push_str_bounded(&mut out, &rendered, MAX_RENDERED_TEMPLATE_BYTES)
-                        .map_err(map_limit)?;
-                }
-            }
+            None => builder.append_null(),
         }
     }
-    Ok(Some(out))
+    Ok(Arc::new(builder.finish()))
 }
 
 #[cfg(test)]
@@ -1205,6 +1206,286 @@ mod tests {
         assert!(matches!(
             err,
             DeidError::Core(unbak_core::Error::BudgetExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn evaluates_large_utf8_array_with_incremental_byte_budget() {
+        let compiled = CompiledTemplate::parse(
+            "prefix-{{ name | downcase }}-0123456789abcdef0123456789abcdef",
+        )
+        .expect("valid");
+        let name_arr: ArrayRef = Arc::new(LargeStringArray::from(vec![
+            Some("Elena-Long-Value"),
+            Some("Marcus-Long-Value"),
+            Some("Ignored"),
+        ]));
+        let target_arr: ArrayRef = Arc::new(LargeStringArray::from(vec![
+            Some("old1"),
+            Some("old2"),
+            None,
+        ]));
+        let mut siblings: BTreeMap<&str, &ArrayRef> = BTreeMap::new();
+        siblings.insert("name", &name_arr);
+
+        // Initial reservation for n=3 LargeUtf8: (3+1)*8 + ceil(3/8) + 3*24 = 32 + 1 + 72 = 105 bytes.
+        // Rendered bytes: "prefix-elena-long-value-0123456789abcdef0123456789abcdef" (56)
+        //               + "prefix-marcus-long-value-0123456789abcdef0123456789abcdef" (57) = 113 > 72.
+        let initial_reservation =
+            (3 + 1) * std::mem::size_of::<i64>() + 3_usize.div_ceil(8) + 3 * 24;
+        let expected_peak = (3 + 1) * std::mem::size_of::<i64>() + 3_usize.div_ceil(8) + 56 + 57;
+
+        let generous = ByteBudget::new(1024 * 1024).expect("budget");
+        let out = evaluate_template_array(
+            "bio",
+            &compiled,
+            target_arr.as_ref(),
+            &siblings,
+            true,
+            NullReferenceBehavior::Empty,
+            None,
+            Some(&generous),
+        )
+        .expect("large utf8 eval ok");
+        let out_large = out
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .expect("LargeUtf8 output");
+        assert_eq!(
+            out_large.value(0),
+            "prefix-elena-long-value-0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(
+            out_large.value(1),
+            "prefix-marcus-long-value-0123456789abcdef0123456789abcdef"
+        );
+        assert!(out_large.is_null(2));
+
+        let stats = generous.stats();
+        assert!(
+            stats.peak_in_use > initial_reservation,
+            "expected incremental reservation beyond initial {initial_reservation}, got {}",
+            stats.peak_in_use
+        );
+        assert_eq!(stats.peak_in_use, expected_peak);
+        assert_eq!(stats.in_use, 0);
+
+        // Budget that fits initial reservation but not incremental growth must reject cleanly.
+        let tight = ByteBudget::new(initial_reservation).expect("tight budget");
+        let err = evaluate_template_array(
+            "bio",
+            &compiled,
+            target_arr.as_ref(),
+            &siblings,
+            true,
+            NullReferenceBehavior::Empty,
+            None,
+            Some(&tight),
+        )
+        .expect_err("tight budget must fail on incremental reservation");
+        assert!(matches!(
+            err,
+            DeidError::Core(unbak_core::Error::BudgetExceeded { .. })
+        ));
+        assert_eq!(tight.stats().in_use, 0);
+    }
+
+    #[test]
+    fn evaluates_template_array_with_row_indices_remapping_and_error_row_index() {
+        let compiled = CompiledTemplate::parse("{{ label | upcase }}-{{ id }}").expect("valid");
+        let label_arr: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("zero"),
+            Some("one"),
+            Some("two"),
+            Some("three"),
+            Some("four"),
+        ]));
+        let id_arr: ArrayRef = Arc::new(Int64Array::from(vec![
+            Some(10),
+            Some(11),
+            Some(12),
+            Some(13),
+            Some(14),
+        ]));
+        let mut siblings: BTreeMap<&str, &ArrayRef> = BTreeMap::new();
+        siblings.insert("label", &label_arr);
+        siblings.insert("id", &id_arr);
+
+        let row_indices = [1_usize, 4_usize];
+
+        // Utf8 target subset
+        let target_utf8: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), Some("b")]));
+        let out_utf8 = evaluate_template_array(
+            "tag",
+            &compiled,
+            target_utf8.as_ref(),
+            &siblings,
+            true,
+            NullReferenceBehavior::Empty,
+            Some(&row_indices),
+            None,
+        )
+        .expect("utf8 remapped eval ok");
+        let utf8_arr = out_utf8
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        assert_eq!(utf8_arr.len(), 2);
+        assert_eq!(utf8_arr.value(0), "ONE-11");
+        assert_eq!(utf8_arr.value(1), "FOUR-14");
+
+        // LargeUtf8 target subset
+        let target_large: ArrayRef = Arc::new(LargeStringArray::from(vec![Some("a"), Some("b")]));
+        let out_large = evaluate_template_array(
+            "tag",
+            &compiled,
+            target_large.as_ref(),
+            &siblings,
+            true,
+            NullReferenceBehavior::Empty,
+            Some(&row_indices),
+            None,
+        )
+        .expect("large utf8 remapped eval ok");
+        let large_arr = out_large
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .expect("large utf8");
+        assert_eq!(large_arr.len(), 2);
+        assert_eq!(large_arr.value(0), "ONE-11");
+        assert_eq!(large_arr.value(1), "FOUR-14");
+
+        // Error reporting preserves the remapped batch row_index (4, not subset index 1).
+        let huge = "x".repeat(MAX_RENDERED_TEMPLATE_BYTES + 1);
+        let huge_arr: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("ok0"),
+            Some("ok1"),
+            Some("ok2"),
+            Some("ok3"),
+            Some(huge.as_str()),
+        ]));
+        let mut huge_siblings: BTreeMap<&str, &ArrayRef> = BTreeMap::new();
+        huge_siblings.insert("label", &huge_arr);
+        huge_siblings.insert("id", &id_arr);
+
+        let err = evaluate_template_array(
+            "tag",
+            &compiled,
+            target_utf8.as_ref(),
+            &huge_siblings,
+            true,
+            NullReferenceBehavior::Empty,
+            Some(&row_indices),
+            None,
+        )
+        .expect_err("oversized remapped row must fail");
+        assert!(matches!(
+            err,
+            DeidError::TemplateOutputExceeded {
+                ref column,
+                row_index: 4,
+                max_bytes: MAX_RENDERED_TEMPLATE_BYTES,
+            } if column == "tag"
+        ));
+    }
+
+    #[test]
+    fn evaluate_template_row_and_array_have_parity_on_nulls_and_limit_errors() {
+        let compiled =
+            CompiledTemplate::parse("{{ first | downcase | default: 'anon' }}:{{ code }}")
+                .expect("valid");
+        let first_vals = [Some("Elena"), None, Some("Marcus"), None];
+        let code_vals = [Some("A1"), Some("B2"), None, None];
+
+        let first_arr: ArrayRef = Arc::new(StringArray::from(first_vals.to_vec()));
+        let code_arr: ArrayRef = Arc::new(StringArray::from(code_vals.to_vec()));
+        let target_arr: ArrayRef = Arc::new(StringArray::from(vec![Some(""); first_vals.len()]));
+        let mut siblings: BTreeMap<&str, &ArrayRef> = BTreeMap::new();
+        siblings.insert("first", &first_arr);
+        siblings.insert("code", &code_arr);
+
+        for behavior in [
+            NullReferenceBehavior::Empty,
+            NullReferenceBehavior::PropagateNull,
+        ] {
+            let batch_out = evaluate_template_array(
+                "summary",
+                &compiled,
+                target_arr.as_ref(),
+                &siblings,
+                false,
+                behavior,
+                None,
+                None,
+            )
+            .expect("batch eval ok");
+            let batch_str = batch_out
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8");
+
+            for row_idx in 0..first_vals.len() {
+                let preview_out = evaluate_template_row(
+                    "summary",
+                    row_idx,
+                    &compiled,
+                    behavior,
+                    |col| match col {
+                        "first" => first_vals[row_idx],
+                        "code" => code_vals[row_idx],
+                        _ => None,
+                    },
+                )
+                .expect("preview eval ok");
+                let batch_row_out =
+                    (!batch_str.is_null(row_idx)).then(|| batch_str.value(row_idx).to_owned());
+                assert_eq!(
+                    preview_out, batch_row_out,
+                    "mismatch at row {row_idx} for {behavior:?}"
+                );
+            }
+        }
+
+        // Parity on TemplateOutputExceeded error (column, row_index, max_bytes).
+        let big = "%".repeat(30_000);
+        let url_tpl = CompiledTemplate::parse("{{ v | url_encode }}").expect("valid");
+        let v_arr: ArrayRef = Arc::new(StringArray::from(vec![Some("ok"), Some(big.as_str())]));
+        let tgt_arr: ArrayRef = Arc::new(StringArray::from(vec![Some("a"), Some("b")]));
+        let mut url_siblings: BTreeMap<&str, &ArrayRef> = BTreeMap::new();
+        url_siblings.insert("v", &v_arr);
+
+        let batch_err = evaluate_template_array(
+            "encoded",
+            &url_tpl,
+            tgt_arr.as_ref(),
+            &url_siblings,
+            true,
+            NullReferenceBehavior::Empty,
+            None,
+            None,
+        )
+        .expect_err("batch must fail on url_encode overflow");
+        let preview_err =
+            evaluate_template_row("encoded", 1, &url_tpl, NullReferenceBehavior::Empty, |_| {
+                Some(big.as_str())
+            })
+            .expect_err("preview must fail on url_encode overflow");
+
+        assert!(matches!(
+            batch_err,
+            DeidError::TemplateOutputExceeded {
+                ref column,
+                row_index: 1,
+                max_bytes: MAX_RENDERED_TEMPLATE_BYTES,
+            } if column == "encoded"
+        ));
+        assert!(matches!(
+            preview_err,
+            DeidError::TemplateOutputExceeded {
+                ref column,
+                row_index: 1,
+                max_bytes: MAX_RENDERED_TEMPLATE_BYTES,
+            } if column == "encoded"
         ));
     }
 }

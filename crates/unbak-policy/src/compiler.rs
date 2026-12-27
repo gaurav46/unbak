@@ -371,39 +371,14 @@ impl PolicyCompiler {
                 &col_pol.rule,
             )?;
 
-            if let Some(ref key_col) = entity_key_column {
-                helper_cols.insert(key_col.clone());
-            }
-            if let Some(ref ref_col) = consistency_key_column {
-                helper_cols.insert(ref_col.clone());
-            }
-            for part_col in &partition_by_columns {
-                helper_cols.insert(part_col.clone());
-            }
-
-            let compiled_rule = match &col_pol.rule {
-                ColumnRule::Fake { key_ref, kind, .. } => ColumnRule::Fake {
-                    key_ref: key_ref.clone(),
-                    kind: *kind,
-                    link_group: link_group.clone(),
-                    consistent_with: consistency_key_column.clone(),
-                },
-                ColumnRule::Categorical {
-                    consistent,
-                    key_ref,
-                    max_categories,
-                    max_partitions,
-                    ..
-                } => ColumnRule::Categorical {
-                    consistent: *consistent,
-                    key_ref: key_ref.clone(),
-                    max_categories: *max_categories,
-                    consistent_with: consistency_key_column.clone(),
-                    partition_by: partition_by_columns,
-                    max_partitions: *max_partitions,
-                },
-                other => other.clone(),
-            };
+            let compiled_rule = register_helpers_and_rewrite_rule(
+                &mut helper_cols,
+                &col_pol.rule,
+                entity_key_column.as_deref(),
+                consistency_key_column.as_deref(),
+                link_group.clone(),
+                partition_by_columns,
+            );
 
             output_columns.push(CompiledColumnPlan {
                 name: col_pol.name.clone(),
@@ -669,39 +644,14 @@ impl PolicyCompiler {
 
                     output_columns[target_idx].nullable |= cond_nullable;
 
-                    if let Some(ref key_col) = entity_key_column {
-                        helper_cols.insert(key_col.clone());
-                    }
-                    if let Some(ref ref_col) = consistency_key_column {
-                        helper_cols.insert(ref_col.clone());
-                    }
-                    for part_col in &partition_by_columns {
-                        helper_cols.insert(part_col.clone());
-                    }
-
-                    let compiled_rule = match rule {
-                        ColumnRule::Fake { key_ref, kind, .. } => ColumnRule::Fake {
-                            key_ref: key_ref.clone(),
-                            kind: *kind,
-                            link_group,
-                            consistent_with: consistency_key_column.clone(),
-                        },
-                        ColumnRule::Categorical {
-                            consistent,
-                            key_ref,
-                            max_categories,
-                            max_partitions,
-                            ..
-                        } => ColumnRule::Categorical {
-                            consistent: *consistent,
-                            key_ref: key_ref.clone(),
-                            max_categories: *max_categories,
-                            consistent_with: consistency_key_column.clone(),
-                            partition_by: partition_by_columns,
-                            max_partitions: *max_partitions,
-                        },
-                        other => other.clone(),
-                    };
+                    let compiled_rule = register_helpers_and_rewrite_rule(
+                        &mut helper_cols,
+                        rule,
+                        entity_key_column.as_deref(),
+                        consistency_key_column.as_deref(),
+                        link_group,
+                        partition_by_columns,
+                    );
 
                     conditional_rules.push(CompiledConditionalRule {
                         when: when.clone(),
@@ -790,6 +740,49 @@ impl PolicyCompiler {
             incremental: validated_incremental,
             watermark_column_type,
         })
+    }
+}
+
+fn register_helpers_and_rewrite_rule(
+    helper_cols: &mut BTreeSet<String>,
+    rule: &ColumnRule,
+    entity_key_column: Option<&str>,
+    consistency_key_column: Option<&str>,
+    link_group: Option<String>,
+    partition_by_columns: Vec<String>,
+) -> ColumnRule {
+    if let Some(key_col) = entity_key_column {
+        helper_cols.insert(key_col.to_owned());
+    }
+    if let Some(ref_col) = consistency_key_column {
+        helper_cols.insert(ref_col.to_owned());
+    }
+    for part_col in &partition_by_columns {
+        helper_cols.insert(part_col.clone());
+    }
+
+    match rule {
+        ColumnRule::Fake { key_ref, kind, .. } => ColumnRule::Fake {
+            key_ref: key_ref.clone(),
+            kind: *kind,
+            link_group,
+            consistent_with: consistency_key_column.map(str::to_owned),
+        },
+        ColumnRule::Categorical {
+            consistent,
+            key_ref,
+            max_categories,
+            max_partitions,
+            ..
+        } => ColumnRule::Categorical {
+            consistent: *consistent,
+            key_ref: key_ref.clone(),
+            max_categories: *max_categories,
+            consistent_with: consistency_key_column.map(str::to_owned),
+            partition_by: partition_by_columns,
+            max_partitions: *max_partitions,
+        },
+        other => other.clone(),
     }
 }
 
@@ -2153,6 +2146,44 @@ fn validate_optional_consistent_key(
 }
 
 #[expect(clippy::too_many_arguments)]
+fn validate_composite_leaf_optional_consistent_key(
+    table_name: &str,
+    col_name: &str,
+    location: &str,
+    rule_label: &str,
+    consistent: bool,
+    key_ref: Option<&str>,
+    entity_override: Option<&EntityType>,
+    default_entity: Option<&EntityType>,
+    required_key_refs: &mut BTreeSet<String>,
+    resolved_entity: &mut Option<EntityType>,
+) -> Result<()> {
+    if consistent {
+        let kr = key_ref.unwrap_or("");
+        require_key_ref(table_name, col_name, rule_label, kr, required_key_refs)?;
+        if resolved_entity.is_none() {
+            *resolved_entity = Some(
+                entity_override
+                    .cloned()
+                    .or_else(|| default_entity.cloned())
+                    .unwrap_or(EntityType::Patient),
+            );
+        }
+    } else if let Some(kr) = key_ref
+        && !kr.trim().is_empty()
+    {
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_name.to_owned(),
+            reason: format!(
+                "`{rule_label}` at {location} cannot specify `key_ref` when `consistent` is false"
+            ),
+        });
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
 fn validate_fake(
     table_name: &str,
     col_meta: &ColumnMeta,
@@ -2255,34 +2286,18 @@ fn validate_composite_leaf_rule(
                     ),
                 });
             }
-            if *consistent {
-                let kr = key_ref.as_deref().unwrap_or("");
-                require_key_ref(
-                    table_name,
-                    col_name,
-                    "character_scramble",
-                    kr,
-                    required_key_refs,
-                )?;
-                if resolved_entity.is_none() {
-                    *resolved_entity = Some(
-                        entity_override
-                            .cloned()
-                            .or_else(|| default_entity.cloned())
-                            .unwrap_or(EntityType::Patient),
-                    );
-                }
-            } else if let Some(kr) = key_ref.as_deref()
-                && !kr.trim().is_empty()
-            {
-                return Err(PolicyError::InvalidRule {
-                    table: table_name.to_owned(),
-                    column: col_name.to_owned(),
-                    reason: format!(
-                        "`character_scramble` at {location} cannot specify `key_ref` when `consistent` is false"
-                    ),
-                });
-            }
+            validate_composite_leaf_optional_consistent_key(
+                table_name,
+                col_name,
+                location,
+                "character_scramble",
+                *consistent,
+                key_ref.as_deref(),
+                entity_override,
+                default_entity,
+                required_key_refs,
+                resolved_entity,
+            )?;
         }
         ColumnRule::Tokenize { key_ref, .. } => {
             require_key_ref(table_name, col_name, "tokenize", key_ref, required_key_refs)?;
@@ -2436,34 +2451,18 @@ fn validate_composite_leaf_rule(
                 column: col_name.to_owned(),
                 reason: format!("{reason} (at {location})"),
             })?;
-            if *consistent {
-                let kr = key_ref.as_deref().unwrap_or("");
-                require_key_ref(
-                    table_name,
-                    col_name,
-                    "custom_categorical",
-                    kr,
-                    required_key_refs,
-                )?;
-                if resolved_entity.is_none() {
-                    *resolved_entity = Some(
-                        entity_override
-                            .cloned()
-                            .or_else(|| default_entity.cloned())
-                            .unwrap_or(EntityType::Patient),
-                    );
-                }
-            } else if let Some(kr) = key_ref.as_deref()
-                && !kr.trim().is_empty()
-            {
-                return Err(PolicyError::InvalidRule {
-                    table: table_name.to_owned(),
-                    column: col_name.to_owned(),
-                    reason: format!(
-                        "`custom_categorical` at {location} cannot specify `key_ref` when `consistent` is false"
-                    ),
-                });
-            }
+            validate_composite_leaf_optional_consistent_key(
+                table_name,
+                col_name,
+                location,
+                "custom_categorical",
+                *consistent,
+                key_ref.as_deref(),
+                entity_override,
+                default_entity,
+                required_key_refs,
+                resolved_entity,
+            )?;
         }
         ColumnRule::SequentialInteger { start, step, .. } => {
             validate_sequential_integer_params(

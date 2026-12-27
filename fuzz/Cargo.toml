@@ -23,7 +23,7 @@ panic = "warn"
 [dependencies]
 arrow-schema = { version = "60.2.0", default-features = false }
 libfuzzer-sys = "0.4.13"
-source-mssql-bak = { path = "../crates/source-mssql-bak" }
+source-mssql-bak = { path = "../crates/source-mssql-bak", features = ["test-support"] }
 source-postgres = { path = "../crates/source-postgres" }
 tokio-util = { version = "0.7.20", default-features = false }
 unbak-core = { path = "../crates/unbak-core" }
