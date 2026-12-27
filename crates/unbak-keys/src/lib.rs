@@ -2,8 +2,9 @@
 //! (ADR 0008).
 //!
 //! Enable the `test-support` Cargo feature for the in-memory `EnvelopeKeyProvider`
-//! ([`unbak_core::KeyProvider`] implementation) and batched `EnvelopeCipher::rewrap_deks`
-//! helper used by workspace tests and benchmarks.
+//! ([`unbak_core::KeyProvider`] implementation), batched `EnvelopeCipher::rewrap_deks`,
+//! and PQC sealing helpers (`encapsulate_seal`, `encapsulate_seal_deterministic`) used by
+//! workspace tests and benchmarks.
 //!
 //! # Security design
 //!
@@ -42,7 +43,8 @@ pub use pqc::{
     MlDsa65VerifyingKey, MlKem768Keypair, PQC_AUDIT_SIG_CONTEXT, PQC_CREDENTIAL_ENVELOPE_ALGORITHM,
     PQC_CREDENTIAL_INFO_PREFIX, PQC_HYBRID_KEK_INFO_PREFIX, PQC_KEM_ALGORITHM, PQC_SIG_ALGORITHM,
     PQC_TOKEN_SIG_CONTEXT, PqcEncryptedEnvelope, decapsulate_open, derive_hybrid_kek,
-    encapsulate_seal, encapsulate_seal_deterministic,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use pqc::{encapsulate_seal, encapsulate_seal_deterministic};
 #[cfg(feature = "test-support")]
 pub use provider::EnvelopeKeyProvider;
