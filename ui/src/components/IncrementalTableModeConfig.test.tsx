@@ -1,10 +1,13 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
+import { API_BASE } from '../api/client';
 import type { CatalogTable, PolicyTableRule } from '../api/types';
 import { SessionProvider } from '../context/SessionContext';
 import { issueMockSession } from '../mocks/handlers';
+import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 import {
   defaultIncrementalConfig,
@@ -135,6 +138,42 @@ describe('PolicyEditorScreen Incremental table mode and watermark reset', () => 
       );
     });
     expect(document.activeElement).toBe(resetStatus);
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('moves focus to the visible role="alert" banner when watermark reset fails', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.delete(`${API_BASE}/pipelines/:id/watermarks/:schema/:table`, () =>
+        HttpResponse.json(
+          { error: { code: 'internal_error', message: 'Watermark store unavailable' } },
+          { status: 500 },
+        ),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'policies');
+
+    await user.click(await screen.findByRole('button', { name: 'dbo.Encounters' }));
+    await user.selectOptions(
+      await screen.findByLabelText('Table mode for dbo.Encounters'),
+      'incremental',
+    );
+
+    const statusStrip = screen.getByTestId('watermark-status-strip');
+    await waitFor(() => {
+      expect(statusStrip).toHaveTextContent('Last committed watermark: 2026-12-26 18:40:00 UTC');
+    });
+
+    await user.click(within(statusStrip).getByRole('button', { name: 'Reset watermark' }));
+    await user.click(within(statusStrip).getByRole('button', { name: 'Confirm reset' }));
+
+    const alert = await within(statusStrip).findByRole('alert');
+    expect(alert).toHaveTextContent('Watermark store unavailable');
+    expect(within(statusStrip).getByTestId('watermark-reset-status')).toBeEmptyDOMElement();
+    await waitFor(() => {
+      expect(document.activeElement).toBe(alert);
+    });
     expect(document.activeElement).not.toBe(document.body);
   });
 });

@@ -743,6 +743,7 @@ describe('PolicyColumnGrid keyNameColumn query status states', () => {
 interface FkHarnessProps {
   initialStatus: ColumnFkInheritanceDto['status'];
   initialAction?: PolicyColumnRule['action'];
+  onPatchSpy?: (tableKey: string, columnName: string, patch: Partial<PolicyColumnRule>) => void;
   onOverrideSpy?: (
     tableKey: string,
     columnName: string,
@@ -754,6 +755,7 @@ interface FkHarnessProps {
 function FkInheritanceGridHarness({
   initialStatus,
   initialAction = initialStatus === 'inherited' ? 'keep' : 'redact',
+  onPatchSpy,
   onOverrideSpy,
   onRevertSpy,
 }: FkHarnessProps) {
@@ -814,7 +816,13 @@ function FkInheritanceGridHarness({
         presetsById={new Map()}
         onToggleSelectRow={() => {}}
         onSetColumn={() => {}}
-        onPatchColumn={(_tKey, _col, patch) => setRule((prev) => ({ ...prev, ...patch }))}
+        onPatchColumn={(tKey, colName, patch) => {
+          onPatchSpy?.(tKey, colName, patch);
+          setRule((prev) => ({ ...prev, ...patch }));
+          if (patch.fk_override) {
+            setStatus('overridden');
+          }
+        }}
         onOverrideFkInheritance={(tKey, colName, inheritance) => {
           onOverrideSpy?.(tKey, colName, inheritance);
           setRule((prev) => ({
@@ -901,6 +909,37 @@ describe('PolicyColumnGrid FK Override and Revert focus handoff and live status'
     const actionSelect = screen.getByLabelText('Action for dbo.Encounters.patient_id');
     expect(document.activeElement).toBe(actionSelect);
     expect(document.activeElement).not.toBe(document.body);
+    expect(statusRegion).toHaveTextContent(
+      'Overrode inherited FK rule for dbo.Encounters.patient_id.',
+    );
+  });
+
+  it('preserves an intentional keep rule via onPatchColumn on conflict Override', async () => {
+    const user = userEvent.setup();
+    const onPatchSpy = vi.fn();
+    const onOverrideSpy = vi.fn();
+    render(
+      <FkInheritanceGridHarness
+        initialStatus="conflict"
+        initialAction="keep"
+        onPatchSpy={onPatchSpy}
+        onOverrideSpy={onOverrideSpy}
+      />,
+    );
+
+    const statusRegion = screen.getByTestId('fk-inheritance-status');
+    const conflictOverrideBtn = screen.getByRole('button', {
+      name: 'Override inherited FK rule for dbo.Encounters.patient_id',
+    });
+    conflictOverrideBtn.focus();
+    await user.keyboard('{Enter}');
+
+    expect(onPatchSpy).toHaveBeenCalledWith('dbo.Encounters', 'patient_id', { fk_override: true });
+    expect(onOverrideSpy).not.toHaveBeenCalled();
+
+    const actionSelect = screen.getByLabelText('Action for dbo.Encounters.patient_id');
+    expect(actionSelect).toHaveValue('keep');
+    expect(document.activeElement).toBe(actionSelect);
     expect(statusRegion).toHaveTextContent(
       'Overrode inherited FK rule for dbo.Encounters.patient_id.',
     );

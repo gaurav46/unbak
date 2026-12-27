@@ -638,5 +638,48 @@ describe('LeafTransformParamsEditor', () => {
       expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Close drawer' }));
       expect(document.activeElement).not.toBe(document.body);
     });
+
+    it('falls back to Max distinct categories when removing the last partition chip leaves Add partition column disabled', async () => {
+      const user = userEvent.setup();
+      // Only redacted/current columns exist, so removing a stale partition chip leaves eligiblePartitionColumns empty.
+      const columns: readonly TableColumnOption[] = [
+        { name: 'diagnosis_code', dataType: 'utf8', action: 'categorical' },
+        { name: 'notes', dataType: 'utf8', action: 'redact' },
+      ];
+
+      function DisabledSelectHarness() {
+        const [params, setParams] = useState<TransformParams | null>({
+          partition_by: ['legacy_removed_col'],
+        });
+        return (
+          <div role="dialog" aria-label="Transform drawer">
+            <button type="button">Close drawer</button>
+            <LeafTransformParamsEditor
+              action="categorical"
+              params={params}
+              editable
+              maxKeepLast={4}
+              draftSourceKey="cat-disabled-fallback-test"
+              tableColumns={columns}
+              currentColumnName="diagnosis_code"
+              onChange={setParams}
+            />
+          </div>
+        );
+      }
+
+      render(<DisabledSelectHarness />);
+
+      const removeBtn = screen.getByRole('button', {
+        name: 'Remove partition column legacy_removed_col',
+      });
+      removeBtn.focus();
+      await user.keyboard('{Enter}');
+
+      expect(screen.getByLabelText('Add partition column')).toBeDisabled();
+      expect(document.activeElement).toBe(screen.getByLabelText('Max distinct categories'));
+      expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Close drawer' }));
+      expect(document.activeElement).not.toBe(document.body);
+    });
   });
 });

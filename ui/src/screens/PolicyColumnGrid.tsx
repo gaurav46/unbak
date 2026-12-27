@@ -74,7 +74,7 @@ import {
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
-import { useFocusHandoff, type FocusHandoff } from '../lib/useFocusHandoff';
+import { useFocusHandoff } from '../lib/useFocusHandoff';
 
 function fkOverrideTargetKey(rowKey: string): string {
   return `fk-override:${rowKey}`;
@@ -94,41 +94,6 @@ function fkConflictRevertTargetKey(rowKey: string): string {
 
 function fkSelectTargetKey(rowKey: string): string {
   return `fk-select:${rowKey}`;
-}
-
-/**
- * Adapts `useFocusHandoff.register` callback refs to `RefObject<HTMLSelectElement | null>`
- * instances compatible with `ActionGuardrailField.selectRef`.
- */
-function useSelectFocusRefRegistry(
-  register: FocusHandoff['register'],
-): (rowKey: string) => RefObject<HTMLSelectElement | null> {
-  const selectRefsRef = useRef<Map<string, RefObject<HTMLSelectElement | null>>>(new Map());
-
-  return useCallback(
-    (rowKey: string): RefObject<HTMLSelectElement | null> => {
-      let refObj = selectRefsRef.current.get(rowKey);
-      if (!refObj) {
-        let currentNode: HTMLSelectElement | null = null;
-        const targetKey = fkSelectTargetKey(rowKey);
-        refObj = {
-          get current() {
-            return currentNode;
-          },
-          set current(node: HTMLSelectElement | null) {
-            currentNode = node;
-            register(targetKey)(node);
-            if (!node) {
-              selectRefsRef.current.delete(rowKey);
-            }
-          },
-        };
-        selectRefsRef.current.set(rowKey, refObj);
-      }
-      return refObj;
-    },
-    [register],
-  );
 }
 
 export function defaultColumnAction(
@@ -603,7 +568,6 @@ export function PolicyColumnGrid({
   const scrollContainerRef = useRef<HTMLDivElement>(null);
   const [fkStatusMessage, setFkStatusMessage] = useState<string | null>(null);
   const fkFocusHandoff = useFocusHandoff([rowHeightDataKey ?? getRow, rowCount]);
-  const getActionSelectRef = useSelectFocusRefRegistry(fkFocusHandoff.register);
   const [activeCommentTarget, setActiveCommentTarget] = useState<ActiveCommentPopoverState | null>(
     null,
   );
@@ -1192,7 +1156,7 @@ export function PolicyColumnGrid({
                           <div className="flex items-center gap-1.5 min-w-0">
                             <div className="min-w-0 flex-1">
                               <ActionGuardrailField
-                                selectRef={getActionSelectRef(rowKey)}
+                                selectRef={fkFocusHandoff.register(fkSelectTargetKey(rowKey))}
                                 ariaLabel={`Action for ${ariaLabelName}`}
                                 value={col.action}
                                 actions={POLICY_COLUMN_ACTIONS}
@@ -1275,7 +1239,11 @@ export function PolicyColumnGrid({
                                           `Overrode inherited FK rule for ${ariaLabelName}.`,
                                         );
                                       }
-                                      onOverrideFkInheritance(tKey, name, fkInheritance);
+                                      if (col.action === 'keep') {
+                                        onPatchColumn(tKey, name, { fk_override: true });
+                                      } else {
+                                        onOverrideFkInheritance(tKey, name, fkInheritance);
+                                      }
                                     }}
                                     className="rounded-md border border-amber-300 bg-amber-50 px-1.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100 transition-colors"
                                   >

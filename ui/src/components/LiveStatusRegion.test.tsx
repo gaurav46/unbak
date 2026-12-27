@@ -111,6 +111,43 @@ describe('LiveStatusRegion', () => {
     expect(status).toHaveFocus();
   });
 
+  it('forwards statusRef to the active role="alert" container on error and returns to role="status" when cleared', () => {
+    const statusRef = createRef<HTMLDivElement>();
+    const { rerender } = render(
+      <LiveStatusRegion
+        message="Reset failed: server unavailable."
+        tone="error"
+        statusRef={statusRef}
+        testId="focusable-status"
+        alertTestId="focusable-alert"
+      />,
+    );
+
+    const status = screen.getByTestId('focusable-status');
+    const alert = screen.getByTestId('focusable-alert');
+    expect(status).toBeEmptyDOMElement();
+    expect(status).not.toHaveAttribute('tabindex');
+    expect(statusRef.current).toBe(alert);
+    expect(alert).toHaveAttribute('role', 'alert');
+    expect(alert).toHaveAttribute('tabindex', '-1');
+    statusRef.current?.focus();
+    expect(alert).toHaveFocus();
+
+    rerender(
+      <LiveStatusRegion
+        message={null}
+        tone="success"
+        statusRef={statusRef}
+        testId="focusable-status"
+        alertTestId="focusable-alert"
+      />,
+    );
+
+    expect(screen.queryByTestId('focusable-alert')).not.toBeInTheDocument();
+    expect(statusRef.current).toBe(status);
+    expect(status).toHaveAttribute('tabindex', '-1');
+  });
+
   it('restores focus to returnFocusRef on dismiss and falls back to #main-content when omitted or disabled', async () => {
     const user = userEvent.setup();
 

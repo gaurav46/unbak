@@ -44,7 +44,7 @@ export interface LiveStatusRegionProps {
   bannerTestId?: string;
   /** Optional `data-testid` applied to the `role="alert"` error banner. */
   alertTestId?: string;
-  /** Optional ref forwarded to the persistent `role="status"` element for focus handoff. */
+  /** Optional ref forwarded to the active live region element (`role="status"` or `role="alert"` on error) for focus handoff. */
   statusRef?: Ref<HTMLDivElement>;
 }
 
@@ -213,8 +213,8 @@ export function LiveStatusRegion({
         <div className={politeMessage ? politeContentClass : undefined}>
           {politeMessage && resolvedIcon}
           <div
-            ref={statusRef}
-            tabIndex={statusRef ? -1 : undefined}
+            ref={alertMessage ? undefined : statusRef}
+            tabIndex={statusRef && !alertMessage ? -1 : undefined}
             role="status"
             aria-live="polite"
             aria-atomic="true"
@@ -251,6 +251,8 @@ export function LiveStatusRegion({
 
       {alertMessage && (
         <div
+          ref={statusRef}
+          tabIndex={statusRef ? -1 : undefined}
           role="alert"
           data-testid={alertTestId}
           className={`w-full rounded-xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-sm font-medium ${styles.container} ${className ?? ''}`}

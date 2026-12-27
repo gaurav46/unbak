@@ -567,6 +567,7 @@ export function LeafTransformParamsEditor({
   const firstCategoryValueInputRef = useRef<HTMLInputElement | null>(null);
   const addCategoryValueBtnRef = useRef<HTMLButtonElement | null>(null);
   const partitionAddSelectRef = useRef<HTMLSelectElement | null>(null);
+  const categoricalMaxCategoriesInputRef = useRef<HTMLInputElement | null>(null);
 
   const customCategoryEntries: CustomCategoryValue[] =
     action === 'custom_categorical' && Array.isArray(params?.values) ? params.values : [];
@@ -584,6 +585,7 @@ export function LeafTransformParamsEditor({
     useListRemovalFocus({
       itemCount: selectedPartitionBy.length,
       fallbackRef: partitionAddSelectRef,
+      fallbackRefs: [categoricalMaxCategoriesInputRef],
       fallbackToMainContent: false,
     });
   const armLoadDefaultsFocusRestore = useDismissFocusRestore({
@@ -2017,6 +2019,7 @@ export function LeafTransformParamsEditor({
             <label className={labelClass}>
               Max distinct categories
               <TextInput
+                ref={categoricalMaxCategoriesInputRef}
                 disabled={!editable}
                 invalid={Boolean(maxCategoriesError)}
                 aria-describedby={maxCategoriesError ? maxCategoriesErrorId : undefined}

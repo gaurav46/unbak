@@ -1,10 +1,19 @@
-import { useId, useRef, type ChangeEvent, type RefObject } from 'react';
+import { useCallback, useId, useRef, type ChangeEvent, type Ref } from 'react';
 import type { ColumnAction } from '../api/types';
 import { restoreFocusOrFallback } from '../lib/useDismissFocusRestore';
 import { Select } from './FormControls';
 
 function cx(...classes: readonly (string | false | null | undefined)[]): string {
   return classes.filter(Boolean).join(' ');
+}
+
+function assignRef<T>(ref: Ref<T> | undefined, node: T | null): (() => void) | void {
+  if (typeof ref === 'function') {
+    return ref(node);
+  }
+  if (ref) {
+    ref.current = node;
+  }
 }
 
 interface LowerEnvGuardrailNoticeProps {
@@ -83,7 +92,7 @@ interface ActionGuardrailFieldProps {
   /** Accessible label for the action `Select` when no visible `label` is rendered. */
   ariaLabel?: string;
   /** Optional ref forwarded to the underlying `<select>` element. */
-  selectRef?: RefObject<HTMLSelectElement | null>;
+  selectRef?: Ref<HTMLSelectElement>;
   /** Current value of the action `Select`. */
   value: string;
   /** Ordered list of selectable `ColumnAction` options. */
@@ -173,7 +182,20 @@ export function ActionGuardrailField({
   const generatedSelectId = useId();
   const generatedNoticeId = useId();
   const localSelectRef = useRef<HTMLSelectElement | null>(null);
-  const activeSelectRef = selectRef ?? localSelectRef;
+  const assignSelectRef = useCallback(
+    (node: HTMLSelectElement | null) => {
+      localSelectRef.current = node;
+      const cleanup = assignRef(selectRef, node);
+      if (typeof cleanup === 'function') {
+        return () => {
+          localSelectRef.current = null;
+          cleanup();
+        };
+      }
+      return undefined;
+    },
+    [selectRef],
+  );
 
   const effectiveSelectId = id ?? (label ? generatedSelectId : undefined);
   const effectiveNoticeId = noticeId ?? generatedNoticeId;
@@ -192,12 +214,12 @@ export function ActionGuardrailField({
   const handleQuickFix = () => {
     if (!safeReplacementAction || !onApplySafeReplacement) return;
     onApplySafeReplacement(safeReplacementAction);
-    restoreFocusOrFallback(activeSelectRef);
+    restoreFocusOrFallback(localSelectRef);
   };
 
   const selectElement = (
     <Select
-      ref={activeSelectRef}
+      ref={assignSelectRef}
       id={effectiveSelectId}
       aria-label={label ? undefined : ariaLabel}
       aria-invalid={isCurrentActionForbidden || invalid || undefined}
