@@ -2445,7 +2445,10 @@ function PolicyVersionEditor({
           };
         }),
       }));
-      setMessage(null);
+      setMessage({
+        tone: 'ok',
+        text: `Overrode inherited FK rule for ${targetTableKey}.${columnName}.`,
+      });
     },
     [updateDraftState, setMessage],
   );
@@ -2473,7 +2476,10 @@ function PolicyVersionEditor({
           };
         }),
       }));
-      setMessage(null);
+      setMessage({
+        tone: 'ok',
+        text: `Reverted ${targetTableKey}.${columnName} to inherited FK rule.`,
+      });
     },
     [updateDraftState, setMessage],
   );
@@ -6284,6 +6290,7 @@ function TableRuleEditor({
                 onFilterSimilarColumns={onFilterSimilarColumns}
                 onOverrideFkInheritance={onOverrideFkInheritance}
                 onRevertFkInheritance={onRevertFkInheritance}
+                announceFkStatus={false}
               />
             </section>
 
@@ -7615,6 +7622,7 @@ function AllColumnsRuleEditor({
         onFilterSimilarColumns={onFilterSimilarColumns}
         onOverrideFkInheritance={onOverrideFkInheritance}
         onRevertFkInheritance={onRevertFkInheritance}
+        announceFkStatus={false}
       />
     </section>
   );
