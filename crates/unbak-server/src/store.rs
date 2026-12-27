@@ -63,20 +63,22 @@ use crate::models::{
     PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobTargetKind, ProbeJobTargetSpec,
     ProbeStepResult, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
     PushPartitionLogsRequest, PushPartitionLogsResponse, RecordPostJobResultRequest,
-    ReportProbeProgressRequest, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionResponse,
-    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest, RulePack,
-    Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
-    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
-    SchemaChangesSummary, SecretRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TimeoutWatchdogOutcome,
-    TransformParams, TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage,
-    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
-    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
-    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
-    UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
-    UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation,
-    UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WebhookCustomHeader,
+    ReportProbeProgressRequest, ResetTableWatermarkResponse, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
+    RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
+    RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
+    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef,
+    SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
+    StartPostJobRequest, StartRunRequest, SuggestionStatus, TableWatermark,
+    TableWatermarkListResponse, TimeoutWatchdogOutcome, TransformParams,
+    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation, UserProfile,
+    ValidateInvitationResponse, ValidatePasswordResetResponse, WebhookCustomHeader,
     WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
     WorkerStatus, WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
@@ -2178,6 +2180,8 @@ pub struct AuditListParams {
     pub from: Option<Timestamp>,
     /// Optional inclusive upper bound on `occurred_at` (UTC timestamp).
     pub to: Option<Timestamp>,
+    /// Optional operation status filter (`succeeded` or `failed`).
+    pub status: Option<crate::models::AuditStatus>,
 }
 
 impl AuditListParams {
@@ -2208,6 +2212,7 @@ impl AuditListParams {
             resource_id: clean(&self.resource_id),
             from: self.from,
             to: self.to,
+            status: self.status,
         })
     }
 }
@@ -3228,6 +3233,44 @@ pub trait MetadataStore: Send + Sync {
         params: PipelineTimelineParams,
     ) -> Result<PipelineTimelineResponse>;
 
+    /// List all persisted committed table watermarks for a pipeline.
+    async fn list_pipeline_watermarks(
+        &self,
+        pipeline_id: Uuid,
+    ) -> Result<TableWatermarkListResponse>;
+
+    /// Fetch the committed watermark for a specific table within a pipeline, if any.
+    async fn get_pipeline_table_watermark(
+        &self,
+        pipeline_id: Uuid,
+        schema_name: &str,
+        table_name: &str,
+    ) -> Result<Option<TableWatermark>>;
+
+    /// Atomically persist or update a committed table watermark for a pipeline after sink commit.
+    #[expect(clippy::too_many_arguments)]
+    async fn upsert_pipeline_table_watermark(
+        &self,
+        pipeline_id: Uuid,
+        schema_name: &str,
+        table_name: &str,
+        watermark_column: &str,
+        watermark_value: &str,
+        watermark_type: &str,
+        last_run_id: Option<Uuid>,
+        last_delta_rows: u64,
+    ) -> Result<TableWatermark>;
+
+    /// Clear a persisted table watermark for a pipeline so the next run performs a full load,
+    /// recording an audit entry without mutating the immutable policy version.
+    async fn reset_pipeline_table_watermark(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        schema_name: &str,
+        table_name: &str,
+    ) -> Result<ResetTableWatermarkResponse>;
+
     /// Start a run, emit deterministic `run_partitions`, and append an audit entry.
     async fn start_run(
         &self,
@@ -4081,6 +4124,23 @@ pub(crate) fn validate_policy_definition_with_lookup(
             )));
         }
 
+        if table.mode == crate::models::TableMode::Incremental {
+            let Some(inc) = table.incremental.as_ref() else {
+                return Err(ServerError::Validation(format!(
+                    "table `{table_key}` uses `incremental` mode and requires `incremental.watermark_column`"
+                )));
+            };
+            if inc.watermark_column.trim().is_empty() {
+                return Err(ServerError::Validation(format!(
+                    "table `{table_key}` `incremental.watermark_column` must be non-empty"
+                )));
+            }
+        } else if table.incremental.is_some() {
+            return Err(ServerError::Validation(format!(
+                "table `{table_key}` sets `incremental` config but mode is not `incremental`"
+            )));
+        }
+
         let mut seen_cols = BTreeSet::new();
         let mut col_info: BTreeMap<&str, (Option<ClassificationLabel>, ColumnAction)> =
             BTreeMap::new();
@@ -4364,6 +4424,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
             if target_rule.mode == crate::models::TableMode::PreserveDestination {
                 return Err(ServerError::Validation(format!(
                     "subsetting target table `{target_key}` cannot use `preserve_destination` mode"
+                )));
+            }
+            if target_rule.mode == crate::models::TableMode::Incremental {
+                return Err(ServerError::Validation(format!(
+                    "subsetting target table `{target_key}` cannot use `incremental` mode"
                 )));
             }
             if let Some(raw_pred) = target.root_predicate.as_deref().map(str::trim)
@@ -7618,6 +7683,7 @@ mod tests {
             subsetting: None,
             tables: vec![PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: None,
@@ -8041,6 +8107,7 @@ mod tests {
                         schema_name: "dbo".to_owned(),
                         table_name: "customers".to_owned(),
                         mode: TableMode::DeIdentify,
+                        incremental: None,
                         entity_type: None,
                         entity_key_column: None,
                         columns: vec![PolicyColumnRule {
@@ -8060,6 +8127,7 @@ mod tests {
                         schema_name: "dbo".to_owned(),
                         table_name: "audit_logs".to_owned(),
                         mode: TableMode::Truncate,
+                        incremental: None,
                         entity_type: None,
                         entity_key_column: None,
                         columns: vec![PolicyColumnRule {
@@ -8841,6 +8909,7 @@ mod tests {
                     schema_name: schema_name.to_owned(),
                     table_name: table_name.to_owned(),
                     mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
                     entity_type: None,
                     entity_key_column: None,
                     columns: cols
@@ -10595,6 +10664,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
@@ -10669,6 +10739,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
@@ -11239,6 +11310,7 @@ mod tests {
                     schema_name: "dbo".to_owned(),
                     table_name: "patients".to_owned(),
                     mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
                     entity_type: None,
                     entity_key_column: None,
                     columns: vec![PolicyColumnRule {
@@ -11258,6 +11330,7 @@ mod tests {
                     schema_name: "dbo".to_owned(),
                     table_name: "claims".to_owned(),
                     mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
                     entity_type: None,
                     entity_key_column: None,
                     columns: vec![PolicyColumnRule {

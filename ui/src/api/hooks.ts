@@ -2055,6 +2055,42 @@ export function usePipelineTimeline(
   });
 }
 
+export function usePipelineWatermarks(pipelineId: string | null, options?: { enabled?: boolean }) {
+  return useQuery({
+    queryKey: ['pipeline-watermarks', pipelineId],
+    enabled: Boolean(pipelineId) && (options?.enabled ?? true),
+    staleTime: 10_000,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/pipelines/{id}/watermarks', {
+        path: { id: pipelineId ?? '' },
+        signal,
+      }),
+  });
+}
+
+export function useResetPipelineTableWatermark() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      pipelineId,
+      schema,
+      table,
+    }: {
+      pipelineId: string;
+      schema: string;
+      table: string;
+    }) =>
+      apiCall('delete', '/pipelines/{id}/watermarks/{schema}/{table}', {
+        path: { id: pipelineId, schema, table },
+      }),
+    onSuccess: (_data, variables) => {
+      void queryClient.invalidateQueries({
+        queryKey: ['pipeline-watermarks', variables.pipelineId],
+      });
+    },
+  });
+}
+
 export interface RunListFilters {
   pipeline_id?: string;
   status?: RunStatus;
@@ -2541,10 +2577,13 @@ export function useDeleteRole() {
   });
 }
 
+export type AuditStatus = 'succeeded' | 'failed';
+
 export interface AuditLogFilterParams {
   actor_id?: string;
   actor_role?: string;
   action?: string;
+  status?: AuditStatus;
   resource_kind?: string;
   resource_id?: string;
   from?: string;
@@ -2568,6 +2607,7 @@ function compactAuditQuery(params?: AuditLogPageParams): AuditLogPageParams | un
   if (params.actor_id?.trim()) query.actor_id = params.actor_id.trim();
   if (params.actor_role?.trim()) query.actor_role = params.actor_role.trim();
   if (params.action?.trim()) query.action = params.action.trim();
+  if (params.status) query.status = params.status;
   if (params.resource_kind?.trim()) query.resource_kind = params.resource_kind.trim();
   if (params.resource_id?.trim()) query.resource_id = params.resource_id.trim();
   if (params.from?.trim()) query.from = params.from.trim();
@@ -2599,6 +2639,7 @@ export function useAuditLog(enabled = true, params?: AuditLogPageParams) {
     query?.actor_id ||
     query?.actor_role ||
     query?.action ||
+    query?.status ||
     query?.resource_kind ||
     query?.resource_id ||
     query?.from ||
@@ -2645,6 +2686,7 @@ export function useExportAuditLog() {
           actor_id: compact?.actor_id,
           actor_role: compact?.actor_role,
           action: compact?.action,
+          status: compact?.status,
           resource_kind: compact?.resource_kind,
           resource_id: compact?.resource_id,
           from: compact?.from,

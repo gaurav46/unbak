@@ -559,6 +559,59 @@ describe('diffPolicyDefinitions', () => {
         after: 'Preserve destination',
       },
     ]);
+
+    const incrementalV1: PolicyDefinition = {
+      tables: [
+        {
+          ...base.tables[0]!,
+          mode: 'incremental',
+          incremental: {
+            watermark_column: 'updated_at',
+            write_strategy: 'upsert',
+            lookback_seconds: 300,
+          },
+        },
+      ],
+    };
+    expect(diffPolicyDefinitions(base, incrementalV1)).toEqual([
+      {
+        changeType: 'changed',
+        table: 'dbo.Patients',
+        target: 'table mode',
+        before: 'De-identify',
+        after: 'Incremental',
+      },
+      {
+        changeType: 'added',
+        table: 'dbo.Patients',
+        target: 'incremental config',
+        before: null,
+        after: 'watermark=updated_at · strategy=Upsert by primary key · lookback=300s',
+      },
+    ]);
+
+    const incrementalV2: PolicyDefinition = {
+      tables: [
+        {
+          ...base.tables[0]!,
+          mode: 'incremental',
+          incremental: {
+            watermark_column: 'updated_at',
+            write_strategy: 'append_only',
+            lookback_seconds: 60,
+          },
+        },
+      ],
+    };
+    expect(diffPolicyDefinitions(incrementalV1, incrementalV2)).toEqual([
+      {
+        changeType: 'changed',
+        table: 'dbo.Patients',
+        target: 'incremental config',
+        before: 'watermark=updated_at · strategy=Upsert by primary key · lookback=300s',
+        after: 'watermark=updated_at · strategy=Append only · lookback=60s',
+      },
+    ]);
   });
 
   it('emits added entity binding rows for newly added tables with entity_type or entity_key_column', () => {

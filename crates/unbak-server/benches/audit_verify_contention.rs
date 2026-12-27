@@ -42,6 +42,7 @@ fn synthetic_audit_event(actor_id: Uuid, idx: usize) -> AuditEvent {
             },
             "tags": ["synthetic", "audit-bench", "pqc"]
         }),
+        ..Default::default()
     }
 }
 

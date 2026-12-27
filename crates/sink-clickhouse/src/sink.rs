@@ -253,6 +253,13 @@ enum CredentialRole {
     PostCommit,
 }
 
+fn current_commit_version_u64() -> u64 {
+    let Ok(dur) = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) else {
+        return 1;
+    };
+    u64::try_from(dur.as_micros()).unwrap_or(u64::MAX).max(1)
+}
+
 fn validate_credentials_headers(creds: &ClickHouseCredentials) -> Result<()> {
     let _ = HeaderValue::from_str(&creds.username).map_err(|_| {
         Error::data(
@@ -859,6 +866,8 @@ struct StageMeta {
     primary_key: Vec<String>,
     database: String,
     target_table: String,
+    columns: Vec<String>,
+    has_explicit_version: bool,
 }
 
 /// Partition-aware ClickHouse [`Sink`] writing `FORMAT Native` blocks into a per-run staging
@@ -1677,12 +1686,22 @@ impl Sink for ClickHouseSink {
         )
         .await?;
 
+        let columns: Vec<String> = schema
+            .arrow_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().clone())
+            .collect();
+        let has_explicit_version = columns.iter().any(|c| c == "_version");
+
         self.record_stage_meta(
             stage_table.clone(),
             StageMeta {
                 primary_key: schema.primary_key.clone(),
                 database: target_db.clone(),
                 target_table: target_table.clone(),
+                columns,
+                has_explicit_version,
             },
         );
 
@@ -1739,10 +1758,75 @@ impl Sink for ClickHouseSink {
         let quoted_db = quote_ident(&target_db)?;
         let quoted_target = quote_ident(&target_table)?;
         let quoted_stage = quote_ident(&handle.stage_id)?;
+        let drop_old_sql = format!("DROP TABLE IF EXISTS {quoted_db}.{quoted_stage}");
+
+        if handle.mode == WriteMode::Incremental {
+            let stage_meta = self
+                .stages
+                .read()
+                .ok()
+                .and_then(|guard| guard.get(&handle.stage_id).cloned());
+            let commit_version = current_commit_version_u64();
+            let append_sql = match stage_meta {
+                Some(meta) if !meta.columns.is_empty() && !meta.has_explicit_version => {
+                    let quoted_cols: Vec<String> = meta
+                        .columns
+                        .iter()
+                        .map(|c| quote_ident(c))
+                        .collect::<Result<Vec<_>>>()?;
+                    let cols_csv = quoted_cols.join(", ");
+                    format!(
+                        "INSERT INTO {quoted_db}.{quoted_target} ({cols_csv}, `_version`) SELECT {cols_csv}, {commit_version} FROM {quoted_db}.{quoted_stage}"
+                    )
+                }
+                _ => format!(
+                    "INSERT INTO {quoted_db}.{quoted_target} SELECT * FROM {quoted_db}.{quoted_stage}"
+                ),
+            };
+
+            tracing::info!(
+                run_id = %ctx.run_id(),
+                database = %target_db,
+                target_table = %target_table,
+                stage_table = %handle.stage_id,
+                partitions = tally.partitions_committed,
+                total_rows = tally.total_rows,
+                total_bytes = tally.total_bytes,
+                commit_version,
+                "appending ClickHouse incremental delta batch into ReplacingMergeTree target"
+            );
+
+            self.execute_ddl(
+                ctx,
+                &target_db,
+                append_sql,
+                CredentialRole::Commit,
+                "sink-clickhouse::commit",
+                true,
+            )
+            .await?;
+            self.execute_ddl(
+                ctx,
+                &target_db,
+                drop_old_sql,
+                CredentialRole::Commit,
+                "sink-clickhouse::commit",
+                false,
+            )
+            .await?;
+
+            self.remove_stage_meta(&handle.stage_id);
+
+            return Ok(CommitInfo {
+                commit_id: format!("ch-incremental-{}-{}", ctx.run_id(), handle.stage_id),
+                partitions_committed: tally.partitions_committed,
+                total_rows: tally.total_rows,
+                total_bytes: tally.total_bytes,
+            });
+        }
 
         let exchange_sql =
             format!("EXCHANGE TABLES {quoted_db}.{quoted_target} AND {quoted_db}.{quoted_stage}");
-        let drop_old_sql = format!("DROP TABLE IF EXISTS {quoted_db}.{quoted_stage}");
 
         tracing::info!(
             run_id = %ctx.run_id(),
@@ -3776,5 +3860,79 @@ SYSTEM REFRESH VIEW mv_two;
         assert!(!msg.contains("sensitive_row_secret"));
 
         server.await.expect("server join");
+    }
+
+    #[tokio::test]
+    async fn incremental_mode_appends_into_replacing_merge_tree_without_exchange_tables() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("addr");
+        let captured = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 32 * 1024];
+                let n = stream.read(&mut buf).await.unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                captured_srv.lock().expect("lock").push(req);
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let sink =
+            ClickHouseSink::new(ClickHouseConfig::new(format!("http://{addr}"), "analytics"))
+                .expect("sink");
+        let arrow_schema = Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("claim_id", arrow_schema::DataType::Int64, false),
+            arrow_schema::Field::new("updated_at", arrow_schema::DataType::Int64, false),
+        ]));
+        let schema = TargetSchema::new(
+            TableId::new("dbo", "Claims"),
+            Arc::clone(&arrow_schema),
+            vec!["claim_id".to_owned()],
+        );
+        let budget = Arc::new(unbak_core::ByteBudget::new(8 * 1024 * 1024).unwrap());
+        let ctx = Ctx::new(RunId::new("run-ch-inc"), budget, CancellationToken::new());
+
+        let handle = sink
+            .prepare(&ctx, &schema, WriteMode::Incremental)
+            .await
+            .expect("prepare incremental");
+        let report = sink
+            .commit(&ctx, handle, vec![])
+            .await
+            .expect("commit incremental");
+        assert!(report.commit_id.starts_with("ch-incremental-"));
+
+        server.abort();
+        let reqs = captured.lock().expect("lock").clone();
+        let joined = reqs.join("\n---\n");
+        assert!(
+            joined.contains("ReplacingMergeTree(`_version`)"),
+            "incremental prepare must create ReplacingMergeTree(`_version`) tables: {joined}"
+        );
+        assert!(
+            joined.contains("INSERT INTO `analytics`.`dbo_Claims` (`claim_id`, `updated_at`, `_version`) SELECT `claim_id`, `updated_at`,"),
+            "incremental commit must append delta rows with monotonic _version: {joined}"
+        );
+        assert!(
+            !joined.contains("EXCHANGE TABLES"),
+            "incremental commit must not run EXCHANGE TABLES: {joined}"
+        );
+        assert!(
+            joined.contains("DROP TABLE IF EXISTS `analytics`."),
+            "incremental commit must clean up stage table: {joined}"
+        );
     }
 }

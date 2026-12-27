@@ -2676,6 +2676,7 @@ impl PreparedTableCompilerInput {
             crate::models::TableMode::PreserveDestination => {
                 unbak_policy::TableMode::PreserveDestination
             }
+            crate::models::TableMode::Incremental => unbak_policy::TableMode::Incremental,
         };
 
         Self {
@@ -2709,6 +2710,7 @@ impl PreparedTableCompilerInput {
                 extra_entity_keys: BTreeMap::new(),
                 columns,
                 row_rules: compiled_row_rules,
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         }
@@ -3876,6 +3878,7 @@ mod tests {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -3985,6 +3988,7 @@ mod tests {
                 snapshot_id: ctx.snapshot_id,
                 table_rule: PolicyTableRule {
                     mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
                     schema_name: "dbo".to_owned(),
                     table_name: "Patients".to_owned(),
                     entity_type: Some("patient".to_owned()),
@@ -4049,6 +4053,7 @@ mod tests {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -4099,6 +4104,7 @@ mod tests {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: None,
@@ -4135,6 +4141,7 @@ mod tests {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -4189,6 +4196,7 @@ mod tests {
                 snapshot_id: ctx.snapshot_id,
                 table_rule: PolicyTableRule {
                     mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
                     schema_name: "dbo".to_owned(),
                     table_name: "Patients".to_owned(),
                     entity_type: Some("patient".to_owned()),
@@ -4271,6 +4279,7 @@ mod tests {
             snapshot_id: None,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Wide".to_owned(),
                 entity_type: None,
@@ -4293,6 +4302,7 @@ mod tests {
             snapshot_id: None,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Dup".to_owned(),
                 entity_type: None,
@@ -4313,6 +4323,7 @@ mod tests {
             snapshot_id: None,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Empty".to_owned(),
                 entity_type: None,
@@ -4333,6 +4344,7 @@ mod tests {
             snapshot_id: None,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: None,
@@ -4383,6 +4395,7 @@ mod tests {
             snapshot_id: None,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -4440,6 +4453,7 @@ mod tests {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -4505,6 +4519,7 @@ mod tests {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -4568,6 +4583,7 @@ mod tests {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -4750,6 +4766,7 @@ mod tests {
 
         let table_rule = PolicyTableRule {
             mode: crate::models::TableMode::DeIdentify,
+            incremental: None,
             schema_name: "dbo".to_owned(),
             table_name: "Patients".to_owned(),
             entity_type: Some("patient".to_owned()),
@@ -4904,6 +4921,7 @@ mod tests {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -4949,6 +4967,7 @@ mod tests {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -5133,6 +5152,7 @@ mod tests {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "WidePatients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -5190,6 +5210,7 @@ mod tests {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -5270,6 +5291,7 @@ mod tests {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -5423,6 +5445,7 @@ mod tests {
         let ctx = sample_context(PolicyEnvironment::LowerEnv);
         let table_rule = PolicyTableRule {
             mode: crate::models::TableMode::DeIdentify,
+            incremental: None,
             schema_name: "dbo".to_owned(),
             table_name: "Patients".to_owned(),
             entity_type: Some("patient".to_owned()),
@@ -5517,6 +5540,7 @@ mod tests {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: None,
@@ -5639,6 +5663,7 @@ mod tests {
             snapshot_id: single_ctx.snapshot_id,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -5705,6 +5730,7 @@ mod tests {
         // Row rule 1: override with explicit key_name emits no fallback warning.
         let table_rule = PolicyTableRule {
             mode: crate::models::TableMode::DeIdentify,
+            incremental: None,
             schema_name: "dbo".to_owned(),
             table_name: "Patients".to_owned(),
             entity_type: Some("patient".to_owned()),
@@ -5840,6 +5866,7 @@ mod tests {
             snapshot_id: single_ctx.snapshot_id,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -5943,6 +5970,7 @@ mod tests {
             snapshot_id: single_ctx.snapshot_id,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -6024,6 +6052,7 @@ mod tests {
             snapshot_id: None,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -6138,6 +6167,7 @@ mod tests {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: Some("patient".to_owned()),
@@ -6301,6 +6331,7 @@ mod tests {
             snapshot_id: ctx.snapshot_id,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Patients".to_owned(),
                 entity_type: None,
@@ -6430,6 +6461,7 @@ mod tests {
                 snapshot_id: ctx.snapshot_id,
                 table_rule: PolicyTableRule {
                     mode: crate::models::TableMode::DeIdentify,
+                    incremental: None,
                     schema_name: "dbo".to_owned(),
                     table_name: "Patients".to_owned(),
                     entity_type: None,
@@ -6504,6 +6536,7 @@ mod tests {
             schema_name: "dbo".to_owned(),
             table_name: "Patients".to_owned(),
             mode: Default::default(),
+            incremental: None,
             entity_type: None,
             entity_key_column: None,
             columns: vec![PolicyColumnRule {
@@ -6632,6 +6665,7 @@ mod tests {
 
         let table_rule = PolicyTableRule {
             mode: crate::models::TableMode::DeIdentify,
+            incremental: None,
             schema_name: "dbo".to_owned(),
             table_name: "Patients".to_owned(),
             entity_type: Some("patient".to_owned()),
@@ -6697,6 +6731,7 @@ mod tests {
 
         let table_rule = PolicyTableRule {
             mode: crate::models::TableMode::DeIdentify,
+            incremental: None,
             schema_name: "dbo".to_owned(),
             table_name: "Employees".to_owned(),
             entity_type: Some("patient".to_owned()),
@@ -7004,6 +7039,7 @@ mod tests {
             snapshot_id: None,
             table_rule: PolicyTableRule {
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 schema_name: "dbo".to_owned(),
                 table_name: "Encounters".to_owned(),
                 entity_type: Some("patient".to_owned()),

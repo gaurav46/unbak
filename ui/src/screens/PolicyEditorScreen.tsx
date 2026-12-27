@@ -115,6 +115,10 @@ import {
 } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
 import {
+  defaultIncrementalConfig,
+  IncrementalTableModeConfig,
+} from '../components/IncrementalTableModeConfig';
+import {
   LiveStatusRegion,
   LoadingStatus,
   type LiveStatusAction,
@@ -244,11 +248,18 @@ type PendingUndoKind =
   'discard' | 'row-rule' | 'restore' | 'import' | 'reload' | 'bulk-columns' | 'bulk-tables';
 
 type TableModeFilter =
-  'all' | 'de_identify' | 'truncate' | 'preserve_destination' | 'excluded' | 'no_rules';
+  | 'all'
+  | 'de_identify'
+  | 'incremental'
+  | 'truncate'
+  | 'preserve_destination'
+  | 'excluded'
+  | 'no_rules';
 
 const TABLE_MODE_FILTER_OPTIONS: readonly { value: TableModeFilter; label: string }[] = [
   { value: 'all', label: 'All' },
   { value: 'de_identify', label: 'De-identify' },
+  { value: 'incremental', label: 'Incremental' },
   { value: 'truncate', label: 'Truncate' },
   { value: 'preserve_destination', label: 'Preserved' },
   { value: 'excluded', label: 'Excluded' },
@@ -261,6 +272,8 @@ function formatTableModeLabel(mode: TableMode): string {
   switch (mode) {
     case 'de_identify':
       return 'De-identify';
+    case 'incremental':
+      return 'Incremental';
     case 'truncate':
       return 'Truncate';
     case 'preserve_destination':
@@ -1207,6 +1220,10 @@ const PolicyTableSidebarRow = memo(function PolicyTableSidebarRow({
         ) : tableMode === 'preserve_destination' ? (
           <span className="shrink-0 rounded-full border border-sky-200 bg-sky-100 px-1.5 py-0.5 text-[10px] font-semibold text-sky-900">
             Preserved
+          </span>
+        ) : tableMode === 'incremental' ? (
+          <span className="shrink-0 rounded-full border border-emerald-200 bg-emerald-100 px-1.5 py-0.5 text-[10px] font-semibold text-emerald-900">
+            Incremental
           </span>
         ) : (
           <span className="shrink-0 rounded-full border border-indigo-200 bg-indigo-100 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-900">
@@ -5840,6 +5857,18 @@ function TableRuleEditor({
                   <h3 id="table-mode-heading" className="text-sm font-semibold text-slate-900">
                     Table mode · {tableKey(rule)}
                   </h3>
+                  {rule.mode === 'incremental' && (
+                    <span
+                      data-testid="table-mode-watermark-badge"
+                      className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800"
+                    >
+                      <span
+                        className="h-1.5 w-1.5 rounded-full bg-emerald-600"
+                        aria-hidden="true"
+                      />
+                      <span>Watermark active</span>
+                    </span>
+                  )}
                   {(rule.mode === 'truncate' || isPreserved) && (
                     <span
                       data-testid="table-mode-protected-badge"
@@ -5858,16 +5887,41 @@ function TableRuleEditor({
                   aria-label={`Table mode for ${tableKey(rule)}`}
                   disabled={!editable}
                   value={rule.mode ?? 'de_identify'}
-                  onChange={(e) => onChange({ ...rule, mode: e.target.value as TableMode })}
+                  onChange={(e) => {
+                    const nextMode = e.target.value as TableMode;
+                    if (nextMode === 'incremental') {
+                      onChange({
+                        ...rule,
+                        mode: nextMode,
+                        incremental: rule.incremental ?? defaultIncrementalConfig(catalog),
+                      });
+                    } else {
+                      const rest = { ...rule, mode: nextMode };
+                      delete rest.incremental;
+                      onChange(rest);
+                    }
+                  }}
                   className="rounded-md px-2.5 py-1 text-xs"
                 >
                   <option value="de_identify">De-identify (full)</option>
+                  <option value="incremental">Incremental (new &amp; updated rows)</option>
                   <option value="truncate">Truncate (schema only, 0 rows)</option>
                   <option value="preserve_destination">
                     Preserve destination (skip read &amp; write)
                   </option>
                 </Select>
               </div>
+              {rule.mode === 'incremental' && (
+                <IncrementalTableModeConfig
+                  policyId={policyId}
+                  rule={rule}
+                  catalog={catalog}
+                  editable={editable}
+                  onChange={(nextIncremental) =>
+                    onChange({ ...rule, incremental: nextIncremental })
+                  }
+                />
+              )}
               {rule.mode === 'truncate' && (
                 <p className="text-xs text-amber-900 bg-amber-50 border border-amber-200 rounded-md px-2.5 py-1.5">
                   Truncate mode skips source row scanning and emits an empty output table matching

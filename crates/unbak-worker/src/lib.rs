@@ -19,6 +19,7 @@ pub mod probes;
 pub mod runner;
 pub mod ssh;
 pub mod subset;
+pub mod watermark;
 
 pub use client::{
     DiscoveryLeaseClient, HttpLeaseClient, LoginRetryPolicy, PartitionLeaseClient, ProbeLeaseClient,
@@ -47,4 +48,8 @@ pub use ssh::{SshLoopbackForwarder, SshTunnelCredentials, SshTunnelError, SshTun
 pub use subset::{
     DEFAULT_KEPT_KEY_MEMORY_BUDGET, FilterCombineMode, ForeignKeyFilterTransform, KeptKeyStore,
     KeyDigest, MultiTableExecutionReport, RootSampleTransform, TableExecutionReport,
+};
+pub use watermark::{
+    InMemoryWatermarkStore, TableWatermarkState, WatermarkFilterAndTrackTransform, WatermarkStore,
+    WatermarkTracker, WatermarkValue, compose_watermark_predicate,
 };

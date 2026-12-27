@@ -247,6 +247,7 @@ interface MockStateSyncSnapshot {
   policyVersions: MockState['policyVersions'];
   approvals: MockState['approvals'];
   pipelines: MockState['pipelines'];
+  tableWatermarks?: MockState['tableWatermarks'];
   runs: MockState['runs'];
   runLogs: [string, NonNullable<ReturnType<MockState['runLogs']['get']>>][];
   reports: MockState['reports'];
@@ -314,6 +315,7 @@ function serializeStateSync(): MockStateSyncSnapshot {
     policyVersions: state.policyVersions.map((pv) => ({ ...pv })),
     approvals: state.approvals.map((a) => ({ ...a })),
     pipelines: state.pipelines.map((p) => ({ ...p })),
+    tableWatermarks: state.tableWatermarks.map((w) => ({ ...w })),
     runs: state.runs.map((r) => ({ ...r, partitions: r.partitions.map((p) => ({ ...p })) })),
     runLogs: [...state.runLogs.entries()].map(([id, buf]) => [
       id,
@@ -372,6 +374,9 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
   state.policyVersions = snap.policyVersions;
   state.approvals = snap.approvals;
   state.pipelines = snap.pipelines;
+  if (Array.isArray(snap.tableWatermarks)) {
+    state.tableWatermarks = snap.tableWatermarks;
+  }
   state.runs = snap.runs;
   if (Array.isArray(snap.runLogs)) {
     state.runLogs = new Map(snap.runLogs);
@@ -817,6 +822,10 @@ function filterMockAuditEntries(url: URL) {
   const actorId = url.searchParams.get('actor_id')?.trim() || null;
   const actorRole = url.searchParams.get('actor_role')?.trim().toLowerCase() || null;
   const action = url.searchParams.get('action')?.trim() || null;
+  const rawStatus = url.searchParams.get('status')?.trim().toLowerCase() || null;
+  if (rawStatus !== null && rawStatus !== 'succeeded' && rawStatus !== 'failed') {
+    throw badRequest('unsupported audit status; expected `succeeded` or `failed`');
+  }
   const resourceKind = url.searchParams.get('resource_kind')?.trim().toLowerCase() || null;
   const resourceId = url.searchParams.get('resource_id')?.trim().toLowerCase() || null;
   const rawFrom = url.searchParams.get('from')?.trim() || null;
@@ -846,6 +855,7 @@ function filterMockAuditEntries(url: URL) {
     if (actorId && entry.actor_id !== actorId) return false;
     if (actorRole && entry.actor_role.toLowerCase() !== actorRole) return false;
     if (action && !entry.action.startsWith(action)) return false;
+    if (rawStatus && (entry.status ?? 'succeeded') !== rawStatus) return false;
     if (resourceKind && entry.resource_kind.toLowerCase() !== resourceKind) return false;
     if (resourceId && entry.resource_id.toLowerCase() !== resourceId) return false;
     if (fromMs !== null || toMs !== null) {
@@ -2585,7 +2595,7 @@ function computeMockSubsetEstimate(
     table_name: string;
     table_ref: string;
     wave_index: number;
-    mode: 'de_identify' | 'truncate' | 'preserve_destination';
+    mode: TableMode;
     role: SubsetEstimateRole;
     samplePercent?: number;
     parentRefs: string[];
@@ -2641,7 +2651,9 @@ function computeMockSubsetEstimate(
             ? 'truncate'
             : mode === 'preserve_destination'
               ? 'preserve_destination'
-              : 'full',
+              : mode === 'incremental'
+                ? 'incremental'
+                : 'full',
         parentRefs: [],
         childRefs: [],
       });
@@ -2677,7 +2689,7 @@ function computeMockSubsetEstimate(
     let calibrated = false;
     if (step.role === 'truncate' || step.role === 'preserve_destination') {
       ratio = 0.0;
-    } else if (step.role === 'full') {
+    } else if (step.role === 'full' || step.role === 'incremental') {
       ratio = 1.0;
     } else if (step.role === 'root') {
       const ownRatio = Math.max(0, Math.min(1, (step.samplePercent ?? primarySamplePercent) / 100));
@@ -4455,6 +4467,7 @@ export const handlers: HttpHandler[] = [
           actor_id: url.searchParams.get('actor_id')?.trim() || null,
           actor_role: url.searchParams.get('actor_role')?.trim() || null,
           action: url.searchParams.get('action')?.trim() || null,
+          status: url.searchParams.get('status')?.trim().toLowerCase() || null,
           resource_kind: url.searchParams.get('resource_kind')?.trim() || null,
           resource_id: url.searchParams.get('resource_id')?.trim() || null,
           from: url.searchParams.get('from')?.trim() || null,
@@ -4482,6 +4495,8 @@ export const handlers: HttpHandler[] = [
           'actor_id',
           'actor_role',
           'action',
+          'status',
+          'error_message',
           'resource_kind',
           'resource_id',
           'metadata',
@@ -4498,6 +4513,8 @@ export const handlers: HttpHandler[] = [
           entry.actor_id ?? '',
           entry.actor_role,
           entry.action,
+          entry.status ?? 'succeeded',
+          entry.error_message ?? '',
           entry.resource_kind,
           entry.resource_id,
           JSON.stringify(entry.metadata ?? {}),
@@ -11185,6 +11202,74 @@ export const handlers: HttpHandler[] = [
       warnings,
       provenance: estimate.provenance,
       caveats: estimate.caveats,
+    };
+  }),
+  route('get', '/pipelines/{id}/watermarks', ({ params, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const pipeline = state.pipelines.find((p) => p.id === params.id);
+    if (!pipeline) {
+      throw notFound('pipeline', params.id ?? '');
+    }
+    const items = state.tableWatermarks
+      .filter((w) => w.pipeline_id === pipeline.id)
+      .slice()
+      .sort((a, b) =>
+        `${a.schema_name}.${a.table_name}`.localeCompare(`${b.schema_name}.${b.table_name}`),
+      );
+    return { pipeline_id: pipeline.id, items };
+  }),
+  route('get', '/pipelines/{id}/watermarks/{schema}/{table}', ({ params, caller }) => {
+    requirePermission(caller, 'catalog:read');
+    const pipeline = state.pipelines.find((p) => p.id === params.id);
+    if (!pipeline) {
+      throw notFound('pipeline', params.id ?? '');
+    }
+    const found = state.tableWatermarks.find(
+      (w) =>
+        w.pipeline_id === pipeline.id &&
+        w.schema_name === params.schema &&
+        w.table_name === params.table,
+    );
+    if (!found) {
+      throw notFound('table_watermark', `${params.id}/${params.schema}.${params.table}`);
+    }
+    return { ...found };
+  }),
+  route('delete', '/pipelines/{id}/watermarks/{schema}/{table}', async ({ params, caller }) => {
+    requirePermission(caller, 'pipelines:manage');
+    const pipeline = state.pipelines.find((p) => p.id === params.id);
+    if (!pipeline) {
+      throw notFound('pipeline', params.id ?? '');
+    }
+    const before = state.tableWatermarks.length;
+    state.tableWatermarks = state.tableWatermarks.filter(
+      (w) =>
+        !(
+          w.pipeline_id === pipeline.id &&
+          w.schema_name === params.schema &&
+          w.table_name === params.table
+        ),
+    );
+    const cleared = state.tableWatermarks.length < before;
+    const resetAt = new Date().toISOString();
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'pipeline.watermark.reset',
+      resource_kind: 'pipeline',
+      resource_id: pipeline.id,
+      metadata: {
+        schema_name: params.schema ?? '',
+        table_name: params.table ?? '',
+        cleared,
+      },
+    });
+    return {
+      pipeline_id: pipeline.id,
+      schema_name: params.schema ?? '',
+      table_name: params.table ?? '',
+      cleared,
+      reset_at: resetAt,
     };
   }),
   route('get', '/pipelines/{id}/sync-summary', ({ params, url, caller }) => {

@@ -1197,6 +1197,7 @@ mod tests {
                     link_entity: None,
                 }),
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             }],
             virtual_foreign_keys: Vec::new(),
         };

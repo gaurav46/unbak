@@ -700,6 +700,39 @@ describe('buildSubsetGraphPreview', () => {
     expect(badRoot.error).toContain('Preserve destination');
   });
 
+  it('assigns incremental role, round-trips key encoding, excludes from FK graph, and rejects as target', () => {
+    const summaries: SubsetTableSummary[] = [
+      { schema_name: 'dbo', table_name: 'customers', mode: 'de_identify' },
+      { schema_name: 'dbo', table_name: 'orders', mode: 'de_identify' },
+      { schema_name: 'dbo', table_name: 'audit_logs', mode: 'incremental' },
+    ];
+    const encoded = encodeSubsettingTablesKey(summaries);
+    expect(decodeSubsettingTablesKey(encoded)).toEqual(summaries);
+
+    const preview = buildSubsetGraphPreview(summaries, catalog, {
+      targets: [{ target_schema: 'dbo', target_table: 'customers', sample_percent: 10 }],
+      seed_ref: 'seed-inc',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    });
+    expect(preview.valid).toBe(true);
+    const incStep = preview.waves[0]?.steps.find((s) => s.table === 'dbo.audit_logs');
+    expect(incStep).toMatchObject({
+      table: 'dbo.audit_logs',
+      mode: 'incremental',
+      role: 'incremental',
+    });
+
+    const badRoot = buildSubsetGraphPreview(summaries, catalog, {
+      targets: [{ target_schema: 'dbo', target_table: 'audit_logs', sample_percent: 10 }],
+      seed_ref: 'seed-inc',
+      lookup_mode: 'full',
+      cycle_break_edges: [],
+    });
+    expect(badRoot.valid).toBe(false);
+    expect(badRoot.error).toContain('Incremental');
+  });
+
   it('schedules related parent and child targets with union metadata and cascades to grandchildren', () => {
     const preview = buildSubsetGraphPreview(tables, catalog, {
       targets: [

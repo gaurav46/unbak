@@ -80,7 +80,11 @@ Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core:
   functions of `(run_id, partition_id, file_seq)` and are streamed atomically via temp file +
   `sync_all()` + rename, so same-run partition retries overwrite the exact same path with
   byte-identical output while distinct runs never overwrite previously committed immutable snapshot
-  files.
+  files. In `WriteMode::Incremental`, each run chains a new append snapshot onto the table's
+  current snapshot; delivery is at-least-once if a failure occurs after `IcebergSink::commit`
+  succeeds and before the control-plane watermark advances, meaning a replayed delta run will
+  append another Parquet snapshot containing duplicate rows until downstream compaction or
+  query-time deduplication.
 - **Atomic coordinator commits (ADR 0004):** table metadata advances only via a single
   compare-and-swap on `iceberg.iceberg_tables`; concurrent conflicting commits fail cleanly
   without corrupting committed table state.

@@ -4178,6 +4178,7 @@ mod tests {
                             schema_name: "dbo".to_owned(),
                             table_name: "items".to_owned(),
                             mode: crate::models::TableMode::DeIdentify,
+                            incremental: None,
                             entity_type: None,
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
@@ -4323,6 +4324,7 @@ mod tests {
                 schema_name: "dbo".to_owned(),
                 table_name: "items".to_owned(),
                 mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
                 entity_type: None,
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {

@@ -1,6 +1,7 @@
 import type {
   ClassificationLabel,
   ColumnAction,
+  IncrementalWriteStrategy,
   LookupTableMode,
   OutOfSubsetTableMode,
   PlannedReadMode,
@@ -47,6 +48,12 @@ const TABLE_MODE_LABELS: Record<TableMode, string> = {
   de_identify: 'De-identify',
   truncate: 'Truncate (0 rows)',
   preserve_destination: 'Preserve destination',
+  incremental: 'Incremental',
+};
+
+const INCREMENTAL_WRITE_STRATEGY_LABELS: Record<IncrementalWriteStrategy, string> = {
+  upsert: 'Upsert by primary key',
+  append_only: 'Append only',
 };
 
 const LOOKUP_TABLE_MODE_LABELS: Record<LookupTableMode, string> = {
@@ -174,6 +181,15 @@ export function formatTableMode(mode: string | null | undefined): string {
   const trimmed = mode?.trim();
   if (!trimmed) return TABLE_MODE_LABELS.de_identify;
   return isKnownTableMode(trimmed) ? TABLE_MODE_LABELS[trimmed] : trimmed;
+}
+
+/** Maps canonical `IncrementalWriteStrategy` wire values to readable display labels. */
+export function formatIncrementalWriteStrategy(strategy: string | null | undefined): string {
+  const trimmed = strategy?.trim();
+  if (!trimmed) return INCREMENTAL_WRITE_STRATEGY_LABELS.upsert;
+  return Object.hasOwn(INCREMENTAL_WRITE_STRATEGY_LABELS, trimmed)
+    ? INCREMENTAL_WRITE_STRATEGY_LABELS[trimmed as IncrementalWriteStrategy]
+    : trimmed;
 }
 
 /** Maps canonical `LookupTableMode` wire values to readable display labels, defaulting to `Full copy`. */

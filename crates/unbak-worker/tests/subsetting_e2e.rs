@@ -528,6 +528,7 @@ fn build_policy_and_cls(
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "orders"),
@@ -540,6 +541,7 @@ fn build_policy_and_cls(
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "order_items"),
@@ -553,6 +555,7 @@ fn build_policy_and_cls(
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "products"),
@@ -564,6 +567,7 @@ fn build_policy_and_cls(
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "audit_logs"),
@@ -575,6 +579,7 @@ fn build_policy_and_cls(
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
         ],
         subsetting: Some(SubsettingConfig {
@@ -860,6 +865,7 @@ fn build_independent_wave_plan(
             row_rules: vec![],
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
+            incremental: None,
         });
     }
 
@@ -1584,6 +1590,7 @@ async fn related_parent_and_child_targets_retain_union_and_cascade_to_grandchild
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "orders"),
@@ -1596,6 +1603,7 @@ async fn related_parent_and_child_targets_retain_union_and_cascade_to_grandchild
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "order_items"),
@@ -1609,6 +1617,7 @@ async fn related_parent_and_child_targets_retain_union_and_cascade_to_grandchild
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "products"),
@@ -1620,6 +1629,7 @@ async fn related_parent_and_child_targets_retain_union_and_cascade_to_grandchild
                 row_rules: vec![],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
         ],
         // Target 1: 10% of customers.
@@ -1850,6 +1860,7 @@ async fn clear_only_run_truncates_without_source_reads_or_post_job_scripts() {
                 columns: vec![ColumnPolicy::new("customer_id", ColumnRule::Keep)],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
             TablePolicy {
                 table: TableId::new("dbo", "orders"),
@@ -1858,6 +1869,7 @@ async fn clear_only_run_truncates_without_source_reads_or_post_job_scripts() {
                 columns: vec![ColumnPolicy::new("order_id", ColumnRule::Keep)],
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
+                incremental: None,
             },
         ],
         subsetting: None,

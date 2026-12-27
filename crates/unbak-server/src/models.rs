@@ -14,8 +14,8 @@ pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
 pub use unbak_core::DestinationNamespaceMode;
 pub use unbak_keys::PqcEncryptedEnvelope;
 pub use unbak_policy::{
-    CustomCategoryValue, FakeKind, FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode,
-    NullReferenceBehavior, ParseErrorFallback,
+    CustomCategoryValue, FakeKind, FiniteF64, GeneralizeMode, IncrementalWriteStrategy,
+    NoMatchFallback, NoiseMode, NullReferenceBehavior, ParseErrorFallback,
 };
 use unbak_types::LogicalType;
 
@@ -3418,6 +3418,21 @@ pub enum TableMode {
     Truncate,
     /// Skip source row scanning and sink writes, leaving existing destination rows untouched.
     PreserveDestination,
+    /// Incrementally sync new or updated rows after the pipeline's last committed watermark.
+    Incremental,
+}
+
+/// Incremental watermark synchronization configuration on a [`PolicyTableRule`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PolicyIncrementalConfig {
+    /// Monotonic source column tracked as the incremental watermark.
+    pub watermark_column: String,
+    /// Destination write strategy (`upsert` by primary key or `append_only`).
+    #[serde(default)]
+    pub write_strategy: IncrementalWriteStrategy,
+    /// Optional overlap lookback window in seconds subtracted from timestamp/date watermarks.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lookback_seconds: Option<u64>,
 }
 
 /// Strategy for upstream lookup tables referenced by subsetted tables.
@@ -3581,9 +3596,12 @@ pub struct PolicyTableRule {
     pub schema_name: String,
     /// Source table name.
     pub table_name: String,
-    /// Table execution mode (`de_identify` by default, `truncate` for schema-only zero rows, or `preserve_destination` to leave destination rows untouched).
+    /// Table execution mode (`de_identify` by default, `truncate` for schema-only zero rows, `preserve_destination` to leave destination rows untouched, or `incremental` for watermark-based delta sync).
     #[serde(default)]
     pub mode: TableMode,
+    /// Incremental watermark sync configuration (required when `mode == TableMode::Incremental`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incremental: Option<PolicyIncrementalConfig>,
     /// Optional primary entity type name.
     pub entity_type: Option<String>,
     /// Optional entity key column name.
@@ -4445,6 +4463,62 @@ pub enum SubsetEstimateRole {
     Truncate,
     /// Preserved destination table (source reads and sink writes skipped, zero output rows).
     PreserveDestination,
+    /// Incremental watermark-synced table (excluded from FK subsetting traversal).
+    Incremental,
+}
+
+/// Persisted committed watermark state for a single table within a pipeline.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TableWatermark {
+    /// Owning pipeline identifier.
+    pub pipeline_id: Uuid,
+    /// Source schema name (for example `"dbo"`).
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Watermark column name tracked for incremental deltas.
+    pub watermark_column: String,
+    /// Last committed source watermark value in canonical string form.
+    pub watermark_value: String,
+    /// Logical type tag of the watermark column (for example `"timestamp_microsecond"`).
+    pub watermark_type: String,
+    /// Run identifier that committed this watermark, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run_id: Option<Uuid>,
+    /// Number of delta rows committed in the run that produced this watermark.
+    pub last_delta_rows: u64,
+    /// Timestamp when this watermark was last committed.
+    pub updated_at: Timestamp,
+    /// Timestamp when this watermark was last reset, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at: Option<Timestamp>,
+    /// Actor subject that reset this watermark, if applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_by: Option<String>,
+}
+
+/// Response envelope for `GET /api/pipelines/{id}/watermarks`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TableWatermarkListResponse {
+    /// Owning pipeline identifier.
+    pub pipeline_id: Uuid,
+    /// Persisted committed watermarks ordered by `schema_name`, `table_name`.
+    pub items: Vec<TableWatermark>,
+}
+
+/// Response envelope for `DELETE /api/pipelines/{id}/watermarks/{schema}/{table}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResetTableWatermarkResponse {
+    /// Owning pipeline identifier.
+    pub pipeline_id: Uuid,
+    /// Source schema name.
+    pub schema_name: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Whether an existing watermark row was removed (false if already unset).
+    pub cleared: bool,
+    /// Timestamp when the reset occurred.
+    pub reset_at: Timestamp,
 }
 
 /// Request body for `POST /api/policies/{id}/subset-estimate`.
@@ -7270,6 +7344,38 @@ pub struct LineageEdge {
     pub created_at: Timestamp,
 }
 
+/// Structured operation outcome recorded on every [`AuditEntry`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditStatus {
+    /// Operation completed without failure.
+    #[default]
+    Succeeded,
+    /// Operation failed, was rejected, or was aborted.
+    Failed,
+}
+
+impl AuditStatus {
+    /// Canonical lowercase wire and database representation (`"succeeded"` or `"failed"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Parse a case-insensitive status query value (`"succeeded"` or `"failed"`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "succeeded" => Some(Self::Succeeded),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
 /// Append-only, SHA-256 hash-chained & NIST FIPS 204 `ML-DSA-65` signed audit log entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuditEntry {
@@ -7285,6 +7391,12 @@ pub struct AuditEntry {
     pub actor_role: String,
     /// Action identifier (for example `"policy.approve"`, `"sample.unmask"`, `"run.start"`).
     pub action: String,
+    /// Operation outcome (`"succeeded"` or `"failed"`).
+    #[serde(default)]
+    pub status: AuditStatus,
+    /// Optional sanitized failure reason when `status == AuditStatus::Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
     /// Target resource kind.
     pub resource_kind: String,
     /// Target resource identifier.
