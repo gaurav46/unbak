@@ -2,7 +2,7 @@ import { useState } from 'react';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it } from 'vitest';
-import type { CatalogTable, PolicyVirtualForeignKey } from '../api/types';
+import type { CatalogTable, PolicyVirtualForeignKey, TableMode } from '../api/types';
 import { PolicyVirtualForeignKeysModal } from './PolicyVirtualForeignKeysModal';
 
 const CATALOG_TABLES: CatalogTable[] = [
@@ -51,9 +51,44 @@ const CATALOG_TABLES: CatalogTable[] = [
       },
     ],
   },
+  {
+    id: 'tbl-billing-audit',
+    schema_name: 'dbo',
+    table_name: 'billing_audit',
+    primary_key: ['audit_id'],
+    foreign_keys: [],
+    columns: [
+      {
+        id: 'col-audit-id',
+        name: 'audit_id',
+        native_type: 'bigint',
+        logical_type: 'int64',
+        nullable: false,
+        ordinal: 1,
+        is_primary_key: true,
+      },
+      {
+        id: 'col-audit-patient-id',
+        name: 'patient_id',
+        native_type: 'bigint',
+        logical_type: 'int64',
+        nullable: false,
+        ordinal: 2,
+        is_primary_key: false,
+      },
+    ],
+  },
 ];
 
-function makeEdge(name: string): PolicyVirtualForeignKey {
+const DEFAULT_INCLUDED_TABLE_MODES = new Map<string, TableMode>([
+  ['dbo.claims', 'de_identify'],
+  ['dbo.patients', 'de_identify'],
+]);
+
+function makeEdge(
+  name: string,
+  overrides: Partial<PolicyVirtualForeignKey> = {},
+): PolicyVirtualForeignKey {
   return {
     name,
     child_schema: 'dbo',
@@ -62,17 +97,20 @@ function makeEdge(name: string): PolicyVirtualForeignKey {
     parent_schema: 'dbo',
     parent_table: 'patients',
     parent_columns: ['patient_id'],
+    ...overrides,
   };
 }
 
 function ModalHarness({
   initialEdges = [],
   legacyEdges = [],
+  includedTableModes = DEFAULT_INCLUDED_TABLE_MODES,
   editable = true,
   initialOpen = true,
 }: {
   initialEdges?: PolicyVirtualForeignKey[];
   legacyEdges?: PolicyVirtualForeignKey[];
+  includedTableModes?: ReadonlyMap<string, TableMode>;
   editable?: boolean;
   initialOpen?: boolean;
 }) {
@@ -91,6 +129,7 @@ function ModalHarness({
         onClose={() => setOpen(false)}
         editable={editable}
         catalogTables={CATALOG_TABLES}
+        includedTableModeByKey={includedTableModes}
         policyVirtualFks={edges}
         legacySubsettingVirtualFks={legacyEdges}
         onSavePolicyVirtualFks={setEdges}
@@ -276,5 +315,158 @@ describe('PolicyVirtualForeignKeysModal', () => {
     const reopenedDialog = screen.getByTestId('policy-virtual-fks-modal');
     expect(within(reopenedDialog).getByRole('status')).toHaveTextContent('');
     expect(within(reopenedDialog).queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('scopes child and parent table dropdowns to included policy tables and shows inline helper text when catalog tables are unselected', () => {
+    render(<ModalHarness />);
+
+    const dialog = screen.getByTestId('policy-virtual-fks-modal');
+    const childTableSelect = within(dialog).getByLabelText('Child table (referencing)');
+    const parentTableSelect = within(dialog).getByLabelText('Parent table (referenced PK)');
+
+    const childOptions = within(childTableSelect)
+      .getAllByRole('option')
+      .map((opt) => (opt as HTMLOptionElement).value);
+    const parentOptions = within(parentTableSelect)
+      .getAllByRole('option')
+      .map((opt) => (opt as HTMLOptionElement).value);
+
+    expect(childOptions).toEqual(['', 'dbo.claims', 'dbo.patients']);
+    expect(parentOptions).toEqual(['', 'dbo.claims', 'dbo.patients']);
+    expect(childOptions).not.toContain('dbo.billing_audit');
+    expect(parentOptions).not.toContain('dbo.billing_audit');
+
+    expect(within(dialog).getByTestId('vfk-scoped-tables-helper')).toHaveTextContent(
+      'Showing 2 tables included in this policy. To link another catalog table, include it in the policy first.',
+    );
+  });
+
+  it('disables the add form and explains how to include tables first when no tables are in the policy', () => {
+    render(<ModalHarness includedTableModes={new Map()} />);
+
+    const dialog = screen.getByTestId('policy-virtual-fks-modal');
+    expect(within(dialog).getByTestId('vfk-empty-policy-guidance')).toHaveTextContent(
+      /no catalog tables are included in this policy yet/i,
+    );
+    expect(within(dialog).getByLabelText('Edge name')).toBeDisabled();
+    expect(within(dialog).getByLabelText('Child table (referencing)')).toBeDisabled();
+    expect(within(dialog).getByLabelText('Child column')).toBeDisabled();
+    expect(within(dialog).getByLabelText('Parent table (referenced PK)')).toBeDisabled();
+    expect(within(dialog).getByLabelText('Parent column')).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: 'Add virtual foreign key' })).toBeDisabled();
+  });
+
+  it('rejects self-column edges and duplicate column-pair edges with FieldError and focus', async () => {
+    const user = userEvent.setup();
+    render(<ModalHarness initialEdges={[makeEdge('vfk_existing')]} />);
+
+    const dialog = screen.getByTestId('policy-virtual-fks-modal');
+    const edgeNameInput = within(dialog).getByLabelText('Edge name');
+    const childTableSelect = within(dialog).getByLabelText('Child table (referencing)');
+    const childColumnSelect = within(dialog).getByLabelText('Child column');
+    const parentTableSelect = within(dialog).getByLabelText('Parent table (referenced PK)');
+    const parentColumnSelect = within(dialog).getByLabelText('Parent column');
+    const addButton = within(dialog).getByRole('button', { name: 'Add virtual foreign key' });
+
+    // Self-column edge: dbo.claims(claim_id) -> dbo.claims(claim_id)
+    await user.type(edgeNameInput, 'vfk_self_col');
+    await user.selectOptions(childTableSelect, 'dbo.claims');
+    await user.selectOptions(childColumnSelect, 'claim_id');
+    await user.selectOptions(parentTableSelect, 'dbo.claims');
+    await user.selectOptions(parentColumnSelect, 'claim_id');
+    await user.click(addButton);
+
+    const selfAlert = within(dialog).getByRole('alert');
+    expect(selfAlert).toHaveAttribute('id', 'vfk-form-error');
+    expect(selfAlert).toHaveTextContent(/cannot reference itself/i);
+    expect(parentColumnSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(parentColumnSelect).toHaveAttribute('aria-describedby', 'vfk-form-error');
+    expect(parentColumnSelect).toHaveFocus();
+
+    // Duplicate column-pair edge: dbo.claims(patient_id) -> dbo.patients(patient_id)
+    await user.clear(edgeNameInput);
+    await user.type(edgeNameInput, 'vfk_dup_pair');
+    await user.selectOptions(childColumnSelect, 'patient_id');
+    await user.selectOptions(parentTableSelect, 'dbo.patients');
+    await user.selectOptions(parentColumnSelect, 'patient_id');
+    await user.click(addButton);
+
+    const dupAlert = within(dialog).getByRole('alert');
+    expect(dupAlert).toHaveAttribute('id', 'vfk-form-error');
+    expect(dupAlert).toHaveTextContent(
+      'A virtual foreign key for dbo.claims(patient_id) -> dbo.patients(patient_id) already exists ("vfk_existing").',
+    );
+    expect(parentColumnSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(parentColumnSelect).toHaveFocus();
+
+    // Self-table edge to a DIFFERENT column is allowed: dbo.claims(patient_id) -> dbo.claims(claim_id)
+    await user.clear(edgeNameInput);
+    await user.type(edgeNameInput, 'vfk_self_table_diff_col');
+    await user.selectOptions(parentTableSelect, 'dbo.claims');
+    await user.selectOptions(parentColumnSelect, 'claim_id');
+    await user.click(addButton);
+
+    expect(within(dialog).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(dialog).getByRole('status')).toHaveTextContent(
+      'Added virtual foreign key "vfk_self_table_diff_col". 2 edges configured.',
+    );
+  });
+
+  it('displays an amber orphan badge naming the missing table and allows removing the orphaned edge', async () => {
+    const user = userEvent.setup();
+    render(
+      <ModalHarness
+        initialEdges={[
+          makeEdge('vfk_valid'),
+          makeEdge('vfk_audit_patient_id', {
+            child_schema: 'dbo',
+            child_table: 'billing_audit',
+            child_columns: ['patient_id'],
+            parent_schema: 'dbo',
+            parent_table: 'patients',
+            parent_columns: ['patient_id'],
+          }),
+        ]}
+      />,
+    );
+
+    const dialog = screen.getByTestId('policy-virtual-fks-modal');
+    const orphanRow = within(dialog).getByTestId('vfk-orphaned-edge-row');
+    expect(within(orphanRow).getByTestId('vfk-orphan-badge')).toHaveTextContent(
+      'Not in policy: dbo.billing_audit',
+    );
+    expect(orphanRow).toHaveTextContent(
+      /dbo\.billing_audit was removed from this policy and will block save/i,
+    );
+
+    await user.click(
+      within(orphanRow).getByRole('button', {
+        name: 'Remove virtual foreign key vfk_audit_patient_id',
+      }),
+    );
+
+    expect(within(dialog).queryByTestId('vfk-orphaned-edge-row')).not.toBeInTheDocument();
+    expect(within(dialog).getByRole('status')).toHaveTextContent(
+      'Removed virtual foreign key "vfk_audit_patient_id". 1 edge remaining.',
+    );
+  });
+
+  it('notes that primary key inheritance applies only to de_identify tables when another mode is included', () => {
+    render(
+      <ModalHarness
+        includedTableModes={
+          new Map<string, TableMode>([
+            ['dbo.claims', 'preserve_destination'],
+            ['dbo.patients', 'de_identify'],
+          ])
+        }
+      />,
+    );
+
+    const dialog = screen.getByTestId('policy-virtual-fks-modal');
+    expect(within(dialog).getByTestId('vfk-non-deidentify-note')).toHaveTextContent(
+      /Primary key inheritance applies only to de_identify tables/i,
+    );
+    expect(within(dialog).getByTestId('vfk-non-deidentify-note')).toHaveTextContent('dbo.claims');
   });
 });
