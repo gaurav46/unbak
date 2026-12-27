@@ -13,7 +13,7 @@ Envelope-encrypted key/secret management and NIST post-quantum cryptography for 
   - Wraps the DEK under the active KEK with length-prefixed AAD.
   - Supports key rotation via `rewrap_dek` without decrypting or modifying secret ciphertext.
 - Provides pure-Rust NIST post-quantum primitives in [`pqc.rs`](src/pqc.rs):
-  - **NIST FIPS 203 (`ML-KEM-768`)** (`MlKem768Keypair`, `PqcEncryptedEnvelope`, `encapsulate_seal`, `decapsulate_open`) with `HKDF-SHA256 + AES-256-GCM` for quantum-resistant browser-to-server credential encapsulation and hybrid KEK derivation.
+  - **NIST FIPS 203 (`ML-KEM-768`)** (`MlKem768Keypair`, `PqcEncryptedEnvelope`, `decapsulate_open`; plus `encapsulate_seal` and `encapsulate_seal_deterministic` behind the `test-support` Cargo feature) with `HKDF-SHA256 + AES-256-GCM` for quantum-resistant browser-to-server credential encapsulation and hybrid KEK derivation.
   - **NIST FIPS 204 (`ML-DSA-65`)** (`MlDsa65Keypair`, `MlDsa65VerifyingKey`) with explicit domain contexts for signing control-plane bearer tokens and append-only audit log entries.
   - Wire-compatible byte-for-byte with `@noble/post-quantum` + WebCrypto in `ui/src/lib/pqcCommon.ts`, `ui/src/lib/pqcKem.ts`, `ui/src/lib/pqcDsa.ts`, and `ui/src/lib/pqcMock.ts` (verified by pinned deterministic vectors in `tests/pqc_props.rs`).
 - Provides [`EnvelopeKeyProvider`](src/provider.rs) implementing `unbak_core::KeyProvider` (requires the `test-support` Cargo feature).
