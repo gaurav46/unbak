@@ -11,6 +11,7 @@ import type {
   PolicyVersion,
   PolicyVersionSummary,
 } from '../api/types';
+import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { SessionProvider } from '../context/SessionContext';
 import { POLICY_CLINICAL } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
@@ -159,16 +160,18 @@ function renderDrawer(options?: {
     ...render(
       <QueryClientProvider client={queryClient}>
         <SessionProvider initialSession={session}>
-          <PolicyVersionHistoryDrawer
-            open
-            policy={options?.policy ?? SAMPLE_POLICY}
-            latest={options?.latest}
-            canAuthor={options?.canAuthor ?? true}
-            canReviewPreSubmit={false}
-            onClose={onClose}
-            onRestoreVersion={onRestoreVersion}
-            onOpenPreSubmitDiff={() => {}}
-          />
+          <LiveAnnouncerProvider>
+            <PolicyVersionHistoryDrawer
+              open
+              policy={options?.policy ?? SAMPLE_POLICY}
+              latest={options?.latest}
+              canAuthor={options?.canAuthor ?? true}
+              canReviewPreSubmit={false}
+              onClose={onClose}
+              onRestoreVersion={onRestoreVersion}
+              onOpenPreSubmitDiff={() => {}}
+            />
+          </LiveAnnouncerProvider>
         </SessionProvider>
       </QueryClientProvider>,
     ),
@@ -362,5 +365,118 @@ describe('PolicyVersionHistoryDrawer', () => {
       /v1 is the only saved version/i,
     );
     expect(screen.getByRole('button', { name: /^restore as draft$/i })).toBeDisabled();
+  });
+
+  it('announces state filter counts and empty states politely without spurious announcements', async () => {
+    const user = userEvent.setup();
+    renderDrawer();
+
+    const liveRegion = screen.getByTestId('live-announcer');
+    expect(liveRegion).toHaveAttribute('role', 'status');
+    expect(liveRegion).toHaveAttribute('aria-live', 'polite');
+    expect(liveRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(liveRegion).toHaveTextContent('');
+
+    // Initial load completes silently.
+    await screen.findByTestId('version-history-item-v1');
+    expect(liveRegion).toHaveTextContent('');
+
+    // Selecting a version card or changing the diff baseline does not trigger filter announcements.
+    await user.click(screen.getByTestId('version-history-item-v3'));
+    const baselineSelect = screen.getByLabelText(/compare against/i);
+    await user.selectOptions(baselineSelect, '1');
+    expect(liveRegion).toHaveTextContent('');
+
+    // Re-clicking the already active All pill does not announce.
+    const allPill = screen.getByRole('button', { name: /^all$/i });
+    await user.click(allPill);
+    expect(liveRegion).toHaveTextContent('');
+
+    // Clicking a matching state filter announces the filtered count and label.
+    const retiredPill = screen.getByRole('button', { name: /^retired$/i });
+    await user.click(retiredPill);
+    expect(liveRegion).toHaveTextContent('Showing 1 of 3 versions for Retired.');
+
+    // Re-clicking the active Retired pill does not re-announce (no trailing NBSP toggle).
+    const beforeReclick = liveRegion.textContent;
+    await user.click(retiredPill);
+    expect(liveRegion.textContent).toBe(beforeReclick);
+
+    // Consecutive zero-match filters each announce their respective filter label,
+    // and the empty-state paragraph does not duplicate live-region attributes.
+    await user.click(screen.getByRole('button', { name: /^draft$/i }));
+    expect(liveRegion).toHaveTextContent('No Draft versions match the selected filter.');
+    const emptyNotice = screen.getByText('No versions match the selected filter.');
+    expect(emptyNotice).not.toHaveAttribute('role', 'status');
+    expect(emptyNotice).not.toHaveAttribute('aria-live');
+
+    await user.click(screen.getByRole('button', { name: /^rejected$/i }));
+    expect(liveRegion).toHaveTextContent('No Rejected versions match the selected filter.');
+
+    // Resetting back to All announces all versions restored.
+    await user.click(allPill);
+    expect(liveRegion).toHaveTextContent('Showing all 3 versions.');
+  });
+
+  it('uses singular version wording in filter announcements for single-version policies', async () => {
+    const user = userEvent.setup();
+    const policyId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaa14';
+    const policy: Policy = {
+      ...SAMPLE_POLICY,
+      id: policyId,
+      latest_version: 1,
+      latest_version_state: 'draft',
+      latest_approved_version: null,
+    };
+    const v1 = makeVersion(policyId, 1, 'draft', makeDefinition('tokenize'));
+    mockPolicyVersions(policy, [v1]);
+
+    renderDrawer({ policy, latest: v1 });
+    const liveRegion = screen.getByTestId('live-announcer');
+
+    await screen.findByTestId('version-history-item-v1');
+    expect(liveRegion).toHaveTextContent('');
+
+    await user.click(screen.getByRole('button', { name: /^draft$/i }));
+    expect(liveRegion).toHaveTextContent('Showing 1 of 1 version for Draft.');
+
+    await user.click(screen.getByRole('button', { name: /^all$/i }));
+    expect(liveRegion).toHaveTextContent('Showing all 1 version.');
+  });
+
+  it('defers filter announcement until initial versions finish loading', async () => {
+    const user = userEvent.setup();
+    const policyId = 'aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaa15';
+    const policy: Policy = {
+      ...SAMPLE_POLICY,
+      id: policyId,
+      latest_version: 2,
+      latest_version_state: 'approved',
+      latest_approved_version: 2,
+    };
+    const v1 = makeVersion(policyId, 1, 'retired', makeDefinition('null'));
+    const v2 = makeVersion(policyId, 2, 'approved', makeDefinition('tokenize'));
+
+    let resolveVersions: (() => void) | undefined;
+    server.use(
+      http.get(`${API_BASE}/policies/${policyId}/versions`, async () => {
+        await new Promise<void>((resolve) => {
+          resolveVersions = resolve;
+        });
+        return HttpResponse.json([v2, v1].map(toSummary));
+      }),
+    );
+
+    renderDrawer({ policy, latest: v2 });
+    const liveRegion = screen.getByTestId('live-announcer');
+
+    // Click Approved while the initial query is still loading.
+    await user.click(screen.getByRole('button', { name: /^approved$/i }));
+    expect(liveRegion).toHaveTextContent('');
+
+    // Once the query resolves, the pending filter result is announced accurately.
+    resolveVersions?.();
+    await screen.findByTestId('version-history-item-v2');
+    expect(liveRegion).toHaveTextContent('Showing 1 of 2 versions for Approved.');
   });
 });
