@@ -92,7 +92,7 @@ import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '
 import { formatTimestamp } from '../lib/format';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
-import { usePendingIds } from '../lib/usePendingIds';
+import { usePendingSet } from '../lib/usePendingSet';
 
 interface EventOption {
   kind: RealtimeEventKind;
@@ -883,10 +883,10 @@ export function NotificationChannelsPanel({
     kind: 'ok' | 'err';
     text: string;
   } | null>(null);
-  const { isPending: isTestingChannel, run: runTestChannel } = usePendingIds();
-  const { isPending: isTogglingChannel, run: runToggleChannel } = usePendingIds();
-  const { isPending: isDeletingChannel, run: runDeleteChannel } = usePendingIds();
-  const { isPending: isRetryingDelivery, run: runRetryDelivery } = usePendingIds();
+  const { isPending: isTestingChannel, run: runTestChannel } = usePendingSet();
+  const { isPending: isTogglingChannel, run: runToggleChannel } = usePendingSet();
+  const { isPending: isDeletingChannel, run: runDeleteChannel } = usePendingSet();
+  const { isPending: isRetryingDelivery, run: runRetryDelivery } = usePendingSet();
   const [expandedDeliveryId, setExpandedDeliveryId] = useState<string | null>(null);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [createSecretTarget, setCreateSecretTarget] = useState<
