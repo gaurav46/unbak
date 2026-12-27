@@ -3506,7 +3506,6 @@ function PolicyVersionEditor({
         const trimmedName = cloneName.trim();
         const trimmedDescription = cloneDescription.trim();
         if (dirty && cloneDraftMode === 'carry') {
-          armCloneFocusRestore();
           const cloned = await clonePolicy.mutateAsync({
             sourcePolicyId: policy.id,
             body: {
@@ -3529,6 +3528,7 @@ function PolicyVersionEditor({
             tone: 'ok',
             text: `Cloned policy "${cloned.name}" with your unsaved edits ready as a local draft.`,
           });
+          armCloneFocusRestore();
           onSelectPolicy?.(cloned.id);
           return;
         }
@@ -3539,7 +3539,6 @@ function PolicyVersionEditor({
           setCloneSavedSourceVersion(saved.version);
           setCloneCopyRules(true);
           onRegisterDirtyGuard?.(null);
-          armCloneFocusRestore();
           const cloned = await clonePolicy.mutateAsync({
             sourcePolicyId: policy.id,
             body: {
@@ -3557,6 +3556,7 @@ function PolicyVersionEditor({
             tone: 'ok',
             text: `Saved v${saved.version} and cloned policy "${cloned.name}" with draft v1 rules.`,
           });
+          armCloneFocusRestore();
           onSelectPolicy?.(cloned.id);
           return;
         }
@@ -3589,7 +3589,6 @@ function PolicyVersionEditor({
 
         const canCopyRules = cloneSavedSourceVersion !== null || policy.latest_version > 0;
         const shouldCopyRules = canCopyRules && cloneCopyRules;
-        armCloneFocusRestore();
         const cloned = await clonePolicy.mutateAsync({
           sourcePolicyId: policy.id,
           body: {
@@ -3609,6 +3608,7 @@ function PolicyVersionEditor({
           tone: 'ok',
           text: `Cloned policy "${cloned.name}"${cloned.latest_version > 0 ? ' with draft v1 rules' : ''}.`,
         });
+        armCloneFocusRestore();
         onSelectPolicy?.(cloned.id);
       } catch (err) {
         setCloneError(errorMessage(err));

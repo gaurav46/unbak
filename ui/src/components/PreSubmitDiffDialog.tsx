@@ -288,6 +288,7 @@ export function PreSubmitDiffDialog({
       )}
 
       <div
+        role={submitError ? 'alert' : undefined}
         aria-live="assertive"
         aria-atomic="true"
         data-testid="pre-submit-error-region"
