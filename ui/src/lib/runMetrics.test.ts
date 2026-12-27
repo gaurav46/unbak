@@ -2,12 +2,23 @@ import { describe, expect, it } from 'vitest';
 import type { RunPartition } from '../api/types';
 import {
   buildStaticTableRollups,
-  buildTableRollups,
   computeElapsedSeconds,
   evaluateTableRollupMetrics,
   formatElapsedDuration,
   formatRunThroughput,
+  type TableRollupRunContext,
 } from './runMetrics';
+
+function evaluateTableRollups(
+  partitions: readonly RunPartition[],
+  nowMs?: number,
+  runContext?: TableRollupRunContext,
+) {
+  return buildStaticTableRollups(partitions, runContext).map((rollup) => ({
+    ...rollup,
+    ...evaluateTableRollupMetrics(rollup, nowMs),
+  }));
+}
 
 function makePartition(overrides: Partial<RunPartition>): RunPartition {
   return {
@@ -84,7 +95,7 @@ describe('runMetrics', () => {
 
   it('groups partitions by table_schema.table_name, sorts failed first, and computes wall-clock duration and throughput', () => {
     const nowMs = Date.parse('2026-12-23T10:02:00Z');
-    const rollups = buildTableRollups(
+    const rollups = evaluateTableRollups(
       [
         makePartition({
           id: 'p-1',
@@ -170,7 +181,7 @@ describe('runMetrics', () => {
   });
 
   it('handles historical pre-migration partitions without timestamps gracefully', () => {
-    const rollups = buildTableRollups([
+    const rollups = evaluateTableRollups([
       makePartition({
         id: 'hist-1',
         table_schema: 'dbo',
@@ -229,12 +240,12 @@ describe('runMetrics', () => {
       runFinishedAt: '2026-12-23T10:01:00Z',
     };
 
-    const earlyRollups = buildTableRollups(
+    const earlyRollups = evaluateTableRollups(
       partitions,
       Date.parse('2026-12-23T10:02:00Z'),
       runContext,
     );
-    const laterRollups = buildTableRollups(
+    const laterRollups = evaluateTableRollups(
       partitions,
       Date.parse('2026-12-23T12:00:00Z'),
       runContext,
@@ -252,7 +263,7 @@ describe('runMetrics', () => {
     expect(laterRollups[0]!.mbPerSec).toBe('1.0 MB/s');
 
     // Uses latestFinishedAt if a partition finished after runFinishedAt.
-    const lateFinishRollups = buildTableRollups(partitions, Date.parse('2026-12-23T12:00:00Z'), {
+    const lateFinishRollups = evaluateTableRollups(partitions, Date.parse('2026-12-23T12:00:00Z'), {
       runStatus: 'aborted',
       runFinishedAt: '2026-12-23T10:00:20Z',
     });
@@ -260,7 +271,7 @@ describe('runMetrics', () => {
     expect(lateFinishRollups[0]!.latestFinishedAt).toBe('2026-12-23T10:00:30Z');
 
     // Clamps to 0 if runFinishedAt precedes earliestStartedAt.
-    const skewedRollups = buildTableRollups(
+    const skewedRollups = evaluateTableRollups(
       [
         makePartition({
           id: 'skew-1',
@@ -297,7 +308,7 @@ describe('runMetrics', () => {
       }),
     ];
 
-    const activeRollups = buildTableRollups(partitions, Date.parse('2026-12-23T10:01:00Z'), {
+    const activeRollups = evaluateTableRollups(partitions, Date.parse('2026-12-23T10:01:00Z'), {
       runStatus: 'running',
       runFinishedAt: null,
     });
@@ -306,7 +317,7 @@ describe('runMetrics', () => {
     expect(activeRollups[0]!.elapsedSeconds).toBe(60);
 
     // On an aborted run, a backed-off pending partition is halted rather than running or untouched pending.
-    const abortedRollups = buildTableRollups(partitions, Date.parse('2026-12-23T10:10:00Z'), {
+    const abortedRollups = evaluateTableRollups(partitions, Date.parse('2026-12-23T10:10:00Z'), {
       runStatus: 'aborted',
       runFinishedAt: '2026-12-23T10:01:15Z',
     });
@@ -421,7 +432,7 @@ describe('runMetrics', () => {
     }
   });
 
-  it('separates static rollup aggregation from live clock evaluation with identical results to buildTableRollups', () => {
+  it('separates static rollup aggregation from live clock evaluation', () => {
     const partitions: RunPartition[] = [
       makePartition({
         id: 's-1',
@@ -484,16 +495,13 @@ describe('runMetrics', () => {
     );
     expect(evaluateTableRollupMetrics(staticRollups[1]!, t1).elapsedSeconds).toBe(60);
 
-    // Active table metrics advance with nowMs and match buildTableRollups.
+    // Active table metrics advance with nowMs.
     const activeT1 = evaluateTableRollupMetrics(staticRollups[0]!, t1);
     const activeT2 = evaluateTableRollupMetrics(staticRollups[0]!, t2);
     expect(activeT1.elapsedSeconds).toBe(30);
     expect(activeT2.elapsedSeconds).toBe(35);
-
-    const fullAtT2 = buildTableRollups(partitions, t2);
-    expect(fullAtT2[0]!.elapsedSeconds).toBe(activeT2.elapsedSeconds);
-    expect(fullAtT2[0]!.rowsPerSec).toBe(activeT2.rowsPerSec);
-    expect(fullAtT2[0]!.mbPerSec).toBe(activeT2.mbPerSec);
+    expect(activeT2.rowsPerSec).toBe('857 rows/s');
+    expect(activeT2.mbPerSec).toBe('0.9 MB/s');
   });
 
   it('omits leading dots for schemaless tables to match backend qualified_table_name', () => {

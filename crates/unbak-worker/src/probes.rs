@@ -192,7 +192,8 @@ pub struct WorkerProbeRuntime {
     pub allowed_backup_dir: Option<PathBuf>,
     /// Per-worker concurrency cap for active probes.
     semaphore: Arc<Semaphore>,
-    /// Optional additional trusted TLS root certificates (primarily for integration tests).
+    /// Optional additional trusted TLS root certificates (used in unit tests).
+    #[cfg(test)]
     custom_root_certs: Vec<CertificateDer<'static>>,
     /// Lazily initialized shared TLS client configuration reused across probes.
     cached_tls_config: Arc<OnceLock<std::result::Result<Arc<ClientConfig>, String>>>,
@@ -202,12 +203,14 @@ pub struct WorkerProbeRuntime {
 
 impl fmt::Debug for WorkerProbeRuntime {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("WorkerProbeRuntime")
+        let mut debug = f.debug_struct("WorkerProbeRuntime");
+        debug
             .field("has_kek_provider", &self.kek_provider.is_some())
             .field("probe_policy", &self.probe_policy)
-            .field("allowed_backup_dir", &self.allowed_backup_dir)
-            .field("custom_root_certs_len", &self.custom_root_certs.len())
-            .finish_non_exhaustive()
+            .field("allowed_backup_dir", &self.allowed_backup_dir);
+        #[cfg(test)]
+        debug.field("custom_root_certs_len", &self.custom_root_certs.len());
+        debug.finish_non_exhaustive()
     }
 }
 
@@ -226,6 +229,7 @@ impl WorkerProbeRuntime {
             probe_policy,
             allowed_backup_dir,
             semaphore: Arc::new(Semaphore::new(max_concurrent_probes.max(1))),
+            #[cfg(test)]
             custom_root_certs: Vec::new(),
             cached_tls_config: Arc::new(OnceLock::new()),
             cached_http_client: Arc::new(OnceLock::new()),
@@ -233,8 +237,9 @@ impl WorkerProbeRuntime {
     }
 
     /// Attach additional trusted DER root certificates for TLS verification (used in tests).
+    #[cfg(test)]
     #[must_use]
-    pub fn with_custom_root_certs(mut self, certs: Vec<CertificateDer<'static>>) -> Self {
+    fn with_custom_root_certs(mut self, certs: Vec<CertificateDer<'static>>) -> Self {
         self.custom_root_certs = certs;
         self.cached_tls_config = Arc::new(OnceLock::new());
         self.cached_http_client = Arc::new(OnceLock::new());
@@ -244,6 +249,7 @@ impl WorkerProbeRuntime {
     fn build_tls_config(&self) -> std::result::Result<Arc<ClientConfig>, String> {
         self.cached_tls_config
             .get_or_init(|| {
+                #[cfg(test)]
                 let roots = if self.custom_root_certs.is_empty() {
                     shared_webpki_root_store()
                 } else {
@@ -255,6 +261,8 @@ impl WorkerProbeRuntime {
                     }
                     Arc::new(roots)
                 };
+                #[cfg(not(test))]
+                let roots = shared_webpki_root_store();
                 let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
                 let cfg = ClientConfig::builder_with_provider(provider)
                     .with_safe_default_protocol_versions()
@@ -298,22 +306,29 @@ impl WorkerProbeRuntime {
             if added == 0 {
                 return Err("CA certificate PEM contained no valid X.509 certificates".to_owned());
             }
+            #[cfg(test)]
             for cert in &self.custom_root_certs {
                 roots
                     .add(cert.clone())
                     .map_err(|err| format!("invalid custom root certificate: {err}"))?;
             }
             Arc::new(roots)
-        } else if self.custom_root_certs.is_empty() {
-            shared_webpki_root_store()
         } else {
-            let mut roots = (*shared_webpki_root_store()).clone();
-            for cert in &self.custom_root_certs {
-                roots
-                    .add(cert.clone())
-                    .map_err(|err| format!("invalid custom root certificate: {err}"))?;
-            }
-            Arc::new(roots)
+            #[cfg(test)]
+            let roots = if self.custom_root_certs.is_empty() {
+                shared_webpki_root_store()
+            } else {
+                let mut roots = (*shared_webpki_root_store()).clone();
+                for cert in &self.custom_root_certs {
+                    roots
+                        .add(cert.clone())
+                        .map_err(|err| format!("invalid custom root certificate: {err}"))?;
+                }
+                Arc::new(roots)
+            };
+            #[cfg(not(test))]
+            let roots = shared_webpki_root_store();
+            roots
         };
 
         let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
@@ -351,21 +366,25 @@ impl WorkerProbeRuntime {
     fn build_http_client(&self) -> std::result::Result<reqwest::Client, String> {
         self.cached_http_client
             .get_or_init(|| {
-                let mut builder = reqwest::Client::builder()
+                let builder = reqwest::Client::builder()
                     .no_proxy()
                     .timeout(Duration::from_secs(10))
                     .redirect(reqwest::redirect::Policy::none())
                     .dns_resolver(Arc::new(ProbeSsrfResolver::new(self.probe_policy)));
-                for cert in &self.custom_root_certs {
-                    let req_cert =
-                        reqwest::Certificate::from_der(cert.as_ref()).map_err(|err| {
-                            format!(
-                                "invalid custom root certificate: {}",
-                                sanitize_reqwest_error(err)
-                            )
+                #[cfg(test)]
+                let builder =
+                    self.custom_root_certs
+                        .iter()
+                        .try_fold(builder, |builder, cert| {
+                            let req_cert =
+                                reqwest::Certificate::from_der(cert.as_ref()).map_err(|err| {
+                                    format!(
+                                        "invalid custom root certificate: {}",
+                                        sanitize_reqwest_error(err)
+                                    )
+                                })?;
+                            Ok::<_, String>(builder.add_root_certificate(req_cert))
                         })?;
-                    builder = builder.add_root_certificate(req_cert);
-                }
                 builder.build().map_err(|err| {
                     format!(
                         "failed to initialize HTTP client: {}",
@@ -427,6 +446,7 @@ impl WorkerProbeRuntime {
             .no_proxy()
             .timeout(Duration::from_secs(10))
             .redirect(reqwest::redirect::Policy::none());
+        #[cfg(test)]
         for cert in &self.custom_root_certs {
             let req_cert = reqwest::Certificate::from_der(cert.as_ref()).map_err(|err| {
                 HttpClientBootstrapError {

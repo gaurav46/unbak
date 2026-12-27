@@ -1,11 +1,13 @@
 //! Clean-room SQL Server `IAM` (`m_type == 10`) & `PFS` (`m_type == 11`) allocation-map parsers,
-//! target [`PageSet`] builder, and selective compressed-chunk reader.
+//! target `PageSet` builder, and selective compressed-chunk reader.
 //!
 //! Reference: Microsoft SQL Server Documentation (*Pages and Extents Architecture Guide* —
 //! Managing Extent Allocations and Free Space: GAM, SGAM, IAM, PFS) and clean-room binary
 //! verification against synthetic SQL Server 2022 factory backups (`p0_none.bak`, `p0_xpress.bak`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(any(test, feature = "test-support"))]
+use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -529,11 +531,13 @@ pub struct ExtentRange {
 
 /// Deterministic set of target SQL Server data pages belonging to selected allocation units,
 /// constructed from `IAM` pages and filtered through `PFS` allocation status bytes.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PageSet {
     pages: BTreeSet<PageId>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl PageSet {
     /// Build a [`PageSet`] from parsed `iam_pages` matching `target_aus`, filtering out any
     /// unallocated pages via `pfs_map`.
@@ -1087,6 +1091,7 @@ impl AllocationIndex {
     }
 
     /// Build the target [`PageSet`] for `target_aus` using this index's IAM and PFS maps.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn page_set_for_aus(&self, target_aus: &HashSet<u64>) -> PageSet {
         let mut page_set = PageSet::default();
@@ -1098,18 +1103,19 @@ impl AllocationIndex {
         page_set
     }
 
-    /// Coalesce allocated extents for `target_aus` directly from `iam_pages` and `pfs_map` into
-    /// deterministic contiguous [`ExtentRange`]s per database file, splitting any range exceeding
-    /// `max_extents_per_partition` extents, without materializing a [`PageSet`].
-    #[must_use]
-    pub fn extent_ranges_for_aus(
+    /// Traverse all `IAM` pages belonging to `target_aus`, invoking `on_single_page` for each
+    /// PFS-allocated single-page slot with a valid `u16` file ID and extent ID, and
+    /// `on_allocated_extents` for each `IAM` page with a positive `u16` start-page file ID.
+    fn visit_iam_allocations<Acc, FSingle, FExtents>(
         &self,
         target_aus: &HashSet<u64>,
-        max_extents_per_partition: u64,
-    ) -> Vec<ExtentRange> {
-        let cap = max_extents_per_partition.max(1);
-        let mut extents: Vec<(u16, u64)> = Vec::new();
-
+        acc: &mut Acc,
+        mut on_single_page: FSingle,
+        mut on_allocated_extents: FExtents,
+    ) where
+        FSingle: FnMut(&mut Acc, PageId, u16, u64),
+        FExtents: FnMut(&mut Acc, i16, u16, &[u64]),
+    {
         for &au in target_aus {
             for iam in self.iam_pages_for_au(au) {
                 for &single in &iam.single_page_slots {
@@ -1117,7 +1123,7 @@ impl AllocationIndex {
                         && let Ok(fid_u16) = u16::try_from(single.file_id)
                         && let Some(ext) = single.extent_id()
                     {
-                        extents.push((fid_u16, ext));
+                        on_single_page(acc, single, fid_u16, ext);
                     }
                 }
                 let fid = iam.start_page.file_id;
@@ -1127,14 +1133,38 @@ impl AllocationIndex {
                 let Ok(fid_u16) = u16::try_from(fid) else {
                     continue;
                 };
-                extents.reserve(iam.allocated_extents.len());
-                for &ext in &iam.allocated_extents {
+                on_allocated_extents(acc, fid, fid_u16, &iam.allocated_extents);
+            }
+        }
+    }
+
+    /// Coalesce allocated extents for `target_aus` directly from `iam_pages` and `pfs_map` into
+    /// deterministic contiguous [`ExtentRange`]s per database file, splitting any range exceeding
+    /// `max_extents_per_partition` extents, without materializing a `PageSet`.
+    #[must_use]
+    pub fn extent_ranges_for_aus(
+        &self,
+        target_aus: &HashSet<u64>,
+        max_extents_per_partition: u64,
+    ) -> Vec<ExtentRange> {
+        let cap = max_extents_per_partition.max(1);
+        let mut extents: Vec<(u16, u64)> = Vec::new();
+
+        self.visit_iam_allocations(
+            target_aus,
+            &mut extents,
+            |extents, _single, fid_u16, ext| {
+                extents.push((fid_u16, ext));
+            },
+            |extents, fid, fid_u16, allocated_extents| {
+                extents.reserve(allocated_extents.len());
+                for &ext in allocated_extents {
                     if self.pfs_map.extent_has_allocated_page(fid, ext) {
                         extents.push((fid_u16, ext));
                     }
                 }
-            }
-        }
+            },
+        );
 
         extents.sort_unstable();
         extents.dedup();
@@ -1161,33 +1191,23 @@ impl AllocationIndex {
         let cap = max_extents_per_partition.max(1);
         let mut masks: Vec<(u16, u64, u8)> = Vec::new();
 
-        for &au in target_aus {
-            for iam in self.iam_pages_for_au(au) {
-                for &single in &iam.single_page_slots {
-                    if self.pfs_map.is_allocated(single)
-                        && let Ok(fid_u16) = u16::try_from(single.file_id)
-                        && let Some(ext) = single.extent_id()
-                    {
-                        let bit = single.page_id % PAGES_PER_EXTENT;
-                        masks.push((fid_u16, ext, 1u8 << bit));
-                    }
-                }
-                let fid = iam.start_page.file_id;
-                if fid <= 0 {
-                    continue;
-                }
-                let Ok(fid_u16) = u16::try_from(fid) else {
-                    continue;
-                };
-                masks.reserve(iam.allocated_extents.len());
-                for &ext in &iam.allocated_extents {
+        self.visit_iam_allocations(
+            target_aus,
+            &mut masks,
+            |masks, single, fid_u16, ext| {
+                let bit = single.page_id % PAGES_PER_EXTENT;
+                masks.push((fid_u16, ext, 1u8 << bit));
+            },
+            |masks, fid, fid_u16, allocated_extents| {
+                masks.reserve(allocated_extents.len());
+                for &ext in allocated_extents {
                     let mask = self.pfs_map.extent_allocated_mask(fid, ext);
                     if mask != 0 {
                         masks.push((fid_u16, ext, mask));
                     }
                 }
-            }
-        }
+            },
+        );
 
         if masks.is_empty() {
             return (Vec::new(), 0);
@@ -1227,52 +1247,8 @@ impl AllocationIndex {
     #[cfg(test)]
     #[must_use]
     pub(crate) fn allocated_page_count_for_aus(&self, target_aus: &HashSet<u64>) -> usize {
-        let mut masks: Vec<(i16, u64, u8)> = Vec::new();
-
-        for &au in target_aus {
-            for iam in self.iam_pages_for_au(au) {
-                for &single in &iam.single_page_slots {
-                    if self.pfs_map.is_allocated(single)
-                        && let Some(ext) = single.extent_id()
-                    {
-                        let bit = single.page_id % PAGES_PER_EXTENT;
-                        masks.push((single.file_id, ext, 1u8 << bit));
-                    }
-                }
-                let fid = iam.start_page.file_id;
-                if fid <= 0 {
-                    continue;
-                }
-                masks.reserve(iam.allocated_extents.len());
-                for &ext in &iam.allocated_extents {
-                    let mask = self.pfs_map.extent_allocated_mask(fid, ext);
-                    if mask != 0 {
-                        masks.push((fid, ext, mask));
-                    }
-                }
-            }
-        }
-
-        if masks.is_empty() {
-            return 0;
-        }
-        masks.sort_unstable_by_key(|&(fid, ext, _)| (fid, ext));
-
-        let mut total = 0usize;
-        let mut cur_fid = masks[0].0;
-        let mut cur_ext = masks[0].1;
-        let mut cur_mask = masks[0].2;
-        for &(fid, ext, mask) in &masks[1..] {
-            if fid == cur_fid && ext == cur_ext {
-                cur_mask |= mask;
-            } else {
-                total = total.saturating_add(usize::try_from(cur_mask.count_ones()).unwrap_or(0));
-                cur_fid = fid;
-                cur_ext = ext;
-                cur_mask = mask;
-            }
-        }
-        total.saturating_add(usize::try_from(cur_mask.count_ones()).unwrap_or(0))
+        self.extent_ranges_and_page_count_for_aus(target_aus, u64::MAX)
+            .1
     }
 
     /// Resolve the sorted, deduplicated list of compressed container chunk indices overlapping
@@ -3021,10 +2997,12 @@ mod tests {
             index.extent_ranges_and_page_count_for_aus(&HashSet::new(), 16),
             (Vec::new(), 0)
         );
+        assert_eq!(index.allocated_page_count_for_aus(&HashSet::new()), 0);
         assert_eq!(
             index.extent_ranges_and_page_count_for_aus(&HashSet::from([777]), 16),
             (Vec::new(), 0)
         );
+        assert_eq!(index.allocated_page_count_for_aus(&HashSet::from([777])), 0);
 
         // Compare against PageSet::from_iam_and_pfs (excluding invalid negative file_id slot
         // which PageSet::extent_ranges also skips).
@@ -3037,6 +3015,11 @@ mod tests {
         // file 2: 8 (ext 1, includes slot 9) + 8 (ext 2) = 16
         // total = 32
         let expected_valid_pages = 32usize;
+        assert_eq!(
+            index.allocated_page_count_for_aus(&target_aus),
+            expected_valid_pages,
+            "allocated_page_count_for_aus must ignore negative file_id slots like extent_ranges_and_page_count_for_aus"
+        );
         for cap in [0u64, 1, 2, 3, 64] {
             let expected_ranges = page_set.extent_ranges(cap);
             assert_eq!(

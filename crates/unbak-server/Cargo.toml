@@ -112,3 +112,7 @@ harness = false
 [[bench]]
 name = "audit_verify_contention"
 harness = false
+
+[[bench]]
+name = "policy_mutation_contention"
+harness = false
