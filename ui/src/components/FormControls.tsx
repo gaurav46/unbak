@@ -450,7 +450,10 @@ export function focusFirstCheckbox(target: ParentNode | string | null | undefine
   return false;
 }
 
-export type CheckboxProps = Omit<ComponentPropsWithRef<'input'>, 'type'>;
+export interface CheckboxProps extends Omit<ComponentPropsWithRef<'input'>, 'type'> {
+  /** Marks the checkbox invalid with `aria-invalid="true"` and a rose error border/ring. */
+  invalid?: boolean;
+}
 
 /**
  * Shared native checkbox that preserves `appearance: auto` and the global
@@ -459,6 +462,7 @@ export type CheckboxProps = Omit<ComponentPropsWithRef<'input'>, 'type'>;
  * receive `aria-invalid="true"` and merge the group's error ID into `aria-describedby`.
  */
 export function Checkbox({
+  invalid = false,
   className,
   disabled,
   'aria-invalid': ariaInvalid,
@@ -469,8 +473,18 @@ export function Checkbox({
   const isDisabled = Boolean(disabled || group?.disabled);
   const applyGroupError = Boolean(group?.hasError && !isDisabled);
 
-  const resolvedAriaInvalid =
-    ariaInvalid !== undefined ? ariaInvalid : applyGroupError ? true : undefined;
+  const resolvedAriaInvalid = invalid
+    ? true
+    : ariaInvalid !== undefined
+      ? ariaInvalid
+      : applyGroupError
+        ? true
+        : undefined;
+  const isInvalid = Boolean(
+    resolvedAriaInvalid !== undefined &&
+    resolvedAriaInvalid !== false &&
+    resolvedAriaInvalid !== 'false',
+  );
 
   const describedByTokens: string[] = [];
   if (ariaDescribedBy) {
@@ -489,7 +503,11 @@ export function Checkbox({
       disabled={disabled}
       aria-invalid={resolvedAriaInvalid}
       aria-describedby={resolvedAriaDescribedBy}
-      className={cx('h-4 w-4 rounded border border-outline accent-primary', className)}
+      className={cx(
+        'h-4 w-4 rounded border accent-primary',
+        isInvalid ? INVALID_BORDER_CLASS : VALID_BORDER_CLASS,
+        className,
+      )}
     />
   );
 }

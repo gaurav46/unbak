@@ -1195,19 +1195,29 @@ describe('RecommendedRulesDrawer', () => {
 
     const blockAlert = screen.getByTestId('recommendation-preset-block-dbo.Patients.mrn');
     expect(blockAlert).toHaveAttribute('role', 'alert');
+    expect(blockAlert).toHaveAttribute('id', 'recommendation-preset-block-dbo-Patients-mrn');
+    expect(document.getElementById(blockAlert.id)).toBe(blockAlert);
     expect(blockAlert).toHaveTextContent(/keep_last > 4/i);
+
+    const rowCheckbox = screen.getByRole('checkbox', { name: 'Select dbo.Patients.mrn' });
+    const actionSelect = screen.getByLabelText('Recommended action for dbo.Patients.mrn');
+    expect(rowCheckbox).toHaveAttribute('aria-invalid', 'true');
+    expect(rowCheckbox).toHaveAttribute('aria-describedby', blockAlert.id);
+    expect(actionSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(actionSelect).toHaveAttribute('aria-describedby', blockAlert.id);
 
     const applyBtn = screen.getByTestId('recommended-rules-apply-btn');
     expect(applyBtn).toBeDisabled();
 
-    // Switching away from the blocked preset clears the alert and enables Apply.
-    await user.selectOptions(
-      screen.getByLabelText('Recommended action for dbo.Patients.mrn'),
-      'tokenize',
-    );
+    // Switching away from the blocked preset clears the alert, ARIA error links, and enables Apply.
+    await user.selectOptions(actionSelect, 'tokenize');
     expect(
       screen.queryByTestId('recommendation-preset-block-dbo.Patients.mrn'),
     ).not.toBeInTheDocument();
+    expect(rowCheckbox).not.toHaveAttribute('aria-invalid');
+    expect(rowCheckbox).not.toHaveAttribute('aria-describedby');
+    expect(actionSelect).not.toHaveAttribute('aria-invalid');
+    expect(actionSelect).not.toHaveAttribute('aria-describedby');
     expect(applyBtn).toBeEnabled();
 
     await user.click(applyBtn);
@@ -1217,6 +1227,57 @@ describe('RecommendedRulesDrawer', () => {
         action: 'tokenize',
       }),
     ]);
+  });
+
+  it('sanitizes whitespace and punctuation in ARIA IDs for blocked presets and manual key hints', () => {
+    const specialNameSummary: PolicyPrivacySummaryResponse = {
+      ...SAMPLE_SUMMARY,
+      total_columns: 1,
+      at_risk_columns: 1,
+      total_recommendations: 1,
+      recommendation_groups: [
+        {
+          label: 'phi.direct',
+          column_count: 1,
+          recommended_action: 'redact',
+          v1_action: 'tokenize_or_fake',
+          items: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patient Visits',
+              table_ref: 'dbo.Patient Visits',
+              column_name: 'mrn #1',
+              logical_type: 'utf8',
+              label: 'phi.direct',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'redact',
+              recommended_transform_params: { keep_last: 6 },
+              recommended_preset_id: '44444444-4444-4444-4444-444444444444',
+              recommended_preset_name: 'Wide Redact',
+              v1_action: 'tokenize_or_fake',
+              rationale: 'Bound preset uses redact with keep_last=6',
+              confidence_score: 0.99,
+              detector: 'custom.wide_redact',
+            },
+          ],
+        },
+      ],
+    };
+
+    renderDrawer({ summary: specialNameSummary });
+
+    const blockAlert = screen.getByTestId('recommendation-preset-block-dbo.Patient Visits.mrn #1');
+    expect(blockAlert.id).toBe('recommendation-preset-block-dbo-Patient-Visits-mrn-1');
+    expect(blockAlert.id).not.toMatch(/\s/);
+    expect(document.getElementById(blockAlert.id)).toBe(blockAlert);
+
+    const rowCheckbox = screen.getByRole('checkbox', { name: 'Select dbo.Patient Visits.mrn #1' });
+    const actionSelect = screen.getByLabelText('Recommended action for dbo.Patient Visits.mrn #1');
+    expect(rowCheckbox).toHaveAttribute('aria-invalid', 'true');
+    expect(rowCheckbox).toHaveAttribute('aria-describedby', blockAlert.id);
+    expect(actionSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(actionSelect).toHaveAttribute('aria-describedby', blockAlert.id);
   });
 
   it('surfaces backend 422 and 403 error messages inside the preview alert with Retry support', async () => {
@@ -1305,10 +1366,21 @@ describe('RecommendedRulesDrawer', () => {
 
     renderDrawer();
 
-    // While the keys query is in-flight, a role="status" loading notice renders.
+    // While the keys query is in-flight, a role="status" loading notice renders and the manual key
+    // input references its inline loading hint via aria-describedby.
     const loadingNotice = screen.getByTestId('recommended-rules-keys-loading');
     expect(loadingNotice).toHaveAttribute('role', 'status');
     expect(loadingNotice).toHaveTextContent(/loading tokenization keys/i);
+
+    const row = screen.getByTestId('recommendation-row-dbo.Patients.mrn');
+    const loadingHint = within(row).getByText(
+      'Loading key list… You can enter a key name manually.',
+    );
+    expect(loadingHint).toHaveAttribute('id', 'rec-key-hint-dbo-Patients-mrn');
+    expect(within(row).getByLabelText('Tokenization key for dbo.Patients.mrn')).toHaveAttribute(
+      'aria-describedby',
+      loadingHint.id,
+    );
 
     // Fail the first request -> compact warning banner renders with server error and Retry button,
     // while manual key entry remains available.
@@ -1322,10 +1394,12 @@ describe('RecommendedRulesDrawer', () => {
     expect(errorBanner).toHaveTextContent('Could not load tokenization keys');
     expect(errorBanner).toHaveTextContent('Key catalog timed out.');
 
-    const row = screen.getByTestId('recommendation-row-dbo.Patients.mrn');
     const manualInput = within(row).getByLabelText('Tokenization key for dbo.Patients.mrn');
     expect(manualInput.tagName).toBe('INPUT');
-    expect(within(row).getByText('Manual entry while key list is unavailable')).toBeInTheDocument();
+    const manualHint = within(row).getByText('Manual entry while key list is unavailable');
+    expect(manualHint).toHaveAttribute('id', 'rec-key-hint-dbo-Patients-mrn');
+    expect(document.getElementById(manualHint.id)).toBe(manualHint);
+    expect(manualInput).toHaveAttribute('aria-describedby', manualHint.id);
 
     // Clicking Retry refetches keys and switches to the key selector on success.
     await user.click(within(errorBanner).getByRole('button', { name: /retry/i }));
@@ -1334,6 +1408,8 @@ describe('RecommendedRulesDrawer', () => {
     });
     const recoveredSelect = within(row).getByLabelText('Tokenization key for dbo.Patients.mrn');
     expect(recoveredSelect.tagName).toBe('SELECT');
+    expect(recoveredSelect).not.toHaveAttribute('aria-describedby');
+    expect(document.getElementById('rec-key-hint-dbo-Patients-mrn')).toBeNull();
     expect(
       within(recoveredSelect).getByRole('option', { name: 'recovered-token-key' }),
     ).toBeInTheDocument();
