@@ -317,7 +317,13 @@ async fn execute_partition_covers_read_error_transform_error_cancellation_budget
         .execute_partition(&ctx, &err_src, &[], &sink, &stage, &part)
         .await
         .expect_err("source error must fail");
-    assert!(matches!(err, WorkerError::Core(Error::Transient { .. })));
+    assert!(matches!(
+        err,
+        WorkerError::Stage {
+            origin: unbak_worker::FailureOrigin::Source,
+            source: Error::Transient { .. },
+        }
+    ));
 
     // 2. Mid-stream cancellation halts execution cleanly.
     let cancel = CancellationToken::new();
@@ -363,7 +369,13 @@ async fn execute_partition_covers_read_error_transform_error_cancellation_budget
         .execute_partition(&ctx, &ok_src, &transforms, &sink, &stage, &part)
         .await
         .expect_err("transform error must fail");
-    assert!(matches!(err, WorkerError::Core(Error::InvalidInput { .. })));
+    assert!(matches!(
+        err,
+        WorkerError::Stage {
+            origin: unbak_worker::FailureOrigin::Policy,
+            source: Error::InvalidInput { .. },
+        }
+    ));
 
     // 5. Budget exceeded during batch reservation fails cleanly.
     let ctx = Ctx::new(
@@ -451,7 +463,13 @@ async fn coordinated_pool_handles_zero_workers_cancellation_errors_and_panics() 
     )
     .await
     .expect_err("worker error must fail pool");
-    assert!(matches!(err, WorkerError::Core(Error::InvalidInput { .. })));
+    assert!(matches!(
+        err,
+        WorkerError::Stage {
+            origin: unbak_worker::FailureOrigin::Source,
+            source: Error::InvalidInput { .. },
+        }
+    ));
     assert!(ctx_err.is_cancelled());
     assert!(sink_err.aborted.load(Ordering::SeqCst));
 
