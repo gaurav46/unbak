@@ -1115,4 +1115,42 @@ describe('ModalDialog', () => {
       'overscroll-contain',
     );
   });
+
+  it('forwards bodyRef to the slotted ScrollableRegion while preserving internal focus management', () => {
+    const bodyRef = { current: null as HTMLDivElement | null };
+
+    const { rerender } = render(
+      <ModalDialog
+        open
+        onClose={() => {}}
+        labelledBy="body-ref-title"
+        header={<h2 id="body-ref-title">Body Ref Modal</h2>}
+        bodyRef={bodyRef}
+      >
+        <button type="button">Primary action</button>
+      </ModalDialog>,
+    );
+
+    const region = screen.getByRole('region', { name: /body ref modal/i });
+    expect(bodyRef.current).toBe(region);
+    // Internal bodyScrollRef must still skip the scrollable region when picking initial focus.
+    expect(screen.getByRole('button', { name: /primary action/i })).toHaveFocus();
+
+    let callbackNode: HTMLDivElement | null = null;
+    rerender(
+      <ModalDialog
+        open
+        onClose={() => {}}
+        labelledBy="body-ref-title"
+        header={<h2 id="body-ref-title">Body Ref Modal</h2>}
+        bodyRef={(node) => {
+          callbackNode = node;
+        }}
+      >
+        <button type="button">Primary action</button>
+      </ModalDialog>,
+    );
+
+    expect(callbackNode).toBe(region);
+  });
 });

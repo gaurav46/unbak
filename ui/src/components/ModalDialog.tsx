@@ -7,6 +7,7 @@ import {
   useRef,
   type ComponentPropsWithoutRef,
   type ReactNode,
+  type Ref,
   type RefObject,
 } from 'react';
 import { getFocusableElements, isElementFocusable, trapTabFocus } from '../lib/focusTrap';
@@ -104,6 +105,8 @@ export interface ModalDialogProps {
   footer?: ReactNode;
   /** Optional classes applied to the scrollable body container when `header` or `footer` is set. */
   bodyClassName?: string;
+  /** Optional ref forwarded to the slotted `ScrollableRegion` body container. */
+  bodyRef?: Ref<HTMLDivElement>;
   /**
    * Optional accessible name for the slotted scrollable body region when `labelledBy` is too broad.
    * Defaults to `aria-labelledby={labelledBy}`.
@@ -143,6 +146,14 @@ function joinClasses(...classes: readonly (string | false | null | undefined)[])
   return classes.filter(Boolean).join(' ');
 }
 
+function assignRef<T>(ref: Ref<T> | undefined, value: T | null): void {
+  if (typeof ref === 'function') {
+    ref(value);
+  } else if (ref) {
+    ref.current = value;
+  }
+}
+
 /**
  * Shared accessible modal dialog primitive with managed focus trap, Escape/backdrop dismissal,
  * trigger focus restoration, and keyboard-focusable slotted scroll bodies (WCAG 2.2 SC 2.1.1,
@@ -163,6 +174,7 @@ export function ModalDialog({
   header,
   footer,
   bodyClassName,
+  bodyRef,
   bodyAriaLabel,
   dialogId,
   dialogTestId,
@@ -171,6 +183,13 @@ export function ModalDialog({
 }: ModalDialogProps) {
   const dialogRef = useRef<HTMLDivElement | null>(null);
   const bodyScrollRef = useRef<HTMLDivElement | null>(null);
+  const setBodyScrollRef = useCallback(
+    (node: HTMLDivElement | null) => {
+      bodyScrollRef.current = node;
+      assignRef(bodyRef, node);
+    },
+    [bodyRef],
+  );
   const previousFocusRef = useRef<HTMLElement | null>(null);
   const dialogIdRef = useRef<symbol | null>(null);
   const onCloseRef = useRef(onClose);
@@ -382,7 +401,7 @@ export function ModalDialog({
 
   const bodyNode = hasSlots ? (
     <ScrollableRegion
-      ref={bodyScrollRef}
+      ref={setBodyScrollRef}
       axis="y"
       {...bodyRegionProps}
       className={joinClasses(

@@ -468,4 +468,135 @@ describe('GlobalCommandPalette', () => {
     // Same persistent DOM node remains mounted across query updates.
     expect(within(dialog).getByRole('status')).toBe(statusRegion);
   });
+
+  it('bounds mounted options on a 600-resource catalog, exposes aria-setsize/posinset, and scrolls off-screen targets before pointing aria-activedescendant', async () => {
+    const user = userEvent.setup();
+    const largePipelines: Pipeline[] = Array.from({ length: 150 }, (_, index) => ({
+      ...TEST_PIPELINES[0]!,
+      id: `pipe-large-${index}`,
+      name: `prod-pipeline-${String(index).padStart(3, '0')}`,
+      schedule_enabled: index % 2 === 0,
+    }));
+    const largePolicies: Policy[] = Array.from({ length: 150 }, (_, index) => ({
+      ...TEST_POLICIES[0]!,
+      id: `pol-large-${index}`,
+      name: `prod-policy-${String(index).padStart(3, '0')}`,
+      description: `Masking policy number ${index}`,
+    }));
+    const largeConnections: Connection[] = Array.from({ length: 150 }, (_, index) => ({
+      ...TEST_CONNECTIONS[0]!,
+      id: `conn-large-${index}`,
+      name: `prod-source-${String(index).padStart(3, '0')}`,
+    }));
+    const largeSinks: SinkRecord[] = Array.from({ length: 150 }, (_, index) => ({
+      ...TEST_SINKS[0]!,
+      id: `sink-large-${index}`,
+      name: `prod-sink-${String(index).padStart(3, '0')}`,
+    }));
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(largePipelines)),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json(largePolicies)),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json(largeConnections)),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(largeSinks)),
+    );
+
+    const onNavigate = vi.fn();
+    renderPalette({ onNavigate });
+
+    const dialog = screen.getByRole('dialog', { name: /command palette/i });
+    const combobox = within(dialog).getByRole('combobox');
+    const scrollRegion = within(dialog).getByRole('region', { name: /command palette results/i });
+    const listbox = within(dialog).getByRole('listbox', { name: /command palette results/i });
+
+    // Wait for the 600 resources + 13 screens (613 total options) to load.
+    expect(
+      await within(listbox).findByRole('option', { name: /prod-pipeline-000/i }),
+    ).toBeVisible();
+
+    const statusRegion = within(dialog).getByRole('status');
+    expect(statusRegion).toHaveTextContent('613 results available.');
+
+    // Virtualization must bound mounted option buttons to viewport + overscan rather than 613.
+    const mountedOptions = within(listbox).getAllByRole('option');
+    expect(mountedOptions.length).toBeGreaterThan(0);
+    expect(mountedOptions.length).toBeLessThan(40);
+
+    // Every mounted option exposes accurate aria-setsize and 1-based aria-posinset.
+    expect(mountedOptions[0]).toHaveAttribute('aria-setsize', '613');
+    expect(mountedOptions[0]).toHaveAttribute('aria-posinset', '1');
+    expect(mountedOptions[0]).toHaveAttribute('aria-selected', 'true');
+    expect(combobox).toHaveAttribute('aria-activedescendant', mountedOptions[0]!.id);
+
+    // Wire jsdom scrollTo so rowVirtualizer.scrollToIndex updates scrollTop and triggers virtual window updates.
+    Object.defineProperties(scrollRegion, {
+      clientHeight: { configurable: true, value: 480 },
+      scrollHeight: { configurable: true, value: 25000 },
+    });
+    scrollRegion.scrollTo = vi.fn((optionsOrX?: ScrollToOptions | number, y?: number) => {
+      scrollRegion.scrollTop = typeof optionsOrX === 'number' ? (y ?? 0) : (optionsOrX?.top ?? 0);
+      queueMicrotask(() => {
+        scrollRegion.dispatchEvent(new Event('scroll'));
+      });
+    });
+
+    // ArrowDown advances within the mounted window.
+    await user.keyboard('{ArrowDown}');
+    expect(combobox).toHaveAttribute(
+      'aria-activedescendant',
+      'command-palette-option-pipeline-pipe-large-1',
+    );
+    expect(within(listbox).getByRole('option', { name: /prod-pipeline-001/i })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    );
+
+    // End jumps to the last off-screen option, scrolls the virtualizer, and mounts it before pointing aria-activedescendant.
+    await user.keyboard('{End}');
+    await waitFor(() => {
+      const activeId = combobox.getAttribute('aria-activedescendant');
+      expect(activeId).toBe('command-palette-option-screen-account');
+      const activeEl = document.getElementById(activeId!);
+      expect(activeEl).not.toBeNull();
+      expect(activeEl).toHaveAttribute('aria-selected', 'true');
+      expect(activeEl).toHaveAttribute('aria-posinset', '613');
+      expect(activeEl).toHaveAttribute('aria-setsize', '613');
+    });
+    expect(scrollRegion.scrollTop).toBeGreaterThan(0);
+
+    // Home returns to the first option and scrolls back to the top.
+    await user.keyboard('{Home}');
+    await waitFor(() => {
+      const activeId = combobox.getAttribute('aria-activedescendant');
+      expect(activeId).toBe('command-palette-option-pipeline-pipe-large-0');
+      const activeEl = document.getElementById(activeId!);
+      expect(activeEl).not.toBeNull();
+      expect(activeEl).toHaveAttribute('aria-selected', 'true');
+      expect(activeEl).toHaveAttribute('aria-posinset', '1');
+    });
+
+    // ArrowUp wraps from index 0 to the last off-screen option and mounts it via scrollToIndex.
+    await user.keyboard('{ArrowUp}');
+    await waitFor(() => {
+      const activeId = combobox.getAttribute('aria-activedescendant');
+      expect(activeId).toBe('command-palette-option-screen-account');
+      const activeEl = document.getElementById(activeId!);
+      expect(activeEl).not.toBeNull();
+      expect(activeEl).toHaveAttribute('aria-selected', 'true');
+    });
+
+    // Filtering narrows the 613-item catalog accurately, resets scroll offset, and selects on Enter.
+    await user.paste('prod-sink-149');
+    const matchedSink = within(listbox).getByRole('option', { name: /prod-sink-149/i });
+    expect(matchedSink).toHaveAttribute('aria-selected', 'true');
+    expect(matchedSink).toHaveAttribute('aria-setsize', '1');
+    expect(matchedSink).toHaveAttribute('aria-posinset', '1');
+    expect(combobox).toHaveAttribute('aria-activedescendant', matchedSink.id);
+
+    await user.keyboard('{Enter}');
+    expect(onNavigate).toHaveBeenCalledWith({
+      screen: 'connections',
+      params: { sinkId: 'sink-large-149' },
+    });
+  });
 });
