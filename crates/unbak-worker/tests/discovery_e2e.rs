@@ -602,7 +602,7 @@ async fn local_backup_confinement_blocks_traversal_symlink_fifo_and_oracle_end_t
 
     // Verify all error details are identical across all failure modes.
     assert!(
-        observed_errors.windows(2).all(|pair| pair[0] == pair[1]),
+        observed_errors.array_windows().all(|[a, b]| a == b),
         "all local failure modes must emit identical error_detail: {observed_errors:?}"
     );
 

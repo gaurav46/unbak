@@ -785,7 +785,7 @@ async fn compressed_0x21_streaming_v2_shrinks_window_for_scratch_and_straddling_
     let mqda_marker = b"MQDA";
     let mqda_pos = backup
         .mtf
-        .windows(4)
+        .array_windows()
         .position(|w| w == mqda_marker)
         .expect("MQDA header");
     let pages_start = mqda_pos + 22 + 2;
