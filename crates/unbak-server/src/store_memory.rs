@@ -4800,6 +4800,48 @@ impl StoreInner {
         self.sync_policy_preset_index(policy_id);
     }
 
+    fn commit_draft_policy_version(
+        &mut self,
+        policy_id: Uuid,
+        author_id: Uuid,
+        definition: PolicyDefinition,
+        response_definition: PolicyDefinition,
+        definition_hash: String,
+        target_index: PolicyTargetIndex,
+    ) -> Result<PolicyVersion> {
+        let policy = self
+            .policies
+            .get_mut(&policy_id)
+            .ok_or(ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            })?;
+        let next_ver = policy
+            .latest_version
+            .checked_add(1)
+            .ok_or_else(|| ServerError::Internal("policy version overflow".to_owned()))?;
+        policy.latest_version = next_ver;
+        policy.latest_version_state = Some(PolicyVersionState::Draft);
+
+        let pv = PolicyVersion {
+            id: Uuid::new_v4(),
+            policy_id,
+            version: next_ver,
+            state: PolicyVersionState::Draft,
+            author_id,
+            author_display_name: None,
+            author_username: None,
+            definition,
+            definition_hash,
+            created_at: Timestamp::now(),
+            submitted_at: None,
+            finalized_at: None,
+        };
+        let enriched_pv = self.enrich_policy_version_with_definition(&pv, response_definition);
+        self.insert_policy_version_with_target_index(pv, target_index);
+        Ok(enriched_pv)
+    }
+
     fn remove_policy_version(&mut self, key: (Uuid, u32)) -> Option<PolicyVersion> {
         let prev = self.policy_versions.remove(&key)?;
         self.policy_version_key_by_id.remove(&prev.id);
@@ -9863,6 +9905,11 @@ fn mask_discovery_table_samples(
 const MAX_PRESET_PROPAGATE_PRECOMPUTE_RETRIES: usize = 3;
 const MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES: usize = 3;
 
+enum OptimisticCommitOutcome<T> {
+    Committed(T),
+    Retry,
+}
+
 type LowerEnvClassificationSnapshot = BTreeMap<
     Uuid,
     BTreeMap<String, BTreeMap<String, BTreeMap<String, Option<ClassificationLabel>>>>,
@@ -10033,11 +10080,6 @@ struct PreparedPolicyUpdate {
 struct PrecomputedPresetPropagation {
     skipped_results: Vec<PropagatePolicyDraftResult>,
     prepared_updates: Vec<PreparedPolicyUpdate>,
-}
-
-enum PresetPropagateCommitOutcome {
-    Committed(PropagateTransformPresetResponse),
-    Retry,
 }
 
 fn capture_preset_propagation_snapshot(
@@ -10984,6 +11026,84 @@ impl InMemoryStore {
         }
     }
 
+    #[cfg_attr(test, expect(clippy::too_many_arguments))]
+    async fn run_offloaded_optimistic_mutation<
+        Meta,
+        Input,
+        Precomputed,
+        T,
+        SnapshotFn,
+        PrecomputeFn,
+        CommitFn,
+        Hook,
+        HookFut,
+    >(
+        &self,
+        max_retries: usize,
+        task_label: &str,
+        #[cfg(test)] blocking_gate: &StdMutex<Option<AuditVerifyBlockingGate>>,
+        after_precompute_hook: Hook,
+        mut snapshot: SnapshotFn,
+        precompute: PrecomputeFn,
+        mut commit: CommitFn,
+    ) -> Result<T>
+    where
+        Input: Send + 'static,
+        Precomputed: Send + 'static,
+        SnapshotFn: FnMut(&StoreInner) -> Result<(Meta, Input)>,
+        PrecomputeFn: Fn(Input) -> Result<Precomputed> + Send + Clone + 'static,
+        CommitFn: FnMut(
+            &mut StoreInner,
+            Meta,
+            Precomputed,
+            bool,
+        ) -> Result<(OptimisticCommitOutcome<T>, Option<AuditEvent>)>,
+        Hook: FnOnce() -> HookFut,
+        HookFut: std::future::Future<Output = ()>,
+    {
+        let mut after_precompute_hook = Some(after_precompute_hook);
+        let mut attempt = 0usize;
+
+        loop {
+            let (meta, input) = {
+                let guard = self.read()?;
+                snapshot(&guard)?
+            };
+
+            #[cfg(test)]
+            let precompute_gate = blocking_gate.lock().ok().and_then(|slot| slot.clone());
+
+            let precompute_fn = precompute.clone();
+            let precomputed = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some((entered, release)) = precompute_gate {
+                    entered.wait();
+                    release.wait();
+                }
+
+                precompute_fn(input)
+            })
+            .await
+            .map_err(|err| ServerError::Internal(format!("{task_label} task failed: {err}")))??;
+
+            if let Some(hook) = after_precompute_hook.take() {
+                hook().await;
+            }
+
+            let can_retry = attempt < max_retries;
+            let outcome = self
+                .audited_write_optional(|guard| commit(guard, meta, precomputed, can_retry))
+                .await?;
+
+            match outcome {
+                OptimisticCommitOutcome::Committed(value) => return Ok(value),
+                OptimisticCommitOutcome::Retry => {
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
     async fn propagate_transform_preset_inner<F, Fut>(
         &self,
         actor: &AuthUser,
@@ -11011,122 +11131,83 @@ impl InMemoryStore {
 
         let include_overrides = req.include_overrides;
         let actor_id = actor.id();
-        let mut after_precompute_hook = Some(after_precompute_hook);
-        let mut attempt = 0usize;
 
-        loop {
-            // Phase 1: Under a brief read lock, resolve the preset, previous preset configs,
-            // target policy metadata, latest PolicyVersion definitions, and reviewed LowerEnv
-            // column classifications, capturing concurrency fingerprints for Phase 3 validation.
-            let snapshot = {
-                let guard = self.read()?;
-                capture_preset_propagation_snapshot(&guard, preset_id, &deduped_policy_ids)?
-            };
-
-            let preset_fingerprint = snapshot.preset_fingerprint.clone();
-            let target_fingerprints = snapshot.target_fingerprints.clone();
-            let lower_env_classifications = snapshot.lower_env_classifications.clone();
-            let preset_name = snapshot.preset.name.clone();
-
+        self.run_offloaded_optimistic_mutation(
+            MAX_PRESET_PROPAGATE_PRECOMPUTE_RETRIES,
+            "preset propagation precompute",
             #[cfg(test)]
-            let precompute_gate = self
-                .preset_propagate_blocking_gate
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
+            &self.preset_propagate_blocking_gate,
+            after_precompute_hook,
+            |guard| {
+                // Phase 1: Under a brief read lock, resolve the preset, previous preset configs,
+                // target policy metadata, latest PolicyVersion definitions, and reviewed LowerEnv
+                // column classifications, capturing concurrency fingerprints for Phase 3 validation.
+                let snapshot =
+                    capture_preset_propagation_snapshot(guard, preset_id, &deduped_policy_ids)?;
+                let meta = (
+                    snapshot.preset_fingerprint.clone(),
+                    snapshot.target_fingerprints.clone(),
+                    snapshot.lower_env_classifications.clone(),
+                    snapshot.preset.name.clone(),
+                );
+                Ok((meta, snapshot))
+            },
+            move |snapshot| precompute_preset_propagation(snapshot, actor_id, include_overrides),
+            |guard,
+             (preset_fingerprint, target_fingerprints, lower_env_classifications, preset_name),
+             ready,
+             can_retry| {
+                // Phase 3: Revalidate all captured fingerprints under a single write lock and
+                // commit all prebuilt PolicyVersions, PolicyTargetIndexes, and the single
+                // AuditEvent atomically. On concurrent mutation, release the write lock and retry
+                // Phases 1 & 2 off-lock up to `MAX_PRESET_PROPAGATE_PRECOMPUTE_RETRIES` times
+                // before falling back to locked recomputation so the request still finishes
+                // atomically.
+                let is_fresh = preset_propagation_snapshot_is_fresh(
+                    guard,
+                    &preset_fingerprint,
+                    &target_fingerprints,
+                    &lower_env_classifications,
+                );
 
-            // Phase 2: Release the read lock and run all CPU-heavy work (column/row-override
-            // rewriting, policy validation, SHA-256 JSON hashing, PolicyTargetIndex construction,
-            // and final PolicyVersion assembly) in `spawn_blocking`.
-            let precomputed = tokio::task::spawn_blocking(move || {
-                #[cfg(test)]
-                if let Some((entered, release)) = precompute_gate {
-                    entered.wait();
-                    release.wait();
-                }
-
-                precompute_preset_propagation(snapshot, actor_id, include_overrides)
-            })
-            .await
-            .map_err(|err| {
-                ServerError::Internal(format!("preset propagation precompute task failed: {err}"))
-            })??;
-
-            // Hook point used by unit tests to inject concurrent mutations during the unlocked
-            // window before Phase 3 revalidation.
-            if let Some(hook) = after_precompute_hook.take() {
-                hook().await;
-            }
-
-            // Phase 3: Revalidate all captured fingerprints under a single write lock and commit
-            // all prebuilt PolicyVersions, PolicyTargetIndexes, and the single AuditEvent
-            // atomically. On concurrent mutation, release the write lock and retry Phases 1 & 2
-            // off-lock up to `MAX_PRESET_PROPAGATE_PRECOMPUTE_RETRIES` times before falling back
-            // to locked recomputation so the request still finishes atomically.
-            let mut precomputed_slot = Some(precomputed);
-            let outcome = self
-                .audited_write_optional(|guard| {
-                    let is_fresh = preset_propagation_snapshot_is_fresh(
-                        guard,
-                        &preset_fingerprint,
-                        &target_fingerprints,
-                        &lower_env_classifications,
-                    );
-
-                    if !is_fresh {
-                        if attempt < MAX_PRESET_PROPAGATE_PRECOMPUTE_RETRIES {
-                            return Ok((PresetPropagateCommitOutcome::Retry, None));
-                        }
-                        let fresh_snapshot = capture_preset_propagation_snapshot(
-                            guard,
-                            preset_id,
-                            &deduped_policy_ids,
-                        )?;
-                        let fresh_preset_name = fresh_snapshot.preset.name.clone();
-                        let fresh_precomputed = precompute_preset_propagation(
-                            fresh_snapshot,
-                            actor_id,
-                            include_overrides,
-                        )?;
-                        let (response, audit_event) = commit_precomputed_preset_propagation(
-                            guard,
-                            actor,
-                            fresh_precomputed,
-                            preset_id,
-                            fresh_preset_name,
-                            include_overrides,
-                        );
-                        return Ok((
-                            PresetPropagateCommitOutcome::Committed(response),
-                            Some(audit_event),
-                        ));
+                if !is_fresh {
+                    if can_retry {
+                        return Ok((OptimisticCommitOutcome::Retry, None));
                     }
-
-                    let ready = precomputed_slot.take().ok_or_else(|| {
-                        ServerError::Internal("missing precomputed preset propagation".to_owned())
-                    })?;
+                    let fresh_snapshot =
+                        capture_preset_propagation_snapshot(guard, preset_id, &deduped_policy_ids)?;
+                    let fresh_preset_name = fresh_snapshot.preset.name.clone();
+                    let fresh_precomputed =
+                        precompute_preset_propagation(fresh_snapshot, actor_id, include_overrides)?;
                     let (response, audit_event) = commit_precomputed_preset_propagation(
                         guard,
                         actor,
-                        ready,
+                        fresh_precomputed,
                         preset_id,
-                        preset_name.clone(),
+                        fresh_preset_name,
                         include_overrides,
                     );
-                    Ok((
-                        PresetPropagateCommitOutcome::Committed(response),
+                    return Ok((
+                        OptimisticCommitOutcome::Committed(response),
                         Some(audit_event),
-                    ))
-                })
-                .await?;
-
-            match outcome {
-                PresetPropagateCommitOutcome::Committed(resp) => return Ok(resp),
-                PresetPropagateCommitOutcome::Retry => {
-                    attempt += 1;
+                    ));
                 }
-            }
-        }
+
+                let (response, audit_event) = commit_precomputed_preset_propagation(
+                    guard,
+                    actor,
+                    ready,
+                    preset_id,
+                    preset_name,
+                    include_overrides,
+                );
+                Ok((
+                    OptimisticCommitOutcome::Committed(response),
+                    Some(audit_event),
+                ))
+            },
+        )
+        .await
     }
 
     async fn create_policy_version_inner<F, Fut>(
@@ -11155,11 +11236,6 @@ impl InMemoryStore {
             target_index: PolicyTargetIndex,
         }
 
-        enum CreatePolicyVersionCommitOutcome {
-            Committed(Box<PolicyVersion>),
-            Retry,
-        }
-
         fn commit_create_policy_version(
             guard: &mut StoreInner,
             actor: &AuthUser,
@@ -11169,64 +11245,55 @@ impl InMemoryStore {
             definition_hash: String,
             target_index: PolicyTargetIndex,
         ) -> Result<(PolicyVersion, AuditEvent)> {
-            let policy = guard
-                .policies
-                .get_mut(&policy_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: policy_id.to_string(),
-                })?;
-            let next_ver = policy
-                .latest_version
-                .checked_add(1)
-                .ok_or_else(|| ServerError::Internal("policy version overflow".to_owned()))?;
-            policy.latest_version = next_ver;
-            policy.latest_version_state = Some(PolicyVersionState::Draft);
-
-            let pv = PolicyVersion {
-                id: Uuid::new_v4(),
+            let enriched_pv = guard.commit_draft_policy_version(
                 policy_id,
-                version: next_ver,
-                state: PolicyVersionState::Draft,
-                author_id: actor.id(),
-                author_display_name: None,
-                author_username: None,
+                actor.id(),
                 definition,
+                response_definition,
                 definition_hash,
-                created_at: Timestamp::now(),
-                submitted_at: None,
-                finalized_at: None,
-            };
-            let enriched_pv = guard.enrich_policy_version_with_definition(&pv, response_definition);
-            let pv_id = pv.id;
-            let pv_hash = pv.definition_hash.clone();
-            guard.insert_policy_version_with_target_index(pv, target_index);
+                target_index,
+            )?;
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "policy.version.draft".to_owned(),
                 resource_kind: "policy_version".to_owned(),
-                resource_id: pv_id.to_string(),
-                metadata: json!({"policy_id": policy_id, "version": next_ver, "definition_hash": pv_hash}),
+                resource_id: enriched_pv.id.to_string(),
+                metadata: json!({
+                    "policy_id": policy_id,
+                    "version": enriched_pv.version,
+                    "definition_hash": enriched_pv.definition_hash,
+                }),
                 ..Default::default()
             };
             Ok((enriched_pv, audit_event))
         }
 
-        let mut definition_slot = Some(req.definition);
-        let mut after_precompute_hook = Some(after_precompute_hook);
-        let mut attempt = 0usize;
+        let definition_slot = StdMutex::new(Some(req.definition));
 
-        loop {
-            let definition = definition_slot.take().ok_or_else(|| {
-                ServerError::Internal(
-                    "missing policy definition for create_policy_version".to_owned(),
-                )
-            })?;
+        self.run_offloaded_optimistic_mutation(
+            MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES,
+            "create_policy_version precompute",
+            #[cfg(test)]
+            &self.create_policy_version_blocking_gate,
+            after_precompute_hook,
+            |guard| {
+                let definition = definition_slot
+                    .lock()
+                    .map_err(|_| {
+                        ServerError::Internal(
+                            "create_policy_version definition slot poisoned".to_owned(),
+                        )
+                    })?
+                    .take()
+                    .ok_or_else(|| {
+                        ServerError::Internal(
+                            "missing policy definition for create_policy_version".to_owned(),
+                        )
+                    })?;
 
-            // Phase 1: Snapshot policy metadata and LowerEnv classifications under a short read lock.
-            let (fingerprint, lower_env_classifications) = {
-                let guard = self.read()?;
+                // Phase 1: Snapshot policy metadata and LowerEnv classifications under a short
+                // read lock.
                 let policy = guard
                     .policies
                     .get(&policy_id)
@@ -11247,160 +11314,125 @@ impl InMemoryStore {
                     latest_approved_version: policy.latest_approved_version,
                 };
                 let lower_env = capture_lower_env_classifications_for_definition(
-                    &guard,
+                    guard,
                     policy.connection_id,
                     policy.environment,
                     &definition,
                 );
-                (fp, lower_env)
-            };
-
-            let lower_env_for_blocking = lower_env_classifications.clone();
-            let connection_id = fingerprint.connection_id;
-            let environment = fingerprint.environment;
-
-            #[cfg(test)]
-            let precompute_gate = self
-                .create_policy_version_blocking_gate
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
-
-            // Phase 2: Run validation, SHA-256 JSON hashing, and PolicyTargetIndex construction off-lock.
-            let precomputed =
-                tokio::task::spawn_blocking(move || -> Result<PrecomputedCreatePolicyVersion> {
-                    #[cfg(test)]
-                    if let Some((entered, release)) = precompute_gate {
-                        entered.wait();
-                        release.wait();
-                    }
-
-                    validate_policy_definition_with_lookup(
-                        environment,
-                        &definition,
-                        |schema, table, column| {
-                            lookup_lower_env_classification(
-                                &lower_env_for_blocking,
-                                connection_id,
-                                schema,
-                                table,
-                                column,
-                            )
-                        },
-                    )?;
-                    let definition_hash = hash_policy_definition(&definition)?;
-                    let target_index = PolicyTargetIndex::from_definition(&definition);
-                    let response_definition = definition.clone();
-                    Ok(PrecomputedCreatePolicyVersion {
+                let lower_env_for_blocking = lower_env.clone();
+                let connection_id = fp.connection_id;
+                let environment = fp.environment;
+                Ok((
+                    (fp, lower_env),
+                    (
                         definition,
-                        response_definition,
-                        definition_hash,
-                        target_index,
-                    })
+                        connection_id,
+                        environment,
+                        lower_env_for_blocking,
+                    ),
+                ))
+            },
+            |(definition, connection_id, environment, lower_env_for_blocking)| {
+                // Phase 2: Run validation, SHA-256 JSON hashing, and PolicyTargetIndex
+                // construction off-lock.
+                validate_policy_definition_with_lookup(
+                    environment,
+                    &definition,
+                    |schema, table, column| {
+                        lookup_lower_env_classification(
+                            &lower_env_for_blocking,
+                            connection_id,
+                            schema,
+                            table,
+                            column,
+                        )
+                    },
+                )?;
+                let definition_hash = hash_policy_definition(&definition)?;
+                let target_index = PolicyTargetIndex::from_definition(&definition);
+                let response_definition = definition.clone();
+                Ok(PrecomputedCreatePolicyVersion {
+                    definition,
+                    response_definition,
+                    definition_hash,
+                    target_index,
                 })
-                .await
-                .map_err(|err| {
-                    ServerError::Internal(format!(
-                        "create_policy_version precompute task failed: {err}"
-                    ))
-                })??;
-
-            if let Some(hook) = after_precompute_hook.take() {
-                hook().await;
-            }
-
-            // Phase 3: Revalidate fingerprints under the write lock and commit atomically.
-            let mut precomputed_slot = Some(precomputed);
-            let outcome = self
-                .audited_write_optional(|guard| {
-                    let is_fresh = guard.policies.get(&policy_id).is_some_and(|policy| {
+            },
+            |guard, (fingerprint, lower_env_classifications), ready, can_retry| {
+                // Phase 3: Revalidate fingerprints under the write lock and commit atomically.
+                let is_fresh =
+                    guard.policies.get(&policy_id).is_some_and(|policy| {
                         policy.archived_at.is_none()
                             && policy.connection_id == fingerprint.connection_id
                             && policy.environment == fingerprint.environment
                             && policy.latest_version == fingerprint.latest_version
                             && policy.latest_approved_version == fingerprint.latest_approved_version
-                    }) && lower_env_classifications_are_fresh(
-                        guard,
-                        &lower_env_classifications,
-                    );
+                    }) && lower_env_classifications_are_fresh(guard, &lower_env_classifications);
 
-                    if !is_fresh {
-                        if attempt < MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES {
-                            return Ok((CreatePolicyVersionCommitOutcome::Retry, None));
-                        }
-                        let ready = precomputed_slot.take().ok_or_else(|| {
+                if !is_fresh {
+                    if can_retry {
+                        *definition_slot.lock().map_err(|_| {
                             ServerError::Internal(
-                                "missing precomputed create_policy_version".to_owned(),
+                                "create_policy_version definition slot poisoned".to_owned(),
                             )
-                        })?;
-                        let (fresh_connection_id, fresh_environment) =
-                            {
-                                let policy = guard.policies.get(&policy_id).ok_or(
-                                    ServerError::NotFound {
-                                        resource: "policy",
-                                        id: policy_id.to_string(),
-                                    },
-                                )?;
-                                if policy.archived_at.is_some() {
-                                    return Err(ServerError::Conflict(format!(
-                                        "archived policy `{}` cannot be modified",
-                                        policy.name
-                                    )));
-                                }
-                                (policy.connection_id, policy.environment)
-                            };
-                        guard.validate_policy_definition(
-                            fresh_connection_id,
-                            fresh_environment,
-                            &ready.definition,
-                        )?;
-                        let fresh_hash = hash_policy_definition(&ready.definition)?;
-                        let fresh_target_index =
-                            PolicyTargetIndex::from_definition(&ready.definition);
-                        let (enriched_pv, audit_event) = commit_create_policy_version(
-                            guard,
-                            actor,
-                            policy_id,
-                            ready.definition,
-                            ready.response_definition,
-                            fresh_hash,
-                            fresh_target_index,
-                        )?;
-                        return Ok((
-                            CreatePolicyVersionCommitOutcome::Committed(Box::new(enriched_pv)),
-                            Some(audit_event),
-                        ));
+                        })? = Some(ready.definition);
+                        return Ok((OptimisticCommitOutcome::Retry, None));
                     }
-
-                    let ready = precomputed_slot.take().ok_or_else(|| {
-                        ServerError::Internal(
-                            "missing precomputed create_policy_version".to_owned(),
-                        )
-                    })?;
+                    let (fresh_connection_id, fresh_environment) = {
+                        let policy =
+                            guard
+                                .policies
+                                .get(&policy_id)
+                                .ok_or(ServerError::NotFound {
+                                    resource: "policy",
+                                    id: policy_id.to_string(),
+                                })?;
+                        if policy.archived_at.is_some() {
+                            return Err(ServerError::Conflict(format!(
+                                "archived policy `{}` cannot be modified",
+                                policy.name
+                            )));
+                        }
+                        (policy.connection_id, policy.environment)
+                    };
+                    guard.validate_policy_definition(
+                        fresh_connection_id,
+                        fresh_environment,
+                        &ready.definition,
+                    )?;
+                    let fresh_hash = hash_policy_definition(&ready.definition)?;
+                    let fresh_target_index = PolicyTargetIndex::from_definition(&ready.definition);
                     let (enriched_pv, audit_event) = commit_create_policy_version(
                         guard,
                         actor,
                         policy_id,
                         ready.definition,
                         ready.response_definition,
-                        ready.definition_hash,
-                        ready.target_index,
+                        fresh_hash,
+                        fresh_target_index,
                     )?;
-                    Ok((
-                        CreatePolicyVersionCommitOutcome::Committed(Box::new(enriched_pv)),
+                    return Ok((
+                        OptimisticCommitOutcome::Committed(enriched_pv),
                         Some(audit_event),
-                    ))
-                })
-                .await?;
-
-            match outcome {
-                CreatePolicyVersionCommitOutcome::Committed(pv) => return Ok(*pv),
-                CreatePolicyVersionCommitOutcome::Retry => {
-                    definition_slot = precomputed_slot.map(|p| p.definition);
-                    attempt += 1;
+                    ));
                 }
-            }
-        }
+
+                let (enriched_pv, audit_event) = commit_create_policy_version(
+                    guard,
+                    actor,
+                    policy_id,
+                    ready.definition,
+                    ready.response_definition,
+                    ready.definition_hash,
+                    ready.target_index,
+                )?;
+                Ok((
+                    OptimisticCommitOutcome::Committed(enriched_pv),
+                    Some(audit_event),
+                ))
+            },
+        )
+        .await
     }
 
     async fn apply_schema_changes_to_draft_inner<F, Fut>(
@@ -11462,11 +11494,6 @@ impl InMemoryStore {
             response_definition: PolicyDefinition,
             definition_hash: String,
             target_index: PolicyTargetIndex,
-        }
-
-        enum ApplySchemaChangesCommitOutcome {
-            Committed(Box<ApplySchemaChangesToDraftResponse>),
-            Retry,
         }
 
         fn capture_apply_schema_changes_snapshot(
@@ -12137,52 +12164,27 @@ impl InMemoryStore {
             deduped_ids: Vec<Uuid>,
             ready: PrecomputedApplySchemaChanges,
         ) -> Result<(ApplySchemaChangesToDraftResponse, AuditEvent)> {
-            let policy = guard
-                .policies
-                .get_mut(&policy_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: policy_id.to_string(),
-                })?;
-            let next_ver = policy
-                .latest_version
-                .checked_add(1)
-                .ok_or_else(|| ServerError::Internal("policy version overflow".to_owned()))?;
-            policy.latest_version = next_ver;
-            policy.latest_version_state = Some(PolicyVersionState::Draft);
-
-            let pv = PolicyVersion {
-                id: Uuid::new_v4(),
+            let enriched_pv = guard.commit_draft_policy_version(
                 policy_id,
-                version: next_ver,
-                state: PolicyVersionState::Draft,
-                author_id: actor.id(),
-                author_display_name: None,
-                author_username: None,
-                definition: ready.definition,
-                definition_hash: ready.definition_hash,
-                created_at: Timestamp::now(),
-                submitted_at: None,
-                finalized_at: None,
-            };
-            let enriched_pv =
-                guard.enrich_policy_version_with_definition(&pv, ready.response_definition);
-            let pv_id = pv.id;
-            let pv_hash = pv.definition_hash.clone();
-            guard.insert_policy_version_with_target_index(pv, ready.target_index);
+                actor.id(),
+                ready.definition,
+                ready.response_definition,
+                ready.definition_hash,
+                ready.target_index,
+            )?;
 
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "schema_change.apply_to_draft".to_owned(),
                 resource_kind: "policy_version".to_owned(),
-                resource_id: pv_id.to_string(),
+                resource_id: enriched_pv.id.to_string(),
                 metadata: json!({
                     "policy_id": policy_id,
                     "policy_name": ready.policy_name,
-                    "version": next_ver,
+                    "version": enriched_pv.version,
                     "base_version": ready.base_ver,
-                    "definition_hash": pv_hash,
+                    "definition_hash": enriched_pv.definition_hash,
                     "schema_change_ids": deduped_ids,
                 }),
                 ..Default::default()
@@ -12226,109 +12228,71 @@ impl InMemoryStore {
         let overrides_by_col = Arc::new(overrides_by_col);
 
         let policy_id = req.policy_id;
-        let mut after_precompute_hook = Some(after_precompute_hook);
-        let mut attempt = 0usize;
 
-        loop {
-            // Phase 1: Snapshot policy, base version, schema changes, needed catalog tables,
-            // drift labels, and LowerEnv classifications under a short read lock.
-            let snapshot = {
-                let guard = self.read()?;
-                capture_apply_schema_changes_snapshot(&guard, policy_id, &deduped_ids)?
-            };
-
-            let fingerprint = snapshot.fingerprint.clone();
-            let drift_column_labels = snapshot.drift_column_labels.clone();
-            let lower_env_classifications = snapshot.lower_env_classifications.clone();
-            let overrides_for_blocking = Arc::clone(&overrides_by_col);
-
+        self.run_offloaded_optimistic_mutation(
+            MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES,
+            "apply_schema_changes_to_draft precompute",
             #[cfg(test)]
-            let precompute_gate = self
-                .apply_schema_changes_blocking_gate
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
-
-            // Phase 2: Run drift merging, validation, hashing, and PolicyTargetIndex construction
-            // off-lock in `spawn_blocking`.
-            let precomputed = tokio::task::spawn_blocking(move || {
-                #[cfg(test)]
-                if let Some((entered, release)) = precompute_gate {
-                    entered.wait();
-                    release.wait();
-                }
-
+            &self.apply_schema_changes_blocking_gate,
+            after_precompute_hook,
+            |guard| {
+                // Phase 1: Snapshot policy, base version, schema changes, needed catalog tables,
+                // drift labels, and LowerEnv classifications under a short read lock.
+                let snapshot =
+                    capture_apply_schema_changes_snapshot(guard, policy_id, &deduped_ids)?;
+                let meta = (
+                    snapshot.fingerprint.clone(),
+                    snapshot.drift_column_labels.clone(),
+                    snapshot.lower_env_classifications.clone(),
+                );
+                Ok((meta, (snapshot, Arc::clone(&overrides_by_col))))
+            },
+            |(snapshot, overrides_for_blocking)| {
+                // Phase 2: Run drift merging, validation, hashing, and PolicyTargetIndex
+                // construction off-lock in `spawn_blocking`.
                 precompute_apply_schema_changes(snapshot, &overrides_for_blocking)
-            })
-            .await
-            .map_err(|err| {
-                ServerError::Internal(format!(
-                    "apply_schema_changes_to_draft precompute task failed: {err}"
-                ))
-            })??;
+            },
+            |guard,
+             (fingerprint, drift_column_labels, lower_env_classifications),
+             ready,
+             can_retry| {
+                // Phase 3: Revalidate all fingerprints under the write lock and commit atomically.
+                let is_fresh = apply_schema_changes_snapshot_is_fresh(
+                    guard,
+                    &fingerprint,
+                    &drift_column_labels,
+                    &lower_env_classifications,
+                );
 
-            if let Some(hook) = after_precompute_hook.take() {
-                hook().await;
-            }
-
-            // Phase 3: Revalidate all fingerprints under the write lock and commit atomically.
-            let mut precomputed_slot = Some(precomputed);
-            let outcome = self
-                .audited_write_optional(|guard| {
-                    let is_fresh = apply_schema_changes_snapshot_is_fresh(
-                        guard,
-                        &fingerprint,
-                        &drift_column_labels,
-                        &lower_env_classifications,
-                    );
-
-                    if !is_fresh {
-                        if attempt < MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES {
-                            return Ok((ApplySchemaChangesCommitOutcome::Retry, None));
-                        }
-                        let fresh_snapshot =
-                            capture_apply_schema_changes_snapshot(guard, policy_id, &deduped_ids)?;
-                        let fresh_ready =
-                            precompute_apply_schema_changes(fresh_snapshot, &overrides_by_col)?;
-                        let (resp, audit_event) = commit_apply_schema_changes(
-                            guard,
-                            actor,
-                            policy_id,
-                            deduped_ids.clone(),
-                            fresh_ready,
-                        )?;
-                        return Ok((
-                            ApplySchemaChangesCommitOutcome::Committed(Box::new(resp)),
-                            Some(audit_event),
-                        ));
+                if !is_fresh {
+                    if can_retry {
+                        return Ok((OptimisticCommitOutcome::Retry, None));
                     }
-
-                    let ready = precomputed_slot.take().ok_or_else(|| {
-                        ServerError::Internal(
-                            "missing precomputed apply_schema_changes_to_draft".to_owned(),
-                        )
-                    })?;
+                    let fresh_snapshot =
+                        capture_apply_schema_changes_snapshot(guard, policy_id, &deduped_ids)?;
+                    let fresh_ready =
+                        precompute_apply_schema_changes(fresh_snapshot, &overrides_by_col)?;
                     let (resp, audit_event) = commit_apply_schema_changes(
                         guard,
                         actor,
                         policy_id,
                         deduped_ids.clone(),
-                        ready,
+                        fresh_ready,
                     )?;
-                    Ok((
-                        ApplySchemaChangesCommitOutcome::Committed(Box::new(resp)),
-                        Some(audit_event),
-                    ))
-                })
-                .await?;
-
-            match outcome {
-                ApplySchemaChangesCommitOutcome::Committed(resp) => return Ok(*resp),
-                ApplySchemaChangesCommitOutcome::Retry => {
-                    attempt += 1;
+                    return Ok((OptimisticCommitOutcome::Committed(resp), Some(audit_event)));
                 }
-            }
-        }
+
+                let (resp, audit_event) = commit_apply_schema_changes(
+                    guard,
+                    actor,
+                    policy_id,
+                    deduped_ids.clone(),
+                    ready,
+                )?;
+                Ok((OptimisticCommitOutcome::Committed(resp), Some(audit_event)))
+            },
+        )
+        .await
     }
 
     async fn clone_policy_inner<F, Fut>(
@@ -12380,11 +12344,6 @@ impl InMemoryStore {
             target_mode: TargetMode,
             target_description: String,
             copied_source: Option<(u32, PolicyDefinition, String, PolicyTargetIndex)>,
-        }
-
-        enum ClonePolicyCommitOutcome {
-            Committed(Policy),
-            Retry,
         }
 
         fn capture_clone_policy_snapshot(
@@ -12629,104 +12588,70 @@ impl InMemoryStore {
             (cloned, audit_event)
         }
 
-        let mut after_precompute_hook = Some(after_precompute_hook);
-        let mut attempt = 0usize;
-
-        loop {
-            // Phase 1: Snapshot source policy, target sink check, source PolicyVersion, and
-            // LowerEnv classifications under a short read lock.
-            let snapshot = {
-                let guard = self.read()?;
-                capture_clone_policy_snapshot(&guard, source_policy_id, &req)?
-            };
-
-            let fingerprint = snapshot.fingerprint.clone();
-            let lower_env_classifications = snapshot.lower_env_classifications.clone();
-
+        self.run_offloaded_optimistic_mutation(
+            MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES,
+            "clone_policy precompute",
             #[cfg(test)]
-            let precompute_gate = self
-                .clone_policy_blocking_gate
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
-
+            &self.clone_policy_blocking_gate,
+            after_precompute_hook,
+            |guard| {
+                // Phase 1: Snapshot source policy, target sink check, source PolicyVersion, and
+                // LowerEnv classifications under a short read lock.
+                let snapshot = capture_clone_policy_snapshot(guard, source_policy_id, &req)?;
+                let meta = (
+                    snapshot.fingerprint.clone(),
+                    snapshot.lower_env_classifications.clone(),
+                );
+                Ok((meta, snapshot))
+            },
             // Phase 2: Run validation, SHA-256 JSON hashing, and PolicyTargetIndex construction
             // off-lock in `spawn_blocking`.
-            let precomputed = tokio::task::spawn_blocking(move || {
-                #[cfg(test)]
-                if let Some((entered, release)) = precompute_gate {
-                    entered.wait();
-                    release.wait();
+            precompute_clone_policy,
+            |guard, (fingerprint, lower_env_classifications), ready, can_retry| {
+                // Phase 3: Re-check name uniqueness, sink existence, and captured fingerprints
+                // under the write lock and commit atomically.
+                if guard
+                    .policies
+                    .values()
+                    .any(|p| p.archived_at.is_none() && p.name == req.name)
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "policy `{}` already exists",
+                        req.name
+                    )));
                 }
 
-                precompute_clone_policy(snapshot)
-            })
-            .await
-            .map_err(|err| {
-                ServerError::Internal(format!("clone_policy precompute task failed: {err}"))
-            })??;
+                let is_fresh = clone_policy_snapshot_is_fresh(
+                    guard,
+                    source_policy_id,
+                    &fingerprint,
+                    &lower_env_classifications,
+                );
 
-            if let Some(hook) = after_precompute_hook.take() {
-                hook().await;
-            }
-
-            // Phase 3: Re-check name uniqueness, sink existence, and captured fingerprints under
-            // the write lock and commit atomically.
-            let mut precomputed_slot = Some(precomputed);
-            let outcome = self
-                .audited_write_optional(|guard| {
-                    if guard
-                        .policies
-                        .values()
-                        .any(|p| p.archived_at.is_none() && p.name == req.name)
-                    {
-                        return Err(ServerError::Conflict(format!(
-                            "policy `{}` already exists",
-                            req.name
-                        )));
+                if !is_fresh {
+                    if can_retry {
+                        return Ok((OptimisticCommitOutcome::Retry, None));
                     }
-
-                    let is_fresh = clone_policy_snapshot_is_fresh(
-                        guard,
-                        source_policy_id,
-                        &fingerprint,
-                        &lower_env_classifications,
-                    );
-
-                    if !is_fresh {
-                        if attempt < MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES {
-                            return Ok((ClonePolicyCommitOutcome::Retry, None));
-                        }
-                        let fresh_snapshot =
-                            capture_clone_policy_snapshot(guard, source_policy_id, &req)?;
-                        let fresh_ready = precompute_clone_policy(fresh_snapshot)?;
-                        let (cloned, audit_event) =
-                            commit_clone_policy(guard, actor, source_policy_id, &req, fresh_ready);
-                        return Ok((
-                            ClonePolicyCommitOutcome::Committed(cloned),
-                            Some(audit_event),
-                        ));
-                    }
-
-                    let ready = precomputed_slot.take().ok_or_else(|| {
-                        ServerError::Internal("missing precomputed clone_policy".to_owned())
-                    })?;
+                    let fresh_snapshot =
+                        capture_clone_policy_snapshot(guard, source_policy_id, &req)?;
+                    let fresh_ready = precompute_clone_policy(fresh_snapshot)?;
                     let (cloned, audit_event) =
-                        commit_clone_policy(guard, actor, source_policy_id, &req, ready);
-                    Ok((
-                        ClonePolicyCommitOutcome::Committed(cloned),
+                        commit_clone_policy(guard, actor, source_policy_id, &req, fresh_ready);
+                    return Ok((
+                        OptimisticCommitOutcome::Committed(cloned),
                         Some(audit_event),
-                    ))
-                })
-                .await?;
-
-            match outcome {
-                ClonePolicyCommitOutcome::Committed(cloned) => return Ok(cloned),
-                ClonePolicyCommitOutcome::Retry => {
-                    attempt += 1;
+                    ));
                 }
-            }
-        }
+
+                let (cloned, audit_event) =
+                    commit_clone_policy(guard, actor, source_policy_id, &req, ready);
+                Ok((
+                    OptimisticCommitOutcome::Committed(cloned),
+                    Some(audit_event),
+                ))
+            },
+        )
+        .await
     }
 
     async fn approve_policy_version_inner<F, Fut>(
@@ -12750,11 +12675,6 @@ impl InMemoryStore {
             pv_id: Uuid,
             pv_author_id: Uuid,
             pv_definition_hash: String,
-        }
-
-        enum ApprovePolicyVersionCommitOutcome {
-            Committed(Box<PolicyDecisionResponse>),
-            Retry,
         }
 
         struct ApproveCommitInput {
@@ -12912,14 +12832,16 @@ impl InMemoryStore {
         }
 
         let actor_id = actor.id();
-        let mut after_precompute_hook = Some(after_precompute_hook);
-        let mut attempt = 0usize;
 
-        loop {
-            // Phase 1: Snapshot policy, target PolicyVersion, and LowerEnv classifications under a
-            // short read lock, enforcing four-eyes and InReview state checks.
-            let (fingerprint, definition, lower_env_classifications) = {
-                let guard = self.read()?;
+        self.run_offloaded_optimistic_mutation(
+            MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES,
+            "approve_policy_version validation",
+            #[cfg(test)]
+            &self.approve_policy_version_blocking_gate,
+            after_precompute_hook,
+            |guard| {
+                // Phase 1: Snapshot policy, target PolicyVersion, and LowerEnv classifications
+                // under a short read lock, enforcing four-eyes and InReview state checks.
                 let policy = guard
                     .policies
                     .get(&policy_id)
@@ -12956,171 +12878,139 @@ impl InMemoryStore {
                     pv_definition_hash: pv.definition_hash.clone(),
                 };
                 let lower_env = capture_lower_env_classifications_for_definition(
-                    &guard,
+                    guard,
                     policy.connection_id,
                     policy.environment,
                     &pv.definition,
                 );
-                (fp, pv.definition.clone(), lower_env)
-            };
-
-            let lower_env_for_blocking = lower_env_classifications.clone();
-            let connection_id = fingerprint.connection_id;
-            let environment = fingerprint.environment;
-
-            #[cfg(test)]
-            let precompute_gate = self
-                .approve_policy_version_blocking_gate
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
-
-            // Phase 2: Re-validate governance rules off-lock in `spawn_blocking`.
-            let validated_definition =
-                tokio::task::spawn_blocking(move || -> Result<PolicyDefinition> {
-                    #[cfg(test)]
-                    if let Some((entered, release)) = precompute_gate {
-                        entered.wait();
-                        release.wait();
-                    }
-
-                    validate_policy_definition_with_lookup(
+                let lower_env_for_blocking = lower_env.clone();
+                let connection_id = fp.connection_id;
+                let environment = fp.environment;
+                Ok((
+                    (fp, lower_env),
+                    (
+                        pv.definition.clone(),
+                        connection_id,
                         environment,
-                        &definition,
-                        |schema, table, column| {
-                            lookup_lower_env_classification(
-                                &lower_env_for_blocking,
-                                connection_id,
-                                schema,
-                                table,
-                                column,
-                            )
-                        },
-                    )?;
-                    Ok(definition)
-                })
-                .await
-                .map_err(|err| {
-                    ServerError::Internal(format!(
-                        "approve_policy_version validation task failed: {err}"
-                    ))
-                })??;
+                        lower_env_for_blocking,
+                    ),
+                ))
+            },
+            |(definition, connection_id, environment, lower_env_for_blocking)| {
+                // Phase 2: Re-validate governance rules off-lock in `spawn_blocking`.
+                validate_policy_definition_with_lookup(
+                    environment,
+                    &definition,
+                    |schema, table, column| {
+                        lookup_lower_env_classification(
+                            &lower_env_for_blocking,
+                            connection_id,
+                            schema,
+                            table,
+                            column,
+                        )
+                    },
+                )?;
+                Ok(definition)
+            },
+            |guard, (fingerprint, lower_env_classifications), response_definition, can_retry| {
+                // Phase 3: Revalidate fingerprints under the write lock and commit atomically.
+                let is_fresh = guard.policies.get(&policy_id).is_some_and(|policy| {
+                    policy.archived_at.is_none()
+                        && policy.connection_id == fingerprint.connection_id
+                        && policy.environment == fingerprint.environment
+                        && policy.latest_version == fingerprint.latest_version
+                        && policy.latest_approved_version == fingerprint.latest_approved_version
+                }) && guard
+                    .policy_versions
+                    .get(&(policy_id, version))
+                    .is_some_and(|pv| {
+                        pv.id == fingerprint.pv_id
+                            && pv.state == PolicyVersionState::InReview
+                            && pv.author_id == fingerprint.pv_author_id
+                            && pv.definition_hash == fingerprint.pv_definition_hash
+                    })
+                    && lower_env_classifications_are_fresh(guard, &lower_env_classifications);
 
-            if let Some(hook) = after_precompute_hook.take() {
-                hook().await;
-            }
-
-            // Phase 3: Revalidate fingerprints under the write lock and commit atomically.
-            let mut validated_definition_slot = Some(validated_definition);
-            let outcome = self
-                .audited_write_optional(|guard| {
-                    let is_fresh = guard.policies.get(&policy_id).is_some_and(|policy| {
-                        policy.archived_at.is_none()
-                            && policy.connection_id == fingerprint.connection_id
-                            && policy.environment == fingerprint.environment
-                            && policy.latest_version == fingerprint.latest_version
-                            && policy.latest_approved_version
-                                == fingerprint.latest_approved_version
-                    }) && guard
-                        .policy_versions
-                        .get(&(policy_id, version))
-                        .is_some_and(|pv| {
-                            pv.id == fingerprint.pv_id
-                                && pv.state == PolicyVersionState::InReview
-                                && pv.author_id == fingerprint.pv_author_id
-                                && pv.definition_hash == fingerprint.pv_definition_hash
-                        })
-                        && lower_env_classifications_are_fresh(guard, &lower_env_classifications);
-
-                    if !is_fresh {
-                        if attempt < MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES {
-                            return Ok((ApprovePolicyVersionCommitOutcome::Retry, None));
-                        }
-                        let (fresh_connection_id, fresh_environment) = {
-                            let policy =
-                                guard.policies.get(&policy_id).ok_or(ServerError::NotFound {
+                if !is_fresh {
+                    if can_retry {
+                        return Ok((OptimisticCommitOutcome::Retry, None));
+                    }
+                    let (fresh_connection_id, fresh_environment) = {
+                        let policy =
+                            guard
+                                .policies
+                                .get(&policy_id)
+                                .ok_or(ServerError::NotFound {
                                     resource: "policy",
                                     id: policy_id.to_string(),
                                 })?;
-                            if policy.archived_at.is_some() {
-                                return Err(ServerError::Conflict(format!(
-                                    "archived policy `{}` cannot be modified",
-                                    policy.name
-                                )));
-                            }
-                            (policy.connection_id, policy.environment)
-                        };
-                        let (fresh_author_id, fresh_definition) = {
-                            let pv = guard.policy_versions.get(&(policy_id, version)).ok_or(
-                                ServerError::NotFound {
-                                    resource: "policy_version",
-                                    id: format!("{policy_id}:v{version}"),
-                                },
-                            )?;
-                            enforce_four_eyes(pv.author_id, actor_id)?;
-                            if pv.state != PolicyVersionState::InReview {
-                                return Err(ServerError::Conflict(format!(
-                                    "policy version v{version} must be in_review before approval (current: {:?})",
-                                    pv.state
-                                )));
-                            }
-                            guard.validate_policy_definition(
-                                fresh_connection_id,
-                                fresh_environment,
-                                &pv.definition,
-                            )?;
-                            (pv.author_id, pv.definition.clone())
-                        };
-                        let (resp, audit_event) = commit_approve_policy_version(
-                            guard,
-                            actor,
-                            ApproveCommitInput {
-                                policy_id,
-                                version,
-                                connection_id: fresh_connection_id,
-                                author_id: fresh_author_id,
-                                comment: req.comment.clone(),
-                                response_definition: fresh_definition,
+                        if policy.archived_at.is_some() {
+                            return Err(ServerError::Conflict(format!(
+                                "archived policy `{}` cannot be modified",
+                                policy.name
+                            )));
+                        }
+                        (policy.connection_id, policy.environment)
+                    };
+                    let (fresh_author_id, fresh_definition) = {
+                        let pv = guard.policy_versions.get(&(policy_id, version)).ok_or(
+                            ServerError::NotFound {
+                                resource: "policy_version",
+                                id: format!("{policy_id}:v{version}"),
                             },
                         )?;
-                        return Ok((
-                            ApprovePolicyVersionCommitOutcome::Committed(Box::new(resp)),
-                            Some(audit_event),
-                        ));
-                    }
-
-                    let response_definition =
-                        validated_definition_slot.take().ok_or_else(|| {
-                            ServerError::Internal(
-                                "missing validated approve_policy_version definition".to_owned(),
-                            )
-                        })?;
+                        enforce_four_eyes(pv.author_id, actor_id)?;
+                        if pv.state != PolicyVersionState::InReview {
+                            return Err(ServerError::Conflict(format!(
+                                "policy version v{version} must be in_review before approval (current: {:?})",
+                                pv.state
+                            )));
+                        }
+                        guard.validate_policy_definition(
+                            fresh_connection_id,
+                            fresh_environment,
+                            &pv.definition,
+                        )?;
+                        (pv.author_id, pv.definition.clone())
+                    };
                     let (resp, audit_event) = commit_approve_policy_version(
                         guard,
                         actor,
                         ApproveCommitInput {
                             policy_id,
                             version,
-                            connection_id: fingerprint.connection_id,
-                            author_id: fingerprint.pv_author_id,
+                            connection_id: fresh_connection_id,
+                            author_id: fresh_author_id,
                             comment: req.comment.clone(),
-                            response_definition,
+                            response_definition: fresh_definition,
                         },
                     )?;
-                    Ok((
-                        ApprovePolicyVersionCommitOutcome::Committed(Box::new(resp)),
+                    return Ok((
+                        OptimisticCommitOutcome::Committed(resp),
                         Some(audit_event),
-                    ))
-                })
-                .await?;
-
-            match outcome {
-                ApprovePolicyVersionCommitOutcome::Committed(resp) => return Ok(*resp),
-                ApprovePolicyVersionCommitOutcome::Retry => {
-                    attempt += 1;
+                    ));
                 }
-            }
-        }
+
+                let (resp, audit_event) = commit_approve_policy_version(
+                    guard,
+                    actor,
+                    ApproveCommitInput {
+                        policy_id,
+                        version,
+                        connection_id: fingerprint.connection_id,
+                        author_id: fingerprint.pv_author_id,
+                        comment: req.comment.clone(),
+                        response_definition,
+                    },
+                )?;
+                Ok((
+                    OptimisticCommitOutcome::Committed(resp),
+                    Some(audit_event),
+                ))
+            },
+        )
+        .await
     }
 
     fn list_secrets_matching(
