@@ -2216,4 +2216,77 @@ describe('ApprovalsScreen', () => {
       }
     }
   });
+
+  it('keeps ApprovalCard Focus toggle visible text and aria-label stable across pressed states and preserves banner Clear focus', async () => {
+    const user = userEvent.setup();
+    try {
+      const { unmount } = renderAppAs('morgan.approver', 'approvals');
+
+      const card = await screen.findByRole('article', {
+        name: /approval review for Lower-Env Clinical De-ID version 3/i,
+      });
+
+      const focusBtn = within(card).getByRole('button', {
+        name: 'Focus Lower-Env Clinical De-ID v3',
+      });
+      expect(focusBtn).toHaveTextContent(/^Focus$/);
+      expect(focusBtn).toHaveAttribute('aria-pressed', 'false');
+      expect(focusBtn).toHaveAccessibleName('Focus Lower-Env Clinical De-ID v3');
+      expect(focusBtn.getAttribute('aria-label')).toContain(focusBtn.textContent?.trim() ?? '');
+      expect(screen.queryByTestId('approvals-focus-banner')).not.toBeInTheDocument();
+
+      // Activate focus on the card -> aria-pressed becomes true while visible text and accessible name stay stable.
+      await user.click(focusBtn);
+      expect(focusBtn).toHaveTextContent(/^Focus$/);
+      expect(focusBtn).toHaveAttribute('aria-pressed', 'true');
+      expect(focusBtn).toHaveAccessibleName('Focus Lower-Env Clinical De-ID v3');
+      expect(focusBtn.getAttribute('aria-label')).toContain(focusBtn.textContent?.trim() ?? '');
+      expect(card).toHaveAttribute('data-highlighted', 'true');
+
+      const focusedSearch = window.location.search;
+      expect(new URLSearchParams(focusedSearch).get('policyId')).toBe(POLICY_CLINICAL);
+
+      // Top focus banner still renders "Clear focus" without aria-pressed.
+      const banner = screen.getByTestId('approvals-focus-banner');
+      const bannerClearBtn = within(banner).getByRole('button', { name: 'Clear focus' });
+      expect(bannerClearBtn).not.toHaveAttribute('aria-pressed');
+
+      // Re-clicking the active card toggle clears focus.
+      await user.click(focusBtn);
+      expect(focusBtn).toHaveTextContent(/^Focus$/);
+      expect(focusBtn).toHaveAttribute('aria-pressed', 'false');
+      expect(focusBtn).toHaveAccessibleName('Focus Lower-Env Clinical De-ID v3');
+      expect(card).not.toHaveAttribute('data-highlighted');
+      expect(screen.queryByTestId('approvals-focus-banner')).not.toBeInTheDocument();
+
+      // Re-activate focus and verify clicking the banner "Clear focus" button clears selection.
+      await user.click(focusBtn);
+      expect(focusBtn).toHaveAttribute('aria-pressed', 'true');
+      await user.click(
+        within(screen.getByTestId('approvals-focus-banner')).getByRole('button', {
+          name: 'Clear focus',
+        }),
+      );
+      expect(screen.queryByTestId('approvals-focus-banner')).not.toBeInTheDocument();
+      expect(focusBtn).toHaveAttribute('aria-pressed', 'false');
+      expect(card).not.toHaveAttribute('data-highlighted');
+      unmount();
+
+      // Deep-linked URL initially loads highlighted with stable "Focus" label and aria-pressed="true".
+      window.history.replaceState(null, '', `/approvals${focusedSearch}`);
+      renderAppAs('morgan.approver', 'approvals');
+      const deepLinkedCard = await screen.findByRole('article', {
+        name: /approval review for Lower-Env Clinical De-ID version 3/i,
+      });
+      const deepLinkedFocusBtn = within(deepLinkedCard).getByRole('button', {
+        name: 'Focus Lower-Env Clinical De-ID v3',
+      });
+      expect(deepLinkedCard).toHaveAttribute('data-highlighted', 'true');
+      expect(deepLinkedFocusBtn).toHaveTextContent(/^Focus$/);
+      expect(deepLinkedFocusBtn).toHaveAttribute('aria-pressed', 'true');
+      expect(deepLinkedFocusBtn).toHaveAccessibleName('Focus Lower-Env Clinical De-ID v3');
+    } finally {
+      window.history.replaceState(null, '', '/');
+    }
+  });
 });

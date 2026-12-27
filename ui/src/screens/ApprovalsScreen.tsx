@@ -902,18 +902,14 @@ const ApprovalCard = memo(function ApprovalCard({
             <OutlinedButton
               tone={highlighted ? 'primary' : 'neutral'}
               aria-pressed={highlighted}
-              aria-label={
-                highlighted
-                  ? `Clear focus on ${policy.name} v${version.version}`
-                  : `Focus ${policy.name} v${version.version}`
-              }
+              aria-label={`Focus ${policy.name} v${version.version}`}
               onClick={() =>
                 onSelectTarget(highlighted ? null : { policyId: policy.id, versionId: version.id })
               }
               size="sm"
               className={highlighted ? 'bg-indigo-50 text-indigo-800' : undefined}
             >
-              {highlighted ? 'Focused' : 'Focus'}
+              Focus
             </OutlinedButton>
           )}
           <OutlinedButton
