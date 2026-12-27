@@ -3492,22 +3492,27 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     await user.click(retryB);
 
     await waitFor(() => {
-      expect(retryA).toBeDisabled();
-      expect(retryB).toBeDisabled();
+      expect(retryA).toHaveAttribute('aria-disabled', 'true');
+      expect(retryA).toHaveAttribute('aria-busy', 'true');
+      expect(retryB).toHaveAttribute('aria-disabled', 'true');
+      expect(retryB).toHaveAttribute('aria-busy', 'true');
     });
     expect(retryA).toHaveTextContent('Retrying…');
     expect(retryB).toHaveTextContent('Retrying…');
 
     retryResolvers.get(deliveryAId)?.();
     await waitFor(() => {
-      expect(retryA).toBeEnabled();
+      expect(retryA).not.toHaveAttribute('aria-disabled');
+      expect(retryA).not.toHaveAttribute('aria-busy');
     });
-    expect(retryB).toBeDisabled();
+    expect(retryB).toHaveAttribute('aria-disabled', 'true');
+    expect(retryB).toHaveAttribute('aria-busy', 'true');
     expect(retryB).toHaveTextContent('Retrying…');
 
     retryResolvers.get(deliveryBId)?.();
     await waitFor(() => {
-      expect(retryB).toBeEnabled();
+      expect(retryB).not.toHaveAttribute('aria-disabled');
+      expect(retryB).not.toHaveAttribute('aria-busy');
     });
 
     // 4. Delete channel A while opening delete confirmation on channel B, then overlap deletes on B and C
@@ -3557,5 +3562,304 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     await waitFor(() => {
       expect(within(channelsRegion).queryByText('Slack Gamma')).not.toBeInTheDocument();
     });
+  });
+
+  it('preserves focus on delivery Retry and blocks duplicate requests while pending', async () => {
+    const user = userEvent.setup();
+    const channelId = '00000000-0000-4000-8020-000000000301';
+    const deliveryId = '00000000-0000-4000-8021-000000000301';
+    let retryCount = 0;
+    let releaseRetry!: () => void;
+    const retryGate = new Promise<void>((resolve) => {
+      releaseRetry = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/notifications/channels`, () =>
+        HttpResponse.json([
+          {
+            id: channelId,
+            name: 'Retry Focus Slack',
+            kind: 'slack_webhook',
+            url: 'https://hooks.slack.com/services/T000/B000/RETRY',
+            recipients: [],
+            events: ['run_failed'],
+            pipeline_ids: [],
+            environments: [],
+            enabled: true,
+            secret_id: null,
+            custom_headers: [],
+            payload_properties: [],
+            created_at: '2026-12-01T10:00:00Z',
+            updated_at: '2026-12-01T10:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/notifications/deliveries`, () =>
+        HttpResponse.json([
+          {
+            id: deliveryId,
+            channel_id: channelId,
+            channel_name: 'Retry Focus Slack',
+            channel_kind: 'slack_webhook',
+            event_id: '00000000-0000-4000-8022-000000000301',
+            event_kind: 'run_failed',
+            status: 'failed',
+            http_status: 502,
+            is_test: false,
+            error_detail: 'upstream timeout',
+            replayed_from_delivery_id: null,
+            request_payload_preview: null,
+            response_body_snippet: '502 Bad Gateway',
+            attempted_at: '2026-12-01T10:05:00Z',
+          },
+        ]),
+      ),
+      http.post(`${API_BASE}/notifications/deliveries/${deliveryId}/retry`, async () => {
+        retryCount += 1;
+        await retryGate;
+        return HttpResponse.json({
+          id: '00000000-0000-4000-8021-000000000399',
+          channel_id: channelId,
+          channel_name: 'Retry Focus Slack',
+          channel_kind: 'slack_webhook',
+          event_id: '00000000-0000-4000-8022-000000000301',
+          event_kind: 'run_failed',
+          status: 'delivered',
+          http_status: 200,
+          is_test: false,
+          error_detail: null,
+          replayed_from_delivery_id: deliveryId,
+          request_payload_preview: null,
+          response_body_snippet: 'ok',
+          attempted_at: '2026-12-01T10:06:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'alerts');
+
+    const deliveriesRegion = await screen.findByRole('region', {
+      name: /^recent notification deliveries$/i,
+    });
+    const retryBtn = await within(deliveriesRegion).findByRole('button', {
+      name: `Retry delivery ${deliveryId.slice(0, 8)}`,
+    });
+
+    await user.click(retryBtn);
+
+    await waitFor(() => {
+      expect(retryBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(retryBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(retryBtn).not.toBeDisabled();
+    expect(document.activeElement).toBe(retryBtn);
+
+    // Clicking again while soft-disabled must not trigger a duplicate retry request.
+    await user.click(retryBtn);
+    expect(retryCount).toBe(1);
+
+    releaseRetry();
+    await waitFor(() => {
+      expect(retryBtn).not.toHaveAttribute('aria-disabled');
+      expect(retryBtn).not.toHaveAttribute('aria-busy');
+    });
+  });
+
+  it('preserves focus on SMTP modal Test SMTP and Save SMTP settings buttons while pending', async () => {
+    const user = userEvent.setup();
+    let testCount = 0;
+    let saveCount = 0;
+    let releaseTest!: () => void;
+    const testGate = new Promise<void>((resolve) => {
+      releaseTest = resolve;
+    });
+    let releaseSave!: () => void;
+    const saveGate = new Promise<void>((resolve) => {
+      releaseSave = resolve;
+    });
+
+    const smtpRecord = {
+      configured: true,
+      host: 'smtp.corp.example.com',
+      port: 587,
+      tls_mode: 'starttls',
+      from_address: 'alerts@unbak.example.com',
+      username: 'alerts-relay',
+      secret_id: null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/notifications/smtp`, () => HttpResponse.json(smtpRecord)),
+      http.post(`${API_BASE}/notifications/smtp/test`, async () => {
+        testCount += 1;
+        await testGate;
+        return HttpResponse.json({ ok: true, message: 'SMTP 250 OK' });
+      }),
+      http.put(`${API_BASE}/notifications/smtp`, async () => {
+        saveCount += 1;
+        await saveGate;
+        return HttpResponse.json(smtpRecord);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'alerts');
+
+    const configureBtn = await screen.findByRole('button', { name: /configure smtp/i });
+    await user.click(configureBtn);
+
+    const dialog = await screen.findByRole('dialog', { name: /configure workspace smtp relay/i });
+    const testBtn = within(dialog).getByRole('button', { name: /^test smtp$/i });
+    const saveBtn = within(dialog).getByRole('button', { name: /^save smtp settings$/i });
+
+    await user.click(testBtn);
+    await waitFor(() => {
+      expect(testBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(testBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(testBtn).not.toBeDisabled();
+    expect(document.activeElement).toBe(testBtn);
+    expect(saveBtn).toBeDisabled();
+
+    await user.click(testBtn);
+    expect(testCount).toBe(1);
+
+    releaseTest();
+    await waitFor(() => {
+      expect(testBtn).not.toHaveAttribute('aria-disabled');
+      expect(testBtn).not.toHaveAttribute('aria-busy');
+    });
+    expect(saveBtn).toBeEnabled();
+
+    await user.click(saveBtn);
+    await waitFor(() => {
+      expect(saveBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(saveBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(saveBtn).not.toBeDisabled();
+    expect(saveBtn).toHaveTextContent('Saving…');
+    expect(document.activeElement).toBe(saveBtn);
+    expect(testBtn).toBeDisabled();
+
+    await user.click(saveBtn);
+    expect(saveCount).toBe(1);
+
+    releaseSave();
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+  });
+
+  it('moves focus to surviving unresolved pipeline chips and then to the Pipelines fieldset on removal', async () => {
+    const user = userEvent.setup();
+    const channelId = '00000000-0000-4000-8020-000000000302';
+    const deletedId1 = 'aaaa1111-0000-4000-8000-000000000001';
+    const deletedId2 = 'bbbb2222-0000-4000-8000-000000000002';
+    const deletedId3 = 'cccc3333-0000-4000-8000-000000000003';
+
+    server.use(
+      http.get(`${API_BASE}/notifications/channels`, () =>
+        HttpResponse.json([
+          {
+            id: channelId,
+            name: 'Multi Deleted Scope Channel',
+            kind: 'slack_webhook',
+            url: 'https://hooks.slack.com/services/T000/B000/MULTI',
+            recipients: [],
+            events: ['run_failed'],
+            pipeline_ids: [deletedId1, deletedId2, deletedId3],
+            environments: [],
+            enabled: true,
+            secret_id: null,
+            custom_headers: [],
+            payload_properties: [],
+            created_at: '2026-12-01T10:00:00Z',
+            updated_at: '2026-12-01T10:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    renderAppAs('casey.admin', 'alerts');
+
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    await user.click(
+      await within(channelsRegion).findByRole('button', {
+        name: /^edit multi deleted scope channel$/i,
+      }),
+    );
+
+    const editForm = screen.getByRole('region', { name: /edit alert channel/i });
+    const remove1 = await within(editForm).findByRole('button', {
+      name: /remove deleted pipeline aaaa1111/i,
+    });
+    const remove2 = within(editForm).getByRole('button', {
+      name: /remove deleted pipeline bbbb2222/i,
+    });
+    const remove3 = within(editForm).getByRole('button', {
+      name: /remove deleted pipeline cccc3333/i,
+    });
+
+    // Removing the first chip moves focus to the next surviving chip (index 0 -> bbbb2222).
+    await user.click(remove1);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(remove2);
+    });
+
+    // Removing the last chip of the remaining two moves focus to the previous surviving chip (bbbb2222).
+    await user.click(remove3);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(remove2);
+    });
+
+    // Removing the final chip moves focus to the Pipelines fieldset.
+    const pipelinesFieldset = within(editForm).getByRole('group', {
+      name: /pipelines \(optional\)/i,
+    });
+    await user.click(remove2);
+    await waitFor(() => {
+      expect(document.activeElement).toBe(pipelinesFieldset);
+    });
+  });
+
+  it('links custom payload zero-properties error on #notif-add-payload-property via FieldError', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'alerts');
+
+    const formRegion = await screen.findByRole('region', { name: /new alert channel/i });
+    await user.click(within(formRegion).getByRole('button', { name: /generic https/i }));
+    await user.type(within(formRegion).getByLabelText(/^name$/i), 'Payload Error Link Webhook');
+    await user.type(
+      within(formRegion).getByLabelText(/endpoint url/i),
+      'https://hooks.example.com/custom-payload',
+    );
+
+    await user.click(within(formRegion).getByRole('tab', { name: /message body/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /custom properties/i }));
+    await user.click(within(formRegion).getByRole('button', { name: /remove property title/i }));
+
+    const addPropertyBtn = within(formRegion).getByRole('button', { name: /add property/i });
+    expect(addPropertyBtn).toHaveAttribute('id', 'notif-add-payload-property');
+    expect(addPropertyBtn).not.toHaveAttribute('aria-invalid');
+    expect(addPropertyBtn).not.toHaveAttribute('aria-describedby');
+
+    await user.click(within(formRegion).getByRole('button', { name: /save channel/i }));
+
+    await waitFor(() => {
+      expect(document.activeElement).toBe(addPropertyBtn);
+    });
+    expect(addPropertyBtn).toHaveAttribute('aria-invalid', 'true');
+    expect(addPropertyBtn).toHaveAttribute('aria-describedby', 'notif-payload-properties-error');
+
+    const errorAlert = within(formRegion).getByRole('alert');
+    expect(errorAlert).toHaveAttribute('id', 'notif-payload-properties-error');
+    expect(errorAlert).toHaveTextContent(/add at least one custom json property/i);
+
+    await user.click(addPropertyBtn);
+    expect(addPropertyBtn).not.toHaveAttribute('aria-invalid');
+    expect(addPropertyBtn).not.toHaveAttribute('aria-describedby');
+    expect(within(formRegion).queryByRole('alert')).not.toBeInTheDocument();
   });
 });
