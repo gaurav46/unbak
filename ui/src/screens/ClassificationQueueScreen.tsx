@@ -935,6 +935,7 @@ export function ClassificationQueueScreen({
   );
 
   const queueSectionRef = useRef<HTMLDivElement | null>(null);
+  const loadMoreButtonRef = useRef<HTMLButtonElement | null>(null);
   const pendingPaginationRef = useRef<PendingPaginationState | null>(null);
   const lastLoadMoreSourceRef = useRef<PaginationTriggerSource | null>(null);
   const paginationFocusHandoffActiveRef = useRef(false);
@@ -965,6 +966,7 @@ export function ClassificationQueueScreen({
     ) {
       viewGenRef.current += 1;
       pendingPaginationRef.current = null;
+      lastLoadMoreSourceRef.current = null;
       currentViewRef.current = {
         snapshotId: selection.snapshotId,
         statusFilter,
@@ -1007,21 +1009,35 @@ export function ClassificationQueueScreen({
     }
 
     const loadedDelta = Math.max(0, suggestions.length - pending.previousCount);
-    if (loadedPageCount > pending.pageCount && loadedDelta > 0) {
+    if (activeTab === 'queue' && loadedPageCount > pending.pageCount && loadedDelta > 0) {
       announce(formatPaginationAnnouncement(loadedDelta, suggestions.length, totalMatching));
     }
 
-    if (pending.source === 'button' && !suggestionsQuery.hasNextPage) {
-      const candidates: string[] = [];
-      const firstNewId = suggestions[pending.previousCount]?.id;
-      const lastLoadedId = suggestions.at(-1)?.id;
-      if (firstNewId) candidates.push(firstNewId);
-      if (lastLoadedId && lastLoadedId !== firstNewId) candidates.push(lastLoadedId);
-      candidates.push('empty-state', 'filter-group');
-      paginationFocusHandoffActiveRef.current = true;
-      requestQueueFocus(candidates);
+    if (suggestionsQuery.hasNextPage) {
+      lastLoadMoreSourceRef.current = null;
+    } else if (activeTab === 'queue' && pending.source === 'button') {
+      const activeElement = document.activeElement;
+      const focusOnLoadMoreOrLost =
+        activeElement === null ||
+        activeElement === document.body ||
+        activeElement === loadMoreButtonRef.current;
+      if (focusOnLoadMoreOrLost) {
+        const candidates: string[] = [];
+        const firstNewId = suggestions[pending.previousCount]?.id;
+        const lastLoadedId = suggestions.at(-1)?.id;
+        if (firstNewId) candidates.push(firstNewId);
+        if (lastLoadedId && lastLoadedId !== firstNewId) candidates.push(lastLoadedId);
+        candidates.push('empty-state', 'filter-group');
+        paginationFocusHandoffActiveRef.current = true;
+        requestQueueFocus(candidates);
+      } else {
+        lastLoadMoreSourceRef.current = null;
+      }
+    } else {
+      lastLoadMoreSourceRef.current = null;
     }
   }, [
+    activeTab,
     announce,
     loadedPageCount,
     requestQueueFocus,
@@ -1036,6 +1052,7 @@ export function ClassificationQueueScreen({
     if (lastLoadMoreSourceRef.current !== 'button') {
       return true;
     }
+    lastLoadMoreSourceRef.current = null;
     if (paginationFocusHandoffActiveRef.current) {
       paginationFocusHandoffActiveRef.current = false;
       return true;
@@ -1059,6 +1076,7 @@ export function ClassificationQueueScreen({
   }, [suggestionsQuery.error]);
 
   const isLoadMoreButtonVisible = Boolean(
+    activeTab === 'queue' &&
     selection.snapshotId &&
     !suggestionsQuery.isLoading &&
     !suggestionsQuery.error &&
@@ -1193,6 +1211,7 @@ export function ClassificationQueueScreen({
     };
     viewGenRef.current += 1;
     pendingPaginationRef.current = null;
+    lastLoadMoreSourceRef.current = null;
     currentViewRef.current = {
       snapshotId: selection.snapshotId,
       ...nextFilters,
@@ -2133,6 +2152,7 @@ export function ClassificationQueueScreen({
                     {suggestionsQuery.hasNextPage && (
                       <div className="flex justify-center pt-2">
                         <OutlinedButton
+                          ref={loadMoreButtonRef}
                           size="sm"
                           pending={suggestionsQuery.isFetchingNextPage}
                           onClick={() => handleLoadMore('button')}
@@ -2233,7 +2253,7 @@ function CustomRulePacksPanel({
     useState<ReadonlyMap<string, FailedPackToggle>>(EMPTY_PACK_ERRORS);
 
   const packErrorsByIdRef = useRef(packErrorsById);
-  const togglingPackIdsRef = useRef(togglingPackIds);
+  const togglingPackIdsRef = useRef<Set<string>>(new Set());
   const packSwitchRefs = useRef<Map<string, HTMLButtonElement>>(new Map());
   const pendingDismissedPackErrorIdRef = useRef<string | null>(null);
 
@@ -2253,10 +2273,6 @@ function CustomRulePacksPanel({
       );
     }
   }, [packErrorsById]);
-
-  useEffect(() => {
-    togglingPackIdsRef.current = togglingPackIds;
-  }, [togglingPackIds]);
 
   const allPacks = useMemo(() => packsQuery.data ?? [], [packsQuery.data]);
   const builtInPacks = useMemo(() => allPacks.filter((p) => p.built_in), [allPacks]);
@@ -2385,6 +2401,7 @@ function CustomRulePacksPanel({
   const togglePackEnabled = useCallback(
     (packId: string, packName: string, nextEnabled: boolean) => {
       if (!canManageRules || togglingPackIdsRef.current.has(packId)) return;
+      togglingPackIdsRef.current.add(packId);
       setTogglingPackIds((prev) => {
         const next = new Set(prev);
         next.add(packId);
@@ -2415,6 +2432,7 @@ function CustomRulePacksPanel({
           });
           announce(`Failed to update ${packName}: ${errText}`);
         } finally {
+          togglingPackIdsRef.current.delete(packId);
           setTogglingPackIds((prev) => {
             if (!prev.has(packId)) return prev;
             const next = new Set(prev);

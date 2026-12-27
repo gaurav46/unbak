@@ -3986,4 +3986,122 @@ describe('ClassificationQueueScreen', () => {
     });
     expect(billingSwitch).toHaveFocus();
   });
+
+  it('does not announce or yank focus when switching tabs mid-pagination fetch', async () => {
+    const user = userEvent.setup();
+    const allItems = makeSyntheticSuggestions(4);
+    const pageSize = 2;
+    const pageGates: (() => void)[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/classifications`, async ({ request }) => {
+        const url = new URL(request.url);
+        const offset = Number(url.searchParams.get('offset') ?? '0');
+        if (offset > 0) {
+          await new Promise<void>((resolve) => {
+            pageGates.push(resolve);
+          });
+        }
+        const pageItems = allItems.slice(offset, offset + pageSize);
+        return HttpResponse.json(
+          makeClassificationPage(pageItems, {
+            limit: pageSize,
+            offset,
+            total: allItems.length,
+            snapshot_total: allItems.length,
+            tables: [...new Set(allItems.map((i) => i.table_ref))].sort(),
+            has_more: offset + pageItems.length < allItems.length,
+          }),
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+    });
+
+    const loadMoreBtn = screen.getByRole('button', {
+      name: /load more suggestions \(2 remaining\)/i,
+    });
+    loadMoreBtn.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(pageGates).toHaveLength(1));
+
+    // Switch to Custom Rules tab while page 2 is still in flight.
+    const rulesTab = screen.getByRole('tab', { name: /custom rules/i });
+    await user.click(rulesTab);
+    await screen.findByRole('heading', { name: /custom sensitivity rule packs/i });
+    expect(rulesTab).toHaveFocus();
+
+    // Resolve the final page while on Custom Rules tab.
+    pageGates.shift()?.();
+    await act(async () => {
+      await Promise.resolve();
+    });
+
+    // Must not announce queue pagination on Custom Rules tab or steal focus.
+    expect(screen.getByTestId('live-announcer')).not.toHaveTextContent(/loaded \d+ more/i);
+    expect(rulesTab).toHaveFocus();
+  });
+
+  it('does not yank focus when tabbing away from Load more suggestions mid-fetch', async () => {
+    const user = userEvent.setup();
+    const allItems = makeSyntheticSuggestions(4);
+    const pageSize = 2;
+    const pageGates: (() => void)[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/classifications`, async ({ request }) => {
+        const url = new URL(request.url);
+        const offset = Number(url.searchParams.get('offset') ?? '0');
+        if (offset > 0) {
+          await new Promise<void>((resolve) => {
+            pageGates.push(resolve);
+          });
+        }
+        const pageItems = allItems.slice(offset, offset + pageSize);
+        return HttpResponse.json(
+          makeClassificationPage(pageItems, {
+            limit: pageSize,
+            offset,
+            total: allItems.length,
+            snapshot_total: allItems.length,
+            tables: [...new Set(allItems.map((i) => i.table_ref))].sort(),
+            has_more: offset + pageItems.length < allItems.length,
+          }),
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+    });
+
+    const loadMoreBtn = screen.getByRole('button', {
+      name: /load more suggestions \(2 remaining\)/i,
+    });
+    loadMoreBtn.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => expect(pageGates).toHaveLength(1));
+
+    // Move focus away to another control on the Queue tab mid-fetch.
+    const filterGroup = screen.getByRole('group', { name: /filter by status/i });
+    const allFilterButton = within(filterGroup).getByRole('button', { name: /^all$/i });
+    allFilterButton.focus();
+    expect(allFilterButton).toHaveFocus();
+
+    // Resolve the final page: still announces on Queue tab, but does not yank focus.
+    pageGates.shift()?.();
+    await waitFor(() => {
+      expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+        'Loaded 2 more suggestions. Showing 4 of 4 matching suggestions.',
+      );
+    });
+    expect(
+      screen.queryByRole('button', { name: /load more suggestions|loading more suggestions/i }),
+    ).not.toBeInTheDocument();
+    expect(allFilterButton).toHaveFocus();
+  });
 });
