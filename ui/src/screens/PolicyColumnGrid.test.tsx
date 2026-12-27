@@ -1174,4 +1174,60 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
     expect(screen.getByText('Tokenize')).toBeInTheDocument();
     expect((grid.querySelector('[data-index="0"]') as HTMLElement).style.height).toBe('80px');
   });
+
+  it('falls back to getRow(index)?.fkInheritance when getRowRule is provided without getRowFkInheritance', () => {
+    const rule: PolicyColumnRule = {
+      column: 'customer_id',
+      action: 'keep',
+      classification: 'public',
+      fk_override: false,
+    };
+    const fkInheritance = makeFk('inherited', 'tokenize');
+
+    render(
+      <div>
+        <h2 id="fk-fallback-heading">Fallback Columns</h2>
+        <PolicyColumnGrid
+          scrollContainerTestId="fk-fallback-grid"
+          scrollContainerAriaLabel="Fallback columns"
+          scrollContainerClassName="h-[240px]"
+          tableAriaLabelledBy="fk-fallback-heading"
+          rowCount={1}
+          estimateRowHeight={56}
+          initialRect={{ width: 960, height: 240 }}
+          getRowRule={(index) => (index === 0 ? rule : undefined)}
+          getRow={(index): PolicyColumnGridRow | undefined =>
+            index === 0
+              ? {
+                  rowKey: 'dbo.Orders.customer_id',
+                  tableKey: 'dbo.Orders',
+                  name: 'customer_id',
+                  ariaLabelName: 'dbo.Orders.customer_id',
+                  catalogLabel: 'public',
+                  rule,
+                  tableIncluded: true,
+                  selected: false,
+                  isPreviewing: false,
+                  isConfiguring: false,
+                  fkInheritance,
+                }
+              : undefined
+          }
+          allVisibleSelected={false}
+          someVisibleSelected={false}
+          onToggleSelectAllVisible={() => {}}
+          editable
+          environment="prod-analytics"
+          canPreview={false}
+          presetsById={new Map()}
+          onToggleSelectRow={() => {}}
+          onSetColumn={() => {}}
+          onPatchColumn={() => {}}
+        />
+      </div>,
+    );
+
+    const grid = screen.getByTestId('fk-fallback-grid');
+    expect((grid.querySelector('[data-index="0"]') as HTMLElement).style.height).toBe('72px');
+  });
 });

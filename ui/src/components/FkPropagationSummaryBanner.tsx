@@ -84,9 +84,7 @@ export function FkPropagationSummaryBanner({
       break;
     case 'conflict':
       heading = `FK propagation conflicts${scopeSuffix}:`;
-      description = `No foreign key columns currently inherit parent PK rules · ${stats.conflictCount} ${
-        stats.conflictCount === 1 ? 'conflict requires' : 'conflicts require'
-      } review${overriddenSuffix}`;
+      description = `No foreign key columns currently inherit parent PK rules${overriddenSuffix}`;
       break;
     case 'overridden':
       heading = `Custom FK overrides active${scopeSuffix}:`;

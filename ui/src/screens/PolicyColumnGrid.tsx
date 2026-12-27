@@ -671,7 +671,7 @@ export function PolicyColumnGrid({
 
   const getRowHeight = useCallback(
     (index: number): number => {
-      const row = getRowRule ? undefined : getRow(index);
+      const row = !getRowRule || !getRowFkInheritance ? getRow(index) : undefined;
       const col = getRowRule ? getRowRule(index) : row?.rule;
       const fkInheritance = getRowFkInheritance ? getRowFkInheritance(index) : row?.fkInheritance;
       return computePolicyColumnRowHeight(estimateRowHeight, environment, col, fkInheritance);
@@ -679,13 +679,15 @@ export function PolicyColumnGrid({
     [environment, estimateRowHeight, getRow, getRowFkInheritance, getRowRule],
   );
 
-  const rowHeightDependency =
+  const rowRuleHeightDependency =
     rowHeightDataKey !== undefined ? rowHeightDataKey : (getRowRule ?? getRow);
+  const rowFkHeightDependency =
+    rowHeightDataKey !== undefined ? rowHeightDataKey : (getRowFkInheritance ?? getRow);
   const rowHeightSignature = useMemo(() => {
     const baseSignature = `${environment}:${estimateRowHeight}:${rowCount}`;
     const parts: string[] = [];
     for (let i = 0; i < rowCount; i += 1) {
-      const row = getRowRule ? undefined : getRow(i);
+      const row = !getRowRule || !getRowFkInheritance ? getRow(i) : undefined;
       const col = getRowRule ? getRowRule(i) : row?.rule;
       if (!col) continue;
       const fkInheritance = getRowFkInheritance ? getRowFkInheritance(i) : row?.fkInheritance;
@@ -701,8 +703,8 @@ export function PolicyColumnGrid({
       }
     }
     return `${baseSignature}:${parts.join(',')}`;
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally keyed on rowHeightDataKey when provided so unrelated parent renders with fresh inline getRow/getRowRule closures do not rescan all rows.
-  }, [environment, estimateRowHeight, rowCount, rowHeightDependency]);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally keyed on rowHeightDataKey when provided so unrelated parent renders with fresh inline getRow/getRowRule/getRowFkInheritance closures do not rescan all rows.
+  }, [environment, estimateRowHeight, rowCount, rowRuleHeightDependency, rowFkHeightDependency]);
 
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
   const rowVirtualizer = useVirtualizer({

@@ -85,8 +85,9 @@ describe('FkPropagationSummaryBanner', () => {
     expect(banner.className).not.toContain('border-emerald-200');
     expect(banner).toHaveTextContent('FK propagation conflicts:');
     expect(banner).toHaveTextContent(
-      'No foreign key columns currently inherit parent PK rules · 2 conflicts require review · 1 custom override',
+      'No foreign key columns currently inherit parent PK rules · 1 custom override',
     );
+    expect(banner.textContent?.match(/2 conflicts/g)).toHaveLength(1);
     expect(banner).not.toHaveTextContent('Auto-propagation active');
     expect(screen.queryByRole('checkbox', { name: /show inherited fks/i })).toBeNull();
   });
