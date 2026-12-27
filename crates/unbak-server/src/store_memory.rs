@@ -11590,6 +11590,8 @@ impl InMemoryStore {
                         transform_params: override_spec.transform_params.clone(),
                         preset_id: None,
                         comment: None,
+
+                        fk_override: false,
                     }
                 } else {
                     let action = resolve_added_column_default_action(
@@ -11611,6 +11613,8 @@ impl InMemoryStore {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+
+                        fk_override: false,
                     }
                 }
             };
@@ -43590,6 +43594,8 @@ mod tests {
                                     }),
                                     preset_id: Some(target_preset.id),
                                     comment: None,
+
+                                    fk_override: false,
                                 },
                                 PolicyColumnRule {
                                     column: "bare_action_col".to_owned(),
@@ -43600,6 +43606,8 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+
+                                    fk_override: false,
                                 },
                                 PolicyColumnRule {
                                     column: "other_preset_col".to_owned(),
@@ -43610,6 +43618,8 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+
+                                    fk_override: false,
                                 },
                                 PolicyColumnRule {
                                     column: "discharge_date".to_owned(),
@@ -43620,6 +43630,8 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+
+                                    fk_override: false,
                                 },
                                 PolicyColumnRule {
                                     column: "col_entity_id".to_owned(),
@@ -43630,6 +43642,8 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+
+                                    fk_override: false,
                                 },
                                 PolicyColumnRule {
                                     column: "row_entity_id".to_owned(),
@@ -43640,6 +43654,8 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+
+                                    fk_override: false,
                                 },
                                 PolicyColumnRule {
                                     column: "discharge_entity_id".to_owned(),
@@ -43650,6 +43666,8 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+
+                                    fk_override: false,
                                 },
                             ],
                             rows: vec![PolicyRowRule {
@@ -43658,6 +43676,8 @@ mod tests {
                                 column_overrides: row_overrides,
                             }],
                         }],
+
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -61965,6 +61985,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
@@ -62507,10 +62530,14 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             }],
             subsetting: None,
+
+            virtual_foreign_keys: Vec::new(),
         };
 
         let policy = store

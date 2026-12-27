@@ -356,12 +356,14 @@ async fn run_benchmark() {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     })
                     .collect(),
                 rows: Vec::new(),
             })
             .collect(),
         subsetting: None,
+        virtual_foreign_keys: Vec::new(),
     };
 
     // 1. create_policy_version under contention
