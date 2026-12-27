@@ -90,8 +90,18 @@ function itemKey(item: Pick<RecommendedColumnRule, 'table_ref' | 'column_name'>)
   return `${item.table_ref}.${item.column_name}`;
 }
 
+function hashDomIdSuffix(value: string): string {
+  let hash = 0x811c9dc5;
+  for (let i = 0; i < value.length; i += 1) {
+    hash ^= value.charCodeAt(i);
+    hash = Math.imul(hash, 0x01000193);
+  }
+  return (hash >>> 0).toString(36);
+}
+
 function sanitizeDomIdToken(value: string): string {
-  return value.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'row';
+  const slug = value.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'row';
+  return `${slug}-${hashDomIdSuffix(value)}`;
 }
 
 export function RecommendedRulesDrawer({

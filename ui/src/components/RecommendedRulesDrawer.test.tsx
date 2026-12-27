@@ -1195,7 +1195,7 @@ describe('RecommendedRulesDrawer', () => {
 
     const blockAlert = screen.getByTestId('recommendation-preset-block-dbo.Patients.mrn');
     expect(blockAlert).toHaveAttribute('role', 'alert');
-    expect(blockAlert).toHaveAttribute('id', 'recommendation-preset-block-dbo-Patients-mrn');
+    expect(blockAlert.id).toMatch(/^recommendation-preset-block-dbo-Patients-mrn-[a-z0-9]+$/);
     expect(document.getElementById(blockAlert.id)).toBe(blockAlert);
     expect(blockAlert).toHaveTextContent(/keep_last > 4/i);
 
@@ -1229,16 +1229,16 @@ describe('RecommendedRulesDrawer', () => {
     ]);
   });
 
-  it('sanitizes whitespace and punctuation in ARIA IDs for blocked presets and manual key hints', () => {
+  it('sanitizes whitespace and punctuation in ARIA IDs without colliding across punctuation-only differences', () => {
     const specialNameSummary: PolicyPrivacySummaryResponse = {
       ...SAMPLE_SUMMARY,
-      total_columns: 1,
-      at_risk_columns: 1,
-      total_recommendations: 1,
+      total_columns: 2,
+      at_risk_columns: 2,
+      total_recommendations: 2,
       recommendation_groups: [
         {
           label: 'phi.direct',
-          column_count: 1,
+          column_count: 2,
           recommended_action: 'redact',
           v1_action: 'tokenize_or_fake',
           items: [
@@ -1260,6 +1260,24 @@ describe('RecommendedRulesDrawer', () => {
               confidence_score: 0.99,
               detector: 'custom.wide_redact',
             },
+            {
+              schema_name: 'dbo',
+              table_name: 'Patient-Visits',
+              table_ref: 'dbo.Patient-Visits',
+              column_name: 'mrn-1',
+              logical_type: 'utf8',
+              label: 'phi.direct',
+              label_source: 'approved',
+              current_action: 'keep',
+              recommended_action: 'redact',
+              recommended_transform_params: { keep_last: 6 },
+              recommended_preset_id: '44444444-4444-4444-4444-444444444444',
+              recommended_preset_name: 'Wide Redact',
+              v1_action: 'tokenize_or_fake',
+              rationale: 'Bound preset uses redact with keep_last=6',
+              confidence_score: 0.99,
+              detector: 'custom.wide_redact',
+            },
           ],
         },
       ],
@@ -1267,17 +1285,37 @@ describe('RecommendedRulesDrawer', () => {
 
     renderDrawer({ summary: specialNameSummary });
 
-    const blockAlert = screen.getByTestId('recommendation-preset-block-dbo.Patient Visits.mrn #1');
-    expect(blockAlert.id).toBe('recommendation-preset-block-dbo-Patient-Visits-mrn-1');
-    expect(blockAlert.id).not.toMatch(/\s/);
-    expect(document.getElementById(blockAlert.id)).toBe(blockAlert);
+    const firstAlert = screen.getByTestId('recommendation-preset-block-dbo.Patient Visits.mrn #1');
+    const secondAlert = screen.getByTestId('recommendation-preset-block-dbo.Patient-Visits.mrn-1');
+    expect(firstAlert.id).toMatch(
+      /^recommendation-preset-block-dbo-Patient-Visits-mrn-1-[a-z0-9]+$/,
+    );
+    expect(secondAlert.id).toMatch(
+      /^recommendation-preset-block-dbo-Patient-Visits-mrn-1-[a-z0-9]+$/,
+    );
+    expect(firstAlert.id).not.toBe(secondAlert.id);
+    expect(firstAlert.id).not.toMatch(/\s/);
+    expect(secondAlert.id).not.toMatch(/\s/);
+    expect(document.getElementById(firstAlert.id)).toBe(firstAlert);
+    expect(document.getElementById(secondAlert.id)).toBe(secondAlert);
 
-    const rowCheckbox = screen.getByRole('checkbox', { name: 'Select dbo.Patient Visits.mrn #1' });
-    const actionSelect = screen.getByLabelText('Recommended action for dbo.Patient Visits.mrn #1');
-    expect(rowCheckbox).toHaveAttribute('aria-invalid', 'true');
-    expect(rowCheckbox).toHaveAttribute('aria-describedby', blockAlert.id);
-    expect(actionSelect).toHaveAttribute('aria-invalid', 'true');
-    expect(actionSelect).toHaveAttribute('aria-describedby', blockAlert.id);
+    const firstCheckbox = screen.getByRole('checkbox', {
+      name: 'Select dbo.Patient Visits.mrn #1',
+    });
+    const firstSelect = screen.getByLabelText('Recommended action for dbo.Patient Visits.mrn #1');
+    expect(firstCheckbox).toHaveAttribute('aria-invalid', 'true');
+    expect(firstCheckbox).toHaveAttribute('aria-describedby', firstAlert.id);
+    expect(firstSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(firstSelect).toHaveAttribute('aria-describedby', firstAlert.id);
+
+    const secondCheckbox = screen.getByRole('checkbox', {
+      name: 'Select dbo.Patient-Visits.mrn-1',
+    });
+    const secondSelect = screen.getByLabelText('Recommended action for dbo.Patient-Visits.mrn-1');
+    expect(secondCheckbox).toHaveAttribute('aria-invalid', 'true');
+    expect(secondCheckbox).toHaveAttribute('aria-describedby', secondAlert.id);
+    expect(secondSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(secondSelect).toHaveAttribute('aria-describedby', secondAlert.id);
   });
 
   it('surfaces backend 422 and 403 error messages inside the preview alert with Retry support', async () => {
@@ -1376,7 +1414,7 @@ describe('RecommendedRulesDrawer', () => {
     const loadingHint = within(row).getByText(
       'Loading key list… You can enter a key name manually.',
     );
-    expect(loadingHint).toHaveAttribute('id', 'rec-key-hint-dbo-Patients-mrn');
+    expect(loadingHint.id).toMatch(/^rec-key-hint-dbo-Patients-mrn-[a-z0-9]+$/);
     expect(within(row).getByLabelText('Tokenization key for dbo.Patients.mrn')).toHaveAttribute(
       'aria-describedby',
       loadingHint.id,
@@ -1397,7 +1435,7 @@ describe('RecommendedRulesDrawer', () => {
     const manualInput = within(row).getByLabelText('Tokenization key for dbo.Patients.mrn');
     expect(manualInput.tagName).toBe('INPUT');
     const manualHint = within(row).getByText('Manual entry while key list is unavailable');
-    expect(manualHint).toHaveAttribute('id', 'rec-key-hint-dbo-Patients-mrn');
+    expect(manualHint.id).toBe(loadingHint.id);
     expect(document.getElementById(manualHint.id)).toBe(manualHint);
     expect(manualInput).toHaveAttribute('aria-describedby', manualHint.id);
 
@@ -1409,7 +1447,7 @@ describe('RecommendedRulesDrawer', () => {
     const recoveredSelect = within(row).getByLabelText('Tokenization key for dbo.Patients.mrn');
     expect(recoveredSelect.tagName).toBe('SELECT');
     expect(recoveredSelect).not.toHaveAttribute('aria-describedby');
-    expect(document.getElementById('rec-key-hint-dbo-Patients-mrn')).toBeNull();
+    expect(document.getElementById(manualHint.id)).toBeNull();
     expect(
       within(recoveredSelect).getByRole('option', { name: 'recovered-token-key' }),
     ).toBeInTheDocument();
