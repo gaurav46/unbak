@@ -797,6 +797,20 @@ export function PipelinesRunsScreen({
   const runsRangeEnd = Math.min(effectiveRunsOffset + allFetchedRuns.length, totalRuns);
   const visibleRuns = allFetchedRuns;
 
+  const prevRunsPageButtonRef = useRef<HTMLButtonElement | null>(null);
+  const nextRunsPageButtonRef = useRef<HTMLButtonElement | null>(null);
+  const runsPaginationSummaryRef = useRef<HTMLSpanElement | null>(null);
+  const armPreviousRunsPageFocus = useDismissFocusRestore({
+    isVisible: effectiveRunsOffset > 0,
+    returnFocusRef: nextRunsPageButtonRef,
+    fallbackRef: runsPaginationSummaryRef,
+  });
+  const armNextRunsPageFocus = useDismissFocusRestore({
+    isVisible: hasMoreRuns,
+    returnFocusRef: prevRunsPageButtonRef,
+    fallbackRef: runsPaginationSummaryRef,
+  });
+
   const isLookupSearching =
     Boolean(trimmedLookupId) &&
     (trimmedLookupId !== debouncedRunSearch || runsQuery.isFetching || runsQuery.isPlaceholderData);
@@ -2656,23 +2670,39 @@ export function PipelinesRunsScreen({
                 aria-label="Run history pagination"
                 className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-white px-4 py-3 text-xs text-slate-600"
               >
-                <span>
+                <span
+                  ref={runsPaginationSummaryRef}
+                  tabIndex={-1}
+                  role="status"
+                  aria-live="polite"
+                  aria-atomic="true"
+                >
                   Page <strong>{currentRunsPage}</strong> of <strong>{totalRunsPages}</strong> ·
                   Showing {runsRangeStart}–{runsRangeEnd} of {totalRuns}{' '}
                   {totalRuns === 1 ? 'run' : 'runs'}
                 </span>
                 <div className="flex items-center gap-2">
                   <OutlinedButton
+                    ref={prevRunsPageButtonRef}
                     disabled={effectiveRunsOffset === 0}
-                    onClick={() =>
-                      setRunsOffset(Math.max(0, effectiveRunsOffset - effectiveRunsLimit))
-                    }
+                    pending={runsQuery.isPlaceholderData}
+                    onClick={() => {
+                      armPreviousRunsPageFocus();
+                      armNextRunsPageFocus();
+                      setRunsOffset(Math.max(0, effectiveRunsOffset - effectiveRunsLimit));
+                    }}
                   >
                     Previous
                   </OutlinedButton>
                   <OutlinedButton
+                    ref={nextRunsPageButtonRef}
                     disabled={!hasMoreRuns}
-                    onClick={() => setRunsOffset(effectiveRunsOffset + effectiveRunsLimit)}
+                    pending={runsQuery.isPlaceholderData}
+                    onClick={() => {
+                      armNextRunsPageFocus();
+                      armPreviousRunsPageFocus();
+                      setRunsOffset(effectiveRunsOffset + effectiveRunsLimit);
+                    }}
                   >
                     Next
                   </OutlinedButton>
@@ -10617,10 +10647,15 @@ const JobLogRow = memo(function JobLogRow({ entry, rowIndex, start, measureRef }
 
 interface JobLogListProps {
   entries: readonly RunLogEntry[];
+  scrollContainerRef?: RefObject<HTMLDivElement | null>;
 }
 
-const JobLogList = memo(function JobLogList({ entries }: JobLogListProps) {
-  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
+const JobLogList = memo(function JobLogList({
+  entries,
+  scrollContainerRef: externalScrollContainerRef,
+}: JobLogListProps) {
+  const internalScrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const scrollContainerRef = externalScrollContainerRef ?? internalScrollContainerRef;
 
   useEffect(() => {
     jobLogRenderObserver?.('JobLogList');
@@ -10792,8 +10827,17 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
   const hasKnownMoreLogs = nextCursor !== null || totalMatching > allEntries.length;
   const showPaginationFooter = effectiveCursor !== null && (hasKnownMoreLogs || runIsActive);
 
+  const logScrollContainerRef = useRef<HTMLDivElement | null>(null);
+  const logSummaryRef = useRef<HTMLParagraphElement | null>(null);
+  const armLoadMoreFocusRestore = useDismissFocusRestore({
+    isVisible: showPaginationFooter,
+    returnFocusRef: logScrollContainerRef,
+    fallbackRef: logSummaryRef,
+  });
+
   const handleLoadMore = async () => {
     if (effectiveCursor === null || loadingMore) return;
+    armLoadMoreFocusRestore();
     const requestFilterKey = activeFilterKey;
     setLoadingMore(true);
     setLoadMoreError(null);
@@ -10957,7 +11001,7 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
         />
       ) : (
         <>
-          <JobLogList entries={allEntries} />
+          <JobLogList entries={allEntries} scrollContainerRef={logScrollContainerRef} />
 
           {activeLoadMoreError && (
             <div
@@ -10968,9 +11012,9 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
             </div>
           )}
 
-          {showPaginationFooter && (
-            <div className="flex flex-col items-center justify-center gap-1.5 pt-1">
-              <OutlinedButton disabled={loadingMore} onClick={() => void handleLoadMore()}>
+          <div className="flex flex-col items-center justify-center gap-1.5 pt-1">
+            {showPaginationFooter && (
+              <OutlinedButton pending={loadingMore} onClick={() => void handleLoadMore()}>
                 {loadingMore
                   ? hasKnownMoreLogs
                     ? 'Loading more…'
@@ -10979,19 +11023,27 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
                     ? 'Load more logs'
                     : 'Check for newer logs'}
               </OutlinedButton>
-              <p className="text-[11px] text-slate-500 tabular-nums">
-                {totalMatching >= allEntries.length
-                  ? `Showing ${formatNumber(allEntries.length)} of ${formatNumber(totalMatching)} ${totalMatching === 1 ? 'line' : 'lines'}`
-                  : `Showing ${formatNumber(allEntries.length)} ${allEntries.length === 1 ? 'line' : 'lines'} (${formatNumber(totalMatching)} retained)`}
-                {runIsActive ? ' · Active run' : ''}
-              </p>
-              {!hasKnownMoreLogs && activeTailStatus && (
-                <p role="status" className="text-[11px] text-slate-500">
-                  {activeTailStatus}
-                </p>
-              )}
-            </div>
-          )}
+            )}
+            <p
+              ref={logSummaryRef}
+              tabIndex={-1}
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+              className="text-[11px] text-slate-500 tabular-nums"
+            >
+              {totalMatching >= allEntries.length
+                ? `Showing ${formatNumber(allEntries.length)} of ${formatNumber(totalMatching)} ${totalMatching === 1 ? 'line' : 'lines'}`
+                : `Showing ${formatNumber(allEntries.length)} ${allEntries.length === 1 ? 'line' : 'lines'} (${formatNumber(totalMatching)} retained)`}
+              {runIsActive ? ' · Active run' : ''}
+            </p>
+            <LiveStatusRegion
+              variant="inline"
+              tone="info"
+              message={!hasKnownMoreLogs ? activeTailStatus : null}
+              className="text-[11px] text-slate-500"
+            />
+          </div>
         </>
       )}
     </div>
