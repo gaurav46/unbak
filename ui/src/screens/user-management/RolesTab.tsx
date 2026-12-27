@@ -32,6 +32,7 @@ import {
 } from '../../lib/dirtyGuard';
 import { formatTimestamp } from '../../lib/format';
 import { useDismissFocusRestore } from '../../lib/useDismissFocusRestore';
+import { validateRoleSlug } from './rbacValidation';
 import {
   ConcurrentUpdateBanner,
   HIGH_RISK_PERMISSIONS,
@@ -365,8 +366,9 @@ function CreateRoleForm({ permissions, pending, onSubmit, onCancel }: CreateRole
       permissions?: string;
       highRisk?: string;
     } = {};
-    if (!name.trim()) {
-      nextFieldErrors.name = 'Role slug is required.';
+    const slugError = validateRoleSlug(name);
+    if (slugError) {
+      nextFieldErrors.name = slugError;
     }
     if (!displayName.trim()) {
       nextFieldErrors.displayName = 'Display name is required.';

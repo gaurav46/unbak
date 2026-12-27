@@ -3106,4 +3106,195 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     expect(challengeCalls).toBe(2);
     expect(resetCalls).toBe(1);
   });
+
+  it('validates role slug format client-side in CreateRoleForm with inline error, focus handoff, and zero API calls', async () => {
+    const user = userEvent.setup();
+    let createRoleCalls = 0;
+
+    server.use(
+      http.post(`${API_BASE}/roles`, () => {
+        createRoleCalls += 1;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('casey.admin', 'users');
+    await user.click(await screen.findByRole('tab', { name: /roles & permissions/i }));
+    expect(await screen.findByText(/role definitions & permission matrix/i)).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /new custom role/i }));
+    const newRoleForm = screen.getByRole('form', { name: /create custom role/i });
+    const slugInput = within(newRoleForm).getByLabelText(/role slug/i);
+    const displayNameInput = within(newRoleForm).getByLabelText(/display name/i);
+    const createBtn = within(newRoleForm).getByRole('button', { name: /^create role$/i });
+
+    await user.type(displayNameInput, 'Audit Lead');
+
+    // 1-character slug
+    await user.type(slugInput, 'a');
+    await user.click(createBtn);
+    expect(
+      within(newRoleForm).getByText(/role slug must be between 2 and 48 characters/i),
+    ).toBeInTheDocument();
+    expect(slugInput).toHaveAttribute('aria-invalid', 'true');
+    expect(slugInput).toHaveFocus();
+    expect(createRoleCalls).toBe(0);
+
+    // Editing clears inline error
+    await user.type(slugInput, 'b');
+    expect(
+      within(newRoleForm).queryByText(/role slug must be between 2 and 48 characters/i),
+    ).not.toBeInTheDocument();
+    expect(slugInput).not.toHaveAttribute('aria-invalid', 'true');
+
+    // Leading digit
+    await user.clear(slugInput);
+    await user.type(slugInput, '1role');
+    await user.click(createBtn);
+    expect(
+      within(newRoleForm).getByText(/role slug must start with a lowercase ascii letter/i),
+    ).toBeInTheDocument();
+    expect(slugInput).toHaveFocus();
+    expect(createRoleCalls).toBe(0);
+
+    // Uppercase and hyphen
+    await user.clear(slugInput);
+    await user.type(slugInput, 'Audit-Lead');
+    await user.click(createBtn);
+    expect(
+      within(newRoleForm).getByText(/role slug must start with a lowercase ascii letter/i),
+    ).toBeInTheDocument();
+    expect(slugInput).toHaveFocus();
+    expect(createRoleCalls).toBe(0);
+
+    // Lowercase with hyphen
+    await user.clear(slugInput);
+    await user.type(slugInput, 'audit-lead');
+    await user.click(createBtn);
+    expect(
+      within(newRoleForm).getByText(
+        /role slug may only contain lowercase ascii letters, digits, and `_`/i,
+      ),
+    ).toBeInTheDocument();
+    expect(slugInput).toHaveFocus();
+    expect(createRoleCalls).toBe(0);
+  });
+
+  it('validates username and optional email in CreateUserForm before PQC sealing, focuses first invalid field, and allows blank email', async () => {
+    const user = userEvent.setup();
+    let challengeCalls = 0;
+    let createUserCalls = 0;
+
+    server.use(
+      http.post(`${API_BASE}/crypto/pqc-challenge`, () => {
+        challengeCalls += 1;
+        return undefined;
+      }),
+      http.post(`${API_BASE}/users`, () => {
+        createUserCalls += 1;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('casey.admin', 'users');
+    await screen.findByText('Casey Morales');
+
+    await user.click(screen.getByRole('button', { name: /create manually/i }));
+    const createForm = screen.getByRole('form', { name: /create user/i });
+    const usernameInput = within(createForm).getByLabelText(/^username$/i);
+    const displayNameInput = within(createForm).getByLabelText(/display name/i);
+    const emailInput = within(createForm).getByLabelText(/email \(optional\)/i);
+    const passwordInput = within(createForm).getByLabelText(/initial password/i);
+    const submitBtn = within(createForm).getByRole('button', { name: /^create user$/i });
+
+    await user.type(usernameInput, 'a');
+    await user.type(displayNameInput, 'Taylor Auditor');
+    await user.type(emailInput, 'taylor@invalid');
+    await user.type(passwordInput, 'synthetic-pqc-pass-9');
+
+    // Both username and email invalid -> focuses username first in DOM order, skips sealing and API.
+    await user.click(submitBtn);
+    expect(
+      within(createForm).getByText(/username must be between 2 and 64 characters/i),
+    ).toBeInTheDocument();
+    expect(within(createForm).getByText(/enter a valid email address/i)).toBeInTheDocument();
+    expect(usernameInput).toHaveFocus();
+    expect(challengeCalls).toBe(0);
+    expect(createUserCalls).toBe(0);
+
+    // Fix username -> clears username error; resubmit focuses malformed email, still skips sealing and API.
+    await user.clear(usernameInput);
+    await user.type(usernameInput, 'taylor.auditor');
+    expect(
+      within(createForm).queryByText(/username must be between 2 and 64 characters/i),
+    ).not.toBeInTheDocument();
+
+    await user.click(submitBtn);
+    expect(within(createForm).getByText(/enter a valid email address/i)).toBeInTheDocument();
+    expect(emailInput).toHaveAttribute('aria-invalid', 'true');
+    expect(emailInput).toHaveFocus();
+    expect(challengeCalls).toBe(0);
+    expect(createUserCalls).toBe(0);
+
+    // Clearing optional email clears error and passes client validation.
+    await user.clear(emailInput);
+    expect(within(createForm).queryByText(/enter a valid email address/i)).not.toBeInTheDocument();
+
+    await user.click(submitBtn);
+    expect(await screen.findByText(/created user taylor\.auditor/i)).toBeInTheDocument();
+    expect(challengeCalls).toBe(1);
+    expect(createUserCalls).toBe(1);
+  });
+
+  it('validates optional email in EditUserAccessPanel, blocks dirty-guard save on invalid email, and allows clearing email', async () => {
+    const user = userEvent.setup();
+    let patchCalls = 0;
+
+    server.use(
+      http.patch(`${API_BASE}/users/:id`, () => {
+        patchCalls += 1;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('casey.admin', 'users');
+    await screen.findByText('Casey Morales');
+
+    const alexCard = screen.getByRole('article', { name: /user alex\.steward/i });
+    await user.click(within(alexCard).getByRole('button', { name: /edit access/i }));
+    const alexForm = within(alexCard).getByRole('form', {
+      name: /edit access for alex\.steward/i,
+    });
+    const emailInput = within(alexForm).getByLabelText(/email \(optional\)/i);
+
+    await user.clear(emailInput);
+    await user.type(emailInput, 'taylor@invalid');
+
+    // Submit blocks API call, shows inline error on email, and focuses email input.
+    await user.click(within(alexForm).getByRole('button', { name: /^save user access$/i }));
+    expect(within(alexForm).getByText(/enter a valid email address/i)).toBeInTheDocument();
+    expect(emailInput).toHaveAttribute('aria-invalid', 'true');
+    expect(emailInput).toHaveFocus();
+    expect(patchCalls).toBe(0);
+
+    // Dirty-guard dialog disables Save & continue and explains why.
+    await user.click(within(alexCard).getByRole('button', { name: /close editor/i }));
+    const dirtyDialog = await screen.findByRole('dialog', {
+      name: /unsaved user access changes/i,
+    });
+    const saveAndContinueBtn = within(dirtyDialog).getByRole('button', {
+      name: /save & continue/i,
+    });
+    expect(saveAndContinueBtn).toBeDisabled();
+    expect(saveAndContinueBtn).toHaveAccessibleDescription(/enter a valid email address/i);
+    await user.click(within(dirtyDialog).getByRole('button', { name: /^stay$/i }));
+
+    // Clearing email clears error and saves cleanly.
+    await user.clear(emailInput);
+    expect(within(alexForm).queryByText(/enter a valid email address/i)).not.toBeInTheDocument();
+    await user.click(within(alexForm).getByRole('button', { name: /^save user access$/i }));
+
+    expect(await screen.findByText(/updated access for alex\.steward/i)).toBeInTheDocument();
+    expect(patchCalls).toBe(1);
+  });
 });
