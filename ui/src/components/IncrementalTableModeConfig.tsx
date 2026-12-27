@@ -606,7 +606,11 @@ export function IncrementalTableModeConfig({
               fallback="Failed to load pipelines bound to this policy."
               onRetry={() => {
                 setRetryingPipelinesError(pipelinesBannerError);
-                void pipelinesQuery.refetch();
+                void pipelinesQuery.refetch().finally(() => {
+                  if (isMountedRef.current) {
+                    setRetryingPipelinesError(null);
+                  }
+                });
               }}
               isRetrying={pipelinesQuery.isFetching}
               returnFocusRef={watermarkStatusStripRef}
@@ -652,8 +656,16 @@ export function IncrementalTableModeConfig({
                     title="Unable to load committed watermark."
                     fallback="Failed to load committed watermark status."
                     onRetry={() => {
+                      const requestContextKey = activeContextKey;
                       setRetryingWatermarksError(watermarksBannerError);
-                      void watermarksQuery.refetch();
+                      void watermarksQuery.refetch().finally(() => {
+                        if (
+                          isMountedRef.current &&
+                          activeContextKeyRef.current === requestContextKey
+                        ) {
+                          setRetryingWatermarksError(null);
+                        }
+                      });
                     }}
                     isRetrying={watermarksQuery.isFetching}
                     returnFocusRef={watermarkStatusStripRef}
