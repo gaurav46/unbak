@@ -1796,13 +1796,13 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     expect(within(formRegion).getByLabelText(/property 2 json key/i)).toHaveValue('severity');
     expect(within(formRegion).getByLabelText(/property 3 json key/i)).toHaveValue('source_url');
 
-    // Live JSON preview reflects seeded custom properties
+    // Live JSON preview reflects seeded custom properties with real server event schema values
     const preview = within(formRegion).getByTestId('webhook-live-json-preview');
     expect(preview.textContent).toContain(
-      '"title": "pqc_key_rotation_overdue: ML-KEM-768 rotation window exceeded"',
+      '"title": "pqc_keys_rotated: casey.admin rotated NIST PQC keys (KEM key_01, Audit audit_01)"',
     );
-    expect(preview.textContent).toContain('"severity": "high"');
-    expect(preview.textContent).toContain('"source_url": "/security-audit/pqc-keys/key_01"');
+    expect(preview.textContent).toContain('"severity": "warning"');
+    expect(preview.textContent).toContain('"source_url": "/security"');
 
     // Clicking a variable chip inserts into the focused value template input
     const prop1Val = within(formRegion).getByLabelText(/property 1 value template/i);
@@ -1812,6 +1812,27 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     expect(within(formRegion).getByTestId('webhook-live-json-preview').textContent).toContain(
       '2026-12-25T16:00:00Z',
     );
+
+    // Unknown tokens (including Object.prototype keys) remain verbatim in preview substitution
+    await user.click(prop1Val);
+    await user.paste(' {unknown_token} {toString}');
+    expect(within(formRegion).getByTestId('webhook-live-json-preview').textContent).toContain(
+      '{unknown_token} {toString}',
+    );
+
+    // Switching to Default payload mode shows the aligned 14-field payload with boolean is_test
+    await user.click(within(formRegion).getByRole('button', { name: /default payload/i }));
+    const defaultPreview = JSON.parse(
+      within(formRegion).getByTestId('webhook-live-json-preview').textContent ?? '{}',
+    ) as Record<string, unknown>;
+    expect(defaultPreview).toMatchObject({
+      event_kind: 'pqc_keys_rotated',
+      severity: 'warning',
+      screen: 'security',
+      console_path: '/security',
+      summary: 'casey.admin rotated NIST PQC keys (KEM key_01, Audit audit_01)',
+      is_test: false,
+    });
 
     // Collapsing Live JSON preview hides the <pre>
     await user.click(within(formRegion).getByRole('button', { name: /live json preview/i }));

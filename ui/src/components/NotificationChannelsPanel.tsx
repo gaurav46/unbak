@@ -49,6 +49,7 @@ import {
   useWorkspaceSmtpSettings,
 } from '../api/hooks';
 import type {
+  EventSeverity,
   NotificationChannel,
   NotificationChannelKind,
   NotificationDelivery,
@@ -225,7 +226,24 @@ const GENERIC_WEBHOOK_TABS: readonly TabItem<GenericWebhookEditorTab>[] = [
   { id: 'body', label: 'Message Body' },
 ];
 
-const PRIMARY_WEBHOOK_VARIABLES: readonly string[] = [
+interface SampleWebhookEventValues {
+  readonly delivery_id: string;
+  readonly event_id: string;
+  readonly event_kind: RealtimeEventKind;
+  readonly severity: EventSeverity;
+  readonly occurred_at: string;
+  readonly screen: string;
+  readonly console_path: string;
+  readonly actor_username: string;
+  readonly actor_role: string;
+  readonly resource_kind: string;
+  readonly resource_id: string;
+  readonly parent_id: string;
+  readonly summary: string;
+  readonly is_test: 'true' | 'false';
+}
+
+const PRIMARY_WEBHOOK_VARIABLES: readonly (keyof SampleWebhookEventValues)[] = [
   'event_kind',
   'severity',
   'summary',
@@ -234,7 +252,7 @@ const PRIMARY_WEBHOOK_VARIABLES: readonly string[] = [
   'occurred_at',
 ];
 
-const ADDITIONAL_WEBHOOK_VARIABLES: readonly string[] = [
+const ADDITIONAL_WEBHOOK_VARIABLES: readonly (keyof SampleWebhookEventValues)[] = [
   'delivery_id',
   'event_id',
   'screen',
@@ -245,20 +263,20 @@ const ADDITIONAL_WEBHOOK_VARIABLES: readonly string[] = [
   'is_test',
 ];
 
-const SAMPLE_WEBHOOK_EVENT_VALUES: Readonly<Record<string, string>> = {
+const SAMPLE_WEBHOOK_EVENT_VALUES: SampleWebhookEventValues = {
   delivery_id: '00000000-0000-4000-80ff-000000000042',
   event_id: '00000000-0000-4000-80ee-000000000099',
-  event_kind: 'pqc_key_rotation_overdue',
-  severity: 'high',
+  event_kind: 'pqc_keys_rotated',
+  severity: 'warning',
   occurred_at: '2026-12-25T16:00:00Z',
   screen: 'security',
-  console_path: '/security-audit/pqc-keys/key_01',
+  console_path: '/security',
   actor_username: 'casey.admin',
   actor_role: 'admin',
   resource_kind: 'pqc_key',
   resource_id: 'key_01',
   parent_id: 'prod-analytics',
-  summary: 'ML-KEM-768 rotation window exceeded',
+  summary: 'casey.admin rotated NIST PQC keys (KEM key_01, Audit audit_01)',
   is_test: 'false',
 };
 
@@ -297,6 +315,10 @@ function isReservedHeaderName(name: string): boolean {
   );
 }
 
+function isSampleWebhookVariable(token: string): token is keyof SampleWebhookEventValues {
+  return Object.hasOwn(SAMPLE_WEBHOOK_EVENT_VALUES, token);
+}
+
 function renderWebhookTemplatePreview(template: string): string {
   let out = '';
   let i = 0;
@@ -313,9 +335,8 @@ function renderWebhookTemplatePreview(template: string): string {
       break;
     }
     const token = template.slice(open + 1, close);
-    const replacement = SAMPLE_WEBHOOK_EVENT_VALUES[token];
-    if (replacement !== undefined) {
-      out += replacement;
+    if (isSampleWebhookVariable(token)) {
+      out += SAMPLE_WEBHOOK_EVENT_VALUES[token];
     } else {
       out += template.slice(open, close + 1);
     }
