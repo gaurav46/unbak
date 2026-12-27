@@ -9047,7 +9047,7 @@ function RunDetail({
                               className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors focus-ring-visible ${
                                 active
                                   ? 'border-indigo-300 bg-indigo-50 text-indigo-900'
-                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
+                                  : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
                               }`}
                             >
                               <span>{chip.label}</span>{' '}
@@ -9064,7 +9064,7 @@ function RunDetail({
                         aria-label="Error Category"
                         value={categoryFilter}
                         onChange={(e) => setCategoryFilter(e.target.value)}
-                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-slate-300 focus-ring-visible"
+                        className="rounded-lg border border-outline bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-outline focus-ring-visible"
                       >
                         {ERROR_CATEGORY_FILTER_OPTIONS.map((opt) => (
                           <option key={opt.value} value={opt.value}>
