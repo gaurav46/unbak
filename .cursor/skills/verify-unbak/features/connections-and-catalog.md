@@ -11,7 +11,7 @@ Operators and administrators register backup or database source connections (`ms
 
 ## How to get to it (user POV)
 
-- **Web UI Connections & Snapshots:** Default landing screen after sign-in, or click **Connections & Snapshots** in the navigation rail (`/connections`).
+- **Web UI Connections & Snapshots:** Default landing screen after sign-in for roles with `connections:manage` (`admin` and `operator`; `approver`, `data_steward`, and `viewer` land on `/approvals`, `/classifications`, and `/catalog`, respectively), or click **Connections & Snapshots** in the navigation rail (`/connections`).
 - **Web UI Catalog Explorer:** Click **Catalog Explorer** in the navigation rail (`/catalog`), or click a snapshot card's inspect action from **Connections & Snapshots**.
 - **REST API:** `GET /api/connections`, `POST /api/connections`, `PATCH /api/connections/{id}`, `DELETE /api/connections/{id}`, `GET /api/sinks`, `POST /api/sinks`, `GET /api/connections/{id}/snapshots`.
 

@@ -323,6 +323,152 @@ function parseDollarQuoteTag(sql: string, start: number): { tagEnd: number; tag:
   return null;
 }
 
+const UNTERMINATED_QUOTE_MESSAGES = {
+  39: 'Unterminated single-quoted string literal.',
+  34: 'Unterminated double-quoted identifier.',
+  96: 'Unterminated backtick-quoted identifier.',
+} as const;
+
+type SqlQuoteCode = keyof typeof UNTERMINATED_QUOTE_MESSAGES;
+
+interface SqlCursor {
+  readonly sql: string;
+  readonly len: number;
+  pos: number;
+  line: number;
+  column: number;
+  position(): Position;
+  advance(count?: number): void;
+}
+
+function createSqlCursor(sql: string): SqlCursor {
+  const cursor: SqlCursor = {
+    sql,
+    len: sql.length,
+    pos: 0,
+    line: 1,
+    column: 1,
+    position(): Position {
+      return { line: cursor.line, column: cursor.column, offset: cursor.pos };
+    },
+    advance(count = 1): void {
+      for (let i = 0; i < count && cursor.pos < cursor.len; i += 1) {
+        if (sql.charCodeAt(cursor.pos) === 10) {
+          cursor.line += 1;
+          cursor.column = 1;
+        } else {
+          cursor.column += 1;
+        }
+        cursor.pos += 1;
+      }
+    },
+  };
+  return cursor;
+}
+
+function scanLineComment(cursor: SqlCursor, consumeNewline = true): string {
+  const start = cursor.pos;
+  cursor.advance(2);
+  while (cursor.pos < cursor.len && cursor.sql.charCodeAt(cursor.pos) !== 10) {
+    cursor.advance();
+  }
+  const text = cursor.sql.slice(start, cursor.pos);
+  if (consumeNewline && cursor.pos < cursor.len && cursor.sql.charCodeAt(cursor.pos) === 10) {
+    cursor.advance();
+  }
+  return text;
+}
+
+function scanBlockComment(cursor: SqlCursor): { text: string; closed: boolean } {
+  const start = cursor.pos;
+  cursor.advance(2);
+  let depth = 1;
+  while (cursor.pos < cursor.len && depth > 0) {
+    if (cursor.sql.charCodeAt(cursor.pos) === 47 && cursor.sql.charCodeAt(cursor.pos + 1) === 42) {
+      depth += 1;
+      cursor.advance(2);
+    } else if (
+      cursor.sql.charCodeAt(cursor.pos) === 42 &&
+      cursor.sql.charCodeAt(cursor.pos + 1) === 47
+    ) {
+      depth -= 1;
+      cursor.advance(2);
+    } else {
+      cursor.advance();
+    }
+  }
+  return { text: cursor.sql.slice(start, cursor.pos), closed: depth === 0 };
+}
+
+function scanRawQuotedToken(
+  cursor: SqlCursor,
+  quoteCode: SqlQuoteCode,
+  allowBackslashEscape: boolean,
+): { text: string; closed: boolean } {
+  const start = cursor.pos;
+  cursor.advance();
+  let closed = false;
+  while (cursor.pos < cursor.len) {
+    const ch = cursor.sql.charCodeAt(cursor.pos);
+    cursor.advance();
+    if (allowBackslashEscape && ch === 92) {
+      if (cursor.pos < cursor.len) {
+        cursor.advance();
+      }
+      continue;
+    }
+    if (ch === quoteCode) {
+      if (cursor.sql.charCodeAt(cursor.pos) === quoteCode) {
+        cursor.advance();
+      } else {
+        closed = true;
+        break;
+      }
+    }
+  }
+  return { text: cursor.sql.slice(start, cursor.pos), closed };
+}
+
+function scanDollarQuotedToken(
+  cursor: SqlCursor,
+  tagMatch: { tagEnd: number; tag: string },
+): { text: string; closed: boolean } {
+  const start = cursor.pos;
+  cursor.advance(tagMatch.tagEnd - cursor.pos);
+  const endIdx = cursor.sql.indexOf(tagMatch.tag, cursor.pos);
+  if (endIdx === -1) {
+    cursor.advance(cursor.len - cursor.pos);
+    return { text: cursor.sql.slice(start, cursor.pos), closed: false };
+  }
+  cursor.advance(endIdx + tagMatch.tag.length - cursor.pos);
+  return { text: cursor.sql.slice(start, cursor.pos), closed: true };
+}
+
+function scanClickHouseQuotedValue(cursor: SqlCursor, quoteCode: SqlQuoteCode): string {
+  const quoteChar = String.fromCharCode(quoteCode);
+  cursor.advance();
+  let value = '';
+  while (cursor.pos < cursor.len) {
+    const ch = cursor.sql.charCodeAt(cursor.pos);
+    const charStr = cursor.sql[cursor.pos]!;
+    cursor.advance();
+    if (ch === 92 && cursor.pos < cursor.len) {
+      value += cursor.sql[cursor.pos]!;
+      cursor.advance();
+    } else if (ch === quoteCode) {
+      if (cursor.sql.charCodeAt(cursor.pos) === quoteCode) {
+        value += quoteChar;
+        cursor.advance();
+      } else {
+        break;
+      }
+    } else {
+      value += charStr;
+    }
+  }
+  return value;
+}
+
 interface ScanResult {
   statementHeads: SqlHeadToken[][];
   structuralDiagnostics: PostJobSqlDiagnostic[];
@@ -337,11 +483,8 @@ interface ScanResult {
  *    1-based line/column and 0-based offset coordinates.
  */
 function scanSqlStructureAndHeads(sql: string, dialect: PostJobSqlDialect): ScanResult {
-  const len = sql.length;
+  const cursor = createSqlCursor(sql);
   const allowBackslashEscape = dialect === 'clickhouse';
-  let pos = 0;
-  let line = 1;
-  let column = 1;
   const openParens: Position[] = [];
   const statements: SqlHeadToken[][] = [];
   let current: SqlHeadToken[] = [];
@@ -351,54 +494,25 @@ function scanSqlStructureAndHeads(sql: string, dialect: PostJobSqlDialect): Scan
   let prevTopWord: { upper: string; pos: Position } | null = null;
   let prevPrevTopWord: string | null = null;
 
-  const advance = (count = 1) => {
-    for (let i = 0; i < count && pos < len; i += 1) {
-      if (sql.charCodeAt(pos) === 10) {
-        line += 1;
-        column = 1;
-      } else {
-        column += 1;
-      }
-      pos += 1;
-    }
-  };
-
-  while (pos < len) {
-    const code = sql.charCodeAt(pos);
+  while (cursor.pos < cursor.len) {
+    const code = sql.charCodeAt(cursor.pos);
 
     if (isAsciiWhitespace(code)) {
-      advance();
+      cursor.advance();
       continue;
     }
 
     // Line comment: -- ... \n
-    if (code === 45 && sql.charCodeAt(pos + 1) === 45) {
-      advance(2);
-      while (pos < len) {
-        const isNewline = sql.charCodeAt(pos) === 10;
-        advance();
-        if (isNewline) break;
-      }
+    if (code === 45 && sql.charCodeAt(cursor.pos + 1) === 45) {
+      scanLineComment(cursor, true);
       continue;
     }
 
     // Nested block comment: /* ... */
-    if (code === 47 && sql.charCodeAt(pos + 1) === 42) {
-      const commentStart: Position = { line, column, offset: pos };
-      advance(2);
-      let depth = 1;
-      while (pos < len && depth > 0) {
-        if (sql.charCodeAt(pos) === 47 && sql.charCodeAt(pos + 1) === 42) {
-          depth += 1;
-          advance(2);
-        } else if (sql.charCodeAt(pos) === 42 && sql.charCodeAt(pos + 1) === 47) {
-          depth -= 1;
-          advance(2);
-        } else {
-          advance();
-        }
-      }
-      if (depth > 0) {
+    if (code === 47 && sql.charCodeAt(cursor.pos + 1) === 42) {
+      const commentStart = cursor.position();
+      const { closed } = scanBlockComment(cursor);
+      if (!closed) {
         structuralDiagnostics.push({
           severity: 'warning',
           source: 'syntax',
@@ -409,117 +523,20 @@ function scanSqlStructureAndHeads(sql: string, dialect: PostJobSqlDialect): Scan
       continue;
     }
 
-    // Single-quoted string literal: '...' (with '' escaping, plus \' in ClickHouse mode)
-    if (code === 39) {
-      const quoteStart: Position = { line, column, offset: pos };
+    // Quoted strings and identifiers: '...', "...", `...`
+    if (code === 39 || code === 34 || code === 96) {
+      const quoteStart = cursor.position();
       if (openParens.length === 0 && current.length < MAX_HEAD_TOKENS) {
         current.push({ kind: 'other', ...quoteStart });
       }
       prevPrevTopWord = prevTopWord?.upper ?? null;
       prevTopWord = null;
-      advance();
-      let closed = false;
-      while (pos < len) {
-        const ch = sql.charCodeAt(pos);
-        advance();
-        if (allowBackslashEscape && ch === 92) {
-          if (pos < len) {
-            advance();
-          }
-          continue;
-        }
-        if (ch === 39) {
-          if (sql.charCodeAt(pos) === 39) {
-            advance();
-          } else {
-            closed = true;
-            break;
-          }
-        }
-      }
+      const { closed } = scanRawQuotedToken(cursor, code, allowBackslashEscape);
       if (!closed) {
         structuralDiagnostics.push({
           severity: 'warning',
           source: 'syntax',
-          message: 'Unterminated single-quoted string literal.',
-          ...quoteStart,
-        });
-      }
-      continue;
-    }
-
-    // Double-quoted identifier: "..." (with "" escaping, plus \" in ClickHouse mode)
-    if (code === 34) {
-      const quoteStart: Position = { line, column, offset: pos };
-      if (openParens.length === 0 && current.length < MAX_HEAD_TOKENS) {
-        current.push({ kind: 'other', ...quoteStart });
-      }
-      prevPrevTopWord = prevTopWord?.upper ?? null;
-      prevTopWord = null;
-      advance();
-      let closed = false;
-      while (pos < len) {
-        const ch = sql.charCodeAt(pos);
-        advance();
-        if (allowBackslashEscape && ch === 92) {
-          if (pos < len) {
-            advance();
-          }
-          continue;
-        }
-        if (ch === 34) {
-          if (sql.charCodeAt(pos) === 34) {
-            advance();
-          } else {
-            closed = true;
-            break;
-          }
-        }
-      }
-      if (!closed) {
-        structuralDiagnostics.push({
-          severity: 'warning',
-          source: 'syntax',
-          message: 'Unterminated double-quoted identifier.',
-          ...quoteStart,
-        });
-      }
-      continue;
-    }
-
-    // Backtick-quoted identifier: `...` (with `` escaping, plus \` in ClickHouse mode)
-    if (code === 96) {
-      const quoteStart: Position = { line, column, offset: pos };
-      if (openParens.length === 0 && current.length < MAX_HEAD_TOKENS) {
-        current.push({ kind: 'other', ...quoteStart });
-      }
-      prevPrevTopWord = prevTopWord?.upper ?? null;
-      prevTopWord = null;
-      advance();
-      let closed = false;
-      while (pos < len) {
-        const ch = sql.charCodeAt(pos);
-        advance();
-        if (allowBackslashEscape && ch === 92) {
-          if (pos < len) {
-            advance();
-          }
-          continue;
-        }
-        if (ch === 96) {
-          if (sql.charCodeAt(pos) === 96) {
-            advance();
-          } else {
-            closed = true;
-            break;
-          }
-        }
-      }
-      if (!closed) {
-        structuralDiagnostics.push({
-          severity: 'warning',
-          source: 'syntax',
-          message: 'Unterminated backtick-quoted identifier.',
+          message: UNTERMINATED_QUOTE_MESSAGES[code],
           ...quoteStart,
         });
       }
@@ -528,26 +545,22 @@ function scanSqlStructureAndHeads(sql: string, dialect: PostJobSqlDialect): Scan
 
     // Dollar-quoted string: $tag$...$tag$ or $$...$$
     if (code === 36) {
-      const tagMatch = parseDollarQuoteTag(sql, pos);
+      const tagMatch = parseDollarQuoteTag(sql, cursor.pos);
       if (tagMatch) {
-        const quoteStart: Position = { line, column, offset: pos };
+        const quoteStart = cursor.position();
         if (openParens.length === 0 && current.length < MAX_HEAD_TOKENS) {
           current.push({ kind: 'other', ...quoteStart });
         }
         prevPrevTopWord = prevTopWord?.upper ?? null;
         prevTopWord = null;
-        advance(tagMatch.tagEnd - pos);
-        const endIdx = sql.indexOf(tagMatch.tag, pos);
-        if (endIdx === -1) {
+        const { closed } = scanDollarQuotedToken(cursor, tagMatch);
+        if (!closed) {
           structuralDiagnostics.push({
             severity: 'warning',
             source: 'syntax',
             message: `Unterminated dollar-quoted string (${tagMatch.tag}).`,
             ...quoteStart,
           });
-          advance(len - pos);
-        } else {
-          advance(endIdx + tagMatch.tag.length - pos);
         }
         continue;
       }
@@ -561,24 +574,24 @@ function scanSqlStructureAndHeads(sql: string, dialect: PostJobSqlDialect): Scan
       }
       prevTopWord = null;
       prevPrevTopWord = null;
-      advance();
+      cursor.advance();
       continue;
     }
 
     // Parentheses
     if (code === 40) {
-      const parenPos: Position = { line, column, offset: pos };
+      const parenPos = cursor.position();
       if (openParens.length === 0 && current.length < MAX_HEAD_TOKENS) {
         current.push({ kind: 'paren_group', ...parenPos });
       }
       openParens.push(parenPos);
       prevPrevTopWord = prevTopWord?.upper ?? null;
       prevTopWord = null;
-      advance();
+      cursor.advance();
       continue;
     }
     if (code === 41) {
-      const parenPos: Position = { line, column, offset: pos };
+      const parenPos = cursor.position();
       if (openParens.length === 0) {
         structuralDiagnostics.push({
           severity: 'warning',
@@ -591,23 +604,23 @@ function scanSqlStructureAndHeads(sql: string, dialect: PostJobSqlDialect): Scan
       }
       prevPrevTopWord = prevTopWord?.upper ?? null;
       prevTopWord = null;
-      advance();
+      cursor.advance();
       continue;
     }
 
     // Unquoted ASCII word / keyword
     if (isAsciiAlpha(code) || code === 95) {
-      const startPos: Position = { line, column, offset: pos };
-      advance();
-      while (pos < len) {
-        const ch = sql.charCodeAt(pos);
+      const startPos = cursor.position();
+      cursor.advance();
+      while (cursor.pos < cursor.len) {
+        const ch = sql.charCodeAt(cursor.pos);
         if (isAsciiAlpha(ch) || isAsciiDigit(ch) || ch === 95) {
-          advance();
+          cursor.advance();
         } else {
           break;
         }
       }
-      const upper = sql.slice(startPos.offset, pos).toUpperCase();
+      const upper = sql.slice(startPos.offset, cursor.pos).toUpperCase();
       if (openParens.length === 0) {
         if (current.length < MAX_HEAD_TOKENS) {
           current.push({
@@ -635,13 +648,13 @@ function scanSqlStructureAndHeads(sql: string, dialect: PostJobSqlDialect): Scan
     }
 
     if (openParens.length === 0 && current.length < MAX_HEAD_TOKENS) {
-      current.push({ kind: 'other', line, column, offset: pos });
+      current.push({ kind: 'other', ...cursor.position() });
     }
     if (openParens.length === 0) {
       prevPrevTopWord = prevTopWord?.upper ?? null;
       prevTopWord = null;
     }
-    advance();
+    cursor.advance();
   }
 
   if (current.length > 0) {
@@ -824,31 +837,16 @@ function tokenizeClickHouseStatements(sql: string): {
   statements: ClickHouseToken[][];
   controlDiagnostics: PostJobSqlDiagnostic[];
 } {
-  const len = sql.length;
-  let pos = 0;
-  let line = 1;
-  let column = 1;
+  const cursor = createSqlCursor(sql);
   const statements: ClickHouseToken[][] = [];
   let current: ClickHouseToken[] = [];
   const controlDiagnostics: PostJobSqlDiagnostic[] = [];
 
-  const advance = (count = 1) => {
-    for (let i = 0; i < count && pos < len; i += 1) {
-      if (sql.charCodeAt(pos) === 10) {
-        line += 1;
-        column = 1;
-      } else {
-        column += 1;
-      }
-      pos += 1;
-    }
-  };
-
-  while (pos < len) {
-    const code = sql.charCodeAt(pos);
+  while (cursor.pos < cursor.len) {
+    const code = sql.charCodeAt(cursor.pos);
 
     if (isAsciiWhitespace(code)) {
-      advance();
+      cursor.advance();
       continue;
     }
 
@@ -857,40 +855,21 @@ function tokenizeClickHouseStatements(sql: string): {
         severity: 'error',
         source: 'safety',
         message: 'Post-commit SQL contains disallowed control characters.',
-        line,
-        column,
-        offset: pos,
+        ...cursor.position(),
       });
-      advance();
+      cursor.advance();
       continue;
     }
 
     // Line comment
-    if (code === 45 && sql.charCodeAt(pos + 1) === 45) {
-      advance(2);
-      while (pos < len) {
-        const isNl = sql.charCodeAt(pos) === 10;
-        advance();
-        if (isNl) break;
-      }
+    if (code === 45 && sql.charCodeAt(cursor.pos + 1) === 45) {
+      scanLineComment(cursor, true);
       continue;
     }
 
     // Nested block comment
-    if (code === 47 && sql.charCodeAt(pos + 1) === 42) {
-      advance(2);
-      let depth = 1;
-      while (pos < len && depth > 0) {
-        if (sql.charCodeAt(pos) === 47 && sql.charCodeAt(pos + 1) === 42) {
-          depth += 1;
-          advance(2);
-        } else if (sql.charCodeAt(pos) === 42 && sql.charCodeAt(pos + 1) === 47) {
-          depth -= 1;
-          advance(2);
-        } else {
-          advance();
-        }
-      }
+    if (code === 47 && sql.charCodeAt(cursor.pos + 1) === 42) {
+      scanBlockComment(cursor);
       continue;
     }
 
@@ -899,105 +878,63 @@ function tokenizeClickHouseStatements(sql: string): {
         statements.push(current);
         current = [];
       }
-      advance();
+      cursor.advance();
       continue;
     }
 
-    const startPos: Position = { line, column, offset: pos };
+    const startPos = cursor.position();
 
     if (code === 46) {
-      advance();
+      cursor.advance();
       current.push({ kind: 'dot', value: '.', ...startPos });
       continue;
     }
     if (code === 40) {
-      advance();
+      cursor.advance();
       current.push({ kind: 'lparen', value: '(', ...startPos });
       continue;
     }
     if (code === 41) {
-      advance();
+      cursor.advance();
       current.push({ kind: 'rparen', value: ')', ...startPos });
       continue;
     }
 
-    if (code === 39) {
-      advance();
-      let lit = '';
-      while (pos < len) {
-        const ch = sql.charCodeAt(pos);
-        const charStr = sql[pos]!;
-        advance();
-        if (ch === 92 && pos < len) {
-          lit += sql[pos]!;
-          advance();
-        } else if (ch === 39) {
-          if (sql.charCodeAt(pos) === 39) {
-            lit += "'";
-            advance();
-          } else {
-            break;
-          }
-        } else {
-          lit += charStr;
-        }
-      }
-      current.push({ kind: 'string_literal', value: lit, ...startPos });
-      continue;
-    }
-
-    if (code === 34 || code === 96) {
-      const quoteCode = code;
-      const quoteChar = sql[pos]!;
-      advance();
-      let ident = '';
-      while (pos < len) {
-        const ch = sql.charCodeAt(pos);
-        const charStr = sql[pos]!;
-        advance();
-        if (ch === 92 && pos < len) {
-          ident += sql[pos]!;
-          advance();
-        } else if (ch === quoteCode) {
-          if (sql.charCodeAt(pos) === quoteCode) {
-            ident += quoteChar;
-            advance();
-          } else {
-            break;
-          }
-        } else {
-          ident += charStr;
-        }
-      }
-      current.push({ kind: 'quoted_ident', value: ident, ...startPos });
+    if (code === 39 || code === 34 || code === 96) {
+      const value = scanClickHouseQuotedValue(cursor, code);
+      current.push({
+        kind: code === 39 ? 'string_literal' : 'quoted_ident',
+        value,
+        ...startPos,
+      });
       continue;
     }
 
     if (isAsciiAlpha(code) || code === 95) {
-      advance();
-      while (pos < len) {
-        const ch = sql.charCodeAt(pos);
+      cursor.advance();
+      while (cursor.pos < cursor.len) {
+        const ch = sql.charCodeAt(cursor.pos);
         if (isAsciiAlpha(ch) || isAsciiDigit(ch) || ch === 95) {
-          advance();
+          cursor.advance();
         } else {
           break;
         }
       }
-      current.push({ kind: 'word', value: sql.slice(startPos.offset, pos), ...startPos });
+      current.push({ kind: 'word', value: sql.slice(startPos.offset, cursor.pos), ...startPos });
       continue;
     }
 
     if (isAsciiDigit(code)) {
-      advance();
-      while (pos < len && isAsciiDigit(sql.charCodeAt(pos))) {
-        advance();
+      cursor.advance();
+      while (cursor.pos < cursor.len && isAsciiDigit(sql.charCodeAt(cursor.pos))) {
+        cursor.advance();
       }
-      current.push({ kind: 'number', value: sql.slice(startPos.offset, pos), ...startPos });
+      current.push({ kind: 'number', value: sql.slice(startPos.offset, cursor.pos), ...startPos });
       continue;
     }
 
-    const other = sql[pos]!;
-    advance();
+    const other = sql[cursor.pos]!;
+    cursor.advance();
     current.push({ kind: 'punct', value: other, ...startPos });
   }
 
@@ -1082,6 +1019,43 @@ function parseClickHouseScopedTarget(
   return { nextIndex: pos + 1, error: null };
 }
 
+function checkNoClickHouseTrailingTokens(
+  tokens: readonly ClickHouseToken[],
+  nextIndex: number,
+  statementLabel: string,
+): PostJobSqlDiagnostic | null {
+  if (nextIndex === tokens.length) {
+    return null;
+  }
+  const trailing = tokens[nextIndex]!;
+  return {
+    severity: 'error',
+    source: 'safety',
+    message: `Unexpected trailing tokens in \`${statementLabel}\` statement.`,
+    line: trailing.line,
+    column: trailing.column,
+    offset: trailing.offset,
+  };
+}
+
+function validateClickHouseScopedTargetOnly(
+  tokens: readonly ClickHouseToken[],
+  targetIndex: number,
+  allowedDatabase: string | null | undefined,
+  role: string,
+  statementLabel: string,
+): PostJobSqlDiagnostic | null {
+  const { nextIndex, error } = parseClickHouseScopedTarget(
+    tokens,
+    targetIndex,
+    allowedDatabase,
+    role,
+    tokens[targetIndex - 1]!,
+  );
+  if (error) return error;
+  return checkNoClickHouseTrailingTokens(tokens, nextIndex, statementLabel);
+}
+
 /**
  * Mirrors `validate_single_statement` in `crates/unbak-core/src/post_commit_sql.rs`.
  */
@@ -1117,26 +1091,13 @@ function validateClickHouseStatement(
       (isChKeyword(tokens[1], 'REFRESH') || isChKeyword(tokens[1], 'WAIT')) &&
       isChKeyword(tokens[2], 'VIEW')
     ) {
-      const { nextIndex, error } = parseClickHouseScopedTarget(
+      return validateClickHouseScopedTargetOnly(
         tokens,
         3,
         allowedDatabase,
         'view',
-        tokens[2]!,
+        'SYSTEM REFRESH/WAIT VIEW',
       );
-      if (error) return error;
-      if (nextIndex !== tokens.length) {
-        const trailing = tokens[nextIndex]!;
-        return {
-          severity: 'error',
-          source: 'safety',
-          message: 'Unexpected trailing tokens in `SYSTEM REFRESH/WAIT VIEW` statement.',
-          line: trailing.line,
-          column: trailing.column,
-          offset: trailing.offset,
-        };
-      }
-      return null;
     }
 
     if (
@@ -1152,26 +1113,13 @@ function validateClickHouseStatement(
       isChKeyword(tokens[1], 'RELOAD') &&
       isChKeyword(tokens[2], 'DICTIONARY')
     ) {
-      const { nextIndex, error } = parseClickHouseScopedTarget(
+      return validateClickHouseScopedTargetOnly(
         tokens,
         3,
         allowedDatabase,
         'dictionary',
-        tokens[2]!,
+        'SYSTEM RELOAD DICTIONARY',
       );
-      if (error) return error;
-      if (nextIndex !== tokens.length) {
-        const trailing = tokens[nextIndex]!;
-        return {
-          severity: 'error',
-          source: 'safety',
-          message: 'Unexpected trailing tokens in `SYSTEM RELOAD DICTIONARY` statement.',
-          line: trailing.line,
-          column: trailing.column,
-          offset: trailing.offset,
-        };
-      }
-      return null;
     }
 
     return {
@@ -1192,26 +1140,13 @@ function validateClickHouseStatement(
     isChKeyword(tokens[1], 'MATERIALIZED') &&
     isChKeyword(tokens[2], 'VIEW')
   ) {
-    const { nextIndex, error } = parseClickHouseScopedTarget(
+    return validateClickHouseScopedTargetOnly(
       tokens,
       3,
       allowedDatabase,
       'view',
-      tokens[2]!,
+      'REFRESH MATERIALIZED VIEW',
     );
-    if (error) return error;
-    if (nextIndex !== tokens.length) {
-      const trailing = tokens[nextIndex]!;
-      return {
-        severity: 'error',
-        source: 'safety',
-        message: 'Unexpected trailing tokens in `REFRESH MATERIALIZED VIEW` statement.',
-        line: trailing.line,
-        column: trailing.column,
-        offset: trailing.offset,
-      };
-    }
-    return null;
   }
 
   // 4. OPTIMIZE TABLE [db.]table [PARTITION [ID] <value>] [FINAL] [DEDUPLICATE]
@@ -1256,18 +1191,7 @@ function validateClickHouseStatement(
       idx += 1;
     }
 
-    if (idx !== tokens.length) {
-      const trailing = tokens[idx]!;
-      return {
-        severity: 'error',
-        source: 'safety',
-        message: 'Unexpected trailing tokens in `OPTIMIZE TABLE` statement.',
-        line: trailing.line,
-        column: trailing.column,
-        offset: trailing.offset,
-      };
-    }
-    return null;
+    return checkNoClickHouseTrailingTokens(tokens, idx, 'OPTIMIZE TABLE');
   }
 
   return {
@@ -1334,115 +1258,80 @@ export function validatePostJobSql(
 }
 
 function tokenizeForFormat(sql: string): FormatToken[] {
-  const len = sql.length;
-  let pos = 0;
+  const cursor = createSqlCursor(sql);
   const tokens: FormatToken[] = [];
 
-  while (pos < len) {
-    const code = sql.charCodeAt(pos);
+  while (cursor.pos < cursor.len) {
+    const code = sql.charCodeAt(cursor.pos);
 
     if (isAsciiWhitespace(code)) {
-      pos += 1;
+      cursor.advance();
       continue;
     }
 
     // Line comment
-    if (code === 45 && sql.charCodeAt(pos + 1) === 45) {
-      const start = pos;
-      pos += 2;
-      while (pos < len && sql.charCodeAt(pos) !== 10) {
-        pos += 1;
-      }
-      tokens.push({ kind: 'line_comment', text: sql.slice(start, pos).trimEnd() });
+    if (code === 45 && sql.charCodeAt(cursor.pos + 1) === 45) {
+      tokens.push({ kind: 'line_comment', text: scanLineComment(cursor, false).trimEnd() });
       continue;
     }
 
     // Nested block comment
-    if (code === 47 && sql.charCodeAt(pos + 1) === 42) {
-      const start = pos;
-      pos += 2;
-      let depth = 1;
-      while (pos < len && depth > 0) {
-        if (sql.charCodeAt(pos) === 47 && sql.charCodeAt(pos + 1) === 42) {
-          depth += 1;
-          pos += 2;
-        } else if (sql.charCodeAt(pos) === 42 && sql.charCodeAt(pos + 1) === 47) {
-          depth -= 1;
-          pos += 2;
-        } else {
-          pos += 1;
-        }
-      }
-      tokens.push({ kind: 'block_comment', text: sql.slice(start, pos) });
+    if (code === 47 && sql.charCodeAt(cursor.pos + 1) === 42) {
+      const { text } = scanBlockComment(cursor);
+      tokens.push({ kind: 'block_comment', text });
       continue;
     }
 
     // Quoted strings and identifiers ('...', "...", `...`)
     if (code === 39 || code === 34 || code === 96) {
-      const quote = code;
-      const start = pos;
-      pos += 1;
-      while (pos < len) {
-        const ch = sql.charCodeAt(pos);
-        pos += 1;
-        if (ch === quote) {
-          if (sql.charCodeAt(pos) === quote) {
-            pos += 1;
-          } else {
-            break;
-          }
-        }
-      }
-      tokens.push({ kind: 'quoted', text: sql.slice(start, pos) });
+      const { text } = scanRawQuotedToken(cursor, code, false);
+      tokens.push({ kind: 'quoted', text });
       continue;
     }
 
     // Dollar-quoted string
     if (code === 36) {
-      const tagMatch = parseDollarQuoteTag(sql, pos);
+      const tagMatch = parseDollarQuoteTag(sql, cursor.pos);
       if (tagMatch) {
-        const start = pos;
-        pos = tagMatch.tagEnd;
-        const endIdx = sql.indexOf(tagMatch.tag, pos);
-        pos = endIdx === -1 ? len : endIdx + tagMatch.tag.length;
-        tokens.push({ kind: 'quoted', text: sql.slice(start, pos) });
+        const { text } = scanDollarQuotedToken(cursor, tagMatch);
+        tokens.push({ kind: 'quoted', text });
         continue;
       }
     }
 
     if (code === 40) {
       tokens.push({ kind: 'lparen', text: '(' });
-      pos += 1;
+      cursor.advance();
       continue;
     }
     if (code === 41) {
       tokens.push({ kind: 'rparen', text: ')' });
-      pos += 1;
+      cursor.advance();
       continue;
     }
     if (code === 44) {
       tokens.push({ kind: 'comma', text: ',' });
-      pos += 1;
+      cursor.advance();
       continue;
     }
     if (code === 59) {
       tokens.push({ kind: 'semicolon', text: ';' });
-      pos += 1;
+      cursor.advance();
       continue;
     }
     if (code === 46) {
       tokens.push({ kind: 'dot', text: '.' });
-      pos += 1;
+      cursor.advance();
       continue;
     }
-    if (code === 58 && sql.charCodeAt(pos + 1) === 58) {
+    if (code === 58 && sql.charCodeAt(cursor.pos + 1) === 58) {
       tokens.push({ kind: 'double_colon', text: '::' });
-      pos += 2;
+      cursor.advance(2);
       continue;
     }
 
     // Multi-char operators: <>, !=, <=, >=, ||, ->, ->>
-    const twoChar = sql.slice(pos, pos + 2);
+    const twoChar = sql.slice(cursor.pos, cursor.pos + 2);
     if (
       twoChar === '<>' ||
       twoChar === '!=' ||
@@ -1451,33 +1340,33 @@ function tokenizeForFormat(sql: string): FormatToken[] {
       twoChar === '||'
     ) {
       tokens.push({ kind: 'operator', text: twoChar });
-      pos += 2;
+      cursor.advance(2);
       continue;
     }
     if (twoChar === '->') {
-      if (sql.charCodeAt(pos + 2) === 62) {
+      if (sql.charCodeAt(cursor.pos + 2) === 62) {
         tokens.push({ kind: 'operator', text: '->>' });
-        pos += 3;
+        cursor.advance(3);
       } else {
         tokens.push({ kind: 'operator', text: '->' });
-        pos += 2;
+        cursor.advance(2);
       }
       continue;
     }
 
     // Word / identifier / keyword
     if (isAsciiAlpha(code) || code === 95) {
-      const start = pos;
-      pos += 1;
-      while (pos < len) {
-        const ch = sql.charCodeAt(pos);
+      const start = cursor.pos;
+      cursor.advance();
+      while (cursor.pos < cursor.len) {
+        const ch = sql.charCodeAt(cursor.pos);
         if (isAsciiAlpha(ch) || isAsciiDigit(ch) || ch === 95) {
-          pos += 1;
+          cursor.advance();
         } else {
           break;
         }
       }
-      const raw = sql.slice(start, pos);
+      const raw = sql.slice(start, cursor.pos);
       const upper = raw.toUpperCase();
       tokens.push({
         kind: 'word',
@@ -1489,23 +1378,23 @@ function tokenizeForFormat(sql: string): FormatToken[] {
 
     // Number literal (integer or decimal)
     if (isAsciiDigit(code)) {
-      const start = pos;
-      pos += 1;
-      while (pos < len && isAsciiDigit(sql.charCodeAt(pos))) {
-        pos += 1;
+      const start = cursor.pos;
+      cursor.advance();
+      while (cursor.pos < cursor.len && isAsciiDigit(sql.charCodeAt(cursor.pos))) {
+        cursor.advance();
       }
-      if (sql.charCodeAt(pos) === 46 && isAsciiDigit(sql.charCodeAt(pos + 1))) {
-        pos += 1;
-        while (pos < len && isAsciiDigit(sql.charCodeAt(pos))) {
-          pos += 1;
+      if (sql.charCodeAt(cursor.pos) === 46 && isAsciiDigit(sql.charCodeAt(cursor.pos + 1))) {
+        cursor.advance();
+        while (cursor.pos < cursor.len && isAsciiDigit(sql.charCodeAt(cursor.pos))) {
+          cursor.advance();
         }
       }
-      tokens.push({ kind: 'number', text: sql.slice(start, pos) });
+      tokens.push({ kind: 'number', text: sql.slice(start, cursor.pos) });
       continue;
     }
 
-    tokens.push({ kind: 'operator', text: sql[pos]! });
-    pos += 1;
+    tokens.push({ kind: 'operator', text: sql[cursor.pos]! });
+    cursor.advance();
   }
 
   return tokens;

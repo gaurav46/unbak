@@ -43,27 +43,6 @@ export interface TableRollupClockMetrics {
   mbPerSec: string | null;
 }
 
-export interface TableRollup {
-  tableKey: string;
-  tableSchema: string;
-  tableName: string;
-  status: TableRollupStatus;
-  partitions: RunPartition[];
-  totalPartitions: number;
-  completedPartitions: number;
-  failedPartitions: number;
-  leasedPartitions: number;
-  pendingPartitions: number;
-  rowsIn: number;
-  rowsOut: number;
-  bytesWritten: number;
-  earliestStartedAt: string | null;
-  latestFinishedAt: string | null;
-  elapsedSeconds: number | null;
-  rowsPerSec: string | null;
-  mbPerSec: string | null;
-}
-
 export interface FormattedThroughput {
   rowsPerSec: string | null;
   mbPerSec: string | null;
@@ -318,39 +297,4 @@ export function evaluateTableRollupMetrics(
     rowsPerSec: throughput.rowsPerSec,
     mbPerSec: throughput.mbPerSec,
   };
-}
-
-/**
- * Convenience composition of {@link buildStaticTableRollups} and {@link evaluateTableRollupMetrics}
- * retained for compatibility with unit tests and callers that evaluate a snapshot at a single timestamp.
- * @testOnly
- */
-export function buildTableRollups(
-  partitions: readonly RunPartition[],
-  nowMs?: number,
-  runContext?: TableRollupRunContext,
-): TableRollup[] {
-  return buildStaticTableRollups(partitions, runContext).map((rollup) => {
-    const metrics = evaluateTableRollupMetrics(rollup, nowMs);
-    return {
-      tableKey: rollup.tableKey,
-      tableSchema: rollup.tableSchema,
-      tableName: rollup.tableName,
-      status: rollup.status,
-      partitions: rollup.partitions,
-      totalPartitions: rollup.totalPartitions,
-      completedPartitions: rollup.completedPartitions,
-      failedPartitions: rollup.failedPartitions,
-      leasedPartitions: rollup.leasedPartitions,
-      pendingPartitions: rollup.pendingPartitions,
-      rowsIn: rollup.rowsIn,
-      rowsOut: rollup.rowsOut,
-      bytesWritten: rollup.bytesWritten,
-      earliestStartedAt: rollup.earliestStartedAt,
-      latestFinishedAt: rollup.latestFinishedAt,
-      elapsedSeconds: metrics.elapsedSeconds,
-      rowsPerSec: metrics.rowsPerSec,
-      mbPerSec: metrics.mbPerSec,
-    };
-  });
 }
