@@ -5,6 +5,7 @@
 //! canonical fields plus `prev_hash`, and is additionally signed with `ML-DSA-65` so any
 //! modification, deletion, reordering, or key forgery breaks [`verify_chain_with_pqc_decoded`].
 
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 
@@ -54,6 +55,36 @@ pub fn compute_entry_hash(
     metadata: &serde_json::Value,
     prev_hash: &str,
 ) -> Result<String> {
+    let mut meta_buf = Vec::new();
+    compute_entry_hash_with_buf(
+        seq,
+        id,
+        occurred_at,
+        actor_id,
+        actor_role,
+        action,
+        resource_kind,
+        resource_id,
+        metadata,
+        prev_hash,
+        &mut meta_buf,
+    )
+}
+
+#[expect(clippy::too_many_arguments)]
+fn compute_entry_hash_with_buf(
+    seq: u64,
+    id: Uuid,
+    occurred_at: Timestamp,
+    actor_id: Option<Uuid>,
+    actor_role: &str,
+    action: &str,
+    resource_kind: &str,
+    resource_id: &str,
+    metadata: &serde_json::Value,
+    prev_hash: &str,
+    meta_buf: &mut Vec<u8>,
+) -> Result<String> {
     let mut hasher = Sha256::new();
     hasher.update(AUDIT_DOMAIN);
     hasher.update(seq.to_be_bytes());
@@ -73,12 +104,11 @@ pub fn compute_entry_hash(
     hash_str(&mut hasher, resource_kind);
     hash_str(&mut hasher, resource_id);
 
-    let canonical_meta = canonical_json(metadata);
-    let meta_bytes = serde_json::to_vec(&canonical_meta)
-        .map_err(|e| ServerError::Internal(format!("failed to serialize audit metadata: {e}")))?;
-    let meta_len = u32::try_from(meta_bytes.len()).unwrap_or(u32::MAX);
+    meta_buf.clear();
+    write_canonical_json(meta_buf, metadata)?;
+    let meta_len = u32::try_from(meta_buf.len()).unwrap_or(u32::MAX);
     hasher.update(meta_len.to_be_bytes());
-    hasher.update(&meta_bytes);
+    hasher.update(meta_buf.as_slice());
 
     hash_str(&mut hasher, prev_hash);
     Ok(hex::encode(hasher.finalize()))
@@ -250,21 +280,15 @@ pub fn build_signed_entries_batch(
     Ok(entries)
 }
 
-/// Verify that an ordered slice of [`AuditEntry`] rows forms an intact SHA-256 hash chain
-/// starting at `start_seq` with predecessor digest `start_prev_hash`.
-///
-/// Returns the final entry's `entry_hash` (or `start_prev_hash` when `entries` is empty).
-///
-/// # Errors
-/// Returns [`ServerError::AuditIntegrity`] if sequence numbers are non-contiguous, `prev_hash`
-/// links break, or any entry's recomputed digest does not match `entry_hash`.
-pub fn verify_chain_from(
-    entries: &[AuditEntry],
+fn verify_chain_from_entries<E: Borrow<AuditEntry>>(
+    entries: &[E],
     start_seq: u64,
     start_prev_hash: &str,
 ) -> Result<String> {
     let mut expected_prev = start_prev_hash.to_owned();
-    for (idx, entry) in entries.iter().enumerate() {
+    let mut meta_buf = Vec::new();
+    for (idx, item) in entries.iter().enumerate() {
+        let entry = item.borrow();
         let expected_seq = u64::try_from(idx)
             .ok()
             .and_then(|n| start_seq.checked_add(n))
@@ -287,7 +311,7 @@ pub fn verify_chain_from(
             });
         }
 
-        let recomputed = compute_entry_hash(
+        let recomputed = compute_entry_hash_with_buf(
             entry.seq,
             entry.id,
             entry.occurred_at,
@@ -298,6 +322,7 @@ pub fn verify_chain_from(
             &entry.resource_id,
             &entry.metadata,
             &entry.prev_hash,
+            &mut meta_buf,
         )?;
 
         if recomputed != entry.entry_hash {
@@ -312,6 +337,22 @@ pub fn verify_chain_from(
     Ok(expected_prev)
 }
 
+/// Verify that an ordered slice of [`AuditEntry`] rows forms an intact SHA-256 hash chain
+/// starting at `start_seq` with predecessor digest `start_prev_hash`.
+///
+/// Returns the final entry's `entry_hash` (or `start_prev_hash` when `entries` is empty).
+///
+/// # Errors
+/// Returns [`ServerError::AuditIntegrity`] if sequence numbers are non-contiguous, `prev_hash`
+/// links break, or any entry's recomputed digest does not match `entry_hash`.
+pub fn verify_chain_from(
+    entries: &[AuditEntry],
+    start_seq: u64,
+    start_prev_hash: &str,
+) -> Result<String> {
+    verify_chain_from_entries(entries, start_seq, start_prev_hash)
+}
+
 /// Verify that an ordered slice of [`AuditEntry`] rows forms an intact SHA-256 hash chain.
 ///
 /// # Errors
@@ -321,37 +362,27 @@ pub fn verify_chain(entries: &[AuditEntry]) -> Result<()> {
     verify_chain_from(entries, 1, GENESIS_PREV_HASH).map(|_| ())
 }
 
-/// Verify both the SHA-256 hash chain AND every NIST FIPS 204 `ML-DSA-65` detached signature
-/// across a contiguous segment of `entries` starting at `start_seq` and `start_prev_hash`,
-/// resolving pre-decoded verifying keys by `pqc_key_id`.
-pub fn verify_chain_segment_with_pqc_decoded<K: AsRef<MlDsa65VerifyingKey>>(
-    entries: &[AuditEntry],
-    start_seq: u64,
-    start_prev_hash: &str,
+fn verify_pqc_chunk<E, K>(
+    chunk: &[E],
     verifying_keys: &BTreeMap<String, K>,
-) -> AuditVerifyResponse {
-    let entries_checked = u64::try_from(entries.len()).unwrap_or(u64::MAX);
-    let mut chain_error: Option<String> = None;
-    let chain_valid = match verify_chain_from(entries, start_seq, start_prev_hash) {
-        Ok(_) => true,
-        Err(err) => {
-            chain_error = Some(err.to_string());
-            false
-        }
-    };
-
+) -> (u64, bool, Option<String>)
+where
+    E: Borrow<AuditEntry>,
+    K: AsRef<MlDsa65VerifyingKey>,
+{
     let mut signed_entries: u64 = 0;
-    let mut pqc_signatures_valid = chain_valid;
-    let mut pqc_error: Option<String> = None;
+    let mut all_valid = true;
+    let mut first_error: Option<String> = None;
 
-    for entry in entries {
+    for item in chunk {
+        let entry = item.borrow();
         let (Some(key_id), Some(sig_b64)) = (
             entry.pqc_key_id.as_deref(),
             entry.pqc_signature_b64.as_deref(),
         ) else {
-            pqc_signatures_valid = false;
-            if pqc_error.is_none() {
-                pqc_error = Some(format!(
+            all_valid = false;
+            if first_error.is_none() {
+                first_error = Some(format!(
                     "audit entry seq {} is missing ML-DSA-65 signature metadata",
                     entry.seq
                 ));
@@ -362,9 +393,9 @@ pub fn verify_chain_segment_with_pqc_decoded<K: AsRef<MlDsa65VerifyingKey>>(
         signed_entries = signed_entries.saturating_add(1);
 
         let Some(vk) = verifying_keys.get(key_id).map(AsRef::as_ref) else {
-            pqc_signatures_valid = false;
-            if pqc_error.is_none() {
-                pqc_error = Some(format!(
+            all_valid = false;
+            if first_error.is_none() {
+                first_error = Some(format!(
                     "audit entry seq {} references unknown PQC key_id `{key_id}`",
                     entry.seq
                 ));
@@ -374,15 +405,96 @@ pub fn verify_chain_segment_with_pqc_decoded<K: AsRef<MlDsa65VerifyingKey>>(
 
         if let Err(err) = vk.verify_b64(PQC_AUDIT_SIG_CONTEXT, entry.entry_hash.as_bytes(), sig_b64)
         {
-            pqc_signatures_valid = false;
-            if pqc_error.is_none() {
-                pqc_error = Some(format!(
+            all_valid = false;
+            if first_error.is_none() {
+                first_error = Some(format!(
                     "audit entry seq {} failed ML-DSA-65 verification: {err}",
                     entry.seq
                 ));
             }
         }
     }
+
+    (signed_entries, all_valid, first_error)
+}
+
+/// Verify both the SHA-256 hash chain AND every NIST FIPS 204 `ML-DSA-65` detached signature
+/// across a contiguous segment of `entries` starting at `start_seq` and `start_prev_hash`,
+/// resolving pre-decoded verifying keys by `pqc_key_id`.
+pub fn verify_chain_segment_with_pqc_decoded<E, K>(
+    entries: &[E],
+    start_seq: u64,
+    start_prev_hash: &str,
+    verifying_keys: &BTreeMap<String, K>,
+) -> AuditVerifyResponse
+where
+    E: Borrow<AuditEntry> + Sync,
+    K: AsRef<MlDsa65VerifyingKey> + Sync,
+{
+    let entries_checked = u64::try_from(entries.len()).unwrap_or(u64::MAX);
+    let mut chain_error: Option<String> = None;
+    let chain_valid = match verify_chain_from_entries(entries, start_seq, start_prev_hash) {
+        Ok(_) => true,
+        Err(err) => {
+            chain_error = Some(err.to_string());
+            false
+        }
+    };
+
+    let worker_count = std::thread::available_parallelism()
+        .map(NonZeroUsize::get)
+        .unwrap_or(1)
+        .min(MAX_AUDIT_SIGN_THREADS)
+        .min(entries.len());
+
+    let (signed_entries, all_pqc_valid, pqc_error) = if worker_count <= 1 {
+        verify_pqc_chunk(entries, verifying_keys)
+    } else {
+        let chunk_len = entries.len().div_ceil(worker_count);
+        let chunk_results: Vec<(u64, bool, Option<String>)> = std::thread::scope(|scope| {
+            let mut chunks = entries.chunks(chunk_len);
+            let first_chunk = chunks.next();
+            let handles: Vec<_> = chunks
+                .map(|chunk| scope.spawn(move || verify_pqc_chunk(chunk, verifying_keys)))
+                .collect();
+
+            let first_result = if let Some(chunk) = first_chunk {
+                verify_pqc_chunk(chunk, verifying_keys)
+            } else {
+                (0, true, None)
+            };
+
+            let mut results = Vec::with_capacity(handles.len() + 1);
+            results.push(first_result);
+            for handle in handles {
+                let res = handle.join().unwrap_or_else(|_| {
+                    (
+                        0,
+                        false,
+                        Some("audit verification worker thread panicked".to_owned()),
+                    )
+                });
+                results.push(res);
+            }
+            results
+        });
+
+        let mut total_signed: u64 = 0;
+        let mut combined_valid = true;
+        let mut first_err: Option<String> = None;
+        for (chunk_signed, chunk_valid, chunk_err) in chunk_results {
+            total_signed = total_signed.saturating_add(chunk_signed);
+            if !chunk_valid {
+                combined_valid = false;
+            }
+            if first_err.is_none() {
+                first_err = chunk_err;
+            }
+        }
+        (total_signed, combined_valid, first_err)
+    };
+
+    let pqc_signatures_valid = chain_valid && all_pqc_valid;
 
     AuditVerifyResponse {
         chain_valid,
@@ -396,7 +508,7 @@ pub fn verify_chain_segment_with_pqc_decoded<K: AsRef<MlDsa65VerifyingKey>>(
 
 /// Verify both the SHA-256 hash chain AND every NIST FIPS 204 `ML-DSA-65` detached signature
 /// across `entries`, resolving pre-decoded verifying keys by `pqc_key_id`.
-pub fn verify_chain_with_pqc_decoded<K: AsRef<MlDsa65VerifyingKey>>(
+pub fn verify_chain_with_pqc_decoded<K: AsRef<MlDsa65VerifyingKey> + Sync>(
     entries: &[AuditEntry],
     verifying_keys: &BTreeMap<String, K>,
 ) -> AuditVerifyResponse {
@@ -410,23 +522,52 @@ fn hash_str(hasher: &mut Sha256, value: &str) {
     hasher.update(bytes);
 }
 
-/// Recursively sort JSON object keys so hash digests are independent of map insertion order.
-fn canonical_json(value: &serde_json::Value) -> serde_json::Value {
+/// Stream canonical JSON (with lexicographically sorted object keys) directly into `buf`
+/// without recursively cloning `serde_json::Value` trees.
+fn write_canonical_json(buf: &mut Vec<u8>, value: &serde_json::Value) -> Result<()> {
     match value {
-        serde_json::Value::Object(map) => {
-            let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
-            entries.sort_by(|a, b| a.0.cmp(b.0));
-            let mut sorted = serde_json::Map::with_capacity(entries.len());
-            for (k, v) in entries {
-                sorted.insert(k.clone(), canonical_json(v));
-            }
-            serde_json::Value::Object(sorted)
+        serde_json::Value::Null => buf.extend_from_slice(b"null"),
+        serde_json::Value::Bool(true) => buf.extend_from_slice(b"true"),
+        serde_json::Value::Bool(false) => buf.extend_from_slice(b"false"),
+        serde_json::Value::Number(num) => {
+            serde_json::to_writer(&mut *buf, num).map_err(|e| {
+                ServerError::Internal(format!("failed to serialize audit metadata: {e}"))
+            })?;
+        }
+        serde_json::Value::String(s) => {
+            serde_json::to_writer(&mut *buf, s).map_err(|e| {
+                ServerError::Internal(format!("failed to serialize audit metadata: {e}"))
+            })?;
         }
         serde_json::Value::Array(items) => {
-            serde_json::Value::Array(items.iter().map(canonical_json).collect())
+            buf.push(b'[');
+            for (idx, item) in items.iter().enumerate() {
+                if idx > 0 {
+                    buf.push(b',');
+                }
+                write_canonical_json(buf, item)?;
+            }
+            buf.push(b']');
         }
-        other => other.clone(),
+        serde_json::Value::Object(map) => {
+            let mut entries: Vec<(&str, &serde_json::Value)> =
+                map.iter().map(|(k, v)| (k.as_str(), v)).collect();
+            entries.sort_unstable_by(|a, b| a.0.cmp(b.0));
+            buf.push(b'{');
+            for (idx, (k, v)) in entries.into_iter().enumerate() {
+                if idx > 0 {
+                    buf.push(b',');
+                }
+                serde_json::to_writer(&mut *buf, k).map_err(|e| {
+                    ServerError::Internal(format!("failed to serialize audit metadata: {e}"))
+                })?;
+                buf.push(b':');
+                write_canonical_json(buf, v)?;
+            }
+            buf.push(b'}');
+        }
     }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -721,5 +862,159 @@ mod tests {
         );
         assert_eq!(report.entries_checked, 33);
         assert_eq!(report.signed_entries, 33);
+    }
+
+    #[test]
+    fn streaming_canonical_json_matches_legacy_recursive_canonical_json_digests() {
+        fn legacy_canonical_json(value: &serde_json::Value) -> serde_json::Value {
+            match value {
+                serde_json::Value::Object(map) => {
+                    let mut entries: Vec<(&String, &serde_json::Value)> = map.iter().collect();
+                    entries.sort_by(|a, b| a.0.cmp(b.0));
+                    let mut sorted = serde_json::Map::with_capacity(entries.len());
+                    for (k, v) in entries {
+                        sorted.insert(k.clone(), legacy_canonical_json(v));
+                    }
+                    serde_json::Value::Object(sorted)
+                }
+                serde_json::Value::Array(items) => {
+                    serde_json::Value::Array(items.iter().map(legacy_canonical_json).collect())
+                }
+                other => other.clone(),
+            }
+        }
+
+        let cases = vec![
+            json!(null),
+            json!(true),
+            json!(false),
+            json!(0),
+            json!(-42),
+            json!(12.345),
+            json!("plain string"),
+            json!("escaped\n\r\t\"quoted\"\\backslash\u{0000}\u{001f}😀"),
+            json!([]),
+            json!({}),
+            json!({
+                "z_key": [
+                    {"b": "line1\nline2", "a": null, "c": [true, false, -1, 2.5]},
+                    {"\"quoted\"": "val\\ue", "a\\b": {"inner_z": 1, "inner_a": "ok"}}
+                ],
+                "a_key": {"nested_b": [], "nested_a": {}},
+                "m_key": "hello\t\"world\""
+            }),
+        ];
+
+        let id = Uuid::new_v4();
+        let actor_uuid = Uuid::new_v4();
+        let actor_id = Some(actor_uuid);
+        let occurred_at = Timestamp::now();
+        let mut streamed_buf = Vec::new();
+
+        for (idx, metadata) in cases.iter().enumerate() {
+            streamed_buf.clear();
+            write_canonical_json(&mut streamed_buf, metadata).expect("stream canonical json");
+            let legacy_bytes =
+                serde_json::to_vec(&legacy_canonical_json(metadata)).expect("legacy serialize");
+            assert_eq!(
+                streamed_buf, legacy_bytes,
+                "canonical bytes mismatch for case {idx}"
+            );
+
+            let actual_hash = compute_entry_hash(
+                u64::try_from(idx + 1).expect("u64"),
+                id,
+                occurred_at,
+                actor_id,
+                "operator",
+                "policy.approve",
+                "policy",
+                "pol-1",
+                metadata,
+                GENESIS_PREV_HASH,
+            )
+            .expect("compute_entry_hash");
+
+            let mut expected_hasher = Sha256::new();
+            expected_hasher.update(AUDIT_DOMAIN);
+            expected_hasher.update(u64::try_from(idx + 1).expect("u64").to_be_bytes());
+            expected_hasher.update(id.as_bytes());
+            expected_hasher.update(occurred_at.as_nanosecond().to_be_bytes());
+            expected_hasher.update([1u8]);
+            expected_hasher.update(actor_uuid.as_bytes());
+            hash_str(&mut expected_hasher, "operator");
+            hash_str(&mut expected_hasher, "policy.approve");
+            hash_str(&mut expected_hasher, "policy");
+            hash_str(&mut expected_hasher, "pol-1");
+            let meta_len = u32::try_from(legacy_bytes.len()).unwrap_or(u32::MAX);
+            expected_hasher.update(meta_len.to_be_bytes());
+            expected_hasher.update(&legacy_bytes);
+            hash_str(&mut expected_hasher, GENESIS_PREV_HASH);
+            let expected_hash = hex::encode(expected_hasher.finalize());
+
+            assert_eq!(actual_hash, expected_hash, "digest mismatch for case {idx}");
+        }
+    }
+
+    #[test]
+    fn parallel_verify_chain_segment_reports_lowest_failing_sequence_number() {
+        let kp = MlDsa65Keypair::from_seed("audit-parallel-verify-1", &[0x3C; 32]);
+        let mut keys = BTreeMap::new();
+        keys.insert(kp.key_id().to_owned(), kp.verifying_key());
+
+        // Build enough entries to span multiple parallel worker chunks (> MAX_AUDIT_SIGN_THREADS).
+        let count = 48usize;
+        let events: Vec<AuditEvent> = (1..=count)
+            .map(|i| AuditEvent {
+                actor_id: None,
+                actor_role: "operator".to_owned(),
+                action: "run.start".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: format!("parallel-{i}"),
+                metadata: json!({"seq_hint": i}),
+            })
+            .collect();
+        let base_entries =
+            build_signed_entries_batch(1, GENESIS_PREV_HASH, events, &kp).expect("batch");
+
+        // Case 1: missing signature at seq 11, forged signature at seq 27, unknown key at seq 41.
+        let mut mixed = base_entries.clone();
+        mixed[10].pqc_signature_b64 = None;
+        mixed[26].pqc_signature_b64 = Some("AAAA".to_owned());
+        mixed[40].pqc_key_id = Some("unknown-key".to_owned());
+
+        let report_mixed =
+            verify_chain_segment_with_pqc_decoded(&mixed, 1, GENESIS_PREV_HASH, &keys);
+        assert!(report_mixed.chain_valid);
+        assert!(!report_mixed.pqc_signatures_valid);
+        assert_eq!(report_mixed.entries_checked, 48);
+        assert_eq!(report_mixed.signed_entries, 47);
+        assert!(
+            report_mixed.error.as_deref().is_some_and(|e| {
+                e.contains("seq 11") && e.contains("missing ML-DSA-65 signature metadata")
+            }),
+            "expected lowest failing seq 11 missing-signature error, got {:?}",
+            report_mixed.error
+        );
+
+        // Case 2: forged signature at seq 7, missing signature at seq 35, forged signature at seq 48.
+        let mut forged_first = base_entries;
+        forged_first[6].pqc_signature_b64 = Some("AAAA".to_owned());
+        forged_first[34].pqc_signature_b64 = None;
+        forged_first[47].pqc_signature_b64 = Some("BBBB".to_owned());
+
+        let report_forged =
+            verify_chain_segment_with_pqc_decoded(&forged_first, 1, GENESIS_PREV_HASH, &keys);
+        assert!(report_forged.chain_valid);
+        assert!(!report_forged.pqc_signatures_valid);
+        assert_eq!(report_forged.entries_checked, 48);
+        assert_eq!(report_forged.signed_entries, 47);
+        assert!(
+            report_forged.error.as_deref().is_some_and(|e| {
+                e.contains("seq 7") && e.contains("failed ML-DSA-65 verification")
+            }),
+            "expected lowest failing seq 7 verification error, got {:?}",
+            report_forged.error
+        );
     }
 }
