@@ -1,8 +1,8 @@
 import { useMemo } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { type InfiniteData, useQuery, useQueryClient } from '@tanstack/react-query';
 import { apiCall } from '../api/client';
 import { CONNECTIONS_HYDRATION_STALE_TIME_MS, usePipelines, usePolicies } from '../api/hooks';
-import type { ClassificationSuggestion, Connection, Policy } from '../api/types';
+import type { ClassificationListResponse, Connection, Policy } from '../api/types';
 import type { AppRoute } from './router';
 import type { ScreenId } from './screenMeta';
 
@@ -65,6 +65,34 @@ function hasAnyApprovedPolicy(policies: readonly Policy[]): boolean {
     (policy) =>
       policy.latest_approved_version != null || policy.latest_version_state === 'approved',
   );
+}
+
+function hasReviewedClassificationPage(
+  page: ClassificationListResponse | null | undefined,
+): boolean {
+  if (!page || typeof page !== 'object') {
+    return false;
+  }
+  if (page.has_reviewed === true) {
+    return true;
+  }
+  return (
+    Array.isArray(page.items) && page.items.some((suggestion) => suggestion.status !== 'pending')
+  );
+}
+
+function hasReviewedClassificationCacheData(
+  data: InfiniteData<ClassificationListResponse, number> | ClassificationListResponse | undefined,
+): boolean {
+  if (!data || typeof data !== 'object') {
+    return false;
+  }
+  if ('pages' in data) {
+    return (
+      Array.isArray(data.pages) && data.pages.some((page) => hasReviewedClassificationPage(page))
+    );
+  }
+  return hasReviewedClassificationPage(data);
 }
 
 export interface UseGovernanceStageReadinessOptions {
@@ -155,14 +183,13 @@ export function useGovernanceStageReadiness(
 
   let hasReviewedInCache = false;
   if (enabled && hasSnapshots && !hasPolicies && !options.hasReviewedClassifications) {
-    const cachedClassifications = queryClient.getQueriesData<ClassificationSuggestion[]>({
+    const cachedClassifications = queryClient.getQueriesData<
+      InfiniteData<ClassificationListResponse, number> | ClassificationListResponse
+    >({
       queryKey: ['snapshots'],
     });
     hasReviewedInCache = cachedClassifications.some(
-      ([key, data]) =>
-        key[2] === 'classifications' &&
-        Array.isArray(data) &&
-        data.some((suggestion) => suggestion.status !== 'pending'),
+      ([key, data]) => key[2] === 'classifications' && hasReviewedClassificationCacheData(data),
     );
   }
 

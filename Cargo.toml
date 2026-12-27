@@ -84,7 +84,6 @@ tracing = { version = "0.1.44", default-features = false, features = ["std"] }
 tracing-subscriber = { version = "0.3.23", default-features = false, features = ["fmt", "env-filter", "std", "ansi"] }
 uuid = { version = "1.29.3", default-features = false, features = ["v4", "serde", "std"] }
 webpki-root-certs = "1.0.12"
-yaml_serde = { version = "0.10.7", default-features = false, features = ["std"] }
 zeroize = { version = "1.9.2", default-features = false, features = ["alloc", "zeroize_derive"] }
 sink-clickhouse = { path = "crates/sink-clickhouse", version = "0.1.0" }
 source-mssql-bak = { path = "crates/source-mssql-bak", version = "0.1.0" }

@@ -90,6 +90,7 @@ const LEGACY_OVERFLOW_ELLIPSIS = legacyToken('overflow', 'ellipsis');
 const LEGACY_DECORATION_SLICE = legacyToken('decoration', 'slice');
 const LEGACY_DECORATION_CLONE = legacyToken('decoration', 'clone');
 const LEGACY_ORDER_NONE = legacyToken('order', 'none');
+const LEGACY_OUTLINE_NONE = legacyToken('outline', 'none');
 
 const LEGACY_TAILWIND_V3_UTILITIES = [
   {
@@ -124,6 +125,10 @@ const LEGACY_TAILWIND_V3_UTILITIES = [
     pattern: LEGACY_ORDER_NONE,
     message: `Use Tailwind CSS v4 \`order-0\` instead of deprecated \`${LEGACY_ORDER_NONE}\`.`,
   },
+  {
+    pattern: LEGACY_OUTLINE_NONE,
+    message: `Use Tailwind CSS v4 \`outline-hidden\` instead of deprecated \`${LEGACY_OUTLINE_NONE}\` so forced-colors focus outlines remain visible.`,
+  },
 ];
 
 const NO_LEGACY_TAILWIND_V3_UTILITY_RULES = LEGACY_TAILWIND_V3_UTILITIES.flatMap(
@@ -150,10 +155,8 @@ const NO_UNCONDITIONAL_ARIA_CONTROLS_RULE = {
 };
 
 const NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE = {
-  selector:
-    'JSXOpeningElement:has(JSXAttribute[name.name="tabIndex"]:matches([value.type="Literal"][value.value="-1"], [value.expression.type="UnaryExpression"][value.expression.operator="-"][value.expression.argument.value=1])) > JSXAttribute[name.name="className"]:has(Literal[value=/\\bfocus:outline-none\\b/], TemplateElement[value.raw=/\\bfocus:outline-none\\b/]):not(:has(Literal[value=/\\bfocus-visible:(?:outline|ring)/], TemplateElement[value.raw=/\\bfocus-visible:(?:outline|ring)/]))',
-  message:
-    'Do not use bare focus:outline-none on a tabIndex={-1} element without a focus-visible outline or ring fallback; use the focus-ring-visible utility so keyboard programmatic focus remains visible (WCAG 2.2 SC 2.4.7).',
+  selector: `JSXOpeningElement:has(JSXAttribute[name.name="tabIndex"]:matches([value.type="Literal"][value.value="-1"], [value.expression.type="UnaryExpression"][value.expression.operator="-"][value.expression.argument.value=1])) > JSXAttribute[name.name="className"]:has(Literal[value=/\\bfocus:(?:${LEGACY_OUTLINE_NONE}|outline-hidden)\\b/], TemplateElement[value.raw=/\\bfocus:(?:${LEGACY_OUTLINE_NONE}|outline-hidden)\\b/]):not(:has(Literal[value=/\\bfocus-visible:(?:outline|ring)/], TemplateElement[value.raw=/\\bfocus-visible:(?:outline|ring)/]))`,
+  message: `Do not use bare focus:outline-hidden (or focus:${LEGACY_OUTLINE_NONE}) on a tabIndex={-1} element without a focus-visible outline or ring fallback; use the focus-ring-visible utility so keyboard programmatic focus remains visible (WCAG 2.2 SC 2.4.7).`,
 };
 
 const NO_LEGACY_LAST_ELEMENT_INDEXING_RULE = {

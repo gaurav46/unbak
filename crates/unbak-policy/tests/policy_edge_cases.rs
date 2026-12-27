@@ -75,7 +75,7 @@ fn rich_classifications() -> BTreeMap<String, ClassificationLabel> {
 
 #[test]
 fn model_labels_environments_entities_states_and_error_arrow() {
-    // ClassificationLabel methods, FromStr, and JSON/YAML serde
+    // ClassificationLabel methods, FromStr, and JSON serde
     let label_cases = [
         ("phi.direct", ClassificationLabel::PhiDirect, true),
         ("phi.quasi", ClassificationLabel::PhiQuasi, false),
@@ -104,9 +104,6 @@ fn model_labels_environments_entities_states_and_error_arrow() {
                 .expect("deserialize label json"),
             expected
         );
-        let yaml_decoded: ClassificationLabel =
-            yaml_serde::from_str(&format!("\"{s}\"")).expect("deserialize label yaml");
-        assert_eq!(yaml_decoded, expected);
     }
     let parse_err = ClassificationLabel::from_str("unknown.label").unwrap_err();
     assert!(matches!(
@@ -208,27 +205,10 @@ fn model_serde_roundtrips_all_logical_types_and_table_id_variants_and_errors() {
         virtual_foreign_keys: Vec::new(),
     };
 
-    let json = policy.to_json().expect("to_json");
-    assert_eq!(PolicySpec::from_json(&json).expect("from_json"), policy);
-
-    // `yaml_serde` rejects nested enum variants like `Cast(Decimal { .. })`, exercising `to_yaml` error path.
-    assert!(matches!(
-        policy.to_yaml(),
-        Err(PolicyError::Serialization { format: "yaml", .. })
-    ));
-
-    // Unit-variant `LogicalType`s round-trip cleanly through YAML as well.
-    let mut yaml_policy = policy.clone();
-    yaml_policy.tables[0].columns.retain(|c| {
-        !matches!(
-            c.rule,
-            ColumnRule::Cast(LogicalType::Decimal { .. } | LogicalType::FixedSizeBinary(_))
-        )
-    });
-    let yaml = yaml_policy.to_yaml().expect("to_yaml");
+    let json = serde_json::to_string_pretty(&policy).expect("to_json");
     assert_eq!(
-        PolicySpec::from_yaml(&yaml).expect("from_yaml"),
-        yaml_policy
+        serde_json::from_str::<PolicySpec>(&json).expect("from_json"),
+        policy
     );
 
     // TableId struct representation `{ "schema": "dbo", "name": "tbl" }` in JSON
@@ -242,7 +222,7 @@ fn model_serde_roundtrips_all_logical_types_and_table_id_variants_and_errors() {
             "columns": [{"name": "id", "rule": "keep"}]
         }]
     }"#;
-    let parsed = PolicySpec::from_json(struct_table_json).expect("struct table_id");
+    let parsed: PolicySpec = serde_json::from_str(struct_table_json).expect("struct table_id");
     assert_eq!(parsed.tables[0].table, TableId::new("dbo", "patients"));
 
     // TableId deserialization errors: missing dot, empty schema/name in dotted and struct forms
@@ -256,10 +236,7 @@ fn model_serde_roundtrips_all_logical_types_and_table_id_variants_and_errors() {
         let j = format!(
             r#"{{"id":"p","version":1,"state":"approved","environment":"prod-analytics","tables":[{{"table":{bad_table},"columns":[]}}]}}"#
         );
-        assert!(matches!(
-            PolicySpec::from_json(&j),
-            Err(PolicyError::Serialization { format: "json", .. })
-        ));
+        assert!(serde_json::from_str::<PolicySpec>(&j).is_err());
     }
 
     // Invalid decimal & fixed_size_binary LogicalType in JSON
@@ -267,19 +244,13 @@ fn model_serde_roundtrips_all_logical_types_and_table_id_variants_and_errors() {
         "id":"p","version":1,"state":"approved","environment":"prod-analytics",
         "tables":[{"table":"dbo.t","columns":[{"name":"c","rule":{"cast":{"decimal":{"precision":0,"scale":0}}}}]}]
     }"#;
-    assert!(PolicySpec::from_json(bad_decimal).is_err());
+    assert!(serde_json::from_str::<PolicySpec>(bad_decimal).is_err());
 
     let bad_fsb = r#"{
         "id":"p","version":1,"state":"approved","environment":"prod-analytics",
         "tables":[{"table":"dbo.t","columns":[{"name":"c","rule":{"cast":{"fixed_size_binary":0}}}]}]
     }"#;
-    assert!(PolicySpec::from_json(bad_fsb).is_err());
-
-    // Invalid YAML
-    assert!(matches!(
-        PolicySpec::from_yaml(":::invalid: [yaml"),
-        Err(PolicyError::Serialization { format: "yaml", .. })
-    ));
+    assert!(serde_json::from_str::<PolicySpec>(bad_fsb).is_err());
 }
 
 #[test]
