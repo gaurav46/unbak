@@ -209,6 +209,9 @@ export function SessionProvider({ initialSession, children }: SessionProviderPro
         setUser(response.user);
         setTokenVersion((v) => v + 1);
         void queryClient.invalidateQueries({ queryKey: ['auth', 'tokens'] });
+        void queryClient.invalidateQueries({ queryKey: ['auth', 'sessions'] });
+        void queryClient.invalidateQueries({ queryKey: ['users'] });
+        void queryClient.invalidateQueries({ queryKey: ['audit'] });
         suppressTimerRef.current = setTimeout(() => {
           suppressRevocationRef.current = false;
           suppressTimerRef.current = null;

@@ -2431,4 +2431,208 @@ describe('RealtimeContext & RealtimeNotifications integration', () => {
     unmount();
     setBearerToken(null);
   });
+
+  it('preserves queued coalesced invalidations on same-user token rotation but clears them on sign-out and user switch', async () => {
+    await import('../lib/realtime/workerCore');
+    vi.useFakeTimers();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries');
+    const operatorSession = issueMockSession('riley.operator');
+    const stewardSession = issueMockSession('alex.steward');
+
+    const sockets: Array<{
+      sentFrames: string[];
+      simulateOpen: () => void;
+      simulateFrame: (frame: WsServerFrame) => void;
+    }> = [];
+
+    const createWebSocket = (): WebSocketLike => {
+      const sentFrames: string[] = [];
+      const ws: WebSocketLike & {
+        readyState: number;
+        sentFrames: string[];
+        simulateOpen: () => void;
+        simulateFrame: (frame: WsServerFrame) => void;
+      } = {
+        readyState: 0,
+        sentFrames,
+        onopen: null,
+        onmessage: null,
+        onerror: null,
+        onclose: null,
+        send: (data: string) => {
+          sentFrames.push(data);
+        },
+        close: () => {
+          ws.readyState = 3;
+        },
+        simulateOpen: () => {
+          ws.readyState = WS_READY_STATE_OPEN;
+          ws.onopen?.(new Event('open'));
+        },
+        simulateFrame: (frame) => {
+          ws.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent<unknown>);
+        },
+      };
+      sockets.push(ws);
+      return ws;
+    };
+
+    const makeLoginResponse = (accessToken: string, user: typeof operatorSession.user) => ({
+      access_token: accessToken,
+      expires_at: '2026-12-27T00:00:00Z',
+      pqc_transport: 'ml-kem-768+aes-256-gcm',
+      token_signature_algorithm: 'ml-dsa-65',
+      token_type: 'Bearer',
+      user,
+    });
+
+    let sessionControls!: Pick<ReturnType<typeof useSession>, 'activateSession' | 'logout'>;
+    function SessionBridge() {
+      const { activateSession, logout } = useSession();
+      sessionControls = { activateSession, logout };
+      return null;
+    }
+
+    const { unmount } = render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={operatorSession}>
+          <RealtimeProvider
+            clientOptions={{
+              useMockBus: false,
+              wsUrl: 'wss://unbak.example/api/events/ws',
+              createSharedWorker: () => {
+                throw new Error('force direct-ws in unit test');
+              },
+              createWebSocket,
+            }}
+          >
+            <SessionBridge />
+          </RealtimeProvider>
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(sockets).toHaveLength(1);
+
+    act(() => {
+      sockets[0]!.simulateOpen();
+      sockets[0]!.simulateFrame({
+        type: 'authenticated',
+        user_id: operatorSession.user.id,
+        connection_id: 'conn-rot-1',
+        user: operatorSession.user,
+      });
+    });
+
+    // 1. Queue a realtime user_sessions_revoked event, then rotate the same user's token (tokenVersion++).
+    invalidateSpy.mockClear();
+    act(() => {
+      sockets[0]!.simulateFrame({
+        type: 'event',
+        event: remoteEvent({
+          kind: 'user_sessions_revoked',
+          screen: 'users',
+          actor_id: operatorSession.user.id,
+          actor_username: operatorSession.user.username,
+          resource_kind: 'user',
+          resource_id: operatorSession.user.id,
+          summary: 'riley.operator rotated password and signed out other sessions',
+        }),
+      });
+    });
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    act(() => {
+      sessionControls.activateSession(
+        makeLoginResponse('unbak_rotated_same_user_token', operatorSession.user),
+      );
+    });
+    expect(sockets[0]!.sentFrames).toContain(
+      JSON.stringify({ type: 'auth', token: 'unbak_rotated_same_user_token' }),
+    );
+
+    // Queued operational (200 ms) and audit (1500 ms) invalidations survive the same-user token rotation.
+    act(() => {
+      vi.advanceTimersByTime(200);
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['auth', 'sessions'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['auth', 'tokens'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['users'] });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['roles'] });
+    expect(invalidateSpy).not.toHaveBeenCalledWith({ queryKey: ['audit'] });
+
+    act(() => {
+      vi.advanceTimersByTime(1_300);
+    });
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ['audit'] });
+
+    // 2. Queue another event, then sign out -> queued invalidations must be cleared.
+    invalidateSpy.mockClear();
+    act(() => {
+      sockets[0]!.simulateFrame({
+        type: 'event',
+        event: remoteEvent({
+          kind: 'connection_created',
+          actor_id: operatorSession.user.id,
+          actor_username: operatorSession.user.username,
+        }),
+      });
+    });
+    act(() => {
+      sessionControls.logout();
+    });
+    act(() => {
+      vi.advanceTimersByTime(2_000);
+    });
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    // 3. Sign back in as operator, queue an event, then switch directly to steward -> queued invalidations must not leak.
+    act(() => {
+      sessionControls.activateSession(
+        makeLoginResponse(operatorSession.accessToken, operatorSession.user),
+      );
+    });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(0);
+    });
+    expect(sockets).toHaveLength(2);
+
+    act(() => {
+      sockets[1]!.simulateOpen();
+      sockets[1]!.simulateFrame({
+        type: 'authenticated',
+        user_id: operatorSession.user.id,
+        connection_id: 'conn-rot-2',
+        user: operatorSession.user,
+      });
+    });
+
+    invalidateSpy.mockClear();
+    act(() => {
+      sockets[1]!.simulateFrame({
+        type: 'event',
+        event: remoteEvent({
+          kind: 'connection_created',
+          actor_id: operatorSession.user.id,
+          actor_username: operatorSession.user.username,
+        }),
+      });
+    });
+    act(() => {
+      sessionControls.activateSession(
+        makeLoginResponse(stewardSession.accessToken, stewardSession.user),
+      );
+    });
+    act(() => {
+      vi.advanceTimersByTime(2_000);
+    });
+    expect(invalidateSpy).not.toHaveBeenCalled();
+
+    unmount();
+    setBearerToken(null);
+  });
 });
