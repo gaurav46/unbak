@@ -14253,7 +14253,7 @@ describe('PipelinesRunsScreen', () => {
     expect(liveStatus).toHaveTextContent('Showing 3 of 3 partitions.');
   });
 
-  it('preserves focus during run-history pagination fetches, hands off focus at page boundaries without stale cross-arming, and updates a persistent live status region', async () => {
+  it('preserves focus during run-history pagination fetches, handles two-phase shrink fallback, disarms stale flags after settling, and updates a persistent live status region', async () => {
     const user = userEvent.setup({ delay: null });
 
     const makeRun = (index: number): Run => ({
@@ -14281,19 +14281,23 @@ describe('PipelinesRunsScreen', () => {
       stage_id: `stage-${index}`,
     });
 
-    const page1Runs = [makeRun(1), makeRun(2)];
+    const firstPageRun = makeRun(1);
+    const page1Runs = [firstPageRun, makeRun(2)];
     const page2Runs = [makeRun(51), makeRun(52)];
 
     const nextPageDeferred: { resolve: (() => void) | null } = { resolve: null };
     const page1RefetchDeferred: { resolve: (() => void) | null } = { resolve: null };
+    let deferPage2 = true;
     let deferPage1Refetch = false;
     let shrinkToSinglePage = false;
+    let page1RequestCount = 0;
 
     server.use(
       http.get(`${API_BASE}/runs`, async ({ request }) => {
         const url = new URL(request.url);
         const numericOffset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
         if (numericOffset === 0) {
+          page1RequestCount += 1;
           if (deferPage1Refetch) {
             await new Promise<void>((resolve) => {
               page1RefetchDeferred.resolve = resolve;
@@ -14307,9 +14311,11 @@ describe('PipelinesRunsScreen', () => {
             has_more: !shrinkToSinglePage,
           });
         }
-        await new Promise<void>((resolve) => {
-          nextPageDeferred.resolve = resolve;
-        });
+        if (deferPage2) {
+          await new Promise<void>((resolve) => {
+            nextPageDeferred.resolve = resolve;
+          });
+        }
         return HttpResponse.json({
           runs: page2Runs,
           total: 60,
@@ -14362,8 +14368,84 @@ describe('PipelinesRunsScreen', () => {
     expect(prevBtn).toHaveFocus();
 
     // Activate Previous with keyboard: reaching page 1 disables Previous and hands focus off to Next.
-    // Defer the background refetch for page 1 so we can verify Previous does not leave a stale
-    // cross-armed Next focus flag that would steal focus if a later refetch shrinks totalRuns.
+    // Once the page 1 refetch settles with total=60, disarm() clears the cross-armed Next flag so a
+    // later unrelated realtime refetch shrinking totalRuns does NOT steal focus from document.body.
+    const requestsBeforePrev = page1RequestCount;
+    await user.keyboard('{Enter}');
+    await waitFor(() => {
+      expect(summaryStatus).toHaveTextContent(/Page 1 of 2 · Showing 1–2 of 60 runs/i);
+      expect(page1RequestCount).toBeGreaterThan(requestsBeforePrev);
+    });
+    expect(prevBtn).toBeDisabled();
+    expect(nextBtn).toBeEnabled();
+    expect(nextBtn).toHaveFocus();
+
+    // Move focus away after the pagination fetch has settled, then trigger a realtime invalidation
+    // that shrinks totalRuns to a single page: focus must stay on document.body (no stale steal).
+    nextBtn.blur();
+    expect(document.body).toHaveFocus();
+    shrinkToSinglePage = true;
+    act(() => {
+      publishMockRealtimePacket({
+        event: {
+          id: '00000000-0000-4000-800e-000000000975',
+          seq: 201,
+          kind: 'run_updated',
+          resource_id: firstPageRun.id,
+          resource_kind: 'run',
+          screen: 'pipelines',
+          severity: 'info',
+          actor_id: null,
+          actor_username: 'worker-01',
+          actor_role: 'worker',
+          summary: 'Runs updated',
+          occurred_at: '2026-12-14T02:02:00Z',
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(summaryStatus).toHaveTextContent(/Page 1 of 1 · Showing 1–2 of 2 runs/i);
+    });
+    expect(prevBtn).toBeDisabled();
+    expect(nextBtn).toBeDisabled();
+    expect(summaryStatus).not.toHaveFocus();
+    expect(document.body).toHaveFocus();
+
+    // Restore 2-page state, navigate back to page 2, and verify the two-phase stale-cache shrink
+    // transition: clicking Previous moves focus to Next under stale totalRuns=60 while page 1 is
+    // still fetching, then the in-flight page 1 response shrinks totalRuns=2 and disables Next —
+    // cross-arming keeps focus on summaryStatus instead of dropping it to document.body.
+    shrinkToSinglePage = false;
+    act(() => {
+      publishMockRealtimePacket({
+        event: {
+          id: '00000000-0000-4000-800e-000000000976',
+          seq: 202,
+          kind: 'run_updated',
+          resource_id: firstPageRun.id,
+          resource_kind: 'run',
+          screen: 'pipelines',
+          severity: 'info',
+          actor_id: null,
+          actor_username: 'worker-01',
+          actor_role: 'worker',
+          summary: 'Runs restored',
+          occurred_at: '2026-12-14T02:02:05Z',
+        },
+      });
+    });
+    await waitFor(() => {
+      expect(summaryStatus).toHaveTextContent(/Page 1 of 2 · Showing 1–2 of 60 runs/i);
+    });
+
+    deferPage2 = false;
+    nextBtn.focus();
+    await user.keyboard('{Enter}');
+    await waitFor(() => {
+      expect(summaryStatus).toHaveTextContent(/Page 2 of 2 · Showing 51–52 of 60 runs/i);
+    });
+    expect(prevBtn).toHaveFocus();
+
     deferPage1Refetch = true;
     shrinkToSinglePage = true;
     await user.keyboard('{Enter}');
@@ -14374,18 +14456,13 @@ describe('PipelinesRunsScreen', () => {
     expect(nextBtn).toBeEnabled();
     expect(nextBtn).toHaveFocus();
 
-    // Move focus away before the background refetch shrinks totalRuns to a single page.
-    nextBtn.blur();
-    expect(document.body).toHaveFocus();
-
     page1RefetchDeferred.resolve?.();
     await waitFor(() => {
       expect(summaryStatus).toHaveTextContent(/Page 1 of 1 · Showing 1–2 of 2 runs/i);
     });
     expect(prevBtn).toBeDisabled();
     expect(nextBtn).toBeDisabled();
-    expect(summaryStatus).not.toHaveFocus();
-    expect(document.body).toHaveFocus();
+    expect(summaryStatus).toHaveFocus();
   });
 
   it('falls back to the pagination summary status when a pagination click lands on a single page', async () => {

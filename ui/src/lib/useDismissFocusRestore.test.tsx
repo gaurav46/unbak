@@ -464,6 +464,95 @@ describe('useDismissFocusRestore', () => {
     expect(screen.getByRole('button', { name: 'Submit for Approval' })).toHaveFocus();
     ariaDisabled.unmount();
   });
+
+  it('cancels pending visibility and unmount focus restoration when disarm() is called', async () => {
+    const user = userEvent.setup();
+
+    function DisarmVisibilityHarness() {
+      const [visible, setVisible] = useState(true);
+      const targetRef = useRef<HTMLButtonElement | null>(null);
+      const armFocusRestore = useDismissFocusRestore({
+        isVisible: visible,
+        returnFocusRef: targetRef,
+      });
+
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <button ref={targetRef} type="button">
+            Target action
+          </button>
+          <button type="button" onClick={() => armFocusRestore()}>
+            Arm
+          </button>
+          <button type="button" onClick={() => armFocusRestore.disarm()}>
+            Disarm
+          </button>
+          {visible && (
+            <button type="button" onClick={() => setVisible(false)}>
+              Hide now
+            </button>
+          )}
+        </main>
+      );
+    }
+
+    const visibilityView = render(<DisarmVisibilityHarness />);
+    await user.click(screen.getByRole('button', { name: 'Arm' }));
+    await user.click(screen.getByRole('button', { name: 'Disarm' }));
+    const hideBtn = screen.getByRole('button', { name: 'Hide now' });
+    hideBtn.focus();
+    fireEvent.click(hideBtn);
+    expect(screen.getByRole('button', { name: 'Target action' })).not.toHaveFocus();
+    expect(document.body).toHaveFocus();
+    visibilityView.unmount();
+
+    function DisarmUnmountInner({
+      targetRef,
+      onDismiss,
+    }: {
+      targetRef: RefObject<HTMLButtonElement | null>;
+      onDismiss: () => void;
+    }) {
+      const armFocusRestore = useDismissFocusRestore({
+        returnFocusRef: targetRef,
+        restoreOnUnmount: true,
+      });
+      return (
+        <button
+          type="button"
+          onClick={() => {
+            armFocusRestore();
+            armFocusRestore.disarm();
+            onDismiss();
+          }}
+        >
+          Arm, disarm, and unmount
+        </button>
+      );
+    }
+
+    function DisarmUnmountHarness() {
+      const [mounted, setMounted] = useState(true);
+      const targetRef = useRef<HTMLButtonElement | null>(null);
+
+      return (
+        <main id="main-content" tabIndex={-1}>
+          <button ref={targetRef} type="button">
+            Target action
+          </button>
+          {mounted && (
+            <DisarmUnmountInner targetRef={targetRef} onDismiss={() => setMounted(false)} />
+          )}
+        </main>
+      );
+    }
+
+    const unmountView = render(<DisarmUnmountHarness />);
+    await user.click(screen.getByRole('button', { name: 'Arm, disarm, and unmount' }));
+    expect(screen.getByRole('button', { name: 'Target action' })).not.toHaveFocus();
+    expect(document.body).toHaveFocus();
+    unmountView.unmount();
+  });
 });
 
 interface ListHarnessItem {

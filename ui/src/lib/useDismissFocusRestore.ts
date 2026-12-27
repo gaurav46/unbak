@@ -1,4 +1,10 @@
-import { useCallback, useEffect, useRef, type RefObject } from 'react';
+import { useCallback, useEffect, useRef, useState, type RefObject } from 'react';
+
+interface ArmFocusRestore {
+  (): void;
+  /** Clears any pending armed focus restoration without moving focus. */
+  disarm: () => void;
+}
 
 interface UseDismissFocusRestoreOptions {
   /** Whether the dismissible region is currently visible. Defaults to `true`. */
@@ -143,9 +149,10 @@ export function useListRemovalFocus({
  * Restores keyboard focus after a dismissible banner, card, or toolbar hides or unmounts
  * (WCAG 2.2 SC 2.4.3).
  *
- * Returns a stable `armFocusRestore` callback that marks the next `true -> false` visibility
- * transition (or unmount when `restoreOnUnmount` is `true`) to restore focus to `returnFocusRef`
- * or `#main-content` if focus has dropped to `null`, `document.body`, or a disabled control.
+ * Returns a stable `armFocusRestore` callback (with a `.disarm()` helper) that marks the next
+ * `true -> false` visibility transition (or unmount when `restoreOnUnmount` is `true`) to restore
+ * focus to `returnFocusRef` or `#main-content` if focus has dropped to `null`, `document.body`, or
+ * a disabled control.
  */
 export function useDismissFocusRestore({
   isVisible = true,
@@ -154,9 +161,29 @@ export function useDismissFocusRestore({
   onFallbackFocus,
   fallbackToMainContent = true,
   restoreOnUnmount = false,
-}: UseDismissFocusRestoreOptions = {}): () => void {
+}: UseDismissFocusRestoreOptions = {}): ArmFocusRestore {
   const wasVisibleRef = useRef(isVisible);
-  const pendingFocusRestoreRef = useRef(false);
+  const [controller] = useState(() => {
+    let pending = false;
+    const armFocusRestore: ArmFocusRestore = Object.assign(
+      () => {
+        pending = true;
+      },
+      {
+        disarm: () => {
+          pending = false;
+        },
+      },
+    );
+    return {
+      armFocusRestore,
+      consumePending: () => {
+        const wasPending = pending;
+        pending = false;
+        return wasPending;
+      },
+    };
+  });
   const returnFocusRefRef = useRef(returnFocusRef);
   const fallbackRefRef = useRef(fallbackRef);
   const onFallbackFocusRef = useRef(onFallbackFocus);
@@ -188,26 +215,22 @@ export function useDismissFocusRestore({
     wasVisibleRef.current = isVisible;
 
     if (wasVisible && !isVisible) {
-      const shouldRestore = pendingFocusRestoreRef.current;
-      pendingFocusRestoreRef.current = false;
+      const shouldRestore = controller.consumePending();
       if (shouldRestore && shouldRestoreActiveFocus()) {
         restoreFocus();
       }
     }
-  }, [isVisible, restoreFocus]);
+  }, [controller, isVisible, restoreFocus]);
 
   useEffect(() => {
     return () => {
-      if (restoreOnUnmountRef.current && pendingFocusRestoreRef.current) {
-        pendingFocusRestoreRef.current = false;
+      if (restoreOnUnmountRef.current && controller.consumePending()) {
         if (shouldRestoreActiveFocus()) {
           restoreFocus();
         }
       }
     };
-  }, [restoreFocus]);
+  }, [controller, restoreFocus]);
 
-  return useCallback(() => {
-    pendingFocusRestoreRef.current = true;
-  }, []);
+  return controller.armFocusRestore;
 }

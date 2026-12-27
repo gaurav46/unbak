@@ -808,6 +808,19 @@ export function PipelinesRunsScreen({
     returnFocusRef: prevRunsPageButtonRef,
     fallbackRef: runsPaginationSummaryRef,
   });
+  useEffect(() => {
+    if (!runsQuery.isFetching && !runsQuery.isPlaceholderData) {
+      armPreviousRunsPageFocus.disarm();
+      armNextRunsPageFocus.disarm();
+    }
+  }, [
+    runsQuery.isFetching,
+    runsQuery.isPlaceholderData,
+    runsOffset,
+    effectiveRunsOffset,
+    armPreviousRunsPageFocus,
+    armNextRunsPageFocus,
+  ]);
 
   const isLookupSearching =
     Boolean(trimmedLookupId) &&
@@ -2686,6 +2699,7 @@ export function PipelinesRunsScreen({
                     pending={runsQuery.isPlaceholderData}
                     onClick={() => {
                       armPreviousRunsPageFocus();
+                      armNextRunsPageFocus();
                       setRunsOffset(Math.max(0, effectiveRunsOffset - effectiveRunsLimit));
                     }}
                   >
@@ -2697,6 +2711,7 @@ export function PipelinesRunsScreen({
                     pending={runsQuery.isPlaceholderData}
                     onClick={() => {
                       armNextRunsPageFocus();
+                      armPreviousRunsPageFocus();
                       setRunsOffset(effectiveRunsOffset + effectiveRunsLimit);
                     }}
                   >
