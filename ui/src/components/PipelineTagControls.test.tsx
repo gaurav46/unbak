@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, renderHook, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, renderHook, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { useState, type ReactNode } from 'react';
@@ -10,6 +10,7 @@ import { server } from '../mocks/server';
 import {
   InlinePipelineTagPicker,
   ManagePipelineTagsModal,
+  MAX_PIPELINE_TAG_NAME_LEN,
   MAX_TAGS_PER_PIPELINE,
   PipelineTagSelector,
   useReconciledPipelineTagIds,
@@ -343,5 +344,306 @@ describe('ManagePipelineTagsModal', () => {
     expect(document.activeElement).not.toBe(document.body);
     expect(dialog.contains(document.activeElement)).toBe(true);
     expect(nameInput).toHaveFocus();
+    expect(within(dialog).getByTestId('manage-pipeline-tags-status')).toHaveTextContent(
+      'Tag "release-candidate" created.',
+    );
+  });
+
+  it('mounts a persistent polite status region before any action and announces create, update, and delete outcomes', async () => {
+    const user = userEvent.setup();
+    const initialTags = [makeTag(1), makeTag(2)];
+
+    server.use(
+      http.post(`*${API_BASE}/pipeline-tags`, async ({ request }) => {
+        const body = (await request.json()) as { name?: string; color?: PipelineTag['color'] };
+        return HttpResponse.json(
+          {
+            id: 'tag-3',
+            name: body.name ?? 'tag-3',
+            color: body.color ?? 'blue',
+            created_at: '2026-01-01T00:00:00Z',
+            created_by: 'casey.admin',
+          },
+          { status: 201 },
+        );
+      }),
+      http.patch(`*${API_BASE}/pipeline-tags/:id`, async ({ params, request }) => {
+        const body = (await request.json()) as { name?: string; color?: PipelineTag['color'] };
+        return HttpResponse.json({
+          id: String(params.id),
+          name: body.name ?? 'updated',
+          color: body.color ?? 'blue',
+          created_at: '2026-01-01T00:00:00Z',
+          created_by: 'casey.admin',
+        });
+      }),
+      http.delete(`*${API_BASE}/pipeline-tags/:id`, () => {
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+
+    function Harness() {
+      const [tags, setTags] = useState<readonly PipelineTag[]>(initialTags);
+      return (
+        <div>
+          <button
+            type="button"
+            onClick={() => setTags((prev) => prev.filter((t) => t.id !== 'tag-2'))}
+          >
+            Simulate tag-2 removed
+          </button>
+          <ManagePipelineTagsModal open tags={tags} usageCounts={new Map()} onClose={vi.fn()} />
+        </div>
+      );
+    }
+
+    renderWithQueryClient(<Harness />);
+
+    const dialog = screen.getByTestId('manage-pipeline-tags-modal');
+    const statusRegion = within(dialog).getByTestId('manage-pipeline-tags-status');
+    expect(statusRegion).toHaveAttribute('role', 'status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toHaveTextContent('');
+
+    // Create a tag -> announces created tag name.
+    const nameInput = within(dialog).getByLabelText('New tag name');
+    await user.type(nameInput, 'staging');
+    await user.click(within(dialog).getByRole('button', { name: /create tag/i }));
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent('Tag "staging" created.');
+    });
+
+    // Update a tag -> announces updated tag name.
+    await user.click(within(dialog).getByRole('button', { name: 'Edit tag tag-1' }));
+    const editInput = within(dialog).getByLabelText('Edit name for tag tag-1');
+    await user.clear(editInput);
+    await user.type(editInput, 'production-v2');
+    await user.click(within(dialog).getByRole('button', { name: /^save$/i }));
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent('Tag "production-v2" updated.');
+    });
+
+    // Delete a tag -> announces deleted tag name even after row removal.
+    await user.click(within(dialog).getByRole('button', { name: 'Delete tag tag-2' }));
+    await user.click(within(dialog).getByRole('button', { name: /^delete$/i }));
+
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent('Tag "tag-2" deleted.');
+    });
+  });
+
+  it('links create validation and API errors to the create input via ARIA, returns focus, and isolates edit errors', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.post(`*${API_BASE}/pipeline-tags`, () =>
+        HttpResponse.json(
+          { error: { code: 'CONFLICT', message: 'Tag name already exists.' } },
+          { status: 409 },
+        ),
+      ),
+    );
+
+    renderWithQueryClient(
+      <ManagePipelineTagsModal
+        open
+        tags={[makeTag(1)]}
+        usageCounts={new Map()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByTestId('manage-pipeline-tags-modal');
+    const nameInput = within(dialog).getByLabelText('New tag name');
+
+    // Empty submit -> sets aria-invalid + aria-describedby pointing to FieldError and keeps focus.
+    expect(nameInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(nameInput).not.toHaveAttribute('aria-describedby');
+    const form = nameInput.closest('form');
+    expect(form).not.toBeNull();
+    fireEvent.submit(form!);
+
+    const requiredErrorId = nameInput.getAttribute('aria-describedby');
+    expect(requiredErrorId).toBeTruthy();
+    expect(nameInput).toHaveAttribute('aria-invalid', 'true');
+    const requiredErrorEl = document.getElementById(requiredErrorId!);
+    expect(requiredErrorEl).toHaveAttribute('role', 'alert');
+    expect(requiredErrorEl).toHaveTextContent('Tag name is required.');
+    expect(nameInput).toHaveFocus();
+
+    // Max-length validation error -> sets aria-invalid + aria-describedby and returns focus to create input.
+    const tooLong = 'a'.repeat(MAX_PIPELINE_TAG_NAME_LEN + 1);
+    fireEvent.change(nameInput, { target: { value: tooLong } });
+    const createBtn = within(dialog).getByRole('button', { name: /create tag/i });
+    createBtn.focus();
+    await user.click(createBtn);
+
+    const maxLenErrorId = nameInput.getAttribute('aria-describedby');
+    expect(maxLenErrorId).toBeTruthy();
+    expect(nameInput).toHaveAttribute('aria-invalid', 'true');
+    expect(document.getElementById(maxLenErrorId!)).toHaveTextContent(
+      `Tag name must be at most ${MAX_PIPELINE_TAG_NAME_LEN} characters.`,
+    );
+    expect(nameInput).toHaveFocus();
+
+    // Typing clears createError and removes aria-invalid / aria-describedby.
+    await user.clear(nameInput);
+    await user.type(nameInput, 'duplicate-tag');
+    expect(nameInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(nameInput).not.toHaveAttribute('aria-describedby');
+
+    // API failure on create -> marks create input invalid, links FieldError, and returns focus from submit button.
+    createBtn.focus();
+    await user.click(createBtn);
+
+    await waitFor(() => {
+      expect(nameInput).toHaveAttribute('aria-invalid', 'true');
+    });
+    const apiErrorId = nameInput.getAttribute('aria-describedby');
+    expect(apiErrorId).toBeTruthy();
+    expect(document.getElementById(apiErrorId!)).toHaveTextContent('Tag name already exists.');
+    expect(nameInput).toHaveFocus();
+
+    // Error isolation: opening inline edit does not mark the edit input invalid.
+    await user.click(within(dialog).getByRole('button', { name: 'Edit tag tag-1' }));
+    const editInput = within(dialog).getByLabelText('Edit name for tag tag-1');
+    expect(editInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(editInput).not.toHaveAttribute('aria-describedby');
+  });
+
+  it('links inline-edit validation and API errors to the edit input, returns focus, and clears on cancel or tag switch', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.patch(`*${API_BASE}/pipeline-tags/:id`, () =>
+        HttpResponse.json(
+          { error: { code: 'CONFLICT', message: 'Duplicate tag name.' } },
+          { status: 409 },
+        ),
+      ),
+    );
+
+    renderWithQueryClient(
+      <ManagePipelineTagsModal
+        open
+        tags={[makeTag(1), makeTag(2)]}
+        usageCounts={new Map()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByTestId('manage-pipeline-tags-modal');
+    const createInput = within(dialog).getByLabelText('New tag name');
+
+    await user.click(within(dialog).getByRole('button', { name: 'Edit tag tag-1' }));
+    const editInput = within(dialog).getByLabelText('Edit name for tag tag-1');
+    const saveBtn = within(dialog).getByRole('button', { name: /^save$/i });
+
+    // Max-length validation on inline edit -> marks edit input invalid and returns focus.
+    fireEvent.change(editInput, { target: { value: 'b'.repeat(MAX_PIPELINE_TAG_NAME_LEN + 1) } });
+    saveBtn.focus();
+    await user.click(saveBtn);
+
+    await waitFor(() => {
+      expect(editInput).toHaveAttribute('aria-invalid', 'true');
+      expect(editInput).toHaveFocus();
+    });
+    const editMaxLenErrorId = editInput.getAttribute('aria-describedby');
+    expect(editMaxLenErrorId).toBeTruthy();
+    expect(document.getElementById(editMaxLenErrorId!)).toHaveTextContent(
+      `Tag name must be at most ${MAX_PIPELINE_TAG_NAME_LEN} characters.`,
+    );
+    expect(createInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(createInput).not.toHaveAttribute('aria-describedby');
+
+    // API error on inline edit -> marks edit input invalid, links FieldError, and returns focus.
+    await user.clear(editInput);
+    await user.type(editInput, 'tag-2');
+    expect(editInput).not.toHaveAttribute('aria-invalid', 'true');
+    saveBtn.focus();
+    await user.click(saveBtn);
+
+    await waitFor(() => {
+      expect(editInput).toHaveAttribute('aria-invalid', 'true');
+      expect(editInput).toHaveFocus();
+    });
+    const editApiErrorId = editInput.getAttribute('aria-describedby');
+    expect(editApiErrorId).toBeTruthy();
+    expect(document.getElementById(editApiErrorId!)).toHaveTextContent('Duplicate tag name.');
+    expect(createInput).not.toHaveAttribute('aria-invalid', 'true');
+
+    // Switching to edit another tag clears the prior editError so it does not attach to the new row.
+    await user.click(within(dialog).getByRole('button', { name: 'Edit tag tag-2' }));
+    const secondEditInput = within(dialog).getByLabelText('Edit name for tag tag-2');
+    expect(secondEditInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(secondEditInput).not.toHaveAttribute('aria-describedby');
+
+    // Trigger error on tag-2, then click Cancel -> reopening edit starts clean.
+    await user.click(within(dialog).getByRole('button', { name: /^save$/i }));
+    await waitFor(() => {
+      expect(secondEditInput).toHaveAttribute('aria-invalid', 'true');
+    });
+    await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+    await user.click(within(dialog).getByRole('button', { name: 'Edit tag tag-2' }));
+    const reopenedEditInput = within(dialog).getByLabelText('Edit name for tag tag-2');
+    expect(reopenedEditInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(reopenedEditInput).not.toHaveAttribute('aria-describedby');
+  });
+
+  it('scopes delete failures to FormErrorSummary and clears prior success status on error', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.post(`*${API_BASE}/pipeline-tags`, async ({ request }) => {
+        const body = (await request.json()) as { name?: string; color?: PipelineTag['color'] };
+        return HttpResponse.json(
+          {
+            id: 'tag-created',
+            name: body.name ?? 'created',
+            color: body.color ?? 'blue',
+            created_at: '2026-01-01T00:00:00Z',
+            created_by: 'casey.admin',
+          },
+          { status: 201 },
+        );
+      }),
+      http.delete(`*${API_BASE}/pipeline-tags/:id`, () =>
+        HttpResponse.json(
+          { error: { code: 'INTERNAL_ERROR', message: 'Failed to delete tag.' } },
+          { status: 500 },
+        ),
+      ),
+    );
+
+    renderWithQueryClient(
+      <ManagePipelineTagsModal
+        open
+        tags={[makeTag(1)]}
+        usageCounts={new Map()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByTestId('manage-pipeline-tags-modal');
+    const createInput = within(dialog).getByLabelText('New tag name');
+    const statusRegion = within(dialog).getByTestId('manage-pipeline-tags-status');
+
+    // First produce a success status message.
+    await user.type(createInput, 'fresh-tag');
+    await user.click(within(dialog).getByRole('button', { name: /create tag/i }));
+    await waitFor(() => {
+      expect(statusRegion).toHaveTextContent('Tag "fresh-tag" created.');
+    });
+
+    // Now fail a delete -> FormErrorSummary shows error, statusRegion clears, create input stays valid.
+    await user.click(within(dialog).getByRole('button', { name: 'Delete tag tag-1' }));
+    await user.click(within(dialog).getByRole('button', { name: /^delete$/i }));
+
+    await waitFor(() => {
+      expect(within(dialog).getByRole('alert')).toHaveTextContent('Failed to delete tag.');
+    });
+    expect(statusRegion).toHaveTextContent('');
+    expect(createInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(createInput).not.toHaveAttribute('aria-describedby');
   });
 });
