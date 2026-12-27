@@ -76,8 +76,11 @@ export function TemplateEditorDrawer({
   const helperTextId = `${titleId}-helper-text`;
   const validationErrorId = `${titleId}-validation-error`;
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+  const insertColButtonRef = useRef<HTMLButtonElement | null>(null);
+  const colListboxRef = useRef<HTMLDivElement | null>(null);
   const filtersButtonRef = useRef<HTMLButtonElement | null>(null);
   const filterPickerRef = useRef<HTMLDivElement | null>(null);
+  const filterSearchInputRef = useRef<HTMLInputElement | null>(null);
   const applyButtonRef = useRef<HTMLButtonElement | null>(null);
   const focusRafRef = useRef<number | null>(null);
 
@@ -224,6 +227,36 @@ export function TemplateEditorDrawer({
     node.addEventListener('keydown', handleKeyDown);
     return () => node.removeEventListener('keydown', handleKeyDown);
   }, [isFilterPickerVisible, armFilterPickerFocusRestore]);
+
+  useEffect(() => {
+    if (!isColMenuVisible && !isFilterPickerVisible) return;
+
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+
+      if (
+        isColMenuVisible &&
+        !colListboxRef.current?.contains(target) &&
+        !insertColButtonRef.current?.contains(target) &&
+        !textareaRef.current?.contains(target)
+      ) {
+        setColMenuOpen(false);
+        setAutocompleteReplaceStart(null);
+      }
+
+      if (
+        isFilterPickerVisible &&
+        !filterPickerRef.current?.contains(target) &&
+        !filtersButtonRef.current?.contains(target)
+      ) {
+        setFilterPickerOpen(false);
+      }
+    };
+
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => document.removeEventListener('pointerdown', handlePointerDown);
+  }, [isColMenuVisible, isFilterPickerVisible]);
 
   // Debounced live row-aligned preview whenever the template is valid
   useEffect(() => {
@@ -535,16 +568,21 @@ export function TemplateEditorDrawer({
           </label>
           <div className="flex items-center gap-1.5">
             <button
+              ref={insertColButtonRef}
               type="button"
               disabled={!editable}
               aria-expanded={isColMenuVisible}
               aria-controls={isColMenuVisible ? colListboxId : undefined}
               onClick={() => {
+                const nextOpen = !colMenuOpen;
                 setColFilter('');
                 setAutocompleteReplaceStart(null);
                 setColHighlightIdx(0);
-                setColMenuOpen((prev) => !prev);
+                setColMenuOpen(nextOpen);
                 setFilterPickerOpen(false);
+                if (nextOpen) {
+                  textareaRef.current?.focus();
+                }
               }}
               onKeyDown={(e) => {
                 if (isColMenuVisible && e.key === 'Escape' && !e.defaultPrevented) {
@@ -615,6 +653,7 @@ export function TemplateEditorDrawer({
           {/* Floating Sibling Column Autocomplete */}
           {isColMenuVisible && (
             <div
+              ref={colListboxRef}
               id={colListboxId}
               role="listbox"
               tabIndex={-1}
@@ -685,6 +724,7 @@ export function TemplateEditorDrawer({
             >
               <div className="mb-2 flex items-center gap-2">
                 <input
+                  ref={filterSearchInputRef}
                   type="text"
                   value={filterQuery}
                   onChange={(e) => setFilterQuery(e.target.value)}
@@ -701,39 +741,57 @@ export function TemplateEditorDrawer({
                   <X className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
               </div>
-              <div className="space-y-2.5">
-                {FILTER_CATEGORIES.map((category) => {
-                  const items = filteredLiquidFilters.filter((f) => f.category === category);
-                  if (items.length === 0) return null;
-                  return (
-                    <div key={category}>
-                      <p className="mb-1 px-1 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
-                        {category}
-                      </p>
-                      <div className="space-y-0.5">
-                        {items.map((f) => (
-                          <button
-                            key={f.name}
-                            type="button"
-                            onClick={() => insertLiquidFilter(f)}
-                            className="flex w-full items-start justify-between gap-2 rounded-md px-2 py-1.5 text-left hover:bg-surface-subtle"
-                          >
-                            <div className="min-w-0">
-                              <p className="font-mono text-xs font-medium text-ink">
-                                {f.signature}
-                              </p>
-                              <p className="text-[11px] text-ink-muted">{f.description}</p>
-                            </div>
-                            <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700">
-                              Insert
-                            </span>
-                          </button>
-                        ))}
+              {filteredLiquidFilters.length === 0 ? (
+                <div className="flex flex-col items-center gap-2 py-4 text-center">
+                  <p className="text-xs text-ink-muted">
+                    No filters match &ldquo;{filterQuery.trim()}&rdquo;.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFilterQuery('');
+                      filterSearchInputRef.current?.focus();
+                    }}
+                    className="rounded-md border border-outline bg-white px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:bg-surface-subtle"
+                  >
+                    Clear search
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {FILTER_CATEGORIES.map((category) => {
+                    const items = filteredLiquidFilters.filter((f) => f.category === category);
+                    if (items.length === 0) return null;
+                    return (
+                      <div key={category}>
+                        <p className="mb-1 px-1 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
+                          {category}
+                        </p>
+                        <div className="space-y-0.5">
+                          {items.map((f) => (
+                            <button
+                              key={f.name}
+                              type="button"
+                              onClick={() => insertLiquidFilter(f)}
+                              className="flex w-full items-start justify-between gap-2 rounded-md px-2 py-1.5 text-left hover:bg-surface-subtle"
+                            >
+                              <div className="min-w-0">
+                                <p className="font-mono text-xs font-medium text-ink">
+                                  {f.signature}
+                                </p>
+                                <p className="text-[11px] text-ink-muted">{f.description}</p>
+                              </div>
+                              <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700">
+                                Insert
+                              </span>
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -785,7 +843,7 @@ export function TemplateEditorDrawer({
               validation.valid ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'
             }`}
           >
-            {validation.valid ? 'DAG validated' : 'Invalid DAG'}
+            {validation.valid ? 'Dependencies valid' : 'Invalid dependencies'}
           </span>
         </div>
 
@@ -803,7 +861,7 @@ export function TemplateEditorDrawer({
                   </span>
                   <span className="font-mono font-medium text-ink">{chip.column}</span>
                   <span className="rounded bg-surface-subtle px-1 py-0.5 font-mono text-[10px] text-ink-muted">
-                    {chip.action}
+                    {formatColumnActionLabel(chip.action)}
                   </span>
                 </span>
                 <ArrowRight className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
@@ -812,7 +870,7 @@ export function TemplateEditorDrawer({
             <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-300 bg-emerald-50 px-2 py-1 text-xs font-medium text-emerald-800">
               <span className="font-mono">{columnRule.column}</span>
               <span className="rounded bg-emerald-100 px-1 py-0.5 font-mono text-[10px] text-emerald-700">
-                template
+                {formatColumnActionLabel('template')}
               </span>
             </span>
           </div>
@@ -999,8 +1057,8 @@ export function TemplateEditorDrawer({
         <div className="flex items-start gap-2 rounded-md border border-outline bg-surface-subtle/50 px-3 py-2 text-[11px] text-ink-muted">
           <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-muted" aria-hidden="true" />
           <span>
-            Preview uses ephemeral keys and evaluates referenced siblings first in DAG order. Source
-            PHI/PII is never written.
+            Preview uses ephemeral keys and evaluates referenced siblings first in dependency order.
+            Source PHI/PII is never written.
           </span>
         </div>
       </section>

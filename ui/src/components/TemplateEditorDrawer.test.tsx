@@ -274,26 +274,27 @@ describe('TemplateEditorDrawer', () => {
     expect(editor).toHaveFocus();
   });
 
-  it('closes only the popover when pressing Escape while focus stays on Insert column or Filters triggers', async () => {
+  it('closes only the popover on Escape after opening Insert column or Filters triggers', async () => {
     const user = userEvent.setup();
     const onClose = vi.fn();
     renderDrawer({ onClose });
 
+    const editor = screen.getByRole('combobox', { name: /Template expression/i });
     const insertBtn = screen.getByRole('button', { name: /Insert column/i });
     const filtersBtn = screen.getByRole('button', { name: /Filters \(19\)/i });
 
-    // Open column listbox via click/Enter and press Escape while focus remains on Insert column
+    // Open column listbox via Insert column: focus moves to textarea, Escape closes only the listbox
     await user.click(insertBtn);
     expect(
       screen.getByRole('listbox', { name: /Sibling column suggestions/i }),
     ).toBeInTheDocument();
-    expect(insertBtn).toHaveFocus();
+    expect(editor).toHaveFocus();
     await user.keyboard('{Escape}');
     expect(
       screen.queryByRole('listbox', { name: /Sibling column suggestions/i }),
     ).not.toBeInTheDocument();
     expect(onClose).not.toHaveBeenCalled();
-    expect(insertBtn).toHaveFocus();
+    expect(editor).toHaveFocus();
 
     // Open filter picker via click/Enter and press Escape while focus remains on Filters
     await user.click(filtersBtn);
@@ -411,5 +412,169 @@ describe('TemplateEditorDrawer', () => {
     expect(alert.id).toBeTruthy();
     expect(editor).toHaveAttribute('aria-invalid', 'true');
     expect(editor.getAttribute('aria-describedby')).toContain(alert.id);
+  });
+
+  it('focuses textarea on Insert column open, preserves caret, supports arrow-key selection, and keeps focus on trigger when toggling closed', async () => {
+    const user = userEvent.setup();
+    renderDrawer({
+      columnRule: {
+        column: 'email',
+        action: 'template',
+        classification: 'phi.direct',
+        transform_params: {
+          template: 'prefix-suffix',
+          preserve_nulls: true,
+          on_null_reference: 'empty',
+        },
+      },
+    });
+
+    const editor = screen.getByRole<HTMLTextAreaElement>('combobox', {
+      name: /Template expression/i,
+    });
+    const insertBtn = screen.getByRole('button', { name: /Insert column/i });
+
+    // Place caret between "prefix-" and "suffix"
+    editor.focus();
+    editor.setSelectionRange(7, 7);
+
+    // Click Insert column -> focuses textarea at preserved caret and allows immediate ArrowDown + Enter
+    await user.click(insertBtn);
+    expect(
+      screen.getByRole('listbox', { name: /Sibling column suggestions/i }),
+    ).toBeInTheDocument();
+    expect(editor).toHaveFocus();
+    expect(editor.selectionStart).toBe(7);
+
+    await user.keyboard('{ArrowDown}{Enter}');
+    expect(editor).toHaveValue('prefix-{{ last_name }}suffix');
+    expect(
+      screen.queryByRole('listbox', { name: /Sibling column suggestions/i }),
+    ).not.toBeInTheDocument();
+
+    // Open again, then toggle closed via Insert column -> focus stays on Insert column
+    await user.click(insertBtn);
+    expect(
+      screen.getByRole('listbox', { name: /Sibling column suggestions/i }),
+    ).toBeInTheDocument();
+    expect(editor).toHaveFocus();
+
+    await user.click(insertBtn);
+    expect(
+      screen.queryByRole('listbox', { name: /Sibling column suggestions/i }),
+    ).not.toBeInTheDocument();
+    expect(insertBtn).toHaveFocus();
+  });
+
+  it('dismisses both popovers on outside click without stealing focus from the clicked target', async () => {
+    const user = userEvent.setup();
+    renderDrawer();
+
+    const insertBtn = screen.getByRole('button', { name: /Insert column/i });
+    const filtersBtn = screen.getByRole('button', { name: /Filters \(19\)/i });
+    const nullRefSelect = screen.getByRole('combobox', { name: /On Null Reference/i });
+
+    // Column listbox dismisses on outside click and leaves focus on clicked target
+    await user.click(insertBtn);
+    expect(
+      screen.getByRole('listbox', { name: /Sibling column suggestions/i }),
+    ).toBeInTheDocument();
+    await user.click(nullRefSelect);
+    expect(
+      screen.queryByRole('listbox', { name: /Sibling column suggestions/i }),
+    ).not.toBeInTheDocument();
+    expect(nullRefSelect).toHaveFocus();
+
+    // Filter picker dismisses on outside click and leaves focus on clicked target
+    await user.click(filtersBtn);
+    expect(screen.getByRole('region', { name: /Liquid filter picker/i })).toBeInTheDocument();
+    await user.click(nullRefSelect);
+    expect(screen.queryByRole('region', { name: /Liquid filter picker/i })).not.toBeInTheDocument();
+    expect(nullRefSelect).toHaveFocus();
+
+    // Clicking Filters toggle while open closes it without reopening
+    await user.click(filtersBtn);
+    expect(screen.getByRole('region', { name: /Liquid filter picker/i })).toBeInTheDocument();
+    await user.click(filtersBtn);
+    expect(screen.queryByRole('region', { name: /Liquid filter picker/i })).not.toBeInTheDocument();
+    expect(filtersBtn).toHaveFocus();
+  });
+
+  it('renders an empty state with Clear search when no Liquid filters match and restores focus to search input', async () => {
+    const user = userEvent.setup();
+    renderDrawer();
+
+    await user.click(screen.getByRole('button', { name: /Filters \(19\)/i }));
+    const searchInput = screen.getByRole('textbox', { name: /Search Liquid filters/i });
+
+    await user.type(searchInput, 'zzz_no_match');
+    expect(screen.getByText(/No filters match/i)).toBeInTheDocument();
+    expect(screen.queryByText('downcase')).not.toBeInTheDocument();
+
+    const clearBtn = screen.getByRole('button', { name: /Clear search/i });
+    await user.click(clearBtn);
+
+    expect(searchInput).toHaveValue('');
+    expect(searchInput).toHaveFocus();
+    expect(screen.getByText('downcase')).toBeInTheDocument();
+    expect(screen.getByRole('region', { name: /Liquid filter picker/i })).toBeInTheDocument();
+  });
+
+  it('displays formatted action labels on dependency chips and plain-language dependency copy', async () => {
+    const user = userEvent.setup();
+    const tableRule = makeTableRule();
+    tableRule.columns.push({
+      column: 'birth_date',
+      action: 'date_shift',
+      classification: 'phi.direct',
+    });
+    const columnRule: PolicyColumnRule = {
+      column: 'email',
+      action: 'template',
+      classification: 'phi.direct',
+      transform_params: {
+        template: '{{ first_name | downcase }}.{{ birth_date }}@example.test',
+        preserve_nulls: true,
+        on_null_reference: 'empty',
+      },
+    };
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <TemplateEditorDrawer
+          policyId="pol-1"
+          snapshotId="snap-1"
+          environment="lower-env"
+          tableRule={tableRule}
+          columnRule={columnRule}
+          editable={true}
+          canPreview={true}
+          onApply={vi.fn()}
+          onClose={vi.fn()}
+        />
+      </QueryClientProvider>,
+    );
+
+    // Valid dependency badge & privacy notice use plain language (no DAG jargon)
+    expect(screen.getByText('Dependencies valid')).toBeInTheDocument();
+    expect(screen.queryByText('DAG validated')).not.toBeInTheDocument();
+    expect(screen.getByText(/in dependency order/i)).toBeInTheDocument();
+    expect(screen.queryByText(/in DAG order/i)).not.toBeInTheDocument();
+
+    // Dependency chips and target badge use formatted action labels
+    expect(screen.getByText('Fake')).toBeInTheDocument();
+    expect(screen.getByText('Date shift')).toBeInTheDocument();
+    expect(screen.getByText('Template')).toBeInTheDocument();
+    expect(screen.queryByText('date_shift')).not.toBeInTheDocument();
+
+    // Invalid state shows plain-language badge
+    const editor = screen.getByRole('combobox', { name: /Template expression/i });
+    await user.clear(editor);
+    await user.type(editor, '{{{{ ssn }}@example.test');
+    expect(screen.getByText('Invalid dependencies')).toBeInTheDocument();
+    expect(screen.queryByText('Invalid DAG')).not.toBeInTheDocument();
   });
 });
