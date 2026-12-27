@@ -3399,10 +3399,10 @@ async fn audit_status_filter_and_export_sanitization() {
     let store = Arc::new(InMemoryStore::new());
     let app = build_router(AppState::new(store.clone()));
 
-    let admin = bootstrap_admin(&store, "audit.status.admin", "synthetic-admin-pass-1").await;
+    let admin_password = format!("pw-{}", uuid::Uuid::new_v4());
+    let admin = bootstrap_admin(&store, "audit.status.admin", &admin_password).await;
     let keys = fetch_pqc_keys(&app).await;
-    let (st, login_val) =
-        pqc_login(&app, &keys, "audit.status.admin", "synthetic-admin-pass-1").await;
+    let (st, login_val) = pqc_login(&app, &keys, "audit.status.admin", &admin_password).await;
     assert_eq!(st, StatusCode::OK);
     let admin_login: LoginResponse = serde_json::from_value(login_val).expect("admin login");
 

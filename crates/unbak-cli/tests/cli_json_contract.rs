@@ -186,6 +186,7 @@ async fn verify_validates_audit_chain_and_rejects_bad_lower_env_policy() {
             resource_kind: "secret".to_owned(),
             resource_id: "k1".to_owned(),
             metadata: json!({"version": 1}),
+            ..Default::default()
         },
     )
     .expect("e1");
@@ -199,6 +200,7 @@ async fn verify_validates_audit_chain_and_rejects_bad_lower_env_policy() {
             resource_kind: "policy_version".to_owned(),
             resource_id: "pv1".to_owned(),
             metadata: json!({"version": 1}),
+            ..Default::default()
         },
     )
     .expect("e2");
