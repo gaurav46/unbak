@@ -1058,4 +1058,77 @@ describe('EditSecretDialog', () => {
     expect(patchRequests).toBe(2);
     expect(onUpdated).toHaveBeenCalledTimes(1);
   });
+
+  it('renders plain purpose labels and purpose-aware impact banners for webhook, SMTP, and tokenization secrets', () => {
+    const webhookSecret: SecretRef = {
+      id: '00000000-0000-4000-8030-000000000001',
+      name: 'pagerduty-hmac',
+      purpose: 'webhook_signing',
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 2,
+      created_by: '00000000-0000-4000-8001-000000000005',
+      created_at: '2026-01-10T00:00:00Z',
+      rotated_at: null,
+      used_by: [
+        {
+          resource_kind: 'notification_channel',
+          resource_id: 'chan-1',
+          resource_name: 'PagerDuty Alerts',
+        },
+      ],
+    };
+
+    const { unmount } = render(<EditSecretHarness initialSecret={webhookSecret} />);
+    const webhookDialog = screen.getByRole('dialog');
+    expect(
+      within(webhookDialog).getByText(/current version v2 · purpose: webhook signing secret/i),
+    ).toBeInTheDocument();
+    expect(within(webhookDialog).getByText(/used by 1 alert channel:/i)).toHaveTextContent(
+      /PagerDuty Alerts\. Saving a new secret immediately applies to future webhook deliveries without recreating alert channels\./i,
+    );
+    unmount();
+
+    const unusedSmtpSecret: SecretRef = {
+      ...webhookSecret,
+      id: '00000000-0000-4000-8030-000000000002',
+      name: 'relay-smtp-pass',
+      purpose: 'smtp_credential',
+      used_by: [],
+    };
+    const smtpRender = render(<EditSecretHarness initialSecret={unusedSmtpSecret} />);
+    const smtpDialog = screen.getByRole('dialog');
+    expect(
+      within(smtpDialog).getByText(/current version v2 · purpose: smtp relay credential/i),
+    ).toBeInTheDocument();
+    expect(
+      within(smtpDialog).getByText(/not currently referenced by smtp relay settings\./i),
+    ).toBeInTheDocument();
+    smtpRender.unmount();
+
+    const tokenizationSecret: SecretRef = {
+      ...webhookSecret,
+      id: '00000000-0000-4000-8030-000000000003',
+      name: 'patient-token-key',
+      purpose: 'tokenization',
+      used_by: [
+        {
+          resource_kind: 'policy',
+          resource_id: 'pol-1',
+          resource_name: 'Clinical De-ID Policy',
+        },
+      ],
+    };
+    render(<EditSecretHarness initialSecret={tokenizationSecret} />);
+    const tokenDialog = screen.getByRole('dialog');
+    expect(
+      within(tokenDialog).getByText(/current version v2 · purpose: tokenization key/i),
+    ).toBeInTheDocument();
+    expect(within(tokenDialog).getByText(/used by 1 policy:/i)).toHaveTextContent(
+      /Clinical De-ID Policy\. Renaming updates the logical label only; server-generated key material and dependent policies remain unchanged\./i,
+    );
+    expect(within(tokenDialog).getByText(/key material for/i)).toHaveTextContent(
+      /Key material for Tokenization key is generated on the server and cannot be overwritten manually\./i,
+    );
+  });
 });

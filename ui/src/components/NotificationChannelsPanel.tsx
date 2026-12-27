@@ -63,7 +63,8 @@ import type {
   WebhookPayloadProperty,
 } from '../api/types';
 import { AsyncSection } from './AsyncSection';
-import { CreateSecretDialog, type SecretPurposeValue } from './CreateSecretDialog';
+import { CreateSecretDialog } from './CreateSecretDialog';
+import { formatSecretPurposeLabel, type SecretPurposeValue } from '../lib/secretMetadata';
 import { EmptyState } from './EmptyState';
 import {
   ActionButton,
@@ -2750,7 +2751,7 @@ export function NotificationChannelsPanel({
                               {!hasSelectedSecretInList && (
                                 <option value={trimmedSecretId}>
                                   {legacySelectedSecret
-                                    ? `${legacySelectedSecret.name} (${legacySelectedSecret.purpose})`
+                                    ? `${legacySelectedSecret.name} (${formatSecretPurposeLabel(legacySelectedSecret.purpose)})`
                                     : trimmedSecretId}
                                 </option>
                               )}
@@ -3030,7 +3031,7 @@ export function NotificationChannelsPanel({
                                                 {!rowSecretInList && (
                                                   <option value={trimmedRowSecret}>
                                                     {legacyRowSecret
-                                                      ? `${legacyRowSecret.name} (${legacyRowSecret.purpose})`
+                                                      ? `${legacyRowSecret.name} (${formatSecretPurposeLabel(legacyRowSecret.purpose)})`
                                                       : trimmedRowSecret}
                                                   </option>
                                                 )}
@@ -4415,7 +4416,7 @@ export function NotificationChannelsPanel({
                 {!hasSelectedSmtpSecretInList && (
                   <option value={trimmedSmtpSecretId}>
                     {legacySelectedSmtpSecret
-                      ? `${legacySelectedSmtpSecret.name} (${legacySelectedSmtpSecret.purpose})`
+                      ? `${legacySelectedSmtpSecret.name} (${formatSecretPurposeLabel(legacySelectedSmtpSecret.purpose)})`
                       : trimmedSmtpSecretId}
                   </option>
                 )}

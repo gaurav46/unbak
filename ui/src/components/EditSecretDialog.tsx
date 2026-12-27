@@ -2,9 +2,14 @@ import { useRef, useState, type SubmitEvent } from 'react';
 import { Info, Lock, TriangleExclamationPoint, X } from 'lucide-react';
 import { apiCall, errorMessage } from '../api/client';
 import { useUpdateKey } from '../api/hooks';
-import type { PqcEncryptedEnvelope, SecretRef, SecretUsageRef } from '../api/types';
+import type { PqcEncryptedEnvelope, SecretRef } from '../api/types';
 import { hasPemCertificateBlock } from '../lib/pemValidation';
 import { sealSecretForUpdate } from '../lib/secretEnvelope';
+import {
+  formatSecretPurposeLabel,
+  getSecretEditImpactCopy,
+  isServerGeneratedPurpose,
+} from '../lib/secretMetadata';
 import {
   ActionButton,
   FormErrorSummary,
@@ -35,58 +40,6 @@ import {
   validateAndSerializeTlsClientCert,
   type TlsClientCertValue,
 } from './TlsClientCertFields';
-
-const SERVER_GENERATED_PURPOSES = new Set([
-  'tokenization',
-  'date_shift',
-  'fake_seed',
-  'audit_signing',
-  'token_signing',
-  'credential_kem',
-]);
-
-export function formatUsageChipLabel(usage: SecretUsageRef): string {
-  if (usage.resource_kind === 'connection') {
-    return `Conn: ${usage.resource_name}`;
-  }
-  if (usage.resource_kind === 'sink') {
-    return `Sink: ${usage.resource_name}`;
-  }
-  if (usage.resource_kind === 'notification_channel') {
-    return `Alert: ${usage.resource_name}`;
-  }
-  if (usage.resource_kind === 'policy') {
-    return `Policy: ${usage.resource_name}`;
-  }
-  if (usage.resource_kind === 'probe_job') {
-    return `Probe: ${usage.resource_name}`;
-  }
-  return `${usage.resource_kind}: ${usage.resource_name}`;
-}
-
-function summarizeUsageImpact(usedBy: readonly SecretUsageRef[]): {
-  prefix: string;
-  names: string[];
-} | null {
-  if (usedBy.length === 0) return null;
-  const connections = usedBy.filter((u) => u.resource_kind === 'connection');
-  const sinks = usedBy.filter((u) => u.resource_kind === 'sink');
-  const parts: string[] = [];
-  if (connections.length > 0) {
-    parts.push(`${connections.length} ${connections.length === 1 ? 'connection' : 'connections'}`);
-  }
-  if (sinks.length > 0) {
-    parts.push(`${sinks.length} ${sinks.length === 1 ? 'sink' : 'sinks'}`);
-  }
-  const other = usedBy.length - connections.length - sinks.length;
-  if (other > 0) {
-    parts.push(`${other} ${other === 1 ? 'resource' : 'resources'}`);
-  }
-  return {
-    prefix: `Used by ${parts.join(' and ')}: `,
-    names: usedBy.map((u) => u.resource_name),
-  };
-}
 
 export interface EditSecretDialogProps {
   open?: boolean;
@@ -192,12 +145,13 @@ export function EditSecretDialog({
       : null;
 
   const isSubmitting = updateKey.isPending || sealing;
-  const isServerGenerated = secret ? SERVER_GENERATED_PURPOSES.has(secret.purpose) : false;
+  const purposeLabel = secret ? formatSecretPurposeLabel(secret.purpose) : '';
+  const isServerGenerated = secret ? isServerGeneratedPurpose(secret.purpose) : false;
   const isConnectionCredential = secret?.purpose === 'connection_credential';
   const isBackupCert = secret?.purpose === 'backup_cert';
   const isTlsClientCert = secret?.purpose === 'tls_client_cert';
   const isSshTunnelCredential = secret?.purpose === 'ssh_tunnel_credential';
-  const usageSummary = secret ? summarizeUsageImpact(secret.used_by ?? []) : null;
+  const editImpact = secret ? getSecretEditImpactCopy(secret.purpose, secret.used_by ?? []) : null;
 
   const handleClose = () => {
     setSecretValue('');
@@ -377,7 +331,7 @@ export function EditSecretDialog({
               </h3>
               <p className="mt-0.5 text-xs text-slate-500">
                 {secret
-                  ? `Current version v${secret.version} · Purpose: ${secret.purpose}`
+                  ? `Current version v${secret.version} · Purpose: ${purposeLabel}`
                   : 'Secret no longer available'}
               </p>
             </div>
@@ -461,16 +415,16 @@ export function EditSecretDialog({
             )}
 
             <div className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 leading-relaxed">
-              {usageSummary ? (
+              {editImpact?.usageSummary ? (
                 <>
-                  {usageSummary.prefix}
+                  {editImpact.usageSummary.prefix}
                   <span className="font-medium text-slate-800">
-                    {usageSummary.names.join(', ')}
+                    {editImpact.usageSummary.names.join(', ')}
                   </span>
-                  . Saving a new credential updates dependent jobs without recreating connections.
+                  . {editImpact.detail}
                 </>
               ) : (
-                'Not currently referenced by any connection or sink.'
+                editImpact?.detail
               )}
             </div>
 
@@ -496,8 +450,8 @@ export function EditSecretDialog({
 
             {isServerGenerated ? (
               <p className="rounded-lg border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-600">
-                Key material for <span className="font-mono">{secret.purpose}</span> keys is
-                generated on the server and cannot be overwritten manually. You can update the
+                Key material for <span className="font-medium text-slate-800">{purposeLabel}</span>{' '}
+                is generated on the server and cannot be overwritten manually. You can update the
                 logical name here, or use <span className="font-semibold">Rotate</span> to re-wrap
                 the DEK under a target KEK.
               </p>

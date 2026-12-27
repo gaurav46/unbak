@@ -2378,14 +2378,16 @@ describe('ConnectorFormFields Azure account contract and S3 Iceberg region', () 
     await user.selectOptions(screen.getByLabelText('Source Kind'), 'postgres');
     expect(screen.getByLabelText('Connection Name')).toHaveValue('clinical-source-01');
     expect(screen.getByLabelText('Secret Key')).toHaveValue('');
-    const notice = screen.getByText(/previous backup_cert secret/i);
+    const notice = screen.getByText(/previous backup \/ tde certificate secret/i);
     expect(notice.closest('[role="status"]')).not.toBeNull();
     expect(notice).toHaveTextContent(/prod-backup-cert/i);
     expect(notice).toHaveTextContent(/postgresql/i);
 
     // Selecting a compatible secret clears the notice, and switching back to mssql-bak resets postgres fields and keeps compatible secret.
     await user.selectOptions(screen.getByLabelText('Secret Key'), connCredId);
-    expect(screen.queryByText(/previous backup_cert secret/i)).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/previous backup \/ tde certificate secret/i),
+    ).not.toBeInTheDocument();
     const hostInput = screen.getByLabelText('Host');
     await user.click(hostInput);
     await user.paste('pg.synthetic.example');

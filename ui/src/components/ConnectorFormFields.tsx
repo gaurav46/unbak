@@ -23,7 +23,7 @@ import type {
   SinkRecord,
 } from '../api/types';
 import { useProbeJob } from '../api/hooks';
-import type { SecretPurposeValue } from './CreateSecretDialog';
+import { formatSecretPurposeLabel, type SecretPurposeValue } from '../lib/secretMetadata';
 import {
   ActionButton,
   FieldError,
@@ -952,15 +952,6 @@ export function validateAndBuildSinkPayload(
   };
 }
 
-const CONNECTOR_SECRET_PURPOSE_LABELS: Record<string, string> = {
-  connection_credential: 'Connection credential',
-  sink_credential: 'Sink credential',
-  backup_cert: 'Backup / TDE certificate',
-  connection_auth: 'Connection auth',
-  ssh_tunnel_credential: 'SSH tunnel credential',
-  tls_client_cert: 'TLS client certificate (mTLS)',
-};
-
 const ALL_CONNECTOR_SECRET_PURPOSES = [
   'connection_credential',
   'sink_credential',
@@ -1141,12 +1132,13 @@ function SecretKeyField({
             <option value="">{noneLabel}</option>
             {allowedKeys.map((k) => (
               <option key={k.id} value={k.id}>
-                {k.name} ({CONNECTOR_SECRET_PURPOSE_LABELS[k.purpose] ?? k.purpose} · v{k.version})
+                {k.name} ({formatSecretPurposeLabel(k.purpose)} · v{k.version})
               </option>
             ))}
             {hasDisallowedSelectedKey && selectedKey && (
               <option value={selectedKey.id}>
-                ⚠ {selectedKey.name} ({selectedKey.purpose} · v{selectedKey.version} —{' '}
+                ⚠ {selectedKey.name} ({formatSecretPurposeLabel(selectedKey.purpose)} · v
+                {selectedKey.version} —{' '}
                 {allowedPurposes.includes('ssh_tunnel_credential')
                   ? 'not allowed for SSH tunnels'
                   : 'not allowed for connectors'}
@@ -1187,7 +1179,8 @@ function SecretKeyField({
             className="mt-1.5 rounded-md border border-amber-300 bg-amber-50 px-2.5 py-1 text-[11px] font-medium text-amber-800"
           >
             Selected key <span className="font-mono">{selectedKey.name}</span> has purpose{' '}
-            <span className="font-mono">{selectedKey.purpose}</span> and cannot be used as{' '}
+            <span className="font-medium">{formatSecretPurposeLabel(selectedKey.purpose)}</span> and
+            cannot be used as{' '}
             {allowedPurposes.includes('ssh_tunnel_credential')
               ? 'an SSH tunnel credential. Select an SSH tunnel credential key.'
               : allowedPurposes.includes('backup_cert')
@@ -1699,14 +1692,13 @@ function PostgresTlsPanel({
                     <option value="">None (server TLS only)</option>
                     {tlsKeys.map((k) => (
                       <option key={k.id} value={k.id}>
-                        {k.name} ({CONNECTOR_SECRET_PURPOSE_LABELS[k.purpose] ?? k.purpose} · v
-                        {k.version})
+                        {k.name} ({formatSecretPurposeLabel(k.purpose)} · v{k.version})
                       </option>
                     ))}
                     {hasDisallowedSelectedTlsKey && selectedTlsKey && (
                       <option value={selectedTlsKey.id}>
-                        ⚠ {selectedTlsKey.name} ({selectedTlsKey.purpose} · v
-                        {selectedTlsKey.version} — not a tls_client_cert secret)
+                        ⚠ {selectedTlsKey.name} ({formatSecretPurposeLabel(selectedTlsKey.purpose)}{' '}
+                        · v{selectedTlsKey.version} — not a TLS client certificate)
                       </option>
                     )}
                     {hasUnknownSelectedTlsKey && (
@@ -1741,8 +1733,12 @@ function PostgresTlsPanel({
                     />
                     <span>
                       Selected key <span className="font-mono">{selectedTlsKey.name}</span> has
-                      purpose <span className="font-mono">{selectedTlsKey.purpose}</span> and cannot
-                      be used for PostgreSQL mTLS. Select a TLS client certificate secret.
+                      purpose{' '}
+                      <span className="font-medium">
+                        {formatSecretPurposeLabel(selectedTlsKey.purpose)}
+                      </span>{' '}
+                      and cannot be used for PostgreSQL mTLS. Select a TLS client certificate
+                      secret.
                     </span>
                   </p>
                 )}
@@ -1938,8 +1934,9 @@ function useConnectorKindChange<
     if (selectedKey && !allowed.includes(selectedKey.purpose)) {
       nextForm.secretId = '';
       const nextKindLabel = kindOptions.find((k) => k.value === nextKind)?.label ?? nextKind;
+      const purposeLabel = formatSecretPurposeLabel(selectedKey.purpose);
       setClearedSecretNotice(
-        `Previous ${selectedKey.purpose} secret (${selectedKey.name}) was cleared because ${nextKindLabel} does not accept ${selectedKey.purpose}.`,
+        `Previous ${purposeLabel} secret (${selectedKey.name}) was cleared because ${nextKindLabel} does not accept ${purposeLabel}.`,
       );
     } else {
       nextForm.secretId = value.secretId;
