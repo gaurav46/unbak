@@ -1798,7 +1798,7 @@ trait PageWindowSource {
     /// Returns `true` while additional pages or chunk windows remain to decode.
     fn has_more(&self) -> bool;
 
-    /// Acquire working permits for the next window, build a stack-scoped [`LobPageStore`], and
+    /// Acquire working permits for the next window, build a stack-scoped `LobPageStore`, and
     /// feed raw 8 KiB page slices to [`DecodeContext::process_page`].
     ///
     /// When returning [`WindowOutcome::NeedBlockingSend`], all window-scoped buffers and permits
