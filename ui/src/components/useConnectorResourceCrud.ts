@@ -1,4 +1,4 @@
-import { useCallback, useMemo, useState, type SubmitEvent } from 'react';
+import { useCallback, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import { errorMessage } from '../api/client';
 import type { ConnectionTestResponse } from '../api/types';
 import type { RequestNavigation } from '../lib/dirtyGuard';
@@ -91,10 +91,11 @@ export interface ConnectorResourceCrudState<
   editProbe: ConnectionTestResponse | null;
   rowProbes: Record<string, ConnectionTestResponse>;
   rowProbeErrors: Record<string, string>;
-  probingId: string | null;
+  probingIds: ReadonlySet<string>;
   isCreating: boolean;
   isUpdating: boolean;
-  isTesting: boolean;
+  isTestingAdd: boolean;
+  isTestingEdit: boolean;
   handleAddDisclosureChange: (next: boolean) => void;
   handleAddFormChange: (next: TForm) => void;
   handleEditFormChange: (next: TForm) => void;
@@ -154,12 +155,30 @@ export function useConnectorResourceCrud<
   TUpdate
 >): ConnectorResourceCrudState<TItem, TForm> {
   // Add form state
-  const [showForm, setShowForm] = useState(false);
+  const [showForm, setShowFormState] = useState(false);
   const [addInitialForm, setAddInitialForm] = useState<TForm>(() => emptyForm());
   const [addForm, setAddForm] = useState<TForm>(() => emptyForm());
   const [addError, setAddError] = useState<string | null>(null);
   const [addFieldErrors, setAddFieldErrors] = useState<ConnectorFieldErrors>({});
   const [addProbe, setAddProbe] = useState<ConnectionTestResponse | null>(null);
+  const [isTestingAdd, setIsTestingAdd] = useState(false);
+  const addProbeGenRef = useRef(0);
+  const isTestingAddRef = useRef(false);
+  const isCreatingRef = useRef(false);
+
+  const invalidateAddProbe = useCallback(() => {
+    addProbeGenRef.current += 1;
+    isTestingAddRef.current = false;
+    setIsTestingAdd(false);
+  }, []);
+
+  const setShowForm = useCallback(
+    (open: boolean) => {
+      invalidateAddProbe();
+      setShowFormState(open);
+    },
+    [invalidateAddProbe],
+  );
 
   const isAddDirty = useMemo(() => {
     if (!showForm) return false;
@@ -177,11 +196,22 @@ export function useConnectorResourceCrud<
 
   // Inline edit state
   const [editingId, setEditingId] = useState<string | null>(null);
+  const editingIdRef = useRef<string | null>(null);
   const [editInitialForm, setEditInitialForm] = useState<TForm | null>(null);
   const [editForm, setEditForm] = useState<TForm>(() => emptyForm());
   const [editError, setEditError] = useState<string | null>(null);
   const [editFieldErrors, setEditFieldErrors] = useState<ConnectorFieldErrors>({});
   const [editProbe, setEditProbe] = useState<ConnectionTestResponse | null>(null);
+  const [isTestingEdit, setIsTestingEdit] = useState(false);
+  const editProbeGenRef = useRef(0);
+  const isTestingEditRef = useRef(false);
+  const isUpdatingRef = useRef(false);
+
+  const invalidateEditProbe = useCallback(() => {
+    editProbeGenRef.current += 1;
+    isTestingEditRef.current = false;
+    setIsTestingEdit(false);
+  }, []);
 
   const editBaselineSecrets = useMemo<ConnectorSecretBaseline | null>(() => {
     if (editingId === null || editInitialForm === null) return null;
@@ -209,32 +239,48 @@ export function useConnectorResourceCrud<
   // Row-level probe results
   const [rowProbes, setRowProbes] = useState<Record<string, ConnectionTestResponse>>({});
   const [rowProbeErrors, setRowProbeErrors] = useState<Record<string, string>>({});
-  const [probingId, setProbingId] = useState<string | null>(null);
+  const [probingIds, setProbingIds] = useState<ReadonlySet<string>>(() => new Set());
+  const probingIdsRef = useRef<Set<string>>(new Set());
+  const nextRowProbeGenRef = useRef(0);
+  const rowProbeGenRef = useRef<Map<string, number>>(new Map());
 
-  const clearRowProbeState = (itemId: string) => {
-    setRowProbes((prev) => {
-      if (!(itemId in prev)) return prev;
-      const next = { ...prev };
-      delete next[itemId];
-      return next;
-    });
-    setRowProbeErrors((prev) => {
-      if (!(itemId in prev)) return prev;
-      const next = { ...prev };
-      delete next[itemId];
-      return next;
-    });
-  };
+  const invalidateRowProbe = useCallback((itemId: string) => {
+    const nextToken = ++nextRowProbeGenRef.current;
+    rowProbeGenRef.current.set(itemId, nextToken);
+    if (probingIdsRef.current.delete(itemId)) {
+      setProbingIds(new Set(probingIdsRef.current));
+    }
+  }, []);
+
+  const clearRowProbeState = useCallback(
+    (itemId: string) => {
+      invalidateRowProbe(itemId);
+      setRowProbes((prev) => {
+        if (!(itemId in prev)) return prev;
+        const next = { ...prev };
+        delete next[itemId];
+        return next;
+      });
+      setRowProbeErrors((prev) => {
+        if (!(itemId in prev)) return prev;
+        const next = { ...prev };
+        delete next[itemId];
+        return next;
+      });
+    },
+    [invalidateRowProbe],
+  );
 
   const discardAdd = useCallback(() => {
     const fresh = emptyForm();
-    setShowForm(false);
+    invalidateAddProbe();
+    setShowFormState(false);
     setAddInitialForm(fresh);
     setAddForm(fresh);
     setAddError(null);
     setAddFieldErrors({});
     setAddProbe(null);
-  }, [emptyForm]);
+  }, [emptyForm, invalidateAddProbe]);
 
   const guardAction = (action: () => void) => {
     if (onRequestNavigation) {
@@ -248,13 +294,14 @@ export function useConnectorResourceCrud<
     if (next) {
       if (!showForm) {
         const fresh = emptyForm();
+        invalidateAddProbe();
         setAddInitialForm(fresh);
         setAddForm(fresh);
         setAddError(null);
         setAddFieldErrors({});
         setAddProbe(null);
       }
-      setShowForm(true);
+      setShowFormState(true);
       return;
     }
     if (isAddDirty) {
@@ -265,6 +312,7 @@ export function useConnectorResourceCrud<
   };
 
   const handleAddFormChange = (next: TForm) => {
+    invalidateAddProbe();
     setAddForm(next);
     setAddError(null);
     setAddFieldErrors({});
@@ -272,6 +320,7 @@ export function useConnectorResourceCrud<
   };
 
   const handleEditFormChange = (next: TForm) => {
+    invalidateEditProbe();
     setEditForm(next);
     setEditError(null);
     setEditFieldErrors({});
@@ -283,6 +332,7 @@ export function useConnectorResourceCrud<
     fieldErrors?: ConnectorFieldErrors;
     firstInvalidFieldIdSuffix?: string;
   }) => {
+    invalidateAddProbe();
     const fieldErrors = result.fieldErrors ?? {};
     const hasFieldErrors = Object.keys(fieldErrors).length > 0;
     setAddFieldErrors(fieldErrors);
@@ -301,6 +351,7 @@ export function useConnectorResourceCrud<
       firstInvalidFieldIdSuffix?: string;
     },
   ) => {
+    invalidateEditProbe();
     const fieldErrors = result.fieldErrors ?? {};
     const hasFieldErrors = Object.keys(fieldErrors).length > 0;
     setEditFieldErrors(fieldErrors);
@@ -313,6 +364,7 @@ export function useConnectorResourceCrud<
 
   const handleCreate = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (isCreatingRef.current || createMutation.isPending) return;
     const built = validatePayload(addForm, {
       requireName: true,
       validateUuid: !canReadKeys,
@@ -321,22 +373,33 @@ export function useConnectorResourceCrud<
       applyAddValidationFailure(built);
       return;
     }
+    isCreatingRef.current = true;
+    invalidateAddProbe();
     setAddError(null);
     setAddFieldErrors({});
     createMutation.mutate(built.create, {
       onSuccess: () => {
+        isCreatingRef.current = false;
+        invalidateAddProbe();
         const fresh = emptyForm();
         setAddInitialForm(fresh);
         setAddForm(fresh);
         setAddProbe(null);
         setAddFieldErrors({});
-        setShowForm(false);
+        setShowFormState(false);
       },
-      onError: (err) => setAddError(errorMessage(err)),
+      onError: (err) => {
+        isCreatingRef.current = false;
+        setAddError(errorMessage(err));
+      },
+      onSettled: () => {
+        isCreatingRef.current = false;
+      },
     });
   };
 
   const handleCreateWithoutLiveVerification = async () => {
+    if (isCreatingRef.current || createMutation.isPending) return;
     const built = validatePayload(addForm, {
       requireName: true,
       validateUuid: !canReadKeys,
@@ -345,28 +408,34 @@ export function useConnectorResourceCrud<
       applyAddValidationFailure(built);
       return;
     }
+    isCreatingRef.current = true;
+    invalidateAddProbe();
     setAddError(null);
     setAddFieldErrors({});
     try {
       await createMutation.mutateAsync(built.create);
+      invalidateAddProbe();
       const fresh = emptyForm();
       setAddInitialForm(fresh);
       setAddForm(fresh);
       setAddProbe(null);
       setAddFieldErrors({});
-      setShowForm(false);
+      setShowFormState(false);
     } catch (err) {
       setAddError(errorMessage(err));
+    } finally {
+      isCreatingRef.current = false;
     }
   };
 
   const saveAddAsync = useCallback(async () => {
-    if (!showForm) return;
+    if (!showForm || isCreatingRef.current || createMutation.isPending) return;
     const built = validatePayload(addForm, {
       requireName: true,
       validateUuid: !canReadKeys,
     });
     if (built.create === undefined) {
+      invalidateAddProbe();
       const fieldErrors = built.fieldErrors ?? {};
       const hasFieldErrors = Object.keys(fieldErrors).length > 0;
       setAddFieldErrors(fieldErrors);
@@ -377,18 +446,35 @@ export function useConnectorResourceCrud<
       }
       throw new Error(built.error ?? 'Invalid configuration.');
     }
+    isCreatingRef.current = true;
+    invalidateAddProbe();
     setAddError(null);
     setAddFieldErrors({});
-    await createMutation.mutateAsync(built.create);
-    const fresh = emptyForm();
-    setAddInitialForm(fresh);
-    setAddForm(fresh);
-    setAddProbe(null);
-    setAddFieldErrors({});
-    setShowForm(false);
-  }, [showForm, addForm, validatePayload, canReadKeys, idPrefix, createMutation, emptyForm]);
+    try {
+      await createMutation.mutateAsync(built.create);
+      invalidateAddProbe();
+      const fresh = emptyForm();
+      setAddInitialForm(fresh);
+      setAddForm(fresh);
+      setAddProbe(null);
+      setAddFieldErrors({});
+      setShowFormState(false);
+    } finally {
+      isCreatingRef.current = false;
+    }
+  }, [
+    showForm,
+    addForm,
+    validatePayload,
+    canReadKeys,
+    idPrefix,
+    createMutation,
+    emptyForm,
+    invalidateAddProbe,
+  ]);
 
   const handleTestAdd = () => {
+    if (isTestingAddRef.current) return;
     const built = validatePayload(addForm, {
       requireName: false,
       validateUuid: !canReadKeys,
@@ -397,24 +483,42 @@ export function useConnectorResourceCrud<
       applyAddValidationFailure(built);
       return;
     }
+    const token = ++addProbeGenRef.current;
+    isTestingAddRef.current = true;
+    setIsTestingAdd(true);
     setAddError(null);
     setAddFieldErrors({});
     testMutation.mutate(built.test, {
-      onSuccess: (res) => setAddProbe(res),
+      onSuccess: (res) => {
+        if (addProbeGenRef.current !== token) return;
+        isTestingAddRef.current = false;
+        setIsTestingAdd(false);
+        setAddProbe(res);
+      },
       onError: (err) => {
+        if (addProbeGenRef.current !== token) return;
+        isTestingAddRef.current = false;
+        setIsTestingAdd(false);
         setAddProbe(null);
         setAddError(errorMessage(err));
+      },
+      onSettled: () => {
+        if (addProbeGenRef.current !== token) return;
+        isTestingAddRef.current = false;
+        setIsTestingAdd(false);
       },
     });
   };
 
   const discardEdit = useCallback(() => {
+    editingIdRef.current = null;
+    invalidateEditProbe();
     setEditingId(null);
     setEditInitialForm(null);
     setEditError(null);
     setEditFieldErrors({});
     setEditProbe(null);
-  }, []);
+  }, [invalidateEditProbe]);
 
   const handleOpenEdit = (item: TItem) => {
     if (editingId === item.id) {
@@ -423,6 +527,8 @@ export function useConnectorResourceCrud<
     }
     guardAction(() => {
       const initial = itemToForm(item);
+      editingIdRef.current = item.id;
+      invalidateEditProbe();
       setEditingId(item.id);
       setEditInitialForm(initial);
       setEditForm(initial);
@@ -437,44 +543,53 @@ export function useConnectorResourceCrud<
   };
 
   const saveEditAsync = useCallback(async () => {
-    if (editingId === null) return;
+    if (editingId === null || isUpdatingRef.current || updateMutation.isPending) return;
+    const targetId = editingId;
     const built = validatePayload(editForm, {
       requireName: true,
       validateUuid: !canReadKeys,
     });
     if (!('update' in built)) {
+      invalidateEditProbe();
       const fieldErrors = built.fieldErrors ?? {};
       const hasFieldErrors = Object.keys(fieldErrors).length > 0;
       setEditFieldErrors(fieldErrors);
       setEditError(hasFieldErrors ? null : (built.error ?? null));
       setEditProbe(null);
       if (built.firstInvalidFieldIdSuffix) {
-        focusInvalidControl(`edit-${idPrefix}-${editingId}-${built.firstInvalidFieldIdSuffix}`);
+        focusInvalidControl(`edit-${idPrefix}-${targetId}-${built.firstInvalidFieldIdSuffix}`);
       }
       throw new Error(built.error ?? 'Invalid configuration.');
     }
+    isUpdatingRef.current = true;
+    invalidateEditProbe();
     setEditError(null);
     setEditFieldErrors({});
-    await updateMutation.mutateAsync({ id: editingId, body: built.update });
-    setEditingId(null);
-    setEditInitialForm(null);
-    setEditFieldErrors({});
-    setEditProbe(null);
-    setRowProbes((prev) => {
-      if (!(editingId in prev)) return prev;
-      const next = { ...prev };
-      delete next[editingId];
-      return next;
-    });
-    setRowProbeErrors((prev) => {
-      if (!(editingId in prev)) return prev;
-      const next = { ...prev };
-      delete next[editingId];
-      return next;
-    });
-  }, [editingId, editForm, validatePayload, canReadKeys, idPrefix, updateMutation]);
+    try {
+      await updateMutation.mutateAsync({ id: targetId, body: built.update });
+      editingIdRef.current = null;
+      invalidateEditProbe();
+      setEditingId(null);
+      setEditInitialForm(null);
+      setEditFieldErrors({});
+      setEditProbe(null);
+      clearRowProbeState(targetId);
+    } finally {
+      isUpdatingRef.current = false;
+    }
+  }, [
+    editingId,
+    editForm,
+    validatePayload,
+    canReadKeys,
+    idPrefix,
+    updateMutation,
+    invalidateEditProbe,
+    clearRowProbeState,
+  ]);
 
   const handleTestEdit = () => {
+    if (isTestingEditRef.current) return;
     const built = validatePayload(editForm, {
       requireName: false,
       validateUuid: !canReadKeys,
@@ -483,19 +598,37 @@ export function useConnectorResourceCrud<
       applyEditValidationFailure(editingId, built);
       return;
     }
+    const token = ++editProbeGenRef.current;
+    const targetEditingId = editingIdRef.current;
+    isTestingEditRef.current = true;
+    setIsTestingEdit(true);
     setEditError(null);
     setEditFieldErrors({});
     testMutation.mutate(built.test, {
-      onSuccess: (res) => setEditProbe(res),
+      onSuccess: (res) => {
+        if (editProbeGenRef.current !== token || editingIdRef.current !== targetEditingId) return;
+        isTestingEditRef.current = false;
+        setIsTestingEdit(false);
+        setEditProbe(res);
+      },
       onError: (err) => {
+        if (editProbeGenRef.current !== token || editingIdRef.current !== targetEditingId) return;
+        isTestingEditRef.current = false;
+        setIsTestingEdit(false);
         setEditProbe(null);
         setEditError(errorMessage(err));
+      },
+      onSettled: () => {
+        if (editProbeGenRef.current !== token || editingIdRef.current !== targetEditingId) return;
+        isTestingEditRef.current = false;
+        setIsTestingEdit(false);
       },
     });
   };
 
   const handleSaveEdit = (event: SubmitEvent<HTMLFormElement>, itemId: string) => {
     event.preventDefault();
+    if (isUpdatingRef.current || updateMutation.isPending) return;
     const built = validatePayload(editForm, {
       requireName: true,
       validateUuid: !canReadKeys,
@@ -504,24 +637,36 @@ export function useConnectorResourceCrud<
       applyEditValidationFailure(itemId, built);
       return;
     }
+    isUpdatingRef.current = true;
+    invalidateEditProbe();
     setEditError(null);
     setEditFieldErrors({});
     updateMutation.mutate(
       { id: itemId, body: built.update },
       {
         onSuccess: () => {
+          isUpdatingRef.current = false;
+          editingIdRef.current = null;
+          invalidateEditProbe();
           setEditingId(null);
           setEditInitialForm(null);
           setEditFieldErrors({});
           setEditProbe(null);
           clearRowProbeState(itemId);
         },
-        onError: (err) => setEditError(errorMessage(err)),
+        onError: (err) => {
+          isUpdatingRef.current = false;
+          setEditError(errorMessage(err));
+        },
+        onSettled: () => {
+          isUpdatingRef.current = false;
+        },
       },
     );
   };
 
   const handleSaveEditWithoutLiveVerification = async (itemId: string) => {
+    if (isUpdatingRef.current || updateMutation.isPending) return;
     const built = validatePayload(editForm, {
       requireName: true,
       validateUuid: !canReadKeys,
@@ -530,10 +675,14 @@ export function useConnectorResourceCrud<
       applyEditValidationFailure(itemId, built);
       return;
     }
+    isUpdatingRef.current = true;
+    invalidateEditProbe();
     setEditError(null);
     setEditFieldErrors({});
     try {
       await updateMutation.mutateAsync({ id: itemId, body: built.update });
+      editingIdRef.current = null;
+      invalidateEditProbe();
       setEditingId(null);
       setEditInitialForm(null);
       setEditFieldErrors({});
@@ -541,21 +690,36 @@ export function useConnectorResourceCrud<
       clearRowProbeState(itemId);
     } catch (err) {
       setEditError(errorMessage(err));
+    } finally {
+      isUpdatingRef.current = false;
     }
   };
 
   const handleTestRow = (itemId: string) => {
-    setProbingId(itemId);
+    if (probingIdsRef.current.has(itemId)) return;
+    const token = ++nextRowProbeGenRef.current;
+    rowProbeGenRef.current.set(itemId, token);
+    probingIdsRef.current.add(itemId);
+    setProbingIds(new Set(probingIdsRef.current));
     setRowProbeErrors((prev) => {
+      if (!(itemId in prev)) return prev;
       const next = { ...prev };
       delete next[itemId];
       return next;
     });
     testByIdMutation.mutate(itemId, {
       onSuccess: (res) => {
+        if (rowProbeGenRef.current.get(itemId) !== token) return;
+        if (probingIdsRef.current.delete(itemId)) {
+          setProbingIds(new Set(probingIdsRef.current));
+        }
         setRowProbes((prev) => ({ ...prev, [itemId]: res }));
       },
       onError: (err) => {
+        if (rowProbeGenRef.current.get(itemId) !== token) return;
+        if (probingIdsRef.current.delete(itemId)) {
+          setProbingIds(new Set(probingIdsRef.current));
+        }
         setRowProbes((prev) => {
           if (!(itemId in prev)) return prev;
           const next = { ...prev };
@@ -565,7 +729,10 @@ export function useConnectorResourceCrud<
         setRowProbeErrors((prev) => ({ ...prev, [itemId]: errorMessage(err) }));
       },
       onSettled: () => {
-        setProbingId((cur) => (cur === itemId ? null : cur));
+        if (rowProbeGenRef.current.get(itemId) !== token) return;
+        if (probingIdsRef.current.delete(itemId)) {
+          setProbingIds(new Set(probingIdsRef.current));
+        }
       },
     });
   };
@@ -581,6 +748,7 @@ export function useConnectorResourceCrud<
   };
 
   const setAddSecretId = (secretId: string) => {
+    invalidateAddProbe();
     setAddForm((prev) => ({ ...prev, secretId }));
     setAddError(null);
     setAddFieldErrors({});
@@ -588,6 +756,7 @@ export function useConnectorResourceCrud<
   };
 
   const setEditSecretId = (secretId: string) => {
+    invalidateEditProbe();
     setEditForm((prev) => ({ ...prev, secretId }));
     setEditError(null);
     setEditFieldErrors({});
@@ -595,6 +764,7 @@ export function useConnectorResourceCrud<
   };
 
   const setAddSshTunnelSecretId = (sshTunnelSecretId: string) => {
+    invalidateAddProbe();
     setAddForm((prev) => ({ ...prev, sshTunnelSecretId }));
     setAddError(null);
     setAddFieldErrors({});
@@ -602,6 +772,7 @@ export function useConnectorResourceCrud<
   };
 
   const setEditSshTunnelSecretId = (sshTunnelSecretId: string) => {
+    invalidateEditProbe();
     setEditForm((prev) => ({ ...prev, sshTunnelSecretId }));
     setEditError(null);
     setEditFieldErrors({});
@@ -609,13 +780,15 @@ export function useConnectorResourceCrud<
   };
 
   const clearEditingIfDeleted = (deletedId: string) => {
-    setEditingId((cur) => {
-      if (cur === deletedId) {
-        setEditInitialForm(null);
-        return null;
-      }
-      return cur;
-    });
+    if (editingIdRef.current === deletedId) {
+      editingIdRef.current = null;
+      invalidateEditProbe();
+      setEditingId(null);
+      setEditInitialForm(null);
+      setEditError(null);
+      setEditFieldErrors({});
+      setEditProbe(null);
+    }
     clearRowProbeState(deletedId);
   };
 
@@ -638,10 +811,11 @@ export function useConnectorResourceCrud<
     editProbe,
     rowProbes,
     rowProbeErrors,
-    probingId,
+    probingIds,
     isCreating: createMutation.isPending,
     isUpdating: updateMutation.isPending,
-    isTesting: testMutation.isPending,
+    isTestingAdd,
+    isTestingEdit,
     handleAddDisclosureChange,
     handleAddFormChange,
     handleEditFormChange,

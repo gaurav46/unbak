@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen } from '@testing-library/react';
+import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Database } from 'lucide-react';
 import { describe, expect, it, vi } from 'vitest';
@@ -87,6 +87,7 @@ function SectionHarness({
   onTest = vi.fn(),
   onTestById = vi.fn(),
   onCaptureProbeControls,
+  onCaptureRowProbeControls,
 }: {
   canManageKeys: boolean;
   canRegister?: boolean;
@@ -100,6 +101,7 @@ function SectionHarness({
   onTest?: (vars: unknown) => void;
   onTestById?: (id: string) => void;
   onCaptureProbeControls?: (controls: PendingProbeControls) => void;
+  onCaptureRowProbeControls?: (id: string, controls: PendingProbeControls) => void;
 }) {
   const keysById = new Map(SAMPLE_KEYS.map((k) => [k.id, k]));
   const [queryClient] = useState(
@@ -152,13 +154,15 @@ function SectionHarness({
       mutate: (id, opts) => {
         onTestById(id);
         setIsTestingById(true);
-        onCaptureProbeControls?.({
+        const controls: PendingProbeControls = {
           finishSuccess: (result = SAMPLE_PROBE_RESULT) => {
             setIsTestingById(false);
             opts?.onSuccess?.(result);
             opts?.onSettled?.();
           },
-        });
+        };
+        onCaptureProbeControls?.(controls);
+        onCaptureRowProbeControls?.(id, controls);
       },
     },
   });
@@ -649,5 +653,141 @@ describe('ConnectorResourceSection', () => {
     expect(singleBadge).toHaveTextContent('1 pipeline');
 
     expect(screen.getByText('Unused')).toBeInTheDocument();
+  });
+
+  it('disables Add Cancel during add probe and isCreating, isolates Edit controls, and discards stale probe on field edit', async () => {
+    const user = userEvent.setup();
+    let controls: PendingProbeControls | null = null;
+
+    const { rerender } = render(
+      <SectionHarness
+        canManageKeys={true}
+        onUpdate={vi.fn()}
+        onCaptureProbeControls={(next) => {
+          controls = next;
+        }}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Add Source' }));
+    await user.click(screen.getByRole('button', { name: 'Edit prod-clinical-pg' }));
+
+    const addForm = screen.getByRole('form', { name: 'Register source connection' });
+    const editForm = screen.getByRole('form', {
+      name: 'Edit source connection prod-clinical-pg',
+    });
+
+    const uriInput = within(addForm).getByLabelText(/backup uri/i);
+    await user.click(uriInput);
+    await user.paste('/backups/factory_full.bak');
+
+    const addCancel = within(addForm).getByRole('button', { name: 'Cancel' });
+    const editCancel = within(editForm).getByRole('button', { name: 'Cancel' });
+    const addTestBtn = within(addForm).getByRole('button', { name: 'Test Connection' });
+    const editTestBtn = within(editForm).getByRole('button', { name: 'Test Connection' });
+    const saveAddBtn = within(addForm).getByRole('button', { name: 'Save Source' });
+    const saveEditBtn = within(editForm).getByRole('button', { name: 'Save Changes' });
+
+    expect(addCancel).toBeEnabled();
+    expect(editCancel).toBeEnabled();
+
+    await user.click(addTestBtn);
+
+    // Add form controls reflect active add probe, while Edit form controls stay enabled.
+    expect(addCancel).toBeDisabled();
+    expect(saveAddBtn).toBeDisabled();
+    expect(addTestBtn).toHaveAttribute('aria-busy', 'true');
+    expect(editCancel).toBeEnabled();
+    expect(saveEditBtn).toBeEnabled();
+    expect(editTestBtn).not.toHaveAttribute('aria-busy');
+
+    // Editing the Backup URI mid-probe re-enables Add Cancel and discards the stale probe result.
+    await user.click(uriInput);
+    await user.paste('_v2');
+    expect(addCancel).toBeEnabled();
+    expect(addTestBtn).not.toHaveAttribute('aria-busy');
+
+    act(() => {
+      controls?.finishSuccess();
+    });
+    expect(screen.queryByRole('button', { name: /dismiss test result/i })).not.toBeInTheDocument();
+
+    // When isCreating is true, Add Cancel is disabled.
+    rerender(
+      <SectionHarness
+        canManageKeys={true}
+        isCreating={true}
+        onUpdate={vi.fn()}
+        onCaptureProbeControls={(next) => {
+          controls = next;
+        }}
+      />,
+    );
+    expect(within(addForm).getByRole('button', { name: 'Cancel' })).toBeDisabled();
+  });
+
+  it('tracks independent row spinners and isolated results across concurrent row probes', async () => {
+    const user = userEvent.setup();
+    const onTestById = vi.fn();
+    const rowControls = new Map<string, PendingProbeControls>();
+    const secondConnection: Connection = {
+      ...PG_CONNECTION,
+      id: '00000000-0000-4000-8001-000000000517',
+      name: 'staging-crm-pg',
+    };
+
+    render(
+      <SectionHarness
+        canManageKeys={true}
+        items={[PG_CONNECTION, secondConnection]}
+        onUpdate={vi.fn()}
+        onTestById={onTestById}
+        onCaptureRowProbeControls={(id, ctrl) => {
+          rowControls.set(id, ctrl);
+        }}
+      />,
+    );
+
+    const testRowA = screen.getByRole('button', { name: 'Test prod-clinical-pg' });
+    const testRowB = screen.getByRole('button', { name: 'Test staging-crm-pg' });
+
+    await user.click(testRowA);
+    await user.click(testRowB);
+
+    expect(onTestById).toHaveBeenCalledTimes(2);
+    expect(testRowA).toHaveAttribute('aria-busy', 'true');
+    expect(testRowA).toHaveAttribute('aria-disabled', 'true');
+    expect(testRowB).toHaveAttribute('aria-busy', 'true');
+    expect(testRowB).toHaveAttribute('aria-disabled', 'true');
+
+    // Duplicate click on row A while pending is ignored.
+    await user.click(testRowA);
+    expect(onTestById).toHaveBeenCalledTimes(2);
+
+    // Resolve row B first: row B completes while row A remains busy.
+    act(() => {
+      rowControls.get(secondConnection.id)?.finishSuccess({
+        ok: true,
+        status: 'pass',
+        total_latency_ms: 18,
+        steps: [{ name: 'Staging Check', status: 'pass', message: 'Staging ok', latency_ms: 18 }],
+      });
+    });
+    expect(testRowB).not.toHaveAttribute('aria-busy');
+    expect(testRowA).toHaveAttribute('aria-busy', 'true');
+    expect(screen.getByText(/Staging ok/)).toBeInTheDocument();
+
+    // Resolve row A: row A clears busy and renders its own result alongside row B.
+    act(() => {
+      rowControls.get(PG_CONNECTION.id)?.finishSuccess({
+        ok: true,
+        status: 'pass',
+        total_latency_ms: 33,
+        steps: [{ name: 'Prod Check', status: 'pass', message: 'Prod ok', latency_ms: 33 }],
+      });
+    });
+    expect(testRowA).not.toHaveAttribute('aria-busy');
+    expect(screen.getByText(/Prod ok/)).toBeInTheDocument();
+    expect(screen.getByText(/Staging ok/)).toBeInTheDocument();
   });
 });
