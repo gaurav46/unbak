@@ -3864,4 +3864,115 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     expect(addPropertyBtn).not.toHaveAttribute('aria-describedby');
     expect(within(formRegion).queryByRole('alert')).not.toBeInTheDocument();
   });
+
+  it('announces filtered delivery counts and zero-match state after async loading clears, without announcing on mount or manual refresh', async () => {
+    const user = userEvent.setup();
+    const channelAId = '55555555-5555-4555-8555-555555555501';
+    const channelBId = '55555555-5555-4555-8555-555555555502';
+
+    const channels = [
+      {
+        id: channelAId,
+        name: 'Ops Slack',
+        kind: 'slack_webhook' as const,
+        enabled: true,
+        config: { url: 'https://hooks.slack.com/services/T000/B000/OPS' },
+        events: ['run_failed' as const],
+        min_severity: 'warning' as const,
+        environment_filter: [],
+        pipeline_filter: [],
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+      {
+        id: channelBId,
+        name: 'Quiet Webhook',
+        kind: 'webhook' as const,
+        enabled: true,
+        config: { url: 'https://hooks.example.com/quiet' },
+        events: ['run_failed' as const],
+        min_severity: 'warning' as const,
+        environment_filter: [],
+        pipeline_filter: [],
+        created_at: '2026-01-01T00:00:00Z',
+        updated_at: '2026-01-01T00:00:00Z',
+      },
+    ];
+
+    const deliveryForA = {
+      id: '66666666-6666-4666-8666-666666666601',
+      channel_id: channelAId,
+      channel_name: 'Ops Slack',
+      channel_kind: 'slack_webhook' as const,
+      event_kind: 'run_failed' as const,
+      severity: 'critical' as const,
+      status: 'delivered' as const,
+      attempts: 1,
+      response_status: 200,
+      last_error: null,
+      payload_summary: 'Pipeline nightly failed',
+      created_at: '2026-01-02T00:00:00Z',
+      delivered_at: '2026-01-02T00:00:01Z',
+    };
+
+    let releaseEmptyFetch!: () => void;
+    server.use(
+      http.get(`${API_BASE}/notifications/channels`, () => HttpResponse.json(channels)),
+      http.get(`${API_BASE}/notifications/deliveries`, async ({ request }) => {
+        const channelId = new URL(request.url).searchParams.get('channel_id');
+        if (channelId === channelBId) {
+          await new Promise<void>((resolve) => {
+            releaseEmptyFetch = resolve;
+          });
+          return HttpResponse.json([]);
+        }
+        return HttpResponse.json([deliveryForA]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'alerts');
+    const deliveriesSection = await screen.findByRole('region', {
+      name: /recent notification deliveries/i,
+    });
+    expect(
+      await within(deliveriesSection).findByRole('cell', { name: /ops slack/i }),
+    ).toBeInTheDocument();
+
+    const announcer = screen.getByTestId('live-announcer');
+    const initialAnnouncement = announcer.textContent;
+    expect(initialAnnouncement).not.toMatch(/deliveries|delivery/i);
+
+    // Manual Refresh does not emit a filter announcement.
+    await user.click(within(deliveriesSection).getByRole('button', { name: /^refresh$/i }));
+    await waitFor(() => {
+      expect(
+        within(deliveriesSection).getByRole('cell', { name: /ops slack/i }),
+      ).toBeInTheDocument();
+    });
+    expect(announcer.textContent).toBe(initialAnnouncement);
+
+    // Selecting Quiet Webhook waits until "Loading recent deliveries…" clears before announcing zero matches.
+    const channelSelect = within(deliveriesSection).getByLabelText(/filter deliveries by channel/i);
+    await user.selectOptions(channelSelect, channelBId);
+    expect(
+      await within(deliveriesSection).findByText(/loading recent deliveries…/i),
+    ).toBeInTheDocument();
+    expect(announcer.textContent).not.toMatch(/no deliveries match/i);
+
+    releaseEmptyFetch();
+
+    await waitFor(() => {
+      expect(
+        within(deliveriesSection).getByText(/no deliveries match this channel filter/i),
+      ).toBeInTheDocument();
+    });
+    expect(announcer).toHaveTextContent('No deliveries match the "Quiet Webhook" channel filter.');
+
+    // Clicking Clear filter restores all deliveries, announces the count, and returns focus to the select.
+    await user.click(within(deliveriesSection).getByRole('button', { name: /clear filter/i }));
+    await waitFor(() => {
+      expect(announcer).toHaveTextContent('Showing 1 delivery across all channels.');
+    });
+    expect(channelSelect).toHaveFocus();
+  });
 });

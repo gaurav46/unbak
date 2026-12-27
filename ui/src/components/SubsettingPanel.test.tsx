@@ -5,6 +5,7 @@ import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import {
   MAX_LAZY_RETRIES,
   resetAllLazyLoaders,
@@ -4018,5 +4019,69 @@ describe('SubsettingPanel', () => {
 
     expect(await screen.findByRole('combobox', { name: 'Target table' })).toBeInTheDocument();
     expect(screen.getByTestId('policy-subsetting-panel')).toHaveTextContent('1 target · 2 waves');
+  });
+
+  it('announces role chip, table search, empty state, and clear-filter updates across Waves, Table, and Graph views without announcing on mount', async () => {
+    const user = userEvent.setup();
+    const qc = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={qc}>
+        <LiveAnnouncerProvider>
+          <SubsettingPanel
+            tables={TABLES}
+            catalogTables={CATALOG}
+            subsetting={{
+              targets: [
+                {
+                  target_schema: 'dbo',
+                  target_table: 'Patients',
+                  sample_percent: 10,
+                  root_predicate: null,
+                },
+              ],
+              seed_ref: 'announce-seed',
+              lookup_mode: 'full',
+              out_of_subset_mode: 'full',
+              cycle_break_edges: [],
+              virtual_foreign_keys: [],
+            }}
+            editable={true}
+            onChange={vi.fn()}
+          />
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const preview = await screen.findByTestId('fk-cascade-preview');
+    const announcer = screen.getByTestId('live-announcer');
+    expect(announcer).toHaveTextContent('');
+
+    // Selecting a role chip announces immediately.
+    await user.click(within(preview).getByRole('button', { name: /^Root \(1\)$/ }));
+    expect(announcer).toHaveTextContent('Showing 1 of 3 tables.');
+
+    // Searching for a non-matching table announces the empty state after debounce.
+    const searchInput = within(preview).getByRole('searchbox', { name: 'Find table' });
+    await user.type(searchInput, 'nonexistent_table');
+    await waitFor(() => {
+      expect(announcer).toHaveTextContent('No tables match the active filter.');
+    });
+
+    // Clicking Clear filters immediately announces restored table count.
+    await user.click(within(preview).getByRole('button', { name: 'Clear filters' }));
+    expect(announcer).toHaveTextContent('Showing 3 of 3 tables.');
+
+    // Switching to Table view and filtering by role also announces accurately.
+    await user.click(within(preview).getByRole('button', { name: 'Table' }));
+    await user.click(within(preview).getByRole('button', { name: /^Downstream FK \(1\)$/ }));
+    expect(announcer).toHaveTextContent('Showing 1 of 3 tables.');
+
+    // Switching to Graph view and resetting to All announces immediately.
+    await user.click(within(preview).getByRole('button', { name: 'Graph' }));
+    await user.click(within(preview).getByRole('button', { name: /^All \(3\)$/ }));
+    expect(announcer).toHaveTextContent('Showing 3 of 3 tables.');
   });
 });

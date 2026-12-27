@@ -66,6 +66,7 @@ import { SecureContextBanner } from '../../components/SecureContextBanner';
 import { useLiveAnnounce } from '../../context/LiveAnnouncerContext';
 import { formatRoleLabel } from '../../context/SessionContext';
 import { useDismissFocusRestore } from '../../lib/useDismissFocusRestore';
+import { useFilteredResultAnnouncement } from '../../lib/useFilteredResultAnnouncement';
 import { sealChallengedPassword } from '../../lib/pqcChallenge';
 import { useMenuButton } from '../../lib/useMenuButton';
 import { isWebCryptoAvailable } from '../../lib/pqcCommon';
@@ -318,6 +319,24 @@ export function UsersTab({
     return filteredUsers;
   }, [isEditingHiddenByFilter, isEditingUserDeletedByOtherAdmin, editingUser, filteredUsers]);
 
+  const { notifyFilterChange } = useFilteredResultAnnouncement({
+    filteredCount: filteredUsers.length,
+    totalCount: users.length,
+    isLoading: usersQuery.isLoading,
+    isError: usersQuery.isError,
+    formatMessage: ({ filteredCount, totalCount = users.length }) => {
+      const baseMessage =
+        filteredCount === 0
+          ? 'No user accounts match the current filters.'
+          : `Showing ${filteredCount} of ${totalCount} ${totalCount === 1 ? 'user' : 'users'}.`;
+      if (isEditingHiddenByFilter && editingUser && !announcedPinnedRef.current) {
+        announcedPinnedRef.current = true;
+        return `${baseMessage} ${editingUser.display_name} pinned while editing because it is hidden by the current filter.`;
+      }
+      return baseMessage;
+    },
+  });
+
   useEffect(() => {
     if (cleanDeletedAnnouncement) {
       announce(cleanDeletedAnnouncement);
@@ -352,16 +371,19 @@ export function UsersTab({
   const handleSearchChange = (nextSearch: string) => {
     closeCleanEditorIfFilteredOut(nextSearch, statusFilter, effectiveRoleFilter);
     setSearch(nextSearch);
+    notifyFilterChange('debounced');
   };
 
   const handleStatusFilterChange = (nextStatus: 'all' | 'active' | 'inactive') => {
     closeCleanEditorIfFilteredOut(search, nextStatus, effectiveRoleFilter);
     setStatusFilter(nextStatus);
+    notifyFilterChange('immediate');
   };
 
   const handleRoleFilterChange = (nextRole: string) => {
     closeCleanEditorIfFilteredOut(search, statusFilter, nextRole);
     setRoleFilter(nextRole);
+    notifyFilterChange('immediate');
   };
 
   const hasActiveFilters = Boolean(
@@ -394,11 +416,13 @@ export function UsersTab({
     setSearch('');
     setStatusFilter('all');
     setRoleFilter('all');
+    notifyFilterChange('immediate');
   };
 
   const handleClearPausedRoleFilter = () => {
     armPausedRoleFilterFocus();
     setRoleFilter('all');
+    notifyFilterChange('immediate');
   };
 
   const handleRetryRoleFilter = () => {

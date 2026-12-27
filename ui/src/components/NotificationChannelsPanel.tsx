@@ -92,6 +92,7 @@ import { useSession } from '../context/SessionContext';
 import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
 import { formatTimestamp } from '../lib/format';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { useFilteredResultAnnouncement } from '../lib/useFilteredResultAnnouncement';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 import { usePendingSet } from '../lib/usePendingSet';
 
@@ -1003,6 +1004,29 @@ export function NotificationChannelsPanel({
     () => channels.find((ch) => ch.id === effectiveDeliveryChannelFilter)?.name ?? null,
     [channels, effectiveDeliveryChannelFilter],
   );
+
+  const { notifyFilterChange: notifyDeliveryFilterChange } = useFilteredResultAnnouncement({
+    filteredCount: deliveries.length,
+    isLoading: deliveriesQuery.isLoading || deliveriesQuery.isFetching,
+    isError: deliveriesQuery.isError,
+    formatMessage: ({ filteredCount }) => {
+      if (filteredCount === 0) {
+        if (effectiveDeliveryChannelFilter) {
+          return filteredChannelName
+            ? `No deliveries match the "${filteredChannelName}" channel filter.`
+            : 'No deliveries match this channel filter.';
+        }
+        return 'No outbound deliveries recorded yet.';
+      }
+      const noun = filteredCount === 1 ? 'delivery' : 'deliveries';
+      if (effectiveDeliveryChannelFilter) {
+        return filteredChannelName
+          ? `Showing ${filteredCount} ${noun} for ${filteredChannelName}.`
+          : `Showing ${filteredCount} ${noun} for the selected channel.`;
+      }
+      return `Showing ${filteredCount} ${noun} across all channels.`;
+    },
+  });
 
   const activeEmailChannelCount = useMemo(
     () => channels.filter((ch) => ch.kind === 'email' && ch.enabled).length,
@@ -3822,7 +3846,10 @@ export function NotificationChannelsPanel({
               ref={deliveryChannelFilterRef}
               aria-label="Filter deliveries by channel"
               value={effectiveDeliveryChannelFilter}
-              onChange={(ev) => setDeliveryChannelFilter(ev.target.value)}
+              onChange={(ev) => {
+                setDeliveryChannelFilter(ev.target.value);
+                notifyDeliveryFilterChange('immediate');
+              }}
               className="w-52 rounded-lg px-2.5 py-1.5 text-xs"
             >
               <option value="">All channels</option>
@@ -3877,6 +3904,7 @@ export function NotificationChannelsPanel({
                   onClick: () => {
                     armClearFilterFocusRestore();
                     setDeliveryChannelFilter('');
+                    notifyDeliveryFilterChange('immediate');
                   },
                 }}
                 surface="plain"
