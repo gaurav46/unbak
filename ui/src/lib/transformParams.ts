@@ -792,6 +792,11 @@ export function formatFakeKind(kind: FakeKind): string {
 function formatGeneralizeMode(mode: GeneralizeMode): string {
   if (mode === 'zip3_safe_harbor') return 'ZIP3 Safe Harbor';
   if (mode === 'year_only') return 'Year only';
+  if (mode === 'month_only') return 'Month (YYYY-MM-01)';
+  if (mode === 'day_only') return 'Day (YYYY-MM-DD)';
+  if (mode === 'hour_only') return 'Hour (YYYY-MM-DD HH:00)';
+  if (mode === 'minute_only') return 'Minute (YYYY-MM-DD HH:MM)';
+  if (mode === 'second_only') return 'Second (YYYY-MM-DD HH:MM:SS)';
   return `Bucket(${mode.bucket})`;
 }
 
@@ -965,6 +970,23 @@ export function sanitizeTransformParamsForAction(
       if (params.max_categories !== undefined && params.max_categories !== null) {
         clean.max_categories = params.max_categories;
       }
+      if (Array.isArray(params.partition_by)) {
+        const seen = new Set<string>();
+        const cleanedPartitionBy: string[] = [];
+        for (const col of params.partition_by) {
+          const trimmed = col.trim();
+          if (trimmed.length > 0 && !seen.has(trimmed)) {
+            seen.add(trimmed);
+            cleanedPartitionBy.push(trimmed);
+          }
+        }
+        if (cleanedPartitionBy.length > 0) {
+          clean.partition_by = cleanedPartitionBy;
+        }
+      }
+      if (params.max_partitions !== undefined && params.max_partitions !== null) {
+        clean.max_partitions = params.max_partitions;
+      }
       break;
     case 'custom_categorical':
       if (Array.isArray(params.values)) {
@@ -1042,6 +1064,7 @@ export function stripConsistentWithFromParams(
   if (!params) return null;
   const cloned = JSON.parse(JSON.stringify(params)) as TransformParams;
   delete cloned.consistent_with;
+  delete cloned.partition_by;
   if (Array.isArray(cloned.path_rules)) {
     cloned.path_rules = cloned.path_rules.map((rule) => {
       if (!rule.transform_params) return rule;
@@ -1087,15 +1110,26 @@ export function applyPresetTransformParams(
   presetParams: TransformParams | null | undefined,
   existingParams?: TransformParams | null,
 ): TransformParams | null {
-  const stripped = stripConsistentWithFromParams(presetParams);
+  let next = stripConsistentWithFromParams(presetParams);
   const existingBinding = existingParams?.consistent_with?.trim() || null;
-  if (existingBinding && actionSupportsConsistentWith(action, stripped)) {
-    return {
-      ...(stripped ?? {}),
+  if (existingBinding && actionSupportsConsistentWith(action, next)) {
+    next = {
+      ...(next ?? {}),
       consistent_with: existingBinding,
     };
   }
-  return stripped;
+  if (action === 'categorical' && Array.isArray(existingParams?.partition_by)) {
+    const cleanedPartitions = existingParams.partition_by
+      .map((col) => col.trim())
+      .filter((col) => col.length > 0);
+    if (cleanedPartitions.length > 0) {
+      next = {
+        ...(next ?? {}),
+        partition_by: cleanedPartitions,
+      };
+    }
+  }
+  return next;
 }
 
 interface ApplyRuleActionChangeOptions extends PolicyColumnContext {
@@ -1337,6 +1371,12 @@ export function summarizeColumnParams(
       if (params?.max_categories !== undefined && params?.max_categories !== null) {
         parts.push(`max ${params.max_categories}`);
       }
+      if (params?.partition_by && params.partition_by.length > 0) {
+        parts.push(`by ${params.partition_by.join(', ')}`);
+      }
+      if (params?.max_partitions !== undefined && params?.max_partitions !== null) {
+        parts.push(`cap ${params.max_partitions}`);
+      }
       if (params?.consistent && consistentWith) {
         parts.push(`keyed by ${consistentWith}`);
       }
@@ -1480,6 +1520,12 @@ export function formatTransformParamsForDiff(params: TransformParams | null | un
   }
   if (params.max_categories !== undefined && params.max_categories !== null) {
     parts.push(`max_categories=${params.max_categories}`);
+  }
+  if (params.partition_by && params.partition_by.length > 0) {
+    parts.push(`partition_by=[${params.partition_by.join(', ')}]`);
+  }
+  if (params.max_partitions !== undefined && params.max_partitions !== null) {
+    parts.push(`max_partitions=${params.max_partitions}`);
   }
   return parts;
 }
