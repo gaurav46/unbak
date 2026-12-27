@@ -38,6 +38,7 @@ import { QueryErrorBanner } from '../../components/QueryErrorBanner';
 import { useLiveAnnounce } from '../../context/LiveAnnouncerContext';
 import { formatRoleLabel } from '../../context/SessionContext';
 import { useDismissFocusRestore } from '../../lib/useDismissFocusRestore';
+import { validateEmailAddress, validateUsername } from './rbacValidation';
 import {
   HighRiskConfirmationBanner,
   InlineErrorAlert,
@@ -88,8 +89,6 @@ function deriveUsernameFromEmail(email: string): string {
     .replace(/^\.+|\.+$/g, '')
     .slice(0, 64);
 }
-
-const USERNAME_PATTERN = /^[A-Za-z0-9._-]{2,64}$/;
 
 export interface FreshInviteLink {
   invitationId: string;
@@ -585,19 +584,16 @@ export function InviteUserForm({
       roles?: string;
       highRisk?: string;
     } = {};
-    if (!trimmedEmail || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedEmail)) {
-      nextErrors.email = 'Enter a valid email address.';
+    const emailError = validateEmailAddress(email, { required: true });
+    if (emailError) {
+      nextErrors.email = emailError;
     }
     if (!trimmedDisplayName) {
       nextErrors.displayName = 'Display name is required.';
     }
-    if (!trimmedUsername) {
-      nextErrors.username = 'Username is required.';
-    } else if (!USERNAME_PATTERN.test(trimmedUsername)) {
-      nextErrors.username =
-        trimmedUsername.length < 2 || trimmedUsername.length > 64
-          ? 'Username must be between 2 and 64 characters.'
-          : 'Username may only contain ASCII letters, digits, `.`, `_`, or `-`.';
+    const usernameError = validateUsername(username);
+    if (usernameError) {
+      nextErrors.username = usernameError;
     }
     if (rbac.selectedRoles.length === 0) {
       nextErrors.roles = 'Select at least one role.';
