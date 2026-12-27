@@ -119,6 +119,7 @@ async fn run_benchmark() {
                 selected_tables: None,
                 policy_tables_total: None,
                 clear_only: false,
+                failure_reason: None,
             })
             .expect("seed historical run");
     }
@@ -289,6 +290,7 @@ async fn run_high_history_benchmark() {
                 selected_tables: None,
                 policy_tables_total: None,
                 clear_only: false,
+                failure_reason: None,
             })
             .expect("seed high-history run");
     }

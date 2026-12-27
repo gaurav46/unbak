@@ -12686,6 +12686,7 @@ describe('PipelinesRunsScreen', () => {
     ).not.toBeInTheDocument();
   });
 
+<<<<<<< HEAD
   it('labels retired policy versions honestly in EditPipelineForm, warns inline, and blocks saving until an approved version is selected', async () => {
     const user = userEvent.setup();
     const clinicalPipeline = createInitialMockState().pipelines.find(
@@ -12994,10 +12995,116 @@ describe('PipelinesRunsScreen', () => {
       finished_at: null,
       commit_id: null,
       stage_id: 'stage-881',
+=======
+  it('edits, validates, saves, and clears Execution Limits in InlineScheduleEditor and renders run timeout reasons', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    // First mock pipeline (clinical-lowerenv-to-clickhouse) starts with Cap: 4, 3600s run, 600s partition.
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    const limitBadges = screen.getAllByText('Cap: 4 · Timeout: 60m');
+    expect(limitBadges).toHaveLength(1);
+
+    // Open InlineScheduleEditor for clinical-lowerenv-to-clickhouse.
+    await user.click(
+      screen.getByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const form = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    const maxConcurrentInput = within(form).getByLabelText(/max concurrent partitions/i);
+    const runTimeoutInput = within(form).getByLabelText(/run timeout \(min\)/i);
+    const partitionTimeoutInput = within(form).getByLabelText(/partition timeout \(sec\)/i);
+
+    expect(maxConcurrentInput).toHaveValue(4);
+    expect(runTimeoutInput).toHaveValue(60);
+    expect(partitionTimeoutInput).toHaveValue(600);
+    expect(within(form).getByText('Up to 4 workers · 60m run / 10m partition')).toBeInTheDocument();
+
+    // Cross-field validation: partition timeout > run timeout disables save and shows error.
+    await user.clear(runTimeoutInput);
+    await user.type(runTimeoutInput, '5'); // 300s
+    await user.clear(partitionTimeoutInput);
+    await user.type(partitionTimeoutInput, '600');
+    expect(
+      within(form).getByText(/partition timeout must not exceed run timeout/i),
+    ).toBeInTheDocument();
+    expect(within(form).getByRole('button', { name: /save schedule/i })).toBeDisabled();
+
+    // Fix to valid values: 8 workers, 90 min (5400s) run, 300s partition.
+    await user.clear(maxConcurrentInput);
+    await user.type(maxConcurrentInput, '8');
+    await user.clear(runTimeoutInput);
+    await user.type(runTimeoutInput, '90');
+    await user.clear(partitionTimeoutInput);
+    await user.type(partitionTimeoutInput, '300');
+    expect(within(form).getByText('Up to 8 workers · 90m run / 5m partition')).toBeInTheDocument();
+
+    await user.click(within(form).getByRole('button', { name: /save schedule/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Cap: 8 · Timeout: 90m')).toBeInTheDocument();
+    });
+
+    // Clearing all three fields saves null (unlimited) and hides the compact badge.
+    await user.click(
+      screen.getByRole('button', { name: /edit schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const form2 = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.clear(within(form2).getByLabelText(/max concurrent partitions/i));
+    await user.clear(within(form2).getByLabelText(/run timeout \(min\)/i));
+    await user.clear(within(form2).getByLabelText(/partition timeout \(sec\)/i));
+    expect(within(form2).getByText('Unlimited workers · no timeout')).toBeInTheDocument();
+    await user.click(within(form2).getByRole('button', { name: /save schedule/i }));
+    await waitFor(() => {
+      expect(screen.queryByText('Cap: 8 · Timeout: 90m')).not.toBeInTheDocument();
+    });
+  });
+
+  it('displays explicit timeout failure_reason on failed run rows and in RunDetail', async () => {
+    const user = userEvent.setup();
+    const timedOutRunId = '00000000-0000-4000-8099-000000009999';
+    const timedOutRun = {
+      id: timedOutRunId,
+      pipeline_id: '00000000-0000-4000-8000-000000000061',
+      pipeline_name: 'clinical-staging-daily',
+      snapshot_id: null,
+      policy_version_id: '00000000-0000-4000-8000-000000000051',
+      status: 'failed' as const,
+      read_mode: 'snapshot' as const,
+      stage_id: null,
+      commit_id: null,
+      key_versions: {},
+      rows_in: 1000,
+      rows_out: 400,
+      bytes_written: 4096,
+      triggered_by: '00000000-0000-4000-8001-000000000002',
+      started_at: '2026-12-26T09:00:00Z',
+      finished_at: '2026-12-26T10:00:05Z',
+      commit_started_at: null,
+      commit_finished_at: null,
+      post_job_started_at: null,
+      wave_order: [],
+      partitions_total: 4,
+      partitions_completed: 2,
+      data_committed: false,
+      post_job_results: [],
+      destination_namespace_mode: null,
+      destination_namespace_format: null,
+      destination_table_prefix: null,
+      destination_targets: [],
+      selected_tables: null,
+      policy_tables_total: null,
+      clear_only: false,
+      failure_reason: 'Run timed out after exceeding 3600s execution timeout',
+      partitions: [],
+>>>>>>> pr-1218
     };
 
     server.use(
       http.get(`${API_BASE}/runs`, () =>
+<<<<<<< HEAD
         HttpResponse.json({
           runs: [syntheticRun],
           total: 1,
@@ -13143,5 +13250,19 @@ describe('PipelinesRunsScreen', () => {
       expect(window.location.pathname).toBe('/connections');
       expect(window.location.search).toContain(`sinkId=${sinkId}`);
     });
+=======
+        HttpResponse.json({ runs: [timedOutRun], total: 1, limit: 25, offset: 0 }),
+      ),
+      http.get(`${API_BASE}/runs/${timedOutRunId}`, () => HttpResponse.json(timedOutRun)),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    const rowReason = await screen.findByTestId(`run-failure-reason-${timedOutRunId}`);
+    expect(rowReason).toHaveTextContent('Run timed out after exceeding 3600s execution timeout');
+
+    await user.click(rowReason);
+    const detailReason = await screen.findByTestId('run-detail-failure-reason');
+    expect(detailReason).toHaveTextContent('Run timed out after exceeding 3600s execution timeout');
+>>>>>>> pr-1218
   });
 });

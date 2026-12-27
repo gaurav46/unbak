@@ -1608,7 +1608,7 @@ export function PipelinesRunsScreen({
                       }) => (
                         <div
                           className={`rounded-xl border bg-white p-4 sm:p-5 shadow-xs space-y-3 ${
-                            isStatusExpanded ? 'lg:col-span-2' : ''
+                            isStatusExpanded || isScheduleOpen ? 'lg:col-span-2' : ''
                           } ${
                             isSelected
                               ? 'border-indigo-500 ring-1 ring-indigo-500/30'
@@ -1774,6 +1774,18 @@ export function PipelinesRunsScreen({
                                       Manual only
                                     </span>
                                   )}
+                                  {(() => {
+                                    const limitsLabel = formatPipelineExecutionLimitsBadge(pipe);
+                                    if (!limitsLabel) return null;
+                                    return (
+                                      <span
+                                        data-testid={`pipeline-execution-limits-meta-${pipe.id}`}
+                                        className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50/70 px-1.5 py-0.5 font-mono text-[11px] font-medium text-emerald-800"
+                                      >
+                                        {limitsLabel}
+                                      </span>
+                                    );
+                                  })()}
                                 </div>
                                 <div
                                   data-testid={`pipeline-tags-row-${pipe.id}`}
@@ -2459,7 +2471,18 @@ export function PipelinesRunsScreen({
                             </div>
                           </td>
                           <td className="px-4 py-2.5 whitespace-nowrap">
-                            <RunStatusBadge status={run.status} />
+                            <div className="flex flex-col items-start gap-0.5">
+                              <RunStatusBadge status={run.status} />
+                              {run.status === 'failed' && run.failure_reason && (
+                                <span
+                                  data-testid={`run-failure-reason-${run.id}`}
+                                  title={run.failure_reason}
+                                  className="max-w-[240px] truncate text-[11px] text-rose-700"
+                                >
+                                  {run.failure_reason}
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="px-4 py-2.5 tabular-nums text-slate-700 whitespace-nowrap">
                             {completedParts} / {totalParts}
@@ -4977,6 +5000,54 @@ function formatBackoffDuration(secs: number): string {
   return remMins === 0 ? `${hours}h` : `${hours}h ${remMins}m`;
 }
 
+function formatExecutionTimeoutCompact(secs: number): string {
+  if (secs < 60 || secs % 60 !== 0) {
+    return `${secs}s`;
+  }
+  if (secs <= 7200) {
+    return `${secs / 60}m`;
+  }
+  if (secs % 3600 === 0) {
+    return `${secs / 3600}h`;
+  }
+  return `${secs / 60}m`;
+}
+
+function formatPipelineExecutionLimitsBadge(pipe: Pipeline): string | null {
+  const parts: string[] = [];
+  if (pipe.max_concurrent_partitions != null) {
+    parts.push(`Cap: ${pipe.max_concurrent_partitions}`);
+  }
+  if (pipe.run_timeout_secs != null) {
+    parts.push(`Timeout: ${formatExecutionTimeoutCompact(pipe.run_timeout_secs)}`);
+  } else if (pipe.partition_timeout_secs != null) {
+    parts.push(`Part timeout: ${formatExecutionTimeoutCompact(pipe.partition_timeout_secs)}`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
+function formatExecutionLimitsPreview(
+  maxConcurrent: number | null,
+  runTimeoutSecs: number | null,
+  partitionTimeoutSecs: number | null,
+): string {
+  const workerPart =
+    maxConcurrent !== null
+      ? maxConcurrent === 1
+        ? 'Up to 1 worker'
+        : `Up to ${maxConcurrent} workers`
+      : 'Unlimited workers';
+  let timeoutPart = 'no timeout';
+  if (runTimeoutSecs !== null && partitionTimeoutSecs !== null) {
+    timeoutPart = `${formatExecutionTimeoutCompact(runTimeoutSecs)} run / ${formatExecutionTimeoutCompact(partitionTimeoutSecs)} partition`;
+  } else if (runTimeoutSecs !== null) {
+    timeoutPart = `${formatExecutionTimeoutCompact(runTimeoutSecs)} run timeout`;
+  } else if (partitionTimeoutSecs !== null) {
+    timeoutPart = `${formatExecutionTimeoutCompact(partitionTimeoutSecs)} partition timeout`;
+  }
+  return `${workerPart} · ${timeoutPart}`;
+}
+
 function formatBackoffSchedulePreview(
   maxAttempts: number,
   initialDelaySecs: number,
@@ -5824,6 +5895,15 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const [retryMaxDelayInput, setRetryMaxDelayInput] = useState(
     String(pipeline.retry_max_delay_secs ?? 300),
   );
+  const [maxConcurrentInput, setMaxConcurrentInput] = useState(
+    pipeline.max_concurrent_partitions != null ? String(pipeline.max_concurrent_partitions) : '',
+  );
+  const [runTimeoutMinsInput, setRunTimeoutMinsInput] = useState(
+    pipeline.run_timeout_secs != null ? String(Math.round(pipeline.run_timeout_secs / 60)) : '',
+  );
+  const [partitionTimeoutSecsInput, setPartitionTimeoutSecsInput] = useState(
+    pipeline.partition_timeout_secs != null ? String(pipeline.partition_timeout_secs) : '',
+  );
 
   const parsedWarnCount = Number.parseInt(warnCountInput, 10);
   const parsedWarnDays = Number.parseInt(warnDaysInput, 10);
@@ -5834,6 +5914,34 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const parsedRetryMaxDelay = Number.parseInt(retryMaxDelayInput, 10);
   const parsedRetryMultiplier = Number.parseFloat(retryMultiplierInput);
 
+  const trimmedMaxConcurrent = maxConcurrentInput.trim();
+  const parsedMaxConcurrent =
+    trimmedMaxConcurrent === ''
+      ? null
+      : /^\d+$/.test(trimmedMaxConcurrent)
+        ? Number.parseInt(trimmedMaxConcurrent, 10)
+        : Number.NaN;
+  const trimmedRunTimeoutMins = runTimeoutMinsInput.trim();
+  const parsedRunTimeoutMins =
+    trimmedRunTimeoutMins === ''
+      ? null
+      : /^\d+$/.test(trimmedRunTimeoutMins)
+        ? Number.parseInt(trimmedRunTimeoutMins, 10)
+        : Number.NaN;
+  const parsedRunTimeoutSecs =
+    parsedRunTimeoutMins === null
+      ? null
+      : Number.isInteger(parsedRunTimeoutMins)
+        ? parsedRunTimeoutMins * 60
+        : Number.NaN;
+  const trimmedPartitionTimeoutSecs = partitionTimeoutSecsInput.trim();
+  const parsedPartitionTimeoutSecs =
+    trimmedPartitionTimeoutSecs === ''
+      ? null
+      : /^\d+$/.test(trimmedPartitionTimeoutSecs)
+        ? Number.parseInt(trimmedPartitionTimeoutSecs, 10)
+        : Number.NaN;
+
   const formErrorSummaryId = `inline-schedule-error-summary-${pipeline.id}`;
   const warnCountId = `inline-schedule-warn-count-${pipeline.id}`;
   const warnDaysId = `inline-schedule-warn-days-${pipeline.id}`;
@@ -5843,6 +5951,9 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const retryInitialDelayId = `inline-schedule-retry-initial-delay-${pipeline.id}`;
   const retryMultiplierId = `inline-schedule-retry-multiplier-${pipeline.id}`;
   const retryMaxDelayId = `inline-schedule-retry-max-delay-${pipeline.id}`;
+  const maxConcurrentId = `inline-schedule-max-concurrent-${pipeline.id}`;
+  const runTimeoutMinsId = `inline-schedule-run-timeout-mins-${pipeline.id}`;
+  const partitionTimeoutSecsId = `inline-schedule-partition-timeout-secs-${pipeline.id}`;
 
   const warnCountInvalidBase = !Number.isInteger(parsedWarnCount) || parsedWarnCount < 1;
   const warnDaysInvalid = !Number.isInteger(parsedWarnDays) || parsedWarnDays < 1;
@@ -5905,6 +6016,41 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     retryPolicyError = 'Max backoff must be at least the initial delay and at most 86400 seconds.';
   }
 
+  const maxConcurrentInvalid =
+    parsedMaxConcurrent !== null &&
+    (!Number.isInteger(parsedMaxConcurrent) ||
+      parsedMaxConcurrent < 1 ||
+      parsedMaxConcurrent > 1000);
+  const runTimeoutInvalidBase =
+    parsedRunTimeoutMins !== null &&
+    (!Number.isInteger(parsedRunTimeoutMins) ||
+      parsedRunTimeoutMins < 1 ||
+      parsedRunTimeoutMins > 10080);
+  const partitionTimeoutInvalidBase =
+    parsedPartitionTimeoutSecs !== null &&
+    (!Number.isInteger(parsedPartitionTimeoutSecs) ||
+      parsedPartitionTimeoutSecs < 30 ||
+      parsedPartitionTimeoutSecs > 86400);
+  const executionTimeoutOrderInvalid =
+    !runTimeoutInvalidBase &&
+    !partitionTimeoutInvalidBase &&
+    parsedRunTimeoutSecs !== null &&
+    parsedPartitionTimeoutSecs !== null &&
+    parsedPartitionTimeoutSecs > parsedRunTimeoutSecs;
+  const runTimeoutInvalid = runTimeoutInvalidBase || executionTimeoutOrderInvalid;
+  const partitionTimeoutInvalid = partitionTimeoutInvalidBase || executionTimeoutOrderInvalid;
+
+  let executionLimitsError: string | null = null;
+  if (maxConcurrentInvalid) {
+    executionLimitsError = 'Max concurrent partitions must be an integer between 1 and 1000.';
+  } else if (runTimeoutInvalidBase) {
+    executionLimitsError = 'Run timeout must be between 1 and 10080 minutes (7 days).';
+  } else if (partitionTimeoutInvalidBase) {
+    executionLimitsError = 'Partition timeout must be between 30 and 86400 seconds (24 hours).';
+  } else if (executionTimeoutOrderInvalid) {
+    executionLimitsError = 'Partition timeout must not exceed run timeout.';
+  }
+
   const firstInvalidNumericFieldId = warnCountInvalidBase
     ? warnCountId
     : warnDaysInvalid
@@ -5923,7 +6069,13 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
                   ? retryMultiplierId
                   : retryMaxDelayInvalid
                     ? retryMaxDelayId
-                    : null;
+                    : maxConcurrentInvalid
+                      ? maxConcurrentId
+                      : runTimeoutInvalidBase
+                        ? runTimeoutMinsId
+                        : partitionTimeoutInvalid
+                          ? partitionTimeoutSecsId
+                          : null;
 
   const backoffPreview = formatBackoffSchedulePreview(
     parsedRetryMaxAttempts,
@@ -5932,7 +6084,14 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     parsedRetryMultiplier,
   );
 
-  const validationError = scheduleListError ?? guardrailError ?? retryPolicyError;
+  const executionLimitsPreview = formatExecutionLimitsPreview(
+    !maxConcurrentInvalid ? parsedMaxConcurrent : null,
+    !runTimeoutInvalidBase ? parsedRunTimeoutSecs : null,
+    !partitionTimeoutInvalidBase ? parsedPartitionTimeoutSecs : null,
+  );
+
+  const validationError =
+    scheduleListError ?? guardrailError ?? retryPolicyError ?? executionLimitsError;
   const canSave =
     !hasInvalidCron &&
     validationError === null &&
@@ -5988,6 +6147,9 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
           retry_initial_delay_secs: parsedRetryInitialDelay,
           retry_max_delay_secs: parsedRetryMaxDelay,
           retry_backoff_multiplier: parsedRetryMultiplier,
+          max_concurrent_partitions: parsedMaxConcurrent,
+          run_timeout_secs: parsedRunTimeoutSecs,
+          partition_timeout_secs: parsedPartitionTimeoutSecs,
         },
       },
       {
@@ -6035,7 +6197,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         />
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2 border-t border-slate-200">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 pt-2 border-t border-slate-200">
         <div className="rounded-md border border-slate-200 bg-white p-3 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
@@ -6210,6 +6372,87 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
               {backoffPreview}
             </p>
           )}
+        </div>
+
+        <div
+          data-testid={`inline-schedule-execution-limits-${pipeline.id}`}
+          className="rounded-md border border-emerald-200 bg-white p-3 space-y-2.5 flex flex-col justify-between"
+        >
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-700">
+                Execution Limits
+              </span>
+              <span className="text-[11px] text-emerald-700 font-medium">
+                Worker cap &amp; timeouts
+              </span>
+            </div>
+
+            <label className="flex flex-col justify-between gap-1">
+              <span className="text-slate-600 font-medium">Max concurrent partitions</span>
+              <TextInput
+                id={maxConcurrentId}
+                type="number"
+                min={1}
+                max={1000}
+                placeholder="Leave blank for unlimited"
+                invalid={maxConcurrentInvalid}
+                aria-describedby={maxConcurrentInvalid ? formErrorSummaryId : undefined}
+                value={maxConcurrentInput}
+                onChange={(e) => {
+                  setMaxConcurrentInput(e.target.value);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            </label>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <label className="flex flex-col justify-between gap-1">
+                <span className="text-slate-600 font-medium">Run timeout (min)</span>
+                <TextInput
+                  id={runTimeoutMinsId}
+                  type="number"
+                  min={1}
+                  max={10080}
+                  placeholder="Unlimited"
+                  invalid={runTimeoutInvalid}
+                  aria-describedby={runTimeoutInvalid ? formErrorSummaryId : undefined}
+                  value={runTimeoutMinsInput}
+                  onChange={(e) => {
+                    setRunTimeoutMinsInput(e.target.value);
+                    setError(null);
+                  }}
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs"
+                />
+              </label>
+              <label className="flex flex-col justify-between gap-1">
+                <span className="text-slate-600 font-medium">Partition timeout (sec)</span>
+                <TextInput
+                  id={partitionTimeoutSecsId}
+                  type="number"
+                  min={30}
+                  max={86400}
+                  placeholder="Unlimited"
+                  invalid={partitionTimeoutInvalid}
+                  aria-describedby={partitionTimeoutInvalid ? formErrorSummaryId : undefined}
+                  value={partitionTimeoutSecsInput}
+                  onChange={(e) => {
+                    setPartitionTimeoutSecsInput(e.target.value);
+                    setError(null);
+                  }}
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs"
+                />
+              </label>
+            </div>
+          </div>
+
+          <p
+            data-testid={`inline-schedule-execution-limits-preview-${pipeline.id}`}
+            className="text-[11px] font-mono text-emerald-800 bg-emerald-50/70 rounded px-2 py-1 border border-emerald-100"
+          >
+            {executionLimitsPreview}
+          </p>
         </div>
       </div>
 
@@ -8518,6 +8761,20 @@ function RunDetail({
             )}
           </div>
         </div>
+
+        {run.status === 'failed' && run.failure_reason && (
+          <div
+            role="status"
+            data-testid="run-detail-failure-reason"
+            className="flex items-start gap-2.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-950"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+            <div>
+              <p className="font-semibold">Run failed</p>
+              <p className="mt-0.5 text-rose-900">{run.failure_reason}</p>
+            </div>
+          </div>
+        )}
 
         {run.data_committed && run.status === 'failed' && (
           <div

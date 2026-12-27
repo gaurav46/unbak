@@ -93,6 +93,7 @@ fn make_run(
         selected_tables: None,
         policy_tables_total: None,
         clear_only: false,
+        failure_reason: None,
         partitions: Vec::new(),
     }
 }
@@ -146,6 +147,9 @@ async fn run_benchmark() {
                 retry_initial_delay_secs: None,
                 retry_max_delay_secs: None,
                 retry_backoff_multiplier: None,
+                max_concurrent_partitions: None,
+                run_timeout_secs: None,
+                partition_timeout_secs: None,
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
@@ -335,6 +339,9 @@ async fn run_benchmark() {
                         retry_initial_delay_secs: None,
                         retry_max_delay_secs: None,
                         retry_backoff_multiplier: None,
+                        max_concurrent_partitions: None,
+                        run_timeout_secs: None,
+                        partition_timeout_secs: None,
                         destination_namespace_mode: None,
                         destination_namespace_format: None,
                         destination_table_prefix: None,

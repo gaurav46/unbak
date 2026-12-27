@@ -1052,6 +1052,9 @@ async fn server_abort_run_revokes_lease_and_stops_active_worker_source_reads() {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 tag_ids: Vec::new(),
+                max_concurrent_partitions: None,
+                run_timeout_secs: None,
+                partition_timeout_secs: None,
             },
         )
         .await

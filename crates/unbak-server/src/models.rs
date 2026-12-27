@@ -4898,6 +4898,15 @@ pub struct Pipeline {
     /// Exponential backoff multiplier (`1.0..=10.0`, default: `2.0`).
     #[serde(default = "default_retry_backoff_multiplier")]
     pub retry_backoff_multiplier: f64,
+    /// Optional per-pipeline cap on concurrently leased partitions (`1..=1000`, `None` = unlimited).
+    #[serde(default)]
+    pub max_concurrent_partitions: Option<u32>,
+    /// Optional overall run execution timeout in seconds (`60..=604800`, `None` = unlimited).
+    #[serde(default)]
+    pub run_timeout_secs: Option<u32>,
+    /// Optional per-partition lease execution timeout in seconds (`30..=86400`, `None` = unlimited).
+    #[serde(default)]
+    pub partition_timeout_secs: Option<u32>,
     /// Destination namespace resolution strategy (`destination_defined`, `source_defined`, or `custom`).
     #[serde(default)]
     pub destination_namespace_mode: DestinationNamespaceMode,
@@ -4971,6 +4980,15 @@ pub struct CreatePipelineRequest {
     /// Optional exponential backoff multiplier (`1.0..=10.0`, defaults to `2.0`).
     #[serde(default)]
     pub retry_backoff_multiplier: Option<f64>,
+    /// Optional per-pipeline cap on concurrently leased partitions (`1..=1000`, `None` = unlimited).
+    #[serde(default)]
+    pub max_concurrent_partitions: Option<u32>,
+    /// Optional overall run execution timeout in seconds (`60..=604800`, `None` = unlimited).
+    #[serde(default)]
+    pub run_timeout_secs: Option<u32>,
+    /// Optional per-partition lease execution timeout in seconds (`30..=86400`, `None` = unlimited).
+    #[serde(default)]
+    pub partition_timeout_secs: Option<u32>,
     /// Optional destination namespace mode (`destination_defined`, `source_defined`, or `custom`).
     /// Defaults to `destination_defined` for ClickHouse sinks and `source_defined` for Iceberg sinks.
     #[serde(default)]
@@ -5053,6 +5071,27 @@ pub struct UpdatePipelineRequest {
     /// Optional updated exponential backoff multiplier (`1.0..=10.0`, omitted leaves unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_backoff_multiplier: Option<f64>,
+    /// Optional updated per-pipeline concurrency cap (`1..=1000`; `null` clears to unlimited; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub max_concurrent_partitions: Option<Option<u32>>,
+    /// Optional updated overall run timeout in seconds (`60..=604800`; `null` clears to unlimited; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub run_timeout_secs: Option<Option<u32>>,
+    /// Optional updated per-partition timeout in seconds (`30..=86400`; `null` clears to unlimited; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub partition_timeout_secs: Option<Option<u32>>,
     /// Optional updated destination namespace mode (omitted leaves unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_namespace_mode: Option<DestinationNamespaceMode>,
@@ -5184,6 +5223,15 @@ pub struct PipelineExportConfig {
     /// Exponential backoff multiplier (`1.0..=10.0`).
     #[serde(default = "default_retry_backoff_multiplier")]
     pub retry_backoff_multiplier: f64,
+    /// Optional per-pipeline cap on concurrently leased partitions (`1..=1000`, `None` = unlimited).
+    #[serde(default)]
+    pub max_concurrent_partitions: Option<u32>,
+    /// Optional overall run execution timeout in seconds (`60..=604800`, `None` = unlimited).
+    #[serde(default)]
+    pub run_timeout_secs: Option<u32>,
+    /// Optional per-partition lease execution timeout in seconds (`30..=86400`, `None` = unlimited).
+    #[serde(default)]
+    pub partition_timeout_secs: Option<u32>,
     /// Destination namespace resolution strategy.
     #[serde(default)]
     pub destination_namespace_mode: DestinationNamespaceMode,
@@ -5338,6 +5386,63 @@ pub struct UpdatePipelineScheduleRequest {
     /// Optional exponential backoff multiplier (`1.0..=10.0`). Omitted preserves the existing value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_backoff_multiplier: Option<f64>,
+    /// Optional per-pipeline concurrency cap (`1..=1000`; `null` clears to unlimited; omitted preserves existing).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub max_concurrent_partitions: Option<Option<u32>>,
+    /// Optional overall run timeout in seconds (`60..=604800`; `null` clears to unlimited; omitted preserves existing).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub run_timeout_secs: Option<Option<u32>>,
+    /// Optional per-partition timeout in seconds (`30..=86400`; `null` clears to unlimited; omitted preserves existing).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub partition_timeout_secs: Option<Option<u32>>,
+}
+
+/// Outcome recorded by the scheduler timeout watchdog when an active run or leased partition
+/// exceeds its configured pipeline timeout.
+#[derive(Debug, Clone)]
+pub enum TimeoutWatchdogOutcome {
+    /// An active run exceeded its pipeline's `run_timeout_secs` and transitioned to `Failed`.
+    RunTimedOut {
+        /// Updated run snapshot (`status == RunStatus::Failed`, `failure_reason` populated).
+        run: Run,
+        /// Owning pipeline snapshot, if still present.
+        pipeline: Option<Pipeline>,
+        /// Optional repeated-failure alert triggered by this terminal run failure.
+        pipeline_alert: Option<PipelineFailureAlert>,
+        /// Configured run timeout in seconds that was exceeded.
+        timeout_secs: u32,
+        /// Safe metadata-only timeout reason recorded on the run.
+        reason: String,
+    },
+    /// A leased partition exceeded its pipeline's `partition_timeout_secs` and lost its lease.
+    PartitionTimedOut {
+        /// Updated partition snapshot (`Pending` if retrying, `Failed` if attempts exhausted).
+        partition: Box<RunPartition>,
+        /// Updated parent run snapshot.
+        run: Run,
+        /// Owning pipeline snapshot, if still present.
+        pipeline: Option<Pipeline>,
+        /// Optional repeated-failure alert if exhausting attempts failed the run.
+        pipeline_alert: Option<PipelineFailureAlert>,
+        /// Configured partition timeout in seconds that was exceeded.
+        timeout_secs: u32,
+        /// Whether another retry attempt was scheduled (`true`) or attempts were exhausted (`false`).
+        will_retry: bool,
+        /// Safe metadata-only timeout reason recorded on the partition (and run if terminal).
+        reason: String,
+    },
 }
 
 /// Repeated-failure alert triggered on a pipeline when a partition fails terminally.
@@ -5878,6 +5983,9 @@ pub struct Run {
     /// Whether this run clears destination tables without reading source data.
     #[serde(default)]
     pub clear_only: bool,
+    /// Optional value-free terminal failure reason (for example, scheduler run or partition timeout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
     /// Partition rows belonging to this run.
     pub partitions: Vec<RunPartition>,
 }
