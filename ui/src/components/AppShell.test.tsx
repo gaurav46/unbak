@@ -1126,4 +1126,72 @@ describe('AppShell sticky header offset', () => {
     expect(screen.queryByRole('dialog', { name: /command palette/i })).not.toBeInTheDocument();
     expect(sidebarSearchButton).toHaveFocus();
   });
+
+  it('focuses #main-content when selecting the currently active route in the command palette', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const sidebarSearchButton = screen.getByRole('button', { name: /^search\.\.\.$/i });
+    await user.click(sidebarSearchButton);
+
+    const dialog = await screen.findByRole('dialog', { name: /command palette/i });
+    await user.paste('Connections & Snapshots');
+    const currentScreenOption = within(dialog).getByRole('option', {
+      name: /connections & snapshots/i,
+    });
+    await user.click(currentScreenOption);
+
+    expect(screen.queryByRole('dialog', { name: /command palette/i })).not.toBeInTheDocument();
+    expect(document.getElementById('main-content')).toHaveFocus();
+  });
+
+  it('restores focus to the search trigger or #main-content when cancelling UnsavedChangesDialog after picking a route in the command palette', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByText('v3');
+
+    // Make the policy draft dirty so navigation triggers UnsavedChangesDialog.
+    const rowRulesSection = screen.getByRole('region', { name: /row rules/i });
+    await user.click(within(rowRulesSection).getByLabelText(/row rule expression/i));
+    await user.paste("facility_code = 'PALETTESTAY'");
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+
+    // 1. Open palette from sidebar Search trigger, pick another screen, and click Stay.
+    const sidebarSearchButton = screen.getByRole('button', { name: /^search\.\.\.$/i });
+    await user.click(sidebarSearchButton);
+    await screen.findByRole('dialog', { name: /command palette/i });
+    await user.paste('System Status');
+    await user.keyboard('{Enter}');
+
+    expect(screen.queryByRole('dialog', { name: /command palette/i })).not.toBeInTheDocument();
+    const unsavedDialog = await screen.findByRole('dialog', { name: /unsaved policy changes/i });
+    await user.click(within(unsavedDialog).getByRole('button', { name: /^stay$/i }));
+
+    expect(
+      screen.queryByRole('dialog', { name: /unsaved policy changes/i }),
+    ).not.toBeInTheDocument();
+    expect(sidebarSearchButton).toHaveFocus();
+
+    // 2. Open palette via Cmd+K with no focused trigger (document.body), pick another screen, and press Escape.
+    act(() => {
+      (document.activeElement as HTMLElement | null)?.blur();
+    });
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    await screen.findByRole('dialog', { name: /command palette/i });
+    await user.paste('System Status');
+    await user.keyboard('{Enter}');
+
+    await screen.findByRole('dialog', { name: /unsaved policy changes/i });
+    await user.keyboard('{Escape}');
+
+    expect(
+      screen.queryByRole('dialog', { name: /unsaved policy changes/i }),
+    ).not.toBeInTheDocument();
+    expect(document.getElementById('main-content')).toHaveFocus();
+  });
 });

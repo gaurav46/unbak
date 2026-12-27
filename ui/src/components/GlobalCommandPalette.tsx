@@ -1,5 +1,15 @@
-import { ArrowUpRight, CirclePlay, CloudUpload, Database, Search, Shield } from 'lucide-react';
 import {
+  ArrowUpRight,
+  CircleExclamationPoint,
+  CirclePlay,
+  CloudUpload,
+  Database,
+  RefreshCw,
+  Search,
+  Shield,
+} from 'lucide-react';
+import {
+  useCallback,
   useEffect,
   useMemo,
   useRef,
@@ -12,6 +22,7 @@ import type { Connection, Permission, Pipeline, Policy, SinkRecord } from '../ap
 import type { AppRoute } from '../lib/router';
 import { canAccessScreen } from '../lib/screenAccess';
 import { getScreenMeta, NAV_SCREEN_META, type ScreenId, type ScreenMeta } from '../lib/screenMeta';
+import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { ModalDialog } from './ModalDialog';
 
 export const COMMAND_PALETTE_DIALOG_ID = 'global-command-palette';
@@ -31,12 +42,23 @@ interface PaletteOption {
   readonly isCurrentScreen?: boolean;
 }
 
+type PaletteSectionStatus =
+  | { readonly kind: 'idle' }
+  | { readonly kind: 'loading'; readonly message: string }
+  | {
+      readonly kind: 'error';
+      readonly message: string;
+      readonly categoryLabel: string;
+      readonly isFetching: boolean;
+      readonly onRetry: () => void;
+    };
+
 interface PaletteSection {
   readonly kind: PaletteSectionKind;
   readonly label: string;
   readonly headerId: string;
   readonly items: readonly PaletteOption[];
-  readonly statusNote: string | null;
+  readonly status: PaletteSectionStatus;
 }
 
 export interface GlobalCommandPaletteProps {
@@ -210,6 +232,75 @@ function filterOptions(
   return options.filter((option) => option.searchText.includes(normalizedQuery));
 }
 
+interface PaletteCategoryErrorRowProps {
+  message: string;
+  categoryLabel: string;
+  isFetching: boolean;
+  onRetry: () => void;
+  inputRef: RefObject<HTMLInputElement | null>;
+}
+
+function PaletteCategoryErrorRow({
+  message,
+  categoryLabel,
+  isFetching,
+  onRetry,
+  inputRef,
+}: PaletteCategoryErrorRowProps) {
+  const retryButtonRef = useRef<HTMLButtonElement | null>(null);
+  const wasFetchingRef = useRef(isFetching);
+  const retryInitiatedRef = useRef(false);
+  const armFocusRestore = useDismissFocusRestore({
+    returnFocusRef: inputRef,
+    fallbackToMainContent: false,
+    restoreOnUnmount: true,
+  });
+
+  useEffect(() => {
+    const wasFetching = wasFetchingRef.current;
+    wasFetchingRef.current = isFetching;
+    if (wasFetching && !isFetching && retryInitiatedRef.current) {
+      retryInitiatedRef.current = false;
+      const active = document.activeElement;
+      if (active === null || active === document.body) {
+        retryButtonRef.current?.focus();
+      }
+    }
+  }, [isFetching]);
+
+  const handleRetryClick = () => {
+    if (isFetching) return;
+    retryInitiatedRef.current = true;
+    armFocusRestore();
+    onRetry();
+  };
+
+  return (
+    <div
+      role="alert"
+      className="mx-3 my-1 flex items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-800"
+    >
+      <div className="flex min-w-0 items-center gap-2">
+        <CircleExclamationPoint className="h-4 w-4 shrink-0 text-rose-600" aria-hidden="true" />
+        <span className="min-w-0 font-medium wrap-break-word">{message}</span>
+      </div>
+      <button
+        ref={retryButtonRef}
+        type="button"
+        disabled={isFetching}
+        aria-busy={isFetching || undefined}
+        onClick={handleRetryClick}
+        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-rose-600 bg-white px-2.5 py-1 text-xs font-medium text-rose-900 transition-colors hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-60"
+      >
+        {isFetching && <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />}
+        <span>
+          {isFetching ? 'Retrying…' : 'Retry'} <span className="sr-only">{categoryLabel}</span>
+        </span>
+      </button>
+    </div>
+  );
+}
+
 interface CommandPaletteDialogContentProps {
   open: boolean;
   onClose: () => void;
@@ -220,15 +311,23 @@ interface CommandPaletteDialogContentProps {
   pipelinesData: readonly Pipeline[] | undefined;
   pipelinesLoading: boolean;
   pipelinesError: boolean;
+  pipelinesFetching: boolean;
+  onRetryPipelines: () => void;
   policiesData: readonly Policy[] | undefined;
   policiesLoading: boolean;
   policiesError: boolean;
+  policiesFetching: boolean;
+  onRetryPolicies: () => void;
   connectionsData: readonly Connection[] | undefined;
   connectionsLoading: boolean;
   connectionsError: boolean;
+  connectionsFetching: boolean;
+  onRetryConnections: () => void;
   sinksData: readonly SinkRecord[] | undefined;
   sinksLoading: boolean;
   sinksError: boolean;
+  sinksFetching: boolean;
+  onRetrySinks: () => void;
   returnFocusRef?: RefObject<HTMLElement | null>;
   restoreFocusRef?: RefObject<boolean>;
 }
@@ -243,15 +342,23 @@ function CommandPaletteDialogContent({
   pipelinesData,
   pipelinesLoading,
   pipelinesError,
+  pipelinesFetching,
+  onRetryPipelines,
   policiesData,
   policiesLoading,
   policiesError,
+  policiesFetching,
+  onRetryPolicies,
   connectionsData,
   connectionsLoading,
   connectionsError,
+  connectionsFetching,
+  onRetryConnections,
   sinksData,
   sinksLoading,
   sinksError,
+  sinksFetching,
+  onRetrySinks,
   returnFocusRef,
   restoreFocusRef,
 }: CommandPaletteDialogContentProps) {
@@ -269,34 +376,46 @@ function CommandPaletteDialogContent({
         (pipelinesData ?? []).map(toPipelineOption),
         normalizedQuery,
       );
-      const pipelineStatus = pipelinesError
-        ? 'Unable to load pipelines.'
+      const pipelineStatus: PaletteSectionStatus = pipelinesError
+        ? {
+            kind: 'error',
+            message: 'Unable to load pipelines.',
+            categoryLabel: 'pipelines',
+            isFetching: pipelinesFetching,
+            onRetry: onRetryPipelines,
+          }
         : pipelinesLoading && pipelinesData === undefined
-          ? 'Loading pipelines…'
-          : null;
-      if (pipelineItems.length > 0 || pipelineStatus !== null) {
+          ? { kind: 'loading', message: 'Loading pipelines…' }
+          : { kind: 'idle' };
+      if (pipelineItems.length > 0 || pipelineStatus.kind !== 'idle') {
         result.push({
           kind: 'pipelines',
           label: 'Pipelines',
           headerId: 'command-palette-group-pipelines',
           items: pipelineItems,
-          statusNote: pipelineStatus,
+          status: pipelineStatus,
         });
       }
 
       const policyItems = filterOptions((policiesData ?? []).map(toPolicyOption), normalizedQuery);
-      const policyStatus = policiesError
-        ? 'Unable to load policies.'
+      const policyStatus: PaletteSectionStatus = policiesError
+        ? {
+            kind: 'error',
+            message: 'Unable to load policies.',
+            categoryLabel: 'policies',
+            isFetching: policiesFetching,
+            onRetry: onRetryPolicies,
+          }
         : policiesLoading && policiesData === undefined
-          ? 'Loading policies…'
-          : null;
-      if (policyItems.length > 0 || policyStatus !== null) {
+          ? { kind: 'loading', message: 'Loading policies…' }
+          : { kind: 'idle' };
+      if (policyItems.length > 0 || policyStatus.kind !== 'idle') {
         result.push({
           kind: 'policies',
           label: 'Policies',
           headerId: 'command-palette-group-policies',
           items: policyItems,
-          statusNote: policyStatus,
+          status: policyStatus,
         });
       }
 
@@ -304,18 +423,24 @@ function CommandPaletteDialogContent({
         (connectionsData ?? []).map(toSourceOption),
         normalizedQuery,
       );
-      const sourceStatus = connectionsError
-        ? 'Unable to load sources.'
+      const sourceStatus: PaletteSectionStatus = connectionsError
+        ? {
+            kind: 'error',
+            message: 'Unable to load sources.',
+            categoryLabel: 'sources',
+            isFetching: connectionsFetching,
+            onRetry: onRetryConnections,
+          }
         : connectionsLoading && connectionsData === undefined
-          ? 'Loading sources…'
-          : null;
-      if (sourceItems.length > 0 || sourceStatus !== null) {
+          ? { kind: 'loading', message: 'Loading sources…' }
+          : { kind: 'idle' };
+      if (sourceItems.length > 0 || sourceStatus.kind !== 'idle') {
         result.push({
           kind: 'sources',
           label: 'Sources',
           headerId: 'command-palette-group-sources',
           items: sourceItems,
-          statusNote: sourceStatus,
+          status: sourceStatus,
         });
       }
 
@@ -323,18 +448,24 @@ function CommandPaletteDialogContent({
         (sinksData ?? []).map(toDestinationOption),
         normalizedQuery,
       );
-      const destinationStatus = sinksError
-        ? 'Unable to load destinations.'
+      const destinationStatus: PaletteSectionStatus = sinksError
+        ? {
+            kind: 'error',
+            message: 'Unable to load destinations.',
+            categoryLabel: 'destinations',
+            isFetching: sinksFetching,
+            onRetry: onRetrySinks,
+          }
         : sinksLoading && sinksData === undefined
-          ? 'Loading destinations…'
-          : null;
-      if (destinationItems.length > 0 || destinationStatus !== null) {
+          ? { kind: 'loading', message: 'Loading destinations…' }
+          : { kind: 'idle' };
+      if (destinationItems.length > 0 || destinationStatus.kind !== 'idle') {
         result.push({
           kind: 'destinations',
           label: 'Destinations',
           headerId: 'command-palette-group-destinations',
           items: destinationItems,
-          statusNote: destinationStatus,
+          status: destinationStatus,
         });
       }
     }
@@ -351,7 +482,7 @@ function CommandPaletteDialogContent({
         label: 'Screens',
         headerId: 'command-palette-group-screens',
         items: screenItems,
-        statusNote: null,
+        status: { kind: 'idle' },
       });
     }
 
@@ -361,17 +492,25 @@ function CommandPaletteDialogContent({
     canReadCatalog,
     connectionsData,
     connectionsError,
+    connectionsFetching,
     connectionsLoading,
     normalizedQuery,
+    onRetryConnections,
+    onRetryPipelines,
+    onRetryPolicies,
+    onRetrySinks,
     permissions,
     pipelinesData,
     pipelinesError,
+    pipelinesFetching,
     pipelinesLoading,
     policiesData,
     policiesError,
+    policiesFetching,
     policiesLoading,
     sinksData,
     sinksError,
+    sinksFetching,
     sinksLoading,
   ]);
 
@@ -503,6 +642,18 @@ function CommandPaletteDialogContent({
       (connectionsLoading && connectionsData === undefined) ||
       (sinksLoading && sinksData === undefined));
 
+  const trimmedQuery = query.trim();
+  const liveAnnouncement =
+    hasAnyLoading && flatItems.length === 0
+      ? 'Loading workspace resources…'
+      : flatItems.length === 0
+        ? trimmedQuery
+          ? `No matching commands or resources for "${trimmedQuery}".`
+          : 'No matching commands or resources.'
+        : trimmedQuery
+          ? `${flatItems.length} ${flatItems.length === 1 ? 'result' : 'results'} for "${trimmedQuery}".`
+          : `${flatItems.length} ${flatItems.length === 1 ? 'result' : 'results'} available.`;
+
   return (
     <ModalDialog
       open={open}
@@ -519,6 +670,9 @@ function CommandPaletteDialogContent({
       bodyAriaLabel="Command palette results"
       bodyClassName="py-1.5"
     >
+      <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
+        {liveAnnouncement}
+      </div>
       <div
         id={COMMAND_PALETTE_LISTBOX_ID}
         role="listbox"
@@ -591,9 +745,18 @@ function CommandPaletteDialogContent({
                     </button>
                   );
                 })}
-                {section.statusNote && (
+                {section.status.kind === 'error' && (
+                  <PaletteCategoryErrorRow
+                    message={section.status.message}
+                    categoryLabel={section.status.categoryLabel}
+                    isFetching={section.status.isFetching}
+                    onRetry={section.status.onRetry}
+                    inputRef={inputRef}
+                  />
+                )}
+                {section.status.kind === 'loading' && (
                   <p className="px-4 py-1.5 text-xs text-on-surface-variant">
-                    {section.statusNote}
+                    {section.status.message}
                   </p>
                 )}
               </div>
@@ -603,12 +766,21 @@ function CommandPaletteDialogContent({
           <div className="px-4 py-8 text-center text-sm text-on-surface-variant">
             {hasAnyLoading
               ? 'Loading workspace resources…'
-              : `No matching commands or resources for "${query.trim()}".`}
+              : `No matching commands or resources for "${trimmedQuery}".`}
           </div>
         )}
       </div>
     </ModalDialog>
   );
+}
+
+function isCategoryError(query: {
+  isError: boolean;
+  isFetching: boolean;
+  errorUpdatedAt: number;
+  dataUpdatedAt: number;
+}): boolean {
+  return query.isError || (query.isFetching && query.errorUpdatedAt > query.dataUpdatedAt);
 }
 
 /**
@@ -632,6 +804,24 @@ export function GlobalCommandPalette({
   const connectionsQuery = useConnections({ enabled: shouldLoadResources });
   const sinksQuery = useSinks({ enabled: shouldLoadResources });
 
+  const { refetch: refetchPipelines } = pipelinesQuery;
+  const { refetch: refetchPolicies } = policiesQuery;
+  const { refetch: refetchConnections } = connectionsQuery;
+  const { refetch: refetchSinks } = sinksQuery;
+
+  const handleRetryPipelines = useCallback(() => {
+    void refetchPipelines();
+  }, [refetchPipelines]);
+  const handleRetryPolicies = useCallback(() => {
+    void refetchPolicies();
+  }, [refetchPolicies]);
+  const handleRetryConnections = useCallback(() => {
+    void refetchConnections();
+  }, [refetchConnections]);
+  const handleRetrySinks = useCallback(() => {
+    void refetchSinks();
+  }, [refetchSinks]);
+
   if (!open) return null;
 
   return (
@@ -644,16 +834,24 @@ export function GlobalCommandPalette({
       canReadCatalog={canReadCatalog}
       pipelinesData={pipelinesQuery.data}
       pipelinesLoading={pipelinesQuery.isLoading}
-      pipelinesError={pipelinesQuery.isError}
+      pipelinesError={isCategoryError(pipelinesQuery)}
+      pipelinesFetching={pipelinesQuery.isFetching}
+      onRetryPipelines={handleRetryPipelines}
       policiesData={policiesQuery.data}
       policiesLoading={policiesQuery.isLoading}
-      policiesError={policiesQuery.isError}
+      policiesError={isCategoryError(policiesQuery)}
+      policiesFetching={policiesQuery.isFetching}
+      onRetryPolicies={handleRetryPolicies}
       connectionsData={connectionsQuery.data}
       connectionsLoading={connectionsQuery.isLoading}
-      connectionsError={connectionsQuery.isError}
+      connectionsError={isCategoryError(connectionsQuery)}
+      connectionsFetching={connectionsQuery.isFetching}
+      onRetryConnections={handleRetryConnections}
       sinksData={sinksQuery.data}
       sinksLoading={sinksQuery.isLoading}
-      sinksError={sinksQuery.isError}
+      sinksError={isCategoryError(sinksQuery)}
+      sinksFetching={sinksQuery.isFetching}
+      onRetrySinks={handleRetrySinks}
       returnFocusRef={returnFocusRef}
       restoreFocusRef={restoreFocusRef}
     />
