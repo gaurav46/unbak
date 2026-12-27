@@ -2729,7 +2729,7 @@ mod tests {
                                 let Ok(n) = s.read(&mut tmp).await else { return };
                                 if n == 0 { return; }
                                 buf.extend_from_slice(&tmp[..n]);
-                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                if let Some(pos) = buf.array_windows().position(|w| w == b"\r\n\r\n") {
                                     break pos;
                                 }
                             };
@@ -3288,7 +3288,7 @@ SYSTEM REFRESH VIEW mv_two;
                                 let Ok(n) = s.read(&mut tmp).await else { return };
                                 if n == 0 { return; }
                                 buf.extend_from_slice(&tmp[..n]);
-                                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                                if let Some(pos) = buf.array_windows().position(|w| w == b"\r\n\r\n") {
                                     break pos;
                                 }
                             };

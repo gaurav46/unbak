@@ -3992,11 +3992,11 @@ mod tests {
                     "spill chunk must store fixed-width 32-byte digests"
                 );
                 assert!(
-                    !raw.windows(10).any(|w| w == b"MRN-CANARY"),
+                    !raw.array_windows().any(|w| w == b"MRN-CANARY"),
                     "plaintext PK canary leaked into spill file {path:?}"
                 );
                 assert!(
-                    !raw.windows(9).any(|w| w == b"987654321"),
+                    !raw.array_windows().any(|w| w == b"987654321"),
                     "plaintext PK suffix leaked into spill file {path:?}"
                 );
                 spill_files += 1;
@@ -4216,7 +4216,7 @@ mod tests {
                 "compacted file must contain exactly 21 deduplicated 32-byte digests"
             );
             assert!(
-                !raw.windows(8).any(|w| w == b"MRN-SEAL"),
+                !raw.array_windows().any(|w| w == b"MRN-SEAL"),
                 "plaintext PK canary leaked into compacted spill file"
             );
 
