@@ -122,6 +122,7 @@ function renderDialog(props: {
   const onConfirmSubmit = props.onConfirmSubmit ?? vi.fn();
 
   return {
+    queryClient,
     onClose,
     onConfirmSubmit,
     ...render(
@@ -414,6 +415,132 @@ describe('PreSubmitDiffDialog', () => {
     expect(within(dialog).getByTestId('pre-submit-footer-status')).toHaveTextContent(
       /baseline v2 diff verified/i,
     );
+  });
+
+  it('keeps cached diff visible while disabling submission during a background baseline refetch', async () => {
+    const policy = makePolicy({ latest_version: 3, latest_approved_version: null });
+    const candidate = makeVersion(3, CANDIDATE_DEFINITION);
+    const prior = makeVersion(2, BASELINE_DEFINITION, { state: 'draft' });
+    let attempts = 0;
+    let resolveRefetch!: () => void;
+    const refetchGate = new Promise<void>((resolve) => {
+      resolveRefetch = resolve;
+    });
+
+    server.use(
+      http.get(`${API_BASE}/policies/${POLICY_ID}/export`, async () => {
+        attempts += 1;
+        if (attempts > 1) {
+          await refetchGate;
+        }
+        return HttpResponse.json({
+          export_version: '1',
+          policy,
+          version: prior,
+          approvals: [],
+        } satisfies PolicyExport);
+      }),
+    );
+
+    const { queryClient } = renderDialog({ policy, candidate });
+
+    const dialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v3/i,
+    });
+    const table = await within(dialog).findByTestId('pre-submit-diff-table');
+    expect(within(dialog).getByText('3 changes')).toBeInTheDocument();
+    expect(within(table).getByText('column dob')).toBeInTheDocument();
+
+    const submitButton = within(dialog).getByRole('button', { name: /confirm & submit v3/i });
+    expect(submitButton).toBeEnabled();
+    expect(within(dialog).getByTestId('pre-submit-footer-status')).toHaveTextContent(
+      /baseline v2 diff verified/i,
+    );
+
+    void queryClient.invalidateQueries({
+      queryKey: ['policies', POLICY_ID, 'versions', 2],
+    });
+
+    await within(dialog).findByText(
+      /wait for the baseline diff to finish loading before submitting\./i,
+    );
+    expect(within(dialog).getByTestId('pre-submit-footer-status')).toHaveTextContent(
+      /wait for the baseline diff to finish loading before submitting\./i,
+    );
+    expect(submitButton).toBeDisabled();
+    expect(within(dialog).getByText('3 changes')).toBeInTheDocument();
+    expect(within(dialog).getByTestId('pre-submit-diff-table')).toBeInTheDocument();
+    expect(within(dialog).getByText('column dob')).toBeInTheDocument();
+    expect(within(dialog).queryByText(/0 changes/i)).not.toBeInTheDocument();
+    expect(
+      within(dialog).queryByText(/loading baseline version for comparison/i),
+    ).not.toBeInTheDocument();
+    expect(attempts).toBe(2);
+
+    resolveRefetch();
+
+    await within(dialog).findByText(/baseline v2 diff verified/i);
+    expect(within(dialog).getByTestId('pre-submit-footer-status')).toHaveTextContent(
+      /baseline v2 diff verified/i,
+    );
+    expect(submitButton).toBeEnabled();
+    expect(within(dialog).getByText('3 changes')).toBeInTheDocument();
+    expect(within(dialog).getByText('column dob')).toBeInTheDocument();
+  });
+
+  it('clears cached diff and shows QueryErrorBanner when a background baseline refetch fails', async () => {
+    const user = userEvent.setup();
+    const policy = makePolicy({ latest_version: 3, latest_approved_version: null });
+    const candidate = makeVersion(3, CANDIDATE_DEFINITION);
+    const prior = makeVersion(2, BASELINE_DEFINITION, { state: 'draft' });
+    let attempts = 0;
+
+    server.use(
+      http.get(`${API_BASE}/policies/${POLICY_ID}/export`, () => {
+        attempts += 1;
+        if (attempts === 2) {
+          return HttpResponse.json(
+            { error: 'upstream_timeout', message: 'Background baseline refresh failed' },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json({
+          export_version: '1',
+          policy,
+          version: prior,
+          approvals: [],
+        } satisfies PolicyExport);
+      }),
+    );
+
+    const { queryClient } = renderDialog({ policy, candidate });
+
+    const dialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v3/i,
+    });
+    await within(dialog).findByTestId('pre-submit-diff-table');
+    expect(within(dialog).getByText('3 changes')).toBeInTheDocument();
+
+    await queryClient.invalidateQueries({
+      queryKey: ['policies', POLICY_ID, 'versions', 2],
+    });
+
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert).toHaveTextContent(/unable to load baseline version for diff preview\./i);
+    expect(within(dialog).queryByTestId('pre-submit-diff-table')).not.toBeInTheDocument();
+    const submitButton = within(dialog).getByRole('button', { name: /confirm & submit v3/i });
+    expect(submitButton).toBeDisabled();
+    expect(within(dialog).getByTestId('pre-submit-footer-status')).toHaveTextContent(
+      /retry loading the baseline diff before submitting\./i,
+    );
+
+    await user.click(within(alert).getByRole('button', { name: /retry/i }));
+
+    const recoveredTable = await within(dialog).findByTestId('pre-submit-diff-table');
+    expect(within(recoveredTable).getByText('column dob')).toBeInTheDocument();
+    expect(within(dialog).getByText('3 changes')).toBeInTheDocument();
+    expect(submitButton).toBeEnabled();
+    expect(attempts).toBe(3);
   });
 
   it('shows zero-Approver callout with Open Users & Access for admins and hides it when hasApprover is true', async () => {
