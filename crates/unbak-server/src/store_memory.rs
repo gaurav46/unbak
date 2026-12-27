@@ -3577,6 +3577,97 @@ impl StoreInner {
         Some(result)
     }
 
+    fn record_pipeline_failure(
+        &mut self,
+        pipeline_id: Uuid,
+        run_id: Uuid,
+        now: Timestamp,
+        error_kind: &str,
+    ) -> (Option<PipelineFailureAlert>, Option<AuditEvent>) {
+        let pipeline_alert = self
+            .mutate_pipeline(pipeline_id, |pipeline| {
+                let mut alert = None;
+                if pipeline.consecutive_failures == 0 || pipeline.first_failure_at.is_none() {
+                    pipeline.first_failure_at = Some(now);
+                }
+                pipeline.consecutive_failures = pipeline.consecutive_failures.saturating_add(1);
+
+                if pipeline.schedule_cron.is_some()
+                    && pipeline.schedule_enabled
+                    && let Some(first_at) = pipeline.first_failure_at
+                {
+                    let elapsed_secs = now.as_second().saturating_sub(first_at.as_second());
+                    let mut auto_disabled = false;
+
+                    if let Some(disable_count) = pipeline.failure_auto_disable_count {
+                        let required_secs = i64::from(pipeline.failure_auto_disable_window_hours)
+                            .saturating_mul(3600);
+                        if pipeline.consecutive_failures >= disable_count
+                            && elapsed_secs >= required_secs
+                        {
+                            for entry in &mut pipeline.schedules {
+                                entry.enabled = false;
+                                entry.next_run_at = None;
+                            }
+                            sync_pipeline_schedule_projections(pipeline);
+                            pipeline.auto_disabled_at = Some(now);
+                            pipeline.auto_disable_reason = Some(format_auto_disable_reason(
+                                pipeline.consecutive_failures,
+                                pipeline.failure_auto_disable_window_hours,
+                                error_kind,
+                            ));
+                            auto_disabled = true;
+                            alert = Some(PipelineFailureAlert::AutoDisabled {
+                                pipeline: pipeline.clone(),
+                            });
+                        }
+                    }
+
+                    if !auto_disabled
+                        && pipeline.failure_warning_sent_at.is_none()
+                        && let Some(warn_count) = pipeline.failure_warning_count
+                    {
+                        let required_secs =
+                            i64::from(pipeline.failure_warning_window_hours).saturating_mul(3600);
+                        if pipeline.consecutive_failures >= warn_count
+                            && elapsed_secs >= required_secs
+                        {
+                            pipeline.failure_warning_sent_at = Some(now);
+                            alert = Some(PipelineFailureAlert::Warning {
+                                pipeline: pipeline.clone(),
+                            });
+                        }
+                    }
+                }
+                alert
+            })
+            .flatten();
+
+        let audit_event =
+            if let Some(PipelineFailureAlert::AutoDisabled { ref pipeline }) = pipeline_alert {
+                Some(AuditEvent {
+                    actor_id: None,
+                    actor_role: "system:scheduler".to_owned(),
+                    action: "pipeline.schedule.auto_disabled".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: pipeline.id.to_string(),
+                    metadata: json!({
+                        "pipeline_id": pipeline.id,
+                        "name": pipeline.name,
+                        "run_id": run_id,
+                        "consecutive_failures": pipeline.consecutive_failures,
+                        "window_hours": pipeline.failure_auto_disable_window_hours,
+                        "error_kind": error_kind,
+                        "reason": pipeline.auto_disable_reason,
+                    }),
+                })
+            } else {
+                None
+            };
+
+        (pipeline_alert, audit_event)
+    }
+
     fn replace_pipeline(&mut self, updated: Pipeline) {
         let pipeline_id = updated.id;
         if let Some(existing) = self.pipelines.remove(&pipeline_id) {
@@ -13099,92 +13190,16 @@ impl MetadataStore for InMemoryStore {
                     }
                 }
 
-                let pipeline_alert = pipeline_id.and_then(|pid| {
-                    guard
-                        .mutate_pipeline(pid, |pipeline| {
-                            let mut alert = None;
-                            if pipeline.consecutive_failures == 0
-                                || pipeline.first_failure_at.is_none()
-                            {
-                                pipeline.first_failure_at = Some(now);
-                            }
-                            pipeline.consecutive_failures =
-                                pipeline.consecutive_failures.saturating_add(1);
-
-                            if pipeline.schedule_cron.is_some()
-                                && pipeline.schedule_enabled
-                                && let Some(first_at) = pipeline.first_failure_at
-                            {
-                                let elapsed_secs =
-                                    now.as_second().saturating_sub(first_at.as_second());
-                                let mut auto_disabled = false;
-
-                                if let Some(disable_count) = pipeline.failure_auto_disable_count {
-                                    let required_secs =
-                                        i64::from(pipeline.failure_auto_disable_window_hours)
-                                            .saturating_mul(3600);
-                                    if pipeline.consecutive_failures >= disable_count
-                                        && elapsed_secs >= required_secs
-                                    {
-                                        for entry in &mut pipeline.schedules {
-                                            entry.enabled = false;
-                                            entry.next_run_at = None;
-                                        }
-                                        sync_pipeline_schedule_projections(pipeline);
-                                        pipeline.auto_disabled_at = Some(now);
-                                        pipeline.auto_disable_reason =
-                                            Some(format_auto_disable_reason(
-                                                pipeline.consecutive_failures,
-                                                pipeline.failure_auto_disable_window_hours,
-                                                "timeout",
-                                            ));
-                                        auto_disabled = true;
-                                        alert = Some(PipelineFailureAlert::AutoDisabled {
-                                            pipeline: pipeline.clone(),
-                                        });
-                                    }
-                                }
-
-                                if !auto_disabled
-                                    && pipeline.failure_warning_sent_at.is_none()
-                                    && let Some(warn_count) = pipeline.failure_warning_count
-                                {
-                                    let required_secs =
-                                        i64::from(pipeline.failure_warning_window_hours)
-                                            .saturating_mul(3600);
-                                    if pipeline.consecutive_failures >= warn_count
-                                        && elapsed_secs >= required_secs
-                                    {
-                                        pipeline.failure_warning_sent_at = Some(now);
-                                        alert = Some(PipelineFailureAlert::Warning {
-                                            pipeline: pipeline.clone(),
-                                        });
-                                    }
-                                }
-                            }
-                            alert
-                        })
-                        .flatten()
-                });
-
-                if let Some(PipelineFailureAlert::AutoDisabled { ref pipeline }) = pipeline_alert {
-                    audit_events.push(AuditEvent {
-                        actor_id: None,
-                        actor_role: "system:scheduler".to_owned(),
-                        action: "pipeline.schedule.auto_disabled".to_owned(),
-                        resource_kind: "pipeline".to_owned(),
-                        resource_id: pipeline.id.to_string(),
-                        metadata: json!({
-                            "pipeline_id": pipeline.id,
-                            "name": pipeline.name,
-                            "run_id": run_id,
-                            "consecutive_failures": pipeline.consecutive_failures,
-                            "window_hours": pipeline.failure_auto_disable_window_hours,
-                            "error_kind": "timeout",
-                            "reason": pipeline.auto_disable_reason,
-                        }),
-                    });
-                }
+                let pipeline_alert = if let Some(pid) = pipeline_id {
+                    let (alert, auto_disabled_audit) =
+                        guard.record_pipeline_failure(pid, run_id, now, "timeout");
+                    if let Some(event) = auto_disabled_audit {
+                        audit_events.push(event);
+                    }
+                    alert
+                } else {
+                    None
+                };
 
                 audit_events.push(AuditEvent {
                     actor_id: None,
@@ -13414,92 +13429,11 @@ impl MetadataStore for InMemoryStore {
                     }
 
                     if let Some(pid) = transitioned_pid {
-                        pipeline_alert = guard
-                            .mutate_pipeline(pid, |pipeline| {
-                                let mut alert = None;
-                                if pipeline.consecutive_failures == 0
-                                    || pipeline.first_failure_at.is_none()
-                                {
-                                    pipeline.first_failure_at = Some(now);
-                                }
-                                pipeline.consecutive_failures =
-                                    pipeline.consecutive_failures.saturating_add(1);
-
-                                if pipeline.schedule_cron.is_some()
-                                    && pipeline.schedule_enabled
-                                    && let Some(first_at) = pipeline.first_failure_at
-                                {
-                                    let elapsed_secs =
-                                        now.as_second().saturating_sub(first_at.as_second());
-                                    let mut auto_disabled = false;
-
-                                    if let Some(disable_count) = pipeline.failure_auto_disable_count
-                                    {
-                                        let required_secs =
-                                            i64::from(pipeline.failure_auto_disable_window_hours)
-                                                .saturating_mul(3600);
-                                        if pipeline.consecutive_failures >= disable_count
-                                            && elapsed_secs >= required_secs
-                                        {
-                                            for entry in &mut pipeline.schedules {
-                                                entry.enabled = false;
-                                                entry.next_run_at = None;
-                                            }
-                                            sync_pipeline_schedule_projections(pipeline);
-                                            pipeline.auto_disabled_at = Some(now);
-                                            pipeline.auto_disable_reason =
-                                                Some(format_auto_disable_reason(
-                                                    pipeline.consecutive_failures,
-                                                    pipeline.failure_auto_disable_window_hours,
-                                                    "timeout",
-                                                ));
-                                            auto_disabled = true;
-                                            alert = Some(PipelineFailureAlert::AutoDisabled {
-                                                pipeline: pipeline.clone(),
-                                            });
-                                        }
-                                    }
-
-                                    if !auto_disabled
-                                        && pipeline.failure_warning_sent_at.is_none()
-                                        && let Some(warn_count) = pipeline.failure_warning_count
-                                    {
-                                        let required_secs =
-                                            i64::from(pipeline.failure_warning_window_hours)
-                                                .saturating_mul(3600);
-                                        if pipeline.consecutive_failures >= warn_count
-                                            && elapsed_secs >= required_secs
-                                        {
-                                            pipeline.failure_warning_sent_at = Some(now);
-                                            alert = Some(PipelineFailureAlert::Warning {
-                                                pipeline: pipeline.clone(),
-                                            });
-                                        }
-                                    }
-                                }
-                                alert
-                            })
-                            .flatten();
-
-                        if let Some(PipelineFailureAlert::AutoDisabled { ref pipeline }) =
-                            pipeline_alert
-                        {
-                            audit_events.push(AuditEvent {
-                                actor_id: None,
-                                actor_role: "system:scheduler".to_owned(),
-                                action: "pipeline.schedule.auto_disabled".to_owned(),
-                                resource_kind: "pipeline".to_owned(),
-                                resource_id: pid.to_string(),
-                                metadata: json!({
-                                    "pipeline_id": pid,
-                                    "name": pipeline.name,
-                                    "run_id": run_id,
-                                    "consecutive_failures": pipeline.consecutive_failures,
-                                    "window_hours": pipeline.failure_auto_disable_window_hours,
-                                    "error_kind": "timeout",
-                                    "reason": pipeline.auto_disable_reason,
-                                }),
-                            });
+                        let (alert, auto_disabled_audit) =
+                            guard.record_pipeline_failure(pid, run_id, now, "timeout");
+                        pipeline_alert = alert;
+                        if let Some(event) = auto_disabled_audit {
+                            audit_events.push(event);
                         }
                     }
                 }
@@ -22659,92 +22593,11 @@ impl MetadataStore for InMemoryStore {
                 guard.deactivate_run_indexes(run_id);
 
                 if let Some(pid) = transitioned_pipeline_id {
-                    pipeline_alert = guard
-                        .mutate_pipeline(pid, |pipeline| {
-                            let mut alert = None;
-                            if pipeline.consecutive_failures == 0
-                                || pipeline.first_failure_at.is_none()
-                            {
-                                pipeline.first_failure_at = Some(now);
-                            }
-                            pipeline.consecutive_failures =
-                                pipeline.consecutive_failures.saturating_add(1);
-
-                            if pipeline.schedule_cron.is_some()
-                                && pipeline.schedule_enabled
-                                && let Some(first_at) = pipeline.first_failure_at
-                            {
-                                let elapsed_secs =
-                                    now.as_second().saturating_sub(first_at.as_second());
-                                let mut auto_disabled = false;
-
-                                if let Some(disable_count) = pipeline.failure_auto_disable_count {
-                                    let required_secs =
-                                        i64::from(pipeline.failure_auto_disable_window_hours)
-                                            .saturating_mul(3600);
-                                    if pipeline.consecutive_failures >= disable_count
-                                        && elapsed_secs >= required_secs
-                                    {
-                                        for entry in &mut pipeline.schedules {
-                                            entry.enabled = false;
-                                            entry.next_run_at = None;
-                                        }
-                                        sync_pipeline_schedule_projections(pipeline);
-                                        pipeline.auto_disabled_at = Some(now);
-                                        pipeline.auto_disable_reason =
-                                            Some(format_auto_disable_reason(
-                                                pipeline.consecutive_failures,
-                                                pipeline.failure_auto_disable_window_hours,
-                                                &safe_error_kind,
-                                            ));
-                                        auto_disabled = true;
-                                        alert = Some(PipelineFailureAlert::AutoDisabled {
-                                            pipeline: pipeline.clone(),
-                                        });
-                                    }
-                                }
-
-                                if !auto_disabled
-                                    && pipeline.failure_warning_sent_at.is_none()
-                                    && let Some(warn_count) = pipeline.failure_warning_count
-                                {
-                                    let required_secs =
-                                        i64::from(pipeline.failure_warning_window_hours)
-                                            .saturating_mul(3600);
-                                    if pipeline.consecutive_failures >= warn_count
-                                        && elapsed_secs >= required_secs
-                                    {
-                                        pipeline.failure_warning_sent_at = Some(now);
-                                        alert = Some(PipelineFailureAlert::Warning {
-                                            pipeline: pipeline.clone(),
-                                        });
-                                    }
-                                }
-                            }
-                            alert
-                        })
-                        .flatten();
-
-                    if let Some(PipelineFailureAlert::AutoDisabled { ref pipeline }) =
-                        pipeline_alert
-                    {
-                        auto_disabled_audit_rx =
-                            Some(auto_disabled_audit_permit.enqueue(AuditEvent {
-                                actor_id: None,
-                                actor_role: "system:scheduler".to_owned(),
-                                action: "pipeline.schedule.auto_disabled".to_owned(),
-                                resource_kind: "pipeline".to_owned(),
-                                resource_id: pid.to_string(),
-                                metadata: json!({
-                                    "pipeline_id": pid,
-                                    "name": pipeline.name,
-                                    "run_id": run_id,
-                                    "consecutive_failures": pipeline.consecutive_failures,
-                                    "window_hours": pipeline.failure_auto_disable_window_hours,
-                                    "error_kind": safe_error_kind,
-                                    "reason": pipeline.auto_disable_reason,
-                                }),
-                            }));
+                    let (alert, auto_disabled_audit) =
+                        guard.record_pipeline_failure(pid, run_id, now, &safe_error_kind);
+                    pipeline_alert = alert;
+                    if let Some(event) = auto_disabled_audit {
+                        auto_disabled_audit_rx = Some(auto_disabled_audit_permit.enqueue(event));
                     }
                 }
             } else if guard.is_run_active(run_id)
@@ -51332,6 +51185,95 @@ mod tests {
             assert_pipeline_schedule_and_freshness_index_parity(&guard);
             assert!(guard.scheduled_pipelines_by_next_run.is_empty());
             assert!(guard.pipelines_by_pending_freshness_job.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn record_pipeline_failure_handles_missing_pipeline_and_timeout_index_parity() {
+        let store = InMemoryStore::new();
+        let (op, template) = setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let now = Timestamp::now();
+        {
+            let mut guard = store.write().expect("write");
+            let (alert, audit) =
+                guard.record_pipeline_failure(Uuid::new_v4(), Uuid::new_v4(), now, "timeout");
+            assert!(alert.is_none());
+            assert!(audit.is_none());
+        }
+
+        let created = store
+            .create_pipeline(
+                &op,
+                CreatePipelineRequest {
+                    name: "timeout-parity-pipe".to_owned(),
+                    connection_id: template.connection_id,
+                    sink_id: template.sink_id,
+                    policy_id: template.policy_id,
+                    policy_version: template.policy_version,
+                    target_mode: template.target_mode,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: Some("0 * * * *".to_owned()),
+                    schedule_timezone: Some("UTC".to_owned()),
+                    schedules: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: Some(1),
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: Some(60),
+                    partition_timeout_secs: Some(30),
+                },
+            )
+            .await
+            .expect("create scheduled pipeline");
+
+        {
+            let mut guard = store.write().expect("write");
+            guard.mutate_pipeline(created.id, |p| {
+                p.failure_auto_disable_count = Some(1);
+                p.failure_auto_disable_window_hours = 0;
+            });
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+            assert!(
+                guard
+                    .scheduled_pipelines_by_next_run
+                    .iter()
+                    .any(|&(_, id)| id == created.id)
+            );
+        }
+
+        let started = store
+            .start_run(&op, created.id, StartRunRequest::default())
+            .await
+            .expect("start run");
+        let t_timeout = started.started_at + SignedDuration::from_secs(61);
+        let outcomes = store
+            .reap_timed_out_executions(t_timeout)
+            .await
+            .expect("reap timed out run");
+        assert_eq!(outcomes.len(), 1);
+
+        {
+            let guard = store.read().expect("read");
+            let stored = guard.pipelines.get(&created.id).expect("stored pipeline");
+            assert!(!stored.schedule_enabled);
+            assert_eq!(stored.next_run_at, None);
+            assert_eq!(stored.auto_disabled_at, Some(t_timeout));
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+            assert!(
+                !guard
+                    .scheduled_pipelines_by_next_run
+                    .iter()
+                    .any(|&(_, id)| id == created.id)
+            );
         }
     }
 
