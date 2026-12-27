@@ -15,6 +15,8 @@
 //! executing `CopyRequest::query().sql()` over `COPY ... TO STDOUT (FORMAT binary)`.
 
 use std::collections::BTreeMap;
+#[cfg(any(test, feature = "test-support"))]
+use std::collections::BTreeSet;
 use std::pin::Pin;
 use std::sync::Arc;
 #[cfg(any(test, feature = "test-support"))]
@@ -22,13 +24,13 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
+#[cfg(any(test, feature = "test-support"))]
+use arrow_array::BooleanArray;
 use arrow_array::RecordBatch;
 #[cfg(any(test, feature = "test-support"))]
-use arrow_array::builder::BooleanBuilder;
-#[cfg(any(test, feature = "test-support"))]
-use arrow_array::{Array, BooleanArray, Int16Array, Int32Array, Int64Array};
-#[cfg(any(test, feature = "test-support"))]
-use arrow_schema::DataType;
+use arrow_array::builder::{BooleanBuilder, FixedSizeBinaryBuilder};
+use arrow_array::{Array, FixedSizeBinaryArray, Int16Array, Int32Array, Int64Array};
+use arrow_schema::{DataType, Field, Schema};
 #[cfg(any(test, feature = "test-support"))]
 use arrow_select::filter::filter_record_batch;
 use async_trait::async_trait;
@@ -40,9 +42,10 @@ use unbak_core::channel::{
     send_cancellable,
 };
 use unbak_core::{
-    BudgetPermit, ByteBudget, Catalog, Ctx, Error as CoreError, Partition, PartitionSpec,
-    Projection, ReadMode, ReadPlan, Result as CoreResult, SampleRequest, Selection,
-    SendableBatchStream, Source, SourceCaps, TableId, TableMeta,
+    BudgetPermit, ByteBudget, Catalog, CheckpointCursor, CheckpointTracker, Ctx,
+    Error as CoreError, Partition, PartitionCheckpoint, PartitionSpec, Projection, ReadMode,
+    ReadPlan, Result as CoreResult, SampleRequest, Selection, SendableBatchStream, Source,
+    SourceCaps, TableId, TableMeta,
 };
 use unbak_types::LogicalType;
 
@@ -57,7 +60,11 @@ use crate::copy_binary::{
 use crate::error::{PgResult, PgSourceError};
 #[cfg(any(test, feature = "test-support"))]
 use crate::query::BoundParsedPredicate;
-use crate::query::{CopyQuery, KeyRangeFilter, ParsedPredicate, build_copy_query};
+#[cfg(test)]
+use crate::query::build_copy_query;
+use crate::query::{
+    CopyQuery, CtidFilter, KeyRangeFilter, ParsedPredicate, build_copy_query_with_ctid,
+};
 
 /// Default target number of deterministic key-range partitions per table.
 pub const DEFAULT_TARGET_PARTITIONS: usize = 4;
@@ -141,6 +148,12 @@ pub struct CopyRequest {
     pub projection: Projection,
     /// Optional half-open key-range partition filter.
     pub key_range: Option<KeyRangeFilter>,
+    /// Optional PostgreSQL `ctid` lower-bound filter used when resuming streaming partitions.
+    pub ctid_after: Option<CtidFilter>,
+    /// When `true`, the query selects the PostgreSQL `ctid` system column as a trailing 6-byte
+    /// binary `tid` field so [`PostgresSource`] can track real physical tuple coordinates and
+    /// strip the internal column before emitting Arrow batches.
+    pub include_ctid: bool,
     /// Optional AST-validated row predicate pushed down to SQL.
     pub parsed_predicate: Option<ParsedPredicate>,
     /// Optional row cap (used for [`Source::sample`]).
@@ -390,8 +403,24 @@ impl PostgresSource {
         spec: Option<&PartitionSpec>,
         limit: Option<usize>,
     ) -> CoreResult<SendableBatchStream> {
+        self.stream_copy_with_checkpoint(ctx, selection, spec, limit, None)
+            .await
+    }
+
+    async fn stream_copy_with_checkpoint(
+        &self,
+        ctx: &Ctx,
+        selection: &Selection,
+        spec: Option<&PartitionSpec>,
+        limit: Option<usize>,
+        checkpoint: Option<&PartitionCheckpoint>,
+    ) -> CoreResult<SendableBatchStream> {
         if ctx.is_cancelled() {
             return Err(CoreError::Cancelled);
+        }
+
+        if let Some(cp) = checkpoint {
+            cp.validate()?;
         }
 
         let cached_catalog = self.cached_catalog(ctx).await?;
@@ -413,13 +442,76 @@ impl PostgresSource {
             .resolve_partition_key(table_meta)
             .map_err(CoreError::from)?;
 
-        let key_range = resolve_key_range(spec, partition_key).map_err(CoreError::from)?;
-        let order_by = partition_key.or_else(|| table_meta.primary_key.first().map(String::as_str));
+        let resume_plan =
+            resolve_resume_plan(spec, partition_key, checkpoint).map_err(CoreError::from)?;
+        if resume_plan.exhausted {
+            return Ok(Box::pin(stream::empty()));
+        }
 
-        let (query, parsed_predicate) = build_copy_query(
+        let track_ctid = matches!(spec, Some(PartitionSpec::Streaming { .. }))
+            && (ctx.checkpoint_tracker().is_some() || resume_plan.ctid_after.is_some());
+        let order_by = if track_ctid {
+            None
+        } else {
+            partition_key.or_else(|| table_meta.primary_key.first().map(String::as_str))
+        };
+        let wire_stream = self
+            .open_copy_stream_with_ctid_fallback(
+                ctx,
+                table_meta,
+                &resolved_selection,
+                &resolved_projection,
+                resume_plan.key_range,
+                resume_plan.ctid_after,
+                track_ctid,
+                order_by,
+                limit,
+            )
+            .await?;
+
+        let decode_schema = if track_ctid {
+            append_ctid_field(&projected_schema)
+        } else {
+            Arc::clone(&projected_schema)
+        };
+        let cursor_mode = build_cursor_tracking_mode(
+            spec,
+            partition_key,
+            &resolved_projection,
+            track_ctid,
+            projected_schema.fields().len(),
+        );
+        self.spawn_copy_decoder_stream(
+            ctx,
+            wire_stream,
+            &decode_schema,
+            &projected_schema,
+            table_meta.id.clone(),
+            selection.projection.len(),
+            limit,
+            cursor_mode,
+        )
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    async fn open_copy_stream_with_ctid_fallback(
+        &self,
+        ctx: &Ctx,
+        table_meta: &TableMeta,
+        resolved_selection: &Selection,
+        resolved_projection: &Projection,
+        key_range: Option<KeyRangeFilter>,
+        ctid_after: Option<CtidFilter>,
+        include_ctid: bool,
+        order_by: Option<&str>,
+        limit: Option<usize>,
+    ) -> CoreResult<PgCopyByteStream> {
+        let (query, parsed_predicate) = build_copy_query_with_ctid(
             table_meta,
-            &resolved_selection,
+            resolved_selection,
             key_range.as_ref(),
+            ctid_after.as_ref(),
+            include_ctid,
             order_by,
             limit,
         )
@@ -428,18 +520,66 @@ impl PostgresSource {
         let copy_req = CopyRequest {
             query,
             table: table_meta.id.clone(),
-            projection: resolved_projection,
-            key_range,
+            projection: resolved_projection.clone(),
+            key_range: key_range.clone(),
+            ctid_after,
+            include_ctid,
             parsed_predicate,
             limit,
         };
 
-        let wire_stream = self
-            .backend
-            .copy_to_stdout_stream(ctx, copy_req)
-            .await
-            .map_err(CoreError::from)?;
+        match self.backend.copy_to_stdout_stream(ctx, copy_req).await {
+            Ok(stream) => Ok(stream),
+            Err(PgSourceError::InvalidCtidCursor { table, detail }) if ctid_after.is_some() => {
+                tracing::warn!(
+                    table = %table,
+                    detail = %detail,
+                    "PostgreSQL ctid checkpoint cursor invalidated; clearing staged artifacts and falling back to row 0"
+                );
+                if let Some(tracker) = ctx.checkpoint_tracker() {
+                    tracker.mark_fallback_reset();
+                }
+                let (fallback_query, fallback_pred) = build_copy_query_with_ctid(
+                    table_meta,
+                    resolved_selection,
+                    key_range.as_ref(),
+                    None,
+                    include_ctid,
+                    order_by,
+                    limit,
+                )
+                .map_err(CoreError::from)?;
+                let fallback_req = CopyRequest {
+                    query: fallback_query,
+                    table: table_meta.id.clone(),
+                    projection: resolved_projection.clone(),
+                    key_range,
+                    ctid_after: None,
+                    include_ctid,
+                    parsed_predicate: fallback_pred,
+                    limit,
+                };
+                self.backend
+                    .copy_to_stdout_stream(ctx, fallback_req)
+                    .await
+                    .map_err(CoreError::from)
+            }
+            Err(err) => Err(CoreError::from(err)),
+        }
+    }
 
+    #[expect(clippy::too_many_arguments)]
+    fn spawn_copy_decoder_stream(
+        &self,
+        ctx: &Ctx,
+        wire_stream: PgCopyByteStream,
+        decode_schema: &arrow_schema::SchemaRef,
+        projected_schema: &arrow_schema::SchemaRef,
+        table_id: TableId,
+        projected_cols: usize,
+        limit: Option<usize>,
+        cursor_mode: Option<CursorTrackingMode>,
+    ) -> CoreResult<SendableBatchStream> {
         let channel_cap = self.config.channel_capacity.max(1);
         let chunk_channel_cap = compute_chunk_channel_capacity(channel_cap);
         let effective_batch_bytes = compute_effective_batch_bytes(
@@ -454,14 +594,12 @@ impl PostgresSource {
             max_rows: limit,
             max_decoded_bytes: None,
         };
-        let decoder = PgCopyStreamDecoder::new(&projected_schema, cfg).map_err(CoreError::from)?;
+        let decoder = PgCopyStreamDecoder::new(decode_schema, cfg).map_err(CoreError::from)?;
 
         let (tx, rx) = mpsc::channel::<CoreResult<(RecordBatch, BudgetPermit)>>(channel_cap);
         let budget = Arc::clone(ctx.budget());
         let task_cancel = ctx.cancel().child_token();
         let cancel_for_task = task_cancel.clone();
-        let table_id = table_meta.id.clone();
-        let projected_cols = selection.projection.len();
 
         let task_guard = AbortOnDrop::with_cancel(
             tokio::spawn(async move {
@@ -482,7 +620,15 @@ impl PostgresSource {
             task_cancel,
         );
 
-        Ok(channel_batch_stream(rx, ctx.cancel().clone(), task_guard))
+        let tracker = ctx.checkpoint_tracker().cloned();
+        Ok(channel_batch_stream(
+            rx,
+            ctx.cancel().clone(),
+            task_guard,
+            tracker,
+            cursor_mode,
+            Arc::clone(projected_schema),
+        ))
     }
 }
 
@@ -607,8 +753,17 @@ impl Source for PostgresSource {
     }
 
     async fn read(&self, ctx: &Ctx, part: &Partition) -> CoreResult<SendableBatchStream> {
-        self.stream_copy(ctx, &part.selection, Some(&part.spec), None)
-            .await
+        let checkpoint = ctx
+            .checkpoint_tracker()
+            .and_then(|tracker| tracker.initial_checkpoint());
+        self.stream_copy_with_checkpoint(
+            ctx,
+            &part.selection,
+            Some(&part.spec),
+            None,
+            checkpoint.as_ref(),
+        )
+        .await
     }
 }
 
@@ -683,6 +838,202 @@ fn plan_key_range_partitions(
     }
 
     Ok(partitions)
+}
+
+struct ResumePlan {
+    key_range: Option<KeyRangeFilter>,
+    ctid_after: Option<CtidFilter>,
+    exhausted: bool,
+}
+
+fn resolve_resume_plan(
+    spec: Option<&PartitionSpec>,
+    partition_key: Option<&str>,
+    checkpoint: Option<&PartitionCheckpoint>,
+) -> PgResult<ResumePlan> {
+    let base_key_range = resolve_key_range(spec, partition_key)?;
+    let Some(cp) = checkpoint else {
+        return Ok(ResumePlan {
+            key_range: base_key_range,
+            ctid_after: None,
+            exhausted: false,
+        });
+    };
+
+    match (spec, cp.cursor) {
+        (Some(PartitionSpec::Range { .. }), CheckpointCursor::KeyRangeOffset { offset }) => {
+            let Some(mut kr) = base_key_range else {
+                return Ok(ResumePlan {
+                    key_range: None,
+                    ctid_after: None,
+                    exhausted: false,
+                });
+            };
+            let Some(resume_start) = offset.checked_add(1) else {
+                return Ok(ResumePlan {
+                    key_range: None,
+                    ctid_after: None,
+                    exhausted: true,
+                });
+            };
+            let effective_start = resume_start.max(kr.start_inclusive);
+            if let Some(end) = kr.end_exclusive
+                && effective_start >= end
+            {
+                return Ok(ResumePlan {
+                    key_range: None,
+                    ctid_after: None,
+                    exhausted: true,
+                });
+            }
+            kr.start_inclusive = effective_start;
+            Ok(ResumePlan {
+                key_range: Some(kr),
+                ctid_after: None,
+                exhausted: false,
+            })
+        }
+        (
+            Some(PartitionSpec::Streaming {
+                stripe: 0,
+                start_block: 0,
+                end_block: 1,
+            }),
+            CheckpointCursor::PgCtid { block, offset },
+        ) => Ok(ResumePlan {
+            key_range: None,
+            ctid_after: Some(CtidFilter::new(block, offset)?),
+            exhausted: false,
+        }),
+        _ => Ok(ResumePlan {
+            key_range: base_key_range,
+            ctid_after: None,
+            exhausted: false,
+        }),
+    }
+}
+
+const INTERNAL_CTID_COLUMN_NAME: &str = "__unbak_pg_ctid";
+
+fn append_ctid_field(schema: &arrow_schema::SchemaRef) -> arrow_schema::SchemaRef {
+    let mut fields: Vec<Arc<Field>> = Vec::with_capacity(schema.fields().len() + 1);
+    fields.extend(schema.fields().iter().cloned());
+    fields.push(Arc::new(Field::new(
+        INTERNAL_CTID_COLUMN_NAME,
+        DataType::FixedSizeBinary(6),
+        false,
+    )));
+    Arc::new(Schema::new_with_metadata(fields, schema.metadata().clone()))
+}
+
+#[derive(Debug, Clone)]
+enum CursorTrackingMode {
+    KeyRange { key_column: String },
+    PgCtid { ctid_col_idx: usize },
+}
+
+fn build_cursor_tracking_mode(
+    spec: Option<&PartitionSpec>,
+    partition_key: Option<&str>,
+    projection: &Projection,
+    track_ctid: bool,
+    projected_col_count: usize,
+) -> Option<CursorTrackingMode> {
+    match spec {
+        Some(PartitionSpec::Range { .. }) => {
+            let key_col = partition_key?;
+            if projection.contains(key_col) {
+                Some(CursorTrackingMode::KeyRange {
+                    key_column: key_col.to_owned(),
+                })
+            } else {
+                None
+            }
+        }
+        Some(PartitionSpec::Streaming { .. }) if track_ctid => Some(CursorTrackingMode::PgCtid {
+            ctid_col_idx: projected_col_count,
+        }),
+        _ => None,
+    }
+}
+
+fn extract_last_integer_key(batch: &RecordBatch, key_column: &str) -> Option<i64> {
+    let col_idx = batch.schema().index_of(key_column).ok()?;
+    let arr = batch.column(col_idx);
+    match arr.data_type() {
+        DataType::Int16 => {
+            let typed = arr.as_any().downcast_ref::<Int16Array>()?;
+            (0..typed.len())
+                .rev()
+                .find(|&i| !typed.is_null(i))
+                .map(|i| i64::from(typed.value(i)))
+        }
+        DataType::Int32 => {
+            let typed = arr.as_any().downcast_ref::<Int32Array>()?;
+            (0..typed.len())
+                .rev()
+                .find(|&i| !typed.is_null(i))
+                .map(|i| i64::from(typed.value(i)))
+        }
+        DataType::Int64 => {
+            let typed = arr.as_any().downcast_ref::<Int64Array>()?;
+            (0..typed.len())
+                .rev()
+                .find(|&i| !typed.is_null(i))
+                .map(|i| typed.value(i))
+        }
+        _ => None,
+    }
+}
+
+fn extract_last_pg_ctid(batch: &RecordBatch, ctid_col_idx: usize) -> Option<CheckpointCursor> {
+    let col = batch.columns().get(ctid_col_idx)?;
+    let arr = col.as_any().downcast_ref::<FixedSizeBinaryArray>()?;
+    let idx = (0..arr.len()).rev().find(|&i| !arr.is_null(i))?;
+    let bytes = arr.value(idx);
+    if bytes.len() != 6 {
+        return None;
+    }
+    let block = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+    let offset = u16::from_be_bytes([bytes[4], bytes[5]]);
+    if offset == 0 {
+        return None;
+    }
+    Some(CheckpointCursor::PgCtid { block, offset })
+}
+
+fn strip_trailing_ctid_column(
+    batch: &RecordBatch,
+    projected_schema: &arrow_schema::SchemaRef,
+) -> CoreResult<RecordBatch> {
+    let expected = projected_schema.fields().len();
+    let cols: Vec<_> = batch.columns().iter().take(expected).cloned().collect();
+    RecordBatch::try_new(Arc::clone(projected_schema), cols)
+        .map_err(|e| CoreError::arrow("strip_pg_ctid_column", &e))
+}
+
+fn record_batch_cursor(
+    tracker: Option<&Arc<CheckpointTracker>>,
+    cursor_mode: Option<&CursorTrackingMode>,
+    batch: &RecordBatch,
+) {
+    let Some(tracker) = tracker else {
+        return;
+    };
+    if batch.num_rows() == 0 {
+        return;
+    }
+    let Some(mode) = cursor_mode else {
+        return;
+    };
+    let cursor = match mode {
+        CursorTrackingMode::KeyRange { key_column } => extract_last_integer_key(batch, key_column)
+            .map(|offset| CheckpointCursor::KeyRangeOffset { offset }),
+        CursorTrackingMode::PgCtid { ctid_col_idx } => extract_last_pg_ctid(batch, *ctid_col_idx),
+    };
+    // Always record a FIFO slot (even `None` for all-null batches) so `commit_source_batch_to_sink`
+    // stays aligned with subsequent batches.
+    tracker.record_source_batch_cursor_opt(cursor);
 }
 
 fn resolve_key_range(
@@ -1056,10 +1407,31 @@ fn channel_batch_stream(
     rx: mpsc::Receiver<CoreResult<(RecordBatch, BudgetPermit)>>,
     cancel: CancellationToken,
     task_guard: AbortOnDrop,
+    tracker: Option<Arc<CheckpointTracker>>,
+    cursor_mode: Option<CursorTrackingMode>,
+    projected_schema: arrow_schema::SchemaRef,
 ) -> SendableBatchStream {
     let s = stream::unfold(
-        (rx, None::<BudgetPermit>, cancel, Some(task_guard), false),
-        |(mut rx, prev_permit, cancel, mut task_guard, terminated)| async move {
+        (
+            rx,
+            None::<BudgetPermit>,
+            cancel,
+            Some(task_guard),
+            tracker,
+            cursor_mode,
+            projected_schema,
+            false,
+        ),
+        |(
+            mut rx,
+            prev_permit,
+            cancel,
+            mut task_guard,
+            tracker,
+            cursor_mode,
+            projected_schema,
+            terminated,
+        )| async move {
             // Release the previous batch's ByteBudget permit before awaiting the next batch.
             drop(prev_permit);
             if terminated {
@@ -1071,15 +1443,39 @@ fn channel_batch_stream(
                     drop(task_guard.take());
                     rx.close();
                     while rx.try_recv().is_ok() {}
-                    Some((Err(CoreError::Cancelled), (rx, None, cancel, None, true)))
+                    Some((
+                        Err(CoreError::Cancelled),
+                        (rx, None, cancel, None, tracker, cursor_mode, projected_schema, true),
+                    ))
                 }
                 item = rx.recv() => match item {
                     Some(Ok((batch, permit))) => {
-                        Some((Ok(batch), (rx, Some(permit), cancel, task_guard, false)))
+                        record_batch_cursor(tracker.as_ref(), cursor_mode.as_ref(), &batch);
+                        let out_batch = if matches!(cursor_mode, Some(CursorTrackingMode::PgCtid { .. })) {
+                            match strip_trailing_ctid_column(&batch, &projected_schema) {
+                                Ok(stripped) => stripped,
+                                Err(err) => {
+                                    drop(task_guard.take());
+                                    return Some((
+                                        Err(err),
+                                        (rx, None, cancel, None, tracker, cursor_mode, projected_schema, true),
+                                    ));
+                                }
+                            }
+                        } else {
+                            batch
+                        };
+                        Some((
+                            Ok(out_batch),
+                            (rx, Some(permit), cancel, task_guard, tracker, cursor_mode, projected_schema, false),
+                        ))
                     }
                     Some(Err(err)) => {
                         drop(task_guard.take());
-                        Some((Err(err), (rx, None, cancel, None, true)))
+                        Some((
+                            Err(err),
+                            (rx, None, cancel, None, tracker, cursor_mode, projected_schema, true),
+                        ))
                     }
                     None => {
                         drop(task_guard.take());
@@ -1127,6 +1523,7 @@ fn chunk_arc_stream(
 struct InMemoryPgTable {
     meta: TableMeta,
     pgcopy_bytes: Arc<[u8]>,
+    row_ctids: Option<Arc<[(u32, u16)]>>,
 }
 
 /// Deterministic offline [`PostgresBackend`] storing each table as genuine PostgreSQL `PGCOPY`
@@ -1144,6 +1541,7 @@ pub struct InMemoryPostgresBackend {
     chunk_bytes: usize,
     tables: BTreeMap<TableId, InMemoryPgTable>,
     executed_queries: Mutex<Vec<String>>,
+    invalidated_ctid_tables: Mutex<BTreeSet<TableId>>,
 }
 
 #[cfg(any(test, feature = "test-support"))]
@@ -1164,6 +1562,23 @@ impl InMemoryPostgresBackend {
             chunk_bytes: DEFAULT_COPY_CHUNK_BYTES,
             tables: BTreeMap::new(),
             executed_queries: Mutex::new(Vec::new()),
+            invalidated_ctid_tables: Mutex::new(BTreeSet::new()),
+        }
+    }
+
+    /// Simulate PostgreSQL `ctid` invalidation (for example after `VACUUM FULL` or table rewrite)
+    /// for `table` so any subsequent `ctid`-resumed read returns
+    /// [`PgSourceError::InvalidCtidCursor`].
+    pub fn invalidate_ctid(&self, table: &TableId) {
+        if let Ok(mut guard) = self.invalidated_ctid_tables.lock() {
+            guard.insert(table.clone());
+        }
+    }
+
+    /// Clear simulated `ctid` invalidation for `table`.
+    pub fn clear_ctid_invalidation(&self, table: &TableId) {
+        if let Ok(mut guard) = self.invalidated_ctid_tables.lock() {
+            guard.remove(table);
         }
     }
 
@@ -1188,6 +1603,22 @@ impl InMemoryPostgresBackend {
         self
     }
 
+    /// Assign explicit per-row PostgreSQL `(block, offset)` `ctid` coordinates for `table` to
+    /// simulate non-uniform heap pages (variable tuple widths, dead tuples, deletions, HOT updates).
+    ///
+    /// # Errors
+    /// Returns [`PgSourceError::UnknownTable`] if `table` has not been registered.
+    pub fn set_row_ctids(&mut self, table: &TableId, ctids: Vec<(u32, u16)>) -> PgResult<()> {
+        let entry = self
+            .tables
+            .get_mut(table)
+            .ok_or_else(|| PgSourceError::UnknownTable {
+                table: table.to_string(),
+            })?;
+        entry.row_ctids = Some(Arc::from(ctids));
+        Ok(())
+    }
+
     /// Register a table backed directly by genuine PostgreSQL `PGCOPY` binary bytes.
     ///
     /// # Errors
@@ -1210,6 +1641,7 @@ impl InMemoryPostgresBackend {
             InMemoryPgTable {
                 meta,
                 pgcopy_bytes: bytes,
+                row_ctids: None,
             },
         );
         Ok(())
@@ -1307,6 +1739,18 @@ impl PostgresBackend for InMemoryPostgresBackend {
             log.push(request.query.sql().to_owned());
         }
 
+        if request.ctid_after.is_some()
+            && self
+                .invalidated_ctid_tables
+                .lock()
+                .is_ok_and(|guard| guard.contains(&request.table))
+        {
+            return Err(PgSourceError::InvalidCtidCursor {
+                table: request.table.to_string(),
+                detail: "ctid cursor invalidated by concurrent vacuum or table rewrite".to_owned(),
+            });
+        }
+
         let entry = self
             .tables
             .get(&request.table)
@@ -1334,6 +1778,8 @@ impl PostgresBackend for InMemoryPostgresBackend {
             && proj_indices.iter().enumerate().all(|(i, &idx)| i == idx);
 
         if request.key_range.is_none()
+            && request.ctid_after.is_none()
+            && !request.include_ctid
             && request.parsed_predicate.is_none()
             && request.limit.is_none()
             && is_identity_projection
@@ -1346,6 +1792,7 @@ impl PostgresBackend for InMemoryPostgresBackend {
         }
 
         let raw_bytes = Arc::clone(&entry.pgcopy_bytes);
+        let row_ctids = entry.row_ctids.clone();
         let chunk_bytes = self.chunk_bytes.max(1);
         let cancel = ctx.cancel().clone();
         let (tx, rx) = mpsc::channel::<PgResult<Vec<u8>>>(DEFAULT_STREAM_CHANNEL_CAPACITY);
@@ -1353,6 +1800,7 @@ impl PostgresBackend for InMemoryPostgresBackend {
         let task_guard = AbortOnDrop::new(tokio::spawn(async move {
             let res = stream_filtered_in_memory_pgcopy(
                 raw_bytes,
+                row_ctids,
                 full_schema,
                 projected_schema,
                 proj_indices,
@@ -1380,9 +1828,23 @@ impl PostgresBackend for InMemoryPostgresBackend {
 }
 
 #[cfg(any(test, feature = "test-support"))]
+fn in_memory_row_ctid(row_ctids: Option<&[(u32, u16)]>, row_index: u64) -> (u32, u16) {
+    if let Some(ctids) = row_ctids
+        && let Ok(idx) = usize::try_from(row_index)
+        && let Some(&ctid) = ctids.get(idx)
+    {
+        return ctid;
+    }
+    let block = u32::try_from(row_index / 100).unwrap_or(u32::MAX);
+    let offset = u16::try_from((row_index % 100) + 1).unwrap_or(u16::MAX);
+    (block, offset)
+}
+
+#[cfg(any(test, feature = "test-support"))]
 #[expect(clippy::too_many_arguments)]
 async fn stream_filtered_in_memory_pgcopy(
     raw_bytes: Arc<[u8]>,
+    row_ctids: Option<Arc<[(u32, u16)]>>,
     full_schema: arrow_schema::SchemaRef,
     projected_schema: arrow_schema::SchemaRef,
     proj_indices: Vec<usize>,
@@ -1409,6 +1871,7 @@ async fn stream_filtered_in_memory_pgcopy(
     encode_copy_binary_header(&mut out_buf);
 
     let mut remaining = request.limit;
+    let mut row_cursor: u64 = 0;
     let mut decoded_batches = Vec::new();
     let mut pos = 0usize;
 
@@ -1424,10 +1887,12 @@ async fn stream_filtered_in_memory_pgcopy(
         for batch in decoded_batches.drain(..) {
             if !emit_filtered_batch(
                 &batch,
+                row_ctids.as_deref(),
                 &projected_schema,
                 &proj_indices,
                 &request,
                 bound_predicate.as_ref(),
+                &mut row_cursor,
                 &mut remaining,
                 &mut out_buf,
                 chunk_bytes,
@@ -1448,10 +1913,12 @@ async fn stream_filtered_in_memory_pgcopy(
         && let Some(batch) = decoder.finish()?
         && !emit_filtered_batch(
             &batch,
+            row_ctids.as_deref(),
             &projected_schema,
             &proj_indices,
             &request,
             bound_predicate.as_ref(),
+            &mut row_cursor,
             &mut remaining,
             &mut out_buf,
             chunk_bytes,
@@ -1472,10 +1939,12 @@ async fn stream_filtered_in_memory_pgcopy(
 #[expect(clippy::too_many_arguments)]
 async fn emit_filtered_batch(
     batch: &RecordBatch,
+    row_ctids: Option<&[(u32, u16)]>,
     projected_schema: &arrow_schema::SchemaRef,
     proj_indices: &[usize],
     request: &CopyRequest,
     bound_predicate: Option<&BoundParsedPredicate>,
+    row_cursor: &mut u64,
     remaining: &mut Option<usize>,
     out_buf: &mut Vec<u8>,
     chunk_bytes: usize,
@@ -1489,8 +1958,49 @@ async fn emit_filtered_batch(
         return Ok(true);
     }
 
+    let n_rows = batch.num_rows();
+    let batch_start_row = *row_cursor;
+    *row_cursor = row_cursor.saturating_add(u64::try_from(n_rows).unwrap_or(0));
+
+    let working_batch = if request.include_ctid {
+        let mut ctid_builder = FixedSizeBinaryBuilder::with_capacity(n_rows, 6);
+        for i in 0..n_rows {
+            let (block, offset) =
+                in_memory_row_ctid(row_ctids, batch_start_row.saturating_add(i as u64));
+            let mut tid_bytes = [0u8; 6];
+            tid_bytes[0..4].copy_from_slice(&block.to_be_bytes());
+            tid_bytes[4..6].copy_from_slice(&offset.to_be_bytes());
+            ctid_builder
+                .append_value(tid_bytes)
+                .map_err(|e| PgSourceError::Core(CoreError::arrow("build_pg_ctid", &e)))?;
+        }
+        let mut cols = batch.columns().to_vec();
+        cols.push(Arc::new(ctid_builder.finish()));
+        let schema_with_ctid = append_ctid_field(&batch.schema());
+        RecordBatch::try_new(schema_with_ctid, cols)
+            .map_err(|e| PgSourceError::Core(CoreError::arrow("attach_pg_ctid", &e)))?
+    } else {
+        batch.clone()
+    };
+
+    let ctid_filtered = if let Some(ctid_after) = request.ctid_after {
+        let mut mask_builder = BooleanBuilder::with_capacity(n_rows);
+        for i in 0..n_rows {
+            let row_ctid = in_memory_row_ctid(row_ctids, batch_start_row.saturating_add(i as u64));
+            mask_builder.append_value(row_ctid > (ctid_after.block, ctid_after.offset));
+        }
+        let mask = mask_builder.finish();
+        filter_record_batch(&working_batch, &mask)
+            .map_err(|e| PgSourceError::Core(CoreError::arrow("filter_pg_ctid", &e)))?
+    } else {
+        working_batch
+    };
+    if ctid_filtered.num_rows() == 0 {
+        return Ok(true);
+    }
+
     let filtered = apply_filters(
-        batch,
+        &ctid_filtered,
         request.key_range.as_ref(),
         bound_predicate,
         &request.table,
@@ -1511,11 +2021,19 @@ async fn emit_filtered_batch(
         None => filtered,
     };
 
-    let projected_cols = proj_indices
+    let mut projected_cols = proj_indices
         .iter()
         .map(|&idx| Arc::clone(limited.column(idx)))
         .collect::<Vec<_>>();
-    let projected_batch = RecordBatch::try_new(Arc::clone(projected_schema), projected_cols)
+    let out_schema = if request.include_ctid {
+        if let Some(ctid_col) = limited.columns().last() {
+            projected_cols.push(Arc::clone(ctid_col));
+        }
+        append_ctid_field(projected_schema)
+    } else {
+        Arc::clone(projected_schema)
+    };
+    let projected_batch = RecordBatch::try_new(out_schema, projected_cols)
         .map_err(|e| PgSourceError::Core(CoreError::arrow("project_batch", &e)))?;
 
     encode_copy_binary_tuples(&projected_batch, out_buf)?;
@@ -2269,6 +2787,8 @@ mod tests {
             table,
             projection: Projection::new(vec![col.to_owned()]).expect("p"),
             key_range: None,
+            ctid_after: None,
+            include_ctid: false,
             parsed_predicate: None,
             limit: None,
         };
@@ -2342,5 +2862,252 @@ mod tests {
             end_block: 2,
         };
         assert!(resolve_key_range(Some(&bad_stream), None).is_err());
+    }
+
+    #[tokio::test]
+    async fn key_range_checkpoint_resumes_strictly_above_committed_key_and_handles_exhausted_tail()
+    {
+        let col = |name: &str, ordinal, logical_type, native: &str, pk| unbak_core::ColumnMeta {
+            name: name.to_owned(),
+            ordinal,
+            logical_type,
+            nullable: false,
+            native_type: unbak_types::NativeType::new(native),
+            is_primary_key: pk,
+        };
+        let meta = TableMeta {
+            id: TableId::new("public", "orders"),
+            columns: vec![
+                col("id", 0, LogicalType::Int64, "bigint", true),
+                col("label", 1, LogicalType::Utf8, "text", false),
+            ],
+            primary_key: vec!["id".to_owned()],
+            foreign_keys: Vec::new(),
+            estimated_rows: Some(10),
+            estimated_bytes: None,
+        };
+        let ids: Vec<i64> = (1..=10).collect();
+        let labels: Vec<String> = ids.iter().map(|i| format!("row-{i}")).collect();
+        let batch = RecordBatch::try_new(
+            meta.to_arrow_schema().expect("schema"),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(arrow_array::StringArray::from(labels)),
+            ],
+        )
+        .expect("batch");
+        let mut backend = InMemoryPostgresBackend::new();
+        backend
+            .add_table_pgcopy(meta.clone(), encode_copy_binary(&[batch]).expect("encode"))
+            .expect("add table");
+        let backend = Arc::new(backend);
+        let source = PostgresSource::new(Arc::clone(&backend) as Arc<dyn PostgresBackend>)
+            .with_config(PostgresConfig {
+                target_partitions: 1,
+                ..PostgresConfig::default()
+            });
+
+        let sel = Selection::new(
+            meta.id.clone(),
+            Projection::new(vec!["id".to_owned(), "label".to_owned()]).expect("proj"),
+        );
+        let ctx = Ctx::new(
+            unbak_core::RunId::new("run-range-resume"),
+            Arc::new(ByteBudget::new(4 * 1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+        let plan = source.plan(&ctx, &sel).await.expect("plan");
+        assert_eq!(plan.partitions.len(), 1);
+        let part = &plan.partitions[0];
+
+        // Resume after key 6 -> should read only keys 7, 8, 9, 10.
+        let cp = PartitionCheckpoint {
+            cursor: CheckpointCursor::KeyRangeOffset { offset: 6 },
+            rows_processed: 6,
+            bytes_processed: 512,
+            staged_artifacts: vec!["part-00000.parquet".to_owned()],
+        };
+        let resume_ctx = ctx
+            .clone()
+            .with_checkpoint_tracker(Arc::new(CheckpointTracker::new(Some(cp))));
+        let mut stream = source.read(&resume_ctx, part).await.expect("resume stream");
+        let mut resumed_ids = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch.expect("batch");
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id col");
+            resumed_ids.extend((0..col.len()).map(|i| col.value(i)));
+        }
+        assert_eq!(resumed_ids, vec![7, 8, 9, 10]);
+
+        let sql = backend
+            .executed_queries()
+            .last()
+            .cloned()
+            .expect("executed sql");
+        assert!(
+            sql.contains(r#"("id" >= 7 AND "id" < 11)"#),
+            "expected raised lower bound in SQL: {sql}"
+        );
+
+        // Resume at upper boundary key 10 -> exhausted empty stream.
+        let exhausted_cp = PartitionCheckpoint {
+            cursor: CheckpointCursor::KeyRangeOffset { offset: 10 },
+            rows_processed: 10,
+            bytes_processed: 1024,
+            staged_artifacts: vec!["part-00000.parquet".to_owned()],
+        };
+        let exhausted_ctx =
+            ctx.with_checkpoint_tracker(Arc::new(CheckpointTracker::new(Some(exhausted_cp))));
+        let mut empty_stream = source
+            .read(&exhausted_ctx, part)
+            .await
+            .expect("empty stream");
+        assert!(empty_stream.next().await.is_none());
+    }
+
+    fn setup_streaming_ctid_fixture() -> (TableMeta, Arc<InMemoryPostgresBackend>, PostgresSource) {
+        let meta = TableMeta {
+            id: TableId::new("public", "events"),
+            columns: vec![unbak_core::ColumnMeta {
+                name: "tag".to_owned(),
+                ordinal: 0,
+                logical_type: LogicalType::Utf8,
+                nullable: false,
+                native_type: unbak_types::NativeType::new("text"),
+                is_primary_key: false,
+            }],
+            primary_key: Vec::new(),
+            foreign_keys: Vec::new(),
+            estimated_rows: Some(10),
+            estimated_bytes: None,
+        };
+        let schema = meta.to_arrow_schema().expect("schema");
+        let tags: Vec<String> = (1..=10).map(|i| format!("ev-{i}")).collect();
+        let batch =
+            RecordBatch::try_new(schema, vec![Arc::new(arrow_array::StringArray::from(tags))])
+                .expect("batch");
+        let pgcopy_bytes = encode_copy_binary(&[batch]).expect("encode");
+
+        // Non-uniform PostgreSQL heap ctids (gaps from dead tuples / variable rows per block)
+        // verify real 6-byte tid decoding rather than synthetic fixed-block arithmetic.
+        let non_uniform_ctids = vec![
+            (0, 1),
+            (0, 3),
+            (0, 7),
+            (1, 2),
+            (2, 1),
+            (2, 4),
+            (2, 9),
+            (5, 1),
+            (5, 6),
+            (8, 3),
+        ];
+
+        let mut backend = InMemoryPostgresBackend::new();
+        backend
+            .add_table_pgcopy(meta.clone(), pgcopy_bytes)
+            .expect("add table");
+        backend
+            .set_row_ctids(&meta.id, non_uniform_ctids)
+            .expect("set ctids");
+        let backend = Arc::new(backend);
+        let source = PostgresSource::new(Arc::clone(&backend) as Arc<dyn PostgresBackend>);
+        (meta, backend, source)
+    }
+
+    #[tokio::test]
+    async fn streaming_ctid_checkpoint_resumes_and_falls_back_cleanly_on_invalidation() {
+        let (meta, backend, source) = setup_streaming_ctid_fixture();
+        let sel = Selection::new(
+            meta.id.clone(),
+            Projection::new(vec!["tag".to_owned()]).expect("proj"),
+        );
+        let base_ctx = Ctx::new(
+            unbak_core::RunId::new("run-ctid-resume"),
+            Arc::new(ByteBudget::new(4 * 1024 * 1024).expect("budget")),
+            CancellationToken::new(),
+        );
+        let plan = source.plan(&base_ctx, &sel).await.expect("plan");
+        assert_eq!(plan.mode, ReadMode::Streaming);
+        let part = &plan.partitions[0];
+
+        let cp = PartitionCheckpoint {
+            cursor: CheckpointCursor::PgCtid {
+                block: 1,
+                offset: 2,
+            },
+            rows_processed: 4,
+            bytes_processed: 256,
+            staged_artifacts: vec!["part-00000.parquet".to_owned()],
+        };
+        let tracker = Arc::new(CheckpointTracker::new(Some(cp.clone())));
+        let ctx = base_ctx
+            .clone()
+            .with_checkpoint_tracker(Arc::clone(&tracker));
+        let mut stream = source.read(&ctx, part).await.expect("ctid resume");
+        let mut resumed_tags = Vec::new();
+        while let Some(batch) = stream.next().await {
+            let batch = batch.expect("batch");
+            assert_eq!(
+                batch.num_columns(),
+                1,
+                "internal ctid column must be stripped"
+            );
+            tracker.commit_source_batch_to_sink(u64::try_from(batch.num_rows()).unwrap_or(0));
+            let col = batch
+                .column(0)
+                .as_any()
+                .downcast_ref::<arrow_array::StringArray>()
+                .expect("tag col");
+            resumed_tags.extend((0..col.len()).map(|i| col.value(i).to_owned()));
+        }
+        assert_eq!(
+            resumed_tags,
+            vec!["ev-5", "ev-6", "ev-7", "ev-8", "ev-9", "ev-10"]
+        );
+        tracker.record_sink_flush(6, 300, "part-00001.parquet".to_owned());
+        assert_eq!(
+            tracker
+                .latest_checkpoint()
+                .expect("latest checkpoint")
+                .cursor,
+            CheckpointCursor::PgCtid {
+                block: 8,
+                offset: 3,
+            }
+        );
+        assert!(!tracker.was_fallback_reset());
+        let sql = backend
+            .executed_queries()
+            .last()
+            .cloned()
+            .expect("executed sql");
+        assert!(
+            sql.contains(r#"SELECT "tag", ctid FROM"#)
+                && sql.contains("(ctid > '(1,2)'::tid)")
+                && sql.contains("ORDER BY ctid ASC"),
+            "expected ctid selection, predicate, and ordering in SQL: {sql}"
+        );
+
+        // Simulate concurrent VACUUM FULL invalidating ctid -> must fall back to row 0 and mark reset.
+        backend.invalidate_ctid(&meta.id);
+        let fallback_tracker = Arc::new(CheckpointTracker::new(Some(cp)));
+        let fallback_ctx = base_ctx.with_checkpoint_tracker(Arc::clone(&fallback_tracker));
+        let mut fb_stream = source
+            .read(&fallback_ctx, part)
+            .await
+            .expect("ctid fallback");
+        let mut fb_count = 0usize;
+        while let Some(batch) = fb_stream.next().await {
+            let batch = batch.expect("batch");
+            assert_eq!(batch.num_columns(), 1);
+            fb_count += batch.num_rows();
+        }
+        assert_eq!(fb_count, 10);
+        assert!(fallback_tracker.was_fallback_reset());
     }
 }

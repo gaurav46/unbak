@@ -3,6 +3,7 @@
  * (`src/api/generated/schema.ts`). Every value here is synthetic: no real people, systems or
  * backups.
  */
+import { parseTemplate } from '../lib/templateParser';
 import type {
   ApprovalRecord,
   AuditEntry,
@@ -1489,6 +1490,9 @@ export function validateTransformParams(
     if (action === 'custom_categorical') {
       return `${context}: \`custom_categorical\` requires \`transform_params.values\` with at least one category value`;
     }
+    if (action === 'template') {
+      return `${context}: \`template\` requires \`transform_params.template\``;
+    }
     return null;
   }
 
@@ -1517,6 +1521,7 @@ export function validateTransformParams(
     params.max !== undefined;
   const hasConstantOnly = params.value !== undefined;
   const hasPreserveNulls = params.preserve_nulls !== undefined;
+  const hasTemplateOnly = params.template !== undefined || params.on_null_reference !== undefined;
   const isSemiStructured = action === 'json_mask' || action === 'xml_mask';
 
   if (hasRedact && action !== 'redact') {
@@ -1561,8 +1566,20 @@ export function validateTransformParams(
   if (hasConstantOnly && action !== 'constant') {
     return `${context}: constant parameter (\`value\`) is only valid for action \`constant\`, not \`${action}\``;
   }
-  if (hasPreserveNulls && action !== 'noise' && action !== 'constant') {
-    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\` or \`constant\`, not \`${action}\``;
+  if (hasPreserveNulls && action !== 'noise' && action !== 'constant' && action !== 'template') {
+    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, or \`template\`, not \`${action}\``;
+  }
+  if (hasTemplateOnly && action !== 'template') {
+    return `${context}: template parameters (\`template\`, \`on_null_reference\`) are only valid for action \`template\`, not \`${action}\``;
+  }
+  if (action === 'template') {
+    if (!params.template) {
+      return `${context}: \`template\` requires a non-empty \`template\` expression`;
+    }
+    const parsed = parseTemplate(params.template);
+    if (!parsed.ok) {
+      return `${context}: invalid template: ${parsed.error}`;
+    }
   }
   if (action === 'noise') {
     if (

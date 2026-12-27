@@ -15,7 +15,7 @@ pub use unbak_core::DestinationNamespaceMode;
 pub use unbak_keys::PqcEncryptedEnvelope;
 pub use unbak_policy::{
     CustomCategoryValue, FakeKind, FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode,
-    ParseErrorFallback,
+    NullReferenceBehavior, ParseErrorFallback,
 };
 use unbak_types::LogicalType;
 
@@ -2660,11 +2660,13 @@ pub enum ColumnAction {
     Categorical,
     /// Single-pass deterministic weighted sampling from a steward-configured list of synthetic values.
     CustomCategorical,
+    /// DAG-ordered Liquid-subset text template generator referencing already-transformed sibling columns.
+    Template,
 }
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -2682,6 +2684,7 @@ impl ColumnAction {
         Self::Constant,
         Self::Categorical,
         Self::CustomCategorical,
+        Self::Template,
     ];
 
     /// Canonical snake_case wire representation.
@@ -2704,6 +2707,7 @@ impl ColumnAction {
             Self::Constant => "constant",
             Self::Categorical => "categorical",
             Self::CustomCategorical => "custom_categorical",
+            Self::Template => "template",
         }
     }
 }
@@ -2940,6 +2944,12 @@ pub struct TransformParams {
     /// `categorical` profiling (default: `1_024`, allowed range: `1..=10_000`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_partitions: Option<usize>,
+    /// Liquid-subset template expression for `template` (referencing sibling columns via `{{ col }}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    /// Behavior when a referenced sibling column value is `NULL` for `template` (`empty` or `propagate_null`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_null_reference: Option<NullReferenceBehavior>,
 }
 
 impl TransformParams {
@@ -2973,6 +2983,8 @@ impl TransformParams {
             && self.max_categories.is_none()
             && self.partition_by.is_none()
             && self.max_partitions.is_none()
+            && self.template.is_none()
+            && self.on_null_reference.is_none()
     }
 }
 
@@ -6370,6 +6382,10 @@ pub struct RetryFailedPartitionsRequest {
     /// Optional additional attempts to grant each retried partition (default: 3, range: 1..=100).
     #[serde(default)]
     pub additional_attempts: Option<u32>,
+    /// When `true`, clears any persisted checkpoint cursor on the retried partition(s) so they
+    /// restart from row 0 instead of resuming from their last flushed cursor. Defaults to `false`.
+    #[serde(default)]
+    pub reset_checkpoint: bool,
 }
 
 /// Request body for `POST /api/worker/lease`.
@@ -8148,6 +8164,7 @@ mod tests {
                 ColumnAction::Constant => 14,
                 ColumnAction::Categorical => 15,
                 ColumnAction::CustomCategorical => 16,
+                ColumnAction::Template => 17,
             }
         }
 

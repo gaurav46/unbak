@@ -125,6 +125,16 @@ pub enum PgSourceError {
         /// Safe, value-free operational detail.
         detail: String,
     },
+
+    /// A persisted PostgreSQL `ctid` checkpoint cursor is no longer valid (for example after
+    /// concurrent `VACUUM FULL`, `CLUSTER`, or schema rewrite) and requires fallback to row 0.
+    #[error("invalidated PostgreSQL ctid checkpoint cursor for table `{table}`: {detail}")]
+    InvalidCtidCursor {
+        /// Schema-qualified table identifier.
+        table: String,
+        /// Safe, value-free explanation.
+        detail: String,
+    },
 }
 
 impl From<PgSourceError> for CoreError {

@@ -19,8 +19,8 @@ use unbak_core::channel::{
     send_cancellable_blocking,
 };
 use unbak_core::{
-    BudgetPermit, ByteBudget, CommitInfo, Ctx, Error, Partition, SendableBatchStream, Sink, Source,
-    StageHandle, Transform,
+    BudgetPermit, ByteBudget, CheckpointTracker, CommitInfo, Ctx, Error, Partition,
+    PartitionCheckpoint, SendableBatchStream, Sink, Source, StageHandle, Transform,
 };
 use unbak_keys::KekProvider;
 use unbak_server::models::{
@@ -183,6 +183,7 @@ async fn send_error_cancellable(
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn run_blocking_transform_worker(
     handle: &tokio::runtime::Handle,
     mut raw_rx: mpsc::Receiver<BudgetedBatch>,
@@ -191,6 +192,7 @@ fn run_blocking_transform_worker(
     worker_cancel: &CancellationToken,
     parent_cancel: &CancellationToken,
     tx: &mpsc::Sender<unbak_core::Result<BudgetedBatch>>,
+    tracker: &CheckpointTracker,
 ) -> Result<PartitionStats> {
     let mut stats = PartitionStats::default();
 
@@ -249,9 +251,9 @@ fn run_blocking_transform_worker(
             }
         };
 
-        stats.rows_out = stats
-            .rows_out
-            .saturating_add(u64::try_from(current.num_rows()).unwrap_or(0));
+        let batch_rows_out = u64::try_from(current.num_rows()).unwrap_or(0);
+        stats.rows_out = stats.rows_out.saturating_add(batch_rows_out);
+        tracker.commit_source_batch_to_sink(batch_rows_out);
 
         match send_cancellable_blocking(
             handle,
@@ -286,6 +288,7 @@ fn spawn_transformed_producer(
     cancel: CancellationToken,
     tx: mpsc::Sender<unbak_core::Result<BudgetedBatch>>,
     channel_capacity: usize,
+    tracker: Arc<CheckpointTracker>,
 ) -> CancelAndAbortOnDrop<Result<PartitionStats>> {
     let worker_cancel = cancel.child_token();
     let worker_cancel_for_guard = worker_cancel.clone();
@@ -298,6 +301,7 @@ fn spawn_transformed_producer(
         let worker_cancel_for_task = worker_cancel.clone();
         let parent_cancel_for_task = cancel.clone();
         let tx_for_worker = tx.clone();
+        let tracker_for_worker = Arc::clone(&tracker);
 
         let worker_handle = tokio::task::spawn_blocking(move || {
             run_blocking_transform_worker(
@@ -308,6 +312,7 @@ fn spawn_transformed_producer(
                 &worker_cancel_for_task,
                 &parent_cancel_for_task,
                 &tx_for_worker,
+                &tracker_for_worker,
             )
         });
 
@@ -541,24 +546,55 @@ impl WorkerRunner {
         stage: &StageHandle,
         partition: &Partition,
     ) -> Result<PartitionExecutionReport> {
+        self.execute_partition_from_checkpoint(
+            ctx, source, transforms, sink, stage, partition, None, None,
+        )
+        .await
+    }
+
+    /// Execute a single leased [`Partition`] optionally resuming from a previously persisted
+    /// [`PartitionCheckpoint`] and coordinating sink flush checkpoints through `tracker`.
+    ///
+    /// Honors `ctx.cancel()`, reserves batch memory from `ctx.budget()`, and returns the sink's
+    /// [`unbak_core::PartitionWrite`] along with value-free [`PartitionStats`] and column lineage.
+    #[expect(clippy::too_many_arguments)]
+    pub async fn execute_partition_from_checkpoint(
+        &self,
+        ctx: &Ctx,
+        source: &dyn Source,
+        transforms: &[Arc<dyn Transform>],
+        sink: &dyn Sink,
+        stage: &StageHandle,
+        partition: &Partition,
+        checkpoint: Option<&PartitionCheckpoint>,
+        tracker: Option<Arc<CheckpointTracker>>,
+    ) -> Result<PartitionExecutionReport> {
         if ctx.is_cancelled() {
             return Err(WorkerError::Core(Error::Cancelled));
         }
 
+        let active_tracker = tracker
+            .or_else(|| ctx.checkpoint_tracker().map(Arc::clone))
+            .unwrap_or_else(|| Arc::new(CheckpointTracker::new(checkpoint.cloned())));
+        let exec_ctx = ctx
+            .clone()
+            .with_checkpoint_tracker(Arc::clone(&active_tracker));
+
         let mut source_stream = source
-            .read(ctx, partition)
+            .read(&exec_ctx, partition)
             .await
             .map_err(|err| WorkerError::stage(FailureOrigin::Source, err))?;
         let (tx, rx) =
             mpsc::channel::<unbak_core::Result<BudgetedBatch>>(self.config.channel_capacity);
 
         let sink_stream: SendableBatchStream = Box::pin(BudgetedBatchStream { rx });
-        let sink_fut = sink.write(ctx, stage, partition, sink_stream);
+        let sink_fut = sink.write(&exec_ctx, stage, partition, sink_stream);
 
-        let budget = Arc::clone(ctx.budget());
-        let cancel = ctx.cancel().clone();
+        let budget = Arc::clone(exec_ctx.budget());
+        let cancel = exec_ctx.cancel().clone();
 
         let (producer_join_res, sink_res) = if transforms.is_empty() {
+            let producer_tracker = Arc::clone(&active_tracker);
             let producer_handle = AbortOnDrop(tokio::spawn(async move {
                 let mut stats = PartitionStats::default();
                 loop {
@@ -603,9 +639,9 @@ impl WorkerRunner {
                         }
                     };
 
-                    stats.rows_out = stats
-                        .rows_out
-                        .saturating_add(u64::try_from(batch.num_rows()).unwrap_or(0));
+                    let batch_rows_out = u64::try_from(batch.num_rows()).unwrap_or(0);
+                    stats.rows_out = stats.rows_out.saturating_add(batch_rows_out);
+                    producer_tracker.commit_source_batch_to_sink(batch_rows_out);
 
                     tokio::select! {
                         biased;
@@ -638,6 +674,7 @@ impl WorkerRunner {
                 cancel,
                 tx,
                 self.config.channel_capacity,
+                Arc::clone(&active_tracker),
             );
             tokio::join!(producer_handle, sink_fut)
         };
@@ -1020,7 +1057,41 @@ impl<'a> PartitionLogShipper<'a> {
     }
 }
 
+/// Parse and validate a [`PartitionCheckpoint`] from a control-plane JSON payload.
+///
+/// Logs a value-free warning and returns `None` if the JSON payload is missing, malformed, or
+/// fails structural validation so a corrupt checkpoint never blocks partition execution.
+#[must_use]
+pub fn parse_partition_checkpoint(
+    raw: Option<&serde_json::Value>,
+    partition_id: &str,
+) -> Option<PartitionCheckpoint> {
+    let raw = raw?;
+    match serde_json::from_value::<PartitionCheckpoint>(raw.clone()) {
+        Ok(cp) => match cp.validate() {
+            Ok(()) => Some(cp),
+            Err(err) => {
+                tracing::warn!(
+                    partition_id = %partition_id,
+                    error = %err,
+                    "ignoring invalid partition checkpoint; starting from row 0"
+                );
+                None
+            }
+        },
+        Err(err) => {
+            tracing::warn!(
+                partition_id = %partition_id,
+                error = %err,
+                "ignoring unrecognized partition checkpoint payload; starting from row 0"
+            );
+            None
+        }
+    }
+}
+
 impl WorkerRunner {
+    #[cfg(test)]
     async fn execute_leased_partition<C, F, Fut>(
         &self,
         client: &C,
@@ -1033,11 +1104,39 @@ impl WorkerRunner {
         F: FnMut(unbak_server::models::RunPartition, tokio_util::sync::CancellationToken) -> Fut,
         Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
     {
+        self.execute_leased_partition_with_checkpoints(
+            client,
+            part,
+            cancel,
+            &mut |p, token, _tracker| executor(p, token),
+        )
+        .await
+    }
+
+    async fn execute_leased_partition_with_checkpoints<C, F, Fut>(
+        &self,
+        client: &C,
+        part: unbak_server::models::RunPartition,
+        cancel: &tokio_util::sync::CancellationToken,
+        executor: &mut F,
+    ) -> Result<bool>
+    where
+        C: PartitionLeaseClient,
+        F: FnMut(
+            unbak_server::models::RunPartition,
+            tokio_util::sync::CancellationToken,
+            Arc<CheckpointTracker>,
+        ) -> Fut,
+        Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
+    {
         let row_id = part.id;
         let partition_id = part.partition_id.clone();
         let table_ref = format!("{}.{}", part.table_schema, part.table_name);
         let attempt = part.attempts.max(1);
         let max_attempts = part.max_attempts.max(1);
+        let initial_checkpoint =
+            parse_partition_checkpoint(part.checkpoint.as_ref(), &partition_id);
+        let checkpoint_tracker = Arc::new(CheckpointTracker::new(initial_checkpoint));
 
         let mut log_shipper = PartitionLogShipper::new(row_id, &self.config.worker_id);
         log_shipper.record(
@@ -1064,7 +1163,11 @@ impl WorkerRunner {
         // Scope `exec_fut` so that if the executor does not exit within `grace_period`, its
         // future (and any child tasks/permits it owns) is dropped immediately upon timeout.
         let (stop_reason, unwound_cleanly) = {
-            let exec_fut = executor(part, partition_cancel.clone());
+            let exec_fut = executor(
+                part,
+                partition_cancel.clone(),
+                Arc::clone(&checkpoint_tracker),
+            );
             tokio::pin!(exec_fut);
 
             let mut ticker = tokio::time::interval(heartbeat_interval);
@@ -1137,11 +1240,14 @@ impl WorkerRunner {
                         }
                     }
                     _ = ticker.tick(), if pending_hb.is_none() => {
+                        let checkpoint_json = checkpoint_tracker
+                            .latest_checkpoint()
+                            .and_then(|cp| serde_json::to_value(cp).ok());
                         pending_hb = Some(Box::pin(client.heartbeat(
                             row_id,
                             &self.config.worker_id,
                             self.config.lease_ttl_secs,
-                            None,
+                            checkpoint_json,
                         )));
                     }
                 }
@@ -1386,6 +1492,36 @@ impl WorkerRunner {
         F: FnMut(unbak_server::models::RunPartition, tokio_util::sync::CancellationToken) -> Fut,
         Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
     {
+        self.run_lease_loop_with_checkpoints(
+            client,
+            run_id,
+            cancel,
+            max_idle_polls,
+            move |part, part_cancel, _tracker| executor(part, part_cancel),
+        )
+        .await
+    }
+
+    /// Checkpoint-aware variant of [`Self::run_lease_loop_with_discovery`] that supplies each
+    /// leased partition's [`CheckpointTracker`] to `executor` so sink flush boundaries are
+    /// automatically published on every lease heartbeat.
+    pub async fn run_lease_loop_with_checkpoints<C, F, Fut>(
+        &self,
+        client: &C,
+        run_id: Option<uuid::Uuid>,
+        cancel: &tokio_util::sync::CancellationToken,
+        max_idle_polls: Option<usize>,
+        mut executor: F,
+    ) -> Result<usize>
+    where
+        C: PartitionLeaseClient + DiscoveryLeaseClient + ProbeLeaseClient,
+        F: FnMut(
+            unbak_server::models::RunPartition,
+            tokio_util::sync::CancellationToken,
+            Arc<CheckpointTracker>,
+        ) -> Fut,
+        Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
+    {
         let budget =
             Arc::new(ByteBudget::new(self.config.byte_budget_bytes).map_err(WorkerError::Core)?);
         let probe_runtime = WorkerProbeRuntime::new(
@@ -1474,7 +1610,12 @@ impl WorkerRunner {
                     idle_polls = 0;
                     backoff = self.config.poll_interval;
                     if self
-                        .execute_leased_partition(client, *partition, cancel, &mut executor)
+                        .execute_leased_partition_with_checkpoints(
+                            client,
+                            *partition,
+                            cancel,
+                            &mut executor,
+                        )
                         .await?
                     {
                         completed = completed.saturating_add(1);
@@ -1633,7 +1774,7 @@ impl WorkerRunner {
             };
 
             if self
-                .execute_leased_partition(client, part, cancel, &mut executor)
+                .execute_leased_partition_with_checkpoints(client, part, cancel, &mut executor)
                 .await?
             {
                 completed = completed.saturating_add(1);
@@ -2544,5 +2685,441 @@ mod tests {
             .expect("slow partition");
         assert!(ok);
         assert_eq!(slow_client.heartbeats.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn execute_leased_partition_with_checkpoints_emits_value_free_checkpoint_on_heartbeat() {
+        use tokio::sync::Notify;
+        use unbak_core::CheckpointCursor;
+
+        struct RecordingHeartbeatClient {
+            checkpoints: Mutex<Vec<Option<serde_json::Value>>>,
+            on_heartbeat: Arc<Notify>,
+        }
+
+        impl PartitionLeaseClient for RecordingHeartbeatClient {
+            async fn lease_next(
+                &self,
+                _worker_id: &str,
+                _run_id: Option<uuid::Uuid>,
+                _lease_ttl_secs: i64,
+            ) -> Result<Option<unbak_server::models::RunPartition>> {
+                Ok(None)
+            }
+
+            async fn heartbeat(
+                &self,
+                partition_row_id: uuid::Uuid,
+                _worker_id: &str,
+                _lease_ttl_secs: i64,
+                checkpoint: Option<serde_json::Value>,
+            ) -> Result<unbak_server::models::RunPartition> {
+                self.checkpoints
+                    .lock()
+                    .expect("lock")
+                    .push(checkpoint.clone());
+                self.on_heartbeat.notify_one();
+                let mut part = sample_run_partition("hb-ckpt");
+                part.id = partition_row_id;
+                part.checkpoint = checkpoint;
+                Ok(part)
+            }
+
+            async fn complete_with_logs(
+                &self,
+                partition_row_id: uuid::Uuid,
+                _worker_id: &str,
+                _write_manifest: PartitionWriteManifest,
+                _lineage_edges: Vec<ReportedLineageEdge>,
+                _log_entries: Vec<PushPartitionLogItem>,
+            ) -> Result<unbak_server::models::RunPartition> {
+                let mut part = sample_run_partition("hb-ckpt");
+                part.id = partition_row_id;
+                part.status = unbak_server::models::PartitionStatus::Completed;
+                Ok(part)
+            }
+
+            async fn fail_with_logs(
+                &self,
+                _partition_row_id: uuid::Uuid,
+                _worker_id: &str,
+                _error_kind: &str,
+                _error_detail: &str,
+                _retryable: bool,
+                _log_entries: Vec<PushPartitionLogItem>,
+            ) -> Result<unbak_server::models::RunPartition> {
+                unreachable!("unused")
+            }
+
+            async fn push_partition_logs(
+                &self,
+                _partition_row_id: uuid::Uuid,
+                _worker_id: &str,
+                entries: Vec<PushPartitionLogItem>,
+            ) -> Result<unbak_server::models::PushPartitionLogsResponse> {
+                let count = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+                Ok(unbak_server::models::PushPartitionLogsResponse {
+                    accepted: count,
+                    truncated: false,
+                    total_retained: count,
+                })
+            }
+        }
+
+        let mut cfg = WorkerConfig::new("w-ckpt-hb");
+        cfg.lease_ttl_secs = 10;
+        cfg.heartbeat_interval = Some(Duration::from_millis(50));
+        let runner = WorkerRunner::new(cfg).expect("runner");
+
+        let hb_notify = Arc::new(Notify::new());
+        let client = RecordingHeartbeatClient {
+            checkpoints: Mutex::new(Vec::new()),
+            on_heartbeat: Arc::clone(&hb_notify),
+        };
+        let cancel = CancellationToken::new();
+        let ok = runner
+            .execute_leased_partition_with_checkpoints(
+                &client,
+                sample_run_partition("ckpt-part"),
+                &cancel,
+                &mut |part, _part_cancel, tracker| {
+                    let wait_hb = Arc::clone(&hb_notify);
+                    async move {
+                        tracker.record_source_batch_cursor(CheckpointCursor::KeyRangeOffset {
+                            offset: 4200,
+                        });
+                        tracker.commit_source_batch_to_sink(100);
+                        tracker.record_sink_flush(100, 8192, "part-ckpt-00000.parquet".to_owned());
+                        tokio::time::timeout(Duration::from_secs(2), wait_hb.notified())
+                            .await
+                            .expect("expected heartbeat with checkpoint");
+                        Ok((
+                            PartitionWriteManifest {
+                                partition_id: part.partition_id,
+                                rows_in: 100,
+                                rows_out: 100,
+                                bytes_written: 8192,
+                                artifact_ids: vec!["part-ckpt-00000.parquet".to_owned()],
+                            },
+                            vec![],
+                        ))
+                    }
+                },
+            )
+            .await
+            .expect("partition completed");
+        assert!(ok);
+
+        let recorded = client.checkpoints.lock().expect("lock");
+        assert!(!recorded.is_empty());
+        let first = recorded[0].as_ref().expect("non-null checkpoint JSON");
+        let parsed: PartitionCheckpoint =
+            serde_json::from_value(first.clone()).expect("valid PartitionCheckpoint JSON");
+        assert_eq!(
+            parsed.cursor,
+            CheckpointCursor::KeyRangeOffset { offset: 4200 }
+        );
+        assert_eq!(parsed.rows_processed, 100);
+        assert_eq!(parsed.bytes_processed, 8192);
+        assert_eq!(parsed.staged_artifacts, vec!["part-ckpt-00000.parquet"]);
+    }
+
+    #[tokio::test]
+    async fn execute_partition_from_checkpoint_resumes_key_range_and_ctid_without_duplicates() {
+        use arrow_array::Int64Array;
+        use arrow_schema::{DataType, Field, Schema};
+        use source_postgres::{InMemoryPostgresBackend, PostgresConfig, PostgresSource};
+        use unbak_core::{
+            CheckpointCursor, ColumnMeta, PartitionSpec, PartitionWrite, Projection, RunId,
+            Selection, TableId, TableMeta, TargetSchema, TypeMapper, WriteMode,
+        };
+        use unbak_types::{LogicalType, NativeType};
+
+        struct DummyTypeMapper;
+        impl TypeMapper for DummyTypeMapper {
+            fn kind(&self) -> &'static str {
+                "dummy"
+            }
+        }
+
+        struct CheckpointingMemorySink {
+            committed_ids: Arc<Mutex<Vec<i64>>>,
+            fail_after_batches: Arc<std::sync::atomic::AtomicUsize>,
+            mapper: DummyTypeMapper,
+        }
+
+        #[async_trait::async_trait]
+        impl Sink for CheckpointingMemorySink {
+            fn kind(&self) -> &'static str {
+                "checkpointing-memory-sink"
+            }
+
+            fn type_mapper(&self) -> &dyn TypeMapper {
+                &self.mapper
+            }
+
+            async fn prepare(
+                &self,
+                _ctx: &Ctx,
+                target: &TargetSchema,
+                mode: WriteMode,
+            ) -> unbak_core::Result<StageHandle> {
+                Ok(StageHandle {
+                    stage_id: "stage-1".to_owned(),
+                    target_table: target.table.clone(),
+                    mode,
+                })
+            }
+
+            async fn write(
+                &self,
+                ctx: &Ctx,
+                _stage: &StageHandle,
+                part: &Partition,
+                mut stream: SendableBatchStream,
+            ) -> unbak_core::Result<PartitionWrite> {
+                let fallback_reset = ctx
+                    .checkpoint_tracker()
+                    .is_some_and(|t| t.was_fallback_reset());
+                let checkpoint = ctx
+                    .checkpoint_tracker()
+                    .and_then(|t| t.initial_checkpoint());
+                if fallback_reset {
+                    self.committed_ids.lock().expect("lock").clear();
+                }
+                let mut rows_written = if fallback_reset {
+                    0
+                } else {
+                    checkpoint.as_ref().map_or(0, |cp| cp.rows_processed)
+                };
+                let mut bytes_written = if fallback_reset {
+                    0
+                } else {
+                    checkpoint.as_ref().map_or(0, |cp| cp.bytes_processed)
+                };
+                let mut artifact_ids = if fallback_reset {
+                    Vec::new()
+                } else {
+                    checkpoint
+                        .as_ref()
+                        .map_or_else(Vec::new, |cp| cp.staged_artifacts.clone())
+                };
+                let mut batch_idx = 0usize;
+                let fail_after = self
+                    .fail_after_batches
+                    .load(std::sync::atomic::Ordering::SeqCst);
+                while let Some(item) = stream.next().await {
+                    let batch = item?;
+                    if batch_idx >= fail_after {
+                        return Err(Error::transient("sink", "simulated crash mid-partition"));
+                    }
+                    let ids = batch
+                        .column(0)
+                        .as_any()
+                        .downcast_ref::<Int64Array>()
+                        .expect("id col");
+                    self.committed_ids
+                        .lock()
+                        .expect("lock")
+                        .extend((0..ids.len()).map(|i| ids.value(i)));
+                    let r = u64::try_from(batch.num_rows()).unwrap_or(0);
+                    let b = u64::try_from(batch.get_array_memory_size()).unwrap_or(0);
+                    rows_written += r;
+                    bytes_written += b;
+                    let art = format!("art-{}", artifact_ids.len());
+                    artifact_ids.push(art.clone());
+                    if let Some(tracker) = ctx.checkpoint_tracker() {
+                        tracker.record_sink_flush(r, b, art);
+                    }
+                    batch_idx += 1;
+                }
+                Ok(PartitionWrite {
+                    partition_id: part.id,
+                    rows_written,
+                    bytes_written,
+                    artifact_ids,
+                })
+            }
+
+            async fn commit(
+                &self,
+                _ctx: &Ctx,
+                _stage: StageHandle,
+                writes: Vec<PartitionWrite>,
+            ) -> unbak_core::Result<CommitInfo> {
+                Ok(CommitInfo {
+                    commit_id: "c1".to_owned(),
+                    partitions_committed: writes.len(),
+                    total_rows: writes.iter().map(|w| w.rows_written).sum(),
+                    total_bytes: writes.iter().map(|w| w.bytes_written).sum(),
+                })
+            }
+
+            async fn abort(&self, _ctx: &Ctx, _stage: StageHandle) -> unbak_core::Result<()> {
+                Ok(())
+            }
+        }
+
+        let table = TableId::new("public", "orders");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![ColumnMeta {
+                name: "id".to_owned(),
+                logical_type: LogicalType::Int64,
+                native_type: NativeType::new("bigint"),
+                nullable: false,
+                ordinal: 0,
+                is_primary_key: true,
+            }],
+            primary_key: vec!["id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: Some(6),
+            estimated_bytes: Some(48),
+        };
+        let arrow_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let full_batch = RecordBatch::try_new(
+            arrow_schema,
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3, 4, 5, 6]))],
+        )
+        .expect("batch");
+        let mut backend_inner = InMemoryPostgresBackend::new();
+        backend_inner
+            .add_table_batches(meta, &[full_batch])
+            .expect("add table");
+        let backend = Arc::new(backend_inner);
+        let pg_cfg = PostgresConfig {
+            target_batch_bytes: 16,
+            ..Default::default()
+        };
+        let source = PostgresSource::new(Arc::clone(&backend) as _).with_config(pg_cfg);
+
+        let runner = WorkerRunner::new(WorkerConfig::new("w-resume")).expect("runner");
+        let budget = Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(RunId::new("run-resume"), budget, CancellationToken::new());
+        let stage = StageHandle {
+            stage_id: "stage-1".to_owned(),
+            target_table: table.clone(),
+            mode: WriteMode::Raw,
+        };
+        let selection = Selection::new(
+            table.clone(),
+            Projection::new(vec!["id".to_owned()]).expect("proj"),
+        );
+
+        // 1. Key-range crash after 1 batch (ids 1, 2), then resume strictly above id=2.
+        let range_part = Partition::new(
+            "run-resume",
+            selection.clone(),
+            PartitionSpec::Range {
+                ordinal: 0,
+                start_offset: 1,
+                end_offset: 7,
+            },
+            Some(6),
+        );
+        let sink = CheckpointingMemorySink {
+            committed_ids: Arc::new(Mutex::new(Vec::new())),
+            fail_after_batches: Arc::new(std::sync::atomic::AtomicUsize::new(1)),
+            mapper: DummyTypeMapper,
+        };
+        let tracker1 = Arc::new(CheckpointTracker::new(None));
+        let err = runner
+            .execute_partition_from_checkpoint(
+                &ctx,
+                &source,
+                &[],
+                &sink,
+                &stage,
+                &range_part,
+                None,
+                Some(Arc::clone(&tracker1)),
+            )
+            .await
+            .expect_err("attempt 1 crashes after 1 batch");
+        assert!(err.is_retryable());
+        let cp1 = tracker1
+            .latest_checkpoint()
+            .expect("flushed checkpoint after batch 1");
+        assert_eq!(cp1.cursor, CheckpointCursor::KeyRangeOffset { offset: 2 });
+        assert_eq!(cp1.rows_processed, 2);
+
+        sink.fail_after_batches
+            .store(100, std::sync::atomic::Ordering::SeqCst);
+        let tracker2 = Arc::new(CheckpointTracker::new(Some(cp1.clone())));
+        let report = runner
+            .execute_partition_from_checkpoint(
+                &ctx,
+                &source,
+                &[],
+                &sink,
+                &stage,
+                &range_part,
+                Some(&cp1),
+                Some(Arc::clone(&tracker2)),
+            )
+            .await
+            .expect("resumed attempt succeeds");
+        assert_eq!(report.write.rows_written, 6);
+        assert_eq!(
+            *sink.committed_ids.lock().expect("lock"),
+            vec![1, 2, 3, 4, 5, 6]
+        );
+
+        // 2. Streaming CTID crash after 1 batch, then CTID invalidation falls back cleanly to row 0.
+        let stream_part = Partition::new(
+            "run-resume",
+            selection,
+            PartitionSpec::Streaming {
+                stripe: 0,
+                start_block: 0,
+                end_block: 1,
+            },
+            Some(6),
+        );
+        sink.committed_ids.lock().expect("lock").clear();
+        sink.fail_after_batches
+            .store(1, std::sync::atomic::Ordering::SeqCst);
+        let ctid_tracker1 = Arc::new(CheckpointTracker::new(None));
+        let _ = runner
+            .execute_partition_from_checkpoint(
+                &ctx,
+                &source,
+                &[],
+                &sink,
+                &stage,
+                &stream_part,
+                None,
+                Some(Arc::clone(&ctid_tracker1)),
+            )
+            .await
+            .expect_err("streaming attempt 1 crashes");
+        let ctid_cp = ctid_tracker1
+            .latest_checkpoint()
+            .expect("flushed ctid checkpoint");
+        assert!(matches!(ctid_cp.cursor, CheckpointCursor::PgCtid { .. }));
+
+        backend.invalidate_ctid(&table);
+        sink.fail_after_batches
+            .store(100, std::sync::atomic::Ordering::SeqCst);
+        let ctid_tracker2 = Arc::new(CheckpointTracker::new(Some(ctid_cp.clone())));
+        let fb_report = runner
+            .execute_partition_from_checkpoint(
+                &ctx,
+                &source,
+                &[],
+                &sink,
+                &stage,
+                &stream_part,
+                Some(&ctid_cp),
+                Some(Arc::clone(&ctid_tracker2)),
+            )
+            .await
+            .expect("fallback attempt succeeds");
+        assert!(ctid_tracker2.was_fallback_reset());
+        assert_eq!(fb_report.write.rows_written, 6);
+        assert_eq!(
+            *sink.committed_ids.lock().expect("lock"),
+            vec![1, 2, 3, 4, 5, 6]
+        );
     }
 }

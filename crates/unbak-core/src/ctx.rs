@@ -7,6 +7,7 @@ use async_trait::async_trait;
 use tokio_util::sync::CancellationToken;
 
 use crate::budget::ByteBudget;
+use crate::checkpoint::CheckpointTracker;
 use crate::error::{Error, Result};
 use crate::sensitive::SecretBytes;
 
@@ -58,6 +59,7 @@ pub struct Ctx {
     budget: Arc<ByteBudget>,
     cancel: CancellationToken,
     keys: Option<Arc<dyn KeyProvider>>,
+    checkpoint_tracker: Option<Arc<CheckpointTracker>>,
 }
 
 impl Ctx {
@@ -68,6 +70,7 @@ impl Ctx {
             budget,
             cancel,
             keys: None,
+            checkpoint_tracker: None,
         }
     }
 
@@ -76,6 +79,19 @@ impl Ctx {
     pub fn with_key_provider(mut self, keys: Arc<dyn KeyProvider>) -> Self {
         self.keys = Some(keys);
         self
+    }
+
+    /// Attach a per-partition [`CheckpointTracker`] to this context.
+    #[must_use]
+    pub fn with_checkpoint_tracker(mut self, tracker: Arc<CheckpointTracker>) -> Self {
+        self.checkpoint_tracker = Some(tracker);
+        self
+    }
+
+    /// Access the optional [`CheckpointTracker`] attached to this context.
+    #[must_use]
+    pub fn checkpoint_tracker(&self) -> Option<&Arc<CheckpointTracker>> {
+        self.checkpoint_tracker.as_ref()
     }
 
     /// Identifier of the current run.
@@ -108,7 +124,7 @@ impl Ctx {
     }
 
     /// Create a child context with a derived [`CancellationToken`] that shares the same run id,
-    /// [`ByteBudget`], and [`KeyProvider`].
+    /// [`ByteBudget`], [`KeyProvider`], and optional [`CheckpointTracker`].
     #[must_use]
     pub fn child(&self) -> Self {
         Self {
@@ -116,6 +132,7 @@ impl Ctx {
             budget: Arc::clone(&self.budget),
             cancel: self.cancel.child_token(),
             keys: self.keys.clone(),
+            checkpoint_tracker: self.checkpoint_tracker.clone(),
         }
     }
 }

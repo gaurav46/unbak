@@ -14,6 +14,7 @@ pub mod predicate;
 pub mod regex_mask;
 pub mod semi_structured;
 pub mod subset;
+pub mod template;
 
 pub use compiler::{
     CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan,
@@ -27,10 +28,11 @@ pub use model::{
     DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityBinding,
     EntityType, EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode, LookupTableMode,
     MAX_CATEGORICAL_DISTINCT_LIMIT, MAX_CATEGORICAL_PARTITIONS_LIMIT, MAX_CUSTOM_CATEGORIES,
-    MAX_LINK_GROUP_LEN, NoMatchFallback, NoiseMode, OutOfSubsetTableMode, ParseErrorFallback,
-    PathMaskRule, PolicySpec, PolicyState, RegexMaskRule, RowRule, SubsetTarget, SubsettingConfig,
-    TableMode, TablePolicy, VirtualForeignKey, validate_custom_categories, validate_link_group,
-    validate_max_categories, validate_max_partitions,
+    MAX_LINK_GROUP_LEN, NoMatchFallback, NoiseMode, NullReferenceBehavior, OutOfSubsetTableMode,
+    ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RegexMaskRule, RowRule,
+    SubsetTarget, SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey,
+    validate_custom_categories, validate_link_group, validate_max_categories,
+    validate_max_partitions,
 };
 pub use path::{
     JsonPath, JsonPathSegment, MAX_PATH_EXPRESSION_BYTES, MAX_PATH_RULES, MAX_PATH_SEGMENTS,
@@ -56,4 +58,9 @@ pub use semi_structured::{
 pub use subset::{
     CompiledPolicyPlan, ExecutionWave, ForeignKeyFilter, KeySetExport, KeySetId, SubsetTableRole,
     TableExecutionStep,
+};
+pub use template::{
+    CompiledTemplate, MAX_FILTER_ARG_BYTES, MAX_FILTER_CHAIN_DEPTH, MAX_TEMPLATE_BYTES,
+    MAX_TEMPLATE_PARTS, SUPPORTED_TEMPLATE_FILTERS, TemplateFilter, TemplateParseError,
+    TemplatePlaceholder, TemplateSegment,
 };

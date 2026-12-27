@@ -96,6 +96,8 @@ export function formatColumnActionLabel(action: ColumnAction): string {
       return 'Categorical';
     case 'custom_categorical':
       return 'Custom categorical';
+    case 'template':
+      return 'Template';
     default: {
       const _exhaustive: never = action;
       return _exhaustive;
@@ -997,6 +999,17 @@ export function sanitizeTransformParamsForAction(
       }
       copyConsistentParams(clean, params, { requireConsistentFlag: true });
       break;
+    case 'template':
+      if (params.template !== undefined && params.template !== null) {
+        clean.template = params.template;
+      }
+      if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+        clean.preserve_nulls = params.preserve_nulls;
+      }
+      if (params.on_null_reference !== undefined && params.on_null_reference !== null) {
+        clean.on_null_reference = params.on_null_reference;
+      }
+      break;
     case 'keep':
     case 'drop':
     case 'null':
@@ -1199,6 +1212,13 @@ export function seedTransformParamsForAction(
       ...(sanitized?.consistent_with ? { consistent_with: sanitized.consistent_with } : {}),
     };
   }
+  if (action === 'template' && (!sanitized?.template || sanitized.template.length === 0)) {
+    return {
+      template: 'REDACTED',
+      preserve_nulls: sanitized?.preserve_nulls ?? true,
+      on_null_reference: sanitized?.on_null_reference ?? 'empty',
+    };
+  }
   return sanitized;
 }
 
@@ -1393,6 +1413,18 @@ export function summarizeColumnParams(
       }
       return parts.join(' · ');
     }
+    case 'template': {
+      const tpl = params?.template ?? '';
+      const snippet = tpl.length > 36 ? `${tpl.slice(0, 35)}…` : tpl || 'Template';
+      const parts: string[] = [snippet];
+      if (params?.on_null_reference === 'propagate_null') {
+        parts.push('propagate null');
+      }
+      if (params?.preserve_nulls === false) {
+        parts.push('overwrite nulls');
+      }
+      return parts.join(' · ');
+    }
     case 'keep':
     case 'drop':
     case 'null':
@@ -1526,6 +1558,12 @@ export function formatTransformParamsForDiff(params: TransformParams | null | un
   }
   if (params.max_partitions !== undefined && params.max_partitions !== null) {
     parts.push(`max_partitions=${params.max_partitions}`);
+  }
+  if (params.template !== undefined && params.template !== null) {
+    parts.push(`template=${JSON.stringify(params.template)}`);
+  }
+  if (params.on_null_reference !== undefined && params.on_null_reference !== null) {
+    parts.push(`on_null_reference=${params.on_null_reference}`);
   }
   return parts;
 }
