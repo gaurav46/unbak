@@ -230,6 +230,76 @@ describe('SubsetCascadeGraph keyboard focus and scroll accessibility', () => {
     expect(screen.getByTestId('subset-graph-node-dbo.Encounters')).not.toHaveFocus();
   });
 
+  it('renders incoming and outgoing FK empty states, virtual badges, and column subtitles in Table Inspector', async () => {
+    const user = userEvent.setup();
+    render(<GraphHarness initialSelectedTable="dbo.Patients" />);
+
+    const inspector = screen.getByTestId('subset-table-inspector');
+    const getFkSection = (heading: 'Incoming FKs' | 'Outgoing FKs') => {
+      const headingEl = within(inspector).getByRole('heading', { name: heading });
+      return headingEl.parentElement!.parentElement!;
+    };
+
+    // dbo.Patients: empty incoming, physical outgoing.
+    const patientsIncoming = getFkSection('Incoming FKs');
+    const patientsOutgoing = getFkSection('Outgoing FKs');
+    expect(patientsIncoming).toHaveClass('border-b', 'border-slate-200');
+    expect(patientsOutgoing).not.toHaveClass('border-b');
+    expect(within(patientsIncoming).getByText('0')).toBeInTheDocument();
+    expect(
+      within(patientsIncoming).getByText('No incoming foreign-key edges.'),
+    ).toBeInTheDocument();
+    expect(within(patientsOutgoing).getByText('1')).toBeInTheDocument();
+
+    const patientsOutgoingBtn = within(patientsOutgoing).getByRole('button', {
+      name: /dbo\.Encounters/i,
+    });
+    expect(patientsOutgoingBtn).toHaveClass('border-slate-200', 'bg-white');
+    expect(patientsOutgoingBtn.querySelector('svg')).toHaveClass('text-sky-700');
+    expect(within(patientsOutgoingBtn).queryByText('Virtual')).not.toBeInTheDocument();
+    expect(within(patientsOutgoingBtn).getByText('patient_id → id')).toBeInTheDocument();
+
+    // Navigate to dbo.Encounters: physical incoming, virtual outgoing.
+    await user.click(patientsOutgoingBtn);
+    const encountersIncoming = getFkSection('Incoming FKs');
+    const encountersOutgoing = getFkSection('Outgoing FKs');
+
+    const encountersIncomingBtn = within(encountersIncoming).getByRole('button', {
+      name: /dbo\.Patients/i,
+    });
+    expect(encountersIncomingBtn).toHaveClass('border-slate-200', 'bg-white');
+    expect(encountersIncomingBtn.querySelector('svg')).toHaveClass('text-indigo-700');
+    expect(within(encountersIncomingBtn).queryByText('Virtual')).not.toBeInTheDocument();
+    expect(within(encountersIncomingBtn).getByText('patient_id → id')).toBeInTheDocument();
+
+    const encountersOutgoingBtn = within(encountersOutgoing).getByRole('button', {
+      name: /dbo\.Payments/i,
+    });
+    expect(encountersOutgoingBtn).toHaveClass('border-violet-200');
+    expect(encountersOutgoingBtn.querySelector('svg')).toHaveClass('text-violet-700');
+    expect(within(encountersOutgoingBtn).getByText('Virtual')).toBeInTheDocument();
+    expect(within(encountersOutgoingBtn).getByText('encounter_id → id')).toBeInTheDocument();
+
+    // Navigate to dbo.Payments: virtual incoming, empty outgoing.
+    await user.click(encountersOutgoingBtn);
+    const paymentsIncoming = getFkSection('Incoming FKs');
+    const paymentsOutgoing = getFkSection('Outgoing FKs');
+
+    expect(within(paymentsIncoming).getByText('1')).toBeInTheDocument();
+    const paymentsIncomingBtn = within(paymentsIncoming).getByRole('button', {
+      name: /dbo\.Encounters/i,
+    });
+    expect(paymentsIncomingBtn).toHaveClass('border-violet-200');
+    expect(paymentsIncomingBtn.querySelector('svg')).toHaveClass('text-violet-700');
+    expect(within(paymentsIncomingBtn).getByText('Virtual')).toBeInTheDocument();
+    expect(within(paymentsIncomingBtn).getByText('encounter_id → id')).toBeInTheDocument();
+
+    expect(within(paymentsOutgoing).getByText('0')).toBeInTheDocument();
+    expect(
+      within(paymentsOutgoing).getByText('No outgoing foreign-key edges.'),
+    ).toBeInTheDocument();
+  });
+
   it('falls back to the canvas ScrollableRegion when the selected node unmounts on close, and to #main-content when the canvas unmounts', async () => {
     const user = userEvent.setup();
     const previewWithoutEncounters: SubsetGraphPreview = {

@@ -243,6 +243,87 @@ const DagNodeCard = memo(function DagNodeCard({
   );
 });
 
+interface ForeignKeyEdgeListSectionProps {
+  direction: 'incoming' | 'outgoing';
+  edges: readonly SubsetPreviewEdge[];
+  onSelectTable: (tableId: string) => void;
+}
+
+function ForeignKeyEdgeListSection({
+  direction,
+  edges,
+  onSelectTable,
+}: ForeignKeyEdgeListSectionProps) {
+  const isIncoming = direction === 'incoming';
+  const heading = isIncoming ? 'Incoming FKs' : 'Outgoing FKs';
+  const emptyText = isIncoming
+    ? 'No incoming foreign-key edges.'
+    : 'No outgoing foreign-key edges.';
+  const keyPrefix = isIncoming ? 'in' : 'out';
+
+  return (
+    <div className={isIncoming ? 'p-4 border-b border-slate-200 space-y-2' : 'p-4 space-y-2'}>
+      <div className="flex items-center justify-between">
+        <h6 className="text-xs font-semibold text-slate-700">{heading}</h6>
+        <span className="font-mono text-xs text-slate-600">{edges.length}</span>
+      </div>
+      {edges.length === 0 ? (
+        <p className="text-xs text-slate-600">{emptyText}</p>
+      ) : (
+        <ul className="space-y-1.5">
+          {edges.map((edge, idx) => {
+            const isVirtual = edge.origin === 'virtual';
+            const linkedTable = isIncoming ? edge.fromTable : edge.toTable;
+            return (
+              <li key={`${keyPrefix}:${edge.origin}:${linkedTable}:${edge.constraintName}:${idx}`}>
+                <button
+                  type="button"
+                  onClick={() => onSelectTable(linkedTable)}
+                  className={`w-full rounded-lg border p-2 text-left transition-colors ${
+                    isVirtual
+                      ? 'border-violet-200 bg-violet-50/70 hover:bg-violet-100/70'
+                      : 'border-slate-200 bg-white hover:bg-slate-50'
+                  }`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-slate-900 truncate">
+                      {isVirtual ? (
+                        <LinkHorizontal
+                          className="h-3.5 w-3.5 shrink-0 text-violet-700"
+                          aria-hidden="true"
+                        />
+                      ) : isIncoming ? (
+                        <ArrowDownRight
+                          className="h-3.5 w-3.5 shrink-0 text-indigo-700"
+                          aria-hidden="true"
+                        />
+                      ) : (
+                        <ArrowUpRight
+                          className="h-3.5 w-3.5 shrink-0 text-sky-700"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className="truncate">{linkedTable}</span>
+                    </span>
+                    {isVirtual && (
+                      <span className="shrink-0 rounded-full border border-violet-200 bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold text-violet-800">
+                        Virtual
+                      </span>
+                    )}
+                  </div>
+                  <div className="mt-0.5 pl-5 font-mono text-[11px] text-slate-600 truncate">
+                    {formatEdgeColumns(edge)}
+                  </div>
+                </button>
+              </li>
+            );
+          })}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export function SubsetCascadeGraph({
   preview,
   dagLayout: dagLayoutProp,
@@ -1193,123 +1274,17 @@ export function SubsetCascadeGraph({
                 )}
               </div>
 
-              {/* Incoming FKs */}
-              <div className="p-4 border-b border-slate-200 space-y-2">
-                <div className="flex items-center justify-between">
-                  <h6 className="text-xs font-semibold text-slate-700">Incoming FKs</h6>
-                  <span className="font-mono text-xs text-slate-600">
-                    {selectedIncoming.length}
-                  </span>
-                </div>
-                {selectedIncoming.length === 0 ? (
-                  <p className="text-xs text-slate-600">No incoming foreign-key edges.</p>
-                ) : (
-                  <ul className="space-y-1.5">
-                    {selectedIncoming.map((edge, idx) => {
-                      const isVirtual = edge.origin === 'virtual';
-                      return (
-                        <li
-                          key={`in:${edge.origin}:${edge.fromTable}:${edge.constraintName}:${idx}`}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => handleSelectLinkedTable(edge.fromTable)}
-                            className={`w-full rounded-lg border p-2 text-left transition-colors ${
-                              isVirtual
-                                ? 'border-violet-200 bg-violet-50/70 hover:bg-violet-100/70'
-                                : 'border-slate-200 bg-white hover:bg-slate-50'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-slate-900 truncate">
-                                {isVirtual ? (
-                                  <LinkHorizontal
-                                    className="h-3.5 w-3.5 shrink-0 text-violet-700"
-                                    aria-hidden="true"
-                                  />
-                                ) : (
-                                  <ArrowDownRight
-                                    className="h-3.5 w-3.5 shrink-0 text-indigo-700"
-                                    aria-hidden="true"
-                                  />
-                                )}
-                                <span className="truncate">{edge.fromTable}</span>
-                              </span>
-                              {isVirtual && (
-                                <span className="shrink-0 rounded-full border border-violet-200 bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold text-violet-800">
-                                  Virtual
-                                </span>
-                              )}
-                            </div>
-                            <div className="mt-0.5 pl-5 font-mono text-[11px] text-slate-600 truncate">
-                              {formatEdgeColumns(edge)}
-                            </div>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-              </div>
+              <ForeignKeyEdgeListSection
+                direction="incoming"
+                edges={selectedIncoming}
+                onSelectTable={handleSelectLinkedTable}
+              />
 
-              {/* Outgoing FKs */}
-              <div className="p-4 space-y-2">
-                <div className="flex items-center justify-between">
-                  <h6 className="text-xs font-semibold text-slate-700">Outgoing FKs</h6>
-                  <span className="font-mono text-xs text-slate-600">
-                    {selectedOutgoing.length}
-                  </span>
-                </div>
-                {selectedOutgoing.length === 0 ? (
-                  <p className="text-xs text-slate-600">No outgoing foreign-key edges.</p>
-                ) : (
-                  <ul className="space-y-1.5">
-                    {selectedOutgoing.map((edge, idx) => {
-                      const isVirtual = edge.origin === 'virtual';
-                      return (
-                        <li
-                          key={`out:${edge.origin}:${edge.toTable}:${edge.constraintName}:${idx}`}
-                        >
-                          <button
-                            type="button"
-                            onClick={() => handleSelectLinkedTable(edge.toTable)}
-                            className={`w-full rounded-lg border p-2 text-left transition-colors ${
-                              isVirtual
-                                ? 'border-violet-200 bg-violet-50/70 hover:bg-violet-100/70'
-                                : 'border-slate-200 bg-white hover:bg-slate-50'
-                            }`}
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="inline-flex items-center gap-1.5 font-mono text-[11px] font-medium text-slate-900 truncate">
-                                {isVirtual ? (
-                                  <LinkHorizontal
-                                    className="h-3.5 w-3.5 shrink-0 text-violet-700"
-                                    aria-hidden="true"
-                                  />
-                                ) : (
-                                  <ArrowUpRight
-                                    className="h-3.5 w-3.5 shrink-0 text-sky-700"
-                                    aria-hidden="true"
-                                  />
-                                )}
-                                <span className="truncate">{edge.toTable}</span>
-                              </span>
-                              {isVirtual && (
-                                <span className="shrink-0 rounded-full border border-violet-200 bg-violet-100 px-1.5 py-0.5 text-[10px] font-semibold text-violet-800">
-                                  Virtual
-                                </span>
-                              )}
-                            </div>
-                            <div className="mt-0.5 pl-5 font-mono text-[11px] text-slate-600 truncate">
-                              {formatEdgeColumns(edge)}
-                            </div>
-                          </button>
-                        </li>
-                      );
-                    })}
-                  </ul>
-                )}
-              </div>
+              <ForeignKeyEdgeListSection
+                direction="outgoing"
+                edges={selectedOutgoing}
+                onSelectTable={handleSelectLinkedTable}
+              />
             </>
           ) : (
             <div className="p-4 space-y-3">
