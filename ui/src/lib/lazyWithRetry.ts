@@ -31,7 +31,7 @@ let lazyImportInterceptor: LazyImportInterceptor | null = null;
 export interface ResettableLazyHandle {
   /** Unconditionally replace the cached `React.lazy` wrapper with a fresh instance. */
   reset: () => void;
-  /** Replace the cached wrapper only if it previously failed or is still mid-retry. */
+  /** Replace the cached wrapper only if it previously failed. */
   resetIfFailed: () => void;
 }
 
@@ -157,7 +157,7 @@ export function lazyWithRetry<T extends AnyLazyComponent>(
   };
 
   Wrapped.resetIfFailed = () => {
-    if (status === 'failed' || status === 'loading') {
+    if (status === 'failed') {
       Wrapped.reset();
     }
   };

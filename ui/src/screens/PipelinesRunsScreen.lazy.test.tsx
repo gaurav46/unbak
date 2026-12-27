@@ -100,7 +100,9 @@ describe('PipelinesRunsScreen lazy-loaded panels, modals, and editors', () => {
     const importBtn = screen.getByRole('button', { name: /import json/i });
     await user.click(importBtn);
 
-    const dialog = await screen.findByRole('dialog');
+    const dialog = await screen.findByRole('dialog', {
+      name: 'Unable to open Import Pipeline JSON',
+    });
     expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
     const alert = within(dialog).getByRole('alert');
     expect(alert).toHaveTextContent('Unable to open Import Pipeline JSON');
@@ -119,12 +121,52 @@ describe('PipelinesRunsScreen lazy-loaded panels, modals, and editors', () => {
 
     // Re-opening still fails while offline, then recovers on Try again once connectivity returns.
     await user.click(importBtn);
-    const retryDialog = await screen.findByRole('dialog');
+    const retryDialog = await screen.findByRole('dialog', {
+      name: 'Unable to open Import Pipeline JSON',
+    });
     shouldFail = false;
     await user.click(within(retryDialog).getByRole('button', { name: 'Try again' }));
 
     expect(await screen.findByTestId('import-pipeline-modal')).toBeInTheDocument();
     expect(screen.getByRole('heading', { name: 'Import Pipeline JSON' })).toBeInTheDocument();
+  });
+
+  it('shows an accessible, Escape-dismissible loading dialog while ImportPipelineModal is loading and restores focus', async () => {
+    const user = userEvent.setup();
+
+    let resolveImport: (() => void) | null = null;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'import-pipeline-modal') {
+        return new Promise((resolve, reject) => {
+          resolveImport = () => {
+            void importer().then(resolve, reject);
+          };
+        });
+      }
+      return importer();
+    });
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    const importBtn = screen.getByRole('button', { name: /import json/i });
+    await user.click(importBtn);
+
+    const loadingDialog = await screen.findByRole('dialog', { name: 'Import Pipeline JSON' });
+    expect(within(loadingDialog).getByRole('status')).toHaveTextContent(
+      'Loading Import Pipeline JSON…',
+    );
+    expect(within(loadingDialog).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+
+    // Pressing Escape dismisses the loading dialog and restores focus to the trigger button.
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(importBtn).toHaveFocus();
+
+    // Once the chunk resolves, reopening shows the real modal immediately.
+    resolveImport!();
+    await user.click(importBtn);
+    expect(await screen.findByTestId('import-pipeline-modal')).toBeInTheDocument();
   });
 
   it('recovers from a simulated PipelineSyncStatusPanel chunk load failure via inline ErrorBoundary', async () => {
@@ -164,6 +206,47 @@ describe('PipelinesRunsScreen lazy-loaded panels, modals, and editors', () => {
     await user.click(within(alert).getByRole('button', { name: 'Try again' }));
 
     expect(await screen.findByText(/table freshness/i)).toBeInTheDocument();
+  });
+
+  it('keeps retrying a shared PipelineSyncStatusPanel loader when one expanded row collapses mid-load', async () => {
+    const user = userEvent.setup();
+
+    let attempts = 0;
+    let rejectFirstAttempt: ((err: Error) => void) | null = null;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'pipeline-sync-status-panel') {
+        attempts += 1;
+        if (attempts === 1) {
+          return new Promise((_resolve, reject) => {
+            rejectFirstAttempt = reject;
+          });
+        }
+      }
+      return importer();
+    });
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    const statusButtons = screen.getAllByRole('button', { name: /status & history/i });
+    expect(statusButtons.length).toBeGreaterThanOrEqual(2);
+
+    // Mount two LazyInlineSection instances sharing PipelineSyncStatusPanel while load is in flight.
+    await user.click(statusButtons[0]!);
+    await user.click(statusButtons[1]!);
+    expect(attempts).toBe(1);
+
+    // Collapsing the first row runs LazyInlineSection's unmount cleanup mid-flight.
+    await user.click(statusButtons[0]!);
+
+    // Rejecting attempt 1 should still automatically retry for the remaining expanded row.
+    rejectFirstAttempt!(
+      new TypeError('Failed to fetch dynamically imported module: PipelineSyncStatusPanel.js'),
+    );
+
+    expect(await screen.findByText(/table freshness/i)).toBeInTheDocument();
+    expect(attempts).toBe(2);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
   });
 
   it('recovers from a simulated RunTimelinePanel chunk load failure via inline ErrorBoundary', async () => {
