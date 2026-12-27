@@ -463,8 +463,7 @@ pub fn compute_policy_privacy_summary(
         let active_table =
             table_rules.get(&(table.schema_name.as_str(), table.table_name.as_str()));
         let included = active_table.is_some();
-        let emits_source_rows =
-            active_table.is_some_and(|(mode, _)| matches!(mode, TableMode::DeIdentify));
+        let emits_source_rows = active_table.is_some_and(|(mode, _)| mode.emits_source_rows());
 
         let mut tbl_total: u32 = 0;
         let mut tbl_at_risk: u32 = 0;
