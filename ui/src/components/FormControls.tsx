@@ -426,7 +426,7 @@ export function CheckboxGroup({
   );
 
   return (
-    <CheckboxGroupContext.Provider value={contextValue}>
+    <CheckboxGroupContext value={contextValue}>
       <fieldset
         {...props}
         disabled={disabled}
@@ -439,7 +439,7 @@ export function CheckboxGroup({
         {children}
         {errorPlacement === 'bottom' && errorNode}
       </fieldset>
-    </CheckboxGroupContext.Provider>
+    </CheckboxGroupContext>
   );
 }
 
