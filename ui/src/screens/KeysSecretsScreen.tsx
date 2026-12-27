@@ -354,6 +354,8 @@ export function KeysSecretsScreen({
   const rotateKekInputRef = useRef<HTMLInputElement | null>(null);
   const deleteCancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const deleteRestoreTriggerFocusRef = useRef(true);
+  const deletingRef = useRef(false);
+  const rotatingRef = useRef(false);
   const { copiedValue: copiedSecretId, copy: copySecretValue } = useCopyFeedback();
 
   const handleCopySecretId = useCallback(
@@ -384,8 +386,9 @@ export function KeysSecretsScreen({
   };
 
   const handleDeleteConfirm = () => {
-    if (!deletingSecret) return;
+    if (!deletingSecret || deleteKey.isPending || deletingRef.current) return;
     const targetSecret = deletingSecret;
+    deletingRef.current = true;
     setDeleteError(null);
     deleteKey.mutate(targetSecret.id, {
       onSuccess: () => {
@@ -399,6 +402,9 @@ export function KeysSecretsScreen({
         keysHeadingRef.current?.focus();
       },
       onError: (err) => setDeleteError(errorMessage(err)),
+      onSettled: () => {
+        deletingRef.current = false;
+      },
     });
   };
 
@@ -417,7 +423,7 @@ export function KeysSecretsScreen({
 
   const handleRotateSubmit = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!rotatingSecret) return;
+    if (!rotatingSecret || rotateKey.isPending || rotatingRef.current) return;
     const trimmedTargetKekId = displayedRotateKekId.trim();
     const nextFieldErrors: { kekId?: string; reason?: string } = {};
     if (!trimmedTargetKekId) {
@@ -432,6 +438,7 @@ export function KeysSecretsScreen({
       focusFieldById(nextFieldErrors.kekId ? 'rotate-kek-id' : 'rotate-reason');
       return;
     }
+    rotatingRef.current = true;
     setRotateFieldErrors({});
     setRotateError(null);
     rotateKey.mutate(
@@ -451,6 +458,9 @@ export function KeysSecretsScreen({
           setActiveModal(null);
         },
         onError: (err) => setRotateError(errorMessage(err)),
+        onSettled: () => {
+          rotatingRef.current = false;
+        },
       },
     );
   };

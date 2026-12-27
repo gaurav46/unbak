@@ -1462,4 +1462,143 @@ describe('KeysSecretsScreen', () => {
       expect(kekInput).toHaveValue('kek-2026-q2');
     });
   });
+
+  describe('pending mutation guards for delete and rotate', () => {
+    const UNREFERENCED_SECRET: SecretRef = {
+      id: '00000000-0000-4000-8014-000000000801',
+      name: 'guard-test-secret',
+      purpose: 'tokenization',
+      kek_id: 'kek-primary-2026',
+      algorithm: 'AES-256-GCM',
+      version: 1,
+      created_by: 'u-admin',
+      created_at: '2026-01-10T00:00:00Z',
+      rotated_at: null,
+      used_by: [],
+    };
+
+    it('ignores rapid duplicate Delete Secret clicks while DELETE /keys/:id is pending and allows retry after error', async () => {
+      const user = userEvent.setup();
+      let deleteRequests = 0;
+      let resolveFirstDelete!: () => void;
+      const firstDeleteGate = new Promise<void>((resolve) => {
+        resolveFirstDelete = resolve;
+      });
+
+      server.use(
+        http.get(`${API_BASE}/keys`, () => HttpResponse.json([UNREFERENCED_SECRET])),
+        http.delete(`${API_BASE}/keys/:id`, async () => {
+          deleteRequests += 1;
+          if (deleteRequests === 1) {
+            await firstDeleteGate;
+            return HttpResponse.json(
+              { error: { code: 'internal_error', message: 'Delete failed transiently' } },
+              { status: 500 },
+            );
+          }
+          return new HttpResponse(null, { status: 204 });
+        }),
+      );
+
+      renderAppAs('casey.admin', 'keys');
+      expect(await screen.findByText('guard-test-secret')).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: /delete secret guard-test-secret/i }));
+      const dialog = await screen.findByRole('dialog');
+      const deleteBtn = within(dialog).getByRole('button', { name: /delete secret/i });
+
+      // Synchronous duplicate clicks before React re-renders.
+      fireEvent.click(deleteBtn);
+      fireEvent.click(deleteBtn);
+      await waitFor(() => {
+        expect(deleteRequests).toBe(1);
+      });
+
+      // Clicking while pending must remain blocked.
+      await user.click(within(dialog).getByRole('button', { name: /deleting/i }));
+      expect(deleteRequests).toBe(1);
+
+      // Fail first attempt -> error shown and lock released for retry.
+      resolveFirstDelete();
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+        /delete failed transiently/i,
+      );
+
+      await user.click(within(dialog).getByRole('button', { name: /delete secret/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(deleteRequests).toBe(2);
+    });
+
+    it('ignores rapid duplicate Rotate Key submits while POST /keys/:id/rotate is pending and allows retry after validation or API error', async () => {
+      const user = userEvent.setup();
+      let rotateRequests = 0;
+      let resolveFirstRotate!: () => void;
+      const firstRotateGate = new Promise<void>((resolve) => {
+        resolveFirstRotate = resolve;
+      });
+
+      server.use(
+        http.get(`${API_BASE}/keys`, () => HttpResponse.json([UNREFERENCED_SECRET])),
+        http.get(`${API_BASE}/keys/metadata`, () =>
+          HttpResponse.json({ active_kek_id: 'kek-2026-q4' }),
+        ),
+        http.post(`${API_BASE}/keys/:id/rotate`, async () => {
+          rotateRequests += 1;
+          if (rotateRequests === 1) {
+            await firstRotateGate;
+            return HttpResponse.json(
+              { error: { code: 'internal_error', message: 'Rotate failed transiently' } },
+              { status: 500 },
+            );
+          }
+          return HttpResponse.json({
+            ...UNREFERENCED_SECRET,
+            kek_id: 'kek-2026-q4',
+            version: 2,
+            rotated_at: new Date().toISOString(),
+          });
+        }),
+      );
+
+      renderAppAs('casey.admin', 'keys');
+      expect(await screen.findByText('guard-test-secret')).toBeInTheDocument();
+
+      await user.click(screen.getByRole('button', { name: /rotate key guard-test-secret/i }));
+      const dialog = await screen.findByRole('dialog');
+      const form = within(dialog).getByRole('form', { name: /confirm key rotation/i });
+
+      // 1. Validation failure (missing reason) must not lock resubmission.
+      await user.click(within(dialog).getByRole('button', { name: /confirm rotation/i }));
+      expect(within(dialog).getByText(/rotation reason is required/i)).toBeInTheDocument();
+      expect(rotateRequests).toBe(0);
+
+      await user.click(within(dialog).getByLabelText(/rotation reason/i));
+      await user.paste('Quarterly KEK rotation');
+
+      // 2. Synchronous duplicate submits before React re-renders.
+      fireEvent.submit(form);
+      fireEvent.submit(form);
+      await waitFor(() => {
+        expect(rotateRequests).toBe(1);
+      });
+
+      // Clicking while pending must remain blocked.
+      await user.click(within(dialog).getByRole('button', { name: /rotating/i }));
+      expect(rotateRequests).toBe(1);
+
+      // 3. Fail first attempt -> error shown and lock released for retry.
+      resolveFirstRotate();
+      expect(await within(dialog).findByRole('alert')).toHaveTextContent(
+        /rotate failed transiently/i,
+      );
+
+      await user.click(within(dialog).getByRole('button', { name: /confirm rotation/i }));
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(rotateRequests).toBe(2);
+    });
+  });
 });
