@@ -1275,7 +1275,11 @@ export function PolicyColumnGrid({
                                           `Overrode inherited FK rule for ${ariaLabelName}.`,
                                         );
                                       }
-                                      onOverrideFkInheritance(tKey, name, fkInheritance);
+                                      if (col.action === 'keep') {
+                                        onPatchColumn(tKey, name, { fk_override: true });
+                                      } else {
+                                        onOverrideFkInheritance(tKey, name, fkInheritance);
+                                      }
                                     }}
                                     className="rounded-md border border-amber-300 bg-amber-50 px-1.5 py-1 text-[11px] font-medium text-amber-900 hover:bg-amber-100 transition-colors"
                                   >
