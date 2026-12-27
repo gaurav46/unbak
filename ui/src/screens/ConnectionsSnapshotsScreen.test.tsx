@@ -2014,6 +2014,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     await waitFor(() => {
       expect(noNewHeading).toHaveFocus();
     });
+    expect(noNewHeading).toHaveClass('focus-ring-visible', 'rounded-sm');
     expect(within(noNewCard).getByRole('status')).toHaveTextContent(
       'Showing all 2 snapshots for no-new-rows-source.',
     );

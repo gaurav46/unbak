@@ -2070,7 +2070,11 @@ function ConnectionSnapshots({
       <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <Database className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
-          <h3 ref={setHeadingRef} tabIndex={-1} className="text-sm font-semibold text-slate-900">
+          <h3
+            ref={setHeadingRef}
+            tabIndex={-1}
+            className="text-sm font-semibold text-slate-900 focus-ring-visible rounded-sm"
+          >
             {connection.name}
           </h3>
           {connection.is_sample && <SampleBadge />}
