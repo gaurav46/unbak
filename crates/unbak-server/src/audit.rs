@@ -79,6 +79,24 @@ pub fn sanitize_audit_error_message(raw: Option<&str>) -> Option<String> {
     }
 }
 
+#[derive(Clone, Copy)]
+enum EntryHashVersion<'a> {
+    V1,
+    V2 {
+        status: AuditStatus,
+        error_message: Option<&'a str>,
+    },
+}
+
+impl EntryHashVersion<'_> {
+    const fn domain(self) -> &'static [u8] {
+        match self {
+            Self::V1 => AUDIT_DOMAIN_V1,
+            Self::V2 { .. } => AUDIT_DOMAIN_V2,
+        }
+    }
+}
+
 /// Compute the legacy `v1` deterministic canonical SHA-256 hex digest for historical audit entries
 /// written prior to first-class `status` and `error_message` columns.
 #[expect(clippy::too_many_arguments)]
@@ -95,7 +113,8 @@ pub fn compute_entry_hash_v1(
     prev_hash: &str,
 ) -> Result<String> {
     let mut meta_buf = Vec::new();
-    compute_entry_hash_v1_with_buf(
+    compute_entry_hash_with_buf(
+        EntryHashVersion::V1,
         seq,
         id,
         occurred_at,
@@ -108,49 +127,6 @@ pub fn compute_entry_hash_v1(
         prev_hash,
         &mut meta_buf,
     )
-}
-
-#[expect(clippy::too_many_arguments)]
-fn compute_entry_hash_v1_with_buf(
-    seq: u64,
-    id: Uuid,
-    occurred_at: Timestamp,
-    actor_id: Option<Uuid>,
-    actor_role: &str,
-    action: &str,
-    resource_kind: &str,
-    resource_id: &str,
-    metadata: &serde_json::Value,
-    prev_hash: &str,
-    meta_buf: &mut Vec<u8>,
-) -> Result<String> {
-    let mut hasher = Sha256::new();
-    hasher.update(AUDIT_DOMAIN_V1);
-    hasher.update(seq.to_be_bytes());
-    hasher.update(id.as_bytes());
-    hasher.update(occurred_at.as_nanosecond().to_be_bytes());
-
-    match actor_id {
-        Some(uid) => {
-            hasher.update([1u8]);
-            hasher.update(uid.as_bytes());
-        }
-        None => hasher.update([0u8]),
-    }
-
-    hash_str(&mut hasher, actor_role);
-    hash_str(&mut hasher, action);
-    hash_str(&mut hasher, resource_kind);
-    hash_str(&mut hasher, resource_id);
-
-    meta_buf.clear();
-    write_canonical_json(meta_buf, metadata)?;
-    let meta_len = u32::try_from(meta_buf.len()).unwrap_or(u32::MAX);
-    hasher.update(meta_len.to_be_bytes());
-    hasher.update(meta_buf.as_slice());
-
-    hash_str(&mut hasher, prev_hash);
-    Ok(hex::encode(hasher.finalize()))
 }
 
 /// Compute the deterministic canonical SHA-256 hex digest (`v2`) for an audit entry,
@@ -172,14 +148,16 @@ pub fn compute_entry_hash(
 ) -> Result<String> {
     let mut meta_buf = Vec::new();
     compute_entry_hash_with_buf(
+        EntryHashVersion::V2 {
+            status,
+            error_message,
+        },
         seq,
         id,
         occurred_at,
         actor_id,
         actor_role,
         action,
-        status,
-        error_message,
         resource_kind,
         resource_id,
         metadata,
@@ -190,14 +168,13 @@ pub fn compute_entry_hash(
 
 #[expect(clippy::too_many_arguments)]
 fn compute_entry_hash_with_buf(
+    version: EntryHashVersion<'_>,
     seq: u64,
     id: Uuid,
     occurred_at: Timestamp,
     actor_id: Option<Uuid>,
     actor_role: &str,
     action: &str,
-    status: AuditStatus,
-    error_message: Option<&str>,
     resource_kind: &str,
     resource_id: &str,
     metadata: &serde_json::Value,
@@ -205,7 +182,7 @@ fn compute_entry_hash_with_buf(
     meta_buf: &mut Vec<u8>,
 ) -> Result<String> {
     let mut hasher = Sha256::new();
-    hasher.update(AUDIT_DOMAIN_V2);
+    hasher.update(version.domain());
     hasher.update(seq.to_be_bytes());
     hasher.update(id.as_bytes());
     hasher.update(occurred_at.as_nanosecond().to_be_bytes());
@@ -220,13 +197,19 @@ fn compute_entry_hash_with_buf(
 
     hash_str(&mut hasher, actor_role);
     hash_str(&mut hasher, action);
-    hash_str(&mut hasher, status.as_str());
-    match error_message {
-        Some(msg) => {
-            hasher.update([1u8]);
-            hash_str(&mut hasher, msg);
+    if let EntryHashVersion::V2 {
+        status,
+        error_message,
+    } = version
+    {
+        hash_str(&mut hasher, status.as_str());
+        match error_message {
+            Some(msg) => {
+                hasher.update([1u8]);
+                hash_str(&mut hasher, msg);
+            }
+            None => hasher.update([0u8]),
         }
-        None => hasher.update([0u8]),
     }
     hash_str(&mut hasher, resource_kind);
     hash_str(&mut hasher, resource_id);
@@ -444,14 +427,16 @@ fn verify_chain_from_entries<E: Borrow<AuditEntry>>(
         }
 
         let recomputed_v2 = compute_entry_hash_with_buf(
+            EntryHashVersion::V2 {
+                status: entry.status,
+                error_message: entry.error_message.as_deref(),
+            },
             entry.seq,
             entry.id,
             entry.occurred_at,
             entry.actor_id,
             &entry.actor_role,
             &entry.action,
-            entry.status,
-            entry.error_message.as_deref(),
             &entry.resource_kind,
             &entry.resource_id,
             &entry.metadata,
@@ -463,7 +448,8 @@ fn verify_chain_from_entries<E: Borrow<AuditEntry>>(
             true
         } else if entry.status == AuditStatus::Succeeded && entry.error_message.is_none() {
             // Fall back to legacy `unbak:audit:v1` only for pre-migration default entries.
-            let recomputed_v1 = compute_entry_hash_v1_with_buf(
+            let recomputed_v1 = compute_entry_hash_with_buf(
+                EntryHashVersion::V1,
                 entry.seq,
                 entry.id,
                 entry.occurred_at,
