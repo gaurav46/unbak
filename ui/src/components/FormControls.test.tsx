@@ -104,8 +104,44 @@ describe('FormControls', () => {
     expect(box).toHaveAttribute('type', 'checkbox');
     expect(box).toHaveClass('border', 'border-outline', 'accent-primary');
     expect(box).not.toHaveClass('appearance-none');
+    expect(box).not.toHaveAttribute('aria-invalid');
     fireEvent.click(box);
     expect(onChange).toHaveBeenCalledTimes(1);
+  });
+
+  it('supports invalid on Checkbox without leaking the DOM prop or breaking CheckboxGroup propagation', () => {
+    const { rerender } = render(
+      <Checkbox aria-label="Blocked row" invalid aria-describedby="row-error" />,
+    );
+    const box = screen.getByRole('checkbox', { name: 'Blocked row' });
+    expect(box).toHaveAttribute('aria-invalid', 'true');
+    expect(box).toHaveAttribute('aria-describedby', 'row-error');
+    expect(box).not.toHaveAttribute('invalid');
+    expect(box).toHaveClass('border-rose-600', 'ring-2', 'ring-rose-600/20', 'accent-primary');
+    expect(box).not.toHaveClass('border-outline');
+
+    rerender(<Checkbox aria-label="Blocked row" invalid={false} />);
+    expect(box).not.toHaveAttribute('aria-invalid');
+    expect(box).not.toHaveAttribute('aria-describedby');
+    expect(box).toHaveClass('border-outline');
+    expect(box).not.toHaveClass('border-rose-600');
+
+    rerender(
+      <CheckboxGroup legend="Roles" error="Pick at least one role." errorId="roles-err">
+        <label>
+          <Checkbox invalid={false} /> Editor
+        </label>
+        <label>
+          <Checkbox disabled /> Locked
+        </label>
+      </CheckboxGroup>,
+    );
+    const editor = screen.getByRole('checkbox', { name: 'Editor' });
+    expect(editor).toHaveAttribute('aria-invalid', 'true');
+    expect(editor).toHaveAttribute('aria-describedby', 'roles-err');
+    const locked = screen.getByRole('checkbox', { name: 'Locked' });
+    expect(locked).not.toHaveAttribute('aria-invalid');
+    expect(locked).not.toHaveAttribute('aria-describedby');
   });
 
   it('renders OutlinedButton with type="button" default and semantic high-contrast tones', () => {
