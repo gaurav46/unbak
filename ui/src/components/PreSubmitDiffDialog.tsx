@@ -76,10 +76,16 @@ export function PreSubmitDiffDialog({
 
   const isBaselineBlocked = isLoadingBaseline || isFetchingBaseline || Boolean(baselineError);
 
+  const isBaselineUnavailable =
+    shouldFetchBaselineExport && (baselineDefinition === undefined || Boolean(baselineError));
+
+  const showBaselineLoading =
+    isLoadingBaseline || (isFetchingBaseline && baselineDefinition === undefined);
+
   const diffEntries = useMemo(
     () =>
-      isBaselineBlocked ? [] : diffPolicyDefinitions(baselineDefinition, candidate.definition),
-    [isBaselineBlocked, baselineDefinition, candidate.definition],
+      isBaselineUnavailable ? [] : diffPolicyDefinitions(baselineDefinition, candidate.definition),
+    [isBaselineUnavailable, baselineDefinition, candidate.definition],
   );
 
   const counts = useMemo(() => {
@@ -192,7 +198,7 @@ export function PreSubmitDiffDialog({
           testId="pre-submit-no-approver-callout"
         />
       )}
-      {isLoadingBaseline ? (
+      {showBaselineLoading ? (
         <LoadingStatus as="p" className="text-xs text-slate-600">
           Loading baseline version for comparison…
         </LoadingStatus>
