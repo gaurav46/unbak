@@ -26,6 +26,55 @@ export function useModalFocusContext(): ModalFocusContextValue | null {
 
 const openDialogStack: symbol[] = [];
 
+interface SavedScrollLockStyles {
+  htmlOverflow: string;
+  bodyOverflow: string;
+  bodyPaddingRight: string;
+}
+
+let savedScrollLockStyles: SavedScrollLockStyles | null = null;
+
+function lockDocumentScroll(): void {
+  if (
+    savedScrollLockStyles !== null ||
+    typeof window === 'undefined' ||
+    typeof document === 'undefined' ||
+    !document.body
+  ) {
+    return;
+  }
+
+  const html = document.documentElement;
+  const { body } = document;
+  const scrollbarWidth = Math.max(0, window.innerWidth - html.clientWidth);
+
+  savedScrollLockStyles = {
+    htmlOverflow: html.style.overflow,
+    bodyOverflow: body.style.overflow,
+    bodyPaddingRight: body.style.paddingRight,
+  };
+
+  html.style.overflow = 'hidden';
+  body.style.overflow = 'hidden';
+
+  if (scrollbarWidth > 0) {
+    body.style.paddingRight = savedScrollLockStyles.bodyPaddingRight
+      ? `calc(${savedScrollLockStyles.bodyPaddingRight} + ${scrollbarWidth}px)`
+      : `calc(env(safe-area-inset-right, 0px) + ${scrollbarWidth}px)`;
+  }
+}
+
+function unlockDocumentScroll(): void {
+  if (savedScrollLockStyles === null || typeof document === 'undefined' || !document.body) {
+    return;
+  }
+
+  document.documentElement.style.overflow = savedScrollLockStyles.htmlOverflow;
+  document.body.style.overflow = savedScrollLockStyles.bodyOverflow;
+  document.body.style.paddingRight = savedScrollLockStyles.bodyPaddingRight;
+  savedScrollLockStyles = null;
+}
+
 /** Returns true when at least one blocking `ModalDialog` is currently open. */
 export function hasOpenModalDialog(): boolean {
   return openDialogStack.length > 0;
@@ -82,6 +131,7 @@ const DEFAULT_DIALOG_CLASS = `flex max-h-[calc(100dvh-2rem)] w-full max-w-md fle
 const FULL_HEIGHT_CLASS_RE = /\b(?:h-full|h-screen|h-dvh)\b/;
 const MAX_HEIGHT_CLASS_RE = /\bmax-h-\S+/;
 const OVERFLOW_CLASS_RE = /\boverflow(?:-[xy])?-\S+/;
+const OVERSCROLL_CLASS_RE = /\boverscroll(?:-[xy])?-\S+/;
 const FLEX_CLASS_RE = /\bflex\b/;
 const FLEX_COL_CLASS_RE = /\bflex-col\b/;
 const ROUNDED_CLASS_RE = /\brounded(?:-\S+)?\b/;
@@ -173,6 +223,9 @@ export function ModalDialog({
     const dialogInstanceId = Symbol('ModalDialog');
     dialogIdRef.current = dialogInstanceId;
     openDialogStack.push(dialogInstanceId);
+    if (openDialogStack.length === 1) {
+      lockDocumentScroll();
+    }
 
     const active = document.activeElement;
     previousFocusRef.current =
@@ -265,6 +318,9 @@ export function ModalDialog({
       if (stackIdx !== -1) {
         openDialogStack.splice(stackIdx, 1);
       }
+      if (openDialogStack.length === 0) {
+        unlockDocumentScroll();
+      }
       if (dialogIdRef.current === dialogInstanceId) {
         dialogIdRef.current = null;
       }
@@ -311,7 +367,13 @@ export function ModalDialog({
     hasSlots && !FLEX_COL_CLASS_RE.test(className) && 'flex-col',
     hasSlots && !hasExplicitOverflow && 'overflow-hidden',
     !hasSlots && !isFullHeight && !hasExplicitOverflow && 'overflow-y-auto',
+    !hasSlots && !OVERSCROLL_CLASS_RE.test(className) && 'overscroll-contain',
     'focus-ring-visible',
+  );
+
+  const resolvedBackdropClassName = joinClasses(
+    backdropClassName,
+    !OVERSCROLL_CLASS_RE.test(backdropClassName) && 'overscroll-contain',
   );
 
   const bodyRegionProps = bodyAriaLabel
@@ -323,7 +385,11 @@ export function ModalDialog({
       ref={bodyScrollRef}
       axis="y"
       {...bodyRegionProps}
-      className={joinClasses('flex-1 min-h-0', bodyClassName)}
+      className={joinClasses(
+        'flex-1 min-h-0',
+        !OVERSCROLL_CLASS_RE.test(bodyClassName ?? '') && 'overscroll-contain',
+        bodyClassName,
+      )}
     >
       {children}
     </ScrollableRegion>
@@ -333,7 +399,7 @@ export function ModalDialog({
 
   return (
     <div
-      className={backdropClassName}
+      className={resolvedBackdropClassName}
       role="presentation"
       onMouseDown={(e) => {
         if (
