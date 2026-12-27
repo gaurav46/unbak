@@ -6,25 +6,28 @@
 //! `docs/formats/mssql-page-record.md`.
 //!
 //! # Security & Resource Invariants
-//! - Mandatory projection pushdown (ADR 0006): callers only invoke [`LobPageStore::resolve_complex_column`]
-//!   for columns present in `Selection::projection`; unselected columns trigger zero LOB lookups
-//!   (verifiable via [`LobPageStore::fetch_count`]).
+//! - Mandatory projection pushdown (ADR 0006): callers only invoke `LobPageStore::resolve_complex_column`
+//!   (or `LobStoreRef::resolve_complex_column_into`) for columns present in `Selection::projection`;
+//!   unselected columns trigger zero LOB lookups (verifiable via `LobPageStore::fetch_count`).
 //! - Cycle detection: every visited `(file_id, page_id, slot)` address is tracked in a set; any
 //!   revisit immediately fails with [`BakError::LobCycle`].
 //! - Decompression-bomb caps: chain node count, tree depth, and total assembled bytes are strictly
 //!   bounded.
-//! - Every byte assembled into [`ReassembledLob`] is reserved through [`unbak_core::ByteBudget`]
-//!   before growing the output buffer.
+//! - Every byte assembled into a reassembled LOB buffer (`ReassembledLob` / `ReassembledLobRef`) is
+//!   reserved through [`unbak_core::ByteBudget`] before growing the output buffer.
 
 #[cfg(test)]
 use std::collections::{BTreeMap, BTreeSet};
 use std::collections::{HashMap, HashSet};
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
 
 use crate::error::{BakError, BakResult};
-use crate::page::{PAGE_SIZE, Page, PageType, is_zeroed_page};
+use crate::page::Page;
+#[cfg(any(test, feature = "test-support"))]
+use crate::page::{PAGE_SIZE, PageType, is_zeroed_page};
 #[cfg(test)]
 use crate::selective::PageId;
 
@@ -64,6 +67,7 @@ pub const MAX_LOB_TREE_DEPTH: usize = 16;
 pub const DEFAULT_MAX_LOB_BYTES: usize = 16 * 1024 * 1024;
 
 /// Shared `BakError::InvalidLob` detail string when a referenced LOB page is absent from a store.
+#[cfg(any(test, feature = "test-support"))]
 const LOB_PAGE_NOT_FOUND_DETAIL: &str = "referenced LOB/TextMix/TextTree page not found in store";
 
 /// Physical address `(file_id, page_id, slot)` of a LOB / row-overflow fragment on a
@@ -389,12 +393,14 @@ fn push_child_links_rev(links_slice: &[u8], depth: usize, stack: &mut Vec<(LobAd
 ///
 /// Dropping this value releases all associated [`BudgetPermit`] reservations back to the worker's
 /// [`ByteBudget`].
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub struct ReassembledLob {
     bytes: Vec<u8>,
     _permits: Vec<BudgetPermit>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl ReassembledLob {
     /// Borrow the reassembled raw bytes (`varchar` CP1252, `nvarchar` UTF-16LE, or `varbinary`).
     #[must_use]
@@ -417,12 +423,14 @@ impl ReassembledLob {
 
 /// Zero-copy index of SQL Server `TextMix` (`m_type == 3`) and `TextTree` (`m_type == 4`) pages
 /// used to resolve projected row-overflow and in-row LOB pointers.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default)]
 pub struct LobPageStore<'a> {
     pages: HashMap<(i16, i32), &'a [u8]>,
     fetches: AtomicU64,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl<'a> LobPageStore<'a> {
     /// Construct an empty [`LobPageStore`].
     #[must_use]
@@ -942,6 +950,7 @@ impl ReassembledLobRef<'_> {
         &self.scratch.out
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn into_owned(self) -> ReassembledLob {
         let bytes = std::mem::take(&mut self.scratch.out);
         let permits = std::mem::take(&mut self.scratch.permits);
@@ -971,9 +980,10 @@ pub(crate) trait LazyLobPageFetcher {
     fn fetch_page(&mut self, addr: LobAddress) -> BakResult<&[u8]>;
 }
 
-/// Zero-allocation handle to either a stack-scoped [`LobPageStore`] or an on-demand
-/// [`LazyLobPageFetcher`] backed by a bounded LRU cache.
+/// Zero-allocation handle to either a stack-scoped `LobPageStore` (in test/bench/fuzz builds) or
+/// an on-demand [`LazyLobPageFetcher`] backed by a bounded LRU cache.
 pub(crate) enum LobStoreRef<'a> {
+    #[cfg(any(test, feature = "test-support"))]
     Borrowed(&'a LobPageStore<'a>),
     Lazy(&'a mut dyn LazyLobPageFetcher),
 }
@@ -985,6 +995,7 @@ impl LobStoreRef<'_> {
         f: impl FnOnce(&[u8]) -> BakResult<R>,
     ) -> BakResult<R> {
         match self {
+            #[cfg(any(test, feature = "test-support"))]
             Self::Borrowed(store) => {
                 let raw_page = store.fetch_page(addr)?;
                 f(raw_page)
@@ -1088,6 +1099,7 @@ impl LobStoreRef<'_> {
         Ok(guard)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn resolve_complex_column_with_reserve(
         &mut self,
         raw_pointer: &[u8],

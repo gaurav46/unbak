@@ -57741,7 +57741,7 @@ mod tests {
                 .by_pipeline_id
                 .get(&pipeline.id)
                 .expect("pipeline should be indexed");
-            assert!(indexed.windows(2).all(|w| w[0] < w[1]));
+            assert!(indexed.is_sorted_by(|a, b| a < b));
             assert!(indexed.len() >= 7);
         }
 

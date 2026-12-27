@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import type { ReactNode } from 'react';
@@ -342,7 +342,7 @@ describe('GlobalCommandPalette', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('renders role="alert" error rows with per-category Retry buttons, disables while refetching, refetches only the retried category, and returns focus to the search input on recovery', async () => {
+  it('renders role="alert" error rows outside role="listbox" with per-category soft-disabled Retry buttons, preserves focus while refetching, refetches only the retried category, and returns focus to the search input on recovery', async () => {
     const user = userEvent.setup();
     const requestCounts = {
       pipelines: 0,
@@ -395,6 +395,11 @@ describe('GlobalCommandPalette', () => {
       name: /retry sources/i,
     });
 
+    // Alerts render outside role="listbox" so listbox only contains valid option groups.
+    const listbox = within(dialog).getByRole('listbox', { name: /command palette results/i });
+    expect(within(listbox).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(listbox).queryByRole('button', { name: /retry/i })).not.toBeInTheDocument();
+
     // Retry buttons are reachable by Tab (after the scrollable results region) while ArrowDown keeps option selection on valid commands.
     expect(combobox).toHaveFocus();
     await user.tab();
@@ -403,17 +408,27 @@ describe('GlobalCommandPalette', () => {
     await user.tab();
     expect(retrySourcesButton).toHaveFocus();
 
+    // Tab from the last tabbable control wraps back to the combobox instead of escaping the dialog.
+    await user.tab();
+    expect(combobox).toHaveFocus();
+
+    // Shift+Tab from the combobox wraps back to the last tabbable control, never onto a tabindex="-1" option.
+    await user.tab({ shift: true });
+    expect(retrySourcesButton).toHaveFocus();
+
     // Activate Retry on Pipelines via keyboard.
     await user.tab({ shift: true });
     expect(retryPipelinesButton).toHaveFocus();
     await user.keyboard('{Enter}');
 
-    // Button shows disabled Retrying state while refetch is in flight.
+    // Button uses soft-disabled semantics (aria-disabled + aria-busy) and preserves keyboard focus while refetch is in flight.
     await waitFor(() => {
-      expect(retryPipelinesButton).toBeDisabled();
+      expect(retryPipelinesButton).toHaveAttribute('aria-disabled', 'true');
     });
+    expect(retryPipelinesButton).not.toBeDisabled();
     expect(retryPipelinesButton).toHaveTextContent(/retrying…/i);
     expect(retryPipelinesButton).toHaveAttribute('aria-busy', 'true');
+    expect(retryPipelinesButton).toHaveFocus();
 
     // Only pipelines was refetched; healthy categories and other failed categories were not.
     expect(requestCounts).toEqual({
@@ -469,7 +484,7 @@ describe('GlobalCommandPalette', () => {
     expect(within(dialog).getByRole('status')).toBe(statusRegion);
   });
 
-  it('bounds mounted options on a 600-resource catalog, exposes aria-setsize/posinset, and scrolls off-screen targets before pointing aria-activedescendant', async () => {
+  it('bounds mounted options on a 600-resource catalog, preserves role="group" semantics, scrolls to offset 0 on Home, and mounts off-screen targets before pointing aria-activedescendant', async () => {
     const user = userEvent.setup();
     const largePipelines: Pipeline[] = Array.from({ length: 150 }, (_, index) => ({
       ...TEST_PIPELINES[0]!,
@@ -517,6 +532,16 @@ describe('GlobalCommandPalette', () => {
     const statusRegion = within(dialog).getByRole('status');
     expect(statusRegion).toHaveTextContent('613 results available.');
 
+    // Category groups retain role="group" with aria-labelledby referencing the mounted section header.
+    const pipelinesGroup = within(listbox).getByRole('group', { name: 'Pipelines' });
+    expect(pipelinesGroup).toHaveAttribute('aria-labelledby', 'command-palette-group-pipelines');
+    expect(document.getElementById('command-palette-group-pipelines')).toHaveTextContent(
+      'Pipelines',
+    );
+    expect(
+      within(pipelinesGroup).getByRole('option', { name: /prod-pipeline-000/i }),
+    ).toBeVisible();
+
     // Virtualization must bound mounted option buttons to viewport + overscan rather than 613.
     const mountedOptions = within(listbox).getAllByRole('option');
     expect(mountedOptions.length).toBeGreaterThan(0);
@@ -551,6 +576,16 @@ describe('GlobalCommandPalette', () => {
       'true',
     );
 
+    // Scrolling partway into Pipelines unmounts its header row but preserves the group's accessible name via aria-label.
+    scrollRegion.scrollTop = 2000;
+    fireEvent.scroll(scrollRegion);
+    await waitFor(() => {
+      expect(document.getElementById('command-palette-group-pipelines')).toBeNull();
+      const scrolledPipelinesGroup = within(listbox).getByRole('group', { name: 'Pipelines' });
+      expect(scrolledPipelinesGroup).not.toHaveAttribute('aria-labelledby');
+      expect(scrolledPipelinesGroup).toHaveAttribute('aria-label', 'Pipelines');
+    });
+
     // End jumps to the last off-screen option, scrolls the virtualizer, and mounts it before pointing aria-activedescendant.
     await user.keyboard('{End}');
     await waitFor(() => {
@@ -564,7 +599,7 @@ describe('GlobalCommandPalette', () => {
     });
     expect(scrollRegion.scrollTop).toBeGreaterThan(0);
 
-    // Home returns to the first option and scrolls back to the top.
+    // Home returns to the first option and scrolls all the way to offset 0 so the first section header is not clipped.
     await user.keyboard('{Home}');
     await waitFor(() => {
       const activeId = combobox.getAttribute('aria-activedescendant');
@@ -574,6 +609,8 @@ describe('GlobalCommandPalette', () => {
       expect(activeEl).toHaveAttribute('aria-selected', 'true');
       expect(activeEl).toHaveAttribute('aria-posinset', '1');
     });
+    expect(scrollRegion.scrollTop).toBe(0);
+    expect(document.getElementById('command-palette-group-pipelines')).toBeVisible();
 
     // ArrowUp wraps from index 0 to the last off-screen option and mounts it via scrollToIndex.
     await user.keyboard('{ArrowUp}');
@@ -598,5 +635,133 @@ describe('GlobalCommandPalette', () => {
       screen: 'connections',
       params: { sinkId: 'sink-large-149' },
     });
+  });
+
+  it('does not re-scroll after manual scrolling when a background refetch shifts row indices', async () => {
+    const user = userEvent.setup();
+    let pipelines: Pipeline[] = Array.from({ length: 60 }, (_, index) => ({
+      ...TEST_PIPELINES[0]!,
+      id: `pipe-bg-${index}`,
+      name: `prod-bg-pipeline-${String(index).padStart(2, '0')}`,
+    }));
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(pipelines)),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json(TEST_POLICIES)),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json(TEST_CONNECTIONS)),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(TEST_SINKS)),
+    );
+
+    const { queryClient } = renderPalette();
+
+    const dialog = screen.getByRole('dialog', { name: /command palette/i });
+    const scrollRegion = within(dialog).getByRole('region', { name: /command palette results/i });
+    const listbox = within(dialog).getByRole('listbox', { name: /command palette results/i });
+
+    expect(
+      await within(listbox).findByRole('option', { name: /prod-bg-pipeline-00/i }),
+    ).toBeVisible();
+
+    Object.defineProperties(scrollRegion, {
+      clientHeight: { configurable: true, value: 480 },
+      scrollHeight: { configurable: true, value: 4000 },
+    });
+    const scrollToSpy = vi.fn((optionsOrX?: ScrollToOptions | number, y?: number) => {
+      scrollRegion.scrollTop = typeof optionsOrX === 'number' ? (y ?? 0) : (optionsOrX?.top ?? 0);
+      queueMicrotask(() => {
+        scrollRegion.dispatchEvent(new Event('scroll'));
+      });
+    });
+    scrollRegion.scrollTo = scrollToSpy;
+
+    // Keyboard navigation triggers one scroll intent.
+    await user.keyboard('{ArrowDown}');
+    scrollToSpy.mockClear();
+
+    // User manually scrolls down to inspect later results.
+    scrollRegion.scrollTop = 1200;
+    fireEvent.scroll(scrollRegion);
+
+    // Background refetch prepends a pipeline, shifting activeRowIndex after manual scroll.
+    pipelines = [
+      {
+        ...TEST_PIPELINES[0]!,
+        id: 'pipe-bg-new',
+        name: 'prod-bg-pipeline-new',
+      },
+      ...pipelines,
+    ];
+    await queryClient.invalidateQueries({ queryKey: ['pipelines'] });
+
+    await waitFor(() => {
+      expect(within(dialog).getByRole('status')).toHaveTextContent('77 results available.');
+    });
+
+    // Consumed scroll intent must not yank the user back to activeRowIndex.
+    expect(scrollToSpy).not.toHaveBeenCalled();
+    expect(scrollRegion.scrollTop).toBe(1200);
+  });
+
+  it('unmounts role="listbox", clears aria-controls, and renders empty-search message outside listbox when no options match', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(TEST_PIPELINES)),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json(TEST_POLICIES)),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json(TEST_CONNECTIONS)),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(TEST_SINKS)),
+    );
+
+    renderPalette();
+
+    const dialog = screen.getByRole('dialog', { name: /command palette/i });
+    const combobox = within(dialog).getByRole('combobox');
+
+    await within(dialog).findByRole('option', { name: /prod-pg-nightly-mask/i });
+    expect(combobox).toHaveAttribute('aria-expanded', 'true');
+    expect(combobox).toHaveAttribute('aria-controls', 'global-command-palette-listbox');
+    expect(within(dialog).getByRole('listbox')).toBeInTheDocument();
+
+    await user.paste('nonexistent-resource-xyz');
+
+    expect(within(dialog).queryByRole('listbox')).not.toBeInTheDocument();
+    expect(combobox).toHaveAttribute('aria-expanded', 'false');
+    expect(combobox).not.toHaveAttribute('aria-controls');
+    expect(combobox).not.toHaveAttribute('aria-activedescendant');
+    const emptyMatches = within(dialog).getAllByText(
+      'No matching commands or resources for "nonexistent-resource-xyz".',
+    );
+    const visibleEmpty = emptyMatches.find((el) => !el.classList.contains('sr-only'));
+    expect(visibleEmpty).toBeDefined();
+    expect(visibleEmpty).toBeVisible();
+  });
+
+  it('renders category loading notes outside role="listbox" while resource queries are pending', async () => {
+    let resolvePipelines: (() => void) | undefined;
+    const pipelinesGate = new Promise<void>((resolve) => {
+      resolvePipelines = resolve;
+    });
+    server.use(
+      http.get(`${API_BASE}/pipelines`, async () => {
+        await pipelinesGate;
+        return HttpResponse.json(TEST_PIPELINES);
+      }),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json(TEST_POLICIES)),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json(TEST_CONNECTIONS)),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(TEST_SINKS)),
+    );
+
+    renderPalette();
+
+    const dialog = screen.getByRole('dialog', { name: /command palette/i });
+    const loadingNote = await within(dialog).findByText('Loading pipelines…');
+    expect(loadingNote).toBeVisible();
+
+    const listbox = within(dialog).getByRole('listbox', { name: /command palette results/i });
+    expect(within(listbox).queryByText('Loading pipelines…')).not.toBeInTheDocument();
+
+    resolvePipelines?.();
+    expect(
+      await within(dialog).findByRole('option', { name: /prod-pg-nightly-mask/i }),
+    ).toBeVisible();
   });
 });

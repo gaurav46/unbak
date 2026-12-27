@@ -1,4 +1,4 @@
-import { useVirtualizer } from '@tanstack/react-virtual';
+import { useVirtualizer, type VirtualItem } from '@tanstack/react-virtual';
 import {
   ArrowUpRight,
   CircleExclamationPoint,
@@ -26,6 +26,7 @@ import { canAccessScreen } from '../lib/screenAccess';
 import { getScreenMeta, NAV_SCREEN_META, type ScreenId, type ScreenMeta } from '../lib/screenMeta';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
+import { OutlinedButton } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
 export const COMMAND_PALETTE_DIALOG_ID = 'global-command-palette';
@@ -233,36 +234,33 @@ const PALETTE_LIST_OVERSCAN = 8;
 const FIRST_HEADER_ROW_HEIGHT = 28;
 const HEADER_ROW_HEIGHT = 36;
 const OPTION_ROW_HEIGHT = 36;
-const ERROR_ROW_HEIGHT = 56;
-const LOADING_ROW_HEIGHT = 28;
 
 type PaletteRow =
   | {
       readonly kind: 'header';
       readonly key: string;
-      readonly label: string;
+      readonly sectionKind: PaletteSectionKind;
+      readonly sectionLabel: string;
       readonly headerId: string;
       readonly isFirstSection: boolean;
     }
   | {
       readonly kind: 'option';
       readonly key: string;
+      readonly sectionKind: PaletteSectionKind;
+      readonly sectionLabel: string;
+      readonly headerId: string;
       readonly option: PaletteOption;
       readonly flatIndex: number;
-    }
-  | {
-      readonly kind: 'error';
-      readonly key: string;
-      readonly message: string;
-      readonly categoryLabel: string;
-      readonly isFetching: boolean;
-      readonly onRetry: () => void;
-    }
-  | {
-      readonly kind: 'loading';
-      readonly key: string;
-      readonly message: string;
     };
+
+interface VirtualSectionGroup {
+  readonly sectionKind: PaletteSectionKind;
+  readonly sectionLabel: string;
+  readonly headerId: string;
+  hasHeader: boolean;
+  readonly items: { readonly virtualItem: VirtualItem; readonly row: PaletteRow }[];
+}
 
 function filterOptions(
   options: readonly PaletteOption[],
@@ -348,30 +346,14 @@ function PaletteCategoryErrorRow({
   onRetry,
   inputRef,
 }: PaletteCategoryErrorRowProps) {
-  const retryButtonRef = useRef<HTMLButtonElement | null>(null);
-  const wasFetchingRef = useRef(isFetching);
-  const retryInitiatedRef = useRef(false);
   const armFocusRestore = useDismissFocusRestore({
     returnFocusRef: inputRef,
     fallbackToMainContent: false,
     restoreOnUnmount: true,
   });
 
-  useEffect(() => {
-    const wasFetching = wasFetchingRef.current;
-    wasFetchingRef.current = isFetching;
-    if (wasFetching && !isFetching && retryInitiatedRef.current) {
-      retryInitiatedRef.current = false;
-      const active = document.activeElement;
-      if (active === null || active === document.body) {
-        retryButtonRef.current?.focus();
-      }
-    }
-  }, [isFetching]);
-
   const handleRetryClick = () => {
     if (isFetching) return;
-    retryInitiatedRef.current = true;
     armFocusRestore();
     onRetry();
   };
@@ -385,19 +367,18 @@ function PaletteCategoryErrorRow({
         <CircleExclamationPoint className="h-4 w-4 shrink-0 text-rose-600" aria-hidden="true" />
         <span className="min-w-0 font-medium wrap-break-word">{message}</span>
       </div>
-      <button
-        ref={retryButtonRef}
-        type="button"
-        disabled={isFetching}
-        aria-busy={isFetching || undefined}
+      <OutlinedButton
+        tone="danger"
+        size="sm"
+        pending={isFetching}
         onClick={handleRetryClick}
-        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-rose-600 bg-white px-2.5 py-1 text-xs font-medium text-rose-900 transition-colors hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-60"
+        className="shrink-0"
       >
         {isFetching && <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />}
         <span>
           {isFetching ? 'Retrying…' : 'Retry'} <span className="sr-only">{categoryLabel}</span>
         </span>
-      </button>
+      </OutlinedButton>
     </div>
   );
 }
@@ -466,6 +447,7 @@ function CommandPaletteDialogContent({
   const [query, setQuery] = useState('');
   const [rawActiveIndex, setRawActiveIndex] = useState(0);
   const [scrollRequestId, setScrollRequestId] = useState(0);
+  const handledScrollRequestIdRef = useRef(0);
   const inputRef = useRef<HTMLInputElement | null>(null);
   const bodyRef = useRef<HTMLDivElement | null>(null);
 
@@ -634,16 +616,26 @@ function CommandPaletteDialogContent({
     sourceOptions,
   ]);
 
+  const optionSections = useMemo(
+    () => sections.filter((section) => section.items.length > 0),
+    [sections],
+  );
+  const statusSections = useMemo(
+    () => sections.filter((section) => section.status.kind !== 'idle'),
+    [sections],
+  );
+
   const { rows, flatItems, rowIndexByFlatIndex } = useMemo(() => {
     const nextRows: PaletteRow[] = [];
     const nextFlatItems: PaletteOption[] = [];
     const nextRowIndexByFlatIndex: number[] = [];
 
-    sections.forEach((section, sectionIndex) => {
+    optionSections.forEach((section, sectionIndex) => {
       nextRows.push({
         kind: 'header',
         key: `header-${section.kind}`,
-        label: section.label,
+        sectionKind: section.kind,
+        sectionLabel: section.label,
         headerId: section.headerId,
         isFirstSection: sectionIndex === 0,
       });
@@ -655,25 +647,11 @@ function CommandPaletteDialogContent({
         nextRows.push({
           kind: 'option',
           key: item.optionId,
+          sectionKind: section.kind,
+          sectionLabel: section.label,
+          headerId: section.headerId,
           option: item,
           flatIndex,
-        });
-      }
-
-      if (section.status.kind === 'error') {
-        nextRows.push({
-          kind: 'error',
-          key: `error-${section.kind}`,
-          message: section.status.message,
-          categoryLabel: section.status.categoryLabel,
-          isFetching: section.status.isFetching,
-          onRetry: section.status.onRetry,
-        });
-      } else if (section.status.kind === 'loading') {
-        nextRows.push({
-          kind: 'loading',
-          key: `loading-${section.kind}`,
-          message: section.status.message,
         });
       }
     });
@@ -683,7 +661,8 @@ function CommandPaletteDialogContent({
       flatItems: nextFlatItems,
       rowIndexByFlatIndex: nextRowIndexByFlatIndex,
     };
-  }, [sections]);
+  }, [optionSections]);
+  const hasOptions = flatItems.length > 0;
 
   const activeIndex = flatItems.length === 0 ? -1 : Math.min(rawActiveIndex, flatItems.length - 1);
   const activeOption = activeIndex >= 0 ? flatItems[activeIndex] : undefined;
@@ -698,10 +677,6 @@ function CommandPaletteDialogContent({
           return row.isFirstSection ? FIRST_HEADER_ROW_HEIGHT : HEADER_ROW_HEIGHT;
         case 'option':
           return OPTION_ROW_HEIGHT;
-        case 'error':
-          return ERROR_ROW_HEIGHT;
-        case 'loading':
-          return LOADING_ROW_HEIGHT;
         default: {
           const _exhaustive: never = row;
           return _exhaustive;
@@ -732,11 +707,37 @@ function CommandPaletteDialogContent({
   const isActiveOptionMounted =
     activeRowIndex >= 0 && virtualItems.some((item) => item.index === activeRowIndex);
 
+  const virtualGroups: VirtualSectionGroup[] = [];
+  for (const virtualItem of virtualItems) {
+    const row = rows[virtualItem.index];
+    if (!row) continue;
+    let group = virtualGroups.at(-1);
+    if (!group || group.sectionKind !== row.sectionKind) {
+      group = {
+        sectionKind: row.sectionKind,
+        sectionLabel: row.sectionLabel,
+        headerId: row.headerId,
+        hasHeader: false,
+        items: [],
+      };
+      virtualGroups.push(group);
+    }
+    if (row.kind === 'header') {
+      group.hasHeader = true;
+    }
+    group.items.push({ virtualItem, row });
+  }
+
   useEffect(() => {
-    if (scrollRequestId === 0 || activeRowIndex < 0) return;
-    if (!bodyRef.current) return;
-    rowVirtualizer.scrollToIndex(activeRowIndex, { align: 'auto' });
-  }, [activeRowIndex, rowVirtualizer, scrollRequestId]);
+    if (scrollRequestId === handledScrollRequestIdRef.current) return;
+    handledScrollRequestIdRef.current = scrollRequestId;
+    if (activeRowIndex < 0 || !bodyRef.current) return;
+    if (activeIndex === 0) {
+      rowVirtualizer.scrollToOffset(0);
+    } else {
+      rowVirtualizer.scrollToIndex(activeRowIndex, { align: 'auto' });
+    }
+  }, [activeIndex, activeRowIndex, rowVirtualizer, scrollRequestId]);
 
   const handleSelectOption = useCallback(
     (option: PaletteOption) => {
@@ -807,8 +808,8 @@ function CommandPaletteDialogContent({
           id={COMMAND_PALETTE_INPUT_ID}
           type="text"
           role="combobox"
-          aria-expanded={open}
-          aria-controls={open ? COMMAND_PALETTE_LISTBOX_ID : undefined}
+          aria-expanded={open && hasOptions}
+          aria-controls={open && hasOptions ? COMMAND_PALETTE_LISTBOX_ID : undefined}
           aria-autocomplete="list"
           aria-activedescendant={
             activeOption && isActiveOptionMounted ? activeOption.optionId : undefined
@@ -891,19 +892,55 @@ function CommandPaletteDialogContent({
       <div role="status" aria-live="polite" aria-atomic="true" className="sr-only">
         {liveAnnouncement}
       </div>
-      <div id={COMMAND_PALETTE_LISTBOX_ID} role="listbox" aria-label="Command palette results">
-        {rows.length > 0 ? (
-          <div
-            style={{
-              height: `${rowVirtualizer.getTotalSize()}px`,
-              position: 'relative',
-              width: '100%',
-            }}
-          >
-            {virtualItems.map((virtualItem) => {
-              const row = rows[virtualItem.index];
-              if (!row) return null;
+      {statusSections.length > 0 && (
+        <div
+          className={
+            optionSections.length > 0 ? 'border-b border-outline-variant/40 pb-1.5' : 'py-1.5'
+          }
+        >
+          {statusSections.map((section) => {
+            if (section.status.kind === 'error') {
               return (
+                <PaletteCategoryErrorRow
+                  key={section.kind}
+                  message={section.status.message}
+                  categoryLabel={section.status.categoryLabel}
+                  isFetching={section.status.isFetching}
+                  onRetry={section.status.onRetry}
+                  inputRef={inputRef}
+                />
+              );
+            }
+            if (section.status.kind === 'loading') {
+              return (
+                <p key={section.kind} className="px-4 py-1.5 text-xs text-on-surface-variant">
+                  {section.status.message}
+                </p>
+              );
+            }
+            return null;
+          })}
+        </div>
+      )}
+      {optionSections.length > 0 ? (
+        <div
+          id={COMMAND_PALETTE_LISTBOX_ID}
+          role="listbox"
+          aria-label="Command palette results"
+          style={{
+            height: `${rowVirtualizer.getTotalSize()}px`,
+            position: 'relative',
+            width: '100%',
+          }}
+        >
+          {virtualGroups.map((group) => (
+            <div
+              key={group.sectionKind}
+              role="group"
+              aria-labelledby={group.hasHeader ? group.headerId : undefined}
+              aria-label={group.hasHeader ? undefined : group.sectionLabel}
+            >
+              {group.items.map(({ virtualItem, row }) => (
                 <div
                   key={virtualItem.key}
                   ref={rowVirtualizer.measureElement}
@@ -916,17 +953,16 @@ function CommandPaletteDialogContent({
                     transform: `translateY(${virtualItem.start}px)`,
                   }}
                 >
-                  {row.kind === 'header' && (
+                  {row.kind === 'header' ? (
                     <div
                       id={row.headerId}
                       className={`px-4 pb-1 text-[11px] font-semibold uppercase tracking-wider text-on-surface-variant ${
                         row.isFirstSection ? 'pt-1.5' : 'border-t border-outline-variant/40 pt-2.5'
                       }`}
                     >
-                      {row.label}
+                      {row.sectionLabel}
                     </div>
-                  )}
-                  {row.kind === 'option' && (
+                  ) : (
                     <PaletteOptionRow
                       option={row.option}
                       flatIndex={row.flatIndex}
@@ -936,32 +972,18 @@ function CommandPaletteDialogContent({
                       onSelect={handleSelectOption}
                     />
                   )}
-                  {row.kind === 'error' && (
-                    <div className="flow-root">
-                      <PaletteCategoryErrorRow
-                        message={row.message}
-                        categoryLabel={row.categoryLabel}
-                        isFetching={row.isFetching}
-                        onRetry={row.onRetry}
-                        inputRef={inputRef}
-                      />
-                    </div>
-                  )}
-                  {row.kind === 'loading' && (
-                    <p className="px-4 py-1.5 text-xs text-on-surface-variant">{row.message}</p>
-                  )}
                 </div>
-              );
-            })}
-          </div>
-        ) : (
-          <div className="px-4 py-8 text-center text-sm text-on-surface-variant">
-            {hasAnyLoading
-              ? 'Loading workspace resources…'
-              : `No matching commands or resources for "${trimmedQuery}".`}
-          </div>
-        )}
-      </div>
+              ))}
+            </div>
+          ))}
+        </div>
+      ) : statusSections.length === 0 ? (
+        <div className="px-4 py-8 text-center text-sm text-on-surface-variant">
+          {hasAnyLoading
+            ? 'Loading workspace resources…'
+            : `No matching commands or resources for "${trimmedQuery}".`}
+        </div>
+      ) : null}
     </ModalDialog>
   );
 }
