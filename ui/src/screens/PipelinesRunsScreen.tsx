@@ -10502,7 +10502,7 @@ function ReadOnlyTargetModeField({ targetMode }: { targetMode: TargetMode | null
         data-testid="readonly-target-mode"
         className="mt-1 flex min-h-[30px] items-center gap-2 rounded-md border border-slate-200 bg-slate-100/80 px-2.5 py-1"
       >
-        <span className="inline-flex items-center rounded-full bg-slate-200/80 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700">
+        <span className="inline-flex items-center rounded-full bg-slate-200/80 px-2 py-0.5 text-[11px] font-medium text-slate-700">
           {targetMode ? formatTargetMode(targetMode) : '—'}
         </span>
         <span className="text-[11px] text-slate-600">Inherited from policy</span>
