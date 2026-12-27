@@ -2912,7 +2912,9 @@ export interface components {
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
             destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
+            max_concurrent_partitions?: number | null;
             name: string;
+            partition_timeout_secs?: number | null;
             /** Format: uuid */
             policy_id: string;
             policy_version: number;
@@ -2923,6 +2925,7 @@ export interface components {
             retry_initial_delay_secs?: number;
             retry_max_attempts?: number;
             retry_max_delay_secs?: number;
+            run_timeout_secs?: number | null;
             schedule_cron?: string | null;
             schedule_timezone?: string | null;
             schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
@@ -3493,9 +3496,11 @@ export interface components {
             id: string;
             /** Format: date-time */
             last_scheduled_at?: string | null;
+            max_concurrent_partitions?: number | null;
             name: string;
             /** Format: date-time */
             next_run_at?: string | null;
+            partition_timeout_secs?: number | null;
             /** Format: uuid */
             pending_freshness_discovery_job_id?: string | null;
             /** Format: date-time */
@@ -3512,6 +3517,7 @@ export interface components {
             retry_initial_delay_secs: number;
             retry_max_attempts: number;
             retry_max_delay_secs: number;
+            run_timeout_secs?: number | null;
             schedule_cron?: string | null;
             schedule_enabled: boolean;
             schedule_timezone?: string | null;
@@ -3538,7 +3544,9 @@ export interface components {
             failure_auto_disable_window_hours?: number;
             failure_warning_count?: number | null;
             failure_warning_window_hours?: number;
+            max_concurrent_partitions?: number | null;
             name: string;
+            partition_timeout_secs?: number | null;
             /** Format: uuid */
             policy_id: string;
             policy_version: number;
@@ -3549,6 +3557,7 @@ export interface components {
             retry_initial_delay_secs?: number;
             retry_max_attempts?: number;
             retry_max_delay_secs?: number;
+            run_timeout_secs?: number | null;
             schedule_cron?: string | null;
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;
@@ -4326,6 +4335,7 @@ export interface components {
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"] | null;
             destination_table_prefix?: string | null;
             destination_targets: components["schemas"]["RunDestinationTarget"][];
+            failure_reason?: string | null;
             /** Format: date-time */
             finished_at?: string | null;
             /** Format: uuid */
@@ -4832,7 +4842,9 @@ export interface components {
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
             destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
+            max_concurrent_partitions?: number | null;
             name?: string;
+            partition_timeout_secs?: number | null;
             /** Format: uuid */
             policy_id?: string;
             policy_version?: number;
@@ -4843,6 +4855,7 @@ export interface components {
             retry_initial_delay_secs?: number;
             retry_max_attempts?: number;
             retry_max_delay_secs?: number;
+            run_timeout_secs?: number | null;
             schedule_cron?: string | null;
             schedule_timezone?: string | null;
             schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
@@ -4856,10 +4869,13 @@ export interface components {
             failure_auto_disable_window_hours?: number;
             failure_warning_count?: number | null;
             failure_warning_window_hours?: number;
+            max_concurrent_partitions?: number | null;
+            partition_timeout_secs?: number | null;
             retry_backoff_multiplier?: number;
             retry_initial_delay_secs?: number;
             retry_max_attempts?: number;
             retry_max_delay_secs?: number;
+            run_timeout_secs?: number | null;
             schedule_cron?: string | null;
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;

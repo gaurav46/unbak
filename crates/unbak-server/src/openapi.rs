@@ -2461,6 +2461,26 @@ fn insert_pipeline_retry_properties(props: &mut serde_json::Map<String, Value>) 
     );
 }
 
+fn insert_pipeline_execution_limit_properties(props: &mut serde_json::Map<String, Value>) {
+    insert_properties(
+        props,
+        [
+            (
+                "max_concurrent_partitions",
+                json!({ "type": ["integer", "null"], "minimum": 1, "maximum": 1000 }),
+            ),
+            (
+                "run_timeout_secs",
+                json!({ "type": ["integer", "null"], "minimum": 60, "maximum": 604800 }),
+            ),
+            (
+                "partition_timeout_secs",
+                json!({ "type": ["integer", "null"], "minimum": 30, "maximum": 86400 }),
+            ),
+        ],
+    );
+}
+
 fn pipeline_mutation_properties() -> Value {
     let mut props = serde_json::Map::new();
     insert_pipeline_core_properties(&mut props);
@@ -2485,6 +2505,7 @@ fn pipeline_mutation_properties() -> Value {
         }),
     );
     insert_pipeline_retry_properties(&mut props);
+    insert_pipeline_execution_limit_properties(&mut props);
     Value::Object(props)
 }
 
@@ -5606,6 +5627,7 @@ fn build_schemas() -> Value {
     insert_pipeline_core_properties(&mut pipeline_props);
     insert_pipeline_failure_threshold_properties(&mut pipeline_props);
     insert_pipeline_retry_properties(&mut pipeline_props);
+    insert_pipeline_execution_limit_properties(&mut pipeline_props);
     insert_properties(
         &mut pipeline_props,
         [
@@ -5874,6 +5896,7 @@ fn build_schemas() -> Value {
     insert_pipeline_core_properties(&mut pipeline_export_config_props);
     insert_pipeline_failure_threshold_properties(&mut pipeline_export_config_props);
     insert_pipeline_retry_properties(&mut pipeline_export_config_props);
+    insert_pipeline_execution_limit_properties(&mut pipeline_export_config_props);
     insert_properties(
         &mut pipeline_export_config_props,
         [
@@ -5982,6 +6005,7 @@ fn build_schemas() -> Value {
     );
     insert_pipeline_failure_threshold_properties(&mut update_pipeline_schedule_props);
     insert_pipeline_retry_properties(&mut update_pipeline_schedule_props);
+    insert_pipeline_execution_limit_properties(&mut update_pipeline_schedule_props);
     add(
         "UpdatePipelineScheduleRequest",
         json!({
@@ -6278,6 +6302,7 @@ fn build_schemas() -> Value {
                 "selected_tables": { "type": ["array", "null"], "items": { "type": "string" } },
                 "policy_tables_total": { "type": ["integer", "null"], "minimum": 0 },
                 "clear_only": { "type": "boolean" },
+                "failure_reason": { "type": ["string", "null"] },
                 "partitions": { "type": "array", "items": ref_schema("RunPartition") }
             }
         }),

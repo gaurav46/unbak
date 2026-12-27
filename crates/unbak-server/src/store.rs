@@ -69,14 +69,14 @@ use crate::models::{
     Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
     ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
     SchemaChangesSummary, SecretRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TransformParams,
-    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation, UserProfile,
-    ValidateInvitationResponse, ValidatePasswordResetResponse, WebhookCustomHeader,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TimeoutWatchdogOutcome,
+    TransformParams, TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
+    UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
+    UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation,
+    UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WebhookCustomHeader,
     WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
     WorkerStatus, WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
@@ -2698,6 +2698,13 @@ pub trait MetadataStore: Send + Sync {
         &self,
         now: Timestamp,
     ) -> Result<Vec<DiscoveryJob>>;
+
+    /// Reap active runs that exceeded their pipeline's `run_timeout_secs` and leased partitions
+    /// that exceeded their pipeline's `partition_timeout_secs` at `now`.
+    async fn reap_timed_out_executions(
+        &self,
+        now: Timestamp,
+    ) -> Result<Vec<TimeoutWatchdogOutcome>>;
 
     /// Passively record an authenticated worker poll or heartbeat at `now`, returning a
     /// [`WorkerFleetTransition`] only when the worker joined or recovered from `stale`/`offline`.

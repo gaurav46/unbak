@@ -23,9 +23,9 @@ use tower::ServiceExt;
 use unbak_server::models::{
     AuditListResponse, AuditVerifyResponse, DEFAULT_FAILURE_AUTO_DISABLE_COUNT,
     DEFAULT_FAILURE_AUTO_DISABLE_WINDOW_HOURS, DEFAULT_FAILURE_WARNING_COUNT,
-    DEFAULT_FAILURE_WARNING_WINDOW_HOURS, FailPartitionRequest, LeasePartitionRequest,
-    LoginResponse, Pipeline, PipelineFailureAlert, Role, Run, RunListResponse, RunStatus,
-    ScheduledTickOutcome,
+    DEFAULT_FAILURE_WARNING_WINDOW_HOURS, FailPartitionRequest, HeartbeatRequest,
+    LeasePartitionRequest, LoginResponse, PartitionStatus, Pipeline, PipelineFailureAlert, Role,
+    Run, RunListResponse, RunStatus, ScheduledTickOutcome,
 };
 use unbak_server::{
     AppState, EventHub, InMemoryStore, MetadataStore, NewUser, RealtimeEventKind, build_router,
@@ -1404,4 +1404,582 @@ async fn pipeline_retry_policy_crud_validation_and_run_propagation() {
     assert_eq!(updated.retry_initial_delay_secs, 20);
     assert_eq!(updated.retry_max_delay_secs, 600);
     assert!((updated.retry_backoff_multiplier - 2.5).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn pipeline_execution_limits_crud_validation_and_null_clearing() {
+    let fx = setup_fixture().await;
+
+    // 1. Default pipeline has unlimited (null) execution limits.
+    let (status, default_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "unlimited-default-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {default_body}");
+    let default_pipe: Pipeline = serde_json::from_value(default_body).expect("default pipeline");
+    assert_eq!(default_pipe.max_concurrent_partitions, None);
+    assert_eq!(default_pipe.run_timeout_secs, None);
+    assert_eq!(default_pipe.partition_timeout_secs, None);
+
+    // 2. Creating a pipeline with explicit valid execution limits persists them.
+    let (status, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "bounded-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+            "max_concurrent_partitions": 4,
+            "run_timeout_secs": 3600,
+            "partition_timeout_secs": 600
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "body: {body}");
+    let pipe: Pipeline = serde_json::from_value(body).expect("bounded pipeline");
+    assert_eq!(pipe.max_concurrent_partitions, Some(4));
+    assert_eq!(pipe.run_timeout_secs, Some(3600));
+    assert_eq!(pipe.partition_timeout_secs, Some(600));
+
+    // 3. Invalid bounds and cross-field constraint return 422 on PATCH /schedule.
+    for invalid in [
+        json!({ "max_concurrent_partitions": 0 }),
+        json!({ "max_concurrent_partitions": 1001 }),
+        json!({ "run_timeout_secs": 59 }),
+        json!({ "run_timeout_secs": 604_801 }),
+        json!({ "partition_timeout_secs": 29 }),
+        json!({ "partition_timeout_secs": 86_401 }),
+        json!({ "run_timeout_secs": 300, "partition_timeout_secs": 600 }),
+    ] {
+        let (st, err) = send_json(
+            &fx.app,
+            Method::PATCH,
+            &format!("/api/pipelines/{}/schedule", pipe.id),
+            Some(&fx.operator_tok),
+            Some(invalid),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "err: {err}");
+    }
+
+    // 4. Omitting fields preserves existing limits; explicit null clears them to None.
+    let (st, kept_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "max_concurrent_partitions": 8 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "kept: {kept_body}");
+    let kept: Pipeline = serde_json::from_value(kept_body).expect("kept pipeline");
+    assert_eq!(kept.max_concurrent_partitions, Some(8));
+    assert_eq!(kept.run_timeout_secs, Some(3600));
+    assert_eq!(kept.partition_timeout_secs, Some(600));
+
+    let (st, cleared_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "max_concurrent_partitions": null,
+            "run_timeout_secs": null,
+            "partition_timeout_secs": null
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "cleared: {cleared_body}");
+    let cleared: Pipeline = serde_json::from_value(cleared_body).expect("cleared pipeline");
+    assert_eq!(cleared.max_concurrent_partitions, None);
+    assert_eq!(cleared.run_timeout_secs, None);
+    assert_eq!(cleared.partition_timeout_secs, None);
+
+    // 5. PATCH /api/pipelines/{id} also validates and persists execution limits.
+    let (st, err) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "run_timeout_secs": 120, "partition_timeout_secs": 300 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "err: {err}");
+
+    let (st, updated_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "max_concurrent_partitions": 2,
+            "run_timeout_secs": 1800,
+            "partition_timeout_secs": 300
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "updated: {updated_body}");
+    let updated: Pipeline = serde_json::from_value(updated_body).expect("updated pipeline");
+    assert_eq!(updated.max_concurrent_partitions, Some(2));
+    assert_eq!(updated.run_timeout_secs, Some(1800));
+    assert_eq!(updated.partition_timeout_secs, Some(300));
+}
+
+#[tokio::test]
+async fn pipeline_concurrency_cap_allows_other_pipelines_to_lease_idle_workers() {
+    let fx = setup_fixture().await;
+
+    // Create a wide pipeline capped at 2 concurrent partitions and a small uncapped pipeline.
+    let (st, wide_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "wide-capped-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+            "max_concurrent_partitions": 2
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "wide: {wide_body}");
+    let wide_pipe: Pipeline = serde_json::from_value(wide_body).expect("wide pipe");
+
+    let (st, small_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "small-uncapped-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "small: {small_body}");
+    let small_pipe: Pipeline = serde_json::from_value(small_body).expect("small pipe");
+
+    // Start wide run with 5 partitions first, then small run with 2 partitions.
+    let (st, wide_run_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", wide_pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "partition_count": 5 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "wide run: {wide_run_body}");
+    let wide_run: Run = serde_json::from_value(wide_run_body).expect("wide run");
+    assert_eq!(wide_run.partitions.len(), 5);
+
+    let (st, small_run_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", small_pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "partition_count": 2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "small run: {small_run_body}");
+    let small_run: Run = serde_json::from_value(small_run_body).expect("small run");
+    assert_eq!(small_run.partitions.len(), 2);
+
+    let t0 = jiff::Timestamp::now();
+    let mut wide_leased = 0usize;
+    let mut small_leased = 0usize;
+
+    // 4 workers lease from the shared pool: wide gets at most 2, small gets the next 2.
+    for i in 1..=4 {
+        let part = fx
+            .store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: format!("worker-{i}"),
+                    run_id: None,
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease")
+            .expect("expected partition");
+        if part.run_id == wide_run.id {
+            wide_leased += 1;
+        } else if part.run_id == small_run.id {
+            small_leased += 1;
+        }
+    }
+    assert_eq!(wide_leased, 2, "wide pipeline must not exceed cap of 2");
+    assert_eq!(
+        small_leased, 2,
+        "small pipeline must lease idle workers while wide is capped"
+    );
+
+    // 5th worker gets None while wide still holds 2 unexpired leases (despite 3 pending).
+    let blocked = fx
+        .store
+        .lease_next_partition(
+            LeasePartitionRequest {
+                worker_id: "worker-5".to_owned(),
+                run_id: None,
+                lease_ttl_secs: Some(60),
+            },
+            t0,
+        )
+        .await
+        .expect("lease");
+    assert!(
+        blocked.is_none(),
+        "capped pipeline must not lease a 3rd concurrent partition"
+    );
+
+    // Once leases expire (t0 + 61s), workers can lease up to cap=2 again.
+    let t1 = t0 + jiff::SignedDuration::from_secs(61);
+    let mut resumed_wide = 0usize;
+    for i in 6..=7 {
+        let part = fx
+            .store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: format!("worker-{i}"),
+                    run_id: Some(wide_run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t1,
+            )
+            .await
+            .expect("lease after expiry")
+            .expect("partition available after lease expiry");
+        assert_eq!(part.run_id, wide_run.id);
+        resumed_wide += 1;
+    }
+    assert_eq!(resumed_wide, 2);
+    let still_capped = fx
+        .store
+        .lease_next_partition(
+            LeasePartitionRequest {
+                worker_id: "worker-8".to_owned(),
+                run_id: Some(wide_run.id),
+                lease_ttl_secs: Some(60),
+            },
+            t1,
+        )
+        .await
+        .expect("lease");
+    assert!(still_capped.is_none());
+}
+
+#[tokio::test]
+async fn scheduler_timeout_watchdog_reaps_partitions_and_runs_and_rejects_heartbeats() {
+    let fx = setup_fixture().await;
+
+    // --- Part A: Partition timeout -> retry with backoff -> exhaust -> run failed ---
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "part-timeout-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+            "retry_max_attempts": 2,
+            "retry_initial_delay_secs": 10,
+            "retry_max_delay_secs": 60,
+            "retry_backoff_multiplier": 2.0,
+            "partition_timeout_secs": 60
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "body: {body}");
+    let part_pipe: Pipeline = serde_json::from_value(body).expect("part pipe");
+
+    let (st, run_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", part_pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "partition_count": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "run: {run_body}");
+    let run_a: Run = serde_json::from_value(run_body).expect("run a");
+
+    let t0 = jiff::Timestamp::now();
+    let leased1 = fx
+        .store
+        .lease_next_partition(
+            LeasePartitionRequest {
+                worker_id: "worker-stuck".to_owned(),
+                run_id: Some(run_a.id),
+                lease_ttl_secs: Some(300),
+            },
+            t0,
+        )
+        .await
+        .expect("lease")
+        .expect("partition 1");
+    assert_eq!(leased1.attempts, 1);
+
+    // Before timeout (t0 + 30s): watchdog does nothing, heartbeat succeeds.
+    run_scheduler_tick(
+        fx.store.as_ref(),
+        &fx.events,
+        t0 + jiff::SignedDuration::from_secs(30),
+    )
+    .await
+    .expect("scheduler tick before timeout");
+    let hb_ok = fx
+        .store
+        .heartbeat_partition(
+            leased1.id,
+            HeartbeatRequest {
+                worker_id: "worker-stuck".to_owned(),
+                lease_ttl_secs: Some(300),
+                checkpoint: None,
+            },
+            t0 + jiff::SignedDuration::from_secs(30),
+        )
+        .await;
+    assert!(hb_ok.is_ok(), "heartbeat before timeout must succeed");
+
+    // Past partition_timeout_secs (t0 + 61s): heartbeat is rejected with Conflict (lease lost).
+    let t_expired = t0 + jiff::SignedDuration::from_secs(61);
+    let hb_err = fx
+        .store
+        .heartbeat_partition(
+            leased1.id,
+            HeartbeatRequest {
+                worker_id: "worker-stuck".to_owned(),
+                lease_ttl_secs: Some(300),
+                checkpoint: None,
+            },
+            t_expired,
+        )
+        .await
+        .expect_err("heartbeat past partition timeout must fail");
+    assert!(
+        matches!(hb_err, unbak_server::error::ServerError::Conflict(_)),
+        "expected Conflict (lease lost), got {hb_err:?}"
+    );
+
+    // Watchdog tick at t_expired reaps the timed-out partition and schedules retry (attempt 1 < 2).
+    let mut rx = fx.events.subscribe();
+    run_scheduler_tick(fx.store.as_ref(), &fx.events, t_expired)
+        .await
+        .expect("scheduler tick on partition timeout");
+
+    let run_after_retry = fx.store.get_run(run_a.id).await.expect("get run");
+    assert_eq!(run_after_retry.status, RunStatus::Running);
+    let part_after_retry = &run_after_retry.partitions[0];
+    assert_eq!(part_after_retry.status, PartitionStatus::Pending);
+    assert!(part_after_retry.lease_owner.is_none());
+    let next_at = part_after_retry
+        .next_attempt_at
+        .expect("timed-out partition with remaining attempts must have backoff");
+    assert!(next_at > t_expired);
+    assert_eq!(part_after_retry.error_kind.as_deref(), Some("timeout"));
+    assert!(
+        part_after_retry
+            .error_detail
+            .as_deref()
+            .unwrap_or("")
+            .contains("timed out"),
+        "expected timed out in error_detail, got {:?}",
+        part_after_retry.error_detail
+    );
+
+    let mut ev_kinds = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        ev_kinds.push(ev.event.kind);
+    }
+    assert!(ev_kinds.contains(&RealtimeEventKind::RunUpdated));
+    assert!(ev_kinds.contains(&RealtimeEventKind::PipelineUpdated));
+
+    // Attempt 2 times out -> attempts exhausted -> run fails with explicit timeout reason.
+    let leased2 = fx
+        .store
+        .lease_next_partition(
+            LeasePartitionRequest {
+                worker_id: "worker-stuck-2".to_owned(),
+                run_id: Some(run_a.id),
+                lease_ttl_secs: Some(300),
+            },
+            next_at,
+        )
+        .await
+        .expect("lease attempt 2")
+        .expect("partition attempt 2");
+    assert_eq!(leased2.attempts, 2);
+
+    let t_exhausted = next_at + jiff::SignedDuration::from_secs(61);
+    run_scheduler_tick(fx.store.as_ref(), &fx.events, t_exhausted)
+        .await
+        .expect("scheduler tick on exhausted partition timeout");
+
+    let failed_run_a = fx.store.get_run(run_a.id).await.expect("get failed run");
+    assert_eq!(failed_run_a.status, RunStatus::Failed);
+    assert_eq!(failed_run_a.partitions[0].status, PartitionStatus::Failed);
+    assert!(
+        failed_run_a
+            .failure_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("timed out"),
+        "expected timeout failure_reason on exhausted run, got {:?}",
+        failed_run_a.failure_reason
+    );
+
+    let mut ev_kinds_exhausted = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        ev_kinds_exhausted.push(ev.event.kind);
+    }
+    assert!(ev_kinds_exhausted.contains(&RealtimeEventKind::RunFailed));
+
+    // --- Part B: Run timeout -> fails active run, rejects heartbeats, triggers failure alert ---
+    let (st, run_pipe_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "run-timeout-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+            "run_timeout_secs": 120,
+            "partition_timeout_secs": 60
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "run pipe: {run_pipe_body}");
+    let run_pipe: Pipeline = serde_json::from_value(run_pipe_body).expect("run pipe");
+
+    // Set failure_warning_count = 1 so run timeout emits PipelineFailureWarning.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", run_pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "failure_warning_count": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, run_b_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", run_pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "partition_count": 2 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "run b: {run_b_body}");
+    let run_b: Run = serde_json::from_value(run_b_body).expect("run b");
+
+    let leased_b = fx
+        .store
+        .lease_next_partition(
+            LeasePartitionRequest {
+                worker_id: "worker-run-timeout".to_owned(),
+                run_id: Some(run_b.id),
+                lease_ttl_secs: Some(300),
+            },
+            run_b.started_at,
+        )
+        .await
+        .expect("lease b")
+        .expect("partition b");
+
+    let t_run_expired = run_b.started_at + jiff::SignedDuration::from_secs(121);
+    run_scheduler_tick(fx.store.as_ref(), &fx.events, t_run_expired)
+        .await
+        .expect("scheduler tick on run timeout");
+
+    let failed_run_b = fx.store.get_run(run_b.id).await.expect("get failed run b");
+    assert_eq!(failed_run_b.status, RunStatus::Failed);
+    assert!(failed_run_b.finished_at.is_some());
+    assert!(
+        failed_run_b
+            .failure_reason
+            .as_deref()
+            .unwrap_or("")
+            .contains("timed out")
+            && failed_run_b
+                .failure_reason
+                .as_deref()
+                .unwrap_or("")
+                .contains("120s"),
+        "expected run timeout failure_reason, got {:?}",
+        failed_run_b.failure_reason
+    );
+    for p in &failed_run_b.partitions {
+        assert_eq!(p.status, PartitionStatus::Failed);
+        assert!(p.lease_owner.is_none());
+    }
+
+    // Heartbeat for the previously leased partition fails with Conflict (lease lost).
+    let hb_after_run_timeout = fx
+        .store
+        .heartbeat_partition(
+            leased_b.id,
+            HeartbeatRequest {
+                worker_id: "worker-run-timeout".to_owned(),
+                lease_ttl_secs: Some(300),
+                checkpoint: None,
+            },
+            t_run_expired,
+        )
+        .await
+        .expect_err("heartbeat after run timeout must fail");
+    assert!(matches!(
+        hb_after_run_timeout,
+        unbak_server::error::ServerError::Conflict(_)
+    ));
+
+    let mut ev_kinds_b = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        ev_kinds_b.push(ev.event.kind);
+    }
+    assert!(ev_kinds_b.contains(&RealtimeEventKind::RunFailed));
+    assert!(ev_kinds_b.contains(&RealtimeEventKind::PipelineUpdated));
+
+    let updated_run_pipe = fx
+        .store
+        .list_pipelines()
+        .await
+        .expect("list pipelines")
+        .into_iter()
+        .find(|p| p.id == run_pipe.id)
+        .expect("run_pipe present");
+    assert_eq!(updated_run_pipe.consecutive_failures, 1);
 }

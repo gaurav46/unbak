@@ -9524,6 +9524,9 @@ export const handlers: HttpHandler[] = [
         retry_initial_delay_secs: pipe.retry_initial_delay_secs,
         retry_max_delay_secs: pipe.retry_max_delay_secs,
         retry_backoff_multiplier: pipe.retry_backoff_multiplier,
+        max_concurrent_partitions: pipe.max_concurrent_partitions ?? null,
+        run_timeout_secs: pipe.run_timeout_secs ?? null,
+        partition_timeout_secs: pipe.partition_timeout_secs ?? null,
         destination_namespace_mode: pipe.destination_namespace_mode,
         destination_namespace_format: pipe.destination_namespace_format ?? null,
         destination_table_prefix: pipe.destination_table_prefix ?? null,
@@ -9749,6 +9752,9 @@ export const handlers: HttpHandler[] = [
         retry_initial_delay_secs: cfg.retry_initial_delay_secs ?? 10,
         retry_max_delay_secs: cfg.retry_max_delay_secs ?? 300,
         retry_backoff_multiplier: cfg.retry_backoff_multiplier ?? 2.0,
+        max_concurrent_partitions: cfg.max_concurrent_partitions ?? null,
+        run_timeout_secs: cfg.run_timeout_secs ?? null,
+        partition_timeout_secs: cfg.partition_timeout_secs ?? null,
         destination_namespace_mode: cfg.destination_namespace_mode ?? 'destination_defined',
         destination_namespace_format: cfg.destination_namespace_format ?? null,
         destination_table_prefix: cfg.destination_table_prefix ?? null,
@@ -10016,6 +10022,9 @@ export const handlers: HttpHandler[] = [
         retry_initial_delay_secs: source.retry_initial_delay_secs,
         retry_max_delay_secs: source.retry_max_delay_secs,
         retry_backoff_multiplier: source.retry_backoff_multiplier,
+        max_concurrent_partitions: source.max_concurrent_partitions ?? null,
+        run_timeout_secs: source.run_timeout_secs ?? null,
+        partition_timeout_secs: source.partition_timeout_secs ?? null,
         destination_namespace_mode: nextDestMode,
         destination_namespace_format: nextDestMode === 'custom' ? nextDestFormat : null,
         destination_table_prefix: nextDestPrefix,
@@ -10125,6 +10134,38 @@ export const handlers: HttpHandler[] = [
       ) {
         throw validation('retry_backoff_multiplier must be between 1.0 and 10.0');
       }
+      const maxConcurrentPartitions = body.max_concurrent_partitions ?? null;
+      const runTimeoutSecs = body.run_timeout_secs ?? null;
+      const partitionTimeoutSecs = body.partition_timeout_secs ?? null;
+      if (
+        maxConcurrentPartitions !== null &&
+        (!Number.isInteger(maxConcurrentPartitions) ||
+          maxConcurrentPartitions < 1 ||
+          maxConcurrentPartitions > 1000)
+      ) {
+        throw validation('max_concurrent_partitions must be between 1 and 1000');
+      }
+      if (
+        runTimeoutSecs !== null &&
+        (!Number.isInteger(runTimeoutSecs) || runTimeoutSecs < 60 || runTimeoutSecs > 604800)
+      ) {
+        throw validation('run_timeout_secs must be between 60 and 604800');
+      }
+      if (
+        partitionTimeoutSecs !== null &&
+        (!Number.isInteger(partitionTimeoutSecs) ||
+          partitionTimeoutSecs < 30 ||
+          partitionTimeoutSecs > 86400)
+      ) {
+        throw validation('partition_timeout_secs must be between 30 and 86400');
+      }
+      if (
+        runTimeoutSecs !== null &&
+        partitionTimeoutSecs !== null &&
+        partitionTimeoutSecs > runTimeoutSecs
+      ) {
+        throw validation('partition_timeout_secs must not exceed run_timeout_secs');
+      }
       const driftPolicy =
         body.drift_policy ?? (policy.environment === 'lower-env' ? 'block_breaking' : 'warn');
       const preRunFreshnessLimitSecs = body.pre_run_freshness_limit_secs ?? 900;
@@ -10200,6 +10241,9 @@ export const handlers: HttpHandler[] = [
         retry_initial_delay_secs: retryInitialDelaySecs,
         retry_max_delay_secs: retryMaxDelaySecs,
         retry_backoff_multiplier: retryBackoffMultiplier,
+        max_concurrent_partitions: maxConcurrentPartitions,
+        run_timeout_secs: runTimeoutSecs,
+        partition_timeout_secs: partitionTimeoutSecs,
         destination_namespace_mode: destMode,
         destination_namespace_format: destFormat,
         destination_table_prefix: destPrefix,
@@ -10438,6 +10482,46 @@ export const handlers: HttpHandler[] = [
     ) {
       throw validation('retry_backoff_multiplier must be between 1.0 and 10.0');
     }
+    const nextMaxConcurrentPartitions = Object.hasOwn(body, 'max_concurrent_partitions')
+      ? (body.max_concurrent_partitions ?? null)
+      : (existing.max_concurrent_partitions ?? null);
+    const nextRunTimeoutSecs = Object.hasOwn(body, 'run_timeout_secs')
+      ? (body.run_timeout_secs ?? null)
+      : (existing.run_timeout_secs ?? null);
+    const nextPartitionTimeoutSecs = Object.hasOwn(body, 'partition_timeout_secs')
+      ? (body.partition_timeout_secs ?? null)
+      : (existing.partition_timeout_secs ?? null);
+    if (
+      nextMaxConcurrentPartitions !== null &&
+      (!Number.isInteger(nextMaxConcurrentPartitions) ||
+        nextMaxConcurrentPartitions < 1 ||
+        nextMaxConcurrentPartitions > 1000)
+    ) {
+      throw validation('max_concurrent_partitions must be between 1 and 1000');
+    }
+    if (
+      nextRunTimeoutSecs !== null &&
+      (!Number.isInteger(nextRunTimeoutSecs) ||
+        nextRunTimeoutSecs < 60 ||
+        nextRunTimeoutSecs > 604800)
+    ) {
+      throw validation('run_timeout_secs must be between 60 and 604800');
+    }
+    if (
+      nextPartitionTimeoutSecs !== null &&
+      (!Number.isInteger(nextPartitionTimeoutSecs) ||
+        nextPartitionTimeoutSecs < 30 ||
+        nextPartitionTimeoutSecs > 86400)
+    ) {
+      throw validation('partition_timeout_secs must be between 30 and 86400');
+    }
+    if (
+      nextRunTimeoutSecs !== null &&
+      nextPartitionTimeoutSecs !== null &&
+      nextPartitionTimeoutSecs > nextRunTimeoutSecs
+    ) {
+      throw validation('partition_timeout_secs must not exceed run_timeout_secs');
+    }
 
     const sink = state.sinks.find((s) => s.id === nextSinkId);
     const nextDestMode = body.destination_namespace_mode ?? existing.destination_namespace_mode;
@@ -10492,6 +10576,9 @@ export const handlers: HttpHandler[] = [
     existing.retry_initial_delay_secs = nextRetryInitialDelaySecs;
     existing.retry_max_delay_secs = nextRetryMaxDelaySecs;
     existing.retry_backoff_multiplier = nextRetryBackoffMultiplier;
+    existing.max_concurrent_partitions = nextMaxConcurrentPartitions;
+    existing.run_timeout_secs = nextRunTimeoutSecs;
+    existing.partition_timeout_secs = nextPartitionTimeoutSecs;
     existing.destination_namespace_mode = nextDestMode;
     existing.destination_namespace_format = nextDestMode === 'custom' ? nextDestFormat : null;
     existing.destination_table_prefix = nextDestPrefix;
@@ -10822,6 +10909,47 @@ export const handlers: HttpHandler[] = [
       throw validation('retry_backoff_multiplier must be between 1.0 and 10.0');
     }
 
+    const nextMaxConcurrentPartitions = Object.hasOwn(body, 'max_concurrent_partitions')
+      ? (body.max_concurrent_partitions ?? null)
+      : (pipe.max_concurrent_partitions ?? null);
+    const nextRunTimeoutSecs = Object.hasOwn(body, 'run_timeout_secs')
+      ? (body.run_timeout_secs ?? null)
+      : (pipe.run_timeout_secs ?? null);
+    const nextPartitionTimeoutSecs = Object.hasOwn(body, 'partition_timeout_secs')
+      ? (body.partition_timeout_secs ?? null)
+      : (pipe.partition_timeout_secs ?? null);
+    if (
+      nextMaxConcurrentPartitions !== null &&
+      (!Number.isInteger(nextMaxConcurrentPartitions) ||
+        nextMaxConcurrentPartitions < 1 ||
+        nextMaxConcurrentPartitions > 1000)
+    ) {
+      throw validation('max_concurrent_partitions must be between 1 and 1000');
+    }
+    if (
+      nextRunTimeoutSecs !== null &&
+      (!Number.isInteger(nextRunTimeoutSecs) ||
+        nextRunTimeoutSecs < 60 ||
+        nextRunTimeoutSecs > 604800)
+    ) {
+      throw validation('run_timeout_secs must be between 60 and 604800');
+    }
+    if (
+      nextPartitionTimeoutSecs !== null &&
+      (!Number.isInteger(nextPartitionTimeoutSecs) ||
+        nextPartitionTimeoutSecs < 30 ||
+        nextPartitionTimeoutSecs > 86400)
+    ) {
+      throw validation('partition_timeout_secs must be between 30 and 86400');
+    }
+    if (
+      nextRunTimeoutSecs !== null &&
+      nextPartitionTimeoutSecs !== null &&
+      nextPartitionTimeoutSecs > nextRunTimeoutSecs
+    ) {
+      throw validation('partition_timeout_secs must not exceed run_timeout_secs');
+    }
+
     const wasEnabled = pipe.schedule_enabled;
     const wasAutoDisabled = Boolean(pipe.auto_disabled_at);
 
@@ -10838,6 +10966,9 @@ export const handlers: HttpHandler[] = [
     pipe.retry_initial_delay_secs = nextRetryInitialDelaySecs;
     pipe.retry_max_delay_secs = nextRetryMaxDelaySecs;
     pipe.retry_backoff_multiplier = nextRetryBackoffMultiplier;
+    pipe.max_concurrent_partitions = nextMaxConcurrentPartitions;
+    pipe.run_timeout_secs = nextRunTimeoutSecs;
+    pipe.partition_timeout_secs = nextPartitionTimeoutSecs;
 
     if (nextCron === null) {
       pipe.auto_disabled_at = null;

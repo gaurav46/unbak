@@ -2144,8 +2144,24 @@
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
           },
+          "max_concurrent_partitions": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
+          },
+          "partition_timeout_secs": {
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "policy_id": {
             "format": "uuid",
@@ -2188,6 +2204,14 @@
             "maximum": 86400,
             "minimum": 1,
             "type": "integer"
+          },
+          "run_timeout_secs": {
+            "maximum": 604800,
+            "minimum": 60,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "schedule_cron": {
             "type": [
@@ -4607,6 +4631,14 @@
               "null"
             ]
           },
+          "max_concurrent_partitions": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -4614,6 +4646,14 @@
             "format": "date-time",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "partition_timeout_secs": {
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -4679,6 +4719,14 @@
             "maximum": 86400,
             "minimum": 1,
             "type": "integer"
+          },
+          "run_timeout_secs": {
+            "maximum": 604800,
+            "minimum": 60,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "schedule_cron": {
             "type": [
@@ -4812,8 +4860,24 @@
             "minimum": 1,
             "type": "integer"
           },
+          "max_concurrent_partitions": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
+          },
+          "partition_timeout_secs": {
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "policy_id": {
             "format": "uuid",
@@ -4856,6 +4920,14 @@
             "maximum": 86400,
             "minimum": 1,
             "type": "integer"
+          },
+          "run_timeout_secs": {
+            "maximum": 604800,
+            "minimum": 60,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "schedule_cron": {
             "type": [
@@ -8206,6 +8278,12 @@
             },
             "type": "array"
           },
+          "failure_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "finished_at": {
             "format": "date-time",
             "type": [
@@ -10423,8 +10501,24 @@
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
           },
+          "max_concurrent_partitions": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
+          },
+          "partition_timeout_secs": {
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "policy_id": {
             "format": "uuid",
@@ -10467,6 +10561,14 @@
             "maximum": 86400,
             "minimum": 1,
             "type": "integer"
+          },
+          "run_timeout_secs": {
+            "maximum": 604800,
+            "minimum": 60,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "schedule_cron": {
             "type": [
@@ -10529,6 +10631,22 @@
             "minimum": 1,
             "type": "integer"
           },
+          "max_concurrent_partitions": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "partition_timeout_secs": {
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "retry_backoff_multiplier": {
             "maximum": 10.0,
             "minimum": 1.0,
@@ -10548,6 +10666,14 @@
             "maximum": 86400,
             "minimum": 1,
             "type": "integer"
+          },
+          "run_timeout_secs": {
+            "maximum": 604800,
+            "minimum": 60,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "schedule_cron": {
             "type": [

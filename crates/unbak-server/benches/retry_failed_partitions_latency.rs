@@ -98,6 +98,7 @@ fn build_failed_run(
         selected_tables: None,
         policy_tables_total: None,
         clear_only: false,
+        failure_reason: None,
         partitions: stored_parts,
     };
     (run, keys)

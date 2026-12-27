@@ -262,6 +262,14 @@ pub const MIGRATION_0025_UP: &str =
 pub const MIGRATION_0025_DOWN: &str =
     include_str!("../../../migrations/0025_run_stage_timeline.down.sql");
 
+/// Embedded SQL for `migrations/0026_pipeline_execution_limits.up.sql`.
+pub const MIGRATION_0026_UP: &str =
+    include_str!("../../../migrations/0026_pipeline_execution_limits.up.sql");
+
+/// Embedded SQL for `migrations/0026_pipeline_execution_limits.down.sql`.
+pub const MIGRATION_0026_DOWN: &str =
+    include_str!("../../../migrations/0026_pipeline_execution_limits.down.sql");
+
 /// List all workspace-managed pipeline tags in deterministic case-insensitive name order.
 pub const LIST_PIPELINE_TAGS_SQL: &str = r#"
 SELECT id, name, color, created_by, created_at
@@ -412,7 +420,8 @@ LIMIT $3
 OFFSET $4;
 "#;
 
-/// Atomically lease the next pending or expired-lease partition using `FOR UPDATE SKIP LOCKED`.
+/// Atomically lease the next pending or expired-lease partition using `FOR UPDATE SKIP LOCKED`,
+/// enforcing optional per-pipeline `max_concurrent_partitions` caps.
 ///
 /// Parameters:
 /// - `$1`: `worker_id` (`TEXT`)
@@ -420,22 +429,38 @@ OFFSET $4;
 /// - `$3`: optional `run_id` (`UUID`, nullable)
 pub const LEASE_NEXT_PARTITION_SQL: &str = r#"
 WITH candidate AS (
-    SELECT id
-    FROM run_partitions
-    WHERE ($3::uuid IS NULL OR run_id = $3)
+    SELECT rp.id
+    FROM run_partitions rp
+    JOIN runs r ON r.id = rp.run_id
+    LEFT JOIN pipelines p ON p.id = r.pipeline_id
+    WHERE ($3::uuid IS NULL OR rp.run_id = $3)
+      AND r.status IN ('planned', 'running')
       AND (
-          (status = 'pending' AND (next_attempt_at IS NULL OR next_attempt_at <= now()))
-          OR (status = 'leased' AND lease_expires_at <= now())
+          (rp.status = 'pending' AND (rp.next_attempt_at IS NULL OR rp.next_attempt_at <= now()))
+          OR (rp.status = 'leased' AND rp.lease_expires_at <= now())
       )
-      AND attempts < max_attempts
-    ORDER BY created_at ASC, id ASC
-    FOR UPDATE SKIP LOCKED
+      AND rp.attempts < rp.max_attempts
+      AND (
+          p.max_concurrent_partitions IS NULL
+          OR (
+              SELECT COUNT(*)
+              FROM run_partitions active_rp
+              JOIN runs active_r ON active_r.id = active_rp.run_id
+              WHERE active_r.pipeline_id = r.pipeline_id
+                AND active_r.status IN ('planned', 'running')
+                AND active_rp.status = 'leased'
+                AND active_rp.lease_expires_at > now()
+          ) < p.max_concurrent_partitions
+      )
+    ORDER BY rp.created_at ASC, rp.id ASC
+    FOR UPDATE OF rp SKIP LOCKED
     LIMIT 1
 )
 UPDATE run_partitions rp
 SET status = 'leased',
     lease_owner = $1,
     lease_expires_at = now() + make_interval(secs => $2),
+    leased_at = now(),
     next_attempt_at = NULL,
     attempts = rp.attempts + 1,
     started_at = COALESCE(rp.started_at, now()),
@@ -448,20 +473,36 @@ RETURNING rp.*;
 
 /// Renew the lease and optionally persist a value-free checkpoint for an active worker partition.
 ///
+/// Rejects renewals if the parent run is no longer active or if the pipeline's `run_timeout_secs`
+/// or `partition_timeout_secs` has been exceeded so workers cancel local execution on lease loss.
+///
 /// Parameters:
 /// - `$1`: `partition_row_id` (`UUID`)
 /// - `$2`: `worker_id` (`TEXT`)
 /// - `$3`: `lease_ttl_secs` (`BIGINT`)
 /// - `$4`: optional `checkpoint` (`JSONB`)
 pub const HEARTBEAT_PARTITION_SQL: &str = r#"
-UPDATE run_partitions
+UPDATE run_partitions rp
 SET lease_expires_at = now() + make_interval(secs => $3),
-    checkpoint = COALESCE($4, checkpoint),
+    checkpoint = COALESCE($4, rp.checkpoint),
     updated_at = now()
-WHERE id = $1
-  AND status = 'leased'
-  AND lease_owner = $2
-RETURNING *;
+FROM runs r
+LEFT JOIN pipelines p ON p.id = r.pipeline_id
+WHERE rp.id = $1
+  AND r.id = rp.run_id
+  AND r.status IN ('planned', 'running')
+  AND rp.status = 'leased'
+  AND rp.lease_owner = $2
+  AND (
+      p.run_timeout_secs IS NULL
+      OR now() < r.started_at + make_interval(secs => p.run_timeout_secs)
+  )
+  AND (
+      p.partition_timeout_secs IS NULL
+      OR COALESCE(rp.leased_at, rp.started_at) IS NULL
+      OR now() < COALESCE(rp.leased_at, rp.started_at) + make_interval(secs => p.partition_timeout_secs)
+  )
+RETURNING rp.*;
 "#;
 
 /// Idempotently complete a leased partition and persist its write manifest before releasing the
@@ -974,8 +1015,8 @@ mod tests {
         // Audit log append-only trigger enforced and reverted.
         assert!(MIGRATION_0001_UP.contains("trg_audit_log_append_only"));
         assert!(MIGRATION_0001_DOWN.contains("DROP TRIGGER IF EXISTS trg_audit_log_append_only"));
-        // Lease SQL uses FOR UPDATE SKIP LOCKED.
-        assert!(LEASE_NEXT_PARTITION_SQL.contains("FOR UPDATE SKIP LOCKED"));
+        // Lease SQL uses FOR UPDATE OF rp SKIP LOCKED.
+        assert!(LEASE_NEXT_PARTITION_SQL.contains("FOR UPDATE OF rp SKIP LOCKED"));
 
         // Migration 0002: granular RBAC + NIST PQC metadata and clean rollback.
         let m2_tables = [
@@ -1235,7 +1276,7 @@ mod tests {
         );
         assert!(
             LEASE_NEXT_PARTITION_SQL
-                .contains("next_attempt_at IS NULL OR next_attempt_at <= now()")
+                .contains("rp.next_attempt_at IS NULL OR rp.next_attempt_at <= now()")
         );
         assert!(LEASE_NEXT_PARTITION_SQL.contains("next_attempt_at = NULL"));
         assert!(FAIL_PARTITION_SQL.contains("next_attempt_at = CASE"));
@@ -1283,6 +1324,24 @@ mod tests {
         assert!(MIGRATION_0025_DOWN.contains("DROP COLUMN IF EXISTS wave_index"));
         assert!(MIGRATION_0025_DOWN.contains("DROP COLUMN IF EXISTS wave_order"));
         assert!(MIGRATION_0025_DOWN.contains("DROP COLUMN IF EXISTS commit_started_at"));
+
+        // Migration 0026: per-pipeline concurrency caps, execution timeouts, run failure_reason.
+        assert!(MIGRATION_0026_UP.contains("ADD COLUMN max_concurrent_partitions"));
+        assert!(MIGRATION_0026_UP.contains("ADD COLUMN run_timeout_secs"));
+        assert!(MIGRATION_0026_UP.contains("ADD COLUMN partition_timeout_secs"));
+        assert!(MIGRATION_0026_UP.contains("chk_pipelines_timeout_bounds"));
+        assert!(MIGRATION_0026_UP.contains("ADD COLUMN failure_reason TEXT"));
+        assert!(MIGRATION_0026_UP.contains("ADD COLUMN leased_at TIMESTAMPTZ"));
+        assert!(
+            MIGRATION_0026_DOWN.contains("DROP CONSTRAINT IF EXISTS chk_pipelines_timeout_bounds")
+        );
+        assert!(MIGRATION_0026_DOWN.contains("DROP COLUMN IF EXISTS max_concurrent_partitions"));
+        assert!(MIGRATION_0026_DOWN.contains("DROP COLUMN IF EXISTS failure_reason"));
+        assert!(MIGRATION_0026_DOWN.contains("DROP COLUMN IF EXISTS leased_at"));
+        assert!(LEASE_NEXT_PARTITION_SQL.contains("p.max_concurrent_partitions"));
+        assert!(LEASE_NEXT_PARTITION_SQL.contains("FOR UPDATE OF rp SKIP LOCKED"));
+        assert!(HEARTBEAT_PARTITION_SQL.contains("p.run_timeout_secs"));
+        assert!(HEARTBEAT_PARTITION_SQL.contains("p.partition_timeout_secs"));
     }
 
     #[test]
