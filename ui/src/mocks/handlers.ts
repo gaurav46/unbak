@@ -813,6 +813,10 @@ function filterMockAuditEntries(url: URL) {
   const actorId = url.searchParams.get('actor_id')?.trim() || null;
   const actorRole = url.searchParams.get('actor_role')?.trim().toLowerCase() || null;
   const action = url.searchParams.get('action')?.trim() || null;
+  const rawStatus = url.searchParams.get('status')?.trim().toLowerCase() || null;
+  if (rawStatus !== null && rawStatus !== 'succeeded' && rawStatus !== 'failed') {
+    throw badRequest('unsupported audit status; expected `succeeded` or `failed`');
+  }
   const resourceKind = url.searchParams.get('resource_kind')?.trim().toLowerCase() || null;
   const resourceId = url.searchParams.get('resource_id')?.trim().toLowerCase() || null;
   const rawFrom = url.searchParams.get('from')?.trim() || null;
@@ -842,6 +846,7 @@ function filterMockAuditEntries(url: URL) {
     if (actorId && entry.actor_id !== actorId) return false;
     if (actorRole && entry.actor_role.toLowerCase() !== actorRole) return false;
     if (action && !entry.action.startsWith(action)) return false;
+    if (rawStatus && (entry.status ?? 'succeeded') !== rawStatus) return false;
     if (resourceKind && entry.resource_kind.toLowerCase() !== resourceKind) return false;
     if (resourceId && entry.resource_id.toLowerCase() !== resourceId) return false;
     if (fromMs !== null || toMs !== null) {
@@ -4451,6 +4456,7 @@ export const handlers: HttpHandler[] = [
           actor_id: url.searchParams.get('actor_id')?.trim() || null,
           actor_role: url.searchParams.get('actor_role')?.trim() || null,
           action: url.searchParams.get('action')?.trim() || null,
+          status: url.searchParams.get('status')?.trim().toLowerCase() || null,
           resource_kind: url.searchParams.get('resource_kind')?.trim() || null,
           resource_id: url.searchParams.get('resource_id')?.trim() || null,
           from: url.searchParams.get('from')?.trim() || null,
@@ -4478,6 +4484,8 @@ export const handlers: HttpHandler[] = [
           'actor_id',
           'actor_role',
           'action',
+          'status',
+          'error_message',
           'resource_kind',
           'resource_id',
           'metadata',
@@ -4494,6 +4502,8 @@ export const handlers: HttpHandler[] = [
           entry.actor_id ?? '',
           entry.actor_role,
           entry.action,
+          entry.status ?? 'succeeded',
+          entry.error_message ?? '',
           entry.resource_kind,
           entry.resource_id,
           JSON.stringify(entry.metadata ?? {}),

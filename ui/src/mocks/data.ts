@@ -587,6 +587,8 @@ async function appendMockAuditEntryWithPqc(
     actor_id: string | null;
     actor_role: string;
     action: string;
+    status?: 'succeeded' | 'failed';
+    error_message?: string | null;
     resource_kind: string;
     resource_id: string;
     metadata: Record<string, unknown>;
@@ -596,6 +598,8 @@ async function appendMockAuditEntryWithPqc(
   const id = nextAuditId(state);
   const occurred_at = new Date().toISOString();
   const prev_hash = state.auditEntries.at(-1)?.entry_hash ?? GENESIS_AUDIT_HASH;
+  const status = event.status ?? 'succeeded';
+  const error_message = event.error_message?.trim() || undefined;
   const canonicalPayload = JSON.stringify({
     seq,
     id,
@@ -603,6 +607,8 @@ async function appendMockAuditEntryWithPqc(
     actor_id: event.actor_id,
     actor_role: event.actor_role,
     action: event.action,
+    status,
+    error_message: error_message ?? null,
     resource_kind: event.resource_kind,
     resource_id: event.resource_id,
     metadata: event.metadata,
@@ -617,6 +623,8 @@ async function appendMockAuditEntryWithPqc(
     actor_id: event.actor_id,
     actor_role: event.actor_role,
     action: event.action,
+    status,
+    ...(error_message ? { error_message } : {}),
     resource_kind: event.resource_kind,
     resource_id: event.resource_id,
     metadata: event.metadata,
@@ -636,6 +644,8 @@ export async function appendMockAuditEntry(
     actor_id: string | null;
     actor_role: string;
     action: string;
+    status?: 'succeeded' | 'failed';
+    error_message?: string | null;
     resource_kind: string;
     resource_id: string;
     metadata: Record<string, unknown>;

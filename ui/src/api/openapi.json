@@ -385,6 +385,12 @@
           "entry_hash": {
             "type": "string"
           },
+          "error_message": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "id": {
             "format": "uuid",
             "type": "string"
@@ -424,6 +430,13 @@
           "seq": {
             "minimum": 1,
             "type": "integer"
+          },
+          "status": {
+            "enum": [
+              "succeeded",
+              "failed"
+            ],
+            "type": "string"
           }
         },
         "required": [
@@ -432,6 +445,7 @@
           "occurred_at",
           "actor_role",
           "action",
+          "status",
           "resource_kind",
           "resource_id",
           "metadata",
@@ -11557,6 +11571,19 @@
             }
           },
           {
+            "description": "Filter by operation outcome (`succeeded` or `failed`)",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "enum": [
+                "succeeded",
+                "failed"
+              ],
+              "type": "string"
+            }
+          },
+          {
             "description": "Filter by target resource kind (case-insensitive, e.g. policy, run)",
             "in": "query",
             "name": "resource_kind",
@@ -11745,6 +11772,19 @@
             "name": "action",
             "required": false,
             "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Filter by operation outcome (`succeeded` or `failed`)",
+            "in": "query",
+            "name": "status",
+            "required": false,
+            "schema": {
+              "enum": [
+                "succeeded",
+                "failed"
+              ],
               "type": "string"
             }
           },

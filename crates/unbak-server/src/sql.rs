@@ -262,6 +262,14 @@ pub const MIGRATION_0025_UP: &str =
 pub const MIGRATION_0025_DOWN: &str =
     include_str!("../../../migrations/0025_run_stage_timeline.down.sql");
 
+/// Embedded SQL for `migrations/0026_audit_log_status_and_error.up.sql`.
+pub const MIGRATION_0026_UP: &str =
+    include_str!("../../../migrations/0026_audit_log_status_and_error.up.sql");
+
+/// Embedded SQL for `migrations/0026_audit_log_status_and_error.down.sql`.
+pub const MIGRATION_0026_DOWN: &str =
+    include_str!("../../../migrations/0026_audit_log_status_and_error.down.sql");
+
 /// List all workspace-managed pipeline tags in deterministic case-insensitive name order.
 pub const LIST_PIPELINE_TAGS_SQL: &str = r#"
 SELECT id, name, color, created_by, created_at
@@ -549,11 +557,11 @@ RETURNING rp.*;
 /// Append an entry with optional NIST FIPS 204 `ML-DSA-65` detached signature to `audit_log`.
 pub const APPEND_AUDIT_LOG_SQL: &str = r#"
 INSERT INTO audit_log (
-    id, occurred_at, actor_id, actor_role, action,
+    id, occurred_at, actor_id, actor_role, action, status, error_message,
     resource_kind, resource_id, metadata, prev_hash, entry_hash,
     pqc_key_id, pqc_algorithm, pqc_signature_b64
-) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
-RETURNING seq, id, occurred_at, actor_id, actor_role, action,
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
+RETURNING seq, id, occurred_at, actor_id, actor_role, action, status, error_message,
           resource_kind, resource_id, metadata, prev_hash, entry_hash,
           pqc_key_id, pqc_algorithm, pqc_signature_b64;
 "#;
@@ -568,10 +576,11 @@ RETURNING seq, id, occurred_at, actor_id, actor_role, action,
 /// - `$5`: optional `resource_id` (`TEXT`, nullable, case-insensitive exact match)
 /// - `$6`: optional `from` inclusive UTC timestamp (`TIMESTAMPTZ`, nullable)
 /// - `$7`: optional `to` inclusive UTC timestamp (`TIMESTAMPTZ`, nullable)
-/// - `$8`: `limit` (`BIGINT`)
-/// - `$9`: `offset` (`BIGINT`)
+/// - `$8`: optional `status` (`TEXT`, nullable, exact match `'succeeded'` or `'failed'`)
+/// - `$9`: `limit` (`BIGINT`)
+/// - `$10`: `offset` (`BIGINT`)
 pub const LIST_AUDIT_LOG_SQL: &str = r#"
-SELECT seq, id, occurred_at, actor_id, actor_role, action,
+SELECT seq, id, occurred_at, actor_id, actor_role, action, status, error_message,
        resource_kind, resource_id, metadata, prev_hash, entry_hash,
        pqc_key_id, pqc_algorithm, pqc_signature_b64
 FROM audit_log
@@ -582,9 +591,10 @@ WHERE ($1::uuid IS NULL OR actor_id = $1)
   AND ($5::text IS NULL OR lower(resource_id) = lower($5))
   AND ($6::timestamptz IS NULL OR occurred_at >= $6)
   AND ($7::timestamptz IS NULL OR occurred_at <= $7)
+  AND ($8::text IS NULL OR status = $8)
 ORDER BY seq ASC
-LIMIT $8
-OFFSET $9;
+LIMIT $9
+OFFSET $10;
 "#;
 
 /// Count audit log entries matching the same optional filter predicates as [`LIST_AUDIT_LOG_SQL`].
@@ -597,7 +607,8 @@ WHERE ($1::uuid IS NULL OR actor_id = $1)
   AND ($4::text IS NULL OR lower(resource_kind) = lower($4))
   AND ($5::text IS NULL OR lower(resource_id) = lower($5))
   AND ($6::timestamptz IS NULL OR occurred_at >= $6)
-  AND ($7::timestamptz IS NULL OR occurred_at <= $7);
+  AND ($7::timestamptz IS NULL OR occurred_at <= $7)
+  AND ($8::text IS NULL OR status = $8);
 "#;
 
 /// Resolve effective permissions for a user in PostgreSQL (`(role_permissions U grants) \ denies`).
@@ -1077,11 +1088,13 @@ mod tests {
         assert!(LIST_AUDIT_LOG_SQL.contains("lower(resource_id) = lower($5)"));
         assert!(!LIST_AUDIT_LOG_SQL.contains("LIKE"));
         assert!(LIST_AUDIT_LOG_SQL.contains("ORDER BY seq ASC"));
-        assert!(LIST_AUDIT_LOG_SQL.contains("LIMIT $8"));
-        assert!(LIST_AUDIT_LOG_SQL.contains("OFFSET $9"));
+        assert!(LIST_AUDIT_LOG_SQL.contains("($8::text IS NULL OR status = $8)"));
+        assert!(LIST_AUDIT_LOG_SQL.contains("LIMIT $9"));
+        assert!(LIST_AUDIT_LOG_SQL.contains("OFFSET $10"));
         assert!(COUNT_AUDIT_LOG_SQL.contains("SELECT COUNT(*) AS total"));
         assert!(COUNT_AUDIT_LOG_SQL.contains("starts_with(action, $3)"));
         assert!(COUNT_AUDIT_LOG_SQL.contains("lower(resource_id) = lower($5)"));
+        assert!(COUNT_AUDIT_LOG_SQL.contains("($8::text IS NULL OR status = $8)"));
         assert!(!COUNT_AUDIT_LOG_SQL.contains("LIKE"));
 
         // Migration 0007: composite runs listing indexes and clean rollback.
@@ -1421,5 +1434,28 @@ mod tests {
         assert!(MIGRATION_0020_UP.contains("run_post_job_executions"));
         assert!(MIGRATION_0020_DOWN.contains("DROP COLUMN IF EXISTS post_job_scripts"));
         assert!(MIGRATION_0020_DOWN.contains("DROP TABLE IF EXISTS run_post_job_executions"));
+    }
+
+    #[test]
+    fn migration_0026_adds_audit_log_status_and_error_without_updates() {
+        assert!(
+            MIGRATION_0026_UP
+                .contains("ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'succeeded'")
+        );
+        assert!(MIGRATION_0026_UP.contains("CHECK (status IN ('succeeded', 'failed'))"));
+        assert!(MIGRATION_0026_UP.contains("ADD COLUMN IF NOT EXISTS error_message TEXT"));
+        assert!(MIGRATION_0026_UP.contains("CREATE INDEX IF NOT EXISTS idx_audit_log_status_seq"));
+        assert!(MIGRATION_0026_UP.contains("ON audit_log (status, seq)"));
+        assert!(
+            !MIGRATION_0026_UP
+                .to_ascii_uppercase()
+                .contains("UPDATE AUDIT_LOG"),
+            "migration 0026 must not UPDATE audit_log rows (trg_audit_log_append_only forbids mutations)"
+        );
+        assert!(MIGRATION_0026_DOWN.contains("DROP INDEX IF EXISTS idx_audit_log_status_seq;"));
+        assert!(MIGRATION_0026_DOWN.contains("DROP COLUMN IF EXISTS error_message"));
+        assert!(MIGRATION_0026_DOWN.contains("DROP COLUMN IF EXISTS status"));
+        assert!(APPEND_AUDIT_LOG_SQL.contains("status, error_message"));
+        assert!(LIST_AUDIT_LOG_SQL.contains("status, error_message"));
     }
 }

@@ -2499,6 +2499,7 @@ export interface components {
             actor_id?: string | null;
             actor_role: string;
             entry_hash: string;
+            error_message?: string | null;
             /** Format: uuid */
             id: string;
             metadata: unknown;
@@ -2511,6 +2512,8 @@ export interface components {
             resource_id: string;
             resource_kind: string;
             seq: number;
+            /** @enum {string} */
+            status: "succeeded" | "failed";
         };
         AuditListResponse: {
             chain_valid: boolean;
@@ -5148,6 +5151,8 @@ export interface operations {
                 actor_role?: string;
                 /** @description Filter by action prefix or exact action name (e.g. policy.version.approve or policy.) */
                 action?: string;
+                /** @description Filter by operation outcome (`succeeded` or `failed`) */
+                status?: "succeeded" | "failed";
                 /** @description Filter by target resource kind (case-insensitive, e.g. policy, run) */
                 resource_kind?: string;
                 /** @description Filter by exact target resource ID (case-insensitive, e.g. policy UUID or table name) */
@@ -5257,6 +5262,8 @@ export interface operations {
                 actor_role?: string;
                 /** @description Filter by action prefix or exact action name (e.g. policy.version.approve or policy.) */
                 action?: string;
+                /** @description Filter by operation outcome (`succeeded` or `failed`) */
+                status?: "succeeded" | "failed";
                 /** @description Filter by target resource kind (case-insensitive, e.g. policy, run) */
                 resource_kind?: string;
                 /** @description Filter by exact target resource ID (case-insensitive, e.g. policy UUID or table name) */

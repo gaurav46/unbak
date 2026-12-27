@@ -2022,6 +2022,13 @@ fn build_paths() -> Value {
             "schema": { "type": "string" }
         },
         {
+            "name": "status",
+            "in": "query",
+            "required": false,
+            "description": "Filter by operation outcome (`succeeded` or `failed`)",
+            "schema": { "type": "string", "enum": ["succeeded", "failed"] }
+        },
+        {
             "name": "resource_kind",
             "in": "query",
             "required": false,
@@ -6629,7 +6636,7 @@ fn build_schemas() -> Value {
         "AuditEntry",
         json!({
             "type": "object",
-            "required": ["seq", "id", "occurred_at", "actor_role", "action", "resource_kind", "resource_id", "metadata", "prev_hash", "entry_hash"],
+            "required": ["seq", "id", "occurred_at", "actor_role", "action", "status", "resource_kind", "resource_id", "metadata", "prev_hash", "entry_hash"],
             "properties": {
                 "seq": { "type": "integer", "minimum": 1 },
                 "id": { "type": "string", "format": "uuid" },
@@ -6637,6 +6644,8 @@ fn build_schemas() -> Value {
                 "actor_id": { "type": ["string", "null"], "format": "uuid" },
                 "actor_role": { "type": "string" },
                 "action": { "type": "string" },
+                "status": { "type": "string", "enum": ["succeeded", "failed"] },
+                "error_message": { "type": ["string", "null"] },
                 "resource_kind": { "type": "string" },
                 "resource_id": { "type": "string" },
                 "metadata": {},

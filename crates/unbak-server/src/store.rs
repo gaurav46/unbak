@@ -2171,6 +2171,8 @@ pub struct AuditListParams {
     pub from: Option<Timestamp>,
     /// Optional inclusive upper bound on `occurred_at` (UTC timestamp).
     pub to: Option<Timestamp>,
+    /// Optional operation status filter (`succeeded` or `failed`).
+    pub status: Option<crate::models::AuditStatus>,
 }
 
 impl AuditListParams {
@@ -2201,6 +2203,7 @@ impl AuditListParams {
             resource_id: clean(&self.resource_id),
             from: self.from,
             to: self.to,
+            status: self.status,
         })
     }
 }

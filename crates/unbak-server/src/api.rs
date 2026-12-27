@@ -1147,6 +1147,7 @@ async fn login(
                 "transport_crypto": pqc_transport,
                 "token_signature_algorithm": PQC_SIG_ALGORITHM
             }),
+            ..Default::default()
         })
         .await?;
 
@@ -4308,6 +4309,7 @@ async fn export_pipeline(
                 "export_version": exported.export_version,
                 "name": exported.pipeline.name,
             }),
+            ..Default::default()
         })
         .await?;
     Ok(Json(exported))
@@ -5787,10 +5789,30 @@ struct AuditListQuery {
     actor_id: Option<Uuid>,
     actor_role: Option<String>,
     action: Option<String>,
+    status: Option<String>,
     resource_kind: Option<String>,
     resource_id: Option<String>,
     from: Option<Timestamp>,
     to: Option<Timestamp>,
+}
+
+fn parse_audit_status_query(raw: Option<&str>) -> Result<Option<crate::models::AuditStatus>> {
+    match raw {
+        None => Ok(None),
+        Some(value) => {
+            let trimmed = value.trim();
+            if trimmed.is_empty() {
+                return Ok(None);
+            }
+            crate::models::AuditStatus::parse(trimmed)
+                .map(Some)
+                .ok_or_else(|| {
+                    ServerError::BadRequest(
+                        "unsupported audit status; expected `succeeded` or `failed`".to_owned(),
+                    )
+                })
+        }
+    }
 }
 
 async fn list_audit(
@@ -5811,6 +5833,7 @@ async fn list_audit(
             }
         },
     };
+    let status = parse_audit_status_query(query.status.as_deref())?;
     Ok(Json(
         state
             .store
@@ -5825,6 +5848,7 @@ async fn list_audit(
                 resource_id: query.resource_id,
                 from: query.from,
                 to: query.to,
+                status,
             })
             .await?,
     ))
@@ -5837,13 +5861,14 @@ struct AuditExportQuery {
     actor_id: Option<Uuid>,
     actor_role: Option<String>,
     action: Option<String>,
+    status: Option<String>,
     resource_kind: Option<String>,
     resource_id: Option<String>,
     from: Option<Timestamp>,
     to: Option<Timestamp>,
 }
 
-const AUDIT_CSV_HEADER: &str = "seq,id,occurred_at,actor_id,actor_role,action,resource_kind,resource_id,metadata,prev_hash,entry_hash,pqc_key_id,pqc_algorithm,pqc_signature_b64\r\n";
+const AUDIT_CSV_HEADER: &str = "seq,id,occurred_at,actor_id,actor_role,action,status,error_message,resource_kind,resource_id,metadata,prev_hash,entry_hash,pqc_key_id,pqc_algorithm,pqc_signature_b64\r\n";
 
 fn estimated_audit_entry_bytes(entries: &[AuditEntry]) -> usize {
     if entries
@@ -5915,6 +5940,8 @@ fn render_audit_csv(entries: &[AuditEntry], max_bytes: usize) -> (String, usize,
         let id = entry.id.to_string();
         let occurred_at = entry.occurred_at.to_string();
         let actor_id = entry.actor_id.map(|u| u.to_string()).unwrap_or_default();
+        let status = entry.status.as_str();
+        let error_message = entry.error_message.as_deref().unwrap_or_default();
         let metadata = serde_json::to_string(&entry.metadata).unwrap_or_else(|_| "{}".to_owned());
         let pqc_key_id = entry.pqc_key_id.as_deref().unwrap_or_default();
         let pqc_algorithm = entry.pqc_algorithm.as_deref().unwrap_or_default();
@@ -5926,6 +5953,8 @@ fn render_audit_csv(entries: &[AuditEntry], max_bytes: usize) -> (String, usize,
             actor_id.as_str(),
             entry.actor_role.as_str(),
             entry.action.as_str(),
+            status,
+            error_message,
             entry.resource_kind.as_str(),
             entry.resource_id.as_str(),
             metadata.as_str(),
@@ -6016,6 +6045,7 @@ async fn export_audit(
         }
     };
 
+    let status = parse_audit_status_query(query.status.as_deref())?;
     let params = AuditListParams {
         limit: query.limit,
         offset: Some(0),
@@ -6027,6 +6057,7 @@ async fn export_audit(
         resource_id: query.resource_id,
         from: query.from,
         to: query.to,
+        status,
     }
     .normalized()?;
 
@@ -6118,11 +6149,13 @@ async fn export_audit(
                 "actor_id": params.actor_id,
                 "actor_role": params.actor_role,
                 "action": params.action,
+                "status": params.status.map(crate::models::AuditStatus::as_str),
                 "resource_kind": params.resource_kind,
                 "resource_id": params.resource_id,
                 "from": params.from.map(|t| t.to_string()),
                 "to": params.to.map(|t| t.to_string()),
             }),
+            ..Default::default()
         })
         .await?;
 
@@ -6422,6 +6455,7 @@ async fn retry_notification_delivery(
                 "status": replayed.status,
                 "http_status": replayed.http_status,
             }),
+            ..Default::default()
         })
         .await?;
     Ok(Json(replayed))
@@ -6465,6 +6499,8 @@ mod audit_export_tests {
             actor_id: None,
             actor_role: "admin".to_owned(),
             action: "policy.version.approve".to_owned(),
+            status: crate::models::AuditStatus::Succeeded,
+            error_message: None,
             resource_kind: "policy_version".to_owned(),
             resource_id: format!("pv-{seq}"),
             metadata: json!({"note": "x".repeat(120)}),
@@ -6914,6 +6950,8 @@ mod audit_export_tests {
                 actor_id: Some(Uuid::new_v4()),
                 actor_role: "admin".to_owned(),
                 action: "policy.version.approve".to_owned(),
+                status: crate::models::AuditStatus::Succeeded,
+                error_message: None,
                 resource_kind: "policy_version".to_owned(),
                 resource_id: format!("pv-{seq}"),
                 metadata: json!({"note": format!("synthetic-entry-{seq}, \"quoted\""), "seq": seq}),

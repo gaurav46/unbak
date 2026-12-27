@@ -7020,6 +7020,38 @@ pub struct LineageEdge {
     pub created_at: Timestamp,
 }
 
+/// Structured operation outcome recorded on every [`AuditEntry`].
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum AuditStatus {
+    /// Operation completed without failure.
+    #[default]
+    Succeeded,
+    /// Operation failed, was rejected, or was aborted.
+    Failed,
+}
+
+impl AuditStatus {
+    /// Canonical lowercase wire and database representation (`"succeeded"` or `"failed"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Succeeded => "succeeded",
+            Self::Failed => "failed",
+        }
+    }
+
+    /// Parse a case-insensitive status query value (`"succeeded"` or `"failed"`).
+    #[must_use]
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "succeeded" => Some(Self::Succeeded),
+            "failed" => Some(Self::Failed),
+            _ => None,
+        }
+    }
+}
+
 /// Append-only, SHA-256 hash-chained & NIST FIPS 204 `ML-DSA-65` signed audit log entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct AuditEntry {
@@ -7035,6 +7067,12 @@ pub struct AuditEntry {
     pub actor_role: String,
     /// Action identifier (for example `"policy.approve"`, `"sample.unmask"`, `"run.start"`).
     pub action: String,
+    /// Operation outcome (`"succeeded"` or `"failed"`).
+    #[serde(default)]
+    pub status: AuditStatus,
+    /// Optional sanitized failure reason when `status == AuditStatus::Failed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_message: Option<String>,
     /// Target resource kind.
     pub resource_kind: String,
     /// Target resource identifier.

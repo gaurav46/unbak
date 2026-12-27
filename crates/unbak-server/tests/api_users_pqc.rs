@@ -2459,6 +2459,7 @@ async fn audit_filtering_and_export_endpoints_enforce_rbac_and_escape_csv() {
             resource_kind: "policy".to_owned(),
             resource_id: "=HYPERLINK(\"http://evil.invalid\")".to_owned(),
             metadata: json!({"note": "+cmd|' /C calc'!A0"}),
+            ..Default::default()
         })
         .await
         .expect("append formula entry");
@@ -3387,4 +3388,159 @@ async fn self_service_password_change_sheds_load_with_429_when_argon2_limiter_is
         too_many > 0,
         "expected Argon2Limiter saturation to shed excess change-password requests with 429"
     );
+}
+
+#[tokio::test]
+async fn audit_status_filter_and_export_sanitization() {
+    use axum::body::to_bytes;
+    use unbak_server::AuditEvent;
+    use unbak_server::models::{AuditEntry, AuditListResponse, AuditStatus};
+
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+
+    let admin = bootstrap_admin(&store, "audit.status.admin", "synthetic-admin-pass-1").await;
+    let keys = fetch_pqc_keys(&app).await;
+    let (st, login_val) =
+        pqc_login(&app, &keys, "audit.status.admin", "synthetic-admin-pass-1").await;
+    assert_eq!(st, StatusCode::OK);
+    let admin_login: LoginResponse = serde_json::from_value(login_val).expect("admin login");
+
+    let failed_one = store
+        .append_audit(AuditEvent {
+            actor_id: Some(admin.id),
+            actor_role: "admin".to_owned(),
+            action: "run.commit_rejected".to_owned(),
+            status: AuditStatus::Failed,
+            error_message: Some("=CMD|' /C calc'!A0 checksum mismatch".to_owned()),
+            resource_kind: "run".to_owned(),
+            resource_id: "run-fail-1".to_owned(),
+            metadata: json!({"reason": "checksum mismatch"}),
+        })
+        .await
+        .expect("append failed entry 1");
+
+    let failed_two = store
+        .append_audit(AuditEvent {
+            actor_id: Some(admin.id),
+            actor_role: "admin".to_owned(),
+            action: "probe.fail".to_owned(),
+            status: AuditStatus::Failed,
+            error_message: Some("connection timed out after 5000ms".to_owned()),
+            resource_kind: "probe_job".to_owned(),
+            resource_id: "probe-fail-2".to_owned(),
+            metadata: json!({"timeout_ms": 5000}),
+        })
+        .await
+        .expect("append failed entry 2");
+
+    // 1. GET /api/audit?status=failed&limit=1 returns only failed entries with accurate total/has_more.
+    let (st, page_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?status=failed&limit=1&offset=0",
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "expected 200: {page_val}");
+    let page: AuditListResponse = serde_json::from_value(page_val).expect("parse audit page");
+    assert!(page.chain_valid);
+    assert!(page.pqc_verified);
+    assert_eq!(page.total, 2);
+    assert!(page.has_more);
+    assert_eq!(page.entries.len(), 1);
+    assert_eq!(page.entries[0].id, failed_one.id);
+    assert_eq!(
+        page.entries[0].status,
+        unbak_server::models::AuditStatus::Failed
+    );
+    assert_eq!(
+        page.entries[0].error_message.as_deref(),
+        Some("=CMD|' /C calc'!A0 checksum mismatch")
+    );
+
+    // 2. GET /api/audit?status=invalid returns HTTP 400 with a clear validation message.
+    let (st, bad_val) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?status=invalid",
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "expected 400: {bad_val}");
+    assert!(
+        bad_val.to_string().contains("succeeded") && bad_val.to_string().contains("failed"),
+        "expected clear validation message: {bad_val}"
+    );
+
+    // 3. GET /api/audit/export?format=csv&status=failed returns only failed rows with sanitized error_message.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/audit/export?format=csv&status=failed")
+        .header(
+            "Authorization",
+            format!("Bearer {}", admin_login.access_token),
+        )
+        .body(Body::empty())
+        .expect("build csv export request");
+    let resp = app.clone().oneshot(req).await.expect("csv export");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let csv_bytes = to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("collect csv body");
+    let csv_text = String::from_utf8(csv_bytes.to_vec()).expect("utf8 csv");
+    assert!(
+        csv_text.starts_with(
+            "seq,id,occurred_at,actor_id,actor_role,action,status,error_message,resource_kind,"
+        ),
+        "CSV header must include status and error_message columns: {csv_text}"
+    );
+    assert!(
+        csv_text.contains("'=CMD|' /C calc'!A0 checksum mismatch"),
+        "CSV error_message cell must neutralize leading formula characters: {csv_text}"
+    );
+    assert!(csv_text.contains(&failed_one.id.to_string()));
+    assert!(csv_text.contains(&failed_two.id.to_string()));
+    assert!(!csv_text.contains("auth.login"));
+
+    // 4. GET /api/audit/export?format=json&status=failed returns JSON array with status and error_message.
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri("/api/audit/export?format=json&status=failed")
+        .header(
+            "Authorization",
+            format!("Bearer {}", admin_login.access_token),
+        )
+        .body(Body::empty())
+        .expect("build json export request");
+    let resp = app.clone().oneshot(req).await.expect("json export");
+    assert_eq!(resp.status(), StatusCode::OK);
+    let json_bytes = to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .expect("collect json body");
+    let exported: Vec<AuditEntry> =
+        serde_json::from_slice(&json_bytes).expect("parse exported json");
+    assert_eq!(exported.len(), 2);
+    assert!(
+        exported
+            .iter()
+            .all(|e| e.status == unbak_server::models::AuditStatus::Failed)
+    );
+    assert_eq!(
+        exported[1].error_message.as_deref(),
+        Some("connection timed out after 5000ms")
+    );
+
+    // 5. GET /api/audit/export?format=csv&status=invalid returns HTTP 400.
+    let (st, _) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit/export?format=csv&status=invalid",
+        Some(&admin_login.access_token),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
 }
