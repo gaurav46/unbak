@@ -2112,6 +2112,7 @@ impl PreparedTableCompilerInput {
                     .filter(|s| !s.is_empty())
                     .and_then(|s| EntityType::custom(s).ok()),
                 comment: crate::store::normalize_policy_column_comment(col_rule.comment.as_deref()),
+                fk_override: false,
             });
         }
 
@@ -2260,6 +2261,7 @@ impl PreparedTableCompilerInput {
                 columns,
                 row_rules: compiled_row_rules,
             }],
+            virtual_foreign_keys: Vec::new(),
         }
     }
 
@@ -3428,6 +3430,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -3536,6 +3539,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -3599,6 +3603,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -3648,6 +3653,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -3683,6 +3689,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -3736,6 +3743,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -3796,6 +3804,7 @@ mod tests {
             transform_params: None,
             preset_id: None,
             comment: None,
+            fk_override: false,
         };
 
         // Too many columns (> MAX_PREVIEW_COLUMNS).
@@ -3908,6 +3917,7 @@ mod tests {
             }),
             preset_id: None,
             comment: None,
+            fk_override: false,
         };
 
         let req = PolicyPreviewRequest {
@@ -4008,6 +4018,7 @@ mod tests {
                     }),
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -4061,6 +4072,7 @@ mod tests {
                     }),
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -4111,6 +4123,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "zip_code".to_owned(),
@@ -4121,6 +4134,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: vec![PolicyRowRule {
@@ -4291,6 +4305,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 },
                 PolicyColumnRule {
                     column: "first_name".to_owned(),
@@ -4305,6 +4320,7 @@ mod tests {
                     }),
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 },
                 PolicyColumnRule {
                     column: "last_name".to_owned(),
@@ -4319,6 +4335,7 @@ mod tests {
                     }),
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 },
                 PolicyColumnRule {
                     column: "state".to_owned(),
@@ -4329,6 +4346,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 },
             ],
             rows: vec![
@@ -4444,6 +4462,7 @@ mod tests {
                     }),
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -4510,6 +4529,7 @@ mod tests {
                     }),
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -4604,6 +4624,7 @@ mod tests {
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             });
         }
 
@@ -4724,6 +4745,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "unclassified_col".to_owned(),
@@ -4734,6 +4756,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "zip_code".to_owned(),
@@ -4744,6 +4767,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -4801,6 +4825,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "zip_code".to_owned(),
@@ -4811,6 +4836,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: vec![
@@ -4952,6 +4978,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 },
                 PolicyColumnRule {
                     column: "zip_code".to_owned(),
@@ -4962,6 +4989,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 },
             ],
             rows: vec![PolicyRowRule {
@@ -5044,6 +5072,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "zip_code".to_owned(),
@@ -5054,6 +5083,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -5163,6 +5193,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -5207,6 +5238,7 @@ mod tests {
             transform_params: None,
             preset_id: None,
             comment: None,
+            fk_override: false,
         };
 
         // Row rule 0: override with no key_name emits conditional override fallback warning
@@ -5367,6 +5399,7 @@ mod tests {
                         }),
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "last_name".to_owned(),
@@ -5381,6 +5414,7 @@ mod tests {
                         }),
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "middle_name".to_owned(),
@@ -5395,6 +5429,7 @@ mod tests {
                         }),
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -5467,6 +5502,7 @@ mod tests {
                         }),
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "last_name".to_owned(),
@@ -5481,6 +5517,7 @@ mod tests {
                         }),
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -5542,6 +5579,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "unused_rule_col".to_owned(),
@@ -5552,6 +5590,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: vec![
@@ -5654,6 +5693,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "custom_note".to_owned(),
@@ -5664,6 +5704,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "unflagged_note".to_owned(),
@@ -5674,6 +5715,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "api_credential".to_owned(),
@@ -5684,6 +5726,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "clinical_note".to_owned(),
@@ -5694,6 +5737,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -5820,6 +5864,7 @@ mod tests {
                         }),
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "status_code".to_owned(),
@@ -5834,6 +5879,7 @@ mod tests {
                         }),
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -5942,6 +5988,7 @@ mod tests {
                         }),
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -6009,6 +6056,7 @@ mod tests {
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             }],
             rows: Vec::new(),
         };
@@ -6081,6 +6129,7 @@ mod tests {
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             })
             .collect();
         let wide_req = PolicyPreviewRequest {
@@ -6137,6 +6186,7 @@ mod tests {
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             }],
             rows: Vec::new(),
         };

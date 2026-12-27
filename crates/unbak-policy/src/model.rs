@@ -485,6 +485,11 @@ const fn default_true() -> bool {
     true
 }
 
+#[expect(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// A single path-targeted sub-rule inside [`ColumnRule::JsonMask`] or [`ColumnRule::XmlMask`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathMaskRule {
@@ -733,6 +738,10 @@ pub struct ColumnPolicy {
     /// Optional steward or reviewer comment documenting the masking rationale for this column.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// Explicit operator opt-out from automatic parent primary-key generator propagation across
+    /// referencing foreign keys.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fk_override: bool,
 }
 
 impl ColumnPolicy {
@@ -744,6 +753,7 @@ impl ColumnPolicy {
             rule,
             entity_override: None,
             comment: None,
+            fk_override: false,
         }
     }
 
@@ -760,6 +770,13 @@ impl ColumnPolicy {
         let trimmed = comment.into();
         let trimmed = trimmed.trim();
         self.comment = (!trimmed.is_empty()).then(|| trimmed.to_owned());
+        self
+    }
+
+    /// Mark whether this column explicitly overrides inherited parent primary-key propagation.
+    #[must_use]
+    pub const fn with_fk_override(mut self, fk_override: bool) -> Self {
+        self.fk_override = fk_override;
         self
     }
 }
@@ -1000,6 +1017,23 @@ pub struct PolicySpec {
     /// Optional policy-level FK-graph percentage subsetting configuration.
     #[serde(default)]
     pub subsetting: Option<SubsettingConfig>,
+    /// Policy-level virtual foreign-key relationships used for primary-key generator propagation
+    /// and FK-graph subsetting even when `subsetting` is not configured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtual_foreign_keys: Vec<VirtualForeignKey>,
+}
+
+impl PolicySpec {
+    /// Return all effective virtual foreign keys declared at the policy level plus any legacy
+    /// entries nested under `subsetting.virtual_foreign_keys`.
+    #[must_use]
+    pub fn effective_virtual_foreign_keys(&self) -> Vec<&VirtualForeignKey> {
+        let mut combined: Vec<&VirtualForeignKey> = self.virtual_foreign_keys.iter().collect();
+        if let Some(sub) = self.subsetting.as_ref() {
+            combined.extend(sub.virtual_foreign_keys.iter());
+        }
+        combined
+    }
 }
 
 /// Serde adapter for [`unbak_core::TableId`] (`"schema.table"` or `{ schema, name }`).

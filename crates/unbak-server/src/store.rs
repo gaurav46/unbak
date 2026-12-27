@@ -4372,51 +4372,52 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 )));
             }
         }
-        let mut seen_vfk_names: BTreeSet<&str> = BTreeSet::new();
-        for vfk in &sub.virtual_foreign_keys {
-            let trimmed_name = vfk.name.trim();
-            if trimmed_name.is_empty()
-                || vfk.child_schema.trim().is_empty()
-                || vfk.child_table.trim().is_empty()
-                || vfk.parent_schema.trim().is_empty()
-                || vfk.parent_table.trim().is_empty()
-            {
-                return Err(ServerError::Validation(
-                    "subsetting virtual_foreign_keys entries must have non-empty name, child_schema, child_table, parent_schema, and parent_table".to_owned(),
-                ));
-            }
-            if !seen_vfk_names.insert(trimmed_name) {
-                return Err(ServerError::Validation(format!(
-                    "subsetting virtual_foreign_keys contains duplicate edge name `{trimmed_name}`"
-                )));
-            }
-            let child_key = format!("{}.{}", vfk.child_schema, vfk.child_table);
-            if !seen_tables.contains(&child_key) {
-                return Err(ServerError::Validation(format!(
-                    "subsetting virtual foreign key `{trimmed_name}` references unselected child table `{child_key}`"
-                )));
-            }
-            let parent_key = format!("{}.{}", vfk.parent_schema, vfk.parent_table);
-            if !seen_tables.contains(&parent_key) {
-                return Err(ServerError::Validation(format!(
-                    "subsetting virtual foreign key `{trimmed_name}` references unselected parent table `{parent_key}`"
-                )));
-            }
-            if vfk.child_columns.is_empty()
-                || vfk.parent_columns.is_empty()
-                || vfk.child_columns.len() != vfk.parent_columns.len()
-            {
-                return Err(ServerError::Validation(format!(
-                    "subsetting virtual foreign key `{trimmed_name}` must have non-empty child_columns and parent_columns of equal length"
-                )));
-            }
-            if vfk.child_columns.iter().any(|c| c.trim().is_empty())
-                || vfk.parent_columns.iter().any(|c| c.trim().is_empty())
-            {
-                return Err(ServerError::Validation(format!(
-                    "subsetting virtual foreign key `{trimmed_name}` contains an empty column identifier"
-                )));
-            }
+    }
+
+    let mut seen_vfk_names: BTreeSet<&str> = BTreeSet::new();
+    for vfk in definition.effective_virtual_foreign_keys() {
+        let trimmed_name = vfk.name.trim();
+        if trimmed_name.is_empty()
+            || vfk.child_schema.trim().is_empty()
+            || vfk.child_table.trim().is_empty()
+            || vfk.parent_schema.trim().is_empty()
+            || vfk.parent_table.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "virtual_foreign_keys entries must have non-empty name, child_schema, child_table, parent_schema, and parent_table".to_owned(),
+            ));
+        }
+        if !seen_vfk_names.insert(trimmed_name) {
+            return Err(ServerError::Validation(format!(
+                "virtual_foreign_keys contains duplicate edge name `{trimmed_name}`"
+            )));
+        }
+        let child_key = format!("{}.{}", vfk.child_schema, vfk.child_table);
+        if !seen_tables.contains(&child_key) {
+            return Err(ServerError::Validation(format!(
+                "virtual foreign key `{trimmed_name}` references unselected child table `{child_key}`"
+            )));
+        }
+        let parent_key = format!("{}.{}", vfk.parent_schema, vfk.parent_table);
+        if !seen_tables.contains(&parent_key) {
+            return Err(ServerError::Validation(format!(
+                "virtual foreign key `{trimmed_name}` references unselected parent table `{parent_key}`"
+            )));
+        }
+        if vfk.child_columns.is_empty()
+            || vfk.parent_columns.is_empty()
+            || vfk.child_columns.len() != vfk.parent_columns.len()
+        {
+            return Err(ServerError::Validation(format!(
+                "virtual foreign key `{trimmed_name}` must have non-empty child_columns and parent_columns of equal length"
+            )));
+        }
+        if vfk.child_columns.iter().any(|c| c.trim().is_empty())
+            || vfk.parent_columns.iter().any(|c| c.trim().is_empty())
+        {
+            return Err(ServerError::Validation(format!(
+                "virtual foreign key `{trimmed_name}` contains an empty column identifier"
+            )));
         }
     }
 
@@ -7316,9 +7317,11 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
+            virtual_foreign_keys: Vec::new(),
         }
     }
 
@@ -7670,7 +7673,8 @@ mod tests {
                 PolicyEnvironment::ProdAnalytics,
                 &PolicyDefinition {
                     tables: vec![],
-                    subsetting: None
+                    subsetting: None,
+                    virtual_foreign_keys: Vec::new(),
                 }
             )
             .is_err()
@@ -7734,6 +7738,7 @@ mod tests {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         }],
                         rows: vec![],
                     },
@@ -7752,6 +7757,7 @@ mod tests {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         }],
                         rows: vec![],
                     },
@@ -7769,6 +7775,7 @@ mod tests {
                     cycle_break_edges: vec![],
                     virtual_foreign_keys: vec![],
                 }),
+                virtual_foreign_keys: Vec::new(),
             };
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_ok());
 
@@ -8533,11 +8540,13 @@ mod tests {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         })
                         .collect(),
                     rows: Vec::new(),
                 })
                 .collect(),
+            virtual_foreign_keys: Vec::new(),
         };
         let policy_version = PolicyVersion {
             id: Uuid::new_v4(),
@@ -10279,10 +10288,12 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         assert!(
@@ -10351,6 +10362,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![crate::models::PolicyRowRule {
                     when: Some("status = 'VIP'".to_owned()),
@@ -10369,6 +10381,7 @@ mod tests {
                 }],
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
         let row_err =
             validate_policy_definition(PolicyEnvironment::ProdAnalytics, &row_override_def)
@@ -10888,5 +10901,79 @@ mod tests {
             Some(&target_existing),
         );
         assert_eq!(applied_redact, Some(redact_preset));
+    }
+
+    #[test]
+    fn validates_policy_level_virtual_foreign_keys_without_subsetting() {
+        let valid = PolicyDefinition {
+            subsetting: None,
+            virtual_foreign_keys: vec![crate::models::PolicyVirtualForeignKey {
+                name: "vfk_claims_patient".to_owned(),
+                child_schema: "dbo".to_owned(),
+                child_table: "claims".to_owned(),
+                child_columns: vec!["patient_id".to_owned()],
+                parent_schema: "dbo".to_owned(),
+                parent_table: "patients".to_owned(),
+                parent_columns: vec!["patient_id".to_owned()],
+            }],
+            tables: vec![
+                PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "patients".to_owned(),
+                    mode: crate::models::TableMode::DeIdentify,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "patient_id".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Tokenize,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    }],
+                    rows: Vec::new(),
+                },
+                PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "claims".to_owned(),
+                    mode: crate::models::TableMode::DeIdentify,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "patient_id".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Tokenize,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    }],
+                    rows: Vec::new(),
+                },
+            ],
+        };
+        validate_policy_definition(PolicyEnvironment::LowerEnv, &valid)
+            .expect("valid policy-level virtual FK should pass validation");
+
+        let mismatched_arity = PolicyDefinition {
+            virtual_foreign_keys: vec![crate::models::PolicyVirtualForeignKey {
+                name: "vfk_bad_arity".to_owned(),
+                child_schema: "dbo".to_owned(),
+                child_table: "claims".to_owned(),
+                child_columns: vec!["tenant_id".to_owned(), "patient_id".to_owned()],
+                parent_schema: "dbo".to_owned(),
+                parent_table: "patients".to_owned(),
+                parent_columns: vec!["patient_id".to_owned()],
+            }],
+            ..valid
+        };
+        let err = validate_policy_definition(PolicyEnvironment::LowerEnv, &mismatched_arity)
+            .expect_err("mismatched virtual FK column arity must fail validation");
+        assert!(err.to_string().contains("equal length"));
     }
 }

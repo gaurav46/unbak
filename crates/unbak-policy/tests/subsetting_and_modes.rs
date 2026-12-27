@@ -243,6 +243,7 @@ fn ecommerce_policy(lookup_mode: LookupTableMode) -> PolicySpec {
             cycle_break_edges: vec![],
             virtual_foreign_keys: vec![],
         }),
+        virtual_foreign_keys: Vec::new(),
     }
 }
 
@@ -457,6 +458,7 @@ fn cyclic_foreign_keys_are_rejected_until_broken_by_edge_or_truncate() {
             cycle_break_edges: vec![],
             virtual_foreign_keys: vec![],
         }),
+        virtual_foreign_keys: Vec::new(),
     };
 
     // 1. Unresolved cycle fails with actionable ForeignKeyCycle error.
@@ -749,6 +751,7 @@ fn composite_virtual_foreign_keys_and_validation_errors() {
                 parent_columns: vec!["tenant_id".to_owned(), "user_id".to_owned()],
             }],
         }),
+        virtual_foreign_keys: Vec::new(),
     };
 
     // Valid composite virtual FK compiles into 2 waves and injects hidden helper columns.
@@ -1042,6 +1045,7 @@ fn multi_target_disconnected_roots_schedule_in_wave_zero_and_leave_unrelated_ful
             cycle_break_edges: vec![],
             virtual_foreign_keys: vec![],
         }),
+        virtual_foreign_keys: Vec::new(),
     };
 
     let plan = PolicyCompiler::compile_policy(&policy, &catalog, &cls).expect("compile");
@@ -1279,12 +1283,14 @@ fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_tr
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
+                fk_override: false,
             },
             ColumnPolicy {
                 name: "category_name".to_owned(),
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
+                fk_override: false,
             },
         ],
         row_rules: vec![],
@@ -1300,12 +1306,14 @@ fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_tr
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
+                fk_override: false,
             },
             ColumnPolicy {
                 name: "payload".to_owned(),
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
+                fk_override: false,
             },
         ],
         row_rules: vec![],
@@ -1320,6 +1328,7 @@ fn out_of_subset_mode_truncate_truncates_only_unconnected_tables_and_protects_tr
             rule: ColumnRule::Keep,
             entity_override: None,
             comment: None,
+            fk_override: false,
         }],
         row_rules: vec![],
         entity_binding: None,
@@ -1596,6 +1605,7 @@ fn wide_tables_with_multiple_physical_and_virtual_fks_compile_identically() {
                 },
             ],
         }),
+        virtual_foreign_keys: Vec::new(),
     };
 
     let approved = PolicyCompiler::compile_policy(&policy, &catalog, &cls).expect("approved");
@@ -1669,6 +1679,7 @@ fn self_referential_fks_validate_columns_and_match_preview() {
             }],
             virtual_foreign_keys: vec![],
         }),
+        virtual_foreign_keys: Vec::new(),
     };
 
     // Valid broken self-referential physical FK compiles identically in approved and preview modes.
@@ -1750,6 +1761,7 @@ fn virtual_fk_invalid_columns_rejected_for_active_and_inactive_tables() {
                     parent_columns: vec!["id".to_owned()],
                 }],
             }),
+            virtual_foreign_keys: Vec::new(),
         };
 
         let err = assert_identical_compile_error(&policy, &catalog, &cls);

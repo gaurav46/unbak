@@ -19,10 +19,11 @@ use uuid::Uuid;
 
 use crate::models::{
     CatalogTableDto, ClassificationLabel, ClassificationRulePackRecord, ClassificationSuggestion,
-    ColumnAction, ColumnPrivacyStatus, PolicyDefinition, PolicyEnvironment,
-    PolicyPrivacySummaryResponse, PrivacyStatus, RecommendedColumnRule,
-    SensitivityRecommendationGroup, SimilarColumnGroup, SimilarColumnMember, SuggestionStatus,
-    TableMode, TablePrivacySummary, TransformParams, TransformPresetRecord,
+    ColumnAction, ColumnFkInheritanceDto, ColumnPrivacyStatus, FkInheritanceStatus,
+    PolicyColumnRule, PolicyDefinition, PolicyEnvironment, PolicyPrivacySummaryResponse,
+    PrivacyStatus, RecommendedColumnRule, SensitivityRecommendationGroup, SimilarColumnGroup,
+    SimilarColumnMember, SuggestionStatus, TableMode, TablePrivacySummary, TransformParams,
+    TransformPresetRecord,
 };
 use crate::store::is_lower_env_action_forbidden;
 
@@ -439,6 +440,8 @@ pub fn compute_policy_privacy_summary(
         .map(|preset| (preset.id, preset))
         .collect();
 
+    let fk_inheritance_map = resolve_policy_fk_inheritance(input.definition, input.catalog_tables);
+
     let mut total_columns: u32 = 0;
     let mut at_risk_columns: u32 = 0;
     let mut protected_columns: u32 = 0;
@@ -471,6 +474,21 @@ pub fn compute_policy_privacy_summary(
             let active_rule = active_table.and_then(|(_, cols)| cols.get(col.name.as_str()));
             let current_action = active_rule.map(|(action, _, _)| *action);
             let policy_comment = active_rule.and_then(|(_, _, comment)| comment.clone());
+            let fk_inheritance = fk_inheritance_map
+                .get(&(
+                    table.schema_name.as_str(),
+                    table.table_name.as_str(),
+                    col.name.as_str(),
+                ))
+                .cloned();
+            let effective_action = match (&fk_inheritance, current_action) {
+                (Some(inh), Some(ColumnAction::Keep))
+                    if inh.status == FkInheritanceStatus::Inherited =>
+                {
+                    Some(inh.inherited_action)
+                }
+                _ => current_action,
+            };
 
             let approved_label = input.approved_labels.get(&col.id).copied().or_else(|| {
                 col.classification_label
@@ -506,6 +524,7 @@ pub fn compute_policy_privacy_summary(
                     detector: best_sug.map(|s| s.detector.clone()),
                     confidence_score: best_sug.map(|s| s.score),
                     policy_comment,
+                    fk_inheritance,
                 });
                 continue;
             };
@@ -529,16 +548,17 @@ pub fn compute_policy_privacy_summary(
                     detector: best_sug.map(|s| s.detector.clone()),
                     confidence_score: best_sug.map(|s| s.score),
                     policy_comment: None,
+                    fk_inheritance: None,
                 });
                 continue;
             }
 
             let is_forbidden_in_lower_env =
                 matches!(input.environment, PolicyEnvironment::LowerEnv)
-                    && current_action
+                    && effective_action
                         .is_some_and(|action| is_lower_env_action_forbidden(label, action));
             let is_at_risk = emits_source_rows
-                && (matches!(current_action, None | Some(ColumnAction::Keep))
+                && (matches!(effective_action, None | Some(ColumnAction::Keep))
                     || is_forbidden_in_lower_env);
 
             if is_at_risk {
@@ -576,6 +596,7 @@ pub fn compute_policy_privacy_summary(
                     detector: best_sug.map(|s| s.detector.clone()),
                     confidence_score: best_sug.map(|s| s.score),
                     policy_comment,
+                    fk_inheritance,
                 });
 
                 grouped_items
@@ -618,6 +639,7 @@ pub fn compute_policy_privacy_summary(
                     detector: best_sug.map(|s| s.detector.clone()),
                     confidence_score: best_sug.map(|s| s.score),
                     policy_comment,
+                    fk_inheritance,
                 });
             }
         }
@@ -695,6 +717,312 @@ pub fn compute_policy_privacy_summary(
         total_recommendations,
         similar_column_groups,
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PropagatableSignature {
+    action: ColumnAction,
+    key_name: Option<String>,
+    format_preserving: bool,
+    preserve_case: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PropagatedOrigin<'a> {
+    source_schema: &'a str,
+    source_table: &'a str,
+    source_column: &'a str,
+    signature: PropagatableSignature,
+    transform_params: Option<TransformParams>,
+}
+
+struct FkPropEdge<'a> {
+    child_schema: &'a str,
+    child_table: &'a str,
+    parent_schema: &'a str,
+    parent_table: &'a str,
+    constraint_name: &'a str,
+    is_virtual: bool,
+    column_pairs: Vec<(&'a str, &'a str)>,
+}
+
+fn propagatable_signature(rule: &PolicyColumnRule) -> Option<PropagatableSignature> {
+    let key_name = rule
+        .key_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    match rule.action {
+        ColumnAction::Tokenize => Some(PropagatableSignature {
+            action: ColumnAction::Tokenize,
+            key_name,
+            format_preserving: rule
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.format_preserving)
+                .unwrap_or(false),
+            preserve_case: true,
+        }),
+        ColumnAction::CharacterScramble => {
+            let params = rule.transform_params.as_ref()?;
+            if params.consistent == Some(true)
+                && params
+                    .consistent_with
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none()
+            {
+                Some(PropagatableSignature {
+                    action: ColumnAction::CharacterScramble,
+                    key_name,
+                    format_preserving: false,
+                    preserve_case: params.preserve_case.unwrap_or(true),
+                })
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+fn resolve_policy_fk_inheritance<'a>(
+    definition: &'a PolicyDefinition,
+    catalog_tables: &'a [CatalogTableDto],
+) -> BTreeMap<(&'a str, &'a str, &'a str), ColumnFkInheritanceDto> {
+    let mut active_tables: BTreeMap<(&'a str, &'a str), BTreeMap<&'a str, &'a PolicyColumnRule>> =
+        BTreeMap::new();
+    for table in &definition.tables {
+        if table.mode != TableMode::DeIdentify {
+            continue;
+        }
+        let cols = table
+            .columns
+            .iter()
+            .map(|c| (c.column.as_str(), c))
+            .collect();
+        active_tables.insert(
+            (table.schema_name.as_str(), table.table_name.as_str()),
+            cols,
+        );
+    }
+
+    let cycle_breaks: BTreeSet<(&str, &str, &str)> = definition
+        .subsetting
+        .as_ref()
+        .map(|s| {
+            s.cycle_break_edges
+                .iter()
+                .map(|e| {
+                    (
+                        e.from_schema.as_str(),
+                        e.from_table.as_str(),
+                        e.constraint_name.as_str(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut edges: Vec<FkPropEdge<'a>> = Vec::new();
+    for table in catalog_tables {
+        let child_key = (table.schema_name.as_str(), table.table_name.as_str());
+        if !active_tables.contains_key(&child_key) {
+            continue;
+        }
+        for fk in &table.foreign_keys {
+            let parent_key = (fk.referenced_schema.as_str(), fk.referenced_table.as_str());
+            if !active_tables.contains_key(&parent_key) {
+                continue;
+            }
+            if cycle_breaks.contains(&(
+                table.schema_name.as_str(),
+                table.table_name.as_str(),
+                fk.constraint_name.as_str(),
+            )) {
+                continue;
+            }
+            let column_pairs = fk
+                .columns
+                .iter()
+                .zip(&fk.referenced_columns)
+                .map(|(c, p)| (c.as_str(), p.as_str()))
+                .collect();
+            edges.push(FkPropEdge {
+                child_schema: table.schema_name.as_str(),
+                child_table: table.table_name.as_str(),
+                parent_schema: fk.referenced_schema.as_str(),
+                parent_table: fk.referenced_table.as_str(),
+                constraint_name: fk.constraint_name.as_str(),
+                is_virtual: false,
+                column_pairs,
+            });
+        }
+    }
+    for vfk in definition.effective_virtual_foreign_keys() {
+        let child_key = (vfk.child_schema.as_str(), vfk.child_table.as_str());
+        let parent_key = (vfk.parent_schema.as_str(), vfk.parent_table.as_str());
+        if !active_tables.contains_key(&child_key) || !active_tables.contains_key(&parent_key) {
+            continue;
+        }
+        let column_pairs = vfk
+            .child_columns
+            .iter()
+            .zip(&vfk.parent_columns)
+            .map(|(c, p)| (c.as_str(), p.as_str()))
+            .collect();
+        edges.push(FkPropEdge {
+            child_schema: vfk.child_schema.as_str(),
+            child_table: vfk.child_table.as_str(),
+            parent_schema: vfk.parent_schema.as_str(),
+            parent_table: vfk.parent_table.as_str(),
+            constraint_name: vfk.name.as_str(),
+            is_virtual: true,
+            column_pairs,
+        });
+    }
+
+    if edges.is_empty() {
+        return BTreeMap::new();
+    }
+
+    let mut active_origins: BTreeMap<(&'a str, &'a str, &'a str), PropagatedOrigin<'a>> =
+        BTreeMap::new();
+    for ((schema, table), cols) in &active_tables {
+        for (col_name, rule) in cols {
+            if let Some(sig) = propagatable_signature(rule) {
+                active_origins.insert(
+                    (*schema, *table, *col_name),
+                    PropagatedOrigin {
+                        source_schema: schema,
+                        source_table: table,
+                        source_column: col_name,
+                        signature: sig,
+                        transform_params: rule.transform_params.clone(),
+                    },
+                );
+            }
+        }
+    }
+
+    let mut resolved: BTreeMap<(&'a str, &'a str, &'a str), ColumnFkInheritanceDto> =
+        BTreeMap::new();
+    let mut resolved_sig: BTreeMap<(&'a str, &'a str, &'a str), PropagatableSignature> =
+        BTreeMap::new();
+
+    let max_iterations = edges.len().saturating_add(2);
+    for _ in 0..max_iterations {
+        let mut changed = false;
+        for edge in &edges {
+            let Some(child_cols) = active_tables.get(&(edge.child_schema, edge.child_table)) else {
+                continue;
+            };
+            for (child_col, parent_col) in &edge.column_pairs {
+                let Some(parent_origin) = active_origins
+                    .get(&(edge.parent_schema, edge.parent_table, *parent_col))
+                    .cloned()
+                else {
+                    continue;
+                };
+                let Some(child_rule) = child_cols.get(*child_col).copied() else {
+                    continue;
+                };
+                if child_rule.action == ColumnAction::Drop {
+                    continue;
+                }
+                let child_key = (edge.child_schema, edge.child_table, *child_col);
+                let source_table_ref = format!(
+                    "{}.{}",
+                    parent_origin.source_schema, parent_origin.source_table
+                );
+
+                if child_rule.fk_override {
+                    if let std::collections::btree_map::Entry::Vacant(entry) =
+                        resolved.entry(child_key)
+                    {
+                        entry.insert(ColumnFkInheritanceDto {
+                            status: FkInheritanceStatus::Overridden,
+                            source_schema: parent_origin.source_schema.to_owned(),
+                            source_table: parent_origin.source_table.to_owned(),
+                            source_table_ref,
+                            source_column: parent_origin.source_column.to_owned(),
+                            constraint_name: edge.constraint_name.to_owned(),
+                            is_virtual: edge.is_virtual,
+                            inherited_action: parent_origin.signature.action,
+                            inherited_key_name: parent_origin.signature.key_name.clone(),
+                            inherited_transform_params: parent_origin.transform_params.clone(),
+                            conflict_reason: None,
+                        });
+                        changed = true;
+                    }
+                    continue;
+                }
+
+                if let Some(prev_sig) = resolved_sig.get(&child_key) {
+                    if *prev_sig != parent_origin.signature
+                        && let Some(entry) = resolved.get_mut(&child_key)
+                        && entry.status != FkInheritanceStatus::Conflict
+                    {
+                        entry.status = FkInheritanceStatus::Conflict;
+                        entry.conflict_reason = Some(format!(
+                            "diamond FK conflict between `{}.{}` and `{source_table_ref}.{}`",
+                            entry.source_table_ref,
+                            entry.source_column,
+                            parent_origin.source_column
+                        ));
+                        changed = true;
+                    }
+                    continue;
+                }
+
+                let child_sig = propagatable_signature(child_rule);
+                let (status, conflict_reason) = if child_rule.action == ColumnAction::Keep
+                    || child_sig.as_ref() == Some(&parent_origin.signature)
+                {
+                    (FkInheritanceStatus::Inherited, None)
+                } else {
+                    (
+                        FkInheritanceStatus::Conflict,
+                        Some(format!(
+                            "child rule `{}` conflicts with `{}` from `{source_table_ref}.{}`",
+                            child_rule.action.as_str(),
+                            parent_origin.signature.action.as_str(),
+                            parent_origin.source_column
+                        )),
+                    )
+                };
+
+                if status == FkInheritanceStatus::Inherited {
+                    active_origins.insert(child_key, parent_origin.clone());
+                }
+                resolved_sig.insert(child_key, parent_origin.signature.clone());
+                resolved.insert(
+                    child_key,
+                    ColumnFkInheritanceDto {
+                        status,
+                        source_schema: parent_origin.source_schema.to_owned(),
+                        source_table: parent_origin.source_table.to_owned(),
+                        source_table_ref,
+                        source_column: parent_origin.source_column.to_owned(),
+                        constraint_name: edge.constraint_name.to_owned(),
+                        is_virtual: edge.is_virtual,
+                        inherited_action: parent_origin.signature.action,
+                        inherited_key_name: parent_origin.signature.key_name.clone(),
+                        inherited_transform_params: parent_origin.transform_params.clone(),
+                        conflict_reason,
+                    },
+                );
+                changed = true;
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    resolved
 }
 
 /// Coarse canonical logical type family used for cross-table column compatibility scoring.
@@ -1952,6 +2280,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "email".to_owned(),
@@ -1962,6 +2291,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "mrn".to_owned(),
@@ -1972,11 +2302,13 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         let approved_labels = BTreeMap::new();
@@ -2161,6 +2493,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "mrn".to_owned(),
@@ -2171,11 +2504,13 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         let approved_labels = BTreeMap::new();
@@ -2324,6 +2659,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: Some("  Deterministic join key  ".to_owned()),
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "patient_id".to_owned(),
@@ -2334,11 +2670,13 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: Some("   \t  ".to_owned()),
+                        fk_override: false,
                     },
                 ],
                 rows: vec![],
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         let summary = compute_policy_privacy_summary(&PolicyPrivacySummaryInput {
@@ -2564,6 +2902,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: vec![],
                 },
@@ -2582,11 +2921,13 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: vec![],
                 },
             ],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         let suggestions = vec![
@@ -2720,6 +3061,7 @@ mod tests {
             detector: None,
             confidence_score: None,
             policy_comment: None,
+            fk_inheritance: None,
         };
 
         // Two similar columns in the SAME table -> zero cross-table groups.
@@ -2951,6 +3293,7 @@ mod tests {
             detector: detector.map(str::to_owned),
             confidence_score: None,
             policy_comment: None,
+            fk_inheritance: None,
         }
     }
 
@@ -3238,6 +3581,7 @@ mod tests {
                         preset_id: None,
                         transform_params: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: vec![],
                 },
@@ -3256,11 +3600,13 @@ mod tests {
                         preset_id: None,
                         transform_params: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: vec![],
                 },
             ],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         let summary = compute_policy_privacy_summary(&PolicyPrivacySummaryInput {
@@ -3389,6 +3735,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "clinical_summary".to_owned(),
@@ -3399,6 +3746,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "api_secret".to_owned(),
@@ -3409,6 +3757,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "department".to_owned(),
@@ -3419,11 +3768,13 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: vec![],
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         let lower_summary = compute_policy_privacy_summary(&PolicyPrivacySummaryInput {
@@ -3698,6 +4049,7 @@ mod tests {
                 rows: Vec::new(),
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         let lower_summary = compute_policy_privacy_summary(&PolicyPrivacySummaryInput {
@@ -3944,6 +4296,7 @@ mod tests {
                 rows: Vec::new(),
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         // In lower-env, both parameterized violations must fall back to safe `tokenize` with clear rationale.
@@ -4015,5 +4368,232 @@ mod tests {
             prod_by_col["payload_json"].recommended_preset_id,
             Some(unsafe_json_preset_id)
         );
+    }
+
+    #[test]
+    fn privacy_summary_reports_fk_inheritance_override_and_conflict() {
+        let policy_id = Uuid::new_v4();
+        let snapshot_id = Uuid::new_v4();
+        let patient_pk_id = Uuid::new_v4();
+        let encounter_patient_fk_id = Uuid::new_v4();
+        let encounter_billing_fk_id = Uuid::new_v4();
+        let make_col = |id: Uuid, name: &str, ordinal: u32, is_pk: bool| CatalogColumnDto {
+            id,
+            name: name.to_owned(),
+            ordinal,
+            native_type: "bigint".to_owned(),
+            logical_type: "Int64".to_owned(),
+            nullable: false,
+            is_primary_key: is_pk,
+            classification_label: None,
+            description: None,
+            unsupported_reason: None,
+        };
+
+        let catalog_tables = vec![
+            CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                primary_key: vec!["patient_id".to_owned()],
+                estimated_rows: Some(100),
+                estimated_bytes: None,
+                description: None,
+                columns: vec![make_col(patient_pk_id, "patient_id", 0, true)],
+                foreign_keys: Vec::new(),
+            },
+            CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "encounters".to_owned(),
+                primary_key: vec!["encounter_id".to_owned()],
+                estimated_rows: Some(250),
+                estimated_bytes: None,
+                description: None,
+                columns: vec![
+                    make_col(Uuid::new_v4(), "encounter_id", 0, true),
+                    make_col(encounter_patient_fk_id, "patient_id", 1, false),
+                    make_col(encounter_billing_fk_id, "billing_patient_id", 2, false),
+                    make_col(Uuid::new_v4(), "conflicting_patient_id", 3, false),
+                ],
+                foreign_keys: vec![
+                    crate::models::CatalogFkDto {
+                        constraint_name: "fk_encounters_patient".to_owned(),
+                        columns: vec!["patient_id".to_owned()],
+                        referenced_schema: "dbo".to_owned(),
+                        referenced_table: "patients".to_owned(),
+                        referenced_columns: vec!["patient_id".to_owned()],
+                    },
+                    crate::models::CatalogFkDto {
+                        constraint_name: "fk_encounters_conflict".to_owned(),
+                        columns: vec!["conflicting_patient_id".to_owned()],
+                        referenced_schema: "dbo".to_owned(),
+                        referenced_table: "patients".to_owned(),
+                        referenced_columns: vec!["patient_id".to_owned()],
+                    },
+                ],
+            },
+        ];
+
+        let mut approved_labels = BTreeMap::new();
+        approved_labels.insert(patient_pk_id, ClassificationLabel::PhiDirect);
+        approved_labels.insert(encounter_patient_fk_id, ClassificationLabel::PhiDirect);
+        approved_labels.insert(encounter_billing_fk_id, ClassificationLabel::PhiDirect);
+
+        let definition = PolicyDefinition {
+            subsetting: None,
+            virtual_foreign_keys: vec![crate::models::PolicyVirtualForeignKey {
+                name: "vfk_encounters_billing_patient".to_owned(),
+                child_schema: "dbo".to_owned(),
+                child_table: "encounters".to_owned(),
+                child_columns: vec!["billing_patient_id".to_owned()],
+                parent_schema: "dbo".to_owned(),
+                parent_table: "patients".to_owned(),
+                parent_columns: vec!["patient_id".to_owned()],
+            }],
+            tables: vec![
+                PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "patients".to_owned(),
+                    mode: crate::models::TableMode::DeIdentify,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "patient_id".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Tokenize,
+                        entity_type: None,
+                        key_name: Some("patient_id_key".to_owned()),
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    }],
+                    rows: Vec::new(),
+                },
+                PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "encounters".to_owned(),
+                    mode: crate::models::TableMode::DeIdentify,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![
+                        PolicyColumnRule {
+                            column: "encounter_id".to_owned(),
+                            classification: None,
+                            action: ColumnAction::Keep,
+                            entity_type: None,
+                            key_name: None,
+                            transform_params: None,
+                            preset_id: None,
+                            comment: None,
+                            fk_override: false,
+                        },
+                        PolicyColumnRule {
+                            column: "patient_id".to_owned(),
+                            classification: Some(ClassificationLabel::PhiDirect),
+                            action: ColumnAction::Keep,
+                            entity_type: None,
+                            key_name: None,
+                            transform_params: None,
+                            preset_id: None,
+                            comment: None,
+                            fk_override: false,
+                        },
+                        PolicyColumnRule {
+                            column: "billing_patient_id".to_owned(),
+                            classification: Some(ClassificationLabel::PhiDirect),
+                            action: ColumnAction::Null,
+                            entity_type: None,
+                            key_name: None,
+                            transform_params: None,
+                            preset_id: None,
+                            comment: None,
+                            fk_override: true,
+                        },
+                        PolicyColumnRule {
+                            column: "conflicting_patient_id".to_owned(),
+                            classification: None,
+                            action: ColumnAction::Null,
+                            entity_type: None,
+                            key_name: None,
+                            transform_params: None,
+                            preset_id: None,
+                            comment: None,
+                            fk_override: false,
+                        },
+                    ],
+                    rows: Vec::new(),
+                },
+            ],
+        };
+
+        let summary = compute_policy_privacy_summary(&PolicyPrivacySummaryInput {
+            policy_id,
+            snapshot_id: Some(snapshot_id),
+            environment: PolicyEnvironment::LowerEnv,
+            definition: &definition,
+            catalog_tables: &catalog_tables,
+            approved_labels: &approved_labels,
+            suggestions: &[],
+            custom_rule_packs: &[],
+            transform_presets: &[],
+        });
+
+        let by_col: BTreeMap<(&str, &str), &ColumnPrivacyStatus> = summary
+            .columns
+            .iter()
+            .map(|c| ((c.table_ref.as_str(), c.column_name.as_str()), c))
+            .collect();
+
+        // Physical FK child with action=Keep inherits Tokenize and is counted as Protected.
+        let inherited = by_col[&("dbo.encounters", "patient_id")];
+        assert_eq!(inherited.status, PrivacyStatus::Protected);
+        let inherited_fk = inherited
+            .fk_inheritance
+            .as_ref()
+            .expect("expected fk_inheritance on dbo.encounters.patient_id");
+        assert_eq!(
+            inherited_fk.status,
+            crate::models::FkInheritanceStatus::Inherited
+        );
+        assert_eq!(inherited_fk.source_table_ref, "dbo.patients");
+        assert_eq!(inherited_fk.source_column, "patient_id");
+        assert_eq!(inherited_fk.inherited_action, ColumnAction::Tokenize);
+        assert_eq!(
+            inherited_fk.inherited_key_name.as_deref(),
+            Some("patient_id_key")
+        );
+        assert!(!inherited_fk.is_virtual);
+        assert_eq!(inherited_fk.constraint_name, "fk_encounters_patient");
+
+        // Policy-level virtual FK child with fk_override=true is marked Overridden.
+        let overridden = by_col[&("dbo.encounters", "billing_patient_id")];
+        assert_eq!(overridden.status, PrivacyStatus::Protected);
+        let overridden_fk = overridden
+            .fk_inheritance
+            .as_ref()
+            .expect("expected fk_inheritance on dbo.encounters.billing_patient_id");
+        assert_eq!(
+            overridden_fk.status,
+            crate::models::FkInheritanceStatus::Overridden
+        );
+        assert!(overridden_fk.is_virtual);
+        assert_eq!(
+            overridden_fk.constraint_name,
+            "vfk_encounters_billing_patient"
+        );
+
+        // Unflagged conflicting child rule is marked Conflict.
+        let conflict = by_col[&("dbo.encounters", "conflicting_patient_id")];
+        let conflict_fk = conflict
+            .fk_inheritance
+            .as_ref()
+            .expect("expected fk_inheritance on dbo.encounters.conflicting_patient_id");
+        assert_eq!(
+            conflict_fk.status,
+            crate::models::FkInheritanceStatus::Conflict
+        );
+        assert!(conflict_fk.conflict_reason.is_some());
     }
 }

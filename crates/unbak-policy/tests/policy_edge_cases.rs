@@ -202,6 +202,7 @@ fn model_serde_roundtrips_all_logical_types_and_table_id_variants_and_errors() {
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
 
     let json = serde_json::to_string_pretty(&policy).expect("to_json");
@@ -264,6 +265,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
         state: PolicyState::Approved,
         environment: env,
         tables: vec![tp],
+        virtual_foreign_keys: Vec::new(),
     };
 
     let base_tp = |columns: Vec<ColumnPolicy>| TablePolicy {
@@ -327,6 +329,7 @@ fn compiler_covers_all_validation_errors_and_prod_analytics_and_generalize_modes
             base_tp(vec![ColumnPolicy::new("tag", ColumnRule::Keep)]),
             base_tp(vec![ColumnPolicy::new("tag", ColumnRule::Keep)]),
         ],
+        virtual_foreign_keys: Vec::new(),
     };
     assert!(matches!(
         PolicyCompiler::compile(&dup_table, &tbl, &cls),
@@ -1251,6 +1254,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                 },
             ),
         ])],
+        virtual_foreign_keys: Vec::new(),
     };
     let compiled = PolicyCompiler::compile(&valid_policy, &tbl, &cls).expect("valid link groups");
     assert_eq!(
@@ -1287,6 +1291,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                     consistent_with: None,
                 },
             )])],
+            virtual_foreign_keys: Vec::new(),
         };
         assert!(
             matches!(
@@ -1324,6 +1329,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
                 },
             ),
         ])],
+        virtual_foreign_keys: Vec::new(),
     };
     let err = PolicyCompiler::compile(&bad_key, &tbl, &cls).unwrap_err();
     assert!(
@@ -1359,6 +1365,7 @@ fn compiler_validates_fake_link_groups_format_key_ref_and_entity_type() {
             )
             .with_entity(EntityType::Member),
         ])],
+        virtual_foreign_keys: Vec::new(),
     };
     let err = PolicyCompiler::compile(&bad_entity, &tbl, &cls).unwrap_err();
     assert!(
@@ -1392,6 +1399,7 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
             }),
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
 
     // Valid: Categorical on quasi-identifier + CustomCategorical on phi.direct + new FakeKinds.

@@ -195,10 +195,12 @@ async fn run_benchmark() {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         }],
                         rows: vec![],
                     }],
                     subsetting: None,
+                    virtual_foreign_keys: Vec::new(),
                 },
             },
         )

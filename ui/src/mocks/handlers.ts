@@ -15,6 +15,7 @@ import {
 } from '../api/client';
 import { getRunPollIntervalMs } from '../api/hooks';
 import { computeMockSimilarColumnGroups } from '../lib/columnSimilarity';
+import { fkColumnKey, resolvePolicyFkInheritance } from '../lib/fkInheritance';
 import {
   defaultNamespaceModeForSink,
   resolveDestinationTarget,
@@ -7466,6 +7467,7 @@ export const handlers: HttpHandler[] = [
 
     const catalog = snapshotId ? state.catalogs.get(snapshotId) : undefined;
     const catalogTables = catalog?.tables ?? [];
+    const fkInheritanceMap = resolvePolicyFkInheritance(resolvedDefinition, catalogTables);
     const tableRules = new Map<
       string,
       {
@@ -7577,6 +7579,9 @@ export const handlers: HttpHandler[] = [
         const bestSug = bestSuggestionByCol.get(col.id);
         const activeRule = activeTable?.columns.get(col.name);
         const currentAction = activeRule?.action ?? null;
+        const fkInheritance = fkInheritanceMap.get(fkColumnKey(tableRef, col.name)) ?? null;
+        const effectiveAction =
+          fkInheritance?.status === 'inherited' ? fkInheritance.inherited_action : currentAction;
         const policyComment = activeRule?.comment?.trim() || null;
         const approvedLabel = (col.classification_label ?? null) as ClassificationLabel | null;
         let effectiveLabel: ClassificationLabel | null = null;
@@ -7610,6 +7615,7 @@ export const handlers: HttpHandler[] = [
             detector: bestSug?.detector ?? null,
             confidence_score: bestSug?.score ?? null,
             policy_comment: policyComment,
+            fk_inheritance: fkInheritance,
           });
           continue;
         }
@@ -7637,11 +7643,11 @@ export const handlers: HttpHandler[] = [
         }
 
         const isForbiddenInLowerEnv =
-          currentAction !== null &&
-          getLowerEnvForbiddenActions(policy.environment, effectiveLabel).includes(currentAction);
+          effectiveAction !== null &&
+          getLowerEnvForbiddenActions(policy.environment, effectiveLabel).includes(effectiveAction);
         if (
           emitsSourceRows &&
-          (currentAction === null || currentAction === 'keep' || isForbiddenInLowerEnv)
+          (effectiveAction === null || effectiveAction === 'keep' || isForbiddenInLowerEnv)
         ) {
           tblAtRisk += 1;
           atRiskColumns += 1;
@@ -7668,6 +7674,7 @@ export const handlers: HttpHandler[] = [
             detector: bestSug?.detector ?? null,
             confidence_score: bestSug?.score ?? null,
             policy_comment: policyComment,
+            fk_inheritance: fkInheritance,
           });
           const item: RecommendedColumnRule = {
             schema_name: tbl.schema_name,
@@ -7705,6 +7712,7 @@ export const handlers: HttpHandler[] = [
             detector: bestSug?.detector ?? null,
             confidence_score: bestSug?.score ?? null,
             policy_comment: policyComment,
+            fk_inheritance: fkInheritance,
           });
         }
       }

@@ -757,6 +757,7 @@ mod tests {
                 }),
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let classifications = BTreeMap::from([
             ("patient_id".to_owned(), ClassificationLabel::Public),

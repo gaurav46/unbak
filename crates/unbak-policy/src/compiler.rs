@@ -2124,16 +2124,19 @@ mod semi_structured_tests {
                         },
                         entity_override: None,
                         comment: None,
+                        fk_override: false,
                     },
                     ColumnPolicy {
                         name: col_name.to_owned(),
                         rule,
                         entity_override: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 row_rules: Vec::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let classifications = BTreeMap::from([
             ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
@@ -2448,16 +2451,19 @@ mod semi_structured_tests {
                                 },
                                 entity_override: None,
                                 comment: None,
+                                fk_override: false,
                             },
                             ColumnPolicy {
                                 name: "amount".to_owned(),
                                 rule,
                                 entity_override: None,
                                 comment: None,
+                                fk_override: false,
                             },
                         ],
                         row_rules: Vec::new(),
                     }],
+                    virtual_foreign_keys: Vec::new(),
                 };
                 let classifications = BTreeMap::from([
                     ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
@@ -2685,6 +2691,7 @@ mod semi_structured_tests {
             rule,
             entity_override: None,
             comment: None,
+            fk_override: false,
         }];
         if !row_rules.is_empty() {
             columns.push(ColumnPolicy {
@@ -2692,6 +2699,7 @@ mod semi_structured_tests {
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
+                fk_override: false,
             });
         }
         PolicySpec {
@@ -2708,6 +2716,7 @@ mod semi_structured_tests {
                 columns,
                 row_rules,
             }],
+            virtual_foreign_keys: Vec::new(),
         }
     }
 
@@ -2989,6 +2998,7 @@ mod semi_structured_tests {
                 row_rules: vec![],
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         // Valid policy: `account_id` is omitted from output (hidden), yet referenced by `consistent_with`

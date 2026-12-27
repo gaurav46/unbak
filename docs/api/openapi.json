@@ -1277,6 +1277,67 @@
         ],
         "type": "string"
       },
+      "ColumnFkInheritanceDto": {
+        "properties": {
+          "conflict_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "constraint_name": {
+            "type": "string"
+          },
+          "inherited_action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "inherited_key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inherited_transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "is_virtual": {
+            "type": "boolean"
+          },
+          "source_column": {
+            "type": "string"
+          },
+          "source_schema": {
+            "type": "string"
+          },
+          "source_table": {
+            "type": "string"
+          },
+          "source_table_ref": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/FkInheritanceStatus"
+          }
+        },
+        "required": [
+          "status",
+          "source_schema",
+          "source_table",
+          "source_table_ref",
+          "source_column",
+          "constraint_name",
+          "is_virtual",
+          "inherited_action"
+        ],
+        "type": "object"
+      },
       "ColumnPreviewResult": {
         "properties": {
           "action": {
@@ -1361,6 +1422,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "fk_inheritance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ColumnFkInheritanceDto"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "label": {
@@ -3278,6 +3349,14 @@
           "state",
           "zip",
           "country"
+        ],
+        "type": "string"
+      },
+      "FkInheritanceStatus": {
+        "enum": [
+          "inherited",
+          "overridden",
+          "conflict"
         ],
         "type": "string"
       },
@@ -5699,6 +5778,9 @@
               "null"
             ]
           },
+          "fk_override": {
+            "type": "boolean"
+          },
           "key_name": {
             "type": [
               "string",
@@ -5778,6 +5860,12 @@
           "tables": {
             "items": {
               "$ref": "#/components/schemas/PolicyTableRule"
+            },
+            "type": "array"
+          },
+          "virtual_foreign_keys": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyVirtualForeignKey"
             },
             "type": "array"
           }

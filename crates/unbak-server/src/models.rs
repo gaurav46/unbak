@@ -3259,6 +3259,11 @@ pub struct ImportTransformPresetsResponse {
     pub error_count: usize,
 }
 
+#[expect(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Per-column policy rule entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyColumnRule {
@@ -3281,6 +3286,10 @@ pub struct PolicyColumnRule {
     /// Optional steward or reviewer comment documenting the masking rationale for this column.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// Explicit operator opt-out from automatic parent primary-key generator propagation across
+    /// referencing foreign keys.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fk_override: bool,
 }
 
 /// Parameterized conditional column override specification within a [`PolicyRowRule`].
@@ -3572,6 +3581,24 @@ pub struct PolicyDefinition {
     /// Optional policy-level FK-graph percentage subsetting configuration.
     #[serde(default)]
     pub subsetting: Option<PolicySubsettingConfig>,
+    /// Policy-level virtual foreign-key relationships used for primary-key generator propagation
+    /// and FK-graph subsetting even when `subsetting` is not configured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtual_foreign_keys: Vec<PolicyVirtualForeignKey>,
+}
+
+impl PolicyDefinition {
+    /// Return all effective virtual foreign keys declared at the policy level plus any legacy
+    /// entries nested under `subsetting.virtual_foreign_keys`.
+    #[must_use]
+    pub fn effective_virtual_foreign_keys(&self) -> Vec<&PolicyVirtualForeignKey> {
+        let mut combined: Vec<&PolicyVirtualForeignKey> =
+            self.virtual_foreign_keys.iter().collect();
+        if let Some(sub) = self.subsetting.as_ref() {
+            combined.extend(sub.virtual_foreign_keys.iter());
+        }
+        combined
+    }
 }
 
 /// Lifecycle state of an immutable [`PolicyVersion`].
@@ -4183,6 +4210,49 @@ pub enum PrivacyStatus {
     NotSensitive,
 }
 
+/// Resolution status of foreign-key primary-key generator propagation on a child column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FkInheritanceStatus {
+    /// Child FK column automatically inherits its parent PK's deterministic generator.
+    Inherited,
+    /// Child FK column explicitly opted out via `fk_override: true` and uses a custom rule.
+    Overridden,
+    /// Child FK column has an unflagged rule conflict or diamond FK parent conflict.
+    Conflict,
+}
+
+/// Resolved foreign-key inheritance provenance attached to a child column in
+/// [`ColumnPrivacyStatus`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ColumnFkInheritanceDto {
+    /// Inheritance status (`inherited`, `overridden`, or `conflict`).
+    pub status: FkInheritanceStatus,
+    /// Root parent schema name where the propagated generator originates.
+    pub source_schema: String,
+    /// Root parent table name where the propagated generator originates.
+    pub source_table: String,
+    /// Schema-qualified parent table reference (`"schema.table"`).
+    pub source_table_ref: String,
+    /// Root parent column name where the propagated generator originates.
+    pub source_column: String,
+    /// Physical or virtual foreign-key constraint name.
+    pub constraint_name: String,
+    /// Whether the incoming foreign-key edge is a policy-level virtual foreign key.
+    pub is_virtual: bool,
+    /// Deterministic action propagated from the parent primary key.
+    pub inherited_action: ColumnAction,
+    /// Optional logical key reference propagated from the parent primary key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_key_name: Option<String>,
+    /// Optional transform parameters propagated from the parent primary key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_transform_params: Option<TransformParams>,
+    /// Value-free explanation when `status` is `conflict`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_reason: Option<String>,
+}
+
 /// Per-column protection inventory entry returned by `POST /api/policies/{id}/privacy-summary`.
 ///
 /// Never contains raw or unmasked sample cell values.
@@ -4217,6 +4287,10 @@ pub struct ColumnPrivacyStatus {
     /// Optional steward or reviewer comment attached to the column's active policy rule.
     #[serde(default)]
     pub policy_comment: Option<String>,
+    /// Resolved foreign-key primary-key generator inheritance provenance, if this column
+    /// references a parent column with a propagatable generator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fk_inheritance: Option<ColumnFkInheritanceDto>,
 }
 
 /// A single column belonging to a server-computed cross-table similarity group.
