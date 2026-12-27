@@ -7,17 +7,21 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
 ## Purpose
 
 - Defines the canonical policy model (`PolicySpec`, `TablePolicy`, `TableMode` (`de_identify`,
-  `truncate`, `preserve_destination` / `TableMode::PreserveDestination`), `ColumnPolicy` (including
-  optional `comment` for steward/reviewer masking rationale), `ColumnRule` including
-  `ColumnRule::CharacterScramble`, `ColumnRule::Fake { link_group, .. }`, `ColumnRule::JsonMask`,
-  `ColumnRule::XmlMask`, `ColumnRule::RegexMask`, `ColumnRule::Noise`, `ColumnRule::Constant`,
-  `ColumnRule::Categorical`, `ColumnRule::CustomCategorical`, `ColumnRule::SequentialInteger`,
-  and `ColumnRule::RandomNumber`, `PathMaskRule`,
-  `ParseErrorFallback`, `RegexMaskRule`, `NoMatchFallback`, `NoiseMode`, `FiniteF64`,
-  `CustomCategoryValue`, `RowRule`, `EntityBinding`, `EnvironmentTag`, `EntityType`, `PolicyState`,
-  `SubsettingConfig`, `LookupTableMode` (`full`, `referenced_only`), `OutOfSubsetTableMode` (`full`, `truncate`), `CycleBreakEdge`, and
-  `VirtualForeignKey`) and re-exports `ClassificationLabel` from `unbak-core`, with deterministic
-  JSON serialization.
+  `incremental` / `TableMode::Incremental`, `truncate`, `preserve_destination` /
+  `TableMode::PreserveDestination`), `IncrementalTableConfig`, `IncrementalWriteStrategy` (`upsert`,
+  `append_only`), `ColumnPolicy` (including optional `comment` for steward/reviewer masking
+  rationale), `ColumnRule` including `ColumnRule::CharacterScramble`, `ColumnRule::Fake {
+  link_group, .. }`, `ColumnRule::Generalize` (with `GeneralizeMode`: `Zip3SafeHarbor`, `YearOnly`,
+  `MonthOnly`, `DayOnly`, `HourOnly`, `MinuteOnly`, `SecondOnly`, and `Bucket`),
+  `ColumnRule::JsonMask`, `ColumnRule::XmlMask`, `ColumnRule::RegexMask`, `ColumnRule::Noise`,
+  `ColumnRule::Constant`, `ColumnRule::Categorical { partition_by, max_partitions, .. }`,
+  `ColumnRule::CustomCategorical`, `ColumnRule::SequentialInteger`, `ColumnRule::RandomNumber`, and
+  `ColumnRule::Template`, `NullReferenceBehavior`, `PathMaskRule`, `ParseErrorFallback`,
+  `RegexMaskRule`, `NoMatchFallback`, `NoiseMode`, `FiniteF64`, `CustomCategoryValue`, `RowRule`,
+  `EntityBinding`, `EnvironmentTag`, `EntityType`, `PolicyState`, `SubsettingConfig`,
+  `LookupTableMode` (`full`, `referenced_only`), `OutOfSubsetTableMode` (`full`, `truncate`),
+  `CycleBreakEdge`, and `VirtualForeignKey`) and re-exports `ClassificationLabel` from `unbak-core`,
+  with deterministic JSON serialization.
 - Implements shared typed constant literal parsing and validation (`constant_literal.rs`:
   `ParsedConstant` and `parse_constant_literal`, re-exported from `lib.rs`) shared between
   `unbak-policy` compile-time validation and `unbak-deid` runtime Arrow materialization for
@@ -32,6 +36,16 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `MAX_REGEX_PATTERN_BYTES` (`1024`), `MAX_REGEX_COMPILED_SIZE_BYTES` (`1 << 20`), and
   `MAX_REGEX_CAPTURE_GROUPS` (`32`), along with linear-time `regex` compilation, top-level unnamed
   capture-group analysis, leaf-action nesting checks, and `lower-env` guardrails.
+- Implements compile-time Liquid-subset text template parsing and validation (`template.rs`:
+  `CompiledTemplate`, `TemplateFilter`, and `SUPPORTED_TEMPLATE_FILTERS`, re-exported from
+  `lib.rs`), rejecting control tags (`{% ... %}`) and enforcing bounded template size
+  (`MAX_TEMPLATE_BYTES`), segment count (`MAX_TEMPLATE_PARTS`), filter chain depth
+  (`MAX_FILTER_CHAIN_DEPTH`), and filter argument length (`MAX_FILTER_ARG_BYTES`).
+- Implements shared diagnostic foreign-key propagation (`fk_propagation.rs`:
+  `propagate_fk_diagnostics` and `FkPropagationDiagnostics`, re-exported from `lib.rs`) running a
+  bounded fixed-point pass over active row-emitting tables (`TableMode::emits_source_rows`) and
+  catalog/virtual FK edges to report `Inherited`, `Overridden`, and `Conflict` outcomes without
+  short-circuiting.
 - Implements a bounded, recursive-descent `RowPredicate` parser and Arrow `RecordBatch` evaluator
   supporting `=`, `!=`, `<>`, `<`, `<=`, `>`, `>=`, `AND`, `OR`, `NOT`, `IS NULL`, `IS NOT NULL`,
   `IN (...)`, `NOT IN (...)`, and ReDoS-safe `RLIKE 'regex'` (finite-automaton `regex` with strict

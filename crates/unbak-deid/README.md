@@ -6,7 +6,7 @@ Arrow-native deterministic de-identification engine for unbak
 ## Purpose
 
 Implements `unbak_core::Transform` via [`DeidTransform`](src/transform.rs) operating directly on
-Arrow `RecordBatch`es with twelve de-identification techniques:
+Arrow `RecordBatch`es with 13 de-identification techniques:
 
 1. **Deterministic Tokenization** (`tokenize.rs`): domain-separated, `u32` big-endian
    length-prefixed `HMAC-SHA256` via `hmac_sha256_framed` / `FramedHmacPrefix` (`DOMAIN_TOKENIZE`
@@ -34,8 +34,9 @@ Arrow `RecordBatch`es with twelve de-identification techniques:
    optional HIPAA Safe Harbor DOB > 89 age bucketing and optional `patient ↔ member` link
    inheritance.
 4. **Null / Redact / Generalize / Cast** (`redact.rs`): all-null, partial masking (`***-**-1234`),
-   HIPAA Safe Harbor ZIP3 (mapping all 17 low-population prefixes to `"000"`), year-only date
-   generalization, numeric floor-bucketing, and Arrow type casting.
+   HIPAA Safe Harbor ZIP3 (mapping all 17 low-population prefixes to `"000"`), date/timestamp
+   generalization across six granularities (`YearOnly`, `MonthOnly`, `DayOnly`, `HourOnly`,
+   `MinuteOnly`, and `SecondOnly`), numeric floor-bucketing, and Arrow type casting.
 5. **Semi-Structured Path Masking** (`semi_structured.rs`, `path_automaton.rs`):
    `mask_semi_structured_array` and `SemiStructuredFormat` (JSON backed by `serde_json` and XML)
    applying ordered path-targeted leaf transforms (`ColumnRule::JsonMask` / `ColumnRule::XmlMask`)
@@ -73,15 +74,17 @@ Arrow `RecordBatch`es with twelve de-identification techniques:
    once per batch via `unbak_policy::parse_constant_literal` and materializes an Arrow array
    matching the source column's `LogicalType` and `DataType`, preserving `NULL`s when
    `preserve_nulls == true` or overwriting every row when `preserve_nulls == false`.
-10. **Categorical & Custom Categorical Sampling** (`categorical.rs`): `categorical_array` performs
-    two-pass frequency-preserving resampling via `CategoricalProfiler` / `CategoricalProfile`
-    (enforcing a `max_categories` cardinality cap with `DeidError::CategoricalCardinalityExceeded`
-    and preserving `NULL`s), while `custom_categorical_array` performs single-pass `O(log K)`
-    weighted sampling from a compiled `WeightedCategoryTable` of approved `CustomCategoryValue`
-    entries. Both support unkeyed OS CSPRNG (`consistent == false`) or domain-separated HMAC-SHA256
-    entity seeds (`DOMAIN_CATEGORICAL` / `DOMAIN_CUSTOM_CATEGORICAL` when `consistent == true`,
-    using `consistency_key_column` when `consistent_with` is set or falling back to
-    `entity_key_column`).
+10. **Categorical & Custom Categorical Sampling** (`categorical.rs`): `categorical_array` and
+    `categorical_array_partitioned` perform two-pass frequency-preserving resampling via
+    `CategoricalProfiler` / `CategoricalProfile` (supporting optional sibling-column partitioning
+    with `CategoricalPartitionStats` summaries, enforcing `max_categories` and `max_partitions`
+    caps with `DeidError::CategoricalCardinalityExceeded` and
+    `DeidError::CategoricalPartitionLimitExceeded`, and preserving `NULL`s), while
+    `custom_categorical_array` performs single-pass `O(log K)` weighted sampling from a compiled
+    `WeightedCategoryTable` of approved `CustomCategoryValue` entries. Both support unkeyed OS
+    CSPRNG (`consistent == false`) or domain-separated HMAC-SHA256 entity seeds
+    (`DOMAIN_CATEGORICAL` / `DOMAIN_CUSTOM_CATEGORICAL` when `consistent == true`, using
+    `consistency_key_column` when `consistent_with` is set or falling back to `entity_key_column`).
 11. **Sequential Integer Generation** (`sequential.rs`): `sequential_integer_array_with_counter`
     emits strictly increasing integers (`start`, `start + step`, …) across `Int8`, `Int16`, `Int32`,
     `Int64`, and `UInt8` columns using a lock-free per-`DeidTransform` `SequentialCounter`,
@@ -95,6 +98,11 @@ Arrow `RecordBatch`es with twelve de-identification techniques:
     `UInt8`, `Float32`, `Float64`, and `Decimal128`, supporting both unkeyed counter-mode
     `HMAC-SHA256` CSPRNG (`consistent == false`) and keyed deterministic `HMAC-SHA256`
     (`DOMAIN_RANDOM_NUMBER` / `DOMAIN_RANDOM_NUMBER_REF`, optionally seeded by `consistent_with`).
+13. **Liquid-Subset Text Templates** (`template.rs`): `evaluate_template_array` and
+    `evaluate_template_row` render precompiled `unbak_policy::CompiledTemplate` expressions against
+    already-transformed sibling columns in topological DAG order, respecting `preserve_nulls` and
+    `NullReferenceBehavior` while enforcing per-row output and filter bounds
+    (`MAX_RENDERED_TEMPLATE_BYTES` = `65_536` bytes and `MAX_SPLIT_PARTS` = `4_096` parts).
 
 Also enforces compiled `RowRule::ExcludeWhen` row filtering, `RowRule::ConditionalColumn` per-row
 overrides, `consistent_with` / `consistency_key_column` reference-column seeding across

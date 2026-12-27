@@ -766,7 +766,7 @@ function applyLiquidFilter(val: FilterValue, filter: ParsedFilter): FilterValue 
         kind: 'str',
         value: assertByteCap(
           encodeURIComponent(asString(val))
-            .replace(/%20/g, '+')
+            .replaceAll('%20', '+')
             .replace(/[!'()*]/g, (c) => `%${c.charCodeAt(0).toString(16).toUpperCase()}`),
         ),
       };

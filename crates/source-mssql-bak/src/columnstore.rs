@@ -892,8 +892,10 @@ fn compute_dict_max_var_len(
             if offsets.len() > 1 =>
         {
             offsets
-                .windows(2)
-                .map(|w| usize::try_from(w[1].saturating_sub(w[0])).unwrap_or(usize::MAX))
+                .array_windows()
+                .map(|&[prev, next]| {
+                    usize::try_from(next.saturating_sub(prev)).unwrap_or(usize::MAX)
+                })
                 .max()
         }
         _ => None,

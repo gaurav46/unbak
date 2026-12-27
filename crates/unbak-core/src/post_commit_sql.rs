@@ -375,8 +375,8 @@ fn tokenize_statement(stmt: &str) -> Result<Vec<SqlToken>> {
 }
 
 fn check_blocked_table_functions(tokens: &[SqlToken]) -> Result<()> {
-    for window in tokens.windows(2) {
-        if let (Some(name), SqlToken::LParen) = (window[0].as_ident(), &window[1]) {
+    for [first, second] in tokens.array_windows() {
+        if let (Some(name), SqlToken::LParen) = (first.as_ident(), second) {
             let lower = name.to_ascii_lowercase();
             if BLOCKED_TABLE_FUNCTIONS.contains(&lower.as_str()) {
                 return Err(Error::data(

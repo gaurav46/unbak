@@ -513,6 +513,7 @@ cargo bench -p unbak-server --bench list_runs_latency
 cargo bench -p unbak-server --bench lease_partition_contention
 cargo bench -p unbak-server --bench notification_routing_contention
 cargo bench -p unbak-server --bench openapi_latency
+cargo bench -p unbak-server --bench pipeline_mutation_contention
 cargo bench -p unbak-server --bench policy_mutation_contention
 cargo bench -p unbak-server --bench retry_failed_partitions_latency
 cargo bench -p unbak-server --bench run_logs_contention
@@ -526,6 +527,7 @@ cargo bench -p unbak-worker --bench discovery_table_concurrency
 cargo bench -p unbak-worker --bench kept_key_store_spilled_reads
 cargo bench -p unbak-worker --bench probe_runtime_setup
 cargo bench -p unbak-worker --bench subset_hot_path
+cargo bench -p unbak-worker --bench watermark_hot_path
 cargo bench -p unbak-worker --bench wave_shared_pool
 cargo bench -p unbak-worker --bench work_claim_roundtrips
 ```

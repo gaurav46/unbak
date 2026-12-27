@@ -282,31 +282,6 @@ impl HttpLeaseClient {
         })
     }
 
-    /// Create a new [`HttpLeaseClient`] that authenticates via `POST /api/auth/login` using
-    /// `username` and `password`, minting an in-memory `ML-DSA-65` bearer token and automatically
-    /// re-authenticating on HTTP 401 responses.
-    ///
-    /// Uses [`LoginRetryPolicy::default`] for startup login and subsequent 401 refreshes.
-    ///
-    /// # Errors
-    /// Returns [`WorkerError::InvalidConfig`] if `base_url`, `username`, or `password` is invalid,
-    /// [`WorkerError::ControlPlaneAuth`] if the server rejects the credentials with a 4xx status,
-    /// or [`WorkerError::ControlPlaneHttp`] if startup login fails transiently.
-    pub async fn with_credentials(
-        base_url: impl Into<String>,
-        username: impl Into<String>,
-        password: Sensitive<Zeroizing<String>>,
-    ) -> Result<Self> {
-        Self::with_credentials_and_policy(
-            base_url,
-            username,
-            password,
-            LoginRetryPolicy::default(),
-            CancellationToken::new(),
-        )
-        .await
-    }
-
     /// Create a new credential-backed [`HttpLeaseClient`] with an explicit [`LoginRetryPolicy`]
     /// and startup [`CancellationToken`].
     ///
@@ -1663,10 +1638,12 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
 
-        let client = HttpLeaseClient::with_credentials(
+        let client = HttpLeaseClient::with_credentials_and_policy(
             format!("http://{addr}"),
             "worker-admin",
             Sensitive::new(Zeroizing::new("synthetic-helm-worker-pass-123!".to_owned())),
+            LoginRetryPolicy::default(),
+            CancellationToken::new(),
         )
         .await
         .expect("real server login should mint ML-DSA-65 token");

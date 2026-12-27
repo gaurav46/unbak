@@ -5187,7 +5187,7 @@ mod tests {
             if let Ok((mut sock, _)) = listener.accept().await {
                 let mut buf = Vec::new();
                 let mut chunk = [0_u8; 512];
-                while !buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                while !buf.array_windows().any(|w| w == b"\r\n\r\n") {
                     let n = sock.read(&mut chunk).await.unwrap_or(0);
                     if n == 0 {
                         break;

@@ -104,7 +104,7 @@ async fn read_http_request(stream: &mut tokio::net::TcpStream) -> bool {
             return false;
         }
         buf.extend_from_slice(&tmp[..n]);
-        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        if let Some(pos) = buf.array_windows().position(|w| w == b"\r\n\r\n") {
             break pos;
         }
     };

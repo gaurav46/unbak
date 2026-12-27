@@ -21,23 +21,39 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   `WorkerConfig::heartbeat_interval` / `--heartbeat-interval-ms` (up to half the lease TTL).
 - **Deterministic & idempotent:** N concurrent workers executing a partitioned source produce
   byte-identical sink output to a single worker, sorted deterministically by [`unbak_core::PartitionId`].
-- **Value-free diagnostics & bounded partition log shipping (`runner.rs`):** logs, errors,
-  checkpoints, and lineage reports record table/column/partition identifiers and counts — never row
-  values or key bytes. `PartitionLogShipper` buffers structured partition log entries scrubbed
-  through `sanitize_run_log_stage` and `sanitize_run_log_message`, caps batches at
-  `MAX_RUN_LOG_BATCH_ENTRIES` and `MAX_RUN_LOG_BATCH_BYTES`, and drains buffered logs via
-  `take_batch()` into inline `log_entries` on `POST /api/worker/partitions/{id}/complete` and
-  `POST /api/worker/partitions/{id}/fail`. Standalone fail-open flushes to
-  `POST /api/worker/partitions/{id}/logs` run only when the buffer hits capacity or on
-  cancellation, so upload failures never abort partition execution or delay heartbeats.
-- **Multi-table FK-graph subsetting execution (`subset.rs`):** `WorkerRunner::run_policy_plan`
-  executes a compiled `CompiledPolicyPlan` in topological wave order while preserving deterministic
-  `PartitionId` commit ordering via `WorkerRunner::run_coordinated_pool`. Root table sampling via
-  `RootSampleTransform::row_in_sample` hashes keys into `BUCKETS = 1_000_000` deterministic buckets
-  to support sub-1% decimal `sample_percent` targets (`0.01..=100.0`). Root and dependent tables
-  pass compact kept-key sets across waves through a memory-bounded, disk-spilling `KeptKeyStore`
-  that indexes spilled digest files with 4 KiB sparse fence-key pages (`SPILL_PAGE_BYTES`,
-  `DIGESTS_PER_PAGE`) and performs page-coalesced spill reads.
+- **Value-free diagnostics, checkpoint parsing, failure attribution & bounded partition log shipping
+  (`runner.rs`, `error.rs`):** logs, errors, checkpoints, and lineage reports record
+  table/column/partition identifiers and counts — never row values or key bytes. `FailureOrigin`
+  (re-exported from `error.rs` / `unbak_core::FailureOrigin`) attributes partition and pipeline
+  failures to `Source`, `Sink`, `Policy`, `Worker`, or `ControlPlane` for control-plane triage.
+  `parse_partition_checkpoint` validates control-plane `PartitionCheckpoint` JSON payloads before
+  initializing `CheckpointTracker`, logging a value-free warning and falling back to row `0` when a
+  checkpoint payload is missing, unrecognized, or structurally invalid. `PartitionLogShipper`
+  buffers structured partition log entries scrubbed through `sanitize_run_log_stage` and
+  `sanitize_run_log_message`, caps batches at `MAX_RUN_LOG_BATCH_ENTRIES` and
+  `MAX_RUN_LOG_BATCH_BYTES`, and drains buffered logs via `take_batch()` into inline `log_entries`
+  on `POST /api/worker/partitions/{id}/complete` and `POST /api/worker/partitions/{id}/fail`.
+  Standalone fail-open flushes to `POST /api/worker/partitions/{id}/logs` run only when the buffer
+  hits capacity or on cancellation, so upload failures never abort partition execution or delay
+  heartbeats.
+- **Multi-table FK-graph subsetting & incremental watermark execution (`subset.rs`,
+  `watermark.rs`):** `WorkerRunner::run_policy_plan` executes a compiled `CompiledPolicyPlan` in
+  topological wave order while preserving deterministic `PartitionId` commit ordering via
+  `WorkerRunner::run_coordinated_pool`. Root table sampling via `RootSampleTransform::row_in_sample`
+  hashes keys into `BUCKETS = 1_000_000` deterministic buckets to support sub-1% decimal
+  `sample_percent` targets (`0.01..=100.0`). Root and dependent tables pass compact kept-key sets
+  across waves through a memory-bounded, disk-spilling `KeptKeyStore` that indexes spilled digest
+  files with 4 KiB sparse fence-key pages (`SPILL_PAGE_BYTES`, `DIGESTS_PER_PAGE`) and performs
+  page-coalesced spill reads.
+  For `TableMode::Incremental` tables, `WorkerRunner::run_policy_plan_with_watermarks` integrates
+  `watermark.rs` (`WatermarkStore`, `InMemoryWatermarkStore`, `TableWatermarkState`,
+  `WatermarkValue`, `WatermarkTracker`, `WatermarkFilterAndTrackTransform`, and
+  `compose_watermark_predicate`): when a prior watermark exists for `(pipeline_id, table)`, it
+  composes a validated watermark predicate onto `Selection::row_predicate`, filters non-pushdown
+  sources in Arrow, and prepares the sink with `WriteMode::Incremental`; when no watermark exists
+  (initial load or after reset), it executes a full load and persists the maximum observed source
+  watermark (recorded on `TableExecutionReport::committed_watermark`) only after `Sink::commit`
+  succeeds, leaving the stored watermark unchanged on pre-commit failure or cancellation.
   Tables configured with `TableMode::Truncate` skip `source.plan` and `source.read` entirely,
   preparing the sink with the exact compiled Arrow output schema and committing zero rows. Tables
   configured with `TableMode::PreserveDestination` skip `source.plan`, `source.read`,

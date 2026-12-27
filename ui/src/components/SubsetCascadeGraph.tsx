@@ -261,7 +261,7 @@ export function SubsetCascadeGraph({
   formatTableRowFlow,
   formatTableByteFlow,
 }: SubsetCascadeGraphProps) {
-  const markerPrefix = useId().replace(/:/g, '');
+  const markerPrefix = useId().replaceAll(':', '');
   const announce = useLiveAnnounce();
   const [hoveredNodeId, setHoveredNodeId] = useState<string | null>(null);
   const [hoveredEdgeId, setHoveredEdgeId] = useState<string | null>(null);
