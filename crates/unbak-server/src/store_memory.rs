@@ -2495,6 +2495,52 @@ fn matches_classification_filters(
     true
 }
 
+#[expect(clippy::too_many_arguments)]
+fn paginate_classifications<'a>(
+    guard: &StoreInner,
+    iter: impl Iterator<Item = &'a ClassificationSuggestion>,
+    unfiltered_total: u64,
+    has_secondary_filters: bool,
+    status: Option<SuggestionStatus>,
+    label: Option<ClassificationLabel>,
+    min_score: u32,
+    normalized_search: Option<&str>,
+    search_is_ascii: bool,
+    offset: usize,
+    limit: usize,
+    entries_len: usize,
+    mut hydrate: impl FnMut(&ClassificationSuggestion) -> ClassificationSuggestion,
+) -> (Vec<ClassificationSuggestion>, u64) {
+    if !has_secondary_filters {
+        let page_items: Vec<ClassificationSuggestion> =
+            iter.skip(offset).take(limit).map(hydrate).collect();
+        (page_items, unfiltered_total)
+    } else {
+        let mut search_buf = String::new();
+        let mut matched: u64 = 0;
+        let mut page_items = Vec::with_capacity(limit.min(entries_len));
+        for s in iter {
+            if !matches_classification_filters(
+                guard,
+                s,
+                status,
+                label,
+                min_score,
+                normalized_search,
+                search_is_ascii,
+                &mut search_buf,
+            ) {
+                continue;
+            }
+            if matched >= offset as u64 && page_items.len() < limit {
+                page_items.push(hydrate(s));
+            }
+            matched = matched.saturating_add(1);
+        }
+        (page_items, matched)
+    }
+}
+
 #[derive(Debug, Clone)]
 struct ColumnCatalogLocation {
     connection_id: Uuid,
@@ -14148,73 +14194,44 @@ impl MetadataStore for InMemoryStore {
 
         let (items, total) = if let Some(table_ref) = table_ref_filter {
             let lower = (table_ref.to_owned(), String::new(), Uuid::nil());
-            let mut range_iter = entries
+            let range_iter = entries
                 .range((Bound::Included(lower), Bound::Unbounded))
                 .take_while(|(t, _, _)| t == table_ref)
                 .filter_map(|(_, _, suggestion_id)| guard.suggestions.get(suggestion_id));
-            if !has_secondary_filters {
-                let page_items: Vec<ClassificationSuggestion> =
-                    range_iter.skip(offset).take(limit).map(hydrate).collect();
-                (page_items, table_count_hint.unwrap_or(0) as u64)
-            } else {
-                let mut search_buf = String::new();
-                let mut matched: u64 = 0;
-                let mut page_items = Vec::with_capacity(limit.min(entries.len()));
-                for s in &mut range_iter {
-                    if !matches_classification_filters(
-                        &guard,
-                        s,
-                        params.status,
-                        params.label,
-                        min_score,
-                        normalized_search.as_deref(),
-                        search_is_ascii,
-                        &mut search_buf,
-                    ) {
-                        continue;
-                    }
-                    if matched >= offset as u64 && page_items.len() < limit {
-                        page_items.push(hydrate(s));
-                    }
-                    matched = matched.saturating_add(1);
-                }
-                (page_items, matched)
-            }
-        } else if !has_secondary_filters {
-            let page_items: Vec<ClassificationSuggestion> = entries
-                .iter()
-                .filter_map(|(_, _, suggestion_id)| guard.suggestions.get(suggestion_id))
-                .skip(offset)
-                .take(limit)
-                .map(hydrate)
-                .collect();
-            (page_items, snapshot_total)
+            paginate_classifications(
+                &guard,
+                range_iter,
+                table_count_hint.unwrap_or(0) as u64,
+                has_secondary_filters,
+                params.status,
+                params.label,
+                min_score,
+                normalized_search.as_deref(),
+                search_is_ascii,
+                offset,
+                limit,
+                entries.len(),
+                hydrate,
+            )
         } else {
-            let mut search_buf = String::new();
-            let mut matched: u64 = 0;
-            let mut page_items = Vec::with_capacity(limit.min(entries.len()));
-            for (_, _, suggestion_id) in entries {
-                let Some(s) = guard.suggestions.get(suggestion_id) else {
-                    continue;
-                };
-                if !matches_classification_filters(
-                    &guard,
-                    s,
-                    params.status,
-                    params.label,
-                    min_score,
-                    normalized_search.as_deref(),
-                    search_is_ascii,
-                    &mut search_buf,
-                ) {
-                    continue;
-                }
-                if matched >= offset as u64 && page_items.len() < limit {
-                    page_items.push(hydrate(s));
-                }
-                matched = matched.saturating_add(1);
-            }
-            (page_items, matched)
+            let full_iter = entries
+                .iter()
+                .filter_map(|(_, _, suggestion_id)| guard.suggestions.get(suggestion_id));
+            paginate_classifications(
+                &guard,
+                full_iter,
+                snapshot_total,
+                has_secondary_filters,
+                params.status,
+                params.label,
+                min_score,
+                normalized_search.as_deref(),
+                search_is_ascii,
+                offset,
+                limit,
+                entries.len(),
+                hydrate,
+            )
         };
 
         let has_more = (offset as u64).saturating_add(items.len() as u64) < total;
@@ -34687,6 +34704,165 @@ mod tests {
             .expect("score rounding boundary");
         assert_eq!(boundary.total, 0);
         assert!(boundary.items.is_empty());
+    }
+
+    #[tokio::test]
+    async fn list_classifications_filtered_parity_and_boundary_edges() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "cls-parity-admin", vec![Role::Admin]).await;
+        let conn = store
+            .create_connection(
+                &admin,
+                CreateConnectionRequest {
+                    name: "cls-parity-conn".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "localhost", "port": 5432, "database": "synth"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create conn");
+
+        let mut cols = Vec::new();
+        for i in 0..24usize {
+            cols.push((Uuid::new_v4(), format!("col_{i:02}"), None));
+        }
+        let col_refs: Vec<(Uuid, &str, Option<&str>)> = cols
+            .iter()
+            .map(|(id, name, lbl)| (*id, name.as_str(), *lbl))
+            .collect();
+        let snap = store
+            .register_snapshot(
+                conn.id,
+                "cls-parity.bak".to_owned(),
+                Some("synth".to_owned()),
+                None,
+                vec![mk_catalog_table("dbo", "parity", col_refs)],
+            )
+            .await
+            .expect("register snap");
+
+        for (i, (col_id, col_name, _)) in cols.iter().enumerate() {
+            let table_ref = if i < 12 {
+                "dbo.alpha".to_owned()
+            } else {
+                "dbo.beta".to_owned()
+            };
+            let suggested_label = if i % 2 == 0 {
+                ClassificationLabel::Pii
+            } else {
+                ClassificationLabel::Confidential
+            };
+            let score = if i % 4 == 0 { 0.90 } else { 0.60 };
+            store
+                .register_classification_suggestion(NewClassificationSuggestion {
+                    snapshot_id: snap.id,
+                    column_id: *col_id,
+                    table_ref,
+                    column_name: col_name.clone(),
+                    suggested_label,
+                    detector: "regex".to_owned(),
+                    score,
+                    match_rate: Some(score),
+                    masked_samples: vec!["***".to_owned()],
+                    unmasked_samples: Sensitive::new(Zeroizing::new(Vec::new())),
+                })
+                .await
+                .expect("register suggestion");
+        }
+
+        // Filtered query targeting dbo.alpha via table_ref vs via search prefix must yield
+        // identical total, has_more, and page order across pages.
+        for offset in [0usize, 2, 10] {
+            let with_table_ref = store
+                .list_classifications(
+                    snap.id,
+                    false,
+                    ClassificationListParams {
+                        table_ref: Some("dbo.alpha".to_owned()),
+                        label: Some(ClassificationLabel::Pii),
+                        min_score: Some(60),
+                        search: Some("dbo.alpha.".to_owned()),
+                        limit: Some(2),
+                        offset: Some(offset),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("filtered with table_ref");
+            let without_table_ref = store
+                .list_classifications(
+                    snap.id,
+                    false,
+                    ClassificationListParams {
+                        table_ref: None,
+                        label: Some(ClassificationLabel::Pii),
+                        min_score: Some(60),
+                        search: Some("dbo.alpha.".to_owned()),
+                        limit: Some(2),
+                        offset: Some(offset),
+                        ..Default::default()
+                    },
+                )
+                .await
+                .expect("filtered without table_ref");
+
+            assert_eq!(with_table_ref.total, 6);
+            assert_eq!(without_table_ref.total, with_table_ref.total);
+            assert_eq!(without_table_ref.has_more, with_table_ref.has_more);
+            assert_eq!(
+                with_table_ref
+                    .items
+                    .iter()
+                    .map(|s| s.id)
+                    .collect::<Vec<_>>(),
+                without_table_ref
+                    .items
+                    .iter()
+                    .map(|s| s.id)
+                    .collect::<Vec<_>>()
+            );
+            if offset >= 6 {
+                assert!(with_table_ref.items.is_empty());
+                assert!(!with_table_ref.has_more);
+            }
+        }
+
+        // Unfiltered offset past total returns empty items with accurate total and has_more: false.
+        let unfiltered_past_end = store
+            .list_classifications(
+                snap.id,
+                false,
+                ClassificationListParams {
+                    table_ref: Some("dbo.alpha".to_owned()),
+                    limit: Some(5),
+                    offset: Some(50),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("unfiltered past end");
+        assert!(unfiltered_past_end.items.is_empty());
+        assert_eq!(unfiltered_past_end.total, 12);
+        assert!(!unfiltered_past_end.has_more);
+
+        // Missing table_ref returns empty items, total 0, and has_more: false.
+        let missing_table = store
+            .list_classifications(
+                snap.id,
+                false,
+                ClassificationListParams {
+                    table_ref: Some("dbo.nonexistent".to_owned()),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("missing table");
+        assert!(missing_table.items.is_empty());
+        assert_eq!(missing_table.total, 0);
+        assert_eq!(missing_table.snapshot_total, 24);
+        assert!(!missing_table.has_more);
     }
 
     #[tokio::test]
