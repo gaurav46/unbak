@@ -42090,6 +42090,7 @@ mod tests {
                 CreatePolicyVersionRequest {
                     definition: PolicyDefinition {
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                         tables: vec![PolicyTableRule {
                             schema_name: "dbo".to_owned(),
                             table_name: "visits".to_owned(),
@@ -42110,6 +42111,7 @@ mod tests {
                                     }),
                                     preset_id: Some(target_preset.id),
                                     comment: None,
+                                    fk_override: false,
                                 },
                                 PolicyColumnRule {
                                     column: "bare_action_col".to_owned(),
@@ -42120,6 +42122,7 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+                                    fk_override: false,
                                 },
                                 PolicyColumnRule {
                                     column: "other_preset_col".to_owned(),
@@ -42130,6 +42133,7 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+                                    fk_override: false,
                                 },
                                 PolicyColumnRule {
                                     column: "discharge_date".to_owned(),
@@ -42140,6 +42144,7 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+                                    fk_override: false,
                                 },
                                 PolicyColumnRule {
                                     column: "col_entity_id".to_owned(),
@@ -42150,6 +42155,7 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+                                    fk_override: false,
                                 },
                                 PolicyColumnRule {
                                     column: "row_entity_id".to_owned(),
@@ -42160,6 +42166,7 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+                                    fk_override: false,
                                 },
                                 PolicyColumnRule {
                                     column: "discharge_entity_id".to_owned(),
@@ -42170,6 +42177,7 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+                                    fk_override: false,
                                 },
                             ],
                             rows: vec![PolicyRowRule {
