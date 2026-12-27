@@ -64,10 +64,9 @@ ClickHouse destination connector for unbak implementing [`unbak_core::Sink`] and
   `commit_credentials` (used by `prepare`, `commit`, and `abort`, falling back to
   `insert_credentials` when unset), and `post_commit_credentials` (used by
   `execute_post_commit_sql`). When `insert_credentials` or `commit_credentials` is configured,
-  `execute_post_commit_sql` rejects fallback to `commit_credentials` or `insert_credentials` unless
-  `allow_commit_credentials_for_post_commit_sql` is explicitly `true` (default `false`); when no
-  credentials are configured at all, `credentials_for` returns `Ok(None)` for unauthenticated
-  ClickHouse endpoints.
+  `execute_post_commit_sql` requires dedicated `post_commit_credentials` and rejects fallback to
+  `commit_credentials` or `insert_credentials`; when no credentials are configured at all,
+  `credentials_for` returns `Ok(None)` for unauthenticated ClickHouse endpoints.
 - **Idempotent retries:** deterministic flush boundaries and dedup tokens
   (`<partition_id>-<flush_idx>`) paired with `non_replicated_deduplication_window` prevent
   duplicates on retry.
