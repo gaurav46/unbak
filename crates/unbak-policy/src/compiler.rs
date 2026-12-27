@@ -989,6 +989,10 @@ fn enforce_lower_env_rule(
                 on_no_match,
                 ..
             } => is_lower_env_regex_mask_forbidden(label, regex_rules, *on_no_match),
+            // Note: `SequentialInteger` and `RandomNumber` are permitted on sensitive lower-env
+            // columns because source cell values are discarded. `SequentialInteger` intentionally
+            // preserves source row order (and `preserve_nulls: true` preserves the nullness
+            // pattern), matching other row-aligned data-free transforms such as `Constant`/`Null`.
             _ => false,
         },
         ClassificationLabel::Secret => match rule {
@@ -1011,6 +1015,7 @@ fn enforce_lower_env_rule(
                 on_no_match,
                 ..
             } => is_lower_env_regex_mask_forbidden(label, regex_rules, *on_no_match),
+            // Same policy intent as above for `SequentialInteger` and `RandomNumber`.
             _ => false,
         },
         ClassificationLabel::PhiQuasi
@@ -1749,6 +1754,96 @@ fn validate_column_rule(
                 required_key_refs,
             )
         }
+        ColumnRule::SequentialInteger {
+            start,
+            step,
+            preserve_nulls,
+        } => {
+            if !is_integer_logical_type(&col_meta.logical_type) {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`sequential_integer` requires an integer column (Int8, Int16, Int32, Int64, or UInt8), got `{}`",
+                        col_meta.logical_type
+                    ),
+                });
+            }
+            validate_sequential_integer_params(
+                table_name,
+                &col_meta.name,
+                None,
+                *start,
+                *step,
+                Some(&col_meta.logical_type),
+            )?;
+            let nullable = col_meta.nullable && *preserve_nulls;
+            Ok(plain_rule(col_meta.logical_type.clone(), nullable))
+        }
+        ColumnRule::RandomNumber {
+            min,
+            max,
+            consistent,
+            key_ref,
+            preserve_nulls,
+            consistent_with,
+        } => {
+            if !is_numeric_logical_type(&col_meta.logical_type) {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`random_number` requires a numeric column (Int8..Int64, UInt8, Float32, Float64, or Decimal), got `{}`",
+                        col_meta.logical_type
+                    ),
+                });
+            }
+            validate_random_number_params(
+                table_name,
+                &col_meta.name,
+                None,
+                min.get(),
+                max.get(),
+                Some(&col_meta.logical_type),
+                *consistent,
+                key_ref.as_deref(),
+                required_key_refs,
+            )?;
+            let nullable = col_meta.nullable && *preserve_nulls;
+            if *consistent {
+                let consistency_key_column = validate_consistent_with(
+                    table_name,
+                    &col_meta.name,
+                    "random_number",
+                    consistent_with.as_deref(),
+                    catalog_cols,
+                )?;
+                let effective_entity = entity_override
+                    .cloned()
+                    .or(default_entity)
+                    .unwrap_or(EntityType::Patient);
+                Ok(ValidatedColumnRule {
+                    output_type: col_meta.logical_type.clone(),
+                    nullable,
+                    entity_type: Some(effective_entity),
+                    entity_key_column: None,
+                    link_group: None,
+                    consistency_key_column,
+                    partition_by_columns: Vec::new(),
+                })
+            } else {
+                if consistent_with.is_some() {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col_meta.name.clone(),
+                        reason:
+                            "`random_number` cannot specify `consistent_with` when `consistent` is false"
+                                .to_owned(),
+                    });
+                }
+                Ok(plain_rule(col_meta.logical_type.clone(), nullable))
+            }
+        }
         ColumnRule::Template {
             template,
             preserve_nulls,
@@ -2370,6 +2465,53 @@ fn validate_composite_leaf_rule(
                 });
             }
         }
+        ColumnRule::SequentialInteger { start, step, .. } => {
+            validate_sequential_integer_params(
+                table_name,
+                col_name,
+                Some(location),
+                *start,
+                *step,
+                None,
+            )?;
+        }
+        ColumnRule::RandomNumber {
+            min,
+            max,
+            consistent,
+            key_ref,
+            consistent_with,
+            ..
+        } => {
+            if consistent_with.is_some() {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`random_number` at {location} cannot specify `consistent_with` inside a composite rule"
+                    ),
+                });
+            }
+            validate_random_number_params(
+                table_name,
+                col_name,
+                Some(location),
+                min.get(),
+                max.get(),
+                None,
+                *consistent,
+                key_ref.as_deref(),
+                required_key_refs,
+            )?;
+            if *consistent && resolved_entity.is_none() {
+                *resolved_entity = Some(
+                    entity_override
+                        .cloned()
+                        .or_else(|| default_entity.cloned())
+                        .unwrap_or(EntityType::Patient),
+                );
+            }
+        }
         ColumnRule::Template { .. } => {
             return Err(PolicyError::InvalidRule {
                 table: table_name.to_owned(),
@@ -2509,6 +2651,17 @@ fn validate_regex_mask(
     })
 }
 
+const fn is_integer_logical_type(ty: &LogicalType) -> bool {
+    matches!(
+        ty,
+        LogicalType::Int8
+            | LogicalType::Int16
+            | LogicalType::Int32
+            | LogicalType::Int64
+            | LogicalType::UInt8
+    )
+}
+
 const fn is_numeric_logical_type(ty: &LogicalType) -> bool {
     matches!(
         ty,
@@ -2521,6 +2674,178 @@ const fn is_numeric_logical_type(ty: &LogicalType) -> bool {
             | LogicalType::Float64
             | LogicalType::Decimal { .. }
     )
+}
+
+fn validate_sequential_integer_params(
+    table_name: &str,
+    col_name: &str,
+    location: Option<&str>,
+    start: i64,
+    step: i64,
+    logical_type: Option<&LogicalType>,
+) -> Result<()> {
+    let at = location.map_or_else(String::new, |loc| format!(" at {loc}"));
+    if step <= 0 {
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_name.to_owned(),
+            reason: format!(
+                "`sequential_integer`{at} requires a strictly positive `step` (>= 1), got {step}"
+            ),
+        });
+    }
+    if let Some(ty) = logical_type {
+        let (type_min, type_max) = match ty {
+            LogicalType::Int8 => (i64::from(i8::MIN), i64::from(i8::MAX)),
+            LogicalType::Int16 => (i64::from(i16::MIN), i64::from(i16::MAX)),
+            LogicalType::Int32 => (i64::from(i32::MIN), i64::from(i32::MAX)),
+            LogicalType::Int64 => (i64::MIN, i64::MAX),
+            LogicalType::UInt8 => (0, i64::from(u8::MAX)),
+            _ => return Ok(()),
+        };
+        if start < type_min || start > type_max {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!(
+                    "`sequential_integer`{at} `start` ({start}) is out of range for `{ty}` ({type_min}..={type_max})"
+                ),
+            });
+        }
+    }
+    Ok(())
+}
+
+#[expect(clippy::cast_precision_loss)]
+fn validate_random_number_type_bounds(
+    table_name: &str,
+    col_name: &str,
+    at: &str,
+    min: f64,
+    max: f64,
+    ty: &LogicalType,
+) -> Result<()> {
+    match ty {
+        LogicalType::Int8
+        | LogicalType::Int16
+        | LogicalType::Int32
+        | LogicalType::Int64
+        | LogicalType::UInt8 => {
+            let (type_min, type_max) = match ty {
+                LogicalType::Int8 => (f64::from(i8::MIN), f64::from(i8::MAX)),
+                LogicalType::Int16 => (f64::from(i16::MIN), f64::from(i16::MAX)),
+                LogicalType::Int32 => (f64::from(i32::MIN), f64::from(i32::MAX)),
+                LogicalType::Int64 => (i64::MIN as f64, i64::MAX as f64),
+                LogicalType::UInt8 => (0.0, f64::from(u8::MAX)),
+                _ => unreachable!(),
+            };
+            if min < type_min || max > type_max {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`random_number`{at} bounds [{min}, {max}) exceed `{ty}` range ({type_min}..={type_max})"
+                    ),
+                });
+            }
+            if min.ceil() >= max.ceil() {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`random_number`{at} bounds [{min}, {max}) contain no representable integer for `{ty}`"
+                    ),
+                });
+            }
+        }
+        LogicalType::Float32 => {
+            if min < f64::from(f32::MIN) || max > f64::from(f32::MAX) {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`random_number`{at} bounds [{min}, {max}) exceed `Float32` range"
+                    ),
+                });
+            }
+        }
+        LogicalType::Decimal { precision, scale } => {
+            let factor = 10_f64.powi(i32::from(*scale));
+            let max_abs = 10_i128
+                .checked_pow(u32::from(*precision))
+                .map_or(i128::MAX, |p| p - 1) as f64;
+            let max_val = max_abs / factor;
+            if min < -max_val || max > max_val {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`random_number`{at} bounds [{min}, {max}) exceed `{ty}` range"
+                    ),
+                });
+            }
+            if (min * factor).ceil() >= (max * factor).ceil() {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!(
+                        "`random_number`{at} bounds [{min}, {max}) contain no representable value for `{ty}`"
+                    ),
+                });
+            }
+        }
+        _ => {}
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+fn validate_random_number_params(
+    table_name: &str,
+    col_name: &str,
+    location: Option<&str>,
+    min: f64,
+    max: f64,
+    logical_type: Option<&LogicalType>,
+    consistent: bool,
+    key_ref: Option<&str>,
+    required_key_refs: &mut BTreeSet<String>,
+) -> Result<()> {
+    let at = location.map_or_else(String::new, |loc| format!(" at {loc}"));
+    if !min.is_finite() || !max.is_finite() {
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_name.to_owned(),
+            reason: format!("`random_number`{at} requires finite `min` and `max` bounds"),
+        });
+    }
+    if min >= max {
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_name.to_owned(),
+            reason: format!(
+                "`random_number`{at} requires `min` ({min}) to be strictly less than `max` ({max})"
+            ),
+        });
+    }
+    if let Some(ty) = logical_type {
+        validate_random_number_type_bounds(table_name, col_name, &at, min, max, ty)?;
+    }
+    if consistent {
+        let kr = key_ref.unwrap_or("");
+        require_key_ref(table_name, col_name, "random_number", kr, required_key_refs)?;
+    } else if let Some(kr) = key_ref
+        && !kr.trim().is_empty()
+    {
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_name.to_owned(),
+            reason: format!(
+                "`random_number`{at} cannot specify `key_ref` when `consistent` is false"
+            ),
+        });
+    }
+    Ok(())
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -3784,6 +4109,257 @@ mod semi_structured_tests {
             PolicyCompiler::compile(&inconsistent_spec, &meta, &classifications),
             Err(PolicyError::InvalidRule { .. })
         ));
+    }
+
+    fn compile_typed_rule(
+        env: EnvironmentTag,
+        label: ClassificationLabel,
+        col_name: &str,
+        logical_type: LogicalType,
+        rule: ColumnRule,
+    ) -> Result<CompiledTablePlan> {
+        let table = TableId::new("public", "events");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![ColumnMeta {
+                ordinal: 0,
+                name: col_name.to_owned(),
+                native_type: unbak_types::NativeType::new("typed"),
+                logical_type,
+                nullable: true,
+                is_primary_key: false,
+            }],
+            primary_key: vec![],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let spec = PolicySpec {
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            id: "pol-typed".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: env,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table,
+                columns: vec![ColumnPolicy::new(col_name, rule)],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let cls = BTreeMap::from([(col_name.to_owned(), label)]);
+        PolicyCompiler::compile(&spec, &meta, &cls)
+    }
+
+    #[test]
+    fn sequential_integer_validation_and_lower_env_guardrails() {
+        // Accepts integer columns and permits lower-env on phi.direct, free_text_possible_phi, and secret.
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+            ClassificationLabel::Secret,
+        ] {
+            for logical_type in [
+                LogicalType::Int8,
+                LogicalType::Int16,
+                LogicalType::Int32,
+                LogicalType::Int64,
+                LogicalType::UInt8,
+            ] {
+                let rule = ColumnRule::SequentialInteger {
+                    start: 10,
+                    step: 2,
+                    preserve_nulls: true,
+                };
+                compile_typed_rule(
+                    EnvironmentTag::LowerEnv,
+                    label,
+                    "seq_col",
+                    logical_type,
+                    rule,
+                )
+                .expect("SequentialInteger must be permitted on integer columns in lower-env");
+            }
+        }
+
+        // Rejects non-integer columns (float, utf8, decimal).
+        for logical_type in [
+            LogicalType::Float64,
+            LogicalType::Utf8,
+            LogicalType::Decimal {
+                precision: 10,
+                scale: 2,
+            },
+        ] {
+            let err = compile_typed_rule(
+                EnvironmentTag::LowerEnv,
+                ClassificationLabel::Public,
+                "bad_col",
+                logical_type,
+                ColumnRule::SequentialInteger {
+                    start: 0,
+                    step: 1,
+                    preserve_nulls: true,
+                },
+            )
+            .expect_err("SequentialInteger must reject non-integer columns");
+            assert!(matches!(err, PolicyError::InvalidRule { .. }));
+        }
+
+        // Rejects non-positive step.
+        for bad_step in [0, -1, -10] {
+            let err = compile_typed_rule(
+                EnvironmentTag::LowerEnv,
+                ClassificationLabel::Public,
+                "id",
+                LogicalType::Int64,
+                ColumnRule::SequentialInteger {
+                    start: 0,
+                    step: bad_step,
+                    preserve_nulls: true,
+                },
+            )
+            .expect_err("SequentialInteger must reject step <= 0");
+            assert!(matches!(err, PolicyError::InvalidRule { .. }));
+        }
+
+        // Rejects start outside target integer type range (e.g. UInt8 0..=255).
+        let err = compile_typed_rule(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::Public,
+            "tiny_id",
+            LogicalType::UInt8,
+            ColumnRule::SequentialInteger {
+                start: 300,
+                step: 1,
+                preserve_nulls: true,
+            },
+        )
+        .expect_err("SequentialInteger must reject start exceeding UInt8::MAX");
+        assert!(matches!(err, PolicyError::InvalidRule { .. }));
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn random_number_validation_and_lower_env_guardrails() {
+        use crate::FiniteF64;
+
+        // Accepts numeric columns (int, float, decimal) and permits lower-env on sensitive labels.
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+            ClassificationLabel::Secret,
+        ] {
+            for logical_type in [
+                LogicalType::Int8,
+                LogicalType::Int16,
+                LogicalType::Int32,
+                LogicalType::Int64,
+                LogicalType::UInt8,
+                LogicalType::Float32,
+                LogicalType::Float64,
+                LogicalType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+            ] {
+                let rule = ColumnRule::RandomNumber {
+                    min: FiniteF64::new(0.0).unwrap(),
+                    max: FiniteF64::new(100.0).unwrap(),
+                    consistent: false,
+                    key_ref: None,
+                    consistent_with: None,
+                    preserve_nulls: true,
+                };
+                compile_typed_rule(
+                    EnvironmentTag::LowerEnv,
+                    label,
+                    "num_col",
+                    logical_type,
+                    rule,
+                )
+                .expect("RandomNumber must be permitted on numeric columns in lower-env");
+            }
+        }
+
+        // Rejects non-numeric columns (utf8, date32).
+        for logical_type in [LogicalType::Utf8, LogicalType::Date32] {
+            let err = compile_typed_rule(
+                EnvironmentTag::LowerEnv,
+                ClassificationLabel::Public,
+                "bad_col",
+                logical_type,
+                ColumnRule::RandomNumber {
+                    min: FiniteF64::new(0.0).unwrap(),
+                    max: FiniteF64::new(10.0).unwrap(),
+                    consistent: false,
+                    key_ref: None,
+                    consistent_with: None,
+                    preserve_nulls: true,
+                },
+            )
+            .expect_err("RandomNumber must reject non-numeric columns");
+            assert!(matches!(err, PolicyError::InvalidRule { .. }));
+        }
+
+        // Rejects min >= max.
+        for (min, max) in [(10.0, 10.0), (20.0, 10.0)] {
+            let err = compile_typed_rule(
+                EnvironmentTag::LowerEnv,
+                ClassificationLabel::Public,
+                "score",
+                LogicalType::Float64,
+                ColumnRule::RandomNumber {
+                    min: FiniteF64::new(min).unwrap(),
+                    max: FiniteF64::new(max).unwrap(),
+                    consistent: false,
+                    key_ref: None,
+                    consistent_with: None,
+                    preserve_nulls: true,
+                },
+            )
+            .expect_err("RandomNumber must reject min >= max");
+            assert!(matches!(err, PolicyError::InvalidRule { .. }));
+        }
+
+        // Rejects bounds exceeding target integer range (UInt8: 0..=255).
+        let err = compile_typed_rule(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::Public,
+            "tiny_val",
+            LogicalType::UInt8,
+            ColumnRule::RandomNumber {
+                min: FiniteF64::new(-1.0).unwrap(),
+                max: FiniteF64::new(10.0).unwrap(),
+                consistent: false,
+                key_ref: None,
+                consistent_with: None,
+                preserve_nulls: true,
+            },
+        )
+        .expect_err("RandomNumber must reject negative min on UInt8");
+        assert!(matches!(err, PolicyError::InvalidRule { .. }));
+
+        // Consistent mode requires key_ref.
+        let err = compile_typed_rule(
+            EnvironmentTag::LowerEnv,
+            ClassificationLabel::PhiDirect,
+            "score",
+            LogicalType::Float64,
+            ColumnRule::RandomNumber {
+                min: FiniteF64::new(0.0).unwrap(),
+                max: FiniteF64::new(100.0).unwrap(),
+                consistent: true,
+                key_ref: None,
+                consistent_with: None,
+                preserve_nulls: true,
+            },
+        )
+        .expect_err("RandomNumber with consistent: true must require key_ref");
+        assert!(matches!(err, PolicyError::InvalidRule { .. }));
     }
 
     #[test]

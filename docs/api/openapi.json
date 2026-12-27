@@ -1316,6 +1316,8 @@
           "constant",
           "categorical",
           "custom_categorical",
+          "sequential_integer",
+          "random_number",
           "template"
         ],
         "type": "string"
@@ -10415,6 +10417,21 @@
             "exclusiveMinimum": 0,
             "type": [
               "number",
+              "null"
+            ]
+          },
+          "start": {
+            "format": "int64",
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "step": {
+            "format": "int64",
+            "minimum": 1,
+            "type": [
+              "integer",
               "null"
             ]
           },

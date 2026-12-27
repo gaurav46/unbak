@@ -40,8 +40,8 @@ use crate::date_shift::DateShiftRef;
 use crate::date_shift::{DateOffsetCacheKey, DateShiftPrefixes, civil_from_days, days_from_civil};
 use crate::entity::{
     DOMAIN_CHAR_SCRAMBLE, DOMAIN_CUSTOM_CATEGORICAL, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE,
-    DOMAIN_NOISE, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityLinkMap,
-    FramedHmacPrefix,
+    DOMAIN_NOISE, DOMAIN_RANDOM_NUMBER, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG,
+    ENTITY_KEY_PRESENT_TAG, EntityLinkMap, FramedHmacPrefix,
 };
 use crate::error::{DeidError, Result};
 use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey, format_fake_into};
@@ -49,7 +49,9 @@ use crate::noise::noise_scalar_f64;
 use crate::path_automaton::{
     CompiledJsonPlan, CompiledXmlPlan, XmlPlanOutcome, apply_json_plan, apply_xml_plan,
 };
+use crate::random_number::random_number_scalar_f64;
 use crate::redact::{generalize_zip3_bytes, redact_str, redact_str_into};
+use crate::sequential::SequentialCounter;
 use crate::tokenize::{fpe_tokenize_str_into, tokenize_str_into};
 
 /// Maximum XML element nesting depth permitted by the clean-room DOM parser.
@@ -206,6 +208,16 @@ pub(crate) enum CompiledLeafRule {
         table: WeightedCategoryTable,
         consistent_prefix: Option<FramedHmacPrefix>,
         scope_bytes: Vec<u8>,
+    },
+    SequentialInteger {
+        counter: SequentialCounter,
+        preserve_nulls: bool,
+    },
+    RandomNumber {
+        min: f64,
+        max: f64,
+        consistent_prefix: Option<FramedHmacPrefix>,
+        preserve_nulls: bool,
     },
 }
 
@@ -365,6 +377,41 @@ impl CompiledLeafRule {
                     table,
                     consistent_prefix,
                     scope_bytes: column.as_bytes().to_vec(),
+                })
+            }
+            ColumnRule::SequentialInteger {
+                start,
+                step,
+                preserve_nulls,
+            } => Ok(Self::SequentialInteger {
+                counter: SequentialCounter::new(column, *start, *step)?,
+                preserve_nulls: *preserve_nulls,
+            }),
+            ColumnRule::RandomNumber {
+                min,
+                max,
+                consistent,
+                key_ref,
+                preserve_nulls,
+                ..
+            } => {
+                let consistent_prefix = if *consistent {
+                    let kr = key_ref.as_deref().unwrap_or("");
+                    let key = lookup_key(keys, kr)?;
+                    let entity_tag = column_entity_type.domain_tag().as_bytes();
+                    Some(
+                        FramedHmacPrefix::new(key, DOMAIN_RANDOM_NUMBER)
+                            .with_part(entity_tag)
+                            .with_part(column.as_bytes()),
+                    )
+                } else {
+                    None
+                };
+                Ok(Self::RandomNumber {
+                    min: min.get(),
+                    max: max.get(),
+                    consistent_prefix,
+                    preserve_nulls: *preserve_nulls,
                 })
             }
             ColumnRule::Template { .. } => Err(DeidError::Policy(
@@ -745,6 +792,47 @@ pub(crate) fn apply_leaf_rule<'a>(
                 &mut ctx.scratch.categorical_rng,
             )?;
             Ok(LeafActionResult::ReplaceStr(picked))
+        }
+        CompiledLeafRule::SequentialInteger { counter, .. } => {
+            let next_val = counter.next_i64(ctx.column)?;
+            ctx.scratch.out_buf.clear();
+            let _ = write!(&mut ctx.scratch.out_buf, "{next_val}");
+            Ok(LeafActionResult::ReplaceOutBuf)
+        }
+        CompiledLeafRule::RandomNumber {
+            min,
+            max,
+            consistent_prefix,
+            ..
+        } => {
+            let trimmed = raw_value.trim();
+            let sample = random_number_scalar_f64(
+                ctx.column,
+                trimmed.as_bytes(),
+                *min,
+                *max,
+                consistent_prefix.as_ref(),
+                &mut ctx.scratch.categorical_rng,
+            )?;
+            ctx.scratch.out_buf.clear();
+            if !trimmed.contains('.')
+                && !trimmed.contains('e')
+                && !trimmed.contains('E')
+                && trimmed.parse::<i64>().is_ok()
+            {
+                #[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
+                let floored = if sample >= (i64::MAX as f64) {
+                    i64::MAX
+                } else if sample <= (i64::MIN as f64) {
+                    i64::MIN
+                } else {
+                    sample.floor() as i64
+                };
+                let _ = write!(&mut ctx.scratch.out_buf, "{floored}");
+            } else {
+                let _ = write!(&mut ctx.scratch.out_buf, "{sample}");
+            }
+            Ok(LeafActionResult::ReplaceOutBuf)
         }
     }
 }
@@ -1427,6 +1515,46 @@ pub(crate) fn mutate_json_leaf<'a>(
         return Ok(LeafMutation::Unmodified);
     }
 
+    if let CompiledLeafRule::SequentialInteger {
+        counter,
+        preserve_nulls,
+    } = rule
+        && matches!(val, Value::Null)
+    {
+        if *preserve_nulls {
+            return Ok(LeafMutation::Unmodified);
+        }
+        let next_val = counter.next_i64(ctx.column)?;
+        *val = Value::Number(next_val.into());
+        return Ok(LeafMutation::Modified);
+    }
+
+    if let CompiledLeafRule::RandomNumber {
+        min,
+        max,
+        consistent_prefix,
+        preserve_nulls,
+    } = rule
+        && matches!(val, Value::Null)
+    {
+        if *preserve_nulls {
+            return Ok(LeafMutation::Unmodified);
+        }
+        let sample = random_number_scalar_f64(
+            ctx.column,
+            ENTITY_KEY_ABSENT_TAG,
+            *min,
+            *max,
+            consistent_prefix.as_ref(),
+            &mut ctx.scratch.categorical_rng,
+        )?;
+        if let Some(num) = serde_json::Number::from_f64(sample) {
+            *val = Value::Number(num);
+            return Ok(LeafMutation::Modified);
+        }
+        return Ok(LeafMutation::Unmodified);
+    }
+
     let action = match val {
         Value::String(s) => apply_leaf_rule(s.as_str(), rule, ctx)?,
         Value::Bool(b) => {
@@ -1453,8 +1581,12 @@ pub(crate) fn mutate_json_leaf<'a>(
         LeafActionResult::ReplaceStr(s) => *s,
     };
 
-    if let CompiledLeafRule::Noise { .. } = rule
-        && matches!(val, Value::Number(_))
+    if matches!(
+        rule,
+        CompiledLeafRule::Noise { .. }
+            | CompiledLeafRule::SequentialInteger { .. }
+            | CompiledLeafRule::RandomNumber { .. }
+    ) && matches!(val, Value::Number(_))
     {
         if let Ok(n) = replacement.parse::<i64>() {
             *val = Value::Number(n.into());

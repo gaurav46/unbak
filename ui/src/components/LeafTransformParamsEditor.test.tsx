@@ -305,8 +305,8 @@ describe('LeafTransformParamsEditor', () => {
     });
   });
 
-  describe('preserve_nulls checkbox for noise and constant', () => {
-    it.each(['noise', 'constant'] as const)(
+  describe('preserve_nulls checkbox for noise, constant, sequential_integer, and random_number', () => {
+    it.each(['noise', 'constant', 'sequential_integer', 'random_number'] as const)(
       'defaults to checked and toggles preserve_nulls for %s',
       async (action) => {
         const user = userEvent.setup();
@@ -340,13 +340,89 @@ describe('LeafTransformParamsEditor', () => {
       },
     );
 
-    it.each(['noise', 'constant'] as const)(
+    it.each(['noise', 'constant', 'sequential_integer', 'random_number'] as const)(
       'disables Preserve NULL values checkbox when editable is false for %s',
       (action) => {
         renderEditor({ action, editable: false });
         expect(screen.getByLabelText('Preserve NULL values')).toBeDisabled();
       },
     );
+  });
+
+  describe('sequential_integer and random_number parameter editors', () => {
+    it('edits sequential_integer start and step and shows inline error when step < 1', async () => {
+      const user = userEvent.setup();
+      const { onChange } = renderEditor({
+        action: 'sequential_integer',
+        params: { start: 1000, step: 1, preserve_nulls: true },
+      });
+
+      expect(
+        screen.getByText('Data-free generator permitted on sensitive lower-env columns.'),
+      ).toBeInTheDocument();
+
+      const stepInput = screen.getByLabelText('Step');
+      await user.clear(stepInput);
+      await user.type(stepInput, '0');
+      expect(screen.getByText('Step must be a positive integer (>= 1).')).toBeInTheDocument();
+
+      await user.clear(stepInput);
+      await user.type(stepInput, '5');
+      expect(onChange).toHaveBeenLastCalledWith({
+        start: 1000,
+        step: 5,
+        preserve_nulls: true,
+      });
+    });
+
+    it('edits random_number bounds, validates min < max, and toggles consistent_with', async () => {
+      const user = userEvent.setup();
+      const { onChange, rerender } = renderEditor({
+        action: 'random_number',
+        params: { min: 0, max: 100, preserve_nulls: true },
+      });
+
+      expect(
+        screen.getByText('Data-free generator permitted on sensitive lower-env columns.'),
+      ).toBeInTheDocument();
+
+      const minInput = screen.getByLabelText('Min (inclusive)');
+      await user.clear(minInput);
+      await user.type(minInput, '150');
+      expect(
+        screen.getByText('Min (inclusive) must be strictly less than Max (exclusive).'),
+      ).toBeInTheDocument();
+
+      await user.click(screen.getByLabelText('Consistent output (keyed)'));
+      expect(onChange).toHaveBeenLastCalledWith({
+        min: 0,
+        max: 100,
+        preserve_nulls: true,
+        consistent: true,
+      });
+
+      rerender(
+        <LeafTransformParamsEditor
+          action="random_number"
+          params={{ min: 0, max: 100, consistent: true, preserve_nulls: true }}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="test-draft"
+          tableColumns={SAMPLE_COLUMNS}
+          currentColumnName="target_col"
+          onChange={onChange}
+        />,
+      );
+
+      await user.selectOptions(screen.getByLabelText('Consistent with'), 'patient_id');
+      expect(onChange).toHaveBeenLastCalledWith({
+        min: 0,
+        max: 100,
+        consistent: true,
+        consistent_with: 'patient_id',
+        preserve_nulls: true,
+      });
+    });
   });
 
   describe('generalize temporal truncation granularities and inline example output', () => {

@@ -1502,6 +1502,9 @@ export function validateTransformParams(
     if (action === 'custom_categorical') {
       return `${context}: \`custom_categorical\` requires \`transform_params.values\` with at least one category value`;
     }
+    if (action === 'random_number') {
+      return `${context}: \`random_number\` requires \`transform_params.min\` and \`transform_params.max\` with min < max`;
+    }
     if (action === 'template') {
       return `${context}: \`template\` requires \`transform_params.template\``;
     }
@@ -1526,12 +1529,10 @@ export function validateTransformParams(
     params.regex_rules !== undefined ||
     params.replace_all !== undefined ||
     params.on_no_match !== undefined;
-  const hasNoiseOnly =
-    params.noise_mode !== undefined ||
-    params.scale !== undefined ||
-    params.min !== undefined ||
-    params.max !== undefined;
+  const hasNoiseOnly = params.noise_mode !== undefined || params.scale !== undefined;
+  const hasRangeBounds = params.min !== undefined || params.max !== undefined;
   const hasConstantOnly = params.value !== undefined;
+  const hasSequentialInteger = params.start !== undefined || params.step !== undefined;
   const hasPreserveNulls = params.preserve_nulls !== undefined;
   const hasTemplateOnly = params.template !== undefined || params.on_null_reference !== undefined;
   const isSemiStructured = action === 'json_mask' || action === 'xml_mask';
@@ -1565,24 +1566,66 @@ export function validateTransformParams(
     action !== 'character_scramble' &&
     action !== 'noise' &&
     action !== 'categorical' &&
-    action !== 'custom_categorical'
+    action !== 'custom_categorical' &&
+    action !== 'random_number'
   ) {
-    return `${context}: \`consistent\` parameter is only valid for \`character_scramble\` or \`noise\`, not \`${action}\``;
+    return `${context}: \`consistent\` parameter is only valid for \`character_scramble\`, \`noise\`, \`categorical\`, \`custom_categorical\`, or \`random_number\`, not \`${action}\``;
   }
   if (hasRegexMask && action !== 'regex_mask') {
     return `${context}: regex_mask parameters (\`regex_rules\`, \`replace_all\`, \`on_no_match\`) are only valid for action \`regex_mask\`, not \`${action}\``;
   }
   if (hasNoiseOnly && action !== 'noise') {
-    return `${context}: noise parameters (\`noise_mode\`, \`scale\`, \`min\`, \`max\`) are only valid for action \`noise\`, not \`${action}\``;
+    return `${context}: noise parameters (\`noise_mode\`, \`scale\`) are only valid for action \`noise\`, not \`${action}\``;
+  }
+  if (hasRangeBounds && action !== 'noise' && action !== 'random_number') {
+    return `${context}: range parameters (\`min\`, \`max\`) are only valid for \`noise\` or \`random_number\`, not \`${action}\``;
   }
   if (hasConstantOnly && action !== 'constant') {
     return `${context}: constant parameter (\`value\`) is only valid for action \`constant\`, not \`${action}\``;
   }
-  if (hasPreserveNulls && action !== 'noise' && action !== 'constant' && action !== 'template') {
-    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, or \`template\`, not \`${action}\``;
+  if (hasSequentialInteger && action !== 'sequential_integer') {
+    return `${context}: sequential_integer parameters (\`start\`, \`step\`) are only valid for action \`sequential_integer\`, not \`${action}\``;
+  }
+  if (
+    hasPreserveNulls &&
+    action !== 'noise' &&
+    action !== 'constant' &&
+    action !== 'sequential_integer' &&
+    action !== 'random_number' &&
+    action !== 'template'
+  ) {
+    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, \`random_number\`, or \`template\`, not \`${action}\``;
   }
   if (hasTemplateOnly && action !== 'template') {
     return `${context}: template parameters (\`template\`, \`on_null_reference\`) are only valid for action \`template\`, not \`${action}\``;
+  }
+  if (action === 'sequential_integer') {
+    if (params.start !== undefined && params.start !== null && !Number.isInteger(params.start)) {
+      return `${context}: \`sequential_integer\` start must be an integer`;
+    }
+    if (
+      params.step !== undefined &&
+      params.step !== null &&
+      (!Number.isInteger(params.step) || params.step < 1)
+    ) {
+      return `${context}: \`sequential_integer\` step must be an integer >= 1`;
+    }
+  }
+  if (action === 'random_number') {
+    if (
+      params.min === undefined ||
+      params.min === null ||
+      params.max === undefined ||
+      params.max === null
+    ) {
+      return `${context}: \`random_number\` requires both \`min\` and \`max\` bounds`;
+    }
+    if (!Number.isFinite(params.min) || !Number.isFinite(params.max)) {
+      return `${context}: \`random_number\` min and max must be finite numbers`;
+    }
+    if (params.min >= params.max) {
+      return `${context}: \`random_number\` min (${params.min}) must be strictly less than max (${params.max})`;
+    }
   }
   if (action === 'template') {
     if (!params.template) {

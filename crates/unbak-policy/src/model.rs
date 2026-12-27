@@ -511,6 +511,10 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_step_one() -> i64 {
+    1
+}
+
 #[expect(clippy::trivially_copy_pass_by_ref)]
 const fn is_false(value: &bool) -> bool {
     !*value
@@ -741,6 +745,55 @@ pub enum ColumnRule {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         key_ref: Option<String>,
         /// Optional reference column in the same table used to seed deterministic sampling when
+        /// `consistent` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
+    },
+    /// Emit monotonically increasing integers starting from `start` with increment `step` within a
+    /// single `DeidTransform` (per-partition) instance.
+    ///
+    /// **Partition scope (ADR 0010):** Counters are scoped per partition (`DeidTransform`
+    /// instance) and restart at `start` on each partition or partition retry; values are therefore
+    /// per-partition monotonic and **not** globally unique across multi-partition runs until
+    /// coordinator-backed sequence range leasing is implemented.
+    ///
+    /// **Lower-env posture:** Permitted on `phi.direct`, `free_text_possible_phi`, and `secret`
+    /// columns in `lower-env` because source cell values are discarded. Note that monotonic output
+    /// preserves source row order (and `preserve_nulls: true` preserves the nullness pattern).
+    SequentialInteger {
+        /// Starting integer value (default: `0`).
+        #[serde(default)]
+        start: i64,
+        /// Strictly positive increment between consecutive emitted values (default: `1`, must be `>= 1`).
+        #[serde(default = "default_step_one")]
+        step: i64,
+        /// Preserve existing `NULL` values when `true` (default: `true`); assign sequential values
+        /// to `NULL` rows when `false`.
+        #[serde(default = "default_true")]
+        preserve_nulls: bool,
+    },
+    /// Data-free bounded uniform random number generator emitting values in `[min, max)` that
+    /// auto-adapts to the column's numeric Arrow type (`Int8`, `Int16`, `Int32`, `Int64`, `UInt8`,
+    /// `Float32`, `Float64`, and `Decimal128`).
+    ///
+    /// Permitted on `phi.direct`, `free_text_possible_phi`, and `secret` columns in `lower-env`.
+    RandomNumber {
+        /// Inclusive lower bound (must be finite and strictly less than `max`).
+        min: FiniteF64,
+        /// Exclusive upper bound (must be finite and strictly greater than `min`).
+        max: FiniteF64,
+        /// Derive deterministic values via HMAC-SHA256 using `key_ref` when `true` (default: `false`).
+        #[serde(default)]
+        consistent: bool,
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`]; required when
+        /// `consistent` is `true`, omitted when `consistent` is `false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_ref: Option<String>,
+        /// Preserve existing `NULL` values when `true` (default: `true`); generate bounded values
+        /// for `NULL` rows when `false`.
+        #[serde(default = "default_true")]
+        preserve_nulls: bool,
+        /// Optional reference column in the same table used to seed deterministic output when
         /// `consistent` is `true`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         consistent_with: Option<String>,

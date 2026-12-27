@@ -62,6 +62,12 @@ pub const DOMAIN_CUSTOM_CATEGORICAL: &[u8] = b"unbak:custom-categorical:v1";
 /// Domain-separation tag for cross-column keyed deterministic custom categorical sampling (`consistent_with`).
 pub const DOMAIN_CUSTOM_CATEGORICAL_REF: &[u8] = b"unbak:custom-categorical-ref:v1";
 
+/// Domain-separation tag for keyed deterministic bounded random number generation.
+pub const DOMAIN_RANDOM_NUMBER: &[u8] = b"unbak:random-number:v1";
+
+/// Domain-separation tag for cross-column keyed deterministic random number generation (`consistent_with`).
+pub const DOMAIN_RANDOM_NUMBER_REF: &[u8] = b"unbak:random-number-ref:v1";
+
 /// 1-byte presence tag marking a `NULL` entity key (cannot collide with any non-null key string).
 pub const ENTITY_KEY_ABSENT_TAG: &[u8] = &[0x00];
 

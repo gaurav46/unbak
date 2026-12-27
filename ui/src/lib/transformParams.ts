@@ -55,6 +55,8 @@ export const LEAF_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'noise',
   'constant',
   'custom_categorical',
+  'sequential_integer',
+  'random_number',
 ];
 
 /**
@@ -96,6 +98,10 @@ export function formatColumnActionLabel(action: ColumnAction): string {
       return 'Categorical';
     case 'custom_categorical':
       return 'Custom categorical';
+    case 'sequential_integer':
+      return 'Sequential integer';
+    case 'random_number':
+      return 'Random number';
     case 'template':
       return 'Template';
     default: {
@@ -747,7 +753,8 @@ export function actionSupportsKeyName(
     action === 'character_scramble' ||
     action === 'noise' ||
     action === 'categorical' ||
-    action === 'custom_categorical'
+    action === 'custom_categorical' ||
+    action === 'random_number'
   ) {
     return params?.consistent === true;
   }
@@ -1010,6 +1017,41 @@ export function sanitizeTransformParamsForAction(
         clean.on_null_reference = params.on_null_reference;
       }
       break;
+    case 'sequential_integer':
+      if (params.start !== undefined && params.start !== null) {
+        clean.start = params.start;
+      }
+      if (params.step !== undefined && params.step !== null) {
+        clean.step = params.step;
+      }
+      if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+        clean.preserve_nulls = params.preserve_nulls;
+      }
+      break;
+    case 'random_number':
+      if (params.min !== undefined && params.min !== null) {
+        clean.min = params.min;
+      }
+      if (params.max !== undefined && params.max !== null) {
+        clean.max = params.max;
+      }
+      if (params.consistent !== undefined && params.consistent !== null) {
+        clean.consistent = params.consistent;
+      }
+      if (
+        params.consistent === true &&
+        params.consistent_with !== undefined &&
+        params.consistent_with !== null
+      ) {
+        const trimmedRef = params.consistent_with.trim();
+        if (trimmedRef.length > 0) {
+          clean.consistent_with = trimmedRef;
+        }
+      }
+      if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+        clean.preserve_nulls = params.preserve_nulls;
+      }
+      break;
     case 'keep':
     case 'drop':
     case 'null':
@@ -1034,6 +1076,7 @@ export function actionSupportsConsistentWith(
     case 'noise':
     case 'categorical':
     case 'custom_categorical':
+    case 'random_number':
       return params?.consistent === true;
     default:
       return false;
@@ -1209,6 +1252,36 @@ export function seedTransformParamsForAction(
     return {
       values: defaultCustomCategories(),
       ...(sanitized?.consistent !== undefined ? { consistent: sanitized.consistent } : {}),
+      ...(sanitized?.consistent_with ? { consistent_with: sanitized.consistent_with } : {}),
+    };
+  }
+  if (
+    action === 'sequential_integer' &&
+    (sanitized?.start === undefined ||
+      sanitized.start === null ||
+      sanitized?.step === undefined ||
+      sanitized.step === null)
+  ) {
+    return {
+      start: sanitized?.start ?? 0,
+      step: sanitized?.step ?? 1,
+      preserve_nulls: sanitized?.preserve_nulls ?? true,
+    };
+  }
+  if (
+    action === 'random_number' &&
+    (sanitized?.min === undefined ||
+      sanitized.min === null ||
+      sanitized?.max === undefined ||
+      sanitized.max === null)
+  ) {
+    return {
+      min: sanitized?.min ?? 0,
+      max: sanitized?.max ?? 100,
+      preserve_nulls: sanitized?.preserve_nulls ?? true,
+      ...(sanitized?.consistent !== undefined && sanitized.consistent !== null
+        ? { consistent: sanitized.consistent }
+        : {}),
       ...(sanitized?.consistent_with ? { consistent_with: sanitized.consistent_with } : {}),
     };
   }
@@ -1413,6 +1486,31 @@ export function summarizeColumnParams(
       }
       return parts.join(' · ');
     }
+    case 'sequential_integer': {
+      const start = params?.start ?? 0;
+      const step = params?.step ?? 1;
+      const parts = [`start: ${start}, step: ${step}`];
+      if (params?.preserve_nulls === false) {
+        parts.push('overwrite nulls');
+      }
+      return parts.join(' · ');
+    }
+    case 'random_number': {
+      const min = params?.min ?? 0;
+      const max = params?.max ?? 100;
+      const rangePart = params?.consistent ? `${min}..${max}, keyed` : `${min}..${max}`;
+      const parts: string[] = [rangePart];
+      if (params?.consistent && col.key_name) {
+        parts.push(col.key_name);
+      }
+      if (params?.consistent && consistentWith) {
+        parts.push(`keyed by ${consistentWith}`);
+      }
+      if (params?.preserve_nulls === false) {
+        parts.push('overwrite nulls');
+      }
+      return parts.join(' · ');
+    }
     case 'template': {
       const tpl = params?.template ?? '';
       const snippet = tpl.length > 36 ? `${tpl.slice(0, 35)}…` : tpl || 'Template';
@@ -1552,6 +1650,12 @@ export function formatTransformParamsForDiff(params: TransformParams | null | un
   }
   if (params.max_categories !== undefined && params.max_categories !== null) {
     parts.push(`max_categories=${params.max_categories}`);
+  }
+  if (params.start !== undefined && params.start !== null) {
+    parts.push(`start=${params.start}`);
+  }
+  if (params.step !== undefined && params.step !== null) {
+    parts.push(`step=${params.step}`);
   }
   if (params.partition_by && params.partition_by.length > 0) {
     parts.push(`partition_by=[${params.partition_by.join(', ')}]`);
