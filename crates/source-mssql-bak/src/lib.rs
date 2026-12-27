@@ -93,10 +93,12 @@ pub use record_cd::{
     CdColumnValue, CdDescriptor, CdRecordScratch, ParsedCdRecordRef, is_cd_record,
     parse_cd_record_into, parse_cd_record_page_into,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use selective::PageSet;
 pub use selective::{
     AllocationIndex, AllocationIndexBuilder, DecompressedChunkRun, ExtentRange, IamPage, PageId,
-    PageSet, PfsMap, PfsPage, SelectiveReadStats, chunk_range_overlapping_page,
-    chunks_overlapping_page, locate_chunk_via_seek_index, slice_page_from_runs,
+    PfsMap, PfsPage, SelectiveReadStats, chunk_range_overlapping_page, chunks_overlapping_page,
+    locate_chunk_via_seek_index, slice_page_from_runs,
 };
 pub use source::{DEFAULT_STREAM_CHANNEL_CAPACITY, MssqlBakConfig, MssqlBakSource};
 pub use xpress::{MAX_XPRESS_CHUNK_OUTPUT, XpressHuffmanDecoder};
