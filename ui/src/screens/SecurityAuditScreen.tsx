@@ -11,15 +11,15 @@ import {
 } from 'react';
 import { useWindowVirtualizer } from '@tanstack/react-virtual';
 import {
-  AlertCircle,
-  AlertTriangle,
   Check,
-  CheckCircle2,
   ChevronRight,
+  CircleCheck,
+  CircleExclamationPoint,
   Copy,
   Download,
   Search,
   ShieldCheck,
+  TriangleExclamationPoint,
   X,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
@@ -43,10 +43,10 @@ import {
   TextInput,
   Heading,
 } from '../components/FormControls';
-import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
+import { LiveStatusRegion } from '../components/LiveStatusRegion';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
+import { PqcPostureBanner } from '../components/PqcPostureBanner';
 import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
-import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionContext';
@@ -680,46 +680,14 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
   return (
     <div className="space-y-4">
       {/* Compact Post-Quantum Security Posture Strip */}
-      {pqcKeys && !pqcKeysQuery.isLoading && !pqcKeysQuery.error && (
-        <section
-          aria-label="Post-quantum security posture"
-          className="rounded-xl border border-emerald-200 bg-emerald-50/70 px-4 py-2.5 flex flex-wrap items-center justify-between gap-3"
-        >
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-emerald-100 border border-emerald-200 text-emerald-800">
-              <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-            </div>
-            <span className="text-xs font-semibold text-emerald-900">
-              End-to-End NIST Post-Quantum Cryptography Active
-            </span>
-          </div>
-          <div className="flex flex-wrap items-center gap-2 text-[11px] font-mono text-emerald-900">
-            <span className="rounded-full bg-white border border-emerald-200 px-2.5 py-0.5 font-medium">
-              KEM: {pqcKeys.credential_kem.key_id}
-            </span>
-            <span className="rounded-full bg-white border border-emerald-200 px-2.5 py-0.5 font-medium">
-              DSA: {pqcKeys.audit_signing.key_id}
-            </span>
-          </div>
-        </section>
-      )}
-
-      {pqcKeysQuery.isLoading ? (
-        <LoadingStatus as="p" className="text-sm text-slate-600">
-          Loading post-quantum keys…
-        </LoadingStatus>
-      ) : (
-        pqcKeysQuery.error && (
-          <QueryErrorBanner
-            error={pqcKeysQuery.error}
-            title="Unable to load post-quantum keys."
-            fallback="The server did not respond. Active key details and client-side verification are unavailable."
-            onRetry={() => void pqcKeysQuery.refetch()}
-            isRetrying={pqcKeysQuery.isFetching}
-            testId="pqc-keys-error-banner"
-          />
-        )
-      )}
+      <PqcPostureBanner
+        keys={pqcKeys}
+        isLoading={pqcKeysQuery.isLoading}
+        error={pqcKeysQuery.error}
+        isFetching={pqcKeysQuery.isFetching}
+        onRetry={() => void pqcKeysQuery.refetch()}
+        errorFallback="The server did not respond. Active key details and client-side verification are unavailable."
+      />
 
       <section
         aria-label="Post-quantum signed audit log"
@@ -758,7 +726,7 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
                   !pqcKeys && pqcKeysQuery.error ? 'client-verify-disabled-reason' : undefined
                 }
                 onClick={() => void handleClientVerify()}
-                icon={<CheckCircle2 className="h-4 w-4" aria-hidden="true" />}
+                icon={<CircleCheck className="h-4 w-4" aria-hidden="true" />}
                 size="lg"
                 className="bg-emerald-600! hover:bg-emerald-700!"
               >
@@ -1022,7 +990,10 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
                 className="flex flex-wrap items-center justify-between gap-3 rounded-lg border border-rose-200 bg-rose-50 px-3 py-2"
               >
                 <div className="flex items-center gap-2 text-xs text-rose-800 min-w-0">
-                  <AlertCircle className="h-4 w-4 shrink-0 text-rose-600" aria-hidden="true" />
+                  <CircleExclamationPoint
+                    className="h-4 w-4 shrink-0 text-rose-600"
+                    aria-hidden="true"
+                  />
                   <span>{directoryFilterErrorMessage}</span>
                 </div>
                 <OutlinedButton
@@ -1050,7 +1021,10 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
               role="alert"
               className="mt-4 rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2"
             >
-              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+              <TriangleExclamationPoint
+                className="h-4 w-4 shrink-0 text-rose-700"
+                aria-hidden="true"
+              />
               <span>{exportError}</span>
             </div>
           )}
@@ -1066,7 +1040,7 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
               role="note"
               className="mt-4 rounded-xl border border-amber-200 bg-amber-50 px-4 py-2.5 text-xs text-amber-950 flex items-start gap-2"
             >
-              <AlertTriangle
+              <TriangleExclamationPoint
                 className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
                 aria-hidden="true"
               />
@@ -1544,7 +1518,7 @@ const AuditEntryRow = memo(function AuditEntryRow({
         <div className="shrink-0 flex items-center gap-2.5">
           {verifiedLocally === true ? (
             <span className="inline-flex items-center gap-1 rounded-full bg-emerald-50 border border-emerald-200 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-900">
-              <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <CircleCheck className="h-3.5 w-3.5" aria-hidden="true" />
               ML-DSA-65 valid
             </span>
           ) : verifiedLocally === false ? (
@@ -1677,7 +1651,10 @@ function AuditEventDetailDrawer({
             role="alert"
             className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950 flex items-start gap-2"
           >
-            <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5 text-amber-700" aria-hidden="true" />
+            <TriangleExclamationPoint
+              className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
+              aria-hidden="true"
+            />
             <span>{copyError}</span>
           </div>
         )}

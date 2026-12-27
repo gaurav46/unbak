@@ -1156,4 +1156,194 @@ describe('WorkerFleetStatus and System Status', () => {
     );
     expect(workersUnavailable).not.toHaveTextContent(/control plane api is unreachable/i);
   });
+
+  it('preserves focus on the Refresh button and suppresses duplicate activations during a manual refresh', async () => {
+    const user = userEvent.setup();
+    let statusRequests = 0;
+    let workersRequests = 0;
+    let resolveStatusRefresh = () => {};
+    let resolveWorkersRefresh = () => {};
+    const statusRefreshGate = new Promise<void>((resolve) => {
+      resolveStatusRefresh = resolve;
+    });
+    const workersRefreshGate = new Promise<void>((resolve) => {
+      resolveWorkersRefresh = resolve;
+    });
+
+    const statusPayload = {
+      storage_mode: 'in_memory',
+      ephemeral: true,
+      ignored_database_url: false,
+      active_workers_count: 1,
+      stale_workers_count: 0,
+      fleet_status: 'healthy',
+      last_worker_seen_at: new Date(Date.now() - 2_000).toISOString(),
+    };
+    const workersPayload = [
+      {
+        worker_id: 'worker-refresh-focus-1',
+        status: 'online',
+        first_seen_at: new Date(Date.now() - 600_000).toISOString(),
+        last_seen_at: new Date(Date.now() - 2_000).toISOString(),
+        uptime_secs: 600,
+        activity_kind: 'idle',
+        active_job_id: null,
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/system/status`, async () => {
+        statusRequests += 1;
+        if (statusRequests >= 2) {
+          await statusRefreshGate;
+        }
+        return HttpResponse.json(statusPayload);
+      }),
+      http.get(`${API_BASE}/system/workers`, async () => {
+        workersRequests += 1;
+        if (workersRequests >= 2) {
+          await workersRefreshGate;
+        }
+        return HttpResponse.json(workersPayload);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'system');
+
+    const panel = await screen.findByTestId('system-status-panel');
+    expect(await within(panel).findByText('worker-refresh-focus-1')).toBeInTheDocument();
+
+    const refreshButton = within(panel).getByRole('button', { name: /refresh/i });
+    await waitFor(() => {
+      expect(refreshButton).not.toHaveAttribute('aria-busy');
+    });
+
+    const initialStatusRequests = statusRequests;
+    const initialWorkersRequests = workersRequests;
+
+    refreshButton.focus();
+    expect(refreshButton).toHaveFocus();
+
+    await user.click(refreshButton);
+
+    await waitFor(() => {
+      expect(refreshButton).toHaveAttribute('aria-disabled', 'true');
+      expect(refreshButton).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(refreshButton).not.toBeDisabled();
+    expect(refreshButton).toHaveFocus();
+
+    const inFlightStatusRequests = statusRequests;
+    const inFlightWorkersRequests = workersRequests;
+    expect(inFlightStatusRequests).toBe(initialStatusRequests + 1);
+    expect(inFlightWorkersRequests).toBe(initialWorkersRequests + 1);
+
+    // Duplicate click, Enter, and Space activations are ignored while pending.
+    await user.click(refreshButton);
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+
+    expect(statusRequests).toBe(inFlightStatusRequests);
+    expect(workersRequests).toBe(inFlightWorkersRequests);
+    expect(refreshButton).toHaveFocus();
+
+    resolveStatusRefresh();
+    resolveWorkersRefresh();
+
+    await waitFor(() => {
+      expect(refreshButton).not.toHaveAttribute('aria-busy');
+      expect(refreshButton).not.toHaveAttribute('aria-disabled');
+    });
+    expect(refreshButton).toBeEnabled();
+    expect(refreshButton).toHaveFocus();
+  });
+
+  it('keeps focus on the Refresh button across a 10-second background poll', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+
+    let holdNextPoll = false;
+    let resolveStatusPoll = () => {};
+    let resolveWorkersPoll = () => {};
+    const statusPollGate = new Promise<void>((resolve) => {
+      resolveStatusPoll = resolve;
+    });
+    const workersPollGate = new Promise<void>((resolve) => {
+      resolveWorkersPoll = resolve;
+    });
+    let pollCount = 0;
+
+    const statusPayload = {
+      storage_mode: 'in_memory',
+      ephemeral: true,
+      ignored_database_url: false,
+      active_workers_count: 1,
+      stale_workers_count: 0,
+      fleet_status: 'healthy',
+      last_worker_seen_at: new Date(Date.now() - 2_000).toISOString(),
+    };
+    const workersPayload = [
+      {
+        worker_id: 'worker-poll-focus-1',
+        status: 'online',
+        first_seen_at: new Date(Date.now() - 600_000).toISOString(),
+        last_seen_at: new Date(Date.now() - 2_000).toISOString(),
+        uptime_secs: 600,
+        activity_kind: 'idle',
+        active_job_id: null,
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/system/status`, async () => {
+        if (holdNextPoll) {
+          await statusPollGate;
+        }
+        return HttpResponse.json(statusPayload);
+      }),
+      http.get(`${API_BASE}/system/workers`, async () => {
+        if (holdNextPoll) {
+          pollCount += 1;
+          await workersPollGate;
+        }
+        return HttpResponse.json(workersPayload);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'system');
+
+    const panel = await screen.findByTestId('system-status-panel');
+    expect(await within(panel).findByText('worker-poll-focus-1')).toBeInTheDocument();
+
+    const refreshButton = within(panel).getByRole('button', { name: /refresh/i });
+    await waitFor(() => {
+      expect(refreshButton).not.toHaveAttribute('aria-busy');
+    });
+
+    refreshButton.focus();
+    expect(refreshButton).toHaveFocus();
+
+    holdNextPoll = true;
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10_500);
+    });
+
+    await waitFor(() => {
+      expect(pollCount).toBeGreaterThanOrEqual(1);
+      expect(refreshButton).toHaveAttribute('aria-disabled', 'true');
+      expect(refreshButton).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(refreshButton).not.toBeDisabled();
+    expect(refreshButton).toHaveFocus();
+
+    holdNextPoll = false;
+    resolveStatusPoll();
+    resolveWorkersPoll();
+
+    await waitFor(() => {
+      expect(refreshButton).not.toHaveAttribute('aria-busy');
+      expect(refreshButton).not.toHaveAttribute('aria-disabled');
+    });
+    expect(refreshButton).toBeEnabled();
+    expect(refreshButton).toHaveFocus();
+  });
 });

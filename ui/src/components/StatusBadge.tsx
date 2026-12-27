@@ -1,17 +1,17 @@
 import {
-  AlertTriangle,
   Ban,
-  CheckCircle2,
+  CircleCheck,
+  CircleX,
   Clock,
-  FileWarning,
+  FileExclamationPoint,
   KeyRound,
   Lock,
-  Play,
-  ShieldAlert,
-  ShieldCheck,
-  Sparkles,
-  XCircle,
   type LucideIcon,
+  Play,
+  ShieldCheck,
+  ShieldExclamationPoint,
+  Sparkles,
+  TriangleExclamationPoint,
 } from 'lucide-react';
 import type {
   ClassificationLabel,
@@ -46,10 +46,10 @@ function Badge({ tone, icon: Icon, children }: { tone: Tone; icon: LucideIcon; c
 }
 
 const CLASSIFICATION_STYLE: Record<ClassificationLabel, [Tone, LucideIcon]> = {
-  'phi.direct': ['rose', ShieldAlert],
-  'phi.quasi': ['amber', AlertTriangle],
+  'phi.direct': ['rose', ShieldExclamationPoint],
+  'phi.quasi': ['amber', TriangleExclamationPoint],
   secret: ['rose', KeyRound],
-  free_text_possible_phi: ['amber', FileWarning],
+  free_text_possible_phi: ['amber', FileExclamationPoint],
   pii: ['indigo', Lock],
   confidential: ['sky', Lock],
   public: ['emerald', ShieldCheck],
@@ -64,7 +64,7 @@ export function ClassificationBadge({ label }: { label: string | null | undefine
   const displayLabel = formatClassificationLabel(label);
   if (!label) {
     return (
-      <Badge tone="slate" icon={FileWarning}>
+      <Badge tone="slate" icon={FileExclamationPoint}>
         {displayLabel}
       </Badge>
     );
@@ -80,10 +80,10 @@ export function ClassificationBadge({ label }: { label: string | null | undefine
 }
 
 const POLICY_STATE_STYLE: Record<PolicyVersionState, [Tone, LucideIcon, string]> = {
-  draft: ['sky', FileWarning, 'Draft'],
+  draft: ['sky', FileExclamationPoint, 'Draft'],
   in_review: ['amber', Clock, 'In Review'],
-  approved: ['emerald', CheckCircle2, 'Approved'],
-  rejected: ['rose', XCircle, 'Rejected'],
+  approved: ['emerald', CircleCheck, 'Approved'],
+  rejected: ['rose', CircleX, 'Rejected'],
   retired: ['slate', Ban, 'Retired'],
 };
 
@@ -101,8 +101,8 @@ const RUN_STATUS_STYLE: Record<RunStatus, [Tone, LucideIcon, string]> = {
   running: ['indigo', Play, 'Running'],
   committing: ['indigo', Play, 'Committing'],
   post_job: ['sky', Play, 'Post-Job SQL'],
-  committed: ['emerald', CheckCircle2, 'Committed'],
-  failed: ['rose', XCircle, 'Failed'],
+  committed: ['emerald', CircleCheck, 'Committed'],
+  failed: ['rose', CircleX, 'Failed'],
   aborted: ['slate', Ban, 'Aborted'],
 };
 
@@ -118,9 +118,9 @@ export function RunStatusBadge({ status }: { status: RunStatus }) {
 const POST_JOB_STATUS_STYLE: Record<PostJobScriptStatus, [Tone, LucideIcon, string]> = {
   pending: ['slate', Clock, 'Pending'],
   running: ['sky', Play, 'Running'],
-  succeeded: ['emerald', CheckCircle2, 'Succeeded'],
-  warned: ['amber', AlertTriangle, 'Warned'],
-  failed: ['rose', XCircle, 'Failed'],
+  succeeded: ['emerald', CircleCheck, 'Succeeded'],
+  warned: ['amber', TriangleExclamationPoint, 'Warned'],
+  failed: ['rose', CircleX, 'Failed'],
   skipped: ['slate', Ban, 'Skipped'],
 };
 
@@ -135,8 +135,8 @@ export function PostJobScriptStatusBadge({ status }: { status: PostJobScriptStat
 
 const SUGGESTION_STATUS_STYLE: Record<SuggestionStatus, [Tone, LucideIcon, string]> = {
   pending: ['amber', Clock, 'pending'],
-  accepted: ['emerald', CheckCircle2, 'accepted'],
-  rejected: ['rose', XCircle, 'rejected'],
+  accepted: ['emerald', CircleCheck, 'accepted'],
+  rejected: ['rose', CircleX, 'rejected'],
   overridden: ['indigo', ShieldCheck, 'overridden'],
 };
 

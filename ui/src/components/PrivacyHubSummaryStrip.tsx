@@ -1,5 +1,11 @@
 import type { RefObject } from 'react';
-import { CheckCircle2, Download, Lightbulb, Loader2, ShieldAlert } from 'lucide-react';
+import {
+  CircleCheck,
+  Download,
+  Lightbulb,
+  LoaderCircle,
+  ShieldExclamationPoint,
+} from 'lucide-react';
 import type { PolicyPrivacySummaryResponse } from '../api/types';
 import { ActionButton, OutlinedButton } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
@@ -102,7 +108,7 @@ export function PrivacyHubSummaryStrip({
             >
               {isSyncing && (
                 <>
-                  <Loader2 className="h-3 w-3 animate-spin shrink-0" aria-hidden="true" />
+                  <LoaderCircle className="h-3 w-3 animate-spin shrink-0" aria-hidden="true" />
                   <span>Updating coverage…</span>
                 </>
               )}
@@ -234,12 +240,12 @@ export function PrivacyHubSummaryStrip({
           data-testid="privacy-hub-all-protected"
           className="flex items-center gap-2 rounded-lg border border-emerald-200 bg-emerald-50/70 px-3.5 py-2 text-xs font-medium text-emerald-900"
         >
-          <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
+          <CircleCheck className="h-4 w-4 shrink-0 text-emerald-700" aria-hidden="true" />
           <span>All sensitive columns in included tables are protected.</span>
         </div>
       ) : (
         <div className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-600">
-          <ShieldAlert className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
+          <ShieldExclamationPoint className="h-4 w-4 shrink-0 text-slate-500" aria-hidden="true" />
           <span>No catalog columns discovered yet for this policy&apos;s source connection.</span>
         </div>
       )}

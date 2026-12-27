@@ -21,6 +21,7 @@ CARGO_TOML_REL = Path("Cargo.toml")
 DOCKERFILE_REL = Path("Dockerfile")
 COMPOSE_REL = Path("deploy/docker-compose.yml")
 WORKFLOWS_REL = Path(".github/workflows")
+ACTIONS_REL = Path(".github/actions")
 MIGRATIONS_REL = Path("migrations")
 
 RUST_IMAGE_REPOS = frozenset({"rust", "library/rust", "docker.io/library/rust"})
@@ -264,7 +265,7 @@ def check_compose_rust_sync(root: Path, expected: str) -> tuple[int, list[str]]:
 
 
 def check_workflow_toolchains(root: Path, expected: str) -> tuple[int, list[str]]:
-    """Verify dtolnay/rust-toolchain (stable and shared dated nightly), cargo +nightly invocations, and mlugg/setup-zig pins across .github/workflows/*.yml."""
+    """Verify dtolnay/rust-toolchain (stable and shared dated nightly), cargo +nightly invocations, and mlugg/setup-zig pins across .github/workflows/*.yml and .github/actions/*/action.yml."""
     workflows_dir = root / WORKFLOWS_REL
     if not workflows_dir.is_dir():
         return 0, [f"{WORKFLOWS_REL}: directory does not exist"]
@@ -276,10 +277,7 @@ def check_workflow_toolchains(root: Path, expected: str) -> tuple[int, list[str]
         return 0, [f"{WORKFLOWS_REL}: no .yml or .yaml workflow files found"]
 
     errors: list[str] = []
-    checked = 0
-    stable_checked = 0
-    nightly_pins: list[tuple[str, str, str, str]] = []
-    nightly_invocations: list[tuple[str, str, str, str, str | None]] = []
+    step_scopes: list[tuple[str, str, list[Any]]] = []
 
     for wf_path in workflow_files:
         rel_wf = wf_path.relative_to(root).as_posix()
@@ -299,122 +297,155 @@ def check_workflow_toolchains(root: Path, expected: str) -> tuple[int, list[str]
             if not isinstance(job_cfg, dict):
                 continue
             steps = job_cfg.get("steps")
-            if not isinstance(steps, list):
+            if isinstance(steps, list):
+                step_scopes.append((rel_wf, f"job '{job_id}'", steps))
+
+    actions_dir = root / ACTIONS_REL
+    if actions_dir.is_dir():
+        action_files = sorted(
+            {
+                p
+                for pattern in ("action.yml", "action.yaml")
+                for p in actions_dir.rglob(pattern)
+                if p.is_file()
+            }
+        )
+        for action_path in action_files:
+            rel_action = action_path.relative_to(root).as_posix()
+            try:
+                doc = yaml.safe_load(action_path.read_text(encoding="utf-8"))
+            except (OSError, yaml.YAMLError) as exc:
+                errors.append(f"{rel_action}: failed to read/parse YAML: {exc}")
                 continue
-            job_nightly_pin: str | None = None
-            job_invocations: list[tuple[str, str]] = []
-            for idx, step in enumerate(steps, start=1):
-                if not isinstance(step, dict):
-                    continue
-                step_label = step.get("name") or f"step #{idx}"
-                uses = step.get("uses")
-                if isinstance(uses, str):
-                    uses_str = uses.strip()
-                    with_cfg = step.get("with")
+            if not isinstance(doc, dict):
+                continue
+            runs = doc.get("runs")
+            if not isinstance(runs, dict):
+                continue
+            steps = runs.get("steps")
+            if isinstance(steps, list):
+                step_scopes.append((rel_action, "composite action", steps))
 
-                    if RUST_TOOLCHAIN_ACTION_RE.match(uses_str):
-                        raw_toolchain = (
-                            with_cfg.get("toolchain") if isinstance(with_cfg, dict) else None
-                        )
-                        toolchain = _coerce_scalar_str(raw_toolchain)
+    checked = 0
+    stable_checked = 0
+    nightly_pins: list[tuple[str, str, str, str]] = []
+    nightly_invocations: list[tuple[str, str, str, str, str | None]] = []
 
-                        if toolchain is not None and (
-                            toolchain == "nightly" or toolchain.startswith("nightly-")
-                        ):
-                            checked += 1
-                            if not is_valid_dated_nightly(toolchain):
-                                errors.append(
-                                    f"{rel_wf} (job '{job_id}', {step_label}): "
-                                    "nightly dtolnay/rust-toolchain must pin an exact date "
-                                    f"'nightly-YYYY-MM-DD' (found {toolchain!r})"
-                                )
-                            else:
-                                job_nightly_pin = toolchain
-                                nightly_pins.append((toolchain, rel_wf, job_id, step_label))
-                            continue
+    for rel_file, scope_label, steps in step_scopes:
+        scope_nightly_pin: str | None = None
+        scope_invocations: list[tuple[str, str]] = []
+        for idx, step in enumerate(steps, start=1):
+            if not isinstance(step, dict):
+                continue
+            step_label = step.get("name") or f"step #{idx}"
+            uses = step.get("uses")
+            if isinstance(uses, str):
+                uses_str = uses.strip()
+                with_cfg = step.get("with")
 
-                        checked += 1
-                        stable_checked += 1
-                        if toolchain is None:
-                            errors.append(
-                                f"{rel_wf} (job '{job_id}', {step_label}): "
-                                f"dtolnay/rust-toolchain is missing pinned 'with.toolchain' "
-                                f"(expected {expected!r} from {RUST_TOOLCHAIN_REL})"
-                            )
-                        elif toolchain != expected:
-                            errors.append(
-                                f"{rel_wf} (job '{job_id}', {step_label}): "
-                                f"expected toolchain {expected!r} (from {RUST_TOOLCHAIN_REL}), "
-                                f"found {toolchain!r}"
-                            )
-                    elif ZIG_SETUP_ACTION_RE.match(uses_str):
-                        raw_version = (
-                            with_cfg.get("version") if isinstance(with_cfg, dict) else None
-                        )
-                        version = _coerce_scalar_str(raw_version)
-                        if version is None:
-                            errors.append(
-                                f"{rel_wf} (job '{job_id}', {step_label}): "
-                                "mlugg/setup-zig is missing pinned 'with.version' "
-                                "(expected an exact X.Y.Z release such as '0.17.0')"
-                            )
-                        elif not EXACT_SEMVER_RE.fullmatch(version):
-                            errors.append(
-                                f"{rel_wf} (job '{job_id}', {step_label}): "
-                                "mlugg/setup-zig 'with.version' must be an exact X.Y.Z release "
-                                f"(found {version!r})"
-                            )
-
-                run_script = step.get("run")
-                if isinstance(run_script, str):
-                    for line in run_script.splitlines():
-                        if line.lstrip().startswith("#"):
-                            continue
-                        for match in CARGO_NIGHTLY_INVOCATION_RE.finditer(line):
-                            invoked = match.group("toolchain")
-                            if not is_valid_dated_nightly(invoked):
-                                errors.append(
-                                    f"{rel_wf} (job '{job_id}', {step_label}): "
-                                    f"'cargo +{invoked}' must use an exact dated nightly "
-                                    "'nightly-YYYY-MM-DD'"
-                                )
-                            else:
-                                job_invocations.append((invoked, step_label))
-
-            for invoked, step_label in job_invocations:
-                if job_nightly_pin is not None and invoked != job_nightly_pin:
-                    errors.append(
-                        f"{rel_wf} (job '{job_id}', {step_label}): "
-                        f"'cargo +{invoked}' does not match job's pinned nightly "
-                        f"toolchain {job_nightly_pin!r}"
+                if RUST_TOOLCHAIN_ACTION_RE.match(uses_str):
+                    raw_toolchain = (
+                        with_cfg.get("toolchain") if isinstance(with_cfg, dict) else None
                     )
-                nightly_invocations.append((invoked, rel_wf, job_id, step_label, job_nightly_pin))
+                    toolchain = _coerce_scalar_str(raw_toolchain)
+
+                    if toolchain is not None and (
+                        toolchain == "nightly" or toolchain.startswith("nightly-")
+                    ):
+                        checked += 1
+                        if not is_valid_dated_nightly(toolchain):
+                            errors.append(
+                                f"{rel_file} ({scope_label}, {step_label}): "
+                                "nightly dtolnay/rust-toolchain must pin an exact date "
+                                f"'nightly-YYYY-MM-DD' (found {toolchain!r})"
+                            )
+                        else:
+                            scope_nightly_pin = toolchain
+                            nightly_pins.append((toolchain, rel_file, scope_label, step_label))
+                        continue
+
+                    checked += 1
+                    stable_checked += 1
+                    if toolchain is None:
+                        errors.append(
+                            f"{rel_file} ({scope_label}, {step_label}): "
+                            f"dtolnay/rust-toolchain is missing pinned 'with.toolchain' "
+                            f"(expected {expected!r} from {RUST_TOOLCHAIN_REL})"
+                        )
+                    elif toolchain != expected:
+                        errors.append(
+                            f"{rel_file} ({scope_label}, {step_label}): "
+                            f"expected toolchain {expected!r} (from {RUST_TOOLCHAIN_REL}), "
+                            f"found {toolchain!r}"
+                        )
+                elif ZIG_SETUP_ACTION_RE.match(uses_str):
+                    raw_version = (
+                        with_cfg.get("version") if isinstance(with_cfg, dict) else None
+                    )
+                    version = _coerce_scalar_str(raw_version)
+                    if version is None:
+                        errors.append(
+                            f"{rel_file} ({scope_label}, {step_label}): "
+                            "mlugg/setup-zig is missing pinned 'with.version' "
+                            "(expected an exact X.Y.Z release such as '0.17.0')"
+                        )
+                    elif not EXACT_SEMVER_RE.fullmatch(version):
+                        errors.append(
+                            f"{rel_file} ({scope_label}, {step_label}): "
+                            "mlugg/setup-zig 'with.version' must be an exact X.Y.Z release "
+                            f"(found {version!r})"
+                        )
+
+            run_script = step.get("run")
+            if isinstance(run_script, str):
+                for line in run_script.splitlines():
+                    if line.lstrip().startswith("#"):
+                        continue
+                    for match in CARGO_NIGHTLY_INVOCATION_RE.finditer(line):
+                        invoked = match.group("toolchain")
+                        if not is_valid_dated_nightly(invoked):
+                            errors.append(
+                                f"{rel_file} ({scope_label}, {step_label}): "
+                                f"'cargo +{invoked}' must use an exact dated nightly "
+                                "'nightly-YYYY-MM-DD'"
+                            )
+                        else:
+                            scope_invocations.append((invoked, step_label))
+
+        for invoked, step_label in scope_invocations:
+            if scope_nightly_pin is not None and invoked != scope_nightly_pin:
+                errors.append(
+                    f"{rel_file} ({scope_label}, {step_label}): "
+                    f"'cargo +{invoked}' does not match pinned nightly "
+                    f"toolchain {scope_nightly_pin!r}"
+                )
+            nightly_invocations.append((invoked, rel_file, scope_label, step_label, scope_nightly_pin))
 
     unique_nightly_pins = sorted({pin for pin, _, _, _ in nightly_pins})
     if len(unique_nightly_pins) > 1:
         details = ", ".join(
-            f"{rel_wf} (job '{job_id}'): {pin!r}"
-            for pin, rel_wf, job_id, _ in nightly_pins
+            f"{rel_file} ({scope_label}): {pin!r}"
+            for pin, rel_file, scope_label, _ in nightly_pins
         )
         errors.append(
-            f"{WORKFLOWS_REL}: nightly dtolnay/rust-toolchain pins drifted across workflows "
+            f"{WORKFLOWS_REL}: nightly dtolnay/rust-toolchain pins drifted across workflows/actions "
             f"(expected one shared nightly-YYYY-MM-DD pin; found {details})"
         )
     elif len(unique_nightly_pins) == 1:
         shared_nightly = unique_nightly_pins[0]
-        for invoked, rel_wf, job_id, step_label, job_nightly_pin in nightly_invocations:
+        for invoked, rel_file, scope_label, step_label, scope_nightly_pin in nightly_invocations:
             if invoked != shared_nightly and (
-                job_nightly_pin is None or job_nightly_pin != shared_nightly
+                scope_nightly_pin is None or scope_nightly_pin != shared_nightly
             ):
                 errors.append(
-                    f"{rel_wf} (job '{job_id}', {step_label}): "
+                    f"{rel_file} ({scope_label}, {step_label}): "
                     f"'cargo +{invoked}' does not match shared nightly toolchain "
                     f"{shared_nightly!r}"
                 )
     elif nightly_invocations:
-        for invoked, rel_wf, job_id, step_label, _ in nightly_invocations:
+        for invoked, rel_file, scope_label, step_label, _ in nightly_invocations:
             errors.append(
-                f"{rel_wf} (job '{job_id}', {step_label}): "
+                f"{rel_file} ({scope_label}, {step_label}): "
                 f"'cargo +{invoked}' has no corresponding pinned nightly "
                 "dtolnay/rust-toolchain step"
             )

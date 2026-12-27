@@ -31,6 +31,22 @@ interface RouteParams {
   panel?: PolicyPanel;
 }
 
+export type RouteParamsPatch = {
+  [K in keyof RouteParams]?: RouteParams[K] | null | undefined;
+};
+
+export type RouteHistoryMode = 'push' | 'replace';
+
+export type RouteTransitionKind = 'screen' | 'detail' | 'tab' | 'filter' | 'clear';
+
+const DEFAULT_HISTORY_MODE_BY_TRANSITION: Record<RouteTransitionKind, RouteHistoryMode> = {
+  screen: 'push',
+  detail: 'push',
+  tab: 'replace',
+  filter: 'replace',
+  clear: 'replace',
+};
+
 export interface AppRoute {
   screen: ScreenId;
   params: RouteParams;
@@ -162,6 +178,42 @@ function cleanParam(value: string | null | undefined): string | undefined {
   return trimmed;
 }
 
+function setValidatedParam(
+  screen: ScreenId,
+  params: RouteParams,
+  key: keyof RouteParams,
+  rawValue: string | null | undefined,
+): void {
+  const raw = cleanParam(rawValue);
+  if (!raw) return;
+  if (key === 'tab') {
+    if (screen === 'users' && VALID_ACCESS_TABS.has(raw as AccessTab)) {
+      params.tab = raw as AccessTab;
+    } else if (
+      screen === 'classifications' &&
+      VALID_CLASSIFICATION_TABS.has(raw as ClassificationTab)
+    ) {
+      params.tab = raw as ClassificationTab;
+    } else if (screen === 'keys' && VALID_KEYS_TABS.has(raw as KeysTab)) {
+      params.tab = raw as KeysTab;
+    }
+  } else if (key === 'view') {
+    if (VALID_CATALOG_VIEWS.has(raw as CatalogView)) {
+      params.view = raw as CatalogView;
+    }
+  } else if (key === 'panel') {
+    if (VALID_POLICY_PANELS.has(raw as PolicyPanel)) {
+      params.panel = raw as PolicyPanel;
+    }
+  } else if (key === 'unused') {
+    if (VALID_KEYS_UNUSED.has(raw as KeysUnusedParam)) {
+      params.unused = raw as KeysUnusedParam;
+    }
+  } else {
+    params[key] = raw;
+  }
+}
+
 /**
  * Parse a browser pathname and query string into a typed {@link AppRoute}.
  * Unknown paths safely fall back to `fallbackScreen` (default `'connections'`).
@@ -194,37 +246,49 @@ export function parseRoute(
   const params: RouteParams = {};
 
   for (const key of ALLOWED_PARAMS_BY_SCREEN[screen]) {
-    const raw = cleanParam(searchParams.get(key));
-    if (!raw) continue;
-    if (key === 'tab') {
-      if (screen === 'users' && VALID_ACCESS_TABS.has(raw as AccessTab)) {
-        params.tab = raw as AccessTab;
-      } else if (
-        screen === 'classifications' &&
-        VALID_CLASSIFICATION_TABS.has(raw as ClassificationTab)
-      ) {
-        params.tab = raw as ClassificationTab;
-      } else if (screen === 'keys' && VALID_KEYS_TABS.has(raw as KeysTab)) {
-        params.tab = raw as KeysTab;
-      }
-    } else if (key === 'view') {
-      if (VALID_CATALOG_VIEWS.has(raw as CatalogView)) {
-        params.view = raw as CatalogView;
-      }
-    } else if (key === 'panel') {
-      if (VALID_POLICY_PANELS.has(raw as PolicyPanel)) {
-        params.panel = raw as PolicyPanel;
-      }
-    } else if (key === 'unused') {
-      if (VALID_KEYS_UNUSED.has(raw as KeysUnusedParam)) {
-        params.unused = raw as KeysUnusedParam;
-      }
-    } else {
-      params[key] = raw;
-    }
+    setValidatedParam(screen, params, key, searchParams.get(key));
   }
 
   return { screen, params };
+}
+
+/**
+ * Merge partial query parameter updates into the active route's params, deleting keys set to
+ * `null` or `undefined` and enforcing `ALLOWED_PARAMS_BY_SCREEN` plus per-screen validation.
+ */
+export function patchRouteParams(route: AppRoute, patch: RouteParamsPatch): AppRoute {
+  const nextParams: RouteParams = {};
+
+  for (const key of ALLOWED_PARAMS_BY_SCREEN[route.screen]) {
+    if (Object.hasOwn(patch, key)) {
+      const nextValue = patch[key];
+      if (nextValue !== null && nextValue !== undefined) {
+        setValidatedParam(route.screen, nextParams, key, nextValue);
+      }
+    } else {
+      setValidatedParam(route.screen, nextParams, key, route.params[key]);
+    }
+  }
+
+  return { screen: route.screen, params: nextParams };
+}
+
+/**
+ * Resolve browser history semantics (`push` vs `replace`) for a route transition.
+ * Cross-screen navigation and primary detail transitions default to `push`, while in-screen tab
+ * toggles, filter changes, and deep-link clears default to `replace`.
+ */
+export function resolveHistoryMode(
+  current: AppRoute,
+  next: AppRoute,
+  transition: RouteTransitionKind = current.screen === next.screen ? 'filter' : 'screen',
+  override?: RouteHistoryMode,
+): RouteHistoryMode {
+  if (override) return override;
+  if (current.screen !== next.screen) {
+    return DEFAULT_HISTORY_MODE_BY_TRANSITION.screen;
+  }
+  return DEFAULT_HISTORY_MODE_BY_TRANSITION[transition];
 }
 
 /**
@@ -336,8 +400,11 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
           },
         };
       }
-      const isSnapshotEvent =
-        event.kind === 'schema_drift_detected' || event.resource_kind === 'snapshot';
+      const isSchemaDriftEvent =
+        event.kind === 'schema_drift_detected' ||
+        event.kind === 'schema_drift_breaking' ||
+        event.kind === 'schema_drift_non_breaking';
+      const isSnapshotEvent = isSchemaDriftEvent || event.resource_kind === 'snapshot';
       const connectionId = ctxConnectionId ?? (isSnapshotEvent ? parentId : undefined);
       const snapshotId = ctxSnapshotId ?? (isSnapshotEvent ? resourceId : undefined);
       return {
@@ -346,7 +413,7 @@ export function routeFromRealtimeEvent(event: RealtimeEvent): AppRoute | null {
           ...(connectionId ? { connectionId } : {}),
           ...(snapshotId ? { snapshotId } : {}),
           ...(ctxTable ? { table: ctxTable } : {}),
-          ...(event.kind === 'schema_drift_detected' ? { view: 'changes' as const } : {}),
+          ...(isSchemaDriftEvent ? { view: 'changes' as const } : {}),
         },
       };
     }

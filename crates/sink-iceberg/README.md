@@ -20,9 +20,16 @@ Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core:
 - **Iceberg v2 Metadata (`metadata.rs`):** builds Apache Iceberg v2 `metadata.json` documents
   (`format-version: 2`, `table-uuid`, `location`, `last-sequence-number`, `last-updated-ms`,
   `last-column-id`, `schemas`, `partition-specs`, `current-snapshot-id`, `snapshots`,
-  `snapshot-log`, `metadata-log`) and companion snapshot data-file manifests (file paths, record
-  counts, byte sizes, partition values, and data-safe column metrics) serialized atomically to
-  `<location>/metadata/v<seq>-<hash>.metadata.json`.
+  `snapshot-log`, `metadata-log`) serialized atomically to
+  `<location>/metadata/v<seq>-<hash>.metadata.json`. Companion snapshot manifests (`SnapshotManifest`)
+  use two-tier immutable `DeltaManifest` files (`manifest-<snapshot_id>-v<sequence_number>.json`
+  holding data-file paths, record counts, byte sizes, partition values, and data-safe column
+  metrics) referenced by compact `ManifestFileRef` lists with periodic compaction (retaining
+  backward compatibility for legacy inline `DataFileEntry` fixtures). Bounded metadata history
+  retention is controlled via table properties `PROP_METADATA_PREVIOUS_VERSIONS_MAX`
+  (`"write.metadata.previous-versions-max"`), `PROP_MAX_SNAPSHOTS`
+  (`"history.expire.min-snapshots-to-keep"`), and `PROP_MAX_SNAPSHOT_LOG`
+  (`"unbak.metadata.max-snapshot-log"`), all defaulting to `100`.
 - **Rolling Parquet/ZSTD Writer (`writer.rs`):** `PartitionParquetWriter` streams multiple Arrow
   `RecordBatch`es per partition through one ZSTD-compressed `ArrowWriter` with Iceberg
   `PARQUET:field_id` metadata, rolling at `target_file_size_bytes` (default 128 MiB) to run-scoped
@@ -30,8 +37,11 @@ Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core:
   under `unbak_core::ByteBudget`.
 - **Iceberg Sink (`sink.rs`):** `IcebergSink` implementing `unbak_core::Sink` (`prepare` ->
   `write` -> `commit` / `abort` -> optional `execute_post_commit_sql`) with idempotent partition
-  retries, single-coordinator CAS commits, duplicate-partition rejection, and clean `abort`
-  rollback of uncommitted staged files. `IcebergConfig` exposes opt-in
+  retries, single-coordinator CAS commits, periodic two-tier `DeltaManifest` compaction triggered
+  at `DEFAULT_MAX_DELTA_MANIFESTS` (`64`), duplicate-partition rejection, and clean `abort`
+  rollback of uncommitted staged files. `IcebergConfig` exposes retention and compaction builder
+  overrides (`with_max_delta_manifests`, `with_metadata_previous_versions_max`,
+  `with_max_snapshots_retained`, `with_max_snapshot_log_entries`), plus opt-in
   `duckdb_post_job_enabled` (default `false`) and optional `duckdb_binary_path`; when disabled,
   `IcebergSink::execute_post_commit_sql` returns a data error, and when enabled it renders views
   from the catalog and runs the post-commit SQL script via an installed `DuckDbSqlExecutor` or

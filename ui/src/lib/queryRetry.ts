@@ -21,7 +21,7 @@ export function setQueryRetryBaseDelayMs(ms: number): void {
 /**
  * Determine whether an error represents a transient transport or server failure
  * (network disconnect, HTTP 429, HTTP 5xx, or non-aborted fetch error) rather
- * than a terminal client error (such as HTTP 400, 404, or 409).
+ * than a terminal client/parse error (such as HTTP 400, 404, 409, or `SyntaxError`).
  */
 export function isTransientQueryError(error: unknown): boolean {
   if (error == null) {
@@ -31,6 +31,9 @@ export function isTransientQueryError(error: unknown): boolean {
     return false;
   }
   if (error instanceof Error && error.name === 'AbortError') {
+    return false;
+  }
+  if (error instanceof SyntaxError) {
     return false;
   }
   if (error instanceof ApiClientError) {
@@ -44,7 +47,8 @@ export function isTransientQueryError(error: unknown): boolean {
  *
  * Retries transient failures (network errors, HTTP 429, and HTTP 5xx) up to
  * {@link MAX_QUERY_RETRIES} times, while skipping retries for client errors
- * (HTTP 400, 401, 403, 404, 409, 422, etc.) and aborted requests.
+ * (HTTP 400, 401, 403, 404, 409, 422, etc.), parse errors (`SyntaxError`),
+ * and aborted requests.
  */
 export function shouldRetryQuery(failureCount: number, error: unknown): boolean {
   if (failureCount >= MAX_QUERY_RETRIES) {

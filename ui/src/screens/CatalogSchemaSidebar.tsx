@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react';
-import { AlertTriangle, FolderTree, Search, Table2 } from 'lucide-react';
+import { FolderTree, Search, Table2, TriangleExclamationPoint } from 'lucide-react';
 import type { CatalogTable } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
 import { EmptyState } from '../components/EmptyState';
@@ -309,7 +309,7 @@ function UnsupportedCount({ count }: { count: number }) {
   if (count === 0) return null;
   return (
     <div className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-amber-800">
-      <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+      <TriangleExclamationPoint className="h-3 w-3" aria-hidden="true" />
       {count} unsupported
     </div>
   );
