@@ -23,6 +23,7 @@ import type { AppRoute } from '../lib/router';
 import { canAccessScreen } from '../lib/screenAccess';
 import { getScreenMeta, NAV_SCREEN_META, type ScreenId, type ScreenMeta } from '../lib/screenMeta';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { OutlinedButton } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
 export const COMMAND_PALETTE_DIALOG_ID = 'global-command-palette';
@@ -247,30 +248,14 @@ function PaletteCategoryErrorRow({
   onRetry,
   inputRef,
 }: PaletteCategoryErrorRowProps) {
-  const retryButtonRef = useRef<HTMLButtonElement | null>(null);
-  const wasFetchingRef = useRef(isFetching);
-  const retryInitiatedRef = useRef(false);
   const armFocusRestore = useDismissFocusRestore({
     returnFocusRef: inputRef,
     fallbackToMainContent: false,
     restoreOnUnmount: true,
   });
 
-  useEffect(() => {
-    const wasFetching = wasFetchingRef.current;
-    wasFetchingRef.current = isFetching;
-    if (wasFetching && !isFetching && retryInitiatedRef.current) {
-      retryInitiatedRef.current = false;
-      const active = document.activeElement;
-      if (active === null || active === document.body) {
-        retryButtonRef.current?.focus();
-      }
-    }
-  }, [isFetching]);
-
   const handleRetryClick = () => {
     if (isFetching) return;
-    retryInitiatedRef.current = true;
     armFocusRestore();
     onRetry();
   };
@@ -284,19 +269,18 @@ function PaletteCategoryErrorRow({
         <CircleExclamationPoint className="h-4 w-4 shrink-0 text-rose-600" aria-hidden="true" />
         <span className="min-w-0 font-medium wrap-break-word">{message}</span>
       </div>
-      <button
-        ref={retryButtonRef}
-        type="button"
-        disabled={isFetching}
-        aria-busy={isFetching || undefined}
+      <OutlinedButton
+        tone="danger"
+        size="sm"
+        pending={isFetching}
         onClick={handleRetryClick}
-        className="inline-flex shrink-0 items-center gap-1.5 rounded-lg border border-rose-600 bg-white px-2.5 py-1 text-xs font-medium text-rose-900 transition-colors hover:bg-rose-100 disabled:cursor-not-allowed disabled:opacity-60"
+        className="shrink-0"
       >
         {isFetching && <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />}
         <span>
           {isFetching ? 'Retrying…' : 'Retry'} <span className="sr-only">{categoryLabel}</span>
         </span>
-      </button>
+      </OutlinedButton>
     </div>
   );
 }

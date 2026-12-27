@@ -408,12 +408,17 @@ describe('GlobalCommandPalette', () => {
     expect(retryPipelinesButton).toHaveFocus();
     await user.keyboard('{Enter}');
 
-    // Button shows disabled Retrying state while refetch is in flight.
+    // Button stays focused and soft-disabled (aria-disabled + aria-busy) while refetch is in flight.
     await waitFor(() => {
-      expect(retryPipelinesButton).toBeDisabled();
+      expect(retryPipelinesButton).toHaveAttribute('aria-disabled', 'true');
     });
+    expect(retryPipelinesButton).not.toBeDisabled();
+    expect(retryPipelinesButton).toHaveFocus();
     expect(retryPipelinesButton).toHaveTextContent(/retrying…/i);
     expect(retryPipelinesButton).toHaveAttribute('aria-busy', 'true');
+
+    // Duplicate activation while refetching is ignored.
+    await user.keyboard('{Enter}');
 
     // Only pipelines was refetched; healthy categories and other failed categories were not.
     expect(requestCounts).toEqual({
