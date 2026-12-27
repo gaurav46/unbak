@@ -91,6 +91,7 @@ export function PolicyVirtualForeignKeysModal({
   }, [policyVirtualFks, legacySubsettingVirtualFks]);
 
   const failValidation = (fieldId: VirtualFkFieldId, message: string) => {
+    setStatusMessage(null);
     setFormError({ fieldId, message });
     focusFieldById(fieldId);
   };

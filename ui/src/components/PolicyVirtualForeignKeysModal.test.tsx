@@ -265,10 +265,12 @@ describe('PolicyVirtualForeignKeysModal', () => {
       'Removed virtual foreign key "vfk_claims_patient". 0 edges remaining.',
     );
 
-    // Trigger a validation error, then close and reopen to verify both status and error reset.
+    // Triggering a validation error clears any prior status banner so it does not sit alongside role="alert".
     await user.click(within(dialog).getByRole('button', { name: 'Add virtual foreign key' }));
     expect(within(dialog).getByRole('alert')).toBeInTheDocument();
+    expect(statusNode).toHaveTextContent('');
 
+    // Closing and reopening resets active validation errors.
     await user.click(within(dialog).getByRole('button', { name: 'Done' }));
     expect(screen.queryByTestId('policy-virtual-fks-modal')).not.toBeInTheDocument();
 
@@ -276,5 +278,21 @@ describe('PolicyVirtualForeignKeysModal', () => {
     const reopenedDialog = screen.getByTestId('policy-virtual-fks-modal');
     expect(within(reopenedDialog).getByRole('status')).toHaveTextContent('');
     expect(within(reopenedDialog).queryByRole('alert')).not.toBeInTheDocument();
+
+    // Closing and reopening also resets an active status announcement so it does not replay.
+    await user.type(within(reopenedDialog).getByLabelText('Edge name'), 'vfk_reopen_check');
+    await user.selectOptions(within(reopenedDialog).getByLabelText('Child column'), 'patient_id');
+    await user.selectOptions(within(reopenedDialog).getByLabelText('Parent column'), 'patient_id');
+    await user.click(
+      within(reopenedDialog).getByRole('button', { name: 'Add virtual foreign key' }),
+    );
+    expect(within(reopenedDialog).getByRole('status')).toHaveTextContent(
+      'Added virtual foreign key "vfk_reopen_check". 1 edge configured.',
+    );
+
+    await user.click(within(reopenedDialog).getByRole('button', { name: 'Done' }));
+    await user.click(screen.getByRole('button', { name: 'Open virtual FKs' }));
+    const reopenedAgain = screen.getByTestId('policy-virtual-fks-modal');
+    expect(within(reopenedAgain).getByRole('status')).toHaveTextContent('');
   });
 });
