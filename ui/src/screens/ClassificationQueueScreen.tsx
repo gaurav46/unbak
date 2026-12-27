@@ -936,6 +936,7 @@ export function ClassificationQueueScreen({
 
   const queueSectionRef = useRef<HTMLDivElement | null>(null);
   const pendingPaginationRef = useRef<PendingPaginationState | null>(null);
+  const loadMoreButtonRef = useRef<HTMLButtonElement | null>(null);
   const lastLoadMoreSourceRef = useRef<PaginationTriggerSource | null>(null);
   const paginationFocusHandoffActiveRef = useRef(false);
 
@@ -982,6 +983,11 @@ export function ClassificationQueueScreen({
     const pending = pendingPaginationRef.current;
     if (!pending) return;
 
+    if (activeTab !== 'queue') {
+      pendingPaginationRef.current = null;
+      return;
+    }
+
     if (pending.viewGen !== viewGenRef.current) {
       pendingPaginationRef.current = null;
       return;
@@ -1011,7 +1017,15 @@ export function ClassificationQueueScreen({
       announce(formatPaginationAnnouncement(loadedDelta, suggestions.length, totalMatching));
     }
 
-    if (pending.source === 'button' && !suggestionsQuery.hasNextPage) {
+    const activeEl = document.activeElement;
+    const focusStillOnLoadMoreOrLost =
+      !activeEl || activeEl === document.body || activeEl === loadMoreButtonRef.current;
+
+    if (
+      pending.source === 'button' &&
+      !suggestionsQuery.hasNextPage &&
+      focusStillOnLoadMoreOrLost
+    ) {
       const candidates: string[] = [];
       const firstNewId = suggestions[pending.previousCount]?.id;
       const lastLoadedId = suggestions.at(-1)?.id;
@@ -1022,6 +1036,7 @@ export function ClassificationQueueScreen({
       requestQueueFocus(candidates);
     }
   }, [
+    activeTab,
     announce,
     loadedPageCount,
     requestQueueFocus,
@@ -2133,6 +2148,7 @@ export function ClassificationQueueScreen({
                     {suggestionsQuery.hasNextPage && (
                       <div className="flex justify-center pt-2">
                         <OutlinedButton
+                          ref={loadMoreButtonRef}
                           size="sm"
                           pending={suggestionsQuery.isFetchingNextPage}
                           onClick={() => handleLoadMore('button')}
