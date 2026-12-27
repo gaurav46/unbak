@@ -119,6 +119,7 @@ import { InlineDisclosure } from '../components/InlineDisclosure';
 import { useDisclosureFocus } from '../components/useDisclosureFocus';
 import {
   defaultIncrementalConfig,
+  evaluateIncrementalWatermarkValidation,
   IncrementalTableModeConfig,
 } from '../components/IncrementalTableModeConfig';
 import {
@@ -151,6 +152,7 @@ import {
 import {
   buildCatalogKeyRoleMap,
   buildFkInheritanceMap,
+  findOrphanedVirtualForeignKeys,
   fkColumnKey,
   getEffectiveVirtualForeignKeys,
   resolvePolicyFkInheritance,
@@ -2515,6 +2517,35 @@ function PolicyVersionEditor({
     return map;
   }, [subsettingTables]);
 
+  const orphanedPolicyVirtualFks = useMemo(
+    () =>
+      findOrphanedVirtualForeignKeys(
+        displayedDefinition.virtual_foreign_keys ?? [],
+        includedTableModeByKey,
+      ),
+    [displayedDefinition.virtual_foreign_keys, includedTableModeByKey],
+  );
+
+  const orphanedLegacyVirtualFks = useMemo(
+    () =>
+      findOrphanedVirtualForeignKeys(
+        displayedDefinition.subsetting?.virtual_foreign_keys ?? [],
+        includedTableModeByKey,
+      ),
+    [displayedDefinition.subsetting?.virtual_foreign_keys, includedTableModeByKey],
+  );
+
+  const orphanedVirtualFkMissingTables = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of orphanedPolicyVirtualFks) {
+      for (const tbl of item.missingTables) set.add(tbl);
+    }
+    for (const item of orphanedLegacyVirtualFks) {
+      for (const tbl of item.missingTables) set.add(tbl);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [orphanedPolicyVirtualFks, orphanedLegacyVirtualFks]);
+
   const noRulesTablesKey = useMemo(
     () => encodeNoRulesTablesKey(displayedDefinition.tables),
     [displayedDefinition.tables],
@@ -2660,6 +2691,26 @@ function PolicyVersionEditor({
     },
     [updateDraftState, setMessage],
   );
+
+  const handleRemoveOrphanedVirtualFks = useCallback(() => {
+    if (!editable || orphanedPolicyVirtualFks.length === 0) return;
+    const orphanedIndices = new Set(orphanedPolicyVirtualFks.map((item) => item.index));
+    const current = displayedDefinition.virtual_foreign_keys ?? [];
+    const next = current.filter((_, idx) => !orphanedIndices.has(idx));
+    const removedCount = current.length - next.length;
+    updatePolicyVirtualForeignKeys(next);
+    if (removedCount > 0) {
+      announce(
+        `Removed ${removedCount} orphaned virtual foreign ${removedCount === 1 ? 'key' : 'keys'}.`,
+      );
+    }
+  }, [
+    editable,
+    orphanedPolicyVirtualFks,
+    displayedDefinition.virtual_foreign_keys,
+    updatePolicyVirtualForeignKeys,
+    announce,
+  ]);
 
   const handleOverrideFkInheritance = useCallback(
     (targetTableKey: string, columnName: string, inheritance: ColumnFkInheritanceDto) => {
@@ -2879,11 +2930,23 @@ function PolicyVersionEditor({
           ? [...tables, { schema_name, table_name, columns: [], rows: [] }]
           : tables.filter((t) => tableKey(t) !== key),
       );
+      if (!include) {
+        const affectedEdges = getEffectiveVirtualForeignKeys(displayedDefinition).filter(
+          (vfk) =>
+            `${vfk.child_schema}.${vfk.child_table}` === key ||
+            `${vfk.parent_schema}.${vfk.parent_table}` === key,
+        );
+        if (affectedEdges.length > 0) {
+          announce(
+            `Warning: Removing ${key} leaves ${affectedEdges.length} orphaned virtual foreign ${affectedEdges.length === 1 ? 'key' : 'keys'} that will block saving this policy.`,
+          );
+        }
+      }
       if (editorViewMode === 'table') {
         handleSelectTable(key);
       }
     },
-    [editorViewMode, handleSelectTable, update],
+    [editorViewMode, handleSelectTable, update, displayedDefinition, announce],
   );
 
   const handleApplyRecommendedRules = (rules: readonly AppliedRecommendedRule[]) => {
@@ -4757,6 +4820,74 @@ function PolicyVersionEditor({
         onChange={updateSubsetting}
       />
 
+      {!isViewingHistory &&
+        (orphanedPolicyVirtualFks.length > 0 || orphanedLegacyVirtualFks.length > 0) && (
+          <section
+            aria-label="Orphaned virtual foreign keys warning"
+            data-testid="orphaned-virtual-fks-banner"
+            className="rounded-xl border border-amber-600 bg-amber-50 px-4 py-3 text-amber-900 space-y-2.5"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <TriangleExclamationPoint
+                  className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
+                  aria-hidden="true"
+                />
+                <div role="alert" className="min-w-0 space-y-1 text-xs">
+                  <p className="font-semibold text-amber-900">
+                    Orphaned virtual foreign{' '}
+                    {orphanedPolicyVirtualFks.length + orphanedLegacyVirtualFks.length === 1
+                      ? 'key'
+                      : 'keys'}{' '}
+                    will block policy save
+                  </p>
+                  <p>
+                    {orphanedPolicyVirtualFks.length + orphanedLegacyVirtualFks.length} configured
+                    virtual foreign{' '}
+                    {orphanedPolicyVirtualFks.length + orphanedLegacyVirtualFks.length === 1
+                      ? 'key references'
+                      : 'keys reference'}{' '}
+                    {orphanedVirtualFkMissingTables.length === 1
+                      ? 'an unchecked table'
+                      : 'unchecked tables'}{' '}
+                    (
+                    <span className="font-mono font-semibold">
+                      {orphanedVirtualFkMissingTables.join(', ')}
+                    </span>
+                    ). Re-include the{' '}
+                    {orphanedVirtualFkMissingTables.length === 1 ? 'table' : 'tables'} or remove the
+                    affected{' '}
+                    {orphanedPolicyVirtualFks.length + orphanedLegacyVirtualFks.length === 1
+                      ? 'edge'
+                      : 'edges'}{' '}
+                    before saving.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <OutlinedButton
+                  tone="warning"
+                  size="sm"
+                  onClick={(e) => openVirtualFksModal(e.currentTarget)}
+                >
+                  <LinkHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                  Open Virtual Foreign Keys
+                </OutlinedButton>
+                {editable && orphanedPolicyVirtualFks.length > 0 && (
+                  <ActionButton
+                    tone="outlined-danger"
+                    size="sm"
+                    onClick={handleRemoveOrphanedVirtualFks}
+                    icon={<Trash className="h-3.5 w-3.5" aria-hidden="true" />}
+                  >
+                    Remove affected {orphanedPolicyVirtualFks.length === 1 ? 'edge' : 'edges'}
+                  </ActionButton>
+                )}
+              </div>
+            </div>
+          </section>
+        )}
+
       <div className="grid grid-cols-1 2xl:grid-cols-12 gap-4">
         <section
           aria-label="Table allow-list"
@@ -5386,6 +5517,7 @@ function PolicyVersionEditor({
               onClose={() => setVirtualFksModalOpen(false)}
               editable={editable}
               catalogTables={catalogTables}
+              includedTableModeByKey={includedTableModeByKey}
               policyVirtualFks={displayedDefinition.virtual_foreign_keys ?? []}
               legacySubsettingVirtualFks={
                 displayedDefinition.subsetting?.virtual_foreign_keys ?? []
@@ -6067,6 +6199,17 @@ function TableRuleEditor({
 
   const visibleNameSet = useMemo(() => new Set(visible.map((r) => r.name)), [visible]);
   const getTableRowRule = useCallback((index: number) => visible[index]?.rule, [visible]);
+  const getTableRowFkInheritance = useCallback(
+    (index: number) => {
+      const item = visible[index];
+      return item ? fkInheritanceByColumn?.get(fkColumnKey(currentTableRef, item.name)) : undefined;
+    },
+    [visible, fkInheritanceByColumn, currentTableRef],
+  );
+  const tableRowHeightDataKey = useMemo(
+    () => ({ visible, fkInheritanceByColumn }),
+    [visible, fkInheritanceByColumn],
+  );
   const visibleSelectedNames = useMemo(
     () => visible.filter((r) => selectedColumns.has(r.name)).map((r) => r.name),
     [visible, selectedColumns],
@@ -6180,6 +6323,11 @@ function TableRuleEditor({
 
   const isPreserved = rule.mode === 'preserve_destination';
   const rulesEditable = editable && !isPreserved;
+  const incrementalWatermarkStatus = useMemo(
+    () =>
+      rule.mode === 'incremental' ? evaluateIncrementalWatermarkValidation(rule, catalog) : null,
+    [rule, catalog],
+  );
 
   const setColumn = (name: string, next: PolicyColumnRule | null) => {
     if (!rulesEditable) return;
@@ -6438,13 +6586,25 @@ function TableRuleEditor({
                   {rule.mode === 'incremental' && (
                     <span
                       data-testid="table-mode-watermark-badge"
-                      className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800"
+                      className={
+                        incrementalWatermarkStatus?.isReady
+                          ? 'inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800'
+                          : 'inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-900'
+                      }
                     >
                       <span
-                        className="h-1.5 w-1.5 rounded-full bg-emerald-600"
+                        className={
+                          incrementalWatermarkStatus?.isReady
+                            ? 'h-1.5 w-1.5 rounded-full bg-emerald-600'
+                            : 'h-1.5 w-1.5 rounded-full bg-amber-600'
+                        }
                         aria-hidden="true"
                       />
-                      <span>Watermark active</span>
+                      <span>
+                        {incrementalWatermarkStatus?.isReady
+                          ? 'Watermark active'
+                          : 'Watermark setup needed'}
+                      </span>
                     </span>
                   )}
                   {(rule.mode === 'truncate' || isPreserved) && (
@@ -6471,7 +6631,8 @@ function TableRuleEditor({
                       onChange({
                         ...rule,
                         mode: nextMode,
-                        incremental: rule.incremental ?? defaultIncrementalConfig(catalog),
+                        incremental:
+                          rule.incremental ?? defaultIncrementalConfig(catalog, rule.columns),
                       });
                     } else {
                       const rest = { ...rule, mode: nextMode };
@@ -6729,8 +6890,9 @@ function TableRuleEditor({
                 rowCount={visible.length}
                 estimateRowHeight={56}
                 initialRect={TABLE_GRID_INITIAL_RECT}
-                rowHeightDataKey={visible}
+                rowHeightDataKey={tableRowHeightDataKey}
                 getRowRule={getTableRowRule}
+                getRowFkInheritance={getTableRowFkInheritance}
                 getRow={(index): PolicyColumnGridRow | undefined => {
                   const item = visible[index];
                   if (!item) return undefined;
@@ -7301,6 +7463,17 @@ function AllColumnsRuleEditor({
 
   const visibleRowKeySet = useMemo(() => new Set(visible.map((r) => r.rowKey)), [visible]);
   const getAllColumnsRowRule = useCallback((index: number) => visible[index]?.rule, [visible]);
+  const getAllColumnsRowFkInheritance = useCallback(
+    (index: number) => {
+      const item = visible[index];
+      return item ? fkInheritanceByColumn?.get(fkColumnKey(item.tableKey, item.name)) : undefined;
+    },
+    [visible, fkInheritanceByColumn],
+  );
+  const allColumnsRowHeightDataKey = useMemo(
+    () => ({ visible, fkInheritanceByColumn }),
+    [visible, fkInheritanceByColumn],
+  );
   const visibleSelectedRows = useMemo(
     () => visible.filter((r) => selectedRowKeys.has(r.rowKey)),
     [visible, selectedRowKeys],
@@ -8061,8 +8234,9 @@ function AllColumnsRuleEditor({
         rowCount={visible.length}
         estimateRowHeight={58}
         initialRect={ALL_COLUMNS_GRID_INITIAL_RECT}
-        rowHeightDataKey={visible}
+        rowHeightDataKey={allColumnsRowHeightDataKey}
         getRowRule={getAllColumnsRowRule}
+        getRowFkInheritance={getAllColumnsRowFkInheritance}
         getRow={(index): PolicyColumnGridRow | undefined => {
           const item = visible[index];
           if (!item) return undefined;

@@ -6,8 +6,9 @@ import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import * as secretEnvelope from '../lib/secretEnvelope';
+import type { SecretPurposeValue } from '../lib/secretMetadata';
 import { server } from '../mocks/server';
-import { CreateSecretDialog, type SecretPurposeValue } from './CreateSecretDialog';
+import { CreateSecretDialog } from './CreateSecretDialog';
 import type { ConnectionCredentialFormat } from './ConnectionCredentialFields';
 import type { SshCredentialMode } from './SshCredentialFields';
 

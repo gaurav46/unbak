@@ -1869,4 +1869,33 @@ describe('Schema drift ledger UI', () => {
     expect(screen.queryByTestId('pruned-selection-notice')).not.toBeInTheDocument();
     expect(screen.getByRole('searchbox', { name: /filter schema changes/i })).toHaveFocus();
   });
+
+  it('announces filtered schema change counts, empty state, clear filters, and combined pruned-selection feedback', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText('legacy_mrn')).toBeInTheDocument();
+
+    const announcer = screen.getByTestId('live-announcer');
+    expect(announcer.textContent).not.toMatch(/schema changes match|showing \d+ of \d+ schema/i);
+
+    // Selecting all rows then filtering by severity merges result count and pruned-selection notice.
+    await user.click(screen.getByLabelText(/select all schema changes/i));
+    await user.selectOptions(screen.getByLabelText(/filter by severity/i), 'non_breaking');
+    expect(announcer).toHaveTextContent(
+      /showing 2 of 4 schema changes\. cleared 2 hidden selections after updating filters\./i,
+    );
+
+    // Typing a zero-match search announces the empty state after debounce.
+    const searchInput = screen.getByRole('searchbox', { name: /filter schema changes/i });
+    await user.type(searchInput, 'no_matching_column');
+    await waitFor(() => {
+      expect(announcer).toHaveTextContent('No schema changes match the current filters.');
+    });
+
+    // Clicking Clear Filters immediately announces the restored count.
+    await user.click(screen.getAllByRole('button', { name: /clear filters/i })[0]!);
+    expect(announcer).toHaveTextContent('Showing 4 of 4 schema changes.');
+  });
 });

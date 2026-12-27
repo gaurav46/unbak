@@ -56,7 +56,9 @@ streams without restoring the backup to a running SQL Server instance:
   decoders, catalog discovery, selective reader, and streaming fuzzy-LSN accumulator with no
   test-only exports.
 - `test-support = []`: exports test-only helpers (`FuzzyLsnTracker`, `measure_fuzzy_backup`,
-  `LobPageStore`, `ReassembledLob`, and `PageSet`) for downstream integration tests and benches.
+  `LobPageStore`, `ReassembledLob`, `PageSet`, `discover_catalog`, `iter_mqda_pages`,
+  `extract_mqda_pages`, `coalesce_read_ranges`, and `chunks_overlapping_page`) for downstream
+  integration tests and benches.
 
 Downstream crates can enable `test-support` in `[dev-dependencies]`:
 

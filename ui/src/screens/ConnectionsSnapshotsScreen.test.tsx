@@ -1861,6 +1861,16 @@ describe('ConnectionsSnapshotsScreen', () => {
     const showAllBtn = screen.getByRole('button', {
       name: /show all snapshots for history-heavy-source/i,
     });
+    const connectionHeading = screen.getByRole('heading', {
+      name: 'history-heavy-source',
+      level: 3,
+    });
+    const connectionCard = connectionHeading.closest('.p-4');
+    expect(connectionCard).not.toBeNull();
+    const statusRegionBefore = within(connectionCard as HTMLElement).getByRole('status');
+    expect(statusRegionBefore).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegionBefore).toHaveTextContent('');
+
     await user.click(showAllBtn);
 
     expect(await screen.findByText('snap-history-01')).toBeInTheDocument();
@@ -1869,6 +1879,187 @@ describe('ConnectionsSnapshotsScreen', () => {
       screen.queryByRole('button', { name: /show all snapshots for history-heavy-source/i }),
     ).not.toBeInTheDocument();
     expect(screen.getByText('(25 snapshots)')).toBeInTheDocument();
+
+    // Focus moves to the first newly revealed snapshot's Inspect Catalog button (snap-history-05 in
+    // reverse-chronological display order) and the persistent polite live region announces the count.
+    const firstNewInspectBtn = screen.getByRole('button', {
+      name: /inspect catalog of snap-history-05/i,
+    });
+    await waitFor(() => {
+      expect(firstNewInspectBtn).toHaveFocus();
+    });
+    expect(within(connectionCard as HTMLElement).getByRole('status')).toBe(statusRegionBefore);
+    expect(statusRegionBefore).toHaveTextContent(
+      'Showing all 25 snapshots for history-heavy-source.',
+    );
+  });
+
+  it('falls back focus to the connection heading when Show all snapshots returns no new rows, preserves focus on refetch error, and does not steal focus when the user tabs away', async () => {
+    const user = userEvent.setup();
+    const conn1Id = '00000000-0000-4000-8002-000000000513';
+    const conn2Id = '00000000-0000-4000-8002-000000000514';
+    const conn3Id = '00000000-0000-4000-8002-000000000515';
+
+    const makeSnapshots = (connId: string, prefix: string, count: number) =>
+      Array.from({ length: count }, (_, idx) => ({
+        id: `${connId.slice(0, -4)}${String(idx + 1).padStart(4, '0')}`,
+        connection_id: connId,
+        snapshot_key: `${prefix}-${String(idx + 1).padStart(2, '0')}`,
+        database_name: 'SyntheticEdgeDB',
+        backup_lsn: `00000010:00000002:${String(idx + 1).padStart(4, '0')}`,
+        content_hash: `sha256:${prefix}-${idx + 1}`,
+        discovered_at: `2026-12-14T01:${String(idx).padStart(2, '0')}:00Z`,
+      }));
+
+    const conn1Recent = makeSnapshots(conn1Id, 'snap-no-new', 2);
+    const conn2Recent = makeSnapshots(conn2Id, 'snap-err', 2);
+    const conn3All = makeSnapshots(conn3Id, 'snap-tab-away', 4);
+    const conn3Recent = conn3All.slice(-2);
+
+    let resolveConn3Refetch: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: {
+              id: conn1Id,
+              name: 'no-new-rows-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/no-new.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: '2026-12-14T00:00:00Z',
+              latest_snapshot_id: conn1Recent[1]!.id,
+            },
+            snapshots: conn1Recent,
+            total_snapshot_count: 5,
+            has_more_snapshots: true,
+            discovery_jobs: [],
+          },
+          {
+            connection: {
+              id: conn2Id,
+              name: 'refetch-error-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/err.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: '2026-12-14T00:00:00Z',
+              latest_snapshot_id: conn2Recent[1]!.id,
+            },
+            snapshots: conn2Recent,
+            total_snapshot_count: 5,
+            has_more_snapshots: true,
+            discovery_jobs: [],
+          },
+          {
+            connection: {
+              id: conn3Id,
+              name: 'tab-away-source',
+              kind: 'mssql-bak',
+              config: { uri: 's3://synthetic-backups/tab-away.bak' },
+              secret_id: null,
+              created_by: '00000000-0000-4000-8001-000000000001',
+              created_at: '2026-12-14T00:00:00Z',
+              latest_snapshot_id: conn3Recent[1]!.id,
+            },
+            snapshots: conn3Recent,
+            total_snapshot_count: 4,
+            has_more_snapshots: true,
+            discovery_jobs: [],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections/:id/snapshots`, async ({ params }) => {
+        const id = String(params.id);
+        if (id === conn1Id) {
+          // Succeeds with the exact same snapshot IDs already visible.
+          return HttpResponse.json(conn1Recent);
+        }
+        if (id === conn2Id) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Snapshot history temporarily unavailable' } },
+            { status: 500 },
+          );
+        }
+        if (id === conn3Id) {
+          await new Promise<void>((resolve) => {
+            resolveConn3Refetch = resolve;
+          });
+          return HttpResponse.json(conn3All);
+        }
+        return HttpResponse.json([]);
+      }),
+    );
+
+    renderAppAs('riley.operator', 'connections');
+
+    // 1. Refetch succeeds without adding new rows -> focus falls back to the connection heading.
+    const noNewShowAll = await screen.findByRole('button', {
+      name: /show all snapshots for no-new-rows-source/i,
+    });
+    const noNewHeading = screen.getByRole('heading', {
+      name: 'no-new-rows-source',
+      level: 3,
+    });
+    const noNewCard = noNewHeading.closest('.p-4') as HTMLElement;
+    await user.click(noNewShowAll);
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('button', { name: /show all snapshots for no-new-rows-source/i }),
+      ).not.toBeInTheDocument();
+    });
+    await waitFor(() => {
+      expect(noNewHeading).toHaveFocus();
+    });
+    expect(within(noNewCard).getByRole('status')).toHaveTextContent(
+      'Showing all 2 snapshots for no-new-rows-source.',
+    );
+
+    // 2. Refetch fails -> button remains mounted and focused while role="alert" announces the error.
+    const errShowAll = screen.getByRole('button', {
+      name: /show all snapshots for refetch-error-source/i,
+    });
+    const errCard = screen
+      .getByRole('heading', { name: 'refetch-error-source', level: 3 })
+      .closest('.p-4') as HTMLElement;
+    await user.click(errShowAll);
+
+    await waitFor(() => {
+      expect(within(errCard).getByRole('alert')).toHaveTextContent(
+        /snapshot history temporarily unavailable/i,
+      );
+    });
+    expect(errShowAll).toBeInTheDocument();
+    expect(errShowAll).toHaveFocus();
+    expect(within(errCard).getByRole('status')).toHaveTextContent('');
+
+    // 3. User tabs away during a slow refetch -> focus is never stolen when the refetch resolves.
+    const tabAwayShowAll = screen.getByRole('button', {
+      name: /show all snapshots for tab-away-source/i,
+    });
+    const tabAwayCard = screen
+      .getByRole('heading', { name: 'tab-away-source', level: 3 })
+      .closest('.p-4') as HTMLElement;
+    const otherControl = within(tabAwayCard).getByRole('button', {
+      name: /inspect catalog of snap-tab-away-04/i,
+    });
+    await user.click(tabAwayShowAll);
+    await waitFor(() => {
+      expect(resolveConn3Refetch).not.toBeNull();
+    });
+
+    otherControl.focus();
+    expect(otherControl).toHaveFocus();
+
+    resolveConn3Refetch!();
+    expect(await screen.findByText('snap-tab-away-01')).toBeInTheDocument();
+    expect(otherControl).toHaveFocus();
+    expect(within(tabAwayCard).getByRole('status')).toHaveTextContent(
+      'Showing all 4 snapshots for tab-away-source.',
+    );
   });
 
   it('reuses cached overview with zero HTTP requests when remounted within 30 seconds', async () => {
@@ -3721,7 +3912,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(await openAndReadSecretDialogPurposes(addForm)).toEqual(['connection_credential']);
     expect(within(addForm).getByLabelText(/^secret key$/i)).toHaveValue('');
     const clearedNotice = within(addForm).getByRole('status');
-    expect(clearedNotice).toHaveTextContent(/backup_cert/i);
+    expect(clearedNotice).toHaveTextContent(/backup \/ tde certificate/i);
     expect(clearedNotice).toHaveTextContent(/postgresql/i);
     await user.click(within(addForm).getByRole('button', { name: /^cancel$/i }));
     const discardAddDialog = await screen.findByRole('dialog', {
@@ -3740,11 +3931,11 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(editSecretSelect).toHaveValue(legacyMaskingKeyId);
     expect(
       within(editSecretSelect).getByRole('option', {
-        name: /patient-token-key \(tokenization · v1 — not allowed for connectors\)/i,
+        name: /patient-token-key \(tokenization key · v1 — not allowed for connectors\)/i,
       }),
     ).toBeInTheDocument();
     expect(within(editMssqlForm).getByRole('alert')).toHaveTextContent(
-      /has purpose tokenization and cannot be used as a connector credential\. Select a Connection credential or Backup \/ TDE certificate key\./i,
+      /has purpose tokenization key and cannot be used as a connector credential\. Select a Connection credential or Backup \/ TDE certificate key\./i,
     );
     expect(await openAndReadSecretDialogPurposes(editMssqlForm)).toEqual([
       'connection_credential',
@@ -3761,9 +3952,8 @@ describe('ConnectionsSnapshotsScreen', () => {
     });
     const pgAlert = within(editPgForm).getByRole('alert');
     expect(pgAlert).toHaveTextContent(
-      /has purpose backup_cert and cannot be used as a connector credential\. Select a Connection credential key\./i,
+      /has purpose backup \/ tde certificate and cannot be used as a connector credential\. Select a Connection credential key\./i,
     );
-    expect(pgAlert).not.toHaveTextContent(/backup \/ tde certificate/i);
     expect(await openAndReadSecretDialogPurposes(editPgForm)).toEqual(['connection_credential']);
     await user.click(within(editPgForm).getByRole('button', { name: /^cancel$/i }));
 
@@ -3790,9 +3980,8 @@ describe('ConnectionsSnapshotsScreen', () => {
     });
     const clickhouseAlert = within(editClickhouseForm).getByRole('alert');
     expect(clickhouseAlert).toHaveTextContent(
-      /has purpose backup_cert and cannot be used as a connector credential\. Select a Connection credential key\./i,
+      /has purpose backup \/ tde certificate and cannot be used as a connector credential\. Select a Connection credential key\./i,
     );
-    expect(clickhouseAlert).not.toHaveTextContent(/backup \/ tde certificate/i);
     expect(await openAndReadSecretDialogPurposes(editClickhouseForm)).toEqual([
       'connection_credential',
     ]);
@@ -5539,7 +5728,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(mtlsToggle).toHaveAttribute('aria-expanded', 'true');
     const warningAlert = within(editForm).getByRole('alert');
     expect(warningAlert).toHaveTextContent(
-      /selected key prod-backup-key has purpose backup_cert and cannot be used for postgresql mtls/i,
+      /selected key prod-backup-key has purpose backup \/ tde certificate and cannot be used for postgresql mtls/i,
     );
 
     // Attempting to save with the disallowed secret blocks submission with an inline field error.
@@ -7613,7 +7802,10 @@ describe('ConnectionsSnapshotsScreen', () => {
       within(connectionsSection).getByRole('button', { name: /^delete clinical-backups-s3$/i }),
     );
     const deleteDialog = screen.getByRole('dialog', { name: /delete source connection/i });
-    const impactSummary = within(deleteDialog).getByTestId('delete-impact-summary');
+    const impactStatusRegion = within(deleteDialog).getByRole('status');
+    expect(impactStatusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(impactStatusRegion).toHaveAttribute('aria-atomic', 'true');
+    const impactSummary = within(impactStatusRegion).getByTestId('delete-impact-summary');
     expect(impactSummary).toHaveTextContent(/blocking dependencies \(\d+\)/i);
     expect(impactSummary).toHaveTextContent(/pipelines \(\d+\):/i);
     expect(impactSummary).toHaveTextContent(/policies \(\d+\):/i);

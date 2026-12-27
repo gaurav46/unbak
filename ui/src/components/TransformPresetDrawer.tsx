@@ -177,7 +177,7 @@ const INVALID_LINK_GROUP_OVERRIDE_ERROR =
 
 function cloneParams(params: TransformParams | null | undefined): TransformParams | null {
   if (!params) return null;
-  return JSON.parse(JSON.stringify(params)) as TransformParams;
+  return structuredClone(params);
 }
 
 function formatPreviewPayload(raw: string, action: ColumnAction): string {
@@ -338,7 +338,10 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const pendingRegexPagerFocusRef = useRef<'prev' | 'next' | null>(null);
   const predicateInputId = useId();
   const presetSelectId = useId();
+  const presetBlockAlertId = useId();
+  const presetFormId = useId();
   const presetNameInputId = useId();
+  const payloadPreviewPanelId = useId();
   const actionSelectId = useId();
   const keyInputId = useId();
   const linkGroupInputId = useId();
@@ -479,6 +482,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     : null;
   const effectiveConfirmingDelete =
     isConfirmingDelete && Boolean(activePreset && !activePreset.built_in && canAuthor && editable);
+
+  useEffect(() => {
+    if (!presetFormMode) return;
+    focusFieldById(presetNameInputId);
+  }, [presetFormMode, presetNameInputId]);
 
   useEffect(() => {
     if (!presetFormMode) return;
@@ -919,6 +927,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     setPresetDescription('');
     setPresetNameError(null);
     setPresetError(null);
+    if (presetFormMode === 'create') {
+      focusFieldById(presetNameInputId);
+    }
     setPresetFormMode('create');
   };
 
@@ -929,6 +940,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     setPresetDescription(activePreset.description);
     setPresetNameError(null);
     setPresetError(null);
+    if (presetFormMode === 'edit') {
+      focusFieldById(presetNameInputId);
+    }
     setPresetFormMode('edit');
   };
 
@@ -1436,6 +1450,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                   <button
                     type="button"
                     aria-expanded={payloadPreviewOpen}
+                    aria-controls={
+                      payloadPreviewOpen && Boolean(previewColumnResult) && !previewError
+                        ? payloadPreviewPanelId
+                        : undefined
+                    }
                     onClick={() => setPayloadPreviewOpen((prev) => !prev)}
                     className="inline-flex items-center gap-1 text-[11px] font-semibold uppercase tracking-wider text-slate-600 hover:text-slate-900"
                   >
@@ -1573,7 +1592,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
               ) : previewColumnResult ? (
                 isSemiStructured ? (
                   payloadPreviewOpen && (
-                    <div className="space-y-2.5" data-testid="semi-structured-payload-preview">
+                    <div
+                      id={payloadPreviewPanelId}
+                      className="space-y-2.5"
+                      data-testid="semi-structured-payload-preview"
+                    >
                       {previewColumnResult.samples.slice(0, 1).map((pair, idx) => (
                         <div
                           key={`payload-${idx}`}
@@ -2017,6 +2040,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
               ) : undefined
             }
             aria-invalid={Boolean(activePresetBlockReason) || undefined}
+            aria-describedby={activePresetBlockReason ? presetBlockAlertId : undefined}
             disabled={!editable}
             value={effectiveRule.preset_id ?? ''}
             onChange={(e) => handlePresetChange(e.target.value)}
@@ -2036,6 +2060,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
             <OutlinedButton
               ref={savePresetButtonRef}
               type="button"
+              aria-expanded={presetFormMode === 'create'}
+              aria-controls={presetFormMode === 'create' ? presetFormId : undefined}
               onClick={openSavePresetForm}
               size="sm"
               className="shrink-0 whitespace-nowrap"
@@ -2058,6 +2084,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                   ref={editPresetButtonRef}
                   type="button"
                   aria-label={`Edit preset ${activePreset.name}`}
+                  aria-expanded={presetFormMode === 'edit'}
+                  aria-controls={presetFormMode === 'edit' ? presetFormId : undefined}
                   disabled={effectiveConfirmingDelete || deletePreset.isPending}
                   onClick={openEditPresetForm}
                   className="inline-flex shrink-0 items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-50 disabled:opacity-50"
@@ -2101,6 +2129,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
 
         {activePresetBlockReason && (
           <div
+            id={presetBlockAlertId}
             role="alert"
             className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] font-medium text-rose-800"
           >
@@ -2129,6 +2158,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         {/* Inline Save / Edit Preset Form */}
         {presetFormMode && (
           <form
+            id={presetFormId}
             onSubmit={(e) => void handlePresetFormSubmit(e)}
             data-testid="preset-save-form"
             className="mt-2 rounded-lg border border-indigo-200 bg-indigo-50/50 p-3 space-y-2"
@@ -2485,6 +2515,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                 pathDeleteRef(node);
                 pathFallbackRef(node);
               };
+              const isLeafActionBlocked = isLowerEnvLeafActionBlocked(sub.action, columnContext);
+              const leafActionBlockedId = `${pathRuleIdPrefix}-${idx}-blocked-action`;
 
               return (
                 <div
@@ -2555,6 +2587,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                       Leaf action
                       <Select
                         disabled={!editable}
+                        aria-invalid={isLeafActionBlocked || undefined}
+                        aria-describedby={isLeafActionBlocked ? leafActionBlockedId : undefined}
                         value={sub.action}
                         onChange={(e) =>
                           handleUpdatePathRule(idx, {
@@ -2596,8 +2630,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                     )}
                   </div>
 
-                  {isLowerEnvLeafActionBlocked(sub.action, columnContext) && (
+                  {isLeafActionBlocked && (
                     <p
+                      id={leafActionBlockedId}
                       role="alert"
                       data-testid={`path-rule-${idx}-blocked-action-warning`}
                       className="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900"

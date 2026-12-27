@@ -3,13 +3,18 @@ import { TriangleExclamationPoint } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { usePipelines, usePipelineWatermarks, useResetPipelineTableWatermark } from '../api/hooks';
 import type {
+  CatalogColumn,
   CatalogTable,
+  ClassificationLabel,
   IncrementalWriteStrategy,
+  PolicyColumnRule,
   PolicyIncrementalConfig,
   PolicyTableRule,
 } from '../api/types';
 import { useSession } from '../context/SessionContext';
 import { formatNumber } from '../lib/format';
+import { asLabel } from '../lib/policyColumnRows';
+import { formatClassificationLabel } from '../lib/presentation';
 import { FieldError, Select } from './FormControls';
 import { InlineConfirmAction } from './InlineConfirmAction';
 import { LiveStatusRegion } from './LiveStatusRegion';
@@ -37,24 +42,170 @@ export function isOrderableWatermarkType(logicalType: string): boolean {
   return false;
 }
 
-/** Build a sensible default `PolicyIncrementalConfig` for a catalog table. */
+function isTimestampOrDateWatermarkType(logicalType: string): boolean {
+  const normalized = logicalType.trim().toLowerCase();
+  return normalized.includes('timestamp') || normalized.includes('date');
+}
+
+/**
+ * Matches `crates/unbak-policy/src/compiler.rs`: `public`, `confidential`, and `phi.quasi`
+ * columns are eligible as plaintext control-plane watermarks; `phi.direct`, `pii`, `secret`,
+ * `free_text_possible_phi`, and unclassified (`null`) columns are blocked (ADR 0006/0008).
+ */
+export function isEligibleWatermarkClassification(
+  label: ClassificationLabel | null | undefined,
+): boolean {
+  if (!label) return false;
+  switch (label) {
+    case 'public':
+    case 'confidential':
+    case 'phi.quasi':
+      return true;
+    case 'phi.direct':
+    case 'pii':
+    case 'secret':
+    case 'free_text_possible_phi':
+      return false;
+    default: {
+      const _exhaustive: never = label;
+      return _exhaustive;
+    }
+  }
+}
+
+function buildRuleClassificationMap(
+  ruleColumns?: readonly PolicyColumnRule[],
+): Map<string, ClassificationLabel | null> {
+  const map = new Map<string, ClassificationLabel | null>();
+  for (const col of ruleColumns ?? []) {
+    const label = asLabel(col.classification);
+    if (label) {
+      map.set(col.column, label);
+    }
+  }
+  return map;
+}
+
+function resolveEffectiveClassification(
+  column: CatalogColumn,
+  ruleClassificationByName: ReadonlyMap<string, ClassificationLabel | null>,
+): ClassificationLabel | null {
+  return ruleClassificationByName.get(column.name) ?? asLabel(column.classification_label);
+}
+
+export interface ClassifiedOrderableColumn {
+  column: CatalogColumn;
+  classification: ClassificationLabel | null;
+}
+
+export interface IncrementalWatermarkValidation {
+  config: PolicyIncrementalConfig;
+  orderableColumns: readonly ClassifiedOrderableColumn[];
+  eligibleColumns: readonly ClassifiedOrderableColumn[];
+  ineligibleColumns: readonly ClassifiedOrderableColumn[];
+  selectedColumn: CatalogColumn | null;
+  selectedClassification: ClassificationLabel | null;
+  watermarkError: string | null;
+  isMissingPrimaryKeyForUpsert: boolean;
+  isReady: boolean;
+}
+
+/** Build a sensible default `PolicyIncrementalConfig` for a catalog table using safe classifications. */
 export function defaultIncrementalConfig(
   catalog: CatalogTable | undefined,
+  ruleColumns?: readonly PolicyColumnRule[],
 ): PolicyIncrementalConfig {
-  const orderable = (catalog?.columns ?? []).filter((c) =>
-    isOrderableWatermarkType(c.logical_type),
+  const ruleClassificationByName = buildRuleClassificationMap(ruleColumns);
+  const eligible = (catalog?.columns ?? []).filter((c) => {
+    if (!isOrderableWatermarkType(c.logical_type)) return false;
+    const classification = resolveEffectiveClassification(c, ruleClassificationByName);
+    return isEligibleWatermarkClassification(classification);
+  });
+
+  const eligibleTimestampOrDate = eligible.filter((c) =>
+    isTimestampOrDateWatermarkType(c.logical_type),
   );
+  const eligibleIntegers = eligible.filter((c) => !isTimestampOrDateWatermarkType(c.logical_type));
+
   const preferred =
-    orderable.find(
-      (c) =>
-        c.logical_type.toLowerCase().includes('timestamp') ||
-        c.logical_type.toLowerCase().includes('date'),
-    ) ?? orderable[0];
+    eligibleTimestampOrDate.find((c) => !c.nullable) ??
+    eligibleTimestampOrDate[0] ??
+    eligibleIntegers.find((c) => !c.nullable) ??
+    eligibleIntegers[0];
+
   const hasPk = (catalog?.primary_key.length ?? 0) > 0;
   return {
     watermark_column: preferred?.name ?? '',
     write_strategy: hasPk ? 'upsert' : 'append_only',
     lookback_seconds: 300,
+  };
+}
+
+/**
+ * Evaluates watermark eligibility, grouping, and readiness for an incremental table rule.
+ * Shared between `IncrementalTableModeConfig` and `PolicyEditorScreen` so the header badge
+ * and inline field errors stay in sync with the policy compiler.
+ */
+export function evaluateIncrementalWatermarkValidation(
+  rule: PolicyTableRule,
+  catalog: CatalogTable | undefined,
+): IncrementalWatermarkValidation {
+  const config = rule.incremental ?? defaultIncrementalConfig(catalog, rule.columns);
+  const ruleClassificationByName = buildRuleClassificationMap(rule.columns);
+
+  const orderableColumns: ClassifiedOrderableColumn[] = [];
+  const eligibleColumns: ClassifiedOrderableColumn[] = [];
+  const ineligibleColumns: ClassifiedOrderableColumn[] = [];
+
+  for (const column of catalog?.columns ?? []) {
+    if (!isOrderableWatermarkType(column.logical_type)) continue;
+    const classification = resolveEffectiveClassification(column, ruleClassificationByName);
+    const entry: ClassifiedOrderableColumn = { column, classification };
+    orderableColumns.push(entry);
+    if (isEligibleWatermarkClassification(classification)) {
+      eligibleColumns.push(entry);
+    } else {
+      ineligibleColumns.push(entry);
+    }
+  }
+
+  const wmCol = config.watermark_column.trim();
+  const selectedColumn = wmCol ? (catalog?.columns.find((c) => c.name === wmCol) ?? null) : null;
+  const selectedClassification = selectedColumn
+    ? resolveEffectiveClassification(selectedColumn, ruleClassificationByName)
+    : null;
+
+  let watermarkError: string | null = null;
+  if (orderableColumns.length === 0) {
+    watermarkError = 'No orderable integer, date, or timestamp columns were found in the catalog.';
+  } else if (!wmCol) {
+    watermarkError =
+      eligibleColumns.length === 0
+        ? 'No eligible watermark columns are available. Classify an orderable integer, date, or timestamp column as Public, Confidential, or Quasi-Identifier.'
+        : 'Select an eligible watermark column to enable incremental sync.';
+  } else if (!selectedColumn) {
+    watermarkError = `Selected watermark column "${wmCol}" does not exist in the catalog. Pick an eligible column to enable incremental sync.`;
+  } else if (!isOrderableWatermarkType(selectedColumn.logical_type)) {
+    watermarkError = `Selected watermark column "${wmCol}" has a non-orderable type (${selectedColumn.native_type || selectedColumn.logical_type}). Pick an eligible integer, date, or timestamp column.`;
+  } else if (selectedClassification === null) {
+    watermarkError = `Selected watermark column "${wmCol}" is unclassified and cannot be stored as a plaintext watermark. Classify it as Public, Confidential, or Quasi-Identifier, or pick an eligible column.`;
+  } else if (!isEligibleWatermarkClassification(selectedClassification)) {
+    watermarkError = `Selected watermark column "${wmCol}" is classified as ${formatClassificationLabel(selectedClassification)} and cannot be stored as a plaintext watermark. Pick an eligible column or update its classification.`;
+  }
+
+  const hasPrimaryKey = (catalog?.primary_key.length ?? 0) > 0;
+  const isMissingPrimaryKeyForUpsert = config.write_strategy === 'upsert' && !hasPrimaryKey;
+
+  return {
+    config,
+    orderableColumns,
+    eligibleColumns,
+    ineligibleColumns,
+    selectedColumn,
+    selectedClassification,
+    watermarkError,
+    isMissingPrimaryKeyForUpsert,
+    isReady: watermarkError === null && !isMissingPrimaryKeyForUpsert,
   };
 }
 
@@ -90,20 +241,19 @@ export function IncrementalTableModeConfig({
     text: string;
   } | null>(null);
 
-  const config: PolicyIncrementalConfig = useMemo(
-    () => rule.incremental ?? defaultIncrementalConfig(catalog),
-    [rule.incremental, catalog],
+  const validation = useMemo(
+    () => evaluateIncrementalWatermarkValidation(rule, catalog),
+    [rule, catalog],
   );
-
-  const orderableColumns = useMemo(
-    () => (catalog?.columns ?? []).filter((c) => isOrderableWatermarkType(c.logical_type)),
-    [catalog],
-  );
-
-  const selectedColumn = useMemo(
-    () => catalog?.columns.find((c) => c.name === config.watermark_column) ?? null,
-    [catalog, config.watermark_column],
-  );
+  const {
+    config,
+    orderableColumns,
+    eligibleColumns,
+    ineligibleColumns,
+    selectedColumn,
+    watermarkError,
+    isMissingPrimaryKeyForUpsert,
+  } = validation;
 
   const primaryKey = catalog?.primary_key ?? [];
   const hasPrimaryKey = primaryKey.length > 0;
@@ -180,20 +330,21 @@ export function IncrementalTableModeConfig({
   const watermarkSelectId = `incremental-watermark-col-${rule.schema_name}-${rule.table_name}`;
   const lookbackInputId = `incremental-lookback-${rule.schema_name}-${rule.table_name}`;
   const watermarkHelperId = `${idPrefix}-watermark-helper`;
-  const noOrderableColumnsErrorId = `${idPrefix}-no-orderable-columns-error`;
+  const watermarkErrorId = `${idPrefix}-watermark-error`;
   const nullableWatermarkWarningId = `${idPrefix}-nullable-watermark-warning`;
   const writeStrategyHelperId = `${idPrefix}-write-strategy-helper`;
   const missingPrimaryKeyErrorId = `${idPrefix}-missing-pk-error`;
 
   const hasNoOrderableColumns = orderableColumns.length === 0;
-  const isInvalidSelectedColumn = Boolean(
-    config.watermark_column && !orderableColumns.some((c) => c.name === config.watermark_column),
+  const trimmedWatermarkColumn = config.watermark_column.trim();
+  const isMissingOrNonOrderableSelectedColumn = Boolean(
+    trimmedWatermarkColumn &&
+    (!selectedColumn || !isOrderableWatermarkType(selectedColumn.logical_type)),
   );
-  const isNullableWatermark = Boolean(selectedColumn?.nullable);
-  const isMissingPrimaryKeyForUpsert = config.write_strategy === 'upsert' && !hasPrimaryKey;
+  const isNullableWatermark = Boolean(selectedColumn?.nullable && !watermarkError);
   const watermarkDescribedBy = [
     watermarkHelperId,
-    hasNoOrderableColumns ? noOrderableColumnsErrorId : null,
+    watermarkError ? watermarkErrorId : null,
     isNullableWatermark ? nullableWatermarkWarningId : null,
   ]
     .filter(Boolean)
@@ -211,35 +362,55 @@ export function IncrementalTableModeConfig({
             id={watermarkSelectId}
             aria-label="Watermark column"
             disabled={!editable || hasNoOrderableColumns}
-            invalid={hasNoOrderableColumns || isInvalidSelectedColumn}
+            invalid={Boolean(watermarkError)}
             aria-describedby={watermarkDescribedBy}
             value={config.watermark_column}
             onChange={(e) => onChange({ ...config, watermark_column: e.target.value })}
             className="w-full rounded-lg px-2.5 py-1.5 font-mono text-xs"
           >
             {hasNoOrderableColumns && <option value="">No orderable columns available</option>}
-            {isInvalidSelectedColumn && (
-              <option value={config.watermark_column}>
-                {config.watermark_column} (invalid type)
+            {!hasNoOrderableColumns && !trimmedWatermarkColumn && (
+              <option value="">
+                {eligibleColumns.length === 0
+                  ? 'No eligible watermark columns'
+                  : 'Select a watermark column'}
               </option>
             )}
-            {orderableColumns.map((col) => (
-              <option key={col.name} value={col.name}>
-                {col.name} ({col.native_type || col.logical_type})
+            {isMissingOrNonOrderableSelectedColumn && (
+              <option value={config.watermark_column}>
+                {config.watermark_column} (
+                {selectedColumn ? 'invalid type' : 'missing from catalog'})
               </option>
-            ))}
+            )}
+            {eligibleColumns.length > 0 && (
+              <optgroup label="Eligible watermark columns">
+                {eligibleColumns.map(({ column, classification }) => (
+                  <option key={column.name} value={column.name}>
+                    {column.name} ({column.native_type || column.logical_type}) ·{' '}
+                    {formatClassificationLabel(classification)}
+                  </option>
+                ))}
+              </optgroup>
+            )}
+            {ineligibleColumns.length > 0 && (
+              <optgroup label="Ineligible (sensitive or unclassified)">
+                {ineligibleColumns.map(({ column, classification }) => (
+                  <option key={column.name} value={column.name} disabled>
+                    {column.name} ({column.native_type || column.logical_type}) ·{' '}
+                    {formatClassificationLabel(classification)}
+                  </option>
+                ))}
+              </optgroup>
+            )}
           </Select>
           <p id={watermarkHelperId} className="text-[11px] text-slate-500">
-            Tracks source high-watermark in control plane
+            Control-plane watermarks persist as plaintext (ADR 0006/0008); direct PHI, PII, secret,
+            free-text, and unclassified columns are blocked.
           </p>
           <FieldError
-            id={noOrderableColumnsErrorId}
+            id={watermarkErrorId}
             live="alert"
-            error={
-              hasNoOrderableColumns
-                ? 'No orderable integer, date, or timestamp columns were found in the catalog.'
-                : null
-            }
+            error={watermarkError}
             className="mt-0 text-[11px] font-normal"
           />
           <div

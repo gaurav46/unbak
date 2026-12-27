@@ -1,5 +1,4 @@
-import { useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
-import { useMutation } from '@tanstack/react-query';
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   ArrowRight,
   CircleExclamationPoint,
@@ -18,6 +17,7 @@ import type {
   PolicyColumnRule,
   PolicyEnvironment,
   PolicyPreviewRequest,
+  PolicyPreviewResponse,
   PolicyTableRule,
   TransformParams,
 } from '../api/types';
@@ -64,6 +64,24 @@ export interface TemplateEditorSectionProps {
    */
   conditionalOverridePreview?: ConditionalOverrideTemplatePreview;
 }
+
+const PREVIEW_DEBOUNCE_MS = 260;
+
+interface TemplatePreviewState {
+  dataKey: string | null;
+  rows: PolicyPreviewResponse['rows'] | null;
+  errorKey: string | null;
+  error: string | null;
+  fetchingKey: string | null;
+}
+
+const INITIAL_PREVIEW_STATE: TemplatePreviewState = {
+  dataKey: null,
+  rows: null,
+  errorKey: null,
+  error: null,
+  fetchingKey: null,
+};
 
 const FILTER_CATEGORIES: readonly LiquidFilterSpec['category'][] = [
   'Case',
@@ -181,8 +199,11 @@ export function TemplateEditorSection({
 
   const internalTextareaRef = useRef<HTMLTextAreaElement | null>(null);
   const textareaRef = externalTextareaRef ?? internalTextareaRef;
+  const insertColButtonRef = useRef<HTMLButtonElement | null>(null);
+  const colListboxRef = useRef<HTMLDivElement | null>(null);
   const filtersButtonRef = useRef<HTMLButtonElement | null>(null);
   const filterPickerRef = useRef<HTMLDivElement | null>(null);
+  const filterSearchInputRef = useRef<HTMLInputElement | null>(null);
   const focusRafRef = useRef<number | null>(null);
 
   // Autocomplete popover state (triggered on `{{` or via "Insert column" button)
@@ -195,9 +216,10 @@ export function TemplateEditorSection({
   const [filterPickerOpen, setFilterPickerOpen] = useState(false);
   const [filterQuery, setFilterQuery] = useState('');
 
-  const previewMutation = useMutation({
-    mutationFn: (body: PolicyPreviewRequest) => previewPolicyColumns(policyId, body),
-  });
+  const debounceTimerRef = useRef<number | null>(null);
+  const activeControllerRef = useRef<AbortController | null>(null);
+  const requestSeqRef = useRef(0);
+  const [previewState, setPreviewState] = useState<TemplatePreviewState>(INITIAL_PREVIEW_STATE);
 
   // Available sibling columns for `{{` autocomplete (excludes self and dropped columns)
   const availableSiblings = useMemo(() => {
@@ -294,46 +316,42 @@ export function TemplateEditorSection({
     return () => node.removeEventListener('keydown', handleKeyDown);
   }, [isFilterPickerVisible, armFilterPickerFocusRestore]);
 
+  useEffect(() => {
+    if (!isColMenuVisible && !isFilterPickerVisible) return;
+
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+
+      if (
+        isColMenuVisible &&
+        !colListboxRef.current?.contains(target) &&
+        !insertColButtonRef.current?.contains(target) &&
+        !textareaRef.current?.contains(target)
+      ) {
+        setColMenuOpen(false);
+        setAutocompleteReplaceStart(null);
+      }
+
+      if (
+        isFilterPickerVisible &&
+        !filterPickerRef.current?.contains(target) &&
+        !filtersButtonRef.current?.contains(target)
+      ) {
+        setFilterPickerOpen(false);
+      }
+    };
+
+    document.addEventListener('pointerdown', handlePointerDown);
+    return () => document.removeEventListener('pointerdown', handlePointerDown);
+  }, [isColMenuVisible, isFilterPickerVisible, textareaRef]);
+
   const overrideRowRuleIndex = conditionalOverridePreview?.rowRuleIndex ?? null;
   const overridePredicate = conditionalOverridePreview?.predicate ?? null;
+  const previewEnabled = canPreview && validation.valid;
 
-  // Debounced live row-aligned preview whenever the template is valid
-  useEffect(() => {
-    if (!canPreview || !validation.valid) return;
-    const handle = window.setTimeout(() => {
-      previewMutation.mutate(
-        buildPreviewRequest({
-          snapshotId,
-          tableRule,
-          columnName: columnRule.column,
-          templateExpr,
-          preserveNulls,
-          onNullRef,
-          conditionalOverridePreview:
-            overrideRowRuleIndex !== null && overridePredicate !== null
-              ? { rowRuleIndex: overrideRowRuleIndex, predicate: overridePredicate }
-              : undefined,
-        }),
-      );
-    }, 260);
-    return () => window.clearTimeout(handle);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [
-    templateExpr,
-    preserveNulls,
-    onNullRef,
-    validation.valid,
-    canPreview,
-    policyId,
-    snapshotId,
-    columnRule.column,
-    overrideRowRuleIndex,
-    overridePredicate,
-  ]);
-
-  const triggerManualPreview = () => {
-    if (!canPreview || !validation.valid) return;
-    previewMutation.mutate(
+  const previewPayload: PolicyPreviewRequest = useMemo(
+    () =>
       buildPreviewRequest({
         snapshotId,
         tableRule,
@@ -341,9 +359,111 @@ export function TemplateEditorSection({
         templateExpr,
         preserveNulls,
         onNullRef,
-        conditionalOverridePreview,
+        conditionalOverridePreview:
+          overrideRowRuleIndex !== null && overridePredicate !== null
+            ? { rowRuleIndex: overrideRowRuleIndex, predicate: overridePredicate }
+            : undefined,
       }),
-    );
+    [
+      snapshotId,
+      tableRule,
+      columnRule.column,
+      templateExpr,
+      preserveNulls,
+      onNullRef,
+      overrideRowRuleIndex,
+      overridePredicate,
+    ],
+  );
+
+  const activeRequestKey = useMemo(
+    () => (previewEnabled ? JSON.stringify({ policyId, previewPayload }) : ''),
+    [previewEnabled, policyId, previewPayload],
+  );
+
+  const cancelActivePreview = useCallback(() => {
+    if (debounceTimerRef.current !== null) {
+      window.clearTimeout(debounceTimerRef.current);
+      debounceTimerRef.current = null;
+    }
+    if (activeControllerRef.current !== null) {
+      activeControllerRef.current.abort();
+      activeControllerRef.current = null;
+    }
+  }, []);
+
+  const executePreviewRequest = useCallback(
+    (requestKey: string, payload: PolicyPreviewRequest) => {
+      cancelActivePreview();
+      const controller = new AbortController();
+      activeControllerRef.current = controller;
+      const seq = ++requestSeqRef.current;
+
+      setPreviewState((prev) => ({
+        ...prev,
+        errorKey: null,
+        error: null,
+        fetchingKey: requestKey,
+      }));
+
+      void previewPolicyColumns(policyId, payload, controller.signal)
+        .then((response) => {
+          if (controller.signal.aborted || seq !== requestSeqRef.current) return;
+          activeControllerRef.current = null;
+          setPreviewState({
+            dataKey: requestKey,
+            rows: response.rows,
+            errorKey: null,
+            error: null,
+            fetchingKey: null,
+          });
+        })
+        .catch((err: unknown) => {
+          if (controller.signal.aborted || seq !== requestSeqRef.current) return;
+          activeControllerRef.current = null;
+          const message = err instanceof Error ? err.message : String(err);
+          setPreviewState({
+            dataKey: null,
+            rows: null,
+            errorKey: requestKey,
+            error: message,
+            fetchingKey: null,
+          });
+        });
+    },
+    [cancelActivePreview, policyId],
+  );
+
+  const previewPayloadRef = useRef(previewPayload);
+  useEffect(() => {
+    previewPayloadRef.current = previewPayload;
+  }, [previewPayload]);
+
+  // Debounced live row-aligned preview whenever the template is valid
+  useEffect(() => {
+    if (!previewEnabled) {
+      cancelActivePreview();
+      requestSeqRef.current += 1;
+      return;
+    }
+
+    cancelActivePreview();
+    requestSeqRef.current += 1;
+
+    debounceTimerRef.current = window.setTimeout(() => {
+      debounceTimerRef.current = null;
+      executePreviewRequest(activeRequestKey, previewPayloadRef.current);
+    }, PREVIEW_DEBOUNCE_MS);
+
+    return () => {
+      cancelActivePreview();
+      requestSeqRef.current += 1;
+    };
+  }, [previewEnabled, activeRequestKey, cancelActivePreview, executePreviewRequest]);
+
+  const triggerManualPreview = () => {
+    if (!previewEnabled) return;
+    executePreviewRequest(activeRequestKey, previewPayload);
   };
 
   const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -453,7 +573,14 @@ export function TemplateEditorSection({
     }
   };
 
-  const previewRows = previewMutation.data?.rows ?? [];
+  const previewError =
+    previewEnabled && previewState.errorKey === activeRequestKey ? previewState.error : null;
+  const isPreviewFetching = previewEnabled && previewState.fetchingKey === activeRequestKey;
+  const isPreviewCurrent = previewEnabled && previewState.dataKey === activeRequestKey;
+  const isPreviewUpdating =
+    isPreviewFetching || (previewEnabled && previewError === null && !isPreviewCurrent);
+  const previewRows = previewState.rows ?? [];
+  const isPreviewStale = isPreviewUpdating && previewRows.length > 0;
   const previewSiblingCols = validation.referencedColumns.slice(0, 3);
   const visiblePreviewCount = Math.min(previewRows.length, 5);
   const validBannerMessage = validation.valid
@@ -466,11 +593,13 @@ export function TemplateEditorSection({
       }`
     : null;
   const previewStatusMessage =
-    !canPreview || !validation.valid || previewMutation.isError
+    !previewEnabled || previewError !== null
       ? null
-      : previewMutation.isPending
-        ? 'Evaluating row-aligned preview…'
-        : previewMutation.isSuccess
+      : isPreviewUpdating
+        ? isPreviewStale
+          ? 'Updating row-aligned preview…'
+          : 'Evaluating row-aligned preview…'
+        : isPreviewCurrent
           ? previewRows.length === 0
             ? 'No sample rows returned.'
             : `Showing ${visiblePreviewCount} preview ${visiblePreviewCount === 1 ? 'row' : 'rows'}.`
@@ -491,17 +620,22 @@ export function TemplateEditorSection({
           </label>
           <div className="flex items-center gap-1.5">
             <OutlinedButton
+              ref={insertColButtonRef}
               type="button"
               size="sm"
               disabled={!editable}
               aria-expanded={isColMenuVisible}
               aria-controls={isColMenuVisible ? colListboxId : undefined}
               onClick={() => {
+                const nextOpen = !colMenuOpen;
                 setColFilter('');
                 setAutocompleteReplaceStart(null);
                 setColHighlightIdx(0);
-                setColMenuOpen((prev) => !prev);
+                setColMenuOpen(nextOpen);
                 setFilterPickerOpen(false);
+                if (nextOpen) {
+                  textareaRef.current?.focus();
+                }
               }}
               onKeyDown={(e) => {
                 if (isColMenuVisible && e.key === 'Escape' && !e.defaultPrevented) {
@@ -571,6 +705,7 @@ export function TemplateEditorSection({
           {/* Floating Sibling Column Autocomplete */}
           {isColMenuVisible && (
             <div
+              ref={colListboxRef}
               id={colListboxId}
               role="listbox"
               tabIndex={-1}
@@ -641,6 +776,7 @@ export function TemplateEditorSection({
             >
               <div className="mb-2 flex items-center gap-2">
                 <input
+                  ref={filterSearchInputRef}
                   type="text"
                   value={filterQuery}
                   onChange={(e) => setFilterQuery(e.target.value)}
@@ -657,39 +793,57 @@ export function TemplateEditorSection({
                   <X className="h-3.5 w-3.5" aria-hidden="true" />
                 </button>
               </div>
-              <div className="space-y-2.5">
-                {FILTER_CATEGORIES.map((category) => {
-                  const items = filteredLiquidFilters.filter((f) => f.category === category);
-                  if (items.length === 0) return null;
-                  return (
-                    <div key={category}>
-                      <p className="mb-1 px-1 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
-                        {category}
-                      </p>
-                      <div className="space-y-0.5">
-                        {items.map((f) => (
-                          <button
-                            key={f.name}
-                            type="button"
-                            onClick={() => insertLiquidFilter(f)}
-                            className="flex w-full items-start justify-between gap-2 rounded-md px-2 py-1.5 text-left hover:bg-surface-subtle"
-                          >
-                            <div className="min-w-0">
-                              <p className="font-mono text-xs font-medium text-ink">
-                                {f.signature}
-                              </p>
-                              <p className="text-[11px] text-ink-muted">{f.description}</p>
-                            </div>
-                            <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700">
-                              Insert
-                            </span>
-                          </button>
-                        ))}
+              {filteredLiquidFilters.length === 0 ? (
+                <div className="flex flex-col items-center gap-2 py-4 text-center">
+                  <p className="text-xs text-ink-muted">
+                    No filters match &ldquo;{filterQuery.trim()}&rdquo;.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setFilterQuery('');
+                      filterSearchInputRef.current?.focus();
+                    }}
+                    className="rounded-md border border-outline bg-white px-2.5 py-1 text-xs font-medium text-ink transition-colors hover:bg-surface-subtle"
+                  >
+                    Clear search
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-2.5">
+                  {FILTER_CATEGORIES.map((category) => {
+                    const items = filteredLiquidFilters.filter((f) => f.category === category);
+                    if (items.length === 0) return null;
+                    return (
+                      <div key={category}>
+                        <p className="mb-1 px-1 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
+                          {category}
+                        </p>
+                        <div className="space-y-0.5">
+                          {items.map((f) => (
+                            <button
+                              key={f.name}
+                              type="button"
+                              onClick={() => insertLiquidFilter(f)}
+                              className="flex w-full items-start justify-between gap-2 rounded-md px-2 py-1.5 text-left hover:bg-surface-subtle"
+                            >
+                              <div className="min-w-0">
+                                <p className="font-mono text-xs font-medium text-ink">
+                                  {f.signature}
+                                </p>
+                                <p className="text-[11px] text-ink-muted">{f.description}</p>
+                              </div>
+                              <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700">
+                                Insert
+                              </span>
+                            </button>
+                          ))}
+                        </div>
                       </div>
-                    </div>
-                  );
-                })}
-              </div>
+                    );
+                  })}
+                </div>
+              )}
             </div>
           )}
         </div>
@@ -741,7 +895,7 @@ export function TemplateEditorSection({
               validation.valid ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'
             }`}
           >
-            {validation.valid ? 'DAG validated' : 'Invalid DAG'}
+            {validation.valid ? 'Dependencies valid' : 'Invalid dependencies'}
           </span>
         </div>
 
@@ -759,7 +913,7 @@ export function TemplateEditorSection({
                   </span>
                   <span className="font-mono font-medium text-ink">{chip.column}</span>
                   <span className="rounded bg-surface-subtle px-1 py-0.5 font-mono text-[10px] text-ink-muted">
-                    {chip.action}
+                    {formatColumnActionLabel(chip.action)}
                   </span>
                 </span>
                 <ArrowRight className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
@@ -768,7 +922,7 @@ export function TemplateEditorSection({
             <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-300 bg-emerald-50 px-2 py-1 text-xs font-medium text-emerald-800">
               <span className="font-mono">{columnRule.column}</span>
               <span className="rounded bg-emerald-100 px-1 py-0.5 font-mono text-[10px] text-emerald-700">
-                template
+                {formatColumnActionLabel('template')}
               </span>
             </span>
           </div>
@@ -828,21 +982,29 @@ export function TemplateEditorSection({
             <Eye className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
             Live Row-Aligned Preview
           </h3>
-          {canPreview && (
-            <OutlinedButton
-              type="button"
-              size="sm"
-              disabled={!validation.valid}
-              pending={previewMutation.isPending}
-              onClick={triggerManualPreview}
-            >
-              <RefreshCw
-                className={`h-3 w-3 ${previewMutation.isPending ? 'animate-spin' : ''}`}
-                aria-hidden="true"
-              />
-              Refresh
-            </OutlinedButton>
-          )}
+          <div className="flex items-center gap-2">
+            {isPreviewStale && (
+              <span className="inline-flex items-center gap-1 text-[11px] font-medium text-ink-muted">
+                <RefreshCw className="h-3 w-3 animate-spin" aria-hidden="true" />
+                Updating preview…
+              </span>
+            )}
+            {canPreview && (
+              <OutlinedButton
+                type="button"
+                size="sm"
+                disabled={!validation.valid}
+                pending={isPreviewFetching}
+                onClick={triggerManualPreview}
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${isPreviewFetching ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                Refresh
+              </OutlinedButton>
+            )}
+          </div>
         </div>
 
         <LiveStatusRegion
@@ -862,12 +1024,12 @@ export function TemplateEditorSection({
           <p className="rounded-lg border border-outline bg-surface-subtle/40 px-3 py-2.5 text-xs text-ink-muted">
             Fix template validation errors above to generate a live row-aligned preview.
           </p>
-        ) : previewMutation.isError ? (
+        ) : previewError !== null ? (
           <div
             role="alert"
             className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700"
           >
-            Preview unavailable: {previewMutation.error.message}
+            Preview unavailable: {previewError}
           </div>
         ) : (
           <ScrollableRegion
@@ -875,7 +1037,10 @@ export function TemplateEditorSection({
             ariaLabel="Live row-aligned template preview"
             className="rounded-lg border border-outline"
           >
-            <table className="w-full border-collapse text-left text-xs">
+            <table
+              aria-busy={isPreviewUpdating ? true : undefined}
+              className="w-full border-collapse text-left text-xs"
+            >
               <thead>
                 <tr className="border-b border-outline bg-surface-subtle/70 text-[11px] font-semibold text-ink-muted">
                   <th scope="col" className="px-2.5 py-2 font-mono">
@@ -891,8 +1056,12 @@ export function TemplateEditorSection({
                   </th>
                 </tr>
               </thead>
-              <tbody className="divide-y divide-outline bg-white">
-                {previewMutation.isPending && previewRows.length === 0 ? (
+              <tbody
+                className={`divide-y divide-outline bg-white transition-opacity ${
+                  isPreviewStale ? 'opacity-60' : ''
+                }`}
+              >
+                {isPreviewUpdating && previewRows.length === 0 ? (
                   <tr>
                     <td
                       colSpan={previewSiblingCols.length + 2}
@@ -912,18 +1081,25 @@ export function TemplateEditorSection({
                   </tr>
                 ) : (
                   previewRows.slice(0, 5).map((row) => {
-                    const outCell = row.cells[columnRule.column];
-                    const outVal = outCell?.output ?? null;
+                    const hasOutCell = Object.hasOwn(row.cells, columnRule.column);
+                    const outVal = hasOutCell
+                      ? (row.cells[columnRule.column]?.output ?? null)
+                      : null;
                     return (
                       <tr key={row.row_index} className="hover:bg-surface-subtle/30">
                         <td className="px-2.5 py-2 font-mono text-[11px] text-ink-muted">
                           {row.row_index + 1}
                         </td>
                         {previewSiblingCols.map((colName) => {
-                          const sibVal = row.cells[colName]?.output ?? null;
+                          const hasSibCell = Object.hasOwn(row.cells, colName);
+                          const sibVal = hasSibCell ? (row.cells[colName]?.output ?? null) : null;
                           return (
                             <td key={colName} className="px-2.5 py-2 font-mono text-ink-muted">
-                              {sibVal === null ? (
+                              {!hasSibCell ? (
+                                <span className="rounded bg-surface-subtle/60 px-1.5 py-0.5 text-[10px] text-ink-muted">
+                                  Pending…
+                                </span>
+                              ) : sibVal === null ? (
                                 <span className="rounded bg-surface-subtle px-1 py-0.5 text-[10px] italic">
                                   NULL
                                 </span>
@@ -934,7 +1110,11 @@ export function TemplateEditorSection({
                           );
                         })}
                         <td className="px-2.5 py-2 font-mono font-medium text-emerald-700">
-                          {outVal === null ? (
+                          {!hasOutCell ? (
+                            <span className="rounded bg-surface-subtle/60 px-1.5 py-0.5 text-[10px] font-normal text-ink-muted">
+                              Pending…
+                            </span>
+                          ) : outVal === null ? (
                             <span className="rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] italic text-ink-muted">
                               NULL
                             </span>
@@ -955,8 +1135,8 @@ export function TemplateEditorSection({
         <div className="flex items-start gap-2 rounded-md border border-outline bg-surface-subtle/50 px-3 py-2 text-[11px] text-ink-muted">
           <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-muted" aria-hidden="true" />
           <span>
-            Preview uses ephemeral keys and evaluates referenced siblings first in DAG order. Source
-            PHI/PII is never written.
+            Preview uses ephemeral keys and evaluates referenced siblings first in dependency order.
+            Source PHI/PII is never written.
           </span>
         </div>
       </section>

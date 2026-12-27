@@ -3,6 +3,7 @@ import type {
   PolicyColumnRule,
   PolicyDefinition,
   PolicyExport,
+  TransformParams,
   TransformPresetRecord,
 } from '../api/types';
 import { validateTransformParams } from '../mocks/data';
@@ -1684,5 +1685,91 @@ describe('policyJson and policyDiff with transform_params', () => {
       preserve_nulls: true,
       on_null_reference: 'empty',
     });
+  });
+
+  it('deep-clones params in stripConsistentWithFromParams without mutating the input or nested arrays', () => {
+    const input: TransformParams = {
+      consistent_with: 'account_id',
+      partition_by: ['department', 'region'],
+      path_rules: [
+        {
+          path: '$.patient.dob',
+          action: 'date_shift',
+          transform_params: {
+            max_days: 30,
+            consistent_with: 'member_id',
+          },
+        },
+        {
+          path: '$.patient.only_binding',
+          action: 'date_shift',
+          transform_params: {
+            consistent_with: 'member_id',
+          },
+        },
+      ],
+      regex_rules: [
+        {
+          pattern: '^ID-([0-9]+)$',
+          groups: [
+            {
+              action: 'date_shift',
+              transform_params: {
+                max_days: 14,
+                consistent_with: 'encounter_id',
+              },
+            },
+          ],
+        },
+      ],
+    };
+    const snapshot = structuredClone(input);
+
+    const stripped = stripConsistentWithFromParams(input);
+
+    expect(stripped).toEqual({
+      path_rules: [
+        {
+          path: '$.patient.dob',
+          action: 'date_shift',
+          transform_params: {
+            max_days: 30,
+          },
+        },
+        {
+          path: '$.patient.only_binding',
+          action: 'date_shift',
+        },
+      ],
+      regex_rules: [
+        {
+          pattern: '^ID-([0-9]+)$',
+          groups: [
+            {
+              action: 'date_shift',
+              transform_params: {
+                max_days: 14,
+              },
+            },
+          ],
+        },
+      ],
+    });
+    expect(input).toEqual(snapshot);
+    expect(stripped).not.toBe(input);
+    expect(stripped?.path_rules).not.toBe(input.path_rules);
+    expect(stripped?.path_rules?.[0]).not.toBe(input.path_rules?.[0]);
+    expect(stripped?.regex_rules).not.toBe(input.regex_rules);
+    expect(stripped?.regex_rules?.[0]?.groups).not.toBe(input.regex_rules?.[0]?.groups);
+
+    // Mutating the returned nested arrays/objects must not affect the original input.
+    stripped?.path_rules?.push({
+      path: '$.extra',
+      action: 'redact',
+    });
+    if (stripped?.regex_rules?.[0]?.groups[0]?.transform_params) {
+      stripped.regex_rules[0].groups[0].transform_params.max_days = 999;
+    }
+    expect(input).toEqual(snapshot);
   });
 });

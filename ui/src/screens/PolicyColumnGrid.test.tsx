@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from 'vitest';
 import type { ColumnFkInheritanceDto, PolicyColumnRule, PolicyEnvironment } from '../api/types';
 import { filterColumnRows, type ColumnRowView } from '../lib/policyColumnRows';
 import {
+  computePolicyColumnRowHeight,
   PolicyColumnFilterBar,
   PolicyColumnGrid,
   type PolicyColumnGridRow,
@@ -933,5 +934,244 @@ describe('PolicyColumnGrid FK Override and Revert focus handoff and live status'
     expect(statusRegion).toHaveTextContent(
       'Reverted dbo.Encounters.patient_id to inherited FK rule.',
     );
+  });
+});
+
+describe('PolicyColumnGrid FK row heights and formatted inherited action labels', () => {
+  const makeFk = (
+    status: ColumnFkInheritanceDto['status'],
+    inheritedAction: ColumnFkInheritanceDto['inherited_action'] = 'character_scramble',
+  ): ColumnFkInheritanceDto => ({
+    constraint_name: 'fk_orders_customer',
+    is_virtual: false,
+    source_schema: 'dbo',
+    source_table: 'Customers',
+    source_table_ref: 'dbo.Customers',
+    source_column: 'customer_id',
+    inherited_action: inheritedAction,
+    inherited_key_name: 'customer-token-key',
+    status,
+  });
+
+  it('computes expanded deterministic row heights for FK and lower-env combinations across single-table (56) and all-columns (58) grids', () => {
+    const publicRule: PolicyColumnRule = {
+      column: 'customer_id',
+      action: 'keep',
+      classification: 'public',
+    };
+    const phiSafeRule: PolicyColumnRule = {
+      column: 'customer_id',
+      action: 'tokenize',
+      classification: 'phi.direct',
+    };
+    const phiForbiddenRule: PolicyColumnRule = {
+      column: 'customer_id',
+      action: 'categorical',
+      classification: 'phi.direct',
+    };
+
+    for (const baseHeight of [56, 58]) {
+      // Denied column or non-FK without lower-env guardrail uses base estimateRowHeight.
+      expect(
+        computePolicyColumnRowHeight(baseHeight, 'prod-analytics', undefined, makeFk('inherited')),
+      ).toBe(baseHeight);
+      expect(
+        computePolicyColumnRowHeight(baseHeight, 'prod-analytics', publicRule, undefined),
+      ).toBe(baseHeight);
+
+      // Non-FK lower-env rows preserve existing 68px (allowed) and 84px (forbidden) heights.
+      expect(computePolicyColumnRowHeight(baseHeight, 'lower-env', phiSafeRule, undefined)).toBe(
+        68,
+      );
+      expect(
+        computePolicyColumnRowHeight(baseHeight, 'lower-env', phiForbiddenRule, undefined),
+      ).toBe(84);
+
+      // FK states allocate extra height in prod-analytics (no lower-env guardrail).
+      for (const status of ['inherited', 'overridden', 'conflict'] as const) {
+        expect(
+          computePolicyColumnRowHeight(baseHeight, 'prod-analytics', publicRule, makeFk(status)),
+        ).toBe(72);
+        // FK + lower-env allowed guardrail combines both height needs.
+        expect(
+          computePolicyColumnRowHeight(baseHeight, 'lower-env', phiSafeRule, makeFk(status)),
+        ).toBe(80);
+      }
+
+      // FK + lower-env forbidden action allocates combined expanded height (96px).
+      expect(
+        computePolicyColumnRowHeight(
+          baseHeight,
+          'lower-env',
+          phiForbiddenRule,
+          makeFk('overridden'),
+        ),
+      ).toBe(96);
+      expect(
+        computePolicyColumnRowHeight(baseHeight, 'lower-env', phiForbiddenRule, makeFk('conflict')),
+      ).toBe(96);
+      // Inherited FK checks effective inherited_action for lower-env forbidden guardrail.
+      expect(
+        computePolicyColumnRowHeight(
+          baseHeight,
+          'lower-env',
+          phiSafeRule,
+          makeFk('inherited', 'keep'),
+        ),
+      ).toBe(96);
+    }
+  });
+
+  it('formats inherited_action with human-readable labels without font-mono and updates row heights on Override/Revert', async () => {
+    const user = userEvent.setup();
+
+    function FormattedFkGridHarness({
+      environment = 'prod-analytics',
+      estimateRowHeight = 56,
+      inheritedAction = 'character_scramble',
+    }: {
+      environment?: PolicyEnvironment;
+      estimateRowHeight?: number;
+      inheritedAction?: ColumnFkInheritanceDto['inherited_action'];
+    }) {
+      const [status, setStatus] = useState<ColumnFkInheritanceDto['status']>('inherited');
+      const [rule, setRule] = useState<PolicyColumnRule>({
+        column: 'customer_id',
+        action: 'keep',
+        classification: 'phi.direct',
+        fk_override: false,
+      });
+
+      const fkMap = new Map<string, ColumnFkInheritanceDto>([
+        ['dbo.Orders\0customer_id', makeFk(status, inheritedAction)],
+      ]);
+
+      return (
+        <div>
+          <h2 id="fk-format-heading">Orders Columns</h2>
+          <PolicyColumnGrid
+            scrollContainerTestId="fk-format-grid"
+            scrollContainerAriaLabel="Orders columns"
+            scrollContainerClassName="h-[240px]"
+            tableAriaLabelledBy="fk-format-heading"
+            rowCount={1}
+            estimateRowHeight={estimateRowHeight}
+            initialRect={{ width: 960, height: 240 }}
+            rowHeightDataKey={{ rule, fkMap }}
+            getRowRule={(index) => (index === 0 ? rule : undefined)}
+            getRowFkInheritance={(index) =>
+              index === 0 ? fkMap.get('dbo.Orders\0customer_id') : undefined
+            }
+            getRow={(index): PolicyColumnGridRow | undefined =>
+              index === 0
+                ? {
+                    rowKey: 'dbo.Orders.customer_id',
+                    tableKey: 'dbo.Orders',
+                    name: 'customer_id',
+                    ariaLabelName: 'dbo.Orders.customer_id',
+                    catalogLabel: 'phi.direct',
+                    rule,
+                    tableIncluded: true,
+                    selected: false,
+                    isPreviewing: false,
+                    isConfiguring: false,
+                    fkInheritance: fkMap.get('dbo.Orders\0customer_id'),
+                  }
+                : undefined
+            }
+            allVisibleSelected={false}
+            someVisibleSelected={false}
+            onToggleSelectAllVisible={() => {}}
+            editable
+            environment={environment}
+            canPreview={false}
+            presetsById={new Map()}
+            onToggleSelectRow={() => {}}
+            onSetColumn={() => {}}
+            onPatchColumn={(_tKey, _col, patch) => setRule((prev) => ({ ...prev, ...patch }))}
+            onOverrideFkInheritance={(_tKey, _col, inheritance) => {
+              setRule((prev) => ({
+                ...prev,
+                fk_override: true,
+                action: inheritance.inherited_action,
+              }));
+              setStatus('overridden');
+            }}
+            onRevertFkInheritance={() => {
+              setRule((prev) => ({ ...prev, fk_override: false, action: 'keep' }));
+              setStatus('inherited');
+            }}
+          />
+        </div>
+      );
+    }
+
+    const { rerender } = render(
+      <FormattedFkGridHarness
+        environment="prod-analytics"
+        estimateRowHeight={56}
+        inheritedAction="character_scramble"
+      />,
+    );
+
+    const grid = screen.getByTestId('fk-format-grid');
+    const row0 = grid.querySelector('[data-index="0"]') as HTMLElement;
+    expect(row0.style.height).toBe('72px');
+
+    // Inherited action pill displays formatted label without font-mono and formatted tooltip.
+    const pillLabel = screen.getByText('Character Scramble');
+    expect(pillLabel).toBeInTheDocument();
+    expect(screen.queryByText('character_scramble')).toBeNull();
+    const pillContainer = pillLabel.parentElement as HTMLElement;
+    expect(pillContainer.className).not.toContain('font-mono');
+    expect(pillContainer).toHaveAttribute(
+      'title',
+      'Character Scramble — synced with dbo.Customers.customer_id',
+    );
+
+    // Inherited badge tooltip also uses formatted label.
+    const inheritedBadge = screen.getByTestId('fk-inherited-badge-dbo.Orders-customer_id');
+    expect(inheritedBadge).toHaveAttribute(
+      'title',
+      'Inherits Character Scramble from dbo.Customers.customer_id via FK fk_orders_customer',
+    );
+
+    // Clicking Override switches to overridden badge with formatted tooltip and keeps expanded height.
+    await user.click(
+      screen.getByRole('button', {
+        name: 'Override inherited FK rule for dbo.Orders.customer_id',
+      }),
+    );
+    const overriddenBadge = screen.getByTestId('fk-overridden-badge-dbo.Orders-customer_id');
+    expect(overriddenBadge).toHaveAttribute(
+      'title',
+      'Custom override — breaks inheritance from dbo.Customers.customer_id (Character Scramble)',
+    );
+    expect((grid.querySelector('[data-index="0"]') as HTMLElement).style.height).toBe('72px');
+
+    // Switch to lower-env and select a forbidden action -> row expands to 96px.
+    rerender(
+      <FormattedFkGridHarness
+        environment="lower-env"
+        estimateRowHeight={58}
+        inheritedAction="tokenize"
+      />,
+    );
+    expect((grid.querySelector('[data-index="0"]') as HTMLElement).style.height).toBe('80px');
+
+    const actionSelect = screen.getByLabelText<HTMLSelectElement>(
+      'Action for dbo.Orders.customer_id',
+    );
+    fireEvent.change(actionSelect, { target: { value: 'categorical' } });
+    expect((grid.querySelector('[data-index="0"]') as HTMLElement).style.height).toBe('96px');
+
+    // Reverting restores inherited pill with formatted "Tokenize" label and 80px lower-env FK height.
+    await user.click(
+      screen.getByRole('button', {
+        name: 'Revert dbo.Orders.customer_id to inherited FK rule',
+      }),
+    );
+    expect(screen.getByText('Tokenize')).toBeInTheDocument();
+    expect((grid.querySelector('[data-index="0"]') as HTMLElement).style.height).toBe('80px');
   });
 });

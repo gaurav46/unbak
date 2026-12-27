@@ -1456,6 +1456,7 @@ pub fn chunk_range_overlapping_page(
 
 /// Return all compressed chunk indices overlapping the 8 KiB page at
 /// `[page_mtf_offset .. page_mtf_offset + PAGE_SIZE)`.
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn chunks_overlapping_page(container: &BakContainer, page_mtf_offset: u64) -> Vec<usize> {
     chunk_range_overlapping_page(container, page_mtf_offset).map_or_default(Iterator::collect)
@@ -1810,6 +1811,7 @@ pub(crate) fn plan_selected_chunk_runs(
 
 /// Compute contiguous chunk runs and exact `ByteBudget` requirements for strictly increasing
 /// (already sorted and deduplicated) `sorted_unique_chunks` without cloning or re-sorting.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn plan_selected_sorted_chunks(
     container: &BakContainer,
     sorted_unique_chunks: &[usize],
@@ -1833,6 +1835,7 @@ pub(crate) fn plan_selected_sorted_chunks(
 
 /// Compute the deduplicated contiguous chunk runs and exact `ByteBudget` requirements for
 /// `chunk_indices` without performing any I/O.
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn plan_selected_chunks(
     container: &BakContainer,
     chunk_indices: &[usize],
@@ -2061,6 +2064,7 @@ pub fn bench_plan_and_decompress_windows<R: BakReadAt + ?Sized>(
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn merge_contiguous_chunk_runs(sorted_unique: &[usize]) -> BakResult<Vec<(usize, usize)>> {
     let Some((&first, rest)) = sorted_unique.split_first() else {
         return Ok(Vec::new());

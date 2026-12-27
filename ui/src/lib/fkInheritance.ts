@@ -25,8 +25,54 @@ export interface FkPropagationSummaryStats {
   virtualFkCount: number;
 }
 
+export interface OrphanedVirtualForeignKey {
+  edge: PolicyVirtualForeignKey;
+  index: number;
+  missingTables: string[];
+}
+
 export function fkColumnKey(tableRef: string, columnName: string): string {
   return `${tableRef}\0${columnName}`;
+}
+
+/**
+ * Returns the deduplicated list of `schema.table` references referenced by `vfk`
+ * that are not present in `includedTableRefs`.
+ */
+export function getOrphanedVirtualFkMissingTables(
+  vfk: PolicyVirtualForeignKey,
+  includedTableRefs: ReadonlyMap<string, unknown> | ReadonlySet<string>,
+): string[] {
+  const missing: string[] = [];
+  const childRef = `${vfk.child_schema}.${vfk.child_table}`;
+  if (!includedTableRefs.has(childRef)) {
+    missing.push(childRef);
+  }
+  const parentRef = `${vfk.parent_schema}.${vfk.parent_table}`;
+  if (parentRef !== childRef && !includedTableRefs.has(parentRef)) {
+    missing.push(parentRef);
+  }
+  return missing;
+}
+
+/**
+ * Returns all virtual foreign keys that reference at least one table not currently
+ * included in `includedTableRefs`.
+ */
+export function findOrphanedVirtualForeignKeys(
+  vfks: readonly PolicyVirtualForeignKey[],
+  includedTableRefs: ReadonlyMap<string, unknown> | ReadonlySet<string>,
+): OrphanedVirtualForeignKey[] {
+  const orphaned: OrphanedVirtualForeignKey[] = [];
+  for (let index = 0; index < vfks.length; index += 1) {
+    const edge = vfks[index];
+    if (!edge) continue;
+    const missingTables = getOrphanedVirtualFkMissingTables(edge, includedTableRefs);
+    if (missingTables.length > 0) {
+      orphaned.push({ edge, index, missingTables });
+    }
+  }
+  return orphaned;
 }
 
 /**

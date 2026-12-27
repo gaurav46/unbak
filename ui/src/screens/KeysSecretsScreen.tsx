@@ -17,8 +17,8 @@ import { errorMessage } from '../api/client';
 import { useDeleteKey, useKeyMetadata, useKeys, useRotateKey } from '../api/hooks';
 import type { SecretRef, SecretUsageRef } from '../api/types';
 import { AsyncSection } from '../components/AsyncSection';
-import { CreateSecretDialog, type SecretPurposeValue } from '../components/CreateSecretDialog';
-import { EditSecretDialog, formatUsageChipLabel } from '../components/EditSecretDialog';
+import { CreateSecretDialog } from '../components/CreateSecretDialog';
+import { EditSecretDialog } from '../components/EditSecretDialog';
 import { EmptyState } from '../components/EmptyState';
 import {
   ActionButton,
@@ -48,22 +48,21 @@ import {
   type KeysTab,
   type KeysUnusedParam,
 } from '../lib/router';
+import {
+  CREATABLE_SECRET_PURPOSES,
+  formatSecretPurposeLabel,
+  formatUsageChipLabel,
+  getSecretPurposeBadgeClass,
+  type SecretPurposeValue,
+} from '../lib/secretMetadata';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 
 const KEYS_FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
 
-const KNOWN_SECRET_PURPOSES: readonly SecretPurposeValue[] = [
-  'tokenization',
-  'date_shift',
-  'fake_seed',
-  'connection_credential',
-  'backup_cert',
-  'webhook_signing',
-  'smtp_credential',
-  'tls_client_cert',
-  'ssh_tunnel_credential',
-];
+const KNOWN_SECRET_PURPOSES: readonly SecretPurposeValue[] = CREATABLE_SECRET_PURPOSES.map(
+  (purpose) => purpose.value,
+);
 
 function usageTargetRoute(usage: SecretUsageRef): { route: AppRoute; screenLabel: string } | null {
   switch (usage.resource_kind) {
@@ -167,25 +166,6 @@ export interface KeysSecretsScreenProps {
 
 function truncateSecretId(id: string): string {
   return id.length > 13 ? `${id.slice(0, 8)}…${id.slice(-4)}` : id;
-}
-
-function purposeBadgeClass(purpose: string): string {
-  switch (purpose) {
-    case 'tokenization':
-      return 'bg-indigo-50 text-indigo-800 border-indigo-200';
-    case 'connection_credential':
-      return 'bg-emerald-50 text-emerald-800 border-emerald-200';
-    case 'ssh_tunnel_credential':
-      return 'bg-amber-50 text-amber-800 border-amber-200';
-    case 'webhook_signing':
-    case 'smtp_credential':
-      return 'bg-violet-50 text-violet-800 border-violet-200';
-    case 'date_shift':
-    case 'fake_seed':
-      return 'bg-sky-50 text-sky-800 border-sky-200';
-    default:
-      return 'bg-slate-100 text-slate-700 border-slate-200';
-  }
 }
 
 export function KeysSecretsScreen({
@@ -504,7 +484,7 @@ export function KeysSecretsScreen({
       seen.add(purposeFilter);
       extras.push(purposeFilter);
     }
-    extras.sort((a, b) => a.localeCompare(b));
+    extras.sort((a, b) => formatSecretPurposeLabel(a).localeCompare(formatSecretPurposeLabel(b)));
     return [...KNOWN_SECRET_PURPOSES, ...extras];
   }, [secrets, purposeFilter]);
 
@@ -521,7 +501,9 @@ export function KeysSecretsScreen({
           const matches =
             secret.name.toLowerCase().includes(normalizedSearch) ||
             secret.id.toLowerCase().includes(normalizedSearch) ||
-            secret.kek_id.toLowerCase().includes(normalizedSearch);
+            secret.kek_id.toLowerCase().includes(normalizedSearch) ||
+            secret.purpose.toLowerCase().includes(normalizedSearch) ||
+            formatSecretPurposeLabel(secret.purpose).toLowerCase().includes(normalizedSearch);
           if (!matches) return false;
         }
         return true;
@@ -730,7 +712,7 @@ export function KeysSecretsScreen({
                     <option value="all">All purposes</option>
                     {purposeOptions.map((purpose) => (
                       <option key={purpose} value={purpose}>
-                        {purpose}
+                        {formatSecretPurposeLabel(purpose)}
                       </option>
                     ))}
                   </Select>
@@ -922,9 +904,9 @@ export function KeysSecretsScreen({
                             </td>
                             <td className="px-3 py-3 whitespace-nowrap">
                               <span
-                                className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium ${purposeBadgeClass(secret.purpose)}`}
+                                className={`inline-flex rounded-full border px-2 py-0.5 text-[11px] font-medium ${getSecretPurposeBadgeClass(secret.purpose)}`}
                               >
-                                {secret.purpose}
+                                {formatSecretPurposeLabel(secret.purpose)}
                               </span>
                             </td>
                             <td className="px-3 py-3 font-mono text-slate-700 whitespace-nowrap">
@@ -1014,7 +996,7 @@ export function KeysSecretsScreen({
               setCreatedSecretBanner({ id: created.id, name: created.name });
               setStatusTone('success');
               setStatusMessage(
-                `Created "${created.name}" (${created.purpose}, v${created.version}) · Secret ID: ${created.id}`,
+                `Created "${created.name}" (${formatSecretPurposeLabel(created.purpose)}, v${created.version}) · Secret ID: ${created.id}`,
               );
             }}
           />
@@ -1054,7 +1036,7 @@ export function KeysSecretsScreen({
                   </h3>
                   <p className="mt-0.5 text-xs text-slate-500">
                     {rotatingSecret
-                      ? `Current version v${rotatingSecret.version} · Purpose: ${rotatingSecret.purpose}`
+                      ? `Current version v${rotatingSecret.version} · Purpose: ${formatSecretPurposeLabel(rotatingSecret.purpose)}`
                       : 'Secret no longer available'}
                   </p>
                 </div>
@@ -1294,7 +1276,7 @@ export function KeysSecretsScreen({
                   </h3>
                   <p className="mt-0.5 text-xs text-slate-500">
                     {deletingSecret
-                      ? `Current version v${deletingSecret.version} · Purpose: ${deletingSecret.purpose}`
+                      ? `Current version v${deletingSecret.version} · Purpose: ${formatSecretPurposeLabel(deletingSecret.purpose)}`
                       : 'Secret no longer available'}
                   </p>
                 </div>

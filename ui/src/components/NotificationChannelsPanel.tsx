@@ -63,7 +63,8 @@ import type {
   WebhookPayloadProperty,
 } from '../api/types';
 import { AsyncSection } from './AsyncSection';
-import { CreateSecretDialog, type SecretPurposeValue } from './CreateSecretDialog';
+import { CreateSecretDialog } from './CreateSecretDialog';
+import { formatSecretPurposeLabel, type SecretPurposeValue } from '../lib/secretMetadata';
 import { EmptyState } from './EmptyState';
 import {
   ActionButton,
@@ -90,7 +91,8 @@ import { Tabs, type TabItem } from './Tabs';
 import { useSession } from '../context/SessionContext';
 import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
 import { formatTimestamp } from '../lib/format';
-import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { useFilteredResultAnnouncement } from '../lib/useFilteredResultAnnouncement';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 import { usePendingSet } from '../lib/usePendingSet';
 
@@ -895,6 +897,9 @@ export function NotificationChannelsPanel({
 
   // Workspace SMTP Relay modal state
   const [smtpDialogOpen, setSmtpDialogOpen] = useState(false);
+  const smtpMutationPendingRef = useRef(false);
+  const isSmtpMutationPending =
+    updateSmtpSettings.isPending || clearSmtpSettings.isPending || testSmtpSettings.isPending;
   const [smtpHost, setSmtpHost] = useState('');
   const [smtpPort, setSmtpPort] = useState('587');
   const [smtpTlsMode, setSmtpTlsMode] = useState<SmtpTlsMode>('starttls');
@@ -967,6 +972,13 @@ export function NotificationChannelsPanel({
     isVisible: unresolvedPipelineIds.length > 0,
     returnFocusRef: pipelinesFieldsetRef,
   });
+  const {
+    armRemovalFocus: armUnresolvedPipelineChipFocus,
+    getItemRef: getUnresolvedPipelineChipRef,
+  } = useListRemovalFocus({
+    itemCount: unresolvedPipelineIds.length,
+    fallbackRef: pipelinesFieldsetRef,
+  });
   const removeUnresolvedPipelines = useCallback(() => {
     if (unresolvedPipelineIds.length === 0) {
       return;
@@ -995,6 +1007,29 @@ export function NotificationChannelsPanel({
     () => channels.find((ch) => ch.id === effectiveDeliveryChannelFilter)?.name ?? null,
     [channels, effectiveDeliveryChannelFilter],
   );
+
+  const { notifyFilterChange: notifyDeliveryFilterChange } = useFilteredResultAnnouncement({
+    filteredCount: deliveries.length,
+    isLoading: deliveriesQuery.isLoading || deliveriesQuery.isFetching,
+    isError: deliveriesQuery.isError,
+    formatMessage: ({ filteredCount }) => {
+      if (filteredCount === 0) {
+        if (effectiveDeliveryChannelFilter) {
+          return filteredChannelName
+            ? `No deliveries match the "${filteredChannelName}" channel filter.`
+            : 'No deliveries match this channel filter.';
+        }
+        return 'No outbound deliveries recorded yet.';
+      }
+      const noun = filteredCount === 1 ? 'delivery' : 'deliveries';
+      if (effectiveDeliveryChannelFilter) {
+        return filteredChannelName
+          ? `Showing ${filteredCount} ${noun} for ${filteredChannelName}.`
+          : `Showing ${filteredCount} ${noun} for the selected channel.`;
+      }
+      return `Showing ${filteredCount} ${noun} across all channels.`;
+    },
+  });
 
   const activeEmailChannelCount = useMemo(
     () => channels.filter((ch) => ch.kind === 'email' && ch.enabled).length,
@@ -1145,10 +1180,21 @@ export function NotificationChannelsPanel({
     };
   };
 
+  const handleCloseSmtpDialog = useCallback(() => {
+    if (isSmtpMutationPending || smtpMutationPendingRef.current) {
+      return;
+    }
+    setSmtpDialogOpen(false);
+  }, [isSmtpMutationPending]);
+
   const handleTestDraftSmtp = async () => {
+    if (isSmtpMutationPending || smtpMutationPendingRef.current) {
+      return;
+    }
     setSmtpDialogFeedback(null);
     const validated = validateSmtpDraft({ includeTestRecipient: true });
     if (!validated) return;
+    smtpMutationPendingRef.current = true;
     try {
       const res = await testSmtpSettings.mutateAsync({
         ...validated.payload,
@@ -1157,14 +1203,20 @@ export function NotificationChannelsPanel({
       setSmtpDialogFeedback(formatSmtpTestFeedback(res, validated.trimmedRecipient || undefined));
     } catch (err) {
       setSmtpDialogFeedback({ kind: 'err', text: errorMessage(err) });
+    } finally {
+      smtpMutationPendingRef.current = false;
     }
   };
 
   const handleSaveSmtpSettings = async (ev: SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault();
+    if (isSmtpMutationPending || smtpMutationPendingRef.current) {
+      return;
+    }
     setSmtpDialogFeedback(null);
     const validated = validateSmtpDraft();
     if (!validated) return;
+    smtpMutationPendingRef.current = true;
     try {
       const saved = await updateSmtpSettings.mutateAsync(validated.payload);
       armInlineSmtpBannerFocusRestore();
@@ -1175,11 +1227,17 @@ export function NotificationChannelsPanel({
       });
     } catch (err) {
       setSmtpDialogFeedback({ kind: 'err', text: errorMessage(err) });
+    } finally {
+      smtpMutationPendingRef.current = false;
     }
   };
 
   const handleClearSmtpSettings = async () => {
+    if (isSmtpMutationPending || smtpMutationPendingRef.current) {
+      return;
+    }
     setSmtpDialogFeedback(null);
+    smtpMutationPendingRef.current = true;
     try {
       await clearSmtpSettings.mutateAsync();
       setSmtpDialogOpen(false);
@@ -1189,6 +1247,8 @@ export function NotificationChannelsPanel({
       });
     } catch (err) {
       setSmtpDialogFeedback({ kind: 'err', text: errorMessage(err) });
+    } finally {
+      smtpMutationPendingRef.current = false;
     }
   };
 
@@ -2750,7 +2810,7 @@ export function NotificationChannelsPanel({
                               {!hasSelectedSecretInList && (
                                 <option value={trimmedSecretId}>
                                   {legacySelectedSecret
-                                    ? `${legacySelectedSecret.name} (${legacySelectedSecret.purpose})`
+                                    ? `${legacySelectedSecret.name} (${formatSecretPurposeLabel(legacySelectedSecret.purpose)})`
                                     : trimmedSecretId}
                                 </option>
                               )}
@@ -3030,7 +3090,7 @@ export function NotificationChannelsPanel({
                                                 {!rowSecretInList && (
                                                   <option value={trimmedRowSecret}>
                                                     {legacyRowSecret
-                                                      ? `${legacyRowSecret.name} (${legacyRowSecret.purpose})`
+                                                      ? `${legacyRowSecret.name} (${formatSecretPurposeLabel(legacyRowSecret.purpose)})`
                                                       : trimmedRowSecret}
                                                   </option>
                                                 )}
@@ -3254,17 +3314,22 @@ export function NotificationChannelsPanel({
                             <OutlinedButton
                               ref={webhookRowFocusHandoff.register('prop:add')}
                               id="notif-add-payload-property"
+                              aria-describedby={
+                                fieldErrors.payloadProperties
+                                  ? 'notif-payload-properties-error'
+                                  : undefined
+                              }
                               onClick={() => addPayloadPropertyRow()}
                               disabled={payloadProperties.length >= MAX_PAYLOAD_PROPERTIES}
                             >
                               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                               Add property
                             </OutlinedButton>
-                            {fieldErrors.payloadProperties && (
-                              <p role="alert" className="text-[11px] font-medium text-rose-700">
-                                {fieldErrors.payloadProperties}
-                              </p>
-                            )}
+                            <FieldError
+                              id="notif-payload-properties-error"
+                              error={fieldErrors.payloadProperties}
+                              className="mt-0 text-[11px]"
+                            />
 
                             {/* Available event variables */}
                             <div className="space-y-2 pt-1">
@@ -3653,7 +3718,7 @@ export function NotificationChannelsPanel({
                         </p>
                       )}
                       <div className="flex flex-wrap gap-1.5">
-                        {unresolvedPipelineIds.map((pid) => {
+                        {unresolvedPipelineIds.map((pid, index) => {
                           const shortId = pid.slice(0, 8);
                           return (
                             <span
@@ -3669,12 +3734,11 @@ export function NotificationChannelsPanel({
                                 <span className="font-mono">{shortId}</span>)
                               </span>
                               <button
+                                ref={getUnresolvedPipelineChipRef(index)}
                                 type="button"
                                 aria-label={`Remove ${canReadCatalog ? 'deleted' : 'scoped'} pipeline ${shortId}`}
                                 onClick={() => {
-                                  if (unresolvedPipelineIds.length === 1) {
-                                    armUnresolvedPipelinesFocusRestore();
-                                  }
+                                  armUnresolvedPipelineChipFocus(index);
                                   togglePipelineId(pid);
                                 }}
                                 className={`rounded p-0.5 focus-ring-visible ${
@@ -3809,7 +3873,10 @@ export function NotificationChannelsPanel({
               ref={deliveryChannelFilterRef}
               aria-label="Filter deliveries by channel"
               value={effectiveDeliveryChannelFilter}
-              onChange={(ev) => setDeliveryChannelFilter(ev.target.value)}
+              onChange={(ev) => {
+                setDeliveryChannelFilter(ev.target.value);
+                notifyDeliveryFilterChange('immediate');
+              }}
               className="w-52 rounded-lg px-2.5 py-1.5 text-xs"
             >
               <option value="">All channels</option>
@@ -3864,6 +3931,7 @@ export function NotificationChannelsPanel({
                   onClick: () => {
                     armClearFilterFocusRestore();
                     setDeliveryChannelFilter('');
+                    notifyDeliveryFilterChange('immediate');
                   },
                 }}
                 surface="plain"
@@ -4015,7 +4083,7 @@ export function NotificationChannelsPanel({
                             {canRetry && (
                               <OutlinedButton
                                 size="sm"
-                                disabled={isRetrying}
+                                pending={isRetrying}
                                 aria-label={
                                   isRetrying
                                     ? `Retrying delivery ${shortDeliveryId}`
@@ -4104,10 +4172,11 @@ export function NotificationChannelsPanel({
       {/* Workspace SMTP Relay Configuration Dialog */}
       <ModalDialog
         open={smtpDialogOpen}
-        onClose={() => setSmtpDialogOpen(false)}
+        onClose={handleCloseSmtpDialog}
         labelledBy="smtp-settings-dialog-title"
         initialFocusRef={smtpHostInputRef}
         returnFocusRef={configureSmtpButtonRef}
+        preventClose={isSmtpMutationPending}
         className="w-full max-w-lg rounded-2xl bg-white shadow-xl border border-slate-200"
         formProps={{
           onSubmit: (ev) => void handleSaveSmtpSettings(ev),
@@ -4127,8 +4196,9 @@ export function NotificationChannelsPanel({
             <button
               type="button"
               aria-label="Close SMTP settings dialog"
-              onClick={() => setSmtpDialogOpen(false)}
-              className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+              disabled={isSmtpMutationPending}
+              onClick={handleCloseSmtpDialog}
+              className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -4140,7 +4210,7 @@ export function NotificationChannelsPanel({
               {smtpSettings?.configured && (
                 <InlineConfirmAction
                   triggerLabel="Clear SMTP"
-                  triggerDisabled={clearSmtpSettings.isPending || updateSmtpSettings.isPending}
+                  triggerDisabled={isSmtpMutationPending}
                   confirmLabel="Confirm clear"
                   confirmPendingLabel="Clearing…"
                   cancelLabel="Cancel"
@@ -4169,27 +4239,24 @@ export function NotificationChannelsPanel({
               )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <OutlinedButton onClick={() => setSmtpDialogOpen(false)}>Cancel</OutlinedButton>
+              <OutlinedButton disabled={isSmtpMutationPending} onClick={handleCloseSmtpDialog}>
+                Cancel
+              </OutlinedButton>
               <OutlinedButton
                 onClick={() => void handleTestDraftSmtp()}
-                disabled={
-                  testSmtpSettings.isPending ||
-                  updateSmtpSettings.isPending ||
-                  clearSmtpSettings.isPending
-                }
+                pending={testSmtpSettings.isPending}
+                disabled={updateSmtpSettings.isPending || clearSmtpSettings.isPending}
               >
                 <Send className="h-3.5 w-3.5" aria-hidden="true" />
                 {testSmtpSettings.isPending ? 'Testing…' : 'Test SMTP'}
               </OutlinedButton>
               <ActionButton
                 type="submit"
-                disabled={
-                  updateSmtpSettings.isPending ||
-                  clearSmtpSettings.isPending ||
-                  testSmtpSettings.isPending
-                }
+                pending={updateSmtpSettings.isPending}
+                pendingLabel="Saving…"
+                disabled={clearSmtpSettings.isPending || testSmtpSettings.isPending}
               >
-                {updateSmtpSettings.isPending ? 'Saving…' : 'Save SMTP settings'}
+                Save SMTP settings
               </ActionButton>
             </div>
           </div>
@@ -4415,7 +4482,7 @@ export function NotificationChannelsPanel({
                 {!hasSelectedSmtpSecretInList && (
                   <option value={trimmedSmtpSecretId}>
                     {legacySelectedSmtpSecret
-                      ? `${legacySelectedSmtpSecret.name} (${legacySelectedSmtpSecret.purpose})`
+                      ? `${legacySelectedSmtpSecret.name} (${formatSecretPurposeLabel(legacySelectedSmtpSecret.purpose)})`
                       : trimmedSmtpSecretId}
                   </option>
                 )}

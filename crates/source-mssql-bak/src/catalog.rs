@@ -18,7 +18,9 @@ use unbak_core::{Catalog, ColumnMeta, TableId, TableMeta};
 use unbak_types::{LogicalType, MssqlTypeMapper, NativeType, TypeMapper};
 
 use crate::error::{BakError, BakResult};
-use crate::page::{PAGE_SIZE, Page, PageLsn, PageType, is_zeroed_page};
+#[cfg(any(test, feature = "test-support"))]
+use crate::page::is_zeroed_page;
+use crate::page::{PAGE_SIZE, Page, PageLsn, PageType};
 use crate::record::parse_record;
 use crate::values::decode_utf16le_into;
 
@@ -460,6 +462,7 @@ impl CatalogAccumulator {
 /// # Errors
 /// Returns [`BakError`] if system catalog pages are corrupt or a discovered column type is
 /// unsupported by [`MssqlTypeMapper`].
+#[cfg(any(test, feature = "test-support"))]
 pub fn discover_catalog(pages: &[&[u8]]) -> BakResult<DiscoveredBackup> {
     let mut acc = CatalogAccumulator::new();
     for &raw_page in pages {

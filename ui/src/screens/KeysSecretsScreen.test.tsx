@@ -1038,17 +1038,22 @@ describe('KeysSecretsScreen', () => {
       { timeout: 1300 },
     );
 
-    // 5. Filter by purpose dropdown (covers all 6 user-creatable purposes)
+    // 5. Filter by purpose dropdown (covers user-creatable purposes with plain labels and raw values)
     const purposeSelect = screen.getByLabelText(/filter by purpose/i);
-    for (const purpose of [
-      'tokenization',
-      'date_shift',
-      'fake_seed',
-      'connection_credential',
-      'backup_cert',
-      'webhook_signing',
-    ]) {
-      expect(within(purposeSelect).getByRole('option', { name: purpose })).toBeInTheDocument();
+    for (const [value, label] of [
+      ['tokenization', 'Tokenization key'],
+      ['date_shift', 'Date-shift key'],
+      ['fake_seed', 'Fake-data seed key'],
+      ['connection_credential', 'Connection credential'],
+      ['backup_cert', 'Backup / TDE certificate'],
+      ['webhook_signing', 'Webhook signing secret'],
+      ['smtp_credential', 'SMTP relay credential'],
+      ['ssh_tunnel_credential', 'SSH tunnel credential'],
+      ['tls_client_cert', 'TLS client certificate'],
+    ] as const) {
+      const option = within(purposeSelect).getByRole<HTMLOptionElement>('option', { name: label });
+      expect(option).toBeInTheDocument();
+      expect(option.value).toBe(value);
     }
     await user.selectOptions(purposeSelect, 'webhook_signing');
     expect(screen.getByText('webhook-alert-secret')).toBeInTheDocument();
@@ -1358,7 +1363,7 @@ describe('KeysSecretsScreen', () => {
     const { unmount } = renderAppAs('casey.admin', 'keys');
     const row = (await screen.findByText('prod-bastion-ssh-key')).closest('tr');
     expect(row).not.toBeNull();
-    const badge = within(row!).getByText('ssh_tunnel_credential');
+    const badge = within(row!).getByText('SSH tunnel credential');
     expect(badge.className).toContain('bg-amber-50');
     expect(badge.className).toContain('text-amber-800');
     expect(badge.className).toContain('border-amber-200');
@@ -1928,6 +1933,95 @@ describe('KeysSecretsScreen', () => {
         expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
       });
       expect(rotateRequests).toBe(2);
+    });
+
+    it('renders plain purpose labels across filter, badges, search, SMTP usage chips, and modal subtitles', async () => {
+      const user = userEvent.setup();
+      server.use(
+        http.get(`${API_BASE}/keys`, () =>
+          HttpResponse.json([
+            {
+              id: '00000000-0000-4000-8020-000000000001',
+              name: 'workspace-smtp-pass',
+              purpose: 'smtp_credential',
+              kek_id: 'kek-primary-2026',
+              algorithm: 'AES-256-GCM',
+              version: 3,
+              created_by: '00000000-0000-4000-8001-000000000005',
+              created_at: '2026-01-10T00:00:00Z',
+              rotated_at: null,
+              used_by: [
+                {
+                  resource_kind: 'smtp_settings',
+                  resource_id: 'workspace-smtp',
+                  resource_name: 'Workspace SMTP Relay',
+                },
+              ],
+            },
+            {
+              id: '00000000-0000-4000-8020-000000000002',
+              name: 'custom-kms-token',
+              purpose: 'custom_kms_token',
+              kek_id: 'kek-primary-2026',
+              algorithm: 'AES-256-GCM',
+              version: 1,
+              created_by: '00000000-0000-4000-8001-000000000005',
+              created_at: '2026-01-12T00:00:00Z',
+              rotated_at: null,
+              used_by: [],
+            },
+          ]),
+        ),
+      );
+
+      renderAppAs('casey.admin', 'keys');
+      const smtpRow = (await screen.findByText('workspace-smtp-pass')).closest('tr');
+      expect(smtpRow).not.toBeNull();
+
+      // Purpose filter uses plain labels while keeping raw wire enum values.
+      const purposeSelect = screen.getByRole('combobox', { name: /filter by purpose/i });
+      const smtpOption = within(purposeSelect).getByRole<HTMLOptionElement>('option', {
+        name: 'SMTP relay credential',
+      });
+      expect(smtpOption.value).toBe('smtp_credential');
+      const customOption = within(purposeSelect).getByRole<HTMLOptionElement>('option', {
+        name: 'Custom KMS Token',
+      });
+      expect(customOption.value).toBe('custom_kms_token');
+
+      // Table badges render plain labels and smtp_settings chip renders "SMTP: ...".
+      expect(within(smtpRow!).getByText('SMTP relay credential')).toBeInTheDocument();
+      expect(within(smtpRow!).queryByText('smtp_credential')).not.toBeInTheDocument();
+      const smtpChip = within(smtpRow!).getByRole('link', {
+        name: /open smtp: workspace smtp relay in alerts & webhooks/i,
+      });
+      expect(smtpChip).toHaveTextContent('SMTP: Workspace SMTP Relay');
+
+      const customRow = screen.getByText('custom-kms-token').closest('tr');
+      expect(within(customRow!).getByText('Custom KMS Token')).toBeInTheDocument();
+
+      // Search matches plain display label.
+      const searchInput = screen.getByRole('searchbox', { name: /search keys and secrets/i });
+      await user.type(searchInput, 'SMTP relay');
+      expect(screen.getByText('workspace-smtp-pass')).toBeInTheDocument();
+      expect(screen.queryByText('custom-kms-token')).not.toBeInTheDocument();
+      await user.clear(searchInput);
+
+      // Rotate modal subtitle uses plain purpose label.
+      await user.click(screen.getByRole('button', { name: /rotate key workspace-smtp-pass/i }));
+      const rotateDialog = await screen.findByRole('dialog');
+      expect(
+        within(rotateDialog).getByText(/current version v3 · purpose: smtp relay credential/i),
+      ).toBeInTheDocument();
+      await user.click(within(rotateDialog).getByRole('button', { name: /cancel/i }));
+
+      // Delete modal subtitle uses plain purpose label.
+      await user.click(screen.getByRole('button', { name: /delete secret workspace-smtp-pass/i }));
+      const deleteDialog = await screen.findByRole('dialog');
+      expect(
+        within(deleteDialog).getByText(/current version v3 · purpose: smtp relay credential/i),
+      ).toBeInTheDocument();
+      await user.click(within(deleteDialog).getByRole('button', { name: /close/i }));
     });
   });
 });
