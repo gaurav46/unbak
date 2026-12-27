@@ -3912,7 +3912,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(await openAndReadSecretDialogPurposes(addForm)).toEqual(['connection_credential']);
     expect(within(addForm).getByLabelText(/^secret key$/i)).toHaveValue('');
     const clearedNotice = within(addForm).getByRole('status');
-    expect(clearedNotice).toHaveTextContent(/backup_cert/i);
+    expect(clearedNotice).toHaveTextContent(/backup \/ tde certificate/i);
     expect(clearedNotice).toHaveTextContent(/postgresql/i);
     await user.click(within(addForm).getByRole('button', { name: /^cancel$/i }));
     const discardAddDialog = await screen.findByRole('dialog', {
@@ -3931,11 +3931,11 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(editSecretSelect).toHaveValue(legacyMaskingKeyId);
     expect(
       within(editSecretSelect).getByRole('option', {
-        name: /patient-token-key \(tokenization · v1 — not allowed for connectors\)/i,
+        name: /patient-token-key \(tokenization key · v1 — not allowed for connectors\)/i,
       }),
     ).toBeInTheDocument();
     expect(within(editMssqlForm).getByRole('alert')).toHaveTextContent(
-      /has purpose tokenization and cannot be used as a connector credential\. Select a Connection credential or Backup \/ TDE certificate key\./i,
+      /has purpose tokenization key and cannot be used as a connector credential\. Select a Connection credential or Backup \/ TDE certificate key\./i,
     );
     expect(await openAndReadSecretDialogPurposes(editMssqlForm)).toEqual([
       'connection_credential',
@@ -3952,9 +3952,8 @@ describe('ConnectionsSnapshotsScreen', () => {
     });
     const pgAlert = within(editPgForm).getByRole('alert');
     expect(pgAlert).toHaveTextContent(
-      /has purpose backup_cert and cannot be used as a connector credential\. Select a Connection credential key\./i,
+      /has purpose backup \/ tde certificate and cannot be used as a connector credential\. Select a Connection credential key\./i,
     );
-    expect(pgAlert).not.toHaveTextContent(/backup \/ tde certificate/i);
     expect(await openAndReadSecretDialogPurposes(editPgForm)).toEqual(['connection_credential']);
     await user.click(within(editPgForm).getByRole('button', { name: /^cancel$/i }));
 
@@ -3981,9 +3980,8 @@ describe('ConnectionsSnapshotsScreen', () => {
     });
     const clickhouseAlert = within(editClickhouseForm).getByRole('alert');
     expect(clickhouseAlert).toHaveTextContent(
-      /has purpose backup_cert and cannot be used as a connector credential\. Select a Connection credential key\./i,
+      /has purpose backup \/ tde certificate and cannot be used as a connector credential\. Select a Connection credential key\./i,
     );
-    expect(clickhouseAlert).not.toHaveTextContent(/backup \/ tde certificate/i);
     expect(await openAndReadSecretDialogPurposes(editClickhouseForm)).toEqual([
       'connection_credential',
     ]);
@@ -5730,7 +5728,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(mtlsToggle).toHaveAttribute('aria-expanded', 'true');
     const warningAlert = within(editForm).getByRole('alert');
     expect(warningAlert).toHaveTextContent(
-      /selected key prod-backup-key has purpose backup_cert and cannot be used for postgresql mtls/i,
+      /selected key prod-backup-key has purpose backup \/ tde certificate and cannot be used for postgresql mtls/i,
     );
 
     // Attempting to save with the disallowed secret blocks submission with an inline field error.
