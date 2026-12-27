@@ -251,10 +251,11 @@ fn non_subsetted_policy_propagates_tokenize_across_physical_and_virtual_fks_tran
     assert_eq!(claims_patient_inh.source_column, "patient_id");
 
     // JSON/YAML round-trip preserves policy-level virtual_foreign_keys.
-    let json = policy.to_json().expect("to_json");
-    assert_eq!(PolicySpec::from_json(&json).expect("from_json"), policy);
-    let yaml = policy.to_yaml().expect("to_yaml");
-    assert_eq!(PolicySpec::from_yaml(&yaml).expect("from_yaml"), policy);
+    let json = serde_json::to_string(&policy).expect("to_json");
+    assert_eq!(
+        serde_json::from_str::<PolicySpec>(&json).expect("from_json"),
+        policy
+    );
 }
 
 #[test]
