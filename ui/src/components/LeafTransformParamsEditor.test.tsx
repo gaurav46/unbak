@@ -409,6 +409,30 @@ describe('LeafTransformParamsEditor', () => {
       expect(previewCard).toHaveTextContent('412 rows');
       expect(previewCard).toHaveTextContent('3 rows');
       expect(previewCard).toHaveTextContent(/Approaching max_partitions cap/i);
+      expect(previewCard).not.toHaveTextContent(/Singleton partition detected/i);
+
+      // Rerender with smallest_group_size = 1 to verify singleton k-anonymity warning.
+      rerender(
+        <LeafTransformParamsEditor
+          action="categorical"
+          params={{ partition_by: ['department'], max_partitions: 20 }}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="cat-part-test"
+          tableColumns={columns}
+          currentColumnName="diagnosis_code"
+          partitionSummary={{
+            observed_partitions: 5,
+            max_partitions: 20,
+            largest_group_size: 40,
+            smallest_group_size: 1,
+          }}
+          onChange={onChange}
+        />,
+      );
+      expect(screen.getByTestId('partition-cardinality-preview')).toHaveTextContent(
+        /Singleton partition detected/i,
+      );
 
       // Validate max_partitions bounds error.
       const maxPartInput = screen.getByLabelText('Max partitions');

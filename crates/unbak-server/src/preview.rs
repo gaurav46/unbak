@@ -1159,6 +1159,11 @@ fn apply_partitioned_categorical_preview(
             stats.observed_partitions, effective_max_partitions
         ));
     }
+    if stats.observed_partitions > 0 && stats.smallest_group_size <= 1 {
+        warnings.push(format!(
+            "preview observed singleton partition(s) (smallest group size = 1) on column `{column}`; single-row partitions resample their sole observed value verbatim — consider fewer partition columns to avoid identity pass-through"
+        ));
+    }
 
     match categorical_array_partitioned(
         column,
@@ -6440,6 +6445,15 @@ mod tests {
             "expected near-cap warning, got {:?}",
             diag_col.warnings
         );
+        // Smallest group size is 2 (> 1), so no singleton warning should be emitted.
+        assert!(
+            !diag_col
+                .warnings
+                .iter()
+                .any(|w| w.contains("singleton partition")),
+            "unexpected singleton warning when smallest_group_size == 2: {:?}",
+            diag_col.warnings
+        );
         for w in &diag_col.warnings {
             assert!(!w.contains("Cardiology"));
             assert!(!w.contains("Oncology"));
@@ -6455,6 +6469,44 @@ mod tests {
         for (idx, sample) in diag_col.samples.iter().enumerate().take(5).skip(3) {
             let out = sample.output.as_deref().expect("output");
             assert!(out == "C50" || out == "C51", "row {idx} got {out}");
+        }
+
+        // When a partition has only 1 row, emit a scrubbed singleton-partition warning.
+        let mut singleton_ctx = ctx;
+        let singleton_shared = Arc::new(StoredTableSampleRows {
+            columns: vec!["department".to_owned(), "diagnosis_code".to_owned()],
+            rows: Sensitive::new(Zeroizing::new(vec![
+                vec![Some("Cardiology".to_owned()), Some("I10".to_owned())],
+                vec![Some("Cardiology".to_owned()), Some("I20".to_owned())],
+                vec![Some("RareDept".to_owned()), Some("R99".to_owned())],
+            ])),
+        });
+        singleton_ctx.table_rows = Some(TableCachedRows::from_shared(
+            PreviewSampleSource::CatalogUnmasked,
+            singleton_shared,
+        ));
+        let singleton_resp =
+            execute_policy_preview(&req, &singleton_ctx).expect("singleton preview succeeds");
+        let singleton_diag = singleton_resp
+            .columns
+            .iter()
+            .find(|c| c.column == "diagnosis_code")
+            .expect("diagnosis_code result");
+        let singleton_summary = singleton_diag
+            .partition_summary
+            .expect("singleton partition_summary");
+        assert_eq!(singleton_summary.smallest_group_size, 1);
+        assert!(
+            singleton_diag
+                .warnings
+                .iter()
+                .any(|w| w.contains("singleton partition")),
+            "expected singleton partition warning, got {:?}",
+            singleton_diag.warnings
+        );
+        for w in &singleton_diag.warnings {
+            assert!(!w.contains("RareDept"));
+            assert!(!w.contains("R99"));
         }
     }
 

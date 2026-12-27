@@ -1648,9 +1648,9 @@ fn partitioned_categorical_validation_hidden_helpers_and_cycles() {
         ),
     ]);
 
-    // YAML roundtrip preserves partition_by & max_partitions.
-    let yaml = yaml_serde::to_string(&valid).expect("serialize policy YAML");
-    let parsed: PolicySpec = yaml_serde::from_str(&yaml).expect("deserialize policy YAML");
+    // JSON roundtrip preserves partition_by & max_partitions.
+    let json = serde_json::to_string(&valid).expect("serialize policy JSON");
+    let parsed: PolicySpec = serde_json::from_str(&json).expect("deserialize policy JSON");
     assert_eq!(parsed, valid);
 
     let compiled = PolicyCompiler::compile(&valid, &tbl, &cls).expect("valid policy must compile");

@@ -14,13 +14,14 @@
 
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
+use std::mem::size_of;
 use std::sync::Arc;
 
 use arrow_array::builder::GenericStringBuilder;
 use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
 use arrow_cast::display::{ArrayFormatter, FormatOptions};
 use arrow_schema::DataType;
-use unbak_core::SecretBytes;
+use unbak_core::{BudgetPermit, ByteBudget, SecretBytes};
 use unbak_policy::{
     CustomCategoryValue, DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityType, validate_custom_categories,
 };
@@ -37,6 +38,10 @@ use crate::error::{DeidError, Result};
 
 const PARTITION_VALUE_NULL_TAG: u8 = 0;
 const PARTITION_VALUE_PRESENT_TAG: u8 = 1;
+
+/// Default combined distinct `(partition, value)` entry cap across all partitions in a
+/// [`CategoricalProfiler`], preventing `max_partitions × max_categories` memory amplification.
+pub const DEFAULT_MAX_CATEGORICAL_TOTAL_ENTRIES: usize = 100_000;
 
 enum PartitionKeyColumn<'a> {
     Utf8(&'a GenericStringArray<i32>),
@@ -73,14 +78,14 @@ impl<'a> PartitionKeyColumn<'a> {
                 if arr.is_null(row) {
                     buf.push(PARTITION_VALUE_NULL_TAG);
                 } else {
-                    append_framed_bytes(buf, arr.value(row).as_bytes());
+                    append_framed_bytes(buf, arr.value(row).as_bytes())?;
                 }
             }
             Self::LargeUtf8(arr) => {
                 if arr.is_null(row) {
                     buf.push(PARTITION_VALUE_NULL_TAG);
                 } else {
-                    append_framed_bytes(buf, arr.value(row).as_bytes());
+                    append_framed_bytes(buf, arr.value(row).as_bytes())?;
                 }
             }
             Self::Formatted { array, formatter } => {
@@ -92,7 +97,7 @@ impl<'a> PartitionKeyColumn<'a> {
                         context: "categorical_partition_format_row",
                         kind: "format",
                     })?;
-                    append_framed_bytes(buf, scratch.as_bytes());
+                    append_framed_bytes(buf, scratch.as_bytes())?;
                 }
             }
         }
@@ -100,11 +105,19 @@ impl<'a> PartitionKeyColumn<'a> {
     }
 }
 
-fn append_framed_bytes(buf: &mut Vec<u8>, bytes: &[u8]) {
+fn checked_framed_len(len: usize) -> Result<u32> {
+    u32::try_from(len).map_err(|_| DeidError::Arrow {
+        context: "categorical_partition_key_length",
+        kind: "length_overflow",
+    })
+}
+
+fn append_framed_bytes(buf: &mut Vec<u8>, bytes: &[u8]) -> Result<()> {
+    let len = checked_framed_len(bytes.len())?;
     buf.push(PARTITION_VALUE_PRESENT_TAG);
-    let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
     buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(bytes);
+    Ok(())
 }
 
 fn encode_partition_key_into(
@@ -141,25 +154,34 @@ struct PartitionAccumulator {
 
 /// Bounded per-column frequency accumulator for Pass 1 of [`unbak_policy::ColumnRule::Categorical`].
 ///
-/// Tracks distinct UTF-8 string counts up to `max_categories` (and distinct partition tuples up to
-/// `max_partitions` when partitioned) and fails cleanly with
-/// [`DeidError::CategoricalCardinalityExceeded`] or [`DeidError::CategoricalPartitionLimitExceeded`]
-/// (without leaking any cell values) if limits are exceeded.
-#[derive(Clone)]
+/// Tracks distinct UTF-8 string counts up to `max_categories` per partition, up to
+/// `max_partitions` distinct partition tuples, and up to `max_total_entries` combined
+/// `(partition, value)` entries across all partitions (plus optional [`ByteBudget`] accounting).
+/// Fails cleanly with [`DeidError::CategoricalCardinalityExceeded`],
+/// [`DeidError::CategoricalPartitionLimitExceeded`], or [`DeidError::Core`] (`BudgetExceeded`)
+/// without leaking any cell values if limits are exceeded.
 pub struct CategoricalProfiler {
     max_categories: usize,
     max_partitions: usize,
+    max_total_entries: usize,
+    total_distinct_entries: usize,
     partitions: HashMap<Vec<u8>, PartitionAccumulator>,
+    budget: Option<Arc<ByteBudget>>,
+    budget_permit: Option<BudgetPermit>,
 }
 
 impl fmt::Debug for CategoricalProfiler {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let distinct_count: usize = self.partitions.values().map(|p| p.counts.len()).sum();
         f.debug_struct("CategoricalProfiler")
             .field("max_categories", &self.max_categories)
             .field("max_partitions", &self.max_partitions)
+            .field("max_total_entries", &self.max_total_entries)
             .field("partition_count", &self.partitions.len())
-            .field("distinct_count", &distinct_count)
+            .field("distinct_count", &self.total_distinct_entries)
+            .field(
+                "reserved_bytes",
+                &self.budget_permit.as_ref().map_or(0, BudgetPermit::bytes),
+            )
             .finish_non_exhaustive()
     }
 }
@@ -173,14 +195,56 @@ impl CategoricalProfiler {
     }
 
     /// Create a new partitioned profiler enforcing at most `max_partitions` distinct partition
-    /// tuples and at most `max_categories` distinct non-null values per partition.
+    /// tuples, at most `max_categories` distinct non-null values per partition, and at most
+    /// `max_categories.max(DEFAULT_MAX_CATEGORICAL_TOTAL_ENTRIES)` combined distinct entries
+    /// across all partitions.
     #[must_use]
     pub fn new_partitioned(max_categories: usize, max_partitions: usize) -> Self {
         Self {
             max_categories,
             max_partitions,
+            max_total_entries: max_categories.max(DEFAULT_MAX_CATEGORICAL_TOTAL_ENTRIES),
+            total_distinct_entries: 0,
             partitions: HashMap::new(),
+            budget: None,
+            budget_permit: None,
         }
+    }
+
+    /// Override the combined distinct `(partition, value)` entry cap across all partitions.
+    #[must_use]
+    pub const fn with_max_total_entries(mut self, max_total_entries: usize) -> Self {
+        self.max_total_entries = max_total_entries;
+        self
+    }
+
+    /// Attach a [`ByteBudget`] so partition keys and distinct category strings reserve bytes
+    /// before insertion and hold the permit through the finalized [`CategoricalProfile`].
+    #[must_use]
+    pub fn with_budget(mut self, budget: Arc<ByteBudget>) -> Self {
+        self.budget = Some(budget);
+        self
+    }
+
+    fn reserve_bytes(&mut self, bytes: usize) -> Result<()> {
+        let Some(budget) = self.budget.as_ref() else {
+            return Ok(());
+        };
+        if bytes == 0 {
+            return Ok(());
+        }
+        let Some(permit) = budget.try_acquire(bytes)? else {
+            return Err(DeidError::Core(unbak_core::Error::BudgetExceeded {
+                requested: bytes,
+                capacity: budget.capacity(),
+            }));
+        };
+        if let Some(existing) = self.budget_permit.as_mut() {
+            existing.merge(permit)?;
+        } else {
+            self.budget_permit = Some(permit);
+        }
+        Ok(())
     }
 
     /// Observe all rows in an Arrow `Utf8` or `LargeUtf8` array (unpartitioned).
@@ -233,6 +297,55 @@ impl CategoricalProfiler {
         }
     }
 
+    fn observe_row_into_partition(
+        &mut self,
+        column: &str,
+        key: &[u8],
+        val: Option<&str>,
+    ) -> Result<()> {
+        let needs_insert = {
+            let Some(bucket) = self.partitions.get_mut(key) else {
+                return Ok(());
+            };
+            bucket.row_count = bucket.row_count.saturating_add(1);
+            match val {
+                None => false,
+                Some(v) => {
+                    if let Some(count) = bucket.counts.get_mut(v) {
+                        *count = count.saturating_add(1);
+                        false
+                    } else {
+                        if bucket.counts.len() >= self.max_categories {
+                            return Err(DeidError::CategoricalCardinalityExceeded {
+                                column: column.to_owned(),
+                                max_categories: self.max_categories,
+                            });
+                        }
+                        true
+                    }
+                }
+            }
+        };
+        if needs_insert && let Some(v) = val {
+            if self.total_distinct_entries >= self.max_total_entries {
+                return Err(DeidError::CategoricalCardinalityExceeded {
+                    column: column.to_owned(),
+                    max_categories: self.max_total_entries,
+                });
+            }
+            let entry_bytes = v
+                .len()
+                .saturating_add(size_of::<String>())
+                .saturating_add(size_of::<u64>());
+            self.reserve_bytes(entry_bytes)?;
+            if let Some(bucket) = self.partitions.get_mut(key) {
+                bucket.counts.insert(v.to_owned(), 1);
+                self.total_distinct_entries = self.total_distinct_entries.saturating_add(1);
+            }
+        }
+        Ok(())
+    }
+
     fn observe_string_array<O: OffsetSizeTrait>(
         &mut self,
         column: &str,
@@ -243,24 +356,16 @@ impl CategoricalProfiler {
             if arr.is_empty() {
                 return Ok(());
             }
-            let bucket = self.partitions.entry(Vec::new()).or_default();
+            if !self.partitions.contains_key(&[][..]) {
+                self.reserve_bytes(
+                    size_of::<Vec<u8>>().saturating_add(size_of::<PartitionAccumulator>()),
+                )?;
+                self.partitions
+                    .insert(Vec::new(), PartitionAccumulator::default());
+            }
             for i in 0..arr.len() {
-                bucket.row_count = bucket.row_count.saturating_add(1);
-                if arr.is_null(i) {
-                    continue;
-                }
-                let val = arr.value(i);
-                if let Some(count) = bucket.counts.get_mut(val) {
-                    *count = count.saturating_add(1);
-                } else {
-                    if bucket.counts.len() >= self.max_categories {
-                        return Err(DeidError::CategoricalCardinalityExceeded {
-                            column: column.to_owned(),
-                            max_categories: self.max_categories,
-                        });
-                    }
-                    bucket.counts.insert(val.to_owned(), 1);
-                }
+                let val = (!arr.is_null(i)).then(|| arr.value(i));
+                self.observe_row_into_partition(column, &[], val)?;
             }
             return Ok(());
         }
@@ -281,27 +386,16 @@ impl CategoricalProfiler {
                         max_partitions: self.max_partitions,
                     });
                 }
+                let part_bytes = key_buf
+                    .len()
+                    .saturating_add(size_of::<Vec<u8>>())
+                    .saturating_add(size_of::<PartitionAccumulator>());
+                self.reserve_bytes(part_bytes)?;
                 self.partitions
                     .insert(key_buf.clone(), PartitionAccumulator::default());
             }
-            if let Some(bucket) = self.partitions.get_mut(key_buf.as_slice()) {
-                bucket.row_count = bucket.row_count.saturating_add(1);
-                if arr.is_null(i) {
-                    continue;
-                }
-                let val = arr.value(i);
-                if let Some(count) = bucket.counts.get_mut(val) {
-                    *count = count.saturating_add(1);
-                } else {
-                    if bucket.counts.len() >= self.max_categories {
-                        return Err(DeidError::CategoricalCardinalityExceeded {
-                            column: column.to_owned(),
-                            max_categories: self.max_categories,
-                        });
-                    }
-                    bucket.counts.insert(val.to_owned(), 1);
-                }
-            }
+            let val = (!arr.is_null(i)).then(|| arr.value(i));
+            self.observe_row_into_partition(column, key_buf.as_slice(), val)?;
         }
         Ok(())
     }
@@ -353,6 +447,7 @@ impl CategoricalProfiler {
                 largest_group_size,
                 smallest_group_size,
             },
+            _budget_permit: self.budget_permit.map(Arc::new),
         }
     }
 }
@@ -383,11 +478,20 @@ impl SinglePartitionProfile {
 /// Entries within each partition are canonically ordered by UTF-8 value so identical source
 /// distributions always yield identical cumulative-weight lookup tables regardless of batch
 /// arrival order.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct CategoricalProfile {
     partitions: HashMap<Vec<u8>, SinglePartitionProfile>,
     stats: CategoricalPartitionStats,
+    _budget_permit: Option<Arc<BudgetPermit>>,
 }
+
+impl PartialEq for CategoricalProfile {
+    fn eq(&self, other: &Self) -> bool {
+        self.partitions == other.partitions && self.stats == other.stats
+    }
+}
+
+impl Eq for CategoricalProfile {}
 
 impl fmt::Debug for CategoricalProfile {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -1669,5 +1773,105 @@ mod tests {
         let rendered = err.to_string();
         assert!(!rendered.contains("SENSITIVE_DEPT"));
         assert!(!rendered.contains("DX_SECRET"));
+    }
+
+    #[test]
+    fn checked_framed_len_rejects_u32_overflow() {
+        assert_eq!(checked_framed_len(0).expect("0 fits in u32"), 0);
+        assert_eq!(
+            checked_framed_len(usize::try_from(u32::MAX).expect("u32 fits in usize"))
+                .expect("u32::MAX fits"),
+            u32::MAX
+        );
+        if usize::BITS > 32 {
+            let overflow = usize::try_from(u32::MAX).expect("u32 fits") + 1;
+            let err = checked_framed_len(overflow).expect_err("must reject > u32::MAX");
+            assert!(matches!(
+                err,
+                DeidError::Arrow {
+                    context: "categorical_partition_key_length",
+                    kind: "length_overflow",
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn partitioned_profiler_enforces_combined_total_entry_cap() {
+        let target: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("V1"),
+            Some("V2"),
+            Some("V3"),
+            Some("V4"),
+        ]));
+        let dept: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("D1"),
+            Some("D1"),
+            Some("D2"),
+            Some("D2"),
+        ]));
+
+        // Per-partition cap is 10, max_partitions is 10, but combined total cap is 3.
+        let mut profiler = CategoricalProfiler::new_partitioned(10, 10).with_max_total_entries(3);
+        let err = profiler
+            .observe_array_with_partitions("diagnosis_code", target.as_ref(), &[dept.as_ref()])
+            .expect_err("4th total entry across partitions must fail when max_total_entries = 3");
+        assert!(matches!(
+            err,
+            DeidError::CategoricalCardinalityExceeded {
+                ref column,
+                max_categories: 3,
+            } if column == "diagnosis_code"
+        ));
+    }
+
+    #[test]
+    fn partitioned_profiler_accounts_for_byte_budget_and_releases_on_drop() {
+        let target: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("DX_ALPHA"),
+            Some("DX_BETA"),
+            Some("DX_GAMMA"),
+        ]));
+        let dept: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("CARDIO"),
+            Some("ONCO"),
+            Some("NEURO"),
+        ]));
+
+        // Tiny budget must fail cleanly with BudgetExceeded.
+        let tiny = Arc::new(ByteBudget::new(32).expect("tiny budget"));
+        let mut tiny_profiler = CategoricalProfiler::new_partitioned(16, 16).with_budget(tiny);
+        let err = tiny_profiler
+            .observe_array_with_partitions("diagnosis_code", target.as_ref(), &[dept.as_ref()])
+            .expect_err("tiny budget must fail");
+        assert!(matches!(
+            err,
+            DeidError::Core(unbak_core::Error::BudgetExceeded { .. })
+        ));
+
+        // Generous budget reserves bytes through finish() and releases 100% on drop.
+        let budget = Arc::new(ByteBudget::new(64 * 1024).expect("64 KiB budget"));
+        let mut profiler =
+            CategoricalProfiler::new_partitioned(16, 16).with_budget(Arc::clone(&budget));
+        profiler
+            .observe_array_with_partitions("diagnosis_code", target.as_ref(), &[dept.as_ref()])
+            .expect("observe within budget");
+        let in_use_before_finish = budget.stats().in_use;
+        assert!(
+            in_use_before_finish > 0,
+            "profiler must reserve bytes from ByteBudget"
+        );
+        let profile = profiler.finish();
+        assert_eq!(
+            budget.stats().in_use,
+            in_use_before_finish,
+            "finalized profile must retain ByteBudget permit until dropped"
+        );
+        drop(profile);
+        assert_eq!(
+            budget.stats().in_use,
+            0,
+            "dropping finalized profile must release all ByteBudget permits"
+        );
     }
 }

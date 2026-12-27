@@ -1768,6 +1768,11 @@ export function LeafTransformParamsEditor({
         ? partitionSummary.observed_partitions / partitionSummary.max_partitions
         : 0;
     const isNearPartitionCap = partitionSummary !== null && partitionRatio >= 0.8;
+    const hasSingletonPartition =
+      partitionSummary !== null &&
+      partitionSummary !== undefined &&
+      partitionSummary.observed_partitions > 0 &&
+      partitionSummary.smallest_group_size <= 1;
     const partitionPercent = Math.min(100, Math.round(partitionRatio * 100));
 
     return (
@@ -1811,7 +1816,7 @@ export function LeafTransformParamsEditor({
                         type="button"
                         onClick={() => handleRemovePartitionColumn(colName)}
                         aria-label={`Remove partition column ${colName}`}
-                        className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-indigo-600 hover:bg-indigo-100 hover:text-indigo-900 focus:outline-none focus:ring-1 focus:ring-indigo-500"
+                        className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-indigo-600 hover:bg-indigo-100 hover:text-indigo-900 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-indigo-500"
                       >
                         ×
                       </button>
@@ -2017,7 +2022,11 @@ export function LeafTransformParamsEditor({
               </div>
               <div className="flex items-center justify-between gap-1">
                 <dt className="text-slate-500">Smallest group</dt>
-                <dd className="font-mono font-medium tabular-nums">
+                <dd
+                  className={`font-mono font-medium tabular-nums ${
+                    hasSingletonPartition ? 'text-amber-800' : ''
+                  }`}
+                >
                   {partitionSummary.smallest_group_size}{' '}
                   {partitionSummary.smallest_group_size === 1 ? 'row' : 'rows'}
                 </dd>
@@ -2027,6 +2036,12 @@ export function LeafTransformParamsEditor({
               <p className="mt-1.5 text-[11px] font-medium text-amber-900">
                 Approaching max_partitions cap — consider reducing partition columns or raising the
                 cap.
+              </p>
+            )}
+            {hasSingletonPartition && (
+              <p className="mt-1.5 text-[11px] font-medium text-amber-900">
+                Singleton partition detected (smallest group: 1 row) — single-row groups emit their
+                sole observed value verbatim; consider fewer partition columns.
               </p>
             )}
           </div>

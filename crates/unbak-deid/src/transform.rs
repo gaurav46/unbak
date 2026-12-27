@@ -1741,6 +1741,22 @@ fn compute_column_eval_order(
             for part_col in partition_by {
                 if let Some(&dep_idx) = output_col_indices.get(part_col.as_str())
                     && dep_idx != idx
+                    && !deps[idx].contains(&dep_idx)
+                {
+                    deps[idx].push(dep_idx);
+                    has_any_dep = true;
+                }
+            }
+        }
+    }
+    for cond in &plan.conditional_rules {
+        if let ColumnRule::Categorical { partition_by, .. } = &cond.rule
+            && let Some(&idx) = output_col_indices.get(cond.column.as_str())
+        {
+            for part_col in partition_by {
+                if let Some(&dep_idx) = output_col_indices.get(part_col.as_str())
+                    && dep_idx != idx
+                    && !deps[idx].contains(&dep_idx)
                 {
                     deps[idx].push(dep_idx);
                     has_any_dep = true;
@@ -6883,5 +6899,141 @@ mod tests {
         assert!(msg.contains("diagnosis_code"));
         assert!(!msg.contains("DEPT_1"));
         assert!(!msg.contains("DX_1"));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn conditional_categorical_partition_by_evaluates_parent_column_first() {
+        use unbak_policy::{RowPredicate, RowRule};
+
+        let table = TableId::new("dbo", "Encounters");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                // Put dependent `diagnosis_code` BEFORE parent `department` in schema order.
+                col_meta(0, "diagnosis_code", LogicalType::Utf8, false),
+                col_meta(1, "department", LogicalType::Utf8, false),
+                col_meta(2, "flag", LogicalType::Utf8, false),
+            ],
+            primary_key: Vec::new(),
+            foreign_keys: Vec::new(),
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let spec = PolicySpec {
+            subsetting: None,
+            id: "cond-topo-order".into(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table,
+                columns: vec![
+                    ColumnPolicy::new("diagnosis_code", ColumnRule::Keep),
+                    ColumnPolicy::new(
+                        "department",
+                        ColumnRule::Categorical {
+                            max_categories: Some(16),
+                            consistent: false,
+                            key_ref: None,
+                            consistent_with: None,
+                            partition_by: Vec::new(),
+                            max_partitions: None,
+                        },
+                    ),
+                    ColumnPolicy::new("flag", ColumnRule::Keep),
+                ],
+                row_rules: vec![RowRule::ConditionalColumn {
+                    when: RowPredicate::parse("flag = 'Y'").expect("flag predicate"),
+                    column: "diagnosis_code".into(),
+                    rule: ColumnRule::Categorical {
+                        max_categories: Some(16),
+                        consistent: false,
+                        key_ref: None,
+                        consistent_with: None,
+                        partition_by: vec!["department".into()],
+                        max_partitions: Some(16),
+                    },
+                }],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let cls = BTreeMap::from([
+            ("diagnosis_code".to_owned(), ClassificationLabel::PhiQuasi),
+            ("department".to_owned(), ClassificationLabel::PhiQuasi),
+            ("flag".to_owned(), ClassificationLabel::Public),
+        ]);
+        let table_plan = PolicyCompiler::compile(&spec, &meta, &cls).expect("compile");
+
+        // Verify compute_column_eval_order puts `department` (idx 1) before `diagnosis_code` (idx 0).
+        let output_indices: HashMap<&str, usize> = table_plan
+            .output_columns
+            .iter()
+            .enumerate()
+            .map(|(i, c)| (c.name.as_str(), i))
+            .collect();
+        let order = compute_column_eval_order(&table_plan, &output_indices);
+        let dept_pos = order.iter().position(|&i| i == 1).expect("dept in order");
+        let diag_pos = order.iter().position(|&i| i == 0).expect("diag in order");
+        assert!(
+            dept_pos < diag_pos,
+            "parent `department` must be evaluated before conditionally partitioned `diagnosis_code`, got order {order:?}"
+        );
+
+        let keys = test_keys().await;
+        let mut transform = DeidTransform::from_plan(table_plan, &keys).await.unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("diagnosis_code", DataType::Utf8, false),
+            Field::new("department", DataType::Utf8, false),
+            Field::new("flag", DataType::Utf8, false),
+        ]));
+        // Pass 1: department only observes "DEPT_A" -> Pass 2 always resamples department to "DEPT_A".
+        // diagnosis_code observes ("DEPT_A" -> "DX_A").
+        let profile_batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(StringArray::from(vec!["DX_A", "DX_A"])),
+                Arc::new(StringArray::from(vec!["DEPT_A", "DEPT_A"])),
+                Arc::new(StringArray::from(vec!["Y", "Y"])),
+            ],
+        )
+        .unwrap();
+        transform.profile_batch(&profile_batch).unwrap();
+        transform.finalize_categorical_profiles();
+
+        // Pass 2: input has un-resampled source department = "DEPT_B" (unseen in Pass 1).
+        // Because department is evaluated first and resampled to "DEPT_A", the conditional
+        // rule on diagnosis_code must read "DEPT_A" from evaluated_outputs and emit "DX_A"
+        // (whereas reading un-resampled "DEPT_B" would fail-closed to NULL).
+        let pass2_batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["DX_ORIGINAL_1", "DX_ORIGINAL_2"])),
+                Arc::new(StringArray::from(vec!["DEPT_B", "DEPT_B"])),
+                Arc::new(StringArray::from(vec!["Y", "Y"])),
+            ],
+        )
+        .unwrap();
+        let out = transform.apply(pass2_batch).unwrap();
+        // Output schema order is preserved (diagnosis_code at 0, department at 1).
+        assert_eq!(out.schema().field(0).name(), "diagnosis_code");
+        assert_eq!(out.schema().field(1).name(), "department");
+        let diag_out = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let dept_out = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(dept_out.value(0), "DEPT_A");
+        assert_eq!(dept_out.value(1), "DEPT_A");
+        assert_eq!(diag_out.value(0), "DX_A");
+        assert_eq!(diag_out.value(1), "DX_A");
     }
 }
