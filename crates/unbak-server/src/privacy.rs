@@ -15,6 +15,12 @@ use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 use unbak_classify::recommended_v1_action;
+use unbak_core::TableId;
+use unbak_policy::{
+    FkColumnRuleState, FkPropagationColumn, FkPropagationConflict, FkPropagationEdge,
+    FkPropagationInput, FkPropagationStatus, FkPropagationTable, PropagatableGenerator,
+    TableMode as PolicyTableMode, propagate_fk_diagnostics,
+};
 use uuid::Uuid;
 
 use crate::models::{
@@ -474,13 +480,16 @@ pub fn compute_policy_privacy_summary(
             let active_rule = active_table.and_then(|(_, cols)| cols.get(col.name.as_str()));
             let current_action = active_rule.map(|(action, _, _)| *action);
             let policy_comment = active_rule.and_then(|(_, _, comment)| comment.clone());
-            let fk_inheritance = fk_inheritance_map
-                .get(&(
-                    table.schema_name.as_str(),
-                    table.table_name.as_str(),
-                    col.name.as_str(),
-                ))
-                .cloned();
+            let fk_inheritance = if fk_inheritance_map.is_empty() {
+                None
+            } else {
+                fk_inheritance_map
+                    .get(&(
+                        TableId::new(&table.schema_name, &table.table_name),
+                        col.name.clone(),
+                    ))
+                    .cloned()
+            };
             let effective_action = match (&fk_inheritance, current_action) {
                 (Some(inh), Some(ColumnAction::Keep))
                     if inh.status == FkInheritanceStatus::Inherited =>
@@ -719,98 +728,119 @@ pub fn compute_policy_privacy_summary(
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct PropagatableSignature {
-    action: ColumnAction,
-    key_name: Option<String>,
-    format_preserving: bool,
-    preserve_case: bool,
-}
-
-#[derive(Debug, Clone)]
-struct PropagatedOrigin<'a> {
-    source_schema: &'a str,
-    source_table: &'a str,
-    source_column: &'a str,
-    signature: PropagatableSignature,
-    transform_params: Option<TransformParams>,
-}
-
-struct FkPropEdge<'a> {
-    child_schema: &'a str,
-    child_table: &'a str,
-    parent_schema: &'a str,
-    parent_table: &'a str,
-    constraint_name: &'a str,
-    is_virtual: bool,
-    column_pairs: Vec<(&'a str, &'a str)>,
-}
-
-fn propagatable_signature(rule: &PolicyColumnRule) -> Option<PropagatableSignature> {
-    let key_name = rule
-        .key_name
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned);
+fn policy_column_rule_state(rule: &PolicyColumnRule) -> FkColumnRuleState {
     match rule.action {
-        ColumnAction::Tokenize => Some(PropagatableSignature {
-            action: ColumnAction::Tokenize,
-            key_name,
-            format_preserving: rule
-                .transform_params
+        ColumnAction::Keep => FkColumnRuleState::Keep,
+        ColumnAction::Drop => FkColumnRuleState::Drop,
+        ColumnAction::Tokenize => FkColumnRuleState::Propagatable(PropagatableGenerator::tokenize(
+            rule.key_name.as_deref(),
+            rule.transform_params
                 .as_ref()
                 .and_then(|p| p.format_preserving)
                 .unwrap_or(false),
-            preserve_case: true,
-        }),
-        ColumnAction::CharacterScramble => {
-            let params = rule.transform_params.as_ref()?;
-            if key_name.is_some()
-                && params.consistent == Some(true)
-                && params
-                    .consistent_with
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_none()
-            {
-                Some(PropagatableSignature {
-                    action: ColumnAction::CharacterScramble,
-                    key_name,
-                    format_preserving: false,
-                    preserve_case: params.preserve_case.unwrap_or(true),
-                })
-            } else {
-                None
-            }
-        }
-        _ => None,
+        )),
+        ColumnAction::CharacterScramble => rule
+            .transform_params
+            .as_ref()
+            .and_then(|params| {
+                PropagatableGenerator::character_scramble(
+                    params.preserve_case.unwrap_or(true),
+                    params.consistent == Some(true),
+                    rule.key_name.as_deref(),
+                    params.consistent_with.as_deref(),
+                )
+            })
+            .map_or_else(
+                || FkColumnRuleState::Other {
+                    label: rule.action.as_str().to_owned(),
+                },
+                FkColumnRuleState::Propagatable,
+            ),
+        other => FkColumnRuleState::Other {
+            label: other.as_str().to_owned(),
+        },
     }
 }
 
-fn resolve_policy_fk_inheritance<'a>(
-    definition: &'a PolicyDefinition,
-    catalog_tables: &'a [CatalogTableDto],
-) -> BTreeMap<(&'a str, &'a str, &'a str), ColumnFkInheritanceDto> {
-    let mut active_tables: BTreeMap<(&'a str, &'a str), BTreeMap<&'a str, &'a PolicyColumnRule>> =
-        BTreeMap::new();
-    for table in &definition.tables {
-        if table.mode != TableMode::DeIdentify {
-            continue;
+const fn to_policy_table_mode(mode: TableMode) -> PolicyTableMode {
+    match mode {
+        TableMode::DeIdentify => PolicyTableMode::DeIdentify,
+        TableMode::Truncate => PolicyTableMode::Truncate,
+        TableMode::PreserveDestination => PolicyTableMode::PreserveDestination,
+        TableMode::Incremental => PolicyTableMode::Incremental,
+    }
+}
+
+fn resolve_policy_fk_inheritance(
+    definition: &PolicyDefinition,
+    catalog_tables: &[CatalogTableDto],
+) -> BTreeMap<(TableId, String), ColumnFkInheritanceDto> {
+    let mut source_params: BTreeMap<(&str, &str, &str), Option<&TransformParams>> = BTreeMap::new();
+    let tables = definition
+        .tables
+        .iter()
+        .map(|table| {
+            if table.mode.emits_source_rows() {
+                for col in &table.columns {
+                    source_params.insert(
+                        (
+                            table.schema_name.as_str(),
+                            table.table_name.as_str(),
+                            col.column.as_str(),
+                        ),
+                        col.transform_params.as_ref(),
+                    );
+                }
+            }
+            FkPropagationTable {
+                table: TableId::new(&table.schema_name, &table.table_name),
+                mode: to_policy_table_mode(table.mode),
+                columns: table
+                    .columns
+                    .iter()
+                    .map(|col| FkPropagationColumn {
+                        name: col.column.clone(),
+                        rule: policy_column_rule_state(col),
+                        fk_override: col.fk_override,
+                    })
+                    .collect(),
+            }
+        })
+        .collect();
+
+    let mut edges = Vec::new();
+    for table in catalog_tables {
+        for fk in &table.foreign_keys {
+            edges.push(FkPropagationEdge {
+                child_table: TableId::new(&table.schema_name, &table.table_name),
+                parent_table: TableId::new(&fk.referenced_schema, &fk.referenced_table),
+                constraint_name: fk.constraint_name.clone(),
+                is_virtual: false,
+                column_pairs: fk
+                    .columns
+                    .iter()
+                    .zip(&fk.referenced_columns)
+                    .map(|(c, p)| (c.clone(), p.clone()))
+                    .collect(),
+            });
         }
-        let cols = table
-            .columns
-            .iter()
-            .map(|c| (c.column.as_str(), c))
-            .collect();
-        active_tables.insert(
-            (table.schema_name.as_str(), table.table_name.as_str()),
-            cols,
-        );
+    }
+    for vfk in definition.effective_virtual_foreign_keys() {
+        edges.push(FkPropagationEdge {
+            child_table: TableId::new(&vfk.child_schema, &vfk.child_table),
+            parent_table: TableId::new(&vfk.parent_schema, &vfk.parent_table),
+            constraint_name: vfk.name.clone(),
+            is_virtual: true,
+            column_pairs: vfk
+                .child_columns
+                .iter()
+                .zip(&vfk.parent_columns)
+                .map(|(c, p)| (c.clone(), p.clone()))
+                .collect(),
+        });
     }
 
-    let cycle_breaks: BTreeSet<(&str, &str, &str)> = definition
+    let cycle_break_edges = definition
         .subsetting
         .as_ref()
         .map(|s| {
@@ -818,219 +848,80 @@ fn resolve_policy_fk_inheritance<'a>(
                 .iter()
                 .map(|e| {
                     (
-                        e.from_schema.as_str(),
-                        e.from_table.as_str(),
-                        e.constraint_name.as_str(),
+                        TableId::new(&e.from_schema, &e.from_table),
+                        e.constraint_name.clone(),
                     )
                 })
                 .collect()
         })
         .unwrap_or_default();
 
-    let mut edges: Vec<FkPropEdge<'a>> = Vec::new();
-    for table in catalog_tables {
-        let child_key = (table.schema_name.as_str(), table.table_name.as_str());
-        if !active_tables.contains_key(&child_key) {
-            continue;
-        }
-        for fk in &table.foreign_keys {
-            let parent_key = (fk.referenced_schema.as_str(), fk.referenced_table.as_str());
-            if !active_tables.contains_key(&parent_key) {
-                continue;
-            }
-            if cycle_breaks.contains(&(
-                table.schema_name.as_str(),
-                table.table_name.as_str(),
-                fk.constraint_name.as_str(),
-            )) {
-                continue;
-            }
-            let column_pairs = fk
-                .columns
-                .iter()
-                .zip(&fk.referenced_columns)
-                .map(|(c, p)| (c.as_str(), p.as_str()))
-                .collect();
-            edges.push(FkPropEdge {
-                child_schema: table.schema_name.as_str(),
-                child_table: table.table_name.as_str(),
-                parent_schema: fk.referenced_schema.as_str(),
-                parent_table: fk.referenced_table.as_str(),
-                constraint_name: fk.constraint_name.as_str(),
-                is_virtual: false,
-                column_pairs,
-            });
-        }
-    }
-    for vfk in definition.effective_virtual_foreign_keys() {
-        let child_key = (vfk.child_schema.as_str(), vfk.child_table.as_str());
-        let parent_key = (vfk.parent_schema.as_str(), vfk.parent_table.as_str());
-        if !active_tables.contains_key(&child_key) || !active_tables.contains_key(&parent_key) {
-            continue;
-        }
-        if cycle_breaks.contains(&(
-            vfk.child_schema.as_str(),
-            vfk.child_table.as_str(),
-            vfk.name.as_str(),
-        )) {
-            continue;
-        }
-        let column_pairs = vfk
-            .child_columns
-            .iter()
-            .zip(&vfk.parent_columns)
-            .map(|(c, p)| (c.as_str(), p.as_str()))
-            .collect();
-        edges.push(FkPropEdge {
-            child_schema: vfk.child_schema.as_str(),
-            child_table: vfk.child_table.as_str(),
-            parent_schema: vfk.parent_schema.as_str(),
-            parent_table: vfk.parent_table.as_str(),
-            constraint_name: vfk.name.as_str(),
-            is_virtual: true,
-            column_pairs,
-        });
-    }
+    let diagnostics = propagate_fk_diagnostics(&FkPropagationInput {
+        tables,
+        edges,
+        cycle_break_edges,
+    });
 
-    if edges.is_empty() {
-        return BTreeMap::new();
-    }
-
-    let mut active_origins: BTreeMap<(&'a str, &'a str, &'a str), PropagatedOrigin<'a>> =
-        BTreeMap::new();
-    for ((schema, table), cols) in &active_tables {
-        for (col_name, rule) in cols {
-            if let Some(sig) = propagatable_signature(rule) {
-                active_origins.insert(
-                    (*schema, *table, *col_name),
-                    PropagatedOrigin {
-                        source_schema: schema,
-                        source_table: table,
-                        source_column: col_name,
-                        signature: sig,
-                        transform_params: rule.transform_params.clone(),
-                    },
-                );
-            }
-        }
-    }
-
-    let mut resolved: BTreeMap<(&'a str, &'a str, &'a str), ColumnFkInheritanceDto> =
-        BTreeMap::new();
-    let mut resolved_sig: BTreeMap<(&'a str, &'a str, &'a str), PropagatableSignature> =
-        BTreeMap::new();
-
-    let max_iterations = edges.len().saturating_add(2);
-    for _ in 0..max_iterations {
-        let mut changed = false;
-        for edge in &edges {
-            let Some(child_cols) = active_tables.get(&(edge.child_schema, edge.child_table)) else {
-                continue;
+    diagnostics
+        .outcomes
+        .into_iter()
+        .map(|(key, outcome)| {
+            let source_table_ref = outcome.source_table.to_string();
+            let inherited_action = match &outcome.generator {
+                PropagatableGenerator::Tokenize { .. } => ColumnAction::Tokenize,
+                PropagatableGenerator::CharacterScramble { .. } => ColumnAction::CharacterScramble,
             };
-            for (child_col, parent_col) in &edge.column_pairs {
-                let Some(parent_origin) = active_origins
-                    .get(&(edge.parent_schema, edge.parent_table, *parent_col))
-                    .cloned()
-                else {
-                    continue;
-                };
-                let Some(child_rule) = child_cols.get(*child_col).copied() else {
-                    continue;
-                };
-                if child_rule.action == ColumnAction::Drop {
-                    continue;
-                }
-                let child_key = (edge.child_schema, edge.child_table, *child_col);
-                let source_table_ref = format!(
-                    "{}.{}",
-                    parent_origin.source_schema, parent_origin.source_table
-                );
-
-                if child_rule.fk_override {
-                    if let std::collections::btree_map::Entry::Vacant(entry) =
-                        resolved.entry(child_key)
-                    {
-                        entry.insert(ColumnFkInheritanceDto {
-                            status: FkInheritanceStatus::Overridden,
-                            source_schema: parent_origin.source_schema.to_owned(),
-                            source_table: parent_origin.source_table.to_owned(),
-                            source_table_ref,
-                            source_column: parent_origin.source_column.to_owned(),
-                            constraint_name: edge.constraint_name.to_owned(),
-                            is_virtual: edge.is_virtual,
-                            inherited_action: parent_origin.signature.action,
-                            inherited_key_name: parent_origin.signature.key_name.clone(),
-                            inherited_transform_params: parent_origin.transform_params.clone(),
-                            conflict_reason: None,
-                        });
-                        changed = true;
-                    }
-                    continue;
-                }
-
-                if let Some(prev_sig) = resolved_sig.get(&child_key) {
-                    if *prev_sig != parent_origin.signature
-                        && let Some(entry) = resolved.get_mut(&child_key)
-                        && entry.status != FkInheritanceStatus::Conflict
-                    {
-                        entry.status = FkInheritanceStatus::Conflict;
-                        entry.conflict_reason = Some(format!(
-                            "diamond FK conflict between `{}.{}` and `{source_table_ref}.{}`",
-                            entry.source_table_ref,
-                            entry.source_column,
-                            parent_origin.source_column
-                        ));
-                        changed = true;
-                    }
-                    continue;
-                }
-
-                let child_sig = propagatable_signature(child_rule);
-                let (status, conflict_reason) = if child_rule.action == ColumnAction::Keep
-                    || child_sig.as_ref() == Some(&parent_origin.signature)
-                {
-                    (FkInheritanceStatus::Inherited, None)
-                } else {
-                    (
-                        FkInheritanceStatus::Conflict,
-                        Some(format!(
-                            "child rule `{}` conflicts with `{}` from `{source_table_ref}.{}`",
-                            child_rule.action.as_str(),
-                            parent_origin.signature.action.as_str(),
-                            parent_origin.source_column
-                        )),
-                    )
-                };
-
-                if status == FkInheritanceStatus::Inherited {
-                    active_origins.insert(child_key, parent_origin.clone());
-                }
-                resolved_sig.insert(child_key, parent_origin.signature.clone());
-                resolved.insert(
-                    child_key,
-                    ColumnFkInheritanceDto {
-                        status,
-                        source_schema: parent_origin.source_schema.to_owned(),
-                        source_table: parent_origin.source_table.to_owned(),
-                        source_table_ref,
-                        source_column: parent_origin.source_column.to_owned(),
-                        constraint_name: edge.constraint_name.to_owned(),
-                        is_virtual: edge.is_virtual,
-                        inherited_action: parent_origin.signature.action,
-                        inherited_key_name: parent_origin.signature.key_name.clone(),
-                        inherited_transform_params: parent_origin.transform_params.clone(),
-                        conflict_reason,
-                    },
-                );
-                changed = true;
-            }
-        }
-        if !changed {
-            break;
-        }
-    }
-
-    resolved
+            let inherited_key_name = outcome.generator.key_ref().map(str::to_owned);
+            let inherited_transform_params = source_params
+                .get(&(
+                    outcome.source_table.schema.as_str(),
+                    outcome.source_table.name.as_str(),
+                    outcome.source_column.as_str(),
+                ))
+                .and_then(|p| (*p).cloned());
+            let (status, conflict_reason) = match outcome.status {
+                FkPropagationStatus::Inherited => (FkInheritanceStatus::Inherited, None),
+                FkPropagationStatus::Overridden => (FkInheritanceStatus::Overridden, None),
+                FkPropagationStatus::Conflict(FkPropagationConflict::Diamond {
+                    first_parent_table,
+                    first_parent_column,
+                    second_parent_table,
+                    second_parent_column,
+                }) => (
+                    FkInheritanceStatus::Conflict,
+                    Some(format!(
+                        "diamond FK conflict between `{first_parent_table}.{first_parent_column}` and `{second_parent_table}.{second_parent_column}`",
+                    )),
+                ),
+                FkPropagationStatus::Conflict(FkPropagationConflict::ExplicitRule {
+                    child_rule_label,
+                    parent_rule_label,
+                }) => (
+                    FkInheritanceStatus::Conflict,
+                    Some(format!(
+                        "child rule `{child_rule_label}` conflicts with `{parent_rule_label}` from `{source_table_ref}.{}`",
+                        outcome.source_column
+                    )),
+                ),
+            };
+            (
+                key,
+                ColumnFkInheritanceDto {
+                    status,
+                    source_schema: outcome.source_table.schema,
+                    source_table: outcome.source_table.name,
+                    source_table_ref,
+                    source_column: outcome.source_column,
+                    constraint_name: outcome.constraint_name,
+                    is_virtual: outcome.is_virtual,
+                    inherited_action,
+                    inherited_key_name,
+                    inherited_transform_params,
+                    conflict_reason,
+                },
+            )
+        })
+        .collect()
 }
 
 /// Coarse canonical logical type family used for cross-table column compatibility scoring.
@@ -4615,5 +4506,101 @@ mod tests {
             crate::models::FkInheritanceStatus::Conflict
         );
         assert!(conflict_fk.conflict_reason.is_some());
+    }
+
+    #[test]
+    fn resolve_policy_fk_inheritance_preserves_transform_params_from_incremental_parent() {
+        let catalog_tables = vec![
+            CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                primary_key: vec!["patient_id".to_owned()],
+                estimated_rows: Some(100),
+                estimated_bytes: None,
+                description: None,
+                columns: Vec::new(),
+                foreign_keys: Vec::new(),
+            },
+            CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "encounters".to_owned(),
+                primary_key: vec!["encounter_id".to_owned()],
+                estimated_rows: Some(250),
+                estimated_bytes: None,
+                description: None,
+                columns: Vec::new(),
+                foreign_keys: vec![crate::models::CatalogFkDto {
+                    constraint_name: "fk_encounters_patients".to_owned(),
+                    columns: vec!["patient_id".to_owned()],
+                    referenced_schema: "dbo".to_owned(),
+                    referenced_table: "patients".to_owned(),
+                    referenced_columns: vec!["patient_id".to_owned()],
+                }],
+            },
+        ];
+
+        let expected_params = TransformParams {
+            format_preserving: Some(true),
+            ..Default::default()
+        };
+
+        let definition = PolicyDefinition {
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            tables: vec![
+                PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "patients".to_owned(),
+                    mode: TableMode::Incremental,
+                    incremental: None,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "patient_id".to_owned(),
+                        action: ColumnAction::Tokenize,
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        entity_type: None,
+                        key_name: Some("patient_id_key".to_owned()),
+                        transform_params: Some(expected_params.clone()),
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    }],
+                    rows: Vec::new(),
+                },
+                PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "encounters".to_owned(),
+                    mode: TableMode::Incremental,
+                    incremental: None,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "patient_id".to_owned(),
+                        action: ColumnAction::Keep,
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    }],
+                    rows: Vec::new(),
+                },
+            ],
+        };
+
+        let resolved = resolve_policy_fk_inheritance(&definition, &catalog_tables);
+        let child_fk = resolved
+            .get(&(TableId::new("dbo", "encounters"), "patient_id".to_owned()))
+            .expect("expected fk inheritance for incremental tables");
+        assert_eq!(
+            child_fk.status,
+            crate::models::FkInheritanceStatus::Inherited
+        );
+        assert_eq!(child_fk.inherited_transform_params, Some(expected_params));
     }
 }
