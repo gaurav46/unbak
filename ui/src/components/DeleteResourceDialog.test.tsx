@@ -240,4 +240,69 @@ describe('DeleteResourceDialog', () => {
     fireEvent.submit(form!);
     expect(onConfirm).toHaveBeenCalledTimes(1);
   });
+
+  it('keeps a persistent polite role="status" container mounted for async impactNotice updates without affecting default layout', () => {
+    const { rerender } = render(
+      <DeleteResourceDialog
+        open={true}
+        resourceLabel="source connection"
+        resourceName="prod-orders-pg"
+        deleting={false}
+        error={null}
+        onCancel={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    expect(dialog).toHaveClass('max-w-md');
+    const statusRegion = within(dialog).getByRole('status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toHaveClass('sr-only');
+    expect(statusRegion).toHaveTextContent('');
+
+    rerender(
+      <DeleteResourceDialog
+        open={true}
+        resourceLabel="source connection"
+        resourceName="prod-orders-pg"
+        impactNotice={
+          <div data-testid="delete-impact-note">
+            Checking dependent pipelines, policies, and snapshots…
+          </div>
+        }
+        deleting={false}
+        error={null}
+        onCancel={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    );
+
+    expect(within(dialog).getByRole('status')).toBe(statusRegion);
+    expect(statusRegion).not.toHaveClass('sr-only');
+    expect(statusRegion).toHaveTextContent(
+      /checking dependent pipelines, policies, and snapshots/i,
+    );
+
+    rerender(
+      <DeleteResourceDialog
+        open={true}
+        resourceLabel="source connection"
+        resourceName="prod-orders-pg"
+        impactNotice={<div data-testid="delete-impact-summary">Blocking dependencies (2)</div>}
+        deleting={false}
+        error="Cannot delete while dependencies exist."
+        onCancel={vi.fn()}
+        onConfirm={vi.fn()}
+      />,
+    );
+
+    expect(within(dialog).getByRole('status')).toBe(statusRegion);
+    expect(statusRegion).not.toHaveClass('sr-only');
+    expect(statusRegion).toHaveTextContent(/blocking dependencies \(2\)/i);
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      'Cannot delete while dependencies exist.',
+    );
+  });
 });

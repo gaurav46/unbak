@@ -117,7 +117,14 @@ function DeleteResourceDialogBody({
         </div>
       </div>
 
-      {impactNotice}
+      <div
+        role="status"
+        aria-live="polite"
+        aria-atomic="true"
+        className={impactNotice ? undefined : 'sr-only'}
+      >
+        {impactNotice}
+      </div>
 
       <div>
         <label htmlFor={inputId} className="block text-xs font-medium text-slate-700">
