@@ -6666,6 +6666,79 @@ fn try_adjust_retained_permit(
     }
 }
 
+#[derive(Clone, Copy)]
+struct WindowPermitRequest {
+    retained_permit_bytes: Option<usize>,
+    fresh_permit_bytes: usize,
+    index_budget_bytes: usize,
+    acc_held_bytes: usize,
+    overflow_context: &'static str,
+}
+
+enum WindowPermitOutcome {
+    Reused(Option<BudgetPermit>),
+    Acquired(Option<BudgetPermit>),
+}
+
+/// Prepare a window's `ByteBudget` permit, reusing the retained permit when possible or releasing
+/// all buffers before awaiting a fresh permit under contention.
+fn prepare_window_permit(
+    permit: &mut Option<BudgetPermit>,
+    req: WindowPermitRequest,
+    rt: &MetadataScanRuntime<'_>,
+    release_buffers: impl FnOnce(),
+) -> BakResult<WindowPermitOutcome> {
+    if try_adjust_retained_permit(permit, req.retained_permit_bytes, rt.budget)? {
+        let index_permit = if req.index_budget_bytes > 0 {
+            let active = permit
+                .as_mut()
+                .ok_or_else(|| BakError::Core(CoreError::bug("missing retained permit")))?;
+            Some(
+                active
+                    .split(req.index_budget_bytes)
+                    .map_err(BakError::Core)?,
+            )
+        } else {
+            None
+        };
+        return Ok(WindowPermitOutcome::Reused(index_permit));
+    }
+
+    // Release all retained buffers before releasing the permit and awaiting `ByteBudget` to
+    // prevent hold-and-wait deadlock under contention.
+    release_buffers();
+    *permit = None;
+
+    let total_permit_bytes = req
+        .fresh_permit_bytes
+        .checked_add(req.index_budget_bytes)
+        .ok_or(BakError::Overflow {
+            context: req.overflow_context,
+        })?;
+    let combined_bytes = req.acc_held_bytes.saturating_add(total_permit_bytes);
+    if combined_bytes > rt.budget.capacity() {
+        return Err(BakError::Core(CoreError::BudgetExceeded {
+            requested: combined_bytes,
+            capacity: rt.budget.capacity(),
+        }));
+    }
+    let mut new_permit = rt
+        .rt_handle
+        .block_on(rt.budget.acquire_cancellable(total_permit_bytes, rt.cancel))
+        .map_err(BakError::Core)?;
+    let index_permit = if req.index_budget_bytes > 0 {
+        Some(
+            new_permit
+                .split(req.index_budget_bytes)
+                .map_err(BakError::Core)?,
+        )
+    } else {
+        None
+    };
+    *permit = Some(new_permit);
+    Ok(WindowPermitOutcome::Acquired(index_permit))
+}
+
 /// Reused scratch and output buffers for `MSSQLBAK` v2 metadata window scanning.
 ///
 /// Fields are ordered so all buffers drop before `permit` is released back to `ByteBudget`.
@@ -6684,12 +6757,6 @@ impl MetadataV2ScratchBuffers {
         }
     }
 
-    fn release_all(&mut self) {
-        self.comp_scratch = Vec::new();
-        self.window_buf = Vec::new();
-        self.permit = None;
-    }
-
     fn prepare_window(
         &mut self,
         plan: &MetadataV2WindowPlan,
@@ -6704,54 +6771,34 @@ impl MetadataV2ScratchBuffers {
             .and_then(|v| v.checked_add(MTF_CARRY_BUFFER_BYTES))
             .and_then(|v| v.checked_add(index_budget_bytes));
 
-        if try_adjust_retained_permit(&mut self.permit, retained_permit_bytes, rt.budget)? {
-            let index_permit = if index_budget_bytes > 0 {
-                let active = self
-                    .permit
-                    .as_mut()
-                    .ok_or_else(|| BakError::Core(CoreError::bug("missing retained permit")))?;
-                Some(active.split(index_budget_bytes).map_err(BakError::Core)?)
-            } else {
-                None
-            };
-            ensure_capacity_exact(&mut self.comp_scratch, retained_comp);
-            ensure_capacity_exact(&mut self.window_buf, retained_window);
-            return Ok(index_permit);
-        }
+        let outcome = prepare_window_permit(
+            &mut self.permit,
+            WindowPermitRequest {
+                retained_permit_bytes,
+                fresh_permit_bytes: plan.permit_bytes,
+                index_budget_bytes,
+                acc_held_bytes,
+                overflow_context: "v2_metadata_window_index_permit",
+            },
+            rt,
+            || {
+                self.comp_scratch = Vec::new();
+                self.window_buf = Vec::new();
+            },
+        )?;
 
-        // Release all retained buffers and permit before awaiting `ByteBudget` to prevent
-        // hold-and-wait deadlock under contention.
-        self.release_all();
-        let total_permit_bytes =
-            plan.permit_bytes
-                .checked_add(index_budget_bytes)
-                .ok_or(BakError::Overflow {
-                    context: "v2_metadata_window_index_permit",
-                })?;
-        let combined_bytes = acc_held_bytes.saturating_add(total_permit_bytes);
-        if combined_bytes > rt.budget.capacity() {
-            return Err(BakError::Core(CoreError::BudgetExceeded {
-                requested: combined_bytes,
-                capacity: rt.budget.capacity(),
-            }));
+        match outcome {
+            WindowPermitOutcome::Reused(index_permit) => {
+                ensure_capacity_exact(&mut self.comp_scratch, retained_comp);
+                ensure_capacity_exact(&mut self.window_buf, retained_window);
+                Ok(index_permit)
+            }
+            WindowPermitOutcome::Acquired(index_permit) => {
+                self.comp_scratch = Vec::with_capacity(plan.comp_scratch_bytes);
+                self.window_buf = Vec::with_capacity(plan.window_uncomp);
+                Ok(index_permit)
+            }
         }
-        let mut new_permit = rt
-            .rt_handle
-            .block_on(rt.budget.acquire_cancellable(total_permit_bytes, rt.cancel))
-            .map_err(BakError::Core)?;
-        let index_permit = if index_budget_bytes > 0 {
-            Some(
-                new_permit
-                    .split(index_budget_bytes)
-                    .map_err(BakError::Core)?,
-            )
-        } else {
-            None
-        };
-        self.permit = Some(new_permit);
-        self.comp_scratch = Vec::with_capacity(plan.comp_scratch_bytes);
-        self.window_buf = Vec::with_capacity(plan.window_uncomp);
-        Ok(index_permit)
     }
 }
 
@@ -6771,11 +6818,6 @@ impl MetadataUncompressedBuffer {
         }
     }
 
-    fn release_all(&mut self) {
-        self.window_buf = Vec::new();
-        self.permit = None;
-    }
-
     fn prepare_window(
         &mut self,
         read_len: usize,
@@ -6789,58 +6831,39 @@ impl MetadataUncompressedBuffer {
             .checked_add(MTF_CARRY_BUFFER_BYTES)
             .and_then(|v| v.checked_add(index_budget_bytes));
 
-        if try_adjust_retained_permit(&mut self.permit, retained_permit_bytes, rt.budget)? {
-            let index_permit = if index_budget_bytes > 0 {
-                let active = self
-                    .permit
-                    .as_mut()
-                    .ok_or_else(|| BakError::Core(CoreError::bug("missing retained permit")))?;
-                Some(active.split(index_budget_bytes).map_err(BakError::Core)?)
-            } else {
-                None
-            };
-            if self.window_buf.capacity() < retained_window {
-                self.window_buf.clear();
-                self.window_buf.reserve_exact(retained_window);
-            }
-            if read_len <= self.window_buf.len() {
-                self.window_buf.truncate(read_len);
-            } else {
-                self.window_buf.resize(read_len, 0);
-            }
-            return Ok(index_permit);
-        }
+        let outcome = prepare_window_permit(
+            &mut self.permit,
+            WindowPermitRequest {
+                retained_permit_bytes,
+                fresh_permit_bytes: permit_bytes,
+                index_budget_bytes,
+                acc_held_bytes,
+                overflow_context: "mtf_metadata_window_index_permit",
+            },
+            rt,
+            || {
+                self.window_buf = Vec::new();
+            },
+        )?;
 
-        self.release_all();
-        let total_permit_bytes =
-            permit_bytes
-                .checked_add(index_budget_bytes)
-                .ok_or(BakError::Overflow {
-                    context: "mtf_metadata_window_index_permit",
-                })?;
-        let combined_bytes = acc_held_bytes.saturating_add(total_permit_bytes);
-        if combined_bytes > rt.budget.capacity() {
-            return Err(BakError::Core(CoreError::BudgetExceeded {
-                requested: combined_bytes,
-                capacity: rt.budget.capacity(),
-            }));
+        match outcome {
+            WindowPermitOutcome::Reused(index_permit) => {
+                if self.window_buf.capacity() < retained_window {
+                    self.window_buf.clear();
+                    self.window_buf.reserve_exact(retained_window);
+                }
+                if read_len <= self.window_buf.len() {
+                    self.window_buf.truncate(read_len);
+                } else {
+                    self.window_buf.resize(read_len, 0);
+                }
+                Ok(index_permit)
+            }
+            WindowPermitOutcome::Acquired(index_permit) => {
+                self.window_buf = vec![0u8; read_len];
+                Ok(index_permit)
+            }
         }
-        let mut new_permit = rt
-            .rt_handle
-            .block_on(rt.budget.acquire_cancellable(total_permit_bytes, rt.cancel))
-            .map_err(BakError::Core)?;
-        let index_permit = if index_budget_bytes > 0 {
-            Some(
-                new_permit
-                    .split(index_budget_bytes)
-                    .map_err(BakError::Core)?,
-            )
-        } else {
-            None
-        };
-        self.permit = Some(new_permit);
-        self.window_buf = vec![0u8; read_len];
-        Ok(index_permit)
     }
 }
 
@@ -9767,6 +9790,97 @@ mod tests {
 
         assert!(reused_ptrs_same, "both v2 buffers should be reused");
         assert_eq!(final_in_use, 0, "permit released on drop");
+    }
+
+    #[tokio::test]
+    async fn metadata_uncompressed_buffer_reuses_splits_rejects_and_releases_on_drop() {
+        let budget_cap = 512 * 1024;
+        let budget = Arc::new(ByteBudget::new(budget_cap).expect("512 KiB budget"));
+        let cancel = CancellationToken::new();
+        let rt_handle = tokio::runtime::Handle::current();
+
+        tokio::task::spawn_blocking(move || {
+            let rt = MetadataScanRuntime {
+                budget: budget.as_ref(),
+                rt_handle: &rt_handle,
+                cancel: &cancel,
+            };
+            let mut buffer = MetadataUncompressedBuffer::new();
+
+            // Window 1: fresh acquisition with index permit splitting.
+            let read_len_1 = 128 * 1024;
+            let permit_bytes_1 = read_len_1 + MTF_CARRY_BUFFER_BYTES;
+            let index_budget_1 = 16 * 1024;
+            let idx_permit_1 = buffer
+                .prepare_window(read_len_1, permit_bytes_1, index_budget_1, 0, &rt)
+                .expect("window 1")
+                .expect("index permit 1");
+            assert_eq!(buffer.window_buf.len(), read_len_1);
+            assert_eq!(idx_permit_1.bytes(), index_budget_1);
+            assert_eq!(budget.stats().in_use, permit_bytes_1 + index_budget_1);
+            let win_ptr = buffer.window_buf.as_ptr();
+            drop(idx_permit_1);
+            assert_eq!(budget.stats().in_use, permit_bytes_1);
+
+            // Window 2: smaller window reuses allocation in place, truncates length, and splits
+            // index_budget_bytes from the retained permit.
+            let read_len_2 = 64 * 1024;
+            let permit_bytes_2 = read_len_2 + MTF_CARRY_BUFFER_BYTES;
+            let index_budget_2 = 8 * 1024;
+            let idx_permit_2 = buffer
+                .prepare_window(read_len_2, permit_bytes_2, index_budget_2, 0, &rt)
+                .expect("window 2")
+                .expect("index permit 2");
+            assert_eq!(
+                buffer.window_buf.as_ptr(),
+                win_ptr,
+                "uncompressed window buffer should be reused on shrink"
+            );
+            assert_eq!(buffer.window_buf.len(), read_len_2);
+            assert_eq!(idx_permit_2.bytes(), index_budget_2);
+            drop(idx_permit_2);
+
+            // Window 3: growing back within retained capacity keeps allocation and resizes length.
+            let read_len_3 = 96 * 1024;
+            let permit_bytes_3 = read_len_3 + MTF_CARRY_BUFFER_BYTES;
+            let idx_permit_3 = buffer
+                .prepare_window(read_len_3, permit_bytes_3, 0, 0, &rt)
+                .expect("window 3");
+            assert!(idx_permit_3.is_none());
+            assert_eq!(
+                buffer.window_buf.as_ptr(),
+                win_ptr,
+                "uncompressed window buffer should be reused on resize within capacity"
+            );
+            assert_eq!(buffer.window_buf.len(), read_len_3);
+
+            // Window 4: exceeding budget capacity returns BudgetExceeded and releases retained
+            // buffer and permit before failing.
+            let err = buffer
+                .prepare_window(budget_cap, budget_cap + MTF_CARRY_BUFFER_BYTES, 0, 0, &rt)
+                .expect_err("over-capacity request must fail");
+            assert!(
+                matches!(
+                    err,
+                    BakError::Core(CoreError::BudgetExceeded { capacity, .. })
+                        if capacity == budget_cap
+                ),
+                "expected BudgetExceeded, got {err:?}"
+            );
+            assert_eq!(buffer.window_buf.capacity(), 0);
+            assert_eq!(budget.stats().in_use, 0);
+
+            // Re-acquire after failure and verify drop releases the permit completely.
+            let idx_permit_4 = buffer
+                .prepare_window(read_len_2, permit_bytes_2, 0, 0, &rt)
+                .expect("window 4 after rejection");
+            assert!(idx_permit_4.is_none());
+            assert_eq!(budget.stats().in_use, permit_bytes_2);
+            drop(buffer);
+            assert_eq!(budget.stats().in_use, 0, "permit released on drop");
+        })
+        .await
+        .expect("blocking task");
     }
 
     #[tokio::test]
