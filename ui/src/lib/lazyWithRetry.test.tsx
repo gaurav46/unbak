@@ -127,4 +127,46 @@ describe('lazyWithRetry', () => {
     expect(screen.getByText('Panel ready')).toBeInTheDocument();
     expect(importer).toHaveBeenCalledTimes(callsAfterSuccess);
   });
+
+  it('resetIfFailed() does not cancel in-flight retries when called while loading', async () => {
+    let attempts = 0;
+    let rejectFirstAttempt: ((err: Error) => void) | null = null;
+    const importer = vi.fn(() => {
+      attempts += 1;
+      if (attempts === 1) {
+        return new Promise<{ default: () => React.JSX.Element }>((_resolve, reject) => {
+          rejectFirstAttempt = reject;
+        });
+      }
+      if (attempts <= MAX_LAZY_RETRIES) {
+        return Promise.reject(
+          new TypeError(`Failed to fetch dynamically imported module: Shared-${attempts}.js`),
+        );
+      }
+      return Promise.resolve({ default: () => <div>Recovered after mid-flight reset</div> });
+    });
+
+    const LazyShared = lazyWithRetry(importer);
+
+    render(
+      <ErrorBoundary title="Unable to display Shared.">
+        <Suspense fallback={<div>Loading…</div>}>
+          <LazyShared />
+        </Suspense>
+      </ErrorBoundary>,
+    );
+
+    expect(screen.getByText('Loading…')).toBeInTheDocument();
+    expect(importer).toHaveBeenCalledTimes(1);
+
+    // Simulates StrictMode cleanup or a sibling consumer unmounting mid-load.
+    LazyShared.resetIfFailed();
+
+    // Rejecting the first attempt must still trigger automatic retries rather than failing immediately.
+    rejectFirstAttempt!(new TypeError('Failed to fetch dynamically imported module: Shared-1.js'));
+
+    expect(await screen.findByText('Recovered after mid-flight reset')).toBeInTheDocument();
+    expect(importer).toHaveBeenCalledTimes(MAX_LAZY_RETRIES + 1);
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+  });
 });

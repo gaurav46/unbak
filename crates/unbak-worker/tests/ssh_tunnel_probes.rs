@@ -94,6 +94,7 @@ struct TestBastionServer {
     allowed_pubkey: Option<PublicKey>,
     allowed_password: Option<String>,
     target_map: Arc<HashMap<(String, u16), SocketAddr>>,
+    direct_tcpip_opens: Arc<AtomicUsize>,
 }
 
 struct TestBastionHandler {
@@ -142,6 +143,7 @@ impl Handler for TestBastionHandler {
         reply: ChannelOpenHandle,
         _session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.cfg.direct_tcpip_opens.fetch_add(1, Ordering::SeqCst);
         let port = u16::try_from(port_to_connect).unwrap_or(0);
         let mapped = self
             .cfg
@@ -165,12 +167,12 @@ impl Handler for TestBastionHandler {
     }
 }
 
-async fn spawn_test_bastion(
+async fn spawn_test_bastion_with_metrics(
     allowed_user: &str,
     allowed_pubkey: Option<PublicKey>,
     allowed_password: Option<String>,
     target_map: HashMap<(String, u16), SocketAddr>,
-) -> (SocketAddr, String) {
+) -> (SocketAddr, String, Arc<AtomicUsize>) {
     let host_key = generate_ed25519_key();
     let fingerprint = host_key
         .public_key()
@@ -187,17 +189,31 @@ async fn spawn_test_bastion(
         .expect("bind test bastion");
     let addr = listener.local_addr().expect("bastion local_addr");
 
+    let direct_tcpip_opens = Arc::new(AtomicUsize::new(0));
     let mut server = TestBastionServer {
         allowed_user: allowed_user.to_owned(),
         allowed_pubkey,
         allowed_password,
         target_map: Arc::new(target_map),
+        direct_tcpip_opens: Arc::clone(&direct_tcpip_opens),
     };
 
     tokio::spawn(async move {
         let _ = server.run_on_socket(cfg, &listener).await;
     });
 
+    (addr, fingerprint, direct_tcpip_opens)
+}
+
+async fn spawn_test_bastion(
+    allowed_user: &str,
+    allowed_pubkey: Option<PublicKey>,
+    allowed_password: Option<String>,
+    target_map: HashMap<(String, u16), SocketAddr>,
+) -> (SocketAddr, String) {
+    let (addr, fingerprint, _opens) =
+        spawn_test_bastion_with_metrics(allowed_user, allowed_pubkey, allowed_password, target_map)
+            .await;
     (addr, fingerprint)
 }
 
@@ -961,5 +977,126 @@ async fn ssh_tunnel_encrypted_key_decode_does_not_block_current_thread_runtime()
     assert!(
         !err.message.contains(&wrong_passphrase) && !err.hint.contains(&wrong_passphrase),
         "error must not leak passphrase"
+    );
+}
+
+#[tokio::test]
+async fn ssh_tunnel_clickhouse_probe_reuses_single_direct_tcpip_channel_across_stages() {
+    let recorded_queries = Arc::new(Mutex::new(Vec::<String>::new()));
+    let ch_password = format!("ch-reuse-{}", Uuid::new_v4());
+    let bastion_password = format!("bastion-reuse-{}", Uuid::new_v4());
+
+    let expected_pw = ch_password.clone();
+    let queries_state = Arc::clone(&recorded_queries);
+    let app = Router::new()
+        .route(
+            "/",
+            post(
+                move |State(queries): State<Arc<Mutex<Vec<String>>>>,
+                      headers: HeaderMap,
+                      body: String| {
+                    let expected_pw = expected_pw.clone();
+                    async move {
+                        let u = headers
+                            .get("x-clickhouse-user")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        let k = headers
+                            .get("x-clickhouse-key")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("");
+                        if u != "ch_writer" || k != expected_pw.as_str() {
+                            return (StatusCode::UNAUTHORIZED, "unauthorized".to_owned());
+                        }
+                        queries.lock().await.push(body.clone());
+                        if body.contains("SELECT 1") {
+                            return (StatusCode::OK, "1\n".to_owned());
+                        }
+                        if body.contains("system.databases") {
+                            return (StatusCode::OK, "analytics\n".to_owned());
+                        }
+                        (StatusCode::OK, String::new())
+                    }
+                },
+            ),
+        )
+        .with_state(queries_state);
+
+    let ch_listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+        .await
+        .expect("bind mock ch");
+    let ch_addr = ch_listener.local_addr().expect("ch addr");
+    tokio::spawn(async move {
+        let _ = axum::serve(ch_listener, app).await;
+    });
+
+    let mut target_map = HashMap::new();
+    target_map.insert(("10.42.9.25".to_owned(), 8123), ch_addr);
+
+    let (bastion_addr, bastion_fp, direct_tcpip_opens) = spawn_test_bastion_with_metrics(
+        "bastion-ops",
+        None,
+        Some(bastion_password.clone()),
+        target_map,
+    )
+    .await;
+
+    let kek: Arc<dyn KekProvider> = Arc::new(StaticKekProvider::new("test-kek", 0x9a));
+    let wrapped_ch = wrap_test_secret(
+        &kek,
+        "sink_credential",
+        &json!({"username": "ch_writer", "password": &ch_password}).to_string(),
+    )
+    .await;
+    let wrapped_ssh = wrap_test_secret(&kek, "ssh_tunnel_credential", &bastion_password).await;
+
+    let cfg = json!({
+        "endpoint": "http://10.42.9.25:8123",
+        "database": "analytics",
+        "ssh_tunnel_method": "password",
+        "ssh_tunnel_host": bastion_addr.ip().to_string(),
+        "ssh_tunnel_port": bastion_addr.port(),
+        "ssh_tunnel_user": "bastion-ops",
+        "ssh_tunnel_host_key_fingerprint": bastion_fp
+    });
+
+    let lease = make_probe_lease(
+        ProbeJobTargetKind::Sink,
+        "clickhouse",
+        cfg,
+        Some(wrapped_ch),
+        Some(wrapped_ssh),
+    );
+    let runtime =
+        WorkerProbeRuntime::new(Some(kek), ProbePolicy::allow_loopback_for_tests(), None, 4);
+    let resp = execute_probe_job("worker-test", &lease, &runtime).await;
+    assert!(
+        resp.ok,
+        "expected tunneled clickhouse probe to pass: {:?}",
+        resp.steps
+    );
+    assert_eq!(resp.steps.len(), 3);
+    assert_eq!(resp.steps[0].name, "SSH Tunnel");
+    assert_eq!(resp.steps[0].status, ProbeStepStatus::Pass);
+    assert_eq!(resp.steps[1].name, "TLS & Credentials");
+    assert_eq!(resp.steps[1].status, ProbeStepStatus::Pass);
+    assert_eq!(resp.steps[2].name, "Write Access");
+    assert_eq!(resp.steps[2].status, ProbeStepStatus::Pass);
+
+    let queries = recorded_queries.lock().await;
+    assert!(queries.iter().any(|q| q.contains("SELECT 1")));
+    assert!(queries.iter().any(|q| q.contains("system.databases")));
+    assert!(queries.iter().any(|q| q.starts_with("CREATE TABLE ")));
+    assert!(queries.iter().any(|q| q.starts_with("INSERT INTO ")));
+    assert!(
+        queries
+            .iter()
+            .any(|q| q.starts_with("DROP TABLE IF EXISTS "))
+    );
+
+    assert_eq!(
+        direct_tcpip_opens.load(Ordering::SeqCst),
+        1,
+        "tunneled ClickHouse probe must open exactly one direct-tcpip SSH channel across Stage 1 and Stage 2"
     );
 }

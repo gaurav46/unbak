@@ -1372,3 +1372,404 @@ async fn list_classifications_http_pagination_clamping_and_filters() {
     assert!(filtered.has_reviewed);
     assert!(!filtered.has_more);
 }
+
+#[tokio::test]
+async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_fk_inheritance() {
+    use unbak_server::models::{
+        CatalogFkDto, FkInheritanceStatus, IncrementalWriteStrategy, PolicyIncrementalConfig,
+        PrivacyStatus,
+    };
+
+    assert!(TableMode::DeIdentify.emits_source_rows());
+    assert!(TableMode::Incremental.emits_source_rows());
+    assert!(!TableMode::Truncate.emits_source_rows());
+    assert!(!TableMode::PreserveDestination.emits_source_rows());
+
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(store.clone()));
+    let admin_tok = create_and_login(&app, &store, "inc_ph_admin", vec![Role::Admin]).await;
+
+    let (st, conn) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "inc-privacy-source",
+            "kind": "postgres",
+            "config": { "host": "db.example.com", "port": 5432, "database": "synth" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create connection: {conn}");
+    let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+    let (st, sink) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "inc-privacy-sink",
+            "kind": "clickhouse",
+            "config": { "url": "https://ch.example.com:8443", "database": "synth" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create sink: {sink}");
+    let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink id");
+
+    let patients_table = CatalogTableDto {
+        id: Uuid::new_v4(),
+        schema_name: "dbo".to_owned(),
+        table_name: "patients".to_owned(),
+        primary_key: vec!["patient_id".to_owned()],
+        estimated_rows: Some(100),
+        estimated_bytes: Some(8192),
+        description: None,
+        foreign_keys: Vec::new(),
+        columns: vec![
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 0,
+                name: "patient_id".to_owned(),
+                native_type: "varchar(64)".to_owned(),
+                logical_type: "utf8".to_owned(),
+                nullable: false,
+                is_primary_key: true,
+                unsupported_reason: None,
+                classification_label: Some("phi.direct".to_owned()),
+                description: None,
+            },
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 1,
+                name: "ssn".to_owned(),
+                native_type: "varchar(16)".to_owned(),
+                logical_type: "utf8".to_owned(),
+                nullable: true,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: Some("phi.direct".to_owned()),
+                description: None,
+            },
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 2,
+                name: "email".to_owned(),
+                native_type: "varchar(255)".to_owned(),
+                logical_type: "utf8".to_owned(),
+                nullable: true,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: Some("pii".to_owned()),
+                description: None,
+            },
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 3,
+                name: "updated_at".to_owned(),
+                native_type: "bigint".to_owned(),
+                logical_type: "int64".to_owned(),
+                nullable: false,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: Some("public".to_owned()),
+                description: None,
+            },
+        ],
+    };
+
+    let encounters_table = CatalogTableDto {
+        id: Uuid::new_v4(),
+        schema_name: "dbo".to_owned(),
+        table_name: "encounters".to_owned(),
+        primary_key: vec!["encounter_id".to_owned()],
+        estimated_rows: Some(500),
+        estimated_bytes: Some(16384),
+        description: None,
+        foreign_keys: vec![CatalogFkDto {
+            constraint_name: "fk_encounters_patients".to_owned(),
+            columns: vec!["patient_id".to_owned()],
+            referenced_schema: "dbo".to_owned(),
+            referenced_table: "patients".to_owned(),
+            referenced_columns: vec!["patient_id".to_owned()],
+        }],
+        columns: vec![
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 0,
+                name: "encounter_id".to_owned(),
+                native_type: "varchar(64)".to_owned(),
+                logical_type: "utf8".to_owned(),
+                nullable: false,
+                is_primary_key: true,
+                unsupported_reason: None,
+                classification_label: Some("public".to_owned()),
+                description: None,
+            },
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 1,
+                name: "patient_id".to_owned(),
+                native_type: "varchar(64)".to_owned(),
+                logical_type: "utf8".to_owned(),
+                nullable: false,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: Some("phi.direct".to_owned()),
+                description: None,
+            },
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 2,
+                name: "updated_at".to_owned(),
+                native_type: "bigint".to_owned(),
+                logical_type: "int64".to_owned(),
+                nullable: false,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: Some("public".to_owned()),
+                description: None,
+            },
+        ],
+    };
+
+    let snapshot = store
+        .register_snapshot(
+            conn_id,
+            "snap-inc-privacy-v1".to_owned(),
+            Some("synth".to_owned()),
+            None,
+            vec![patients_table, encounters_table],
+        )
+        .await
+        .expect("register snapshot");
+
+    let build_definition = |parent_mode: TableMode, child_mode: TableMode| PolicyDefinition {
+        tables: vec![
+            PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                mode: parent_mode,
+                incremental: (parent_mode == TableMode::Incremental).then(|| {
+                    PolicyIncrementalConfig {
+                        watermark_column: "updated_at".to_owned(),
+                        write_strategy: IncrementalWriteStrategy::Upsert,
+                        lookback_seconds: None,
+                    }
+                }),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "patient_id".to_owned(),
+                        action: ColumnAction::Tokenize,
+                        key_name: Some("patient_key".to_owned()),
+                        entity_type: None,
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        comment: None,
+                        transform_params: None,
+                        preset_id: None,
+                        fk_override: false,
+                    },
+                    PolicyColumnRule {
+                        column: "ssn".to_owned(),
+                        action: ColumnAction::Keep,
+                        key_name: None,
+                        entity_type: None,
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        comment: None,
+                        transform_params: None,
+                        preset_id: None,
+                        fk_override: false,
+                    },
+                    PolicyColumnRule {
+                        column: "email".to_owned(),
+                        action: ColumnAction::Keep,
+                        key_name: None,
+                        entity_type: None,
+                        classification: Some(ClassificationLabel::Pii),
+                        comment: None,
+                        transform_params: None,
+                        preset_id: None,
+                        fk_override: false,
+                    },
+                    PolicyColumnRule {
+                        column: "updated_at".to_owned(),
+                        action: ColumnAction::Keep,
+                        key_name: None,
+                        entity_type: None,
+                        classification: Some(ClassificationLabel::Public),
+                        comment: None,
+                        transform_params: None,
+                        preset_id: None,
+                        fk_override: false,
+                    },
+                ],
+                rows: Vec::new(),
+            },
+            PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "encounters".to_owned(),
+                mode: child_mode,
+                incremental: (child_mode == TableMode::Incremental).then(|| {
+                    PolicyIncrementalConfig {
+                        watermark_column: "updated_at".to_owned(),
+                        write_strategy: IncrementalWriteStrategy::Upsert,
+                        lookback_seconds: None,
+                    }
+                }),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "encounter_id".to_owned(),
+                        action: ColumnAction::Keep,
+                        key_name: None,
+                        entity_type: None,
+                        classification: Some(ClassificationLabel::Public),
+                        comment: None,
+                        transform_params: None,
+                        preset_id: None,
+                        fk_override: false,
+                    },
+                    PolicyColumnRule {
+                        column: "patient_id".to_owned(),
+                        action: ColumnAction::Keep,
+                        key_name: None,
+                        entity_type: None,
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        comment: None,
+                        transform_params: None,
+                        preset_id: None,
+                        fk_override: false,
+                    },
+                    PolicyColumnRule {
+                        column: "updated_at".to_owned(),
+                        action: ColumnAction::Keep,
+                        key_name: None,
+                        entity_type: None,
+                        classification: Some(ClassificationLabel::Public),
+                        comment: None,
+                        transform_params: None,
+                        preset_id: None,
+                        fk_override: false,
+                    },
+                ],
+                rows: Vec::new(),
+            },
+        ],
+        subsetting: None,
+        virtual_foreign_keys: Vec::new(),
+    };
+
+    let (st, created) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "incremental-privacy-policy",
+            "description": "Tests incremental privacy summary and FK inheritance",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": "lower-env",
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create policy: {created}");
+    let policy_id: Uuid = serde_json::from_value(created["id"].clone()).expect("policy id");
+
+    // 1. All row-emitting pairs involving Incremental report AtRisk for Keep sensitive columns
+    //    and resolve fk_inheritance for encounters.patient_id.
+    for (parent_mode, child_mode) in [
+        (TableMode::Incremental, TableMode::Incremental),
+        (TableMode::DeIdentify, TableMode::Incremental),
+        (TableMode::Incremental, TableMode::DeIdentify),
+    ] {
+        let def = build_definition(parent_mode, child_mode);
+        let req = PolicyPrivacySummaryRequest {
+            snapshot_id: Some(snapshot.id),
+            definition: Some(def),
+            version: None,
+        };
+        let (st, body) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/policies/{policy_id}/privacy-summary"),
+            Some(&admin_tok),
+            Some(serde_json::to_value(&req).expect("serialize request")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "privacy summary failed: {body}");
+        let resp: PolicyPrivacySummaryResponse =
+            serde_json::from_value(body).expect("parse privacy summary");
+
+        assert_eq!(
+            resp.at_risk_columns, 2,
+            "expected ssn and email at risk for parent={parent_mode:?}, child={child_mode:?}"
+        );
+        let find_col = |table_ref: &str, col_name: &str| {
+            resp.columns
+                .iter()
+                .find(|c| c.table_ref == table_ref && c.column_name == col_name)
+                .expect("column status")
+        };
+
+        assert_eq!(
+            find_col("dbo.patients", "ssn").status,
+            PrivacyStatus::AtRisk
+        );
+        assert_eq!(
+            find_col("dbo.patients", "email").status,
+            PrivacyStatus::AtRisk
+        );
+        let fk_col = find_col("dbo.encounters", "patient_id");
+        assert_eq!(fk_col.status, PrivacyStatus::Protected);
+        let inh = fk_col
+            .fk_inheritance
+            .as_ref()
+            .expect("fk_inheritance should be resolved for incremental tables");
+        assert_eq!(inh.status, FkInheritanceStatus::Inherited);
+        assert_eq!(inh.inherited_action, ColumnAction::Tokenize);
+        assert_eq!(inh.source_table_ref, "dbo.patients");
+        assert_eq!(inh.source_column, "patient_id");
+    }
+
+    // 2. Non-emitting modes (Truncate, PreserveDestination) remain excluded from risk and FK inheritance.
+    for non_emitting_mode in [TableMode::Truncate, TableMode::PreserveDestination] {
+        let def = build_definition(non_emitting_mode, non_emitting_mode);
+        let req = PolicyPrivacySummaryRequest {
+            snapshot_id: Some(snapshot.id),
+            definition: Some(def),
+            version: None,
+        };
+        let (st, body) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/policies/{policy_id}/privacy-summary"),
+            Some(&admin_tok),
+            Some(serde_json::to_value(&req).expect("serialize request")),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "privacy summary failed: {body}");
+        let resp: PolicyPrivacySummaryResponse =
+            serde_json::from_value(body).expect("parse privacy summary");
+
+        assert_eq!(
+            resp.at_risk_columns, 0,
+            "non-emitting mode {non_emitting_mode:?} should report 0 at-risk columns"
+        );
+        let fk_col = resp
+            .columns
+            .iter()
+            .find(|c| c.table_ref == "dbo.encounters" && c.column_name == "patient_id")
+            .expect("encounters.patient_id");
+        assert!(
+            fk_col.fk_inheritance.is_none(),
+            "non-emitting mode {non_emitting_mode:?} should not resolve fk_inheritance"
+        );
+    }
+}

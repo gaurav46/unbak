@@ -116,3 +116,7 @@ harness = false
 [[bench]]
 name = "policy_mutation_contention"
 harness = false
+
+[[bench]]
+name = "audit_query_latency"
+harness = false

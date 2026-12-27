@@ -97,8 +97,7 @@ pub struct IcebergConfig {
     pub max_row_group_bytes: usize,
     /// Whether `DuckDB` post-commit SQL execution is enabled for this Iceberg sink (default `false`).
     pub duckdb_post_job_enabled: bool,
-    /// Optional path to the `duckdb` CLI binary used when `duckdb_post_job_enabled` is `true` and
-    /// no custom [`DuckDbSqlExecutor`] is installed.
+    /// Optional path to the `duckdb` CLI binary used when `duckdb_post_job_enabled` is `true`.
     pub duckdb_binary_path: Option<PathBuf>,
     /// Maximum number of delta manifests referenced by a snapshot manifest list before periodic
     /// compaction merges them into a single compacted manifest (`>= 1`, default `64`).
@@ -242,6 +241,7 @@ pub struct IcebergSink {
     catalog: Arc<dyn LakeCatalog>,
     type_mapper: IcebergTypeMapper,
     stages: RwLock<HashMap<String, Arc<StageEntry>>>,
+    #[cfg(test)]
     duckdb_executor: Option<Arc<dyn DuckDbSqlExecutor>>,
 }
 
@@ -333,13 +333,15 @@ impl IcebergSink {
             catalog,
             type_mapper: IcebergTypeMapper,
             stages: RwLock::new(HashMap::new()),
+            #[cfg(test)]
             duckdb_executor: None,
         })
     }
 
     /// Attach a custom [`DuckDbSqlExecutor`] used when `config.duckdb_post_job_enabled` is `true`.
+    #[cfg(test)]
     #[must_use]
-    pub fn with_duckdb_executor(mut self, executor: Arc<dyn DuckDbSqlExecutor>) -> Self {
+    fn with_duckdb_executor(mut self, executor: Arc<dyn DuckDbSqlExecutor>) -> Self {
         self.duckdb_executor = Some(executor);
         self
     }
@@ -1107,6 +1109,7 @@ impl Sink for IcebergSink {
             "executing Iceberg DuckDB post-commit SQL script"
         );
 
+        #[cfg(test)]
         if let Some(executor) = &self.duckdb_executor {
             return executor
                 .execute(ctx, &views_sql, &request.sql, request.timeout)

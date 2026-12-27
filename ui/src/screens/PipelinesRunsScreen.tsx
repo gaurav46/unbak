@@ -1,12 +1,16 @@
 import {
   Fragment,
   memo,
+  Suspense,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
   type Dispatch,
+  type ReactNode,
+  type RefObject,
   type SetStateAction,
   type SubmitEvent,
 } from 'react';
@@ -63,14 +67,12 @@ import {
   healthStatusLabel,
   PipelineRunSparkline,
 } from '../components/PipelineRunSparkline';
-import { PipelineSyncStatusPanel } from '../components/PipelineSyncStatusPanel';
 import { DetailPopover } from '../components/DetailPopover';
 import {
   type HealthQueryState,
   HealthStatusFilterChips,
   WorkspaceHealthAlert,
 } from '../components/WorkspaceHealthStrip';
-import { RunTimelinePanel } from '../components/RunTimelinePanel';
 import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
 import { VirtualizedList } from '../components/VirtualizedList';
 import {
@@ -132,9 +134,9 @@ import type {
 import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
-import { DestinationNamingSection } from '../components/DestinationNamingSection';
+import { DialogErrorBoundary } from '../components/DialogErrorBoundary';
 import { EmptyState } from '../components/EmptyState';
-import { ImportPipelineModal } from '../components/ImportPipelineModal';
+import { ErrorBoundary } from '../components/ErrorBoundary';
 import {
   ActionButton,
   ClearableTextInput,
@@ -149,12 +151,11 @@ import {
 } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
-import { LoadingStatus } from '../components/LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PermissionNotice } from '../components/PermissionNotice';
 import {
-  PostJobScriptsEditor,
   draftsToPostJobScriptInputs,
   getPostJobListErrorId,
   getPostJobScriptFieldId,
@@ -164,7 +165,7 @@ import {
   type PostJobScriptDraft,
   type PostJobScriptFocusRequest,
   type PostJobScriptsValidationResult,
-} from '../components/PostJobScriptsEditor';
+} from '../lib/postJobScriptsForm';
 import {
   defaultNamespaceModeForSink,
   sinkDefaultNamespace,
@@ -232,7 +233,136 @@ import { buildAbsoluteRouteUrl, type AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
+import { lazyWithRetry, type ResettableLazyHandle } from '../lib/lazyWithRetry';
 import { useLiveClock } from '../lib/useLiveClock';
+
+const PipelineSyncStatusPanel = lazyWithRetry(
+  () =>
+    import('../components/PipelineSyncStatusPanel').then((m) => ({
+      default: m.PipelineSyncStatusPanel,
+    })),
+  { id: 'pipeline-sync-status-panel' },
+);
+
+const RunTimelinePanel = lazyWithRetry(
+  () =>
+    import('../components/RunTimelinePanel').then((m) => ({
+      default: m.RunTimelinePanel,
+    })),
+  { id: 'run-timeline-panel' },
+);
+
+const DestinationNamingSection = lazyWithRetry(
+  () =>
+    import('../components/DestinationNamingSection').then((m) => ({
+      default: m.DestinationNamingSection,
+    })),
+  { id: 'destination-naming-section' },
+);
+
+const ImportPipelineModal = lazyWithRetry(
+  () =>
+    import('../components/ImportPipelineModal').then((m) => ({
+      default: m.ImportPipelineModal,
+    })),
+  { id: 'import-pipeline-modal' },
+);
+
+const PostJobScriptsEditor = lazyWithRetry(
+  () =>
+    import('../components/PostJobScriptsEditor').then((m) => ({
+      default: m.PostJobScriptsEditor,
+    })),
+  { id: 'post-job-scripts-editor' },
+);
+
+function LazyInlineSection({
+  loader,
+  title,
+  loadingLabel,
+  headingLevel = 'h3',
+  children,
+}: {
+  loader: ResettableLazyHandle;
+  title: string;
+  loadingLabel: string;
+  headingLevel?: 'h3' | 'h4';
+  children: ReactNode;
+}) {
+  useEffect(() => {
+    return () => {
+      loader.resetIfFailed();
+    };
+  }, [loader]);
+
+  return (
+    <ErrorBoundary
+      inline
+      headingLevel={headingLevel}
+      title={title}
+      chunkDescription="This section could not be loaded after a brief network interruption. Your current screen and unsaved changes are still intact."
+      description="Something went wrong while displaying this section. Your current screen and unsaved changes are still intact."
+      onReset={() => {
+        loader.reset();
+      }}
+    >
+      <Suspense
+        fallback={
+          <LoadingStatus className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3 text-xs font-medium text-slate-600">
+            <LoaderCircle className="h-3.5 w-3.5 animate-spin text-indigo-600" aria-hidden="true" />
+            <span>{loadingLabel}</span>
+          </LoadingStatus>
+        }
+      >
+        {children}
+      </Suspense>
+    </ErrorBoundary>
+  );
+}
+
+function LazyModalLoadingFallback({
+  title,
+  loadingLabel,
+  returnFocusRef,
+  onClose,
+}: {
+  title: string;
+  loadingLabel: string;
+  returnFocusRef: RefObject<HTMLElement | null>;
+  onClose: () => void;
+}) {
+  const titleId = useId();
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  return (
+    <ModalDialog
+      open={true}
+      onClose={onClose}
+      labelledBy={titleId}
+      initialFocusRef={cancelButtonRef}
+      returnFocusRef={returnFocusRef}
+      className="w-full max-w-md p-6"
+    >
+      <div className="flex flex-col gap-4">
+        <Heading level="dialog" id={titleId}>
+          {title}
+        </Heading>
+        <LoadingStatus className="flex items-center gap-2.5 text-sm text-on-surface-variant">
+          <LoaderCircle
+            className="h-4 w-4 shrink-0 animate-spin text-indigo-600"
+            aria-hidden="true"
+          />
+          <span>{loadingLabel}</span>
+        </LoadingStatus>
+        <div className="flex items-center justify-end pt-2">
+          <OutlinedButton ref={cancelButtonRef} tone="neutral" onClick={onClose}>
+            Cancel
+          </OutlinedButton>
+        </div>
+      </div>
+    </ModalDialog>
+  );
+}
 
 const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
   'planned',
@@ -414,6 +544,7 @@ export function PipelinesRunsScreen({
   );
   const [cloneSource, setCloneSource] = useState<Pipeline | null>(null);
   const [importModalOpen, setImportModalOpen] = useState(false);
+  const importJsonButtonRef = useRef<HTMLButtonElement | null>(null);
   const exportingPipelines = usePendingSet<string>();
   const exportPipeline = useExportPipeline();
   const [runOptionsTarget, setRunOptionsTarget] = useState<{
@@ -1286,10 +1417,12 @@ export function PipelinesRunsScreen({
                   </div>
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <OutlinedButton
+                      ref={importJsonButtonRef}
                       disabled={!canCreate}
                       disabledReason="Importing pipelines requires the Operator or Admin role."
                       onClick={() => {
                         setActionError(null);
+                        ImportPipelineModal.resetIfFailed();
                         setImportModalOpen(true);
                       }}
                       className="whitespace-nowrap shrink-0"
@@ -2088,21 +2221,28 @@ export function PipelinesRunsScreen({
                           )}
                           {isStatusExpanded && (
                             <div id={statusPanelId}>
-                              <PipelineSyncStatusPanel
-                                pipelineId={pipe.id}
-                                pipelineName={pipe.name}
-                                selectedRunId={activeRunId}
-                                onSelectRun={selectRunFromSummary}
-                                canClear={canStart}
-                                clearDisabledReason={CLEAR_DESTINATION_DISABLED_REASON}
-                                onClearTable={(tableName) => {
-                                  setActionError(null);
-                                  setClearTarget({
-                                    pipeline: pipe,
-                                    initialSelectedTables: [tableName],
-                                  });
-                                }}
-                              />
+                              <LazyInlineSection
+                                loader={PipelineSyncStatusPanel}
+                                title="Unable to load Pipeline Sync Status."
+                                loadingLabel="Loading pipeline sync status…"
+                                headingLevel="h4"
+                              >
+                                <PipelineSyncStatusPanel
+                                  pipelineId={pipe.id}
+                                  pipelineName={pipe.name}
+                                  selectedRunId={activeRunId}
+                                  onSelectRun={selectRunFromSummary}
+                                  canClear={canStart}
+                                  clearDisabledReason={CLEAR_DESTINATION_DISABLED_REASON}
+                                  onClearTable={(tableName) => {
+                                    setActionError(null);
+                                    setClearTarget({
+                                      pipeline: pipe,
+                                      initialSelectedTables: [tableName],
+                                    });
+                                  }}
+                                />
+                              </LazyInlineSection>
                             </div>
                           )}
                         </div>
@@ -2613,21 +2753,52 @@ export function PipelinesRunsScreen({
         }}
       />
 
-      <ImportPipelineModal
-        key={importModalOpen ? 'import-open' : 'import-closed'}
-        open={importModalOpen}
-        pipelines={pipelines}
-        workspaceTags={workspaceTags}
-        onClose={() => setImportModalOpen(false)}
-        onImported={(imported, mode) => {
-          setImportModalOpen(false);
-          announce(
-            mode === 'create'
-              ? `Imported pipeline "${imported.name}".`
-              : `Updated pipeline "${imported.name}" from JSON import.`,
-          );
-        }}
-      />
+      {importModalOpen && (
+        <DialogErrorBoundary
+          title="Unable to open Import Pipeline JSON"
+          chunkDescription="This dialog could not be loaded after a brief network interruption. Your current screen and session are still intact."
+          description="Something went wrong while opening this dialog. Your current screen and session are still intact."
+          dismissLabel="Close"
+          returnFocusRef={importJsonButtonRef}
+          onReset={() => {
+            ImportPipelineModal.reset();
+          }}
+          onDismiss={() => {
+            ImportPipelineModal.resetIfFailed();
+            setImportModalOpen(false);
+          }}
+        >
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                title="Import Pipeline JSON"
+                loadingLabel="Loading Import Pipeline JSON…"
+                returnFocusRef={importJsonButtonRef}
+                onClose={() => {
+                  ImportPipelineModal.resetIfFailed();
+                  setImportModalOpen(false);
+                }}
+              />
+            }
+          >
+            <ImportPipelineModal
+              open={true}
+              pipelines={pipelines}
+              workspaceTags={workspaceTags}
+              returnFocusRef={importJsonButtonRef}
+              onClose={() => setImportModalOpen(false)}
+              onImported={(imported, mode) => {
+                setImportModalOpen(false);
+                announce(
+                  mode === 'create'
+                    ? `Imported pipeline "${imported.name}".`
+                    : `Updated pipeline "${imported.name}" from JSON import.`,
+                );
+              }}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
+      )}
 
       <ManagePipelineTagsModal
         open={manageTagsOpen}
@@ -4503,38 +4674,45 @@ function ClonePipelineModal({
         </div>
 
         <div className="sm:col-span-2">
-          <DestinationNamingSection
-            idPrefix="clone-pipeline"
-            sink={selectedSink}
-            expectedSinkId={effectiveSinkId}
-            isSinkLoading={sinksQuery.isLoading}
-            sinkError={sinksQuery.error}
-            tables={policyTables}
-            draft={namingDraft}
-            onChange={(next) => {
-              setNamingDraft(next);
-              setError(null);
-            }}
-            otherPipelines={allPipelines}
-            isPipelinesLoading={pipelinesQuery.isLoading}
-            pipelinesError={pipelinesQuery.error}
-            policyTablesByKey={policyTablesByKey}
-            isTablesLoading={
-              Boolean(policyId) &&
-              (approvedVersionsQuery.isLoading ||
-                (effectiveVersion !== null && policyVersionQuery.isLoading))
-            }
-            tablesError={policyVersionQuery.error}
-            isSiblingTablesLoading={siblingPolicyTables.isLoading}
-            siblingTablesError={siblingPolicyTables.error}
-            onRetry={() => {
-              if (sinksQuery.error) void sinksQuery.refetch();
-              if (pipelinesQuery.error) void pipelinesQuery.refetch();
-              onNamingRetry();
-            }}
-            isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
-            disabled={clonePipeline.isPending}
-          />
+          <LazyInlineSection
+            loader={DestinationNamingSection}
+            title="Unable to load Destination Naming."
+            loadingLabel="Loading destination naming options…"
+            headingLevel="h3"
+          >
+            <DestinationNamingSection
+              idPrefix="clone-pipeline"
+              sink={selectedSink}
+              expectedSinkId={effectiveSinkId}
+              isSinkLoading={sinksQuery.isLoading}
+              sinkError={sinksQuery.error}
+              tables={policyTables}
+              draft={namingDraft}
+              onChange={(next) => {
+                setNamingDraft(next);
+                setError(null);
+              }}
+              otherPipelines={allPipelines}
+              isPipelinesLoading={pipelinesQuery.isLoading}
+              pipelinesError={pipelinesQuery.error}
+              policyTablesByKey={policyTablesByKey}
+              isTablesLoading={
+                Boolean(policyId) &&
+                (approvedVersionsQuery.isLoading ||
+                  (effectiveVersion !== null && policyVersionQuery.isLoading))
+              }
+              tablesError={policyVersionQuery.error}
+              isSiblingTablesLoading={siblingPolicyTables.isLoading}
+              siblingTablesError={siblingPolicyTables.error}
+              onRetry={() => {
+                if (sinksQuery.error) void sinksQuery.refetch();
+                if (pipelinesQuery.error) void pipelinesQuery.refetch();
+                onNamingRetry();
+              }}
+              isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
+              disabled={clonePipeline.isPending}
+            />
+          </LazyInlineSection>
         </div>
 
         <div className="sm:col-span-2">
@@ -4890,54 +5068,68 @@ function EditPipelineForm({
           />
         </div>
         <div className="sm:col-span-2">
-          <DestinationNamingSection
-            idPrefix={`edit-pipeline-${pipeline.id}`}
-            sink={selectedSink}
-            expectedSinkId={pipeline.sink_id}
-            isSinkLoading={sinksQuery.isLoading}
-            sinkError={sinksQuery.error}
-            tables={policyTables}
-            draft={namingDraft}
-            onChange={(next) => {
-              setNamingDraft(next);
-              setError(null);
-            }}
-            otherPipelines={allPipelines}
-            isPipelinesLoading={pipelinesQuery.isLoading}
-            pipelinesError={pipelinesQuery.error}
-            policyTablesByKey={policyTablesByKey}
-            currentPipelineId={pipeline.id}
-            isTablesLoading={policyVersionQuery.isLoading}
-            tablesError={policyVersionQuery.error}
-            isSiblingTablesLoading={siblingPolicyTables.isLoading}
-            siblingTablesError={siblingPolicyTables.error}
-            onRetry={() => {
-              if (sinksQuery.error) void sinksQuery.refetch();
-              if (pipelinesQuery.error) void pipelinesQuery.refetch();
-              onNamingRetry();
-            }}
-            isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
-            disabled={update.isPending}
-          />
+          <LazyInlineSection
+            loader={DestinationNamingSection}
+            title="Unable to load Destination Naming."
+            loadingLabel="Loading destination naming options…"
+            headingLevel="h4"
+          >
+            <DestinationNamingSection
+              idPrefix={`edit-pipeline-${pipeline.id}`}
+              sink={selectedSink}
+              expectedSinkId={pipeline.sink_id}
+              isSinkLoading={sinksQuery.isLoading}
+              sinkError={sinksQuery.error}
+              tables={policyTables}
+              draft={namingDraft}
+              onChange={(next) => {
+                setNamingDraft(next);
+                setError(null);
+              }}
+              otherPipelines={allPipelines}
+              isPipelinesLoading={pipelinesQuery.isLoading}
+              pipelinesError={pipelinesQuery.error}
+              policyTablesByKey={policyTablesByKey}
+              currentPipelineId={pipeline.id}
+              isTablesLoading={policyVersionQuery.isLoading}
+              tablesError={policyVersionQuery.error}
+              isSiblingTablesLoading={siblingPolicyTables.isLoading}
+              siblingTablesError={siblingPolicyTables.error}
+              onRetry={() => {
+                if (sinksQuery.error) void sinksQuery.refetch();
+                if (pipelinesQuery.error) void pipelinesQuery.refetch();
+                onNamingRetry();
+              }}
+              isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
+              disabled={update.isPending}
+            />
+          </LazyInlineSection>
         </div>
         <div className="sm:col-span-2">
-          <PostJobScriptsEditor
-            idPrefix={`edit-pipeline-${pipeline.id}`}
+          <LazyInlineSection
+            loader={PostJobScriptsEditor}
+            title="Unable to load Post-Job Scripts editor."
+            loadingLabel="Loading post-job scripts editor…"
             headingLevel="h4"
-            scripts={postJobScripts}
-            onChange={(next) => {
-              setPostJobScripts(next);
-              setPostJobValidation((prev) => refreshPostJobScriptsValidation(prev, next));
-              setError(null);
-            }}
-            disabled={update.isPending}
-            validation={postJobValidation}
-            focusRequest={postJobFocusRequest}
-            sqlDialect={
-              sinkKindFromRecord(selectedSink) === 'clickhouse' ? 'clickhouse' : 'default'
-            }
-            allowedDatabase={sinkConfiguredClickHouseDatabase(selectedSink)}
-          />
+          >
+            <PostJobScriptsEditor
+              idPrefix={`edit-pipeline-${pipeline.id}`}
+              headingLevel="h4"
+              scripts={postJobScripts}
+              onChange={(next) => {
+                setPostJobScripts(next);
+                setPostJobValidation((prev) => refreshPostJobScriptsValidation(prev, next));
+                setError(null);
+              }}
+              disabled={update.isPending}
+              validation={postJobValidation}
+              focusRequest={postJobFocusRequest}
+              sqlDialect={
+                sinkKindFromRecord(selectedSink) === 'clickhouse' ? 'clickhouse' : 'default'
+              }
+              allowedDatabase={sinkConfiguredClickHouseDatabase(selectedSink)}
+            />
+          </LazyInlineSection>
         </div>
         <div className="sm:col-span-2">
           <PipelineTagSelector
@@ -6976,57 +7168,73 @@ function CreatePipelineForm({
         />
       )}
       <div className="sm:col-span-2">
-        <DestinationNamingSection
-          idPrefix="create-pipeline"
-          sink={selectedSink}
-          expectedSinkId={expectedSinkId}
-          isSinkLoading={sinksQuery.isLoading}
-          sinkError={sinksQuery.error}
-          tables={policyTables}
-          draft={namingDraft}
-          onChange={(next) => {
-            setNamingModeOverride(next.mode);
-            setNamingFormat(next.format);
-            setTablePrefix(next.tablePrefix);
-            setError(null);
-          }}
-          otherPipelines={allPipelines}
-          isPipelinesLoading={pipelinesQuery.isLoading}
-          pipelinesError={pipelinesQuery.error}
-          policyTablesByKey={policyTablesByKey}
-          isTablesLoading={
-            Boolean(activePolicyId) &&
-            (approvedVersionsQuery.isLoading ||
-              (effectiveVersion !== null && policyVersionQuery.isLoading))
-          }
-          tablesError={policyVersionQuery.error}
-          isSiblingTablesLoading={siblingPolicyTables.isLoading}
-          siblingTablesError={siblingPolicyTables.error}
-          onRetry={() => {
-            if (sinksQuery.error) void sinksQuery.refetch();
-            if (pipelinesQuery.error) void pipelinesQuery.refetch();
-            onNamingRetry();
-          }}
-          isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
-          disabled={create.isPending}
-        />
+        <LazyInlineSection
+          loader={DestinationNamingSection}
+          title="Unable to load Destination Naming."
+          loadingLabel="Loading destination naming options…"
+          headingLevel="h3"
+        >
+          <DestinationNamingSection
+            idPrefix="create-pipeline"
+            sink={selectedSink}
+            expectedSinkId={expectedSinkId}
+            isSinkLoading={sinksQuery.isLoading}
+            sinkError={sinksQuery.error}
+            tables={policyTables}
+            draft={namingDraft}
+            onChange={(next) => {
+              setNamingModeOverride(next.mode);
+              setNamingFormat(next.format);
+              setTablePrefix(next.tablePrefix);
+              setError(null);
+            }}
+            otherPipelines={allPipelines}
+            isPipelinesLoading={pipelinesQuery.isLoading}
+            pipelinesError={pipelinesQuery.error}
+            policyTablesByKey={policyTablesByKey}
+            isTablesLoading={
+              Boolean(activePolicyId) &&
+              (approvedVersionsQuery.isLoading ||
+                (effectiveVersion !== null && policyVersionQuery.isLoading))
+            }
+            tablesError={policyVersionQuery.error}
+            isSiblingTablesLoading={siblingPolicyTables.isLoading}
+            siblingTablesError={siblingPolicyTables.error}
+            onRetry={() => {
+              if (sinksQuery.error) void sinksQuery.refetch();
+              if (pipelinesQuery.error) void pipelinesQuery.refetch();
+              onNamingRetry();
+            }}
+            isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
+            disabled={create.isPending}
+          />
+        </LazyInlineSection>
       </div>
       <div className="sm:col-span-2">
-        <PostJobScriptsEditor
-          idPrefix="create-pipeline"
+        <LazyInlineSection
+          loader={PostJobScriptsEditor}
+          title="Unable to load Post-Job Scripts editor."
+          loadingLabel="Loading post-job scripts editor…"
           headingLevel="h3"
-          scripts={postJobScripts}
-          onChange={(next) => {
-            setPostJobScripts(next);
-            setPostJobValidation((prev) => refreshPostJobScriptsValidation(prev, next));
-            setError(null);
-          }}
-          disabled={create.isPending}
-          validation={postJobValidation}
-          focusRequest={postJobFocusRequest}
-          sqlDialect={sinkKindFromRecord(selectedSink) === 'clickhouse' ? 'clickhouse' : 'default'}
-          allowedDatabase={sinkConfiguredClickHouseDatabase(selectedSink)}
-        />
+        >
+          <PostJobScriptsEditor
+            idPrefix="create-pipeline"
+            headingLevel="h3"
+            scripts={postJobScripts}
+            onChange={(next) => {
+              setPostJobScripts(next);
+              setPostJobValidation((prev) => refreshPostJobScriptsValidation(prev, next));
+              setError(null);
+            }}
+            disabled={create.isPending}
+            validation={postJobValidation}
+            focusRequest={postJobFocusRequest}
+            sqlDialect={
+              sinkKindFromRecord(selectedSink) === 'clickhouse' ? 'clickhouse' : 'default'
+            }
+            allowedDatabase={sinkConfiguredClickHouseDatabase(selectedSink)}
+          />
+        </LazyInlineSection>
       </div>
       <div className="sm:col-span-2">
         <PipelineTagSelector
@@ -7473,6 +7681,7 @@ function PartitionResetStateControl({
   isResettingThisPartition,
   isConfirmingReset,
   resetDisabledReason,
+  fallbackFocusRef,
   onStartConfirm,
   onCancelConfirm,
   onConfirmReset,
@@ -7484,9 +7693,10 @@ function PartitionResetStateControl({
   isResettingThisPartition: boolean;
   isConfirmingReset: boolean;
   resetDisabledReason: string | undefined;
+  fallbackFocusRef?: RefObject<HTMLElement | null>;
   onStartConfirm: (partitionRowId: string) => void;
   onCancelConfirm: () => void;
-  onConfirmReset: (partitionRowId: string, partitionId: string) => void;
+  onConfirmReset: (partitionRowId: string, partitionId: string) => void | Promise<void>;
 }) {
   const hasCheckpoint = parsePartitionCheckpoint(partition.checkpoint) !== null;
   const canResetRow =
@@ -7495,46 +7705,134 @@ function PartitionResetStateControl({
     (partition.status === 'failed' || partition.status === 'pending');
   if (!canResetRow) return null;
 
-  if (isConfirmingReset) {
-    return (
-      <span className="inline-flex flex-wrap items-center justify-end gap-1.5">
+  return (
+    <InlineConfirmAction
+      confirming={isConfirmingReset}
+      onConfirmingChange={(next) => {
+        if (next) {
+          onStartConfirm(partition.id);
+        } else {
+          onCancelConfirm();
+        }
+      }}
+      triggerLabel="Reset state"
+      triggerAriaLabel={`Reset state for partition ${partition.partition_id}`}
+      triggerTitle={resetDisabledReason}
+      triggerDisabled={!canExecute || isResetPending}
+      confirmLabel="Reset"
+      confirmAriaLabel={`Reset checkpoint for partition ${partition.partition_id}`}
+      confirmPendingLabel={isResettingThisPartition ? 'Resetting…' : undefined}
+      confirmGroupLabel={`Confirm reset checkpoint for partition ${partition.partition_id}`}
+      confirmSummary={
         <span className="text-[11px] font-medium text-slate-700">Reset checkpoint to row 0?</span>
-        <button
-          type="button"
-          onClick={onCancelConfirm}
-          disabled={isResetPending}
-          className="rounded border border-slate-300 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-700 hover:bg-slate-50 disabled:opacity-50"
-        >
-          Cancel
-        </button>
-        <ActionButton
-          tone="danger"
-          size="sm"
-          disabled={!canExecute || isResetPending}
-          pending={isResetPending && isResettingThisPartition}
-          pendingLabel="Resetting…"
-          onClick={() => onConfirmReset(partition.id, partition.partition_id)}
-          aria-label={`Confirm reset checkpoint for partition ${partition.partition_id}`}
-        >
-          Reset
-        </ActionButton>
-      </span>
-    );
+      }
+      pending={isResetPending}
+      onConfirm={() => onConfirmReset(partition.id, partition.partition_id)}
+      fallbackFocusRef={fallbackFocusRef}
+      triggerClassName="inline-flex min-h-7 items-center justify-center gap-1.5 rounded-full border border-outline bg-white px-3 py-1 text-xs font-medium leading-4 text-slate-700 hover:bg-slate-50 disabled:cursor-not-allowed disabled:opacity-50 transition-colors"
+      confirmClassName="inline-flex min-h-7 items-center justify-center rounded-full bg-rose-600 px-3 py-1 text-xs font-medium leading-4 text-white hover:bg-rose-700 disabled:opacity-50 transition-colors"
+      cancelClassName="inline-flex min-h-7 items-center justify-center rounded-full border border-outline bg-white px-2.5 py-1 text-xs font-medium leading-4 text-slate-700 hover:bg-slate-50 disabled:opacity-50 transition-colors"
+      confirmGroupClassName="inline-flex flex-wrap items-center justify-end gap-1.5"
+      confirmActionsClassName="inline-flex items-center gap-1.5 shrink-0"
+    />
+  );
+}
+
+interface PartitionRowActionsProps {
+  partition: Pick<RunPartition, 'id' | 'partition_id' | 'status' | 'checkpoint'>;
+  display: Pick<PartitionDisplayState, 'canRetryRow' | 'retryAriaLabel' | 'retryButtonLabel'>;
+  canRetryStatus: boolean;
+  canExecute: boolean;
+  hasActiveStage: boolean;
+  isRetryPending: boolean;
+  isRetryingThisPartition: boolean;
+  retryDisabledReason: string | undefined;
+  onRetry: () => void;
+  isResetPending: boolean;
+  isResettingThisPartition: boolean;
+  isConfirmingReset: boolean;
+  resetDisabledReason: string | undefined;
+  fallbackOriginFocusRef: RefObject<HTMLElement | null>;
+  onStartResetConfirm: (partitionRowId: string) => void;
+  onCancelResetConfirm: () => void;
+  onConfirmResetCheckpoint: (partitionRowId: string, partitionId: string) => void | Promise<void>;
+  wrap?: boolean;
+}
+
+function PartitionRowActions({
+  partition,
+  display,
+  canRetryStatus,
+  canExecute,
+  hasActiveStage,
+  isRetryPending,
+  isRetryingThisPartition,
+  retryDisabledReason,
+  onRetry,
+  isResetPending,
+  isResettingThisPartition,
+  isConfirmingReset,
+  resetDisabledReason,
+  fallbackOriginFocusRef,
+  onStartResetConfirm,
+  onCancelResetConfirm,
+  onConfirmResetCheckpoint,
+  wrap = false,
+}: PartitionRowActionsProps) {
+  const retryButtonRef = useRef<HTMLButtonElement | null>(null);
+  const hasCheckpoint = parsePartitionCheckpoint(partition.checkpoint) !== null;
+  const canResetRow =
+    hasCheckpoint &&
+    canRetryStatus &&
+    (partition.status === 'failed' || partition.status === 'pending');
+
+  if (!display.canRetryRow && !canResetRow) {
+    return <span className="text-slate-400">—</span>;
   }
 
+  const showRetryButton = display.canRetryRow && !(isConfirmingReset && canResetRow);
+  const resetFallbackFocusRef =
+    display.canRetryRow && canExecute && hasActiveStage && !isRetryPending
+      ? retryButtonRef
+      : fallbackOriginFocusRef;
+
   return (
-    <ActionButton
-      tone="outlined"
-      size="sm"
-      disabled={!canExecute || isResetPending}
-      disabledReason={resetDisabledReason}
-      pending={isResetPending && isResettingThisPartition}
-      pendingLabel="Resetting…"
-      onClick={() => onStartConfirm(partition.id)}
-      aria-label={`Reset state for partition ${partition.partition_id}`}
+    <div
+      className={
+        wrap
+          ? 'inline-flex flex-wrap items-center justify-end gap-1.5'
+          : 'inline-flex items-center justify-end gap-1.5'
+      }
     >
-      Reset state
-    </ActionButton>
+      {showRetryButton && (
+        <ActionButton
+          ref={retryButtonRef}
+          tone="outlined-primary"
+          disabled={!canExecute || !hasActiveStage || (isRetryPending && !isRetryingThisPartition)}
+          disabledReason={retryDisabledReason}
+          pending={isRetryPending && isRetryingThisPartition}
+          pendingLabel="Retrying…"
+          onClick={onRetry}
+          aria-label={display.retryAriaLabel}
+          size="sm"
+        >
+          {display.retryButtonLabel}
+        </ActionButton>
+      )}
+      <PartitionResetStateControl
+        partition={partition}
+        canRetryStatus={canRetryStatus}
+        canExecute={canExecute}
+        isResetPending={isResetPending}
+        isResettingThisPartition={isResettingThisPartition}
+        isConfirmingReset={isConfirmingReset}
+        resetDisabledReason={resetDisabledReason}
+        fallbackFocusRef={resetFallbackFocusRef}
+        onStartConfirm={onStartResetConfirm}
+        onCancelConfirm={onCancelResetConfirm}
+        onConfirmReset={onConfirmResetCheckpoint}
+      />
+    </div>
   );
 }
 
@@ -7557,9 +7855,10 @@ interface RunPartitionRowProps {
   isResettingThisPartition: boolean;
   isConfirmingReset: boolean;
   resetDisabledReason: string | undefined;
+  fallbackOriginFocusRef: RefObject<HTMLElement | null>;
   onStartResetConfirm: (partitionRowId: string) => void;
   onCancelResetConfirm: () => void;
-  onConfirmResetCheckpoint: (partitionRowId: string, partitionId: string) => void;
+  onConfirmResetCheckpoint: (partitionRowId: string, partitionId: string) => void | Promise<void>;
   measureRef: (node: HTMLDivElement | null) => void;
 }
 
@@ -7703,6 +8002,7 @@ const RunPartitionRow = memo(function RunPartitionRow({
   isResettingThisPartition,
   isConfirmingReset,
   resetDisabledReason,
+  fallbackOriginFocusRef,
   onStartResetConfirm,
   onCancelResetConfirm,
   onConfirmResetCheckpoint,
@@ -7715,10 +8015,6 @@ const RunPartitionRow = memo(function RunPartitionRow({
       ? resolveRemediationLink(origin)
       : null;
   const parsedCheckpoint = parsePartitionCheckpoint(p.checkpoint);
-  const canResetRow =
-    parsedCheckpoint !== null &&
-    canRetryStatus &&
-    (p.status === 'failed' || p.status === 'pending');
 
   return (
     <div
@@ -7792,40 +8088,26 @@ const RunPartitionRow = memo(function RunPartitionRow({
             : '—'}
       </div>
       <div role="cell" aria-colindex={9} className="px-3 py-2 text-right min-w-0">
-        {display.canRetryRow || canResetRow ? (
-          <div className="inline-flex flex-wrap items-center justify-end gap-1.5">
-            {display.canRetryRow && !isConfirmingReset && (
-              <ActionButton
-                tone="outlined-primary"
-                disabled={
-                  !canExecute || !hasActiveStage || (isRetryPending && !isRetryingThisPartition)
-                }
-                disabledReason={retryDisabledReason}
-                pending={isRetryPending && isRetryingThisPartition}
-                pendingLabel="Retrying…"
-                onClick={() => onRetryPartition(p.partition_id)}
-                aria-label={display.retryAriaLabel}
-                size="sm"
-              >
-                {display.retryButtonLabel}
-              </ActionButton>
-            )}
-            <PartitionResetStateControl
-              partition={p}
-              canRetryStatus={canRetryStatus}
-              canExecute={canExecute}
-              isResetPending={isResetPending}
-              isResettingThisPartition={isResettingThisPartition}
-              isConfirmingReset={isConfirmingReset}
-              resetDisabledReason={resetDisabledReason}
-              onStartConfirm={onStartResetConfirm}
-              onCancelConfirm={onCancelResetConfirm}
-              onConfirmReset={onConfirmResetCheckpoint}
-            />
-          </div>
-        ) : (
-          <span className="text-slate-400">—</span>
-        )}
+        <PartitionRowActions
+          partition={p}
+          display={display}
+          canRetryStatus={canRetryStatus}
+          canExecute={canExecute}
+          hasActiveStage={hasActiveStage}
+          isRetryPending={isRetryPending}
+          isRetryingThisPartition={isRetryingThisPartition}
+          retryDisabledReason={retryDisabledReason}
+          onRetry={() => onRetryPartition(p.partition_id)}
+          isResetPending={isResetPending}
+          isResettingThisPartition={isResettingThisPartition}
+          isConfirmingReset={isConfirmingReset}
+          resetDisabledReason={resetDisabledReason}
+          fallbackOriginFocusRef={fallbackOriginFocusRef}
+          onStartResetConfirm={onStartResetConfirm}
+          onCancelResetConfirm={onCancelResetConfirm}
+          onConfirmResetCheckpoint={onConfirmResetCheckpoint}
+          wrap
+        />
       </div>
     </div>
   );
@@ -7848,9 +8130,10 @@ interface RunPartitionsTableProps {
   resettingPartitionId: string | null;
   confirmingResetPartitionId: string | null;
   resetDisabledReason: string | undefined;
+  fallbackOriginFocusRef: RefObject<HTMLElement | null>;
   onStartResetConfirm: (partitionRowId: string) => void;
   onCancelResetConfirm: () => void;
-  onConfirmResetCheckpoint: (partitionRowId: string, partitionId: string) => void;
+  onConfirmResetCheckpoint: (partitionRowId: string, partitionId: string) => void | Promise<void>;
 }
 
 const RunPartitionsTable = memo(function RunPartitionsTable({
@@ -7870,6 +8153,7 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
   resettingPartitionId,
   confirmingResetPartitionId,
   resetDisabledReason,
+  fallbackOriginFocusRef,
   onStartResetConfirm,
   onCancelResetConfirm,
   onConfirmResetCheckpoint,
@@ -7970,6 +8254,7 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
                 isResettingThisPartition={resettingPartitionId === partition.id}
                 isConfirmingReset={confirmingResetPartitionId === partition.id}
                 resetDisabledReason={resetDisabledReason}
+                fallbackOriginFocusRef={fallbackOriginFocusRef}
                 onStartResetConfirm={onStartResetConfirm}
                 onCancelResetConfirm={onCancelResetConfirm}
                 onConfirmResetCheckpoint={onConfirmResetCheckpoint}
@@ -8438,7 +8723,7 @@ function RunDetail({
   const lineageQuery = useRunLineage(runId, committed);
   const rerun = useStartRun();
   const { mutate: mutateRetryFailed, isPending: isRetryFailedPending } = useRetryFailedPartitions();
-  const { mutate: mutateResetCheckpoint, isPending: isResetCheckpointPending } =
+  const { mutateAsync: mutateResetCheckpointAsync, isPending: isResetCheckpointPending } =
     useResetPartitionCheckpoint();
   const downloadLogs = useDownloadRunLogs();
   const [activeTab, setActiveTab] = useState<'partitions' | 'timeline' | 'logs' | 'post_job'>(
@@ -8459,6 +8744,9 @@ function RunDetail({
   );
   const [originFilter, setOriginFilter] = useState<PartitionOriginFilter>('all');
   const [categoryFilter, setCategoryFilter] = useState<string>('all');
+  const [hasInteractedWithPartitionFilters, setHasInteractedWithPartitionFilters] = useState(false);
+  const partitionOriginAllRef = useRef<HTMLButtonElement | null>(null);
+  const partitionCategorySelectRef = useRef<HTMLSelectElement | null>(null);
   const [isPrinting, setIsPrinting] = useState(false);
   const runActive = run ? isRunActive(run) : false;
   const runPartitions = run?.partitions;
@@ -8566,6 +8854,28 @@ function RunDetail({
   }, [runPartitions]);
 
   const hasPartitionFilters = originFilter !== 'all' || categoryFilter !== 'all';
+  const armPartitionFilterResetFocus = useDismissFocusRestore({
+    isVisible: hasPartitionFilters,
+    returnFocusRef: partitionOriginAllRef,
+    fallbackRef: partitionCategorySelectRef,
+  });
+
+  const handleOriginFilterChange = useCallback((next: PartitionOriginFilter) => {
+    setHasInteractedWithPartitionFilters(true);
+    setOriginFilter(next);
+  }, []);
+
+  const handleCategoryFilterChange = useCallback((next: string) => {
+    setHasInteractedWithPartitionFilters(true);
+    setCategoryFilter(next);
+  }, []);
+
+  const handleResetPartitionFilters = useCallback(() => {
+    armPartitionFilterResetFocus();
+    setHasInteractedWithPartitionFilters(true);
+    setOriginFilter('all');
+    setCategoryFilter('all');
+  }, [armPartitionFilterResetFocus]);
 
   const filteredPartitions = useMemo(() => {
     if (!runPartitions) return [];
@@ -8713,27 +9023,22 @@ function RunDetail({
   }, []);
 
   const handleConfirmResetCheckpoint = useCallback(
-    (partitionRowId: string, partitionId: string) => {
+    async (partitionRowId: string, partitionId: string) => {
       if (!currentRunId) return;
       setRetryError(null);
       setResettingPartitionId(partitionRowId);
-      mutateResetCheckpoint(
-        { runId: currentRunId, partitionId: partitionRowId },
-        {
-          onSuccess: () => {
-            setResettingPartitionId(null);
-            setConfirmingResetPartitionId(null);
-            announce(`Reset checkpoint for partition ${partitionId} to row 0`);
-          },
-          onError: (err) => {
-            setResettingPartitionId(null);
-            setConfirmingResetPartitionId(null);
-            setRetryError(errorMessage(err));
-          },
-        },
-      );
+      try {
+        await mutateResetCheckpointAsync({ runId: currentRunId, partitionId: partitionRowId });
+        setResettingPartitionId(null);
+        setConfirmingResetPartitionId(null);
+        announce(`Reset checkpoint for partition ${partitionId} to row 0`);
+      } catch (err) {
+        setResettingPartitionId(null);
+        setRetryError(errorMessage(err));
+        throw err;
+      }
     },
-    [currentRunId, mutateResetCheckpoint, announce],
+    [currentRunId, mutateResetCheckpointAsync, announce],
   );
 
   const handlePrintPdf = useCallback(() => {
@@ -8782,6 +9087,13 @@ function RunDetail({
   const pct = total > 0 ? Math.round((done / total) * 100) : 0;
   const partitionsViewMode: 'tables' | 'flat' =
     partitionsViewOverride ?? (total >= 100 ? 'flat' : 'tables');
+  const partitionFilterStatusMessage = !hasInteractedWithPartitionFilters
+    ? null
+    : filteredPartitions.length === 0
+      ? '0 partitions match the active filters.'
+      : partitionsViewMode === 'tables'
+        ? `Showing ${filteredPartitions.length} of ${total} ${total === 1 ? 'partition' : 'partitions'} across ${filteredTableRollups.length} ${filteredTableRollups.length === 1 ? 'table' : 'tables'}.`
+        : `Showing ${filteredPartitions.length} of ${total} ${total === 1 ? 'partition' : 'partitions'}.`;
   const report = reportQuery.data;
   const leakScanFailed = report?.leak_scan_passed === false;
   const isCopied = copiedId === run.id;
@@ -9312,6 +9624,12 @@ function RunDetail({
           renderPanel={(tabId) =>
             tabId === 'partitions' ? (
               <div className="space-y-2.5">
+                <LiveStatusRegion
+                  message={partitionFilterStatusMessage}
+                  tone="info"
+                  variant="inline"
+                  className="sr-only"
+                />
                 {total > 0 && (
                   <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
                     <div className="flex flex-wrap items-center gap-1.5">
@@ -9359,9 +9677,10 @@ function RunDetail({
                           return (
                             <button
                               key={chip.value}
+                              ref={chip.value === 'all' ? partitionOriginAllRef : undefined}
                               type="button"
                               aria-pressed={active}
-                              onClick={() => setOriginFilter(chip.value)}
+                              onClick={() => handleOriginFilterChange(chip.value)}
                               className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors focus-ring-visible ${
                                 active
                                   ? 'border-indigo-300 bg-indigo-50 text-indigo-900'
@@ -9378,10 +9697,11 @@ function RunDetail({
                         Error Category
                       </label>
                       <select
+                        ref={partitionCategorySelectRef}
                         id={`partition-category-filter-${run.id}`}
                         aria-label="Error Category"
                         value={categoryFilter}
-                        onChange={(e) => setCategoryFilter(e.target.value)}
+                        onChange={(e) => handleCategoryFilterChange(e.target.value)}
                         className="rounded-lg border border-outline bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-outline focus-ring-visible"
                       >
                         {ERROR_CATEGORY_FILTER_OPTIONS.map((opt) => (
@@ -9393,10 +9713,7 @@ function RunDetail({
                       {hasPartitionFilters && (
                         <button
                           type="button"
-                          onClick={() => {
-                            setOriginFilter('all');
-                            setCategoryFilter('all');
-                          }}
+                          onClick={handleResetPartitionFilters}
                           className="rounded-md px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 underline underline-offset-2 focus-ring-visible"
                         >
                           Reset filters
@@ -9440,10 +9757,7 @@ function RunDetail({
                     <p>No partitions match the current failure origin or category filters.</p>
                     <button
                       type="button"
-                      onClick={() => {
-                        setOriginFilter('all');
-                        setCategoryFilter('all');
-                      }}
+                      onClick={handleResetPartitionFilters}
                       className="mt-2 inline-flex items-center rounded-lg border border-slate-300 bg-white px-3 py-1 font-semibold text-slate-800 hover:bg-slate-50 focus-ring-visible"
                     >
                       Reset filters
@@ -9468,6 +9782,7 @@ function RunDetail({
                     resettingPartitionId={resettingPartitionId}
                     confirmingResetPartitionId={confirmingResetPartitionId}
                     resetDisabledReason={resetDisabledReason}
+                    fallbackOriginFocusRef={partitionOriginAllRef}
                     onStartResetConfirm={handleStartResetConfirm}
                     onCancelResetConfirm={handleCancelResetConfirm}
                     onConfirmResetCheckpoint={handleConfirmResetCheckpoint}
@@ -9830,87 +10145,44 @@ function RunDetail({
                                                           })()}
                                                     </td>
                                                     <td className="px-3 py-2 text-right whitespace-nowrap">
-                                                      {(() => {
-                                                        const hasCheckpoint =
-                                                          parsePartitionCheckpoint(p.checkpoint) !==
-                                                          null;
-                                                        const canResetRow =
-                                                          hasCheckpoint &&
-                                                          canRetryStatus &&
-                                                          (p.status === 'failed' ||
-                                                            p.status === 'pending');
-                                                        const isConfirming =
-                                                          confirmingResetPartitionId === p.id;
-                                                        if (!display.canRetryRow && !canResetRow) {
-                                                          return (
-                                                            <span className="text-slate-400">
-                                                              —
-                                                            </span>
-                                                          );
+                                                      <PartitionRowActions
+                                                        partition={p}
+                                                        display={display}
+                                                        canRetryStatus={canRetryStatus}
+                                                        canExecute={canExecute}
+                                                        hasActiveStage={hasActiveStage}
+                                                        isRetryPending={isRetryFailedPending}
+                                                        isRetryingThisPartition={
+                                                          retryingPartitionId === p.partition_id
                                                         }
-                                                        return (
-                                                          <div className="inline-flex items-center justify-end gap-1.5">
-                                                            {display.canRetryRow &&
-                                                              !isConfirming && (
-                                                                <ActionButton
-                                                                  tone="outlined-primary"
-                                                                  disabled={
-                                                                    !canExecute ||
-                                                                    !hasActiveStage ||
-                                                                    (isRetryFailedPending &&
-                                                                      retryingPartitionId !==
-                                                                        p.partition_id)
-                                                                  }
-                                                                  disabledReason={
-                                                                    retryDisabledReason
-                                                                  }
-                                                                  pending={
-                                                                    isRetryFailedPending &&
-                                                                    retryingPartitionId ===
-                                                                      p.partition_id
-                                                                  }
-                                                                  pendingLabel="Retrying…"
-                                                                  onClick={() =>
-                                                                    handleRetryPartition(
-                                                                      p.partition_id,
-                                                                      table.tableKey,
-                                                                    )
-                                                                  }
-                                                                  aria-label={
-                                                                    display.retryAriaLabel
-                                                                  }
-                                                                  size="sm"
-                                                                >
-                                                                  {display.retryButtonLabel}
-                                                                </ActionButton>
-                                                              )}
-                                                            <PartitionResetStateControl
-                                                              partition={p}
-                                                              canRetryStatus={canRetryStatus}
-                                                              canExecute={canExecute}
-                                                              isResetPending={
-                                                                isResetCheckpointPending
-                                                              }
-                                                              isResettingThisPartition={
-                                                                resettingPartitionId === p.id
-                                                              }
-                                                              isConfirmingReset={isConfirming}
-                                                              resetDisabledReason={
-                                                                resetDisabledReason
-                                                              }
-                                                              onStartConfirm={
-                                                                handleStartResetConfirm
-                                                              }
-                                                              onCancelConfirm={
-                                                                handleCancelResetConfirm
-                                                              }
-                                                              onConfirmReset={
-                                                                handleConfirmResetCheckpoint
-                                                              }
-                                                            />
-                                                          </div>
-                                                        );
-                                                      })()}
+                                                        retryDisabledReason={retryDisabledReason}
+                                                        onRetry={() =>
+                                                          handleRetryPartition(
+                                                            p.partition_id,
+                                                            table.tableKey,
+                                                          )
+                                                        }
+                                                        isResetPending={isResetCheckpointPending}
+                                                        isResettingThisPartition={
+                                                          resettingPartitionId === p.id
+                                                        }
+                                                        isConfirmingReset={
+                                                          confirmingResetPartitionId === p.id
+                                                        }
+                                                        resetDisabledReason={resetDisabledReason}
+                                                        fallbackOriginFocusRef={
+                                                          partitionOriginAllRef
+                                                        }
+                                                        onStartResetConfirm={
+                                                          handleStartResetConfirm
+                                                        }
+                                                        onCancelResetConfirm={
+                                                          handleCancelResetConfirm
+                                                        }
+                                                        onConfirmResetCheckpoint={
+                                                          handleConfirmResetCheckpoint
+                                                        }
+                                                      />
                                                     </td>
                                                   </tr>
                                                 );
@@ -9932,11 +10204,18 @@ function RunDetail({
                 )}
               </div>
             ) : tabId === 'timeline' ? (
-              <RunTimelinePanel
-                key={run.id}
-                run={run}
-                onInspectPartition={handleInspectPartitionFromTimeline}
-              />
+              <LazyInlineSection
+                loader={RunTimelinePanel}
+                title="Unable to load Run Timeline."
+                loadingLabel="Loading run timeline…"
+                headingLevel="h4"
+              >
+                <RunTimelinePanel
+                  key={run.id}
+                  run={run}
+                  onInspectPartition={handleInspectPartitionFromTimeline}
+                />
+              </LazyInlineSection>
             ) : tabId === 'logs' ? (
               <JobLogPanel key={run.id} run={run} />
             ) : (

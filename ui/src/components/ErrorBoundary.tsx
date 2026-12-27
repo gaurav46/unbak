@@ -10,12 +10,18 @@ export interface ErrorBoundaryProps {
   title?: string;
   /** Plain-language explanation shown below the heading. */
   description?: string;
+  /** Optional plain-language explanation shown when a lazy chunk fails to load. */
+  chunkDescription?: string;
   /** Label for the primary recovery button. Defaults to `"Try again"`. */
   resetLabel?: string;
   /** Optional callback invoked when the user resets the boundary. */
   onReset?: () => void;
   /** Render centered full-viewport fallback (used for the root boundary in `main.tsx`). */
   fullScreen?: boolean;
+  /** Render a compact inline fallback for embedded panels and form sections. */
+  inline?: boolean;
+  /** Optional heading level override (defaults to `h1` when `fullScreen`, `h3` when `inline`, otherwise `h2`). */
+  headingLevel?: 'h1' | 'h2' | 'h3' | 'h4';
   /** Optional reload page action for last-resort root failures. */
   showReload?: boolean;
 }
@@ -70,25 +76,26 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     const {
       title = 'This screen ran into an unexpected problem.',
       description = 'Your session is still active. Try loading this view again or choose another screen from the navigation rail.',
+      chunkDescription = 'This view could not be loaded after a brief network interruption. Your session is still active. Click Try again to reload this screen in place, or choose another screen from the navigation rail.',
       resetLabel = 'Try again',
       fullScreen = false,
+      inline = false,
+      headingLevel,
       showReload = false,
     } = this.props;
 
-    const effectiveDescription = this.state.isChunkLoad
-      ? 'This view could not be loaded after a brief network interruption. Your session is still active. Click Try again to reload this screen in place, or choose another screen from the navigation rail.'
-      : description;
+    const effectiveDescription = this.state.isChunkLoad ? chunkDescription : description;
 
     const reloadWarning = this.state.isChunkLoad
       ? 'Still not loading after a recent deployment? Reloading the console clears your active session and requires signing in again.'
       : 'Reloading the console clears your active session and requires signing in again.';
 
-    const Heading = fullScreen ? 'h1' : 'h2';
+    const Heading = headingLevel ?? (fullScreen ? 'h1' : inline ? 'h3' : 'h2');
 
     const card = (
       <section
         role="alert"
-        className="w-full max-w-xl rounded-xl border border-rose-200 bg-rose-50 p-6 text-rose-900"
+        className={`w-full ${inline ? '' : 'max-w-xl'} rounded-xl border border-rose-200 bg-rose-50 ${inline ? 'p-4' : 'p-6'} text-rose-900`}
       >
         <div className="flex items-start gap-3.5">
           <CircleExclamationPoint
@@ -96,8 +103,12 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
             aria-hidden="true"
           />
           <div className="min-w-0 flex-1 space-y-2">
-            <Heading className="text-base font-semibold text-rose-900">{title}</Heading>
-            <p className="text-sm text-rose-700 leading-relaxed">{effectiveDescription}</p>
+            <Heading className={`${inline ? 'text-sm' : 'text-base'} font-semibold text-rose-900`}>
+              {title}
+            </Heading>
+            <p className={`${inline ? 'text-xs' : 'text-sm'} text-rose-700 leading-relaxed`}>
+              {effectiveDescription}
+            </p>
             <div className="pt-2">
               <button
                 type="button"
@@ -131,6 +142,10 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
           {card}
         </div>
       );
+    }
+
+    if (inline) {
+      return <div className="py-1">{card}</div>;
     }
 
     return <div className="min-h-[50vh] py-8 flex items-center justify-center">{card}</div>;

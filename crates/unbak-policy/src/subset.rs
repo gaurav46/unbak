@@ -201,7 +201,8 @@ pub(crate) fn compile_policy_inner(
     });
 
     // Propagate deterministic PK rules across physical and virtual FKs for all active
-    // `DeIdentify` tables, regardless of whether percentage subsetting is configured.
+    // row-emitting (`DeIdentify` and `Incremental`) tables, regardless of whether percentage
+    // subsetting is configured.
     let fk_propagation =
         propagate_fk_rules(&policy_tables, &catalog_map, &effective_vfks, &break_set)?;
 
