@@ -526,6 +526,7 @@ cargo bench -p unbak-worker --bench discovery_table_concurrency
 cargo bench -p unbak-worker --bench kept_key_store_spilled_reads
 cargo bench -p unbak-worker --bench probe_runtime_setup
 cargo bench -p unbak-worker --bench subset_hot_path
+cargo bench -p unbak-worker --bench watermark_hot_path
 cargo bench -p unbak-worker --bench wave_shared_pool
 cargo bench -p unbak-worker --bench work_claim_roundtrips
 ```
