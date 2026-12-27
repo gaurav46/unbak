@@ -2862,7 +2862,10 @@ struct ActiveSelectiveV2Window {
     plan: SelectiveV2Plan,
 }
 
-fn sum_chunk_range_uncomp(container: &BakContainer, range: Range<usize>) -> BakResult<usize> {
+fn sum_chunk_range_uncomp_and_max_payload(
+    container: &BakContainer,
+    range: Range<usize>,
+) -> BakResult<(usize, usize)> {
     let slice = container
         .chunks
         .get(range)
@@ -2870,15 +2873,18 @@ fn sum_chunk_range_uncomp(container: &BakContainer, range: Range<usize>) -> BakR
             offset: 0,
             detail: "selective window chunk index out of bounds",
         })?;
-    let mut total = 0usize;
+    let mut total_uncomp = 0usize;
+    let mut max_payload = 0usize;
     for chunk in slice {
-        total = total
-            .checked_add(chunk.uncompressed_len)
-            .ok_or(BakError::Overflow {
-                context: "selective_window_uncomp",
-            })?;
+        total_uncomp =
+            total_uncomp
+                .checked_add(chunk.uncompressed_len)
+                .ok_or(BakError::Overflow {
+                    context: "selective_window_uncomp",
+                })?;
+        max_payload = max_payload.max(chunk.payload_len);
     }
-    Ok(total)
+    Ok((total_uncomp, max_payload))
 }
 
 /// Reusable planning scratch for merging and deduplicating sorted chunk ranges in place across
@@ -2896,27 +2902,38 @@ impl SelectivePlanScratch {
         self.chunk_boundaries.clear();
     }
 
+    #[cfg(test)]
     fn uncovered_uncomp_bytes(
         &self,
         container: &BakContainer,
         range: Range<usize>,
     ) -> BakResult<usize> {
+        self.uncovered_uncomp_and_max_payload(container, range)
+            .map(|(uncomp, _)| uncomp)
+    }
+
+    fn uncovered_uncomp_and_max_payload(
+        &self,
+        container: &BakContainer,
+        range: Range<usize>,
+    ) -> BakResult<(usize, usize)> {
         if range.is_empty() {
-            return Ok(0);
+            return Ok((0, 0));
         }
         let (r_start, r_end) = (range.start, range.end);
         if let Some(&(last_start, last_end)) = self.seen_runs.last() {
             if r_start >= last_start && r_end <= last_end {
-                return Ok(0);
+                return Ok((0, 0));
             }
             if r_start >= last_end {
-                return sum_chunk_range_uncomp(container, r_start..r_end);
+                return sum_chunk_range_uncomp_and_max_payload(container, r_start..r_end);
             }
         } else {
-            return sum_chunk_range_uncomp(container, r_start..r_end);
+            return sum_chunk_range_uncomp_and_max_payload(container, r_start..r_end);
         }
 
-        let mut added = 0usize;
+        let mut added_uncomp = 0usize;
+        let mut max_payload = 0usize;
         let mut cur = r_start;
         let idx = self.seen_runs.partition_point(|&(_, end)| end <= r_start);
         for &(s, e) in self.seen_runs.get(idx..).unwrap_or(&[]) {
@@ -2924,11 +2941,14 @@ impl SelectivePlanScratch {
                 break;
             }
             if cur < s {
-                added = added
-                    .checked_add(sum_chunk_range_uncomp(container, cur..s)?)
+                let (seg_uncomp, seg_max_payload) =
+                    sum_chunk_range_uncomp_and_max_payload(container, cur..s)?;
+                added_uncomp = added_uncomp
+                    .checked_add(seg_uncomp)
                     .ok_or(BakError::Overflow {
                         context: "selective_window_uncomp",
                     })?;
+                max_payload = max_payload.max(seg_max_payload);
             }
             cur = cur.max(e);
             if cur >= r_end {
@@ -2936,13 +2956,16 @@ impl SelectivePlanScratch {
             }
         }
         if cur < r_end {
-            added = added
-                .checked_add(sum_chunk_range_uncomp(container, cur..r_end)?)
+            let (seg_uncomp, seg_max_payload) =
+                sum_chunk_range_uncomp_and_max_payload(container, cur..r_end)?;
+            added_uncomp = added_uncomp
+                .checked_add(seg_uncomp)
                 .ok_or(BakError::Overflow {
                     context: "selective_window_uncomp",
                 })?;
+            max_payload = max_payload.max(seg_max_payload);
         }
-        Ok(added)
+        Ok((added_uncomp, max_payload))
     }
 
     fn insert_range(&mut self, range: Range<usize>) {
@@ -3233,6 +3256,8 @@ struct SelectiveV2Source<'a> {
     next_page_idx: usize,
     active_window: Option<ActiveSelectiveV2Window>,
     stats: SelectiveReadStats,
+    #[cfg(test)]
+    plan_build_calls: usize,
 }
 
 impl<'a> SelectiveV2Source<'a> {
@@ -3293,7 +3318,28 @@ impl<'a> SelectiveV2Source<'a> {
                 compressed_bytes_read: 0,
                 total_compressed_bytes: 0,
             },
+            #[cfg(test)]
+            plan_build_calls: 0,
         })
+    }
+
+    fn build_window_plan(
+        &mut self,
+        runs: Vec<(usize, usize)>,
+        ctx: &DecodeContext,
+    ) -> BakResult<SelectiveV2Plan> {
+        #[cfg(test)]
+        {
+            self.plan_build_calls += 1;
+        }
+        build_selective_v2_window_plan_from_runs(
+            self.core.meta,
+            runs,
+            self.core.lob_cache_bytes,
+            self.core.lob_decomp_scratch,
+            self.core.max_uncomp,
+            ctx,
+        )
     }
 
     fn window_exceeds_budget(
@@ -3310,6 +3356,106 @@ impl<'a> SelectiveV2Source<'a> {
                 > self.core.avail_for_windows)
     }
 
+    fn build_plan_for_page_prefix(
+        &mut self,
+        start_idx: usize,
+        end_idx: usize,
+        ctx: &DecodeContext,
+    ) -> BakResult<SelectiveV2Plan> {
+        let _ = self
+            .core
+            .plan_scratch
+            .collect_runs_from_pages(&self.target_pages[start_idx..end_idx]);
+        let runs = self.core.plan_scratch.range_scratch.clone();
+        self.build_window_plan(runs, ctx)
+    }
+
+    fn shrink_window_binary_search(
+        &mut self,
+        start_idx: usize,
+        max_window_bytes: usize,
+        ctx: &DecodeContext,
+    ) -> BakResult<(usize, SelectiveV2Plan)> {
+        let mut probe = self.core.plan_scratch.chunk_boundaries.len() - 1;
+        let mut step = 1usize;
+        let mut hi_fail: Option<usize> = None;
+
+        let (lo_ok, mut best_end, mut best_plan) = loop {
+            let cand_end = self.core.plan_scratch.chunk_boundaries[probe];
+            let cand_plan = self.build_plan_for_page_prefix(start_idx, cand_end, ctx)?;
+            if self.window_exceeds_budget(&cand_plan, max_window_bytes)? {
+                if probe == 0 {
+                    return Ok((cand_end, cand_plan));
+                }
+                hi_fail = Some(probe);
+                probe = probe.saturating_sub(step);
+                step = step.saturating_mul(2);
+            } else {
+                break (probe, cand_end, cand_plan);
+            }
+        };
+
+        if let Some(fail_idx) = hi_fail
+            && lo_ok + 1 < fail_idx
+        {
+            let mut lo = lo_ok + 1;
+            let mut hi = fail_idx - 1;
+            while lo <= hi {
+                let mid = lo + (hi - lo) / 2;
+                let cand_end = self.core.plan_scratch.chunk_boundaries[mid];
+                let cand_plan = self.build_plan_for_page_prefix(start_idx, cand_end, ctx)?;
+                if self.window_exceeds_budget(&cand_plan, max_window_bytes)? {
+                    hi = mid - 1;
+                } else {
+                    best_end = cand_end;
+                    best_plan = cand_plan;
+                    lo = mid + 1;
+                }
+            }
+        }
+
+        Ok((best_end, best_plan))
+    }
+
+    fn shrink_window_to_budget(
+        &mut self,
+        start_idx: usize,
+        mut end_idx: usize,
+        mut win_plan: SelectiveV2Plan,
+        max_window_bytes: usize,
+        runs_monotonic: bool,
+        ctx: &DecodeContext,
+    ) -> BakResult<(usize, SelectiveV2Plan)> {
+        if !self.window_exceeds_budget(&win_plan, max_window_bytes)?
+            || self.core.plan_scratch.chunk_boundaries.is_empty()
+        {
+            return Ok((end_idx, win_plan));
+        }
+
+        // When `avail_for_windows - max_window_bytes >= DEFAULT_COALESCED_CHUNK_SPAN_BYTES`,
+        // `span_cap` in `plan_selected_chunk_runs` is constant at
+        // `DEFAULT_COALESCED_CHUNK_SPAN_BYTES` across all boundaries (since greedy sizing
+        // guarantees `total_uncomp <= max_window_bytes`). Combined with monotonic chunk runs,
+        // `peak_bytes` is monotonically non-decreasing across `chunk_boundaries`, so galloping
+        // plus binary search finds the exact same largest fitting boundary as linear popping in
+        // O(log k) <= O(log B) plan checks.
+        if self.core.avail_for_windows.saturating_sub(max_window_bytes)
+            >= DEFAULT_COALESCED_CHUNK_SPAN_BYTES
+            && runs_monotonic
+        {
+            return self.shrink_window_binary_search(start_idx, max_window_bytes, ctx);
+        }
+
+        while self.window_exceeds_budget(&win_plan, max_window_bytes)? {
+            let Some(prev_end) = self.core.plan_scratch.chunk_boundaries.pop() else {
+                break;
+            };
+            end_idx = prev_end;
+            win_plan = self.build_plan_for_page_prefix(start_idx, end_idx, ctx)?;
+        }
+        Ok((end_idx, win_plan))
+    }
+
     /// Partition the next bounded slice of `self.target_pages[self.next_page_idx..]` whose
     /// combined uncompressed and scratch bytes fit within `DEFAULT_STREAMING_WINDOW_BYTES` and
     /// available `ByteBudget` headroom, always advancing by at least one target page.
@@ -3319,68 +3465,79 @@ impl<'a> SelectiveV2Source<'a> {
             return Ok(false);
         }
 
+        let max_window_bytes = self
+            .core
+            .avail_for_windows
+            .min(DEFAULT_STREAMING_WINDOW_BYTES);
         let mut end_idx = start_idx;
         let mut greedy_uncomp = 0usize;
+        let mut greedy_max_payload = 0usize;
+        let mut runs_monotonic = true;
         self.core.plan_scratch.reset_window();
 
         while let Some(page) = self.target_pages.get(end_idx) {
             if ctx.cancel.is_cancelled() {
                 return Err(BakError::Core(CoreError::Cancelled));
             }
-            let added_uncomp = self
-                .core
-                .plan_scratch
-                .uncovered_uncomp_bytes(&self.core.meta.container, page.chunk_range.clone())?;
+            let (added_uncomp, added_max_payload) =
+                self.core.plan_scratch.uncovered_uncomp_and_max_payload(
+                    &self.core.meta.container,
+                    page.chunk_range.clone(),
+                )?;
             let next_uncomp =
                 greedy_uncomp
                     .checked_add(added_uncomp)
                     .ok_or(BakError::Overflow {
                         context: "selective_window_uncomp",
                     })?;
-            if end_idx > start_idx && added_uncomp > 0 && next_uncomp > self.window_target {
+            let next_max_payload = greedy_max_payload.max(added_max_payload);
+            // `coalesced_chunk_scratch_bytes` is always at least the max `payload_len` across
+            // covered chunks. Use `checked_add` so oversized chunk descriptors still fall through
+            // to `plan.plan.peak_bytes()?` and surface `BakError::Overflow`.
+            let lower_bound_exceeds_window = next_uncomp
+                .checked_add(next_max_payload)
+                .is_some_and(|min_peak| min_peak > max_window_bytes);
+            let lower_bound_exceeds_lob = next_uncomp.saturating_add(self.core.lob_decomp_scratch)
+                > self.core.avail_for_windows;
+            if end_idx > start_idx
+                && added_uncomp > 0
+                && (next_uncomp > self.window_target
+                    || lower_bound_exceeds_window
+                    || lower_bound_exceeds_lob)
+            {
                 break;
             }
             if end_idx > start_idx && added_uncomp > 0 {
                 self.core.plan_scratch.chunk_boundaries.push(end_idx);
             }
+            if !page.chunk_range.is_empty()
+                && self
+                    .core
+                    .plan_scratch
+                    .seen_runs
+                    .last()
+                    .is_some_and(|&(last_start, _)| page.chunk_range.start < last_start)
+            {
+                runs_monotonic = false;
+            }
             self.core
                 .plan_scratch
                 .insert_range(page.chunk_range.clone());
             greedy_uncomp = next_uncomp;
+            greedy_max_payload = next_max_payload;
             end_idx += 1;
         }
 
-        let max_window_bytes = self
-            .core
-            .avail_for_windows
-            .min(DEFAULT_STREAMING_WINDOW_BYTES);
-        let mut win_plan = build_selective_v2_window_plan_from_runs(
-            self.core.meta,
-            self.core.plan_scratch.seen_runs.clone(),
-            self.core.lob_cache_bytes,
-            self.core.lob_decomp_scratch,
-            self.core.max_uncomp,
+        let initial_runs = self.core.plan_scratch.seen_runs.clone();
+        let initial_plan = self.build_window_plan(initial_runs, ctx)?;
+        let (end_idx, win_plan) = self.shrink_window_to_budget(
+            start_idx,
+            end_idx,
+            initial_plan,
+            max_window_bytes,
+            runs_monotonic,
             ctx,
         )?;
-
-        while self.window_exceeds_budget(&win_plan, max_window_bytes)? {
-            let Some(prev_end) = self.core.plan_scratch.chunk_boundaries.pop() else {
-                break;
-            };
-            end_idx = prev_end;
-            let _ = self
-                .core
-                .plan_scratch
-                .collect_runs_from_pages(&self.target_pages[start_idx..end_idx]);
-            win_plan = build_selective_v2_window_plan_from_runs(
-                self.core.meta,
-                self.core.plan_scratch.range_scratch.clone(),
-                self.core.lob_cache_bytes,
-                self.core.lob_decomp_scratch,
-                self.core.max_uncomp,
-                ctx,
-            )?;
-        }
 
         self.next_page_idx = end_idx;
         self.active_window = Some(ActiveSelectiveV2Window {
@@ -13107,5 +13264,677 @@ mod tests {
             inc_elapsed.as_micros(),
             ptr_reuses
         );
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct SelectivePlannedWindowSnapshot {
+        start_idx: usize,
+        end_idx: usize,
+        runs: Vec<(usize, usize)>,
+        unique_count: usize,
+        total_uncomp: usize,
+        comp_scratch_bytes: usize,
+        combined_peak: usize,
+    }
+
+    fn build_synthetic_selective_decode_ctx(budget_capacity: usize) -> DecodeContext {
+        let budget = Arc::new(ByteBudget::new(budget_capacity).expect("budget"));
+        let (tx, _rx) = mpsc::channel(4);
+        DecodeContext {
+            target_aus: HashSet::new(),
+            cd_bit_mask: Vec::new(),
+            max_lob_bytes: DEFAULT_MAX_LOB_BYTES,
+            lob_cache_bytes: DEFAULT_LOB_CACHE_BYTES,
+            target_batch_bytes: 64 * 1024,
+            channel_cap: 4,
+            max_rows: None,
+            table_id: unbak_core::TableId::new("dbo", "synthetic"),
+            budget,
+            cancel: CancellationToken::new(),
+            rt_handle: tokio::runtime::Handle::current(),
+            tx,
+            builder: ProjectedBatchBuilder::new(Arc::new(arrow_schema::Schema::empty()), &[])
+                .expect("empty builder"),
+            cd_row_scratch: CdRecordScratch::new(),
+            cd_anchor_scratch: CdRecordScratch::new(),
+            emitted_rows: 0,
+            batches_sent: 0,
+            receiver_closed: false,
+        }
+    }
+
+    fn build_synthetic_selective_v2_source<'a>(
+        reader: &'a BakReader,
+        meta: &'a CachedBackupMetadata,
+        target_pages: Vec<SelectiveTargetPage>,
+        avail_for_windows: usize,
+        lob_cache_bytes: usize,
+        lob_decomp_scratch: usize,
+        window_target: usize,
+    ) -> SelectiveV2Source<'a> {
+        SelectiveV2Source {
+            core: V2WindowDecodeCore {
+                reader,
+                meta,
+                allowed_lob_aus: Arc::new(HashSet::new()),
+                lob_cache_bytes,
+                lob_decomp_scratch,
+                lob_resolver: None,
+                decomp_scratch: SelectiveDecompressScratch::new(),
+                plan_scratch: SelectivePlanScratch::default(),
+                max_uncomp: MAX_TOTAL_UNCOMPRESSED_BYTES,
+                avail_for_windows,
+                lob_stats: LazyLobStats::default(),
+                lob_overflow_ctx: "selective_v2_lob_plus_window",
+                keep_permit_overflow_ctx: "selective_v2_keep_permit",
+            },
+            target_pages,
+            window_target,
+            next_page_idx: 0,
+            active_window: None,
+            stats: SelectiveReadStats {
+                total_chunks: meta.container.chunks.len(),
+                chunks_decompressed: 0,
+                compressed_bytes_read: 0,
+                total_compressed_bytes: 0,
+            },
+            plan_build_calls: 0,
+        }
+    }
+
+    fn reference_selective_plan_all_windows(
+        meta: &CachedBackupMetadata,
+        target_pages: &[SelectiveTargetPage],
+        avail_for_windows: usize,
+        lob_cache_bytes: usize,
+        lob_decomp_scratch: usize,
+        window_target: usize,
+        ctx: &DecodeContext,
+    ) -> (Vec<SelectivePlannedWindowSnapshot>, usize) {
+        let mut out = Vec::new();
+        let mut plan_calls = 0usize;
+        let mut next_page_idx = 0usize;
+        let mut scratch = SelectivePlanScratch::default();
+        let max_window_bytes = avail_for_windows.min(DEFAULT_STREAMING_WINDOW_BYTES);
+
+        while next_page_idx < target_pages.len() {
+            let start_idx = next_page_idx;
+            let mut end_idx = start_idx;
+            let mut greedy_uncomp = 0usize;
+            scratch.reset_window();
+
+            while let Some(page) = target_pages.get(end_idx) {
+                let added_uncomp = scratch
+                    .uncovered_uncomp_bytes(&meta.container, page.chunk_range.clone())
+                    .expect("ref uncovered");
+                let next_uncomp = greedy_uncomp
+                    .checked_add(added_uncomp)
+                    .expect("ref next_uncomp");
+                if end_idx > start_idx && added_uncomp > 0 && next_uncomp > window_target {
+                    break;
+                }
+                if end_idx > start_idx && added_uncomp > 0 {
+                    scratch.chunk_boundaries.push(end_idx);
+                }
+                scratch.insert_range(page.chunk_range.clone());
+                greedy_uncomp = next_uncomp;
+                end_idx += 1;
+            }
+
+            let mut win_plan = build_selective_v2_window_plan_from_runs(
+                meta,
+                scratch.seen_runs.clone(),
+                lob_cache_bytes,
+                lob_decomp_scratch,
+                MAX_TOTAL_UNCOMPRESSED_BYTES,
+                ctx,
+            )
+            .expect("ref plan");
+            plan_calls += 1;
+
+            while win_plan.plan.peak_bytes().expect("ref peak") > max_window_bytes
+                || win_plan
+                    .plan
+                    .total_uncomp
+                    .saturating_add(lob_decomp_scratch)
+                    > avail_for_windows
+            {
+                let Some(prev_end) = scratch.chunk_boundaries.pop() else {
+                    break;
+                };
+                end_idx = prev_end;
+                let _ = scratch.collect_runs_from_pages(&target_pages[start_idx..end_idx]);
+                win_plan = build_selective_v2_window_plan_from_runs(
+                    meta,
+                    scratch.range_scratch.clone(),
+                    lob_cache_bytes,
+                    lob_decomp_scratch,
+                    MAX_TOTAL_UNCOMPRESSED_BYTES,
+                    ctx,
+                )
+                .expect("ref shrink plan");
+                plan_calls += 1;
+            }
+
+            next_page_idx = end_idx;
+            out.push(SelectivePlannedWindowSnapshot {
+                start_idx,
+                end_idx,
+                runs: win_plan.plan.runs,
+                unique_count: win_plan.plan.unique_count,
+                total_uncomp: win_plan.plan.total_uncomp,
+                comp_scratch_bytes: win_plan.plan.comp_scratch_bytes,
+                combined_peak: win_plan.combined_peak,
+            });
+        }
+
+        (out, plan_calls)
+    }
+
+    fn optimized_selective_plan_all_windows(
+        src: &mut SelectiveV2Source<'_>,
+        ctx: &DecodeContext,
+    ) -> (Vec<SelectivePlannedWindowSnapshot>, usize) {
+        let mut out = Vec::new();
+        while src.has_more() {
+            if src.prepare_next_window(ctx).expect("optimized plan") {
+                let active = src.active_window.take().expect("active window");
+                out.push(SelectivePlannedWindowSnapshot {
+                    start_idx: active.page_idx,
+                    end_idx: active.end_page_idx,
+                    runs: active.plan.plan.runs,
+                    unique_count: active.plan.plan.unique_count,
+                    total_uncomp: active.plan.plan.total_uncomp,
+                    comp_scratch_bytes: active.plan.plan.comp_scratch_bytes,
+                    combined_peak: active.plan.combined_peak,
+                });
+            }
+        }
+        (out, src.plan_build_calls)
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn selective_v2_budget_sizing_and_binary_shrink_match_reference_across_edge_cases() {
+        let reader = BakReader::from_bytes(Arc::from(&[][..]));
+
+        // Scenario 1: Full 8 MiB windows (avail >= 16 MiB) where coalesced span scratch (256 KiB)
+        // exceeds the largest single chunk payload (16 KiB), triggering binary shrink.
+        {
+            let chunk_len = 64 * 1024usize;
+            let num_chunks = 300usize;
+            let chunks: Vec<CompressedChunkDesc> = (0..num_chunks)
+                .map(|i| CompressedChunkDesc {
+                    index: i,
+                    kind: ChunkKind::Compressed,
+                    payload_offset: i * (16 * 1024 + 28),
+                    payload_len: 16 * 1024,
+                    uncompressed_offset: (i as u64) * (chunk_len as u64),
+                    uncompressed_len: chunk_len,
+                })
+                .collect();
+            let meta = build_synthetic_v2_plan_meta(chunks, Vec::new());
+            // Include straddling pages (spanning 2 chunks) and zero-cost trailing pages.
+            let mut pages = Vec::new();
+            for i in 0..num_chunks {
+                let base_off = (i as u64) * (chunk_len as u64);
+                pages.push(SelectiveTargetPage {
+                    mtf_off: base_off,
+                    chunk_range: i..(i + 1),
+                });
+                pages.push(SelectiveTargetPage {
+                    mtf_off: base_off + PAGE_SIZE as u64,
+                    chunk_range: i..(i + 1),
+                });
+                if i + 1 < num_chunks && i % 5 == 0 {
+                    pages.push(SelectiveTargetPage {
+                        mtf_off: base_off + (chunk_len - 4096) as u64,
+                        chunk_range: i..(i + 2),
+                    });
+                }
+            }
+            let avail = 16 * 1024 * 1024;
+            let window_target = DEFAULT_STREAMING_WINDOW_BYTES;
+            let ctx = build_synthetic_selective_decode_ctx(avail);
+            let (expected, ref_calls) = reference_selective_plan_all_windows(
+                &meta,
+                &pages,
+                avail,
+                0,
+                0,
+                window_target,
+                &ctx,
+            );
+            let mut src = build_synthetic_selective_v2_source(
+                &reader,
+                &meta,
+                pages,
+                avail,
+                0,
+                0,
+                window_target,
+            );
+            let (actual, opt_calls) = optimized_selective_plan_all_windows(&mut src, &ctx);
+            assert_eq!(actual, expected, "full 8 MiB binary shrink parity");
+            assert!(
+                opt_calls <= ref_calls,
+                "expected no more plan calls than reference: opt={opt_calls}, ref={ref_calls}"
+            );
+        }
+
+        // Scenario 2: Tight LOB budget where greedy lower bound eliminates all shrink iterations.
+        {
+            let chunk_len = 64 * 1024usize;
+            let num_chunks = 64usize;
+            let chunks: Vec<CompressedChunkDesc> = (0..num_chunks)
+                .map(|i| CompressedChunkDesc {
+                    index: i,
+                    kind: ChunkKind::Compressed,
+                    payload_offset: i * (20 * 1024 + 28),
+                    payload_len: 20 * 1024,
+                    uncompressed_offset: (i as u64) * (chunk_len as u64),
+                    uncompressed_len: chunk_len,
+                })
+                .collect();
+            let meta = build_synthetic_v2_plan_meta(chunks, Vec::new());
+            let pages: Vec<SelectiveTargetPage> = (0..num_chunks)
+                .flat_map(|i| {
+                    let base = (i as u64) * (chunk_len as u64);
+                    [
+                        SelectiveTargetPage {
+                            mtf_off: base,
+                            chunk_range: i..(i + 1),
+                        },
+                        SelectiveTargetPage {
+                            mtf_off: base + PAGE_SIZE as u64,
+                            chunk_range: i..(i + 1),
+                        },
+                    ]
+                })
+                .collect();
+            let lob_cache = 256 * 1024;
+            let avail = 1024 * 1024;
+            let lob_decomp_scratch = 768 * 1024;
+            let window_target = 512 * 1024;
+            let ctx = build_synthetic_selective_decode_ctx(avail + lob_cache);
+            let (expected, ref_calls) = reference_selective_plan_all_windows(
+                &meta,
+                &pages,
+                avail,
+                lob_cache,
+                lob_decomp_scratch,
+                window_target,
+                &ctx,
+            );
+            let mut src = build_synthetic_selective_v2_source(
+                &reader,
+                &meta,
+                pages,
+                avail,
+                lob_cache,
+                lob_decomp_scratch,
+                window_target,
+            );
+            let (actual, opt_calls) = optimized_selective_plan_all_windows(&mut src, &ctx);
+            assert_eq!(actual, expected, "tight LOB budget parity");
+            assert_eq!(
+                opt_calls,
+                expected.len(),
+                "tight LOB budget should require exactly 1 plan call per window"
+            );
+            assert!(ref_calls > opt_calls);
+        }
+
+        // Scenario 3: Linear-fallback regime where avail_for_windows sits between
+        // max_window_bytes and max_window_bytes + DEFAULT_COALESCED_CHUNK_SPAN_BYTES,
+        // and where avail_for_windows < DEFAULT_STREAMING_WINDOW_BYTES.
+        for (avail, window_target) in [
+            (
+                DEFAULT_STREAMING_WINDOW_BYTES + 128 * 1024,
+                DEFAULT_STREAMING_WINDOW_BYTES,
+            ),
+            (320 * 1024, 320 * 1024),
+        ] {
+            let chunk_len = 64 * 1024usize;
+            let num_chunks = 160usize;
+            let chunks: Vec<CompressedChunkDesc> = (0..num_chunks)
+                .map(|i| CompressedChunkDesc {
+                    index: i,
+                    kind: ChunkKind::Compressed,
+                    payload_offset: i * (24 * 1024 + 28),
+                    payload_len: 24 * 1024,
+                    uncompressed_offset: (i as u64) * (chunk_len as u64),
+                    uncompressed_len: chunk_len,
+                })
+                .collect();
+            let meta = build_synthetic_v2_plan_meta(chunks, Vec::new());
+            let pages: Vec<SelectiveTargetPage> = (0..num_chunks)
+                .map(|i| SelectiveTargetPage {
+                    mtf_off: (i as u64) * (chunk_len as u64),
+                    chunk_range: i..(i + 1),
+                })
+                .collect();
+            let ctx = build_synthetic_selective_decode_ctx(avail);
+            let (expected, _) = reference_selective_plan_all_windows(
+                &meta,
+                &pages,
+                avail,
+                0,
+                0,
+                window_target,
+                &ctx,
+            );
+            let mut src = build_synthetic_selective_v2_source(
+                &reader,
+                &meta,
+                pages,
+                avail,
+                0,
+                0,
+                window_target,
+            );
+            let (actual, _) = optimized_selective_plan_all_windows(&mut src, &ctx);
+            assert_eq!(
+                actual, expected,
+                "linear-fallback regime parity (avail={avail})"
+            );
+        }
+
+        // Scenario 4: Unsorted chunk ranges (including left-prepend coalescing case) and single
+        // oversized first page.
+        {
+            let chunks = vec![
+                CompressedChunkDesc {
+                    index: 0,
+                    kind: ChunkKind::Compressed,
+                    payload_offset: 0,
+                    payload_len: 140 * 1024,
+                    uncompressed_offset: 0,
+                    uncompressed_len: 4 * 1024,
+                },
+                CompressedChunkDesc {
+                    index: 1,
+                    kind: ChunkKind::Compressed,
+                    payload_offset: 140 * 1024 + 28,
+                    payload_len: 110 * 1024,
+                    uncompressed_offset: 4 * 1024,
+                    uncompressed_len: 64 * 1024,
+                },
+                CompressedChunkDesc {
+                    index: 2,
+                    kind: ChunkKind::Compressed,
+                    payload_offset: 250 * 1024 + 56,
+                    payload_len: 145 * 1024,
+                    uncompressed_offset: 68 * 1024,
+                    uncompressed_len: 64 * 1024,
+                },
+                CompressedChunkDesc {
+                    index: 3,
+                    kind: ChunkKind::Compressed,
+                    payload_offset: 512 * 1024,
+                    payload_len: 400 * 1024,
+                    uncompressed_offset: 132 * 1024,
+                    uncompressed_len: 64 * 1024,
+                },
+            ];
+            let meta = build_synthetic_v2_plan_meta(chunks, Vec::new());
+            // Visit chunks 1, 2, then 0 (unsorted left-prepend), then oversized chunk 3.
+            let pages = vec![
+                SelectiveTargetPage {
+                    mtf_off: 4 * 1024,
+                    chunk_range: 1..2,
+                },
+                SelectiveTargetPage {
+                    mtf_off: 68 * 1024,
+                    chunk_range: 2..3,
+                },
+                SelectiveTargetPage {
+                    mtf_off: 0,
+                    chunk_range: 0..1,
+                },
+                SelectiveTargetPage {
+                    mtf_off: 132 * 1024,
+                    chunk_range: 3..4,
+                },
+            ];
+            let avail = 384 * 1024;
+            let window_target = 384 * 1024;
+            let ctx = build_synthetic_selective_decode_ctx(avail);
+            let (expected, _) = reference_selective_plan_all_windows(
+                &meta,
+                &pages,
+                avail,
+                0,
+                0,
+                window_target,
+                &ctx,
+            );
+            let mut src = build_synthetic_selective_v2_source(
+                &reader,
+                &meta,
+                pages,
+                avail,
+                0,
+                0,
+                window_target,
+            );
+            let (actual, _) = optimized_selective_plan_all_windows(&mut src, &ctx);
+            assert_eq!(actual, expected, "unsorted and oversized-first-page parity");
+        }
+
+        // Scenario 5: Overflowing `payload_len` chunk descriptor still surfaces
+        // `BakError::Overflow { context: "selective_peak_bytes" }`.
+        {
+            let chunks = vec![
+                CompressedChunkDesc {
+                    index: 0,
+                    kind: ChunkKind::Compressed,
+                    payload_offset: 0,
+                    payload_len: 16 * 1024,
+                    uncompressed_offset: 0,
+                    uncompressed_len: 64 * 1024,
+                },
+                CompressedChunkDesc {
+                    index: 1,
+                    kind: ChunkKind::Compressed,
+                    payload_offset: 16 * 1024 + 64,
+                    payload_len: usize::MAX - 32 * 1024,
+                    uncompressed_offset: 64 * 1024,
+                    uncompressed_len: 64 * 1024,
+                },
+            ];
+            let meta = build_synthetic_v2_plan_meta(chunks, Vec::new());
+            let pages = vec![
+                SelectiveTargetPage {
+                    mtf_off: 0,
+                    chunk_range: 0..1,
+                },
+                SelectiveTargetPage {
+                    mtf_off: 64 * 1024,
+                    chunk_range: 1..2,
+                },
+            ];
+            let avail = 16 * 1024 * 1024;
+            let ctx = build_synthetic_selective_decode_ctx(avail);
+            let mut src = build_synthetic_selective_v2_source(
+                &reader,
+                &meta,
+                pages,
+                avail,
+                0,
+                0,
+                DEFAULT_STREAMING_WINDOW_BYTES,
+            );
+            let err = src
+                .prepare_next_window(&ctx)
+                .expect_err("expected overflow from peak_bytes");
+            assert!(
+                matches!(
+                    err,
+                    BakError::Overflow {
+                        context: "selective_peak_bytes"
+                    }
+                ),
+                "unexpected error: {err:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn selective_v2_planning_plan_call_count_and_latency_regression() {
+        let reader = BakReader::from_bytes(Arc::from(&[][..]));
+        let chunk_len = 64 * 1024usize;
+        let num_chunks = 512usize;
+        let chunks: Vec<CompressedChunkDesc> = (0..num_chunks)
+            .map(|i| CompressedChunkDesc {
+                index: i,
+                kind: ChunkKind::Compressed,
+                payload_offset: i * (8 * 1024 + 28),
+                payload_len: 8 * 1024,
+                uncompressed_offset: (i as u64) * (chunk_len as u64),
+                uncompressed_len: chunk_len,
+            })
+            .collect();
+        let meta = build_synthetic_v2_plan_meta(chunks, Vec::new());
+        let pages: Vec<SelectiveTargetPage> = (0..num_chunks)
+            .flat_map(|i| {
+                let base = (i as u64) * (chunk_len as u64);
+                (0..4u64).map(move |j| SelectiveTargetPage {
+                    mtf_off: base + j * (PAGE_SIZE as u64),
+                    chunk_range: i..(i + 1),
+                })
+            })
+            .collect();
+
+        // Workload A: Tight LOB budget (reference shrinks ~60 boundaries per window; optimized
+        // takes 1 plan call per window with zero shrinks).
+        {
+            let avail = 1024 * 1024;
+            let lob_cache = 256 * 1024;
+            let lob_decomp_scratch = 768 * 1024;
+            let window_target = 4 * 1024 * 1024;
+            let ctx = build_synthetic_selective_decode_ctx(avail + lob_cache);
+
+            let ref_start = std::time::Instant::now();
+            let (expected, ref_calls) = reference_selective_plan_all_windows(
+                &meta,
+                &pages,
+                avail,
+                lob_cache,
+                lob_decomp_scratch,
+                window_target,
+                &ctx,
+            );
+            let ref_elapsed = ref_start.elapsed();
+
+            let opt_start = std::time::Instant::now();
+            let mut src = build_synthetic_selective_v2_source(
+                &reader,
+                &meta,
+                pages
+                    .iter()
+                    .map(|p| SelectiveTargetPage {
+                        mtf_off: p.mtf_off,
+                        chunk_range: p.chunk_range.clone(),
+                    })
+                    .collect(),
+                avail,
+                lob_cache,
+                lob_decomp_scratch,
+                window_target,
+            );
+            let (actual, opt_calls) = optimized_selective_plan_all_windows(&mut src, &ctx);
+            let opt_elapsed = opt_start.elapsed();
+
+            assert_eq!(actual, expected);
+            assert_eq!(opt_calls, expected.len());
+            assert!(
+                ref_calls > expected.len() * 10,
+                "reference planner should shrink heavily, got {ref_calls} for {} windows",
+                expected.len()
+            );
+            eprintln!(
+                "selective_v2_tight_lob_planning: windows={}, ref_plan_calls={}, opt_plan_calls={}, ref_us={}, opt_us={}",
+                expected.len(),
+                ref_calls,
+                opt_calls,
+                ref_elapsed.as_micros(),
+                opt_elapsed.as_micros()
+            );
+        }
+
+        // Workload B: Full 8 MiB windows (avail = 16 MiB) with 8 KiB uncompressed chunks whose
+        // 4 KiB payloads coalesce to 256 KiB span scratch (~32 chunks overshoot per window),
+        // exercising galloping + binary shrink in O(log k) plan calls vs O(k) linear pops.
+        {
+            let small_chunk_len = 8 * 1024usize;
+            let small_num_chunks = 2560usize;
+            let small_chunks: Vec<CompressedChunkDesc> = (0..small_num_chunks)
+                .map(|i| CompressedChunkDesc {
+                    index: i,
+                    kind: ChunkKind::Compressed,
+                    payload_offset: i * (4 * 1024 + 28),
+                    payload_len: 4 * 1024,
+                    uncompressed_offset: (i as u64) * (small_chunk_len as u64),
+                    uncompressed_len: small_chunk_len,
+                })
+                .collect();
+            let small_meta = build_synthetic_v2_plan_meta(small_chunks, Vec::new());
+            let small_pages: Vec<SelectiveTargetPage> = (0..small_num_chunks)
+                .map(|i| SelectiveTargetPage {
+                    mtf_off: (i as u64) * (small_chunk_len as u64),
+                    chunk_range: i..(i + 1),
+                })
+                .collect();
+
+            let avail = 16 * 1024 * 1024;
+            let window_target = DEFAULT_STREAMING_WINDOW_BYTES;
+            let ctx = build_synthetic_selective_decode_ctx(avail);
+
+            let ref_start = std::time::Instant::now();
+            let (expected, ref_calls) = reference_selective_plan_all_windows(
+                &small_meta,
+                &small_pages,
+                avail,
+                0,
+                0,
+                window_target,
+                &ctx,
+            );
+            let ref_elapsed = ref_start.elapsed();
+
+            let opt_start = std::time::Instant::now();
+            let mut src = build_synthetic_selective_v2_source(
+                &reader,
+                &small_meta,
+                small_pages,
+                avail,
+                0,
+                0,
+                window_target,
+            );
+            let (actual, opt_calls) = optimized_selective_plan_all_windows(&mut src, &ctx);
+            let opt_elapsed = opt_start.elapsed();
+
+            assert_eq!(actual, expected);
+            assert!(
+                opt_calls < ref_calls,
+                "binary shrink should use strictly fewer plan calls than linear shrink: opt={opt_calls}, ref={ref_calls}"
+            );
+            assert!(
+                opt_calls <= expected.len() * 14,
+                "binary shrink should bound plan calls to O(log B) per window: opt={opt_calls}, windows={}",
+                expected.len()
+            );
+            eprintln!(
+                "selective_v2_full_8mib_binary_shrink: windows={}, ref_plan_calls={}, opt_plan_calls={}, ref_us={}, opt_us={}",
+                expected.len(),
+                ref_calls,
+                opt_calls,
+                ref_elapsed.as_micros(),
+                opt_elapsed.as_micros()
+            );
+        }
     }
 }
