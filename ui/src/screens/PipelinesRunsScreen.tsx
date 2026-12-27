@@ -139,6 +139,8 @@ import { EmptyState } from '../components/EmptyState';
 import { ErrorBoundary } from '../components/ErrorBoundary';
 import {
   ActionButton,
+  Checkbox,
+  CheckboxGroup,
   ClearableTextInput,
   FormErrorSummary,
   FormField,
@@ -3025,6 +3027,10 @@ function ClearDestinationModal({
     scope === 'selected' && (isLoadingPolicyTables || hasPolicyErrorWithoutTables);
   const displayTables = policyTableNames;
   const noTablesSelected = scope === 'selected' && !isAwaitingPolicyTables && selectedCount === 0;
+  const missingTablesWarningMessage =
+    scope === 'selected' && unmatchedPreselectedTables.length > 0
+      ? `Preselected ${unmatchedPreselectedTables.length === 1 ? 'table' : 'tables'} ${unmatchedPreselectedTables.join(', ')} ${unmatchedPreselectedTables.length === 1 ? 'is' : 'are'} no longer in the active policy version.`
+      : null;
   const submitDisabled = !confirmed || noTablesSelected || isAwaitingPolicyTables;
 
   const impactTargetTables =
@@ -3200,90 +3206,87 @@ function ClearDestinationModal({
                   />
                 </div>
               ) : (
-                <div
-                  data-testid="clear-destination-table-list"
-                  className="ml-6 rounded-xl border border-slate-200 bg-slate-50/70 divide-y divide-slate-200/70 max-h-48 overflow-y-auto"
+                <CheckboxGroup
+                  legend="Select tables to clear"
+                  srOnlyLegend
+                  error={noTablesSelected ? 'Select at least one table to clear.' : null}
+                  errorId="clear-destination-tables-error"
+                  errorLive="polite"
+                  className="ml-6"
                 >
-                  {isLoadingPolicyTables ? (
-                    <div className="px-3 py-2.5 space-y-1.5">
-                      {initialRequestedTables.length > 0 && (
-                        <p className="text-[11px] text-slate-600">
-                          Requested {initialRequestedTables.length === 1 ? 'table' : 'tables'}:{' '}
-                          <span className="font-mono font-medium text-slate-900">
-                            {initialRequestedTables.join(', ')}
-                          </span>
-                        </p>
-                      )}
-                      <p className="flex items-center gap-1.5 text-xs text-slate-500">
-                        <LoaderCircle
-                          className="h-3.5 w-3.5 shrink-0 animate-spin text-slate-500"
-                          aria-hidden="true"
-                        />
-                        <span>Loading policy tables…</span>
-                      </p>
-                    </div>
-                  ) : displayTables.length === 0 ? (
-                    <p className="px-3 py-2.5 text-xs text-slate-500">
-                      No policy tables available for this pipeline.
-                    </p>
-                  ) : (
-                    displayTables.map((tableName) => {
-                      const checked = effectiveSelectedTables.has(tableName);
-                      const lastRows = rowsByTable.get(tableName);
-                      return (
-                        <label
-                          key={tableName}
-                          className="flex items-center justify-between px-3 py-2 text-xs cursor-pointer hover:bg-slate-100/60"
+                  <div
+                    data-testid="clear-destination-table-list"
+                    className={`rounded-xl border bg-slate-50/70 divide-y divide-slate-200/70 max-h-48 overflow-y-auto ${
+                      noTablesSelected
+                        ? 'border-rose-600 ring-2 ring-rose-600/20'
+                        : 'border-slate-200'
+                    }`}
+                  >
+                    {isLoadingPolicyTables ? (
+                      <div className="px-3 py-2.5 space-y-1.5">
+                        {initialRequestedTables.length > 0 && (
+                          <p className="text-[11px] text-slate-600">
+                            Requested {initialRequestedTables.length === 1 ? 'table' : 'tables'}:{' '}
+                            <span className="font-mono font-medium text-slate-900">
+                              {initialRequestedTables.join(', ')}
+                            </span>
+                          </p>
+                        )}
+                        <LoadingStatus
+                          as="p"
+                          className="flex items-center gap-1.5 text-xs text-slate-500"
                         >
-                          <span className="flex items-center gap-2.5 min-w-0">
-                            <input
-                              type="checkbox"
-                              checked={checked}
-                              onChange={() => toggleTable(tableName)}
-                              className="rounded border-slate-300 text-rose-600 focus:ring-rose-500"
-                            />
-                            <span className="font-mono text-[11px] font-medium text-slate-800 truncate">
-                              {tableName}
+                          <LoaderCircle
+                            className="h-3.5 w-3.5 shrink-0 animate-spin text-slate-500"
+                            aria-hidden="true"
+                          />
+                          <span>Loading policy tables…</span>
+                        </LoadingStatus>
+                      </div>
+                    ) : displayTables.length === 0 ? (
+                      <p className="px-3 py-2.5 text-xs text-slate-500">
+                        No policy tables available for this pipeline.
+                      </p>
+                    ) : (
+                      displayTables.map((tableName) => {
+                        const checked = effectiveSelectedTables.has(tableName);
+                        const lastRows = rowsByTable.get(tableName);
+                        return (
+                          <label
+                            key={tableName}
+                            className="flex items-center justify-between px-3 py-2 text-xs cursor-pointer hover:bg-slate-100/60"
+                          >
+                            <span className="flex items-center gap-2.5 min-w-0">
+                              <Checkbox
+                                checked={checked}
+                                onChange={() => toggleTable(tableName)}
+                                className="shrink-0"
+                              />
+                              <span className="font-mono text-[11px] font-medium text-slate-800 truncate">
+                                {tableName}
+                              </span>
                             </span>
-                          </span>
-                          {lastRows !== undefined && (
-                            <span className="text-[11px] text-slate-400 tabular-nums shrink-0 ml-2">
-                              {formatNumber(lastRows)} {lastRows === 1 ? 'row' : 'rows'}
-                            </span>
-                          )}
-                        </label>
-                      );
-                    })
-                  )}
-                </div>
+                            {lastRows !== undefined && (
+                              <span className="text-[11px] text-slate-400 tabular-nums shrink-0 ml-2">
+                                {formatNumber(lastRows)} {lastRows === 1 ? 'row' : 'rows'}
+                              </span>
+                            )}
+                          </label>
+                        );
+                      })
+                    )}
+                  </div>
+                </CheckboxGroup>
               ))}
 
-            {scope === 'selected' && unmatchedPreselectedTables.length > 0 && (
-              <div
-                role="status"
-                data-testid="clear-destination-missing-tables-warning"
-                className="ml-6 flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-[11px] text-amber-950"
-              >
-                <TriangleExclamationPoint
-                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
-                  aria-hidden="true"
-                />
-                <span>
-                  Preselected {unmatchedPreselectedTables.length === 1 ? 'table' : 'tables'}{' '}
-                  <span className="font-mono font-semibold">
-                    {unmatchedPreselectedTables.join(', ')}
-                  </span>{' '}
-                  {unmatchedPreselectedTables.length === 1 ? 'is' : 'are'} no longer in the active
-                  policy version.
-                </span>
-              </div>
-            )}
-
-            {noTablesSelected && (
-              <p role="alert" className="ml-6 text-[11px] text-rose-700 font-medium">
-                Select at least one table to clear.
-              </p>
-            )}
+            <LiveStatusRegion
+              message={missingTablesWarningMessage}
+              tone="warning"
+              variant="compact"
+              bannerTestId="clear-destination-missing-tables-warning"
+              testId="clear-destination-missing-tables-status"
+              className="ml-6 max-w-[calc(100%-1.5rem)]"
+            />
           </fieldset>
 
           <label className="flex items-start gap-2.5 pt-1 text-xs text-slate-700 cursor-pointer">
@@ -3314,9 +3317,13 @@ function ClearDestinationModal({
         </div>
 
         <div className="px-5 py-3.5 bg-slate-50/80 border-t border-slate-100 flex flex-wrap items-center justify-between gap-2.5">
-          <span data-testid="clear-destination-status-note" className="text-[11px] text-slate-600">
-            {isAwaitingPolicyTables ? 'Waiting for policy tables' : ''}
-          </span>
+          <LiveStatusRegion
+            message={isAwaitingPolicyTables ? 'Waiting for policy tables' : null}
+            variant="inline"
+            tone="info"
+            testId="clear-destination-status-note"
+            className="text-[11px] text-slate-600"
+          />
           <div className="flex items-center gap-2.5">
             <OutlinedButton type="button" disabled={isSubmitting} onClick={onClose}>
               Cancel

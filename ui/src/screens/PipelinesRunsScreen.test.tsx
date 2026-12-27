@@ -10467,11 +10467,28 @@ describe('PipelinesRunsScreen', () => {
       const dialog = await screen.findByRole('dialog', { name: /clear destination/i });
       const tableList = within(dialog).getByTestId('clear-destination-table-list');
       expect(tableList).toHaveTextContent(/requested tables:\s*dbo\.Patients, dbo\.RemovedTable/i);
-      expect(within(tableList).getByText(/loading policy tables…/i)).toBeInTheDocument();
+      const loadingStatus = within(tableList)
+        .getByText(/loading policy tables…/i)
+        .closest('p');
+      expect(loadingStatus).toHaveAttribute('role', 'status');
+      expect(loadingStatus).toHaveAttribute('aria-live', 'polite');
+      expect(loadingStatus).toHaveAttribute('aria-atomic', 'true');
       expect(within(tableList).queryAllByRole('checkbox')).toHaveLength(0);
-      expect(within(dialog).getByTestId('clear-destination-status-note')).toHaveTextContent(
-        /waiting for policy tables/i,
+      const statusNote = within(dialog).getByTestId('clear-destination-status-note');
+      expect(statusNote).toHaveAttribute('role', 'status');
+      expect(statusNote).toHaveAttribute('aria-live', 'polite');
+      expect(statusNote).toHaveAttribute('aria-atomic', 'true');
+      expect(statusNote).toHaveTextContent(/waiting for policy tables/i);
+      const missingTablesLiveRegion = within(dialog).getByTestId(
+        'clear-destination-missing-tables-status',
       );
+      expect(missingTablesLiveRegion).toHaveAttribute('role', 'status');
+      expect(missingTablesLiveRegion).toHaveAttribute('aria-live', 'polite');
+      expect(missingTablesLiveRegion).toHaveAttribute('aria-atomic', 'true');
+      expect(missingTablesLiveRegion).toHaveTextContent('');
+      expect(
+        within(dialog).queryByTestId('clear-destination-missing-tables-warning'),
+      ).not.toBeInTheDocument();
       expect(within(dialog).getByRole('note')).not.toHaveTextContent(/estimated impact/i);
 
       // Confirming while policy tables are still loading keeps submit disabled and prevents onSubmit.
@@ -10498,6 +10515,7 @@ describe('PipelinesRunsScreen', () => {
       const missingWarning = await within(dialog).findByTestId(
         'clear-destination-missing-tables-warning',
       );
+      expect(missingWarning).toContainElement(missingTablesLiveRegion);
       expect(missingWarning).toHaveTextContent(/dbo\.RemovedTable/i);
       const resolvedTableList = within(dialog).getByTestId('clear-destination-table-list');
       expect(
@@ -10678,6 +10696,60 @@ describe('PipelinesRunsScreen', () => {
       expect(screen.queryByRole('dialog', { name: /clear destination/i })).not.toBeInTheDocument(),
     );
     expect(capturedClearBody).toEqual({ selected_tables: ['dbo.Patients'] });
+  });
+
+  it('links table validation errors to checkboxes via CheckboxGroup without aria-invalid on fieldset in ClearDestinationModal', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    const clearCardBtn = screen.getByTestId(`clear-destination-btn-${PIPELINE_CLINICAL}`);
+    await user.click(clearCardBtn);
+
+    const dialog = await screen.findByRole('dialog', { name: /clear destination/i });
+    await user.click(within(dialog).getByRole('radio', { name: /selected tables/i }));
+
+    const tableList = await within(dialog).findByTestId('clear-destination-table-list');
+    const tableCheckboxes = await within(tableList).findAllByRole('checkbox');
+    expect(tableCheckboxes.length).toBeGreaterThan(0);
+
+    const groupFieldset = tableList.closest('fieldset');
+    expect(groupFieldset).not.toBeNull();
+    expect(groupFieldset).not.toHaveAttribute('aria-invalid');
+    const errorEl = dialog.querySelector('#clear-destination-tables-error');
+    expect(errorEl).not.toBeNull();
+    expect(errorEl).toHaveAttribute('aria-live', 'polite');
+    expect(errorEl).toHaveTextContent('');
+
+    // Uncheck every table to trigger the CheckboxGroup validation error.
+    for (const checkbox of tableCheckboxes) {
+      if ((checkbox as HTMLInputElement).checked) {
+        await user.click(checkbox);
+      }
+    }
+
+    expect(errorEl).toHaveTextContent('Select at least one table to clear.');
+    expect(tableList).toHaveClass('border-rose-600', 'ring-2');
+    expect(groupFieldset).not.toHaveAttribute('aria-invalid');
+    expect(groupFieldset).toHaveAttribute('aria-describedby', 'clear-destination-tables-error');
+    for (const checkbox of tableCheckboxes) {
+      expect(checkbox).toHaveAttribute('aria-invalid', 'true');
+      expect(checkbox).toHaveAttribute('aria-describedby', 'clear-destination-tables-error');
+    }
+
+    // Re-checking a table clears error attributes while keeping the polite live region mounted.
+    const firstCheckbox = tableCheckboxes[0];
+    if (!firstCheckbox) {
+      throw new Error('Expected at least one table checkbox');
+    }
+    await user.click(firstCheckbox);
+    expect(errorEl).toHaveTextContent('');
+    expect(tableList).not.toHaveClass('border-rose-600');
+    expect(groupFieldset).not.toHaveAttribute('aria-invalid');
+    for (const checkbox of tableCheckboxes) {
+      expect(checkbox).not.toHaveAttribute('aria-invalid');
+      expect(checkbox).not.toHaveAttribute('aria-describedby');
+    }
   });
 
   it('displays schemaless table row counts and aggregate estimated impact in ClearDestinationModal', async () => {
