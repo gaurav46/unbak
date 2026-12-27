@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import {
   GitCompare,
   RotateCcw,
@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import { usePolicyVersion, usePolicyVersionSummaries } from '../api/hooks';
 import type { Policy, PolicyVersion, PolicyVersionState } from '../api/types';
+import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useCurrentUser } from '../context/SessionContext';
 import { formatShortHash, formatTimestamp } from '../lib/format';
 import { diffPolicyDefinitions } from '../lib/policyDiff';
@@ -110,6 +111,8 @@ function PolicyVersionHistoryDrawerContent({
   const titleId = useId();
   const baselineSelectId = useId();
   const closeBtnRef = useRef<HTMLButtonElement | null>(null);
+  const pendingFilterAnnouncementRef = useRef(false);
+  const announce = useLiveAnnounce();
   const currentUser = useCurrentUser();
 
   const versionsQuery = usePolicyVersionSummaries(policy.id);
@@ -134,6 +137,41 @@ function PolicyVersionHistoryDrawerContent({
     if (activeFilter === 'all') return allVersions;
     return allVersions.filter((v) => v.state === activeFilter);
   }, [allVersions, activeFilter]);
+
+  useEffect(() => {
+    if (!pendingFilterAnnouncementRef.current || versionsQuery.isLoading || versionsQuery.error) {
+      return;
+    }
+    pendingFilterAnnouncementRef.current = false;
+
+    const total = allVersions.length;
+    const matched = filteredVersions.length;
+    const versionWord = total === 1 ? 'version' : 'versions';
+
+    if (activeFilter === 'all') {
+      if (total === 0) {
+        announce('No versions match the selected filter.');
+        return;
+      }
+      announce(`Showing all ${total} ${versionWord}.`);
+      return;
+    }
+
+    const filterLabel = VERSION_STATE_LABELS[activeFilter];
+    if (matched === 0) {
+      announce(`No ${filterLabel} versions match the selected filter.`);
+      return;
+    }
+
+    announce(`Showing ${matched} of ${total} ${versionWord} for ${filterLabel}.`);
+  }, [
+    activeFilter,
+    allVersions.length,
+    announce,
+    filteredVersions.length,
+    versionsQuery.error,
+    versionsQuery.isLoading,
+  ]);
 
   // Default selection: active approved version (if < latest), else most recent non-latest version,
   // else the first visible version.
@@ -377,6 +415,9 @@ function PolicyVersionHistoryDrawerContent({
                   type="button"
                   aria-pressed={active}
                   onClick={() => {
+                    if (pill.value !== activeFilter) {
+                      pendingFilterAnnouncementRef.current = true;
+                    }
                     setActiveFilter(pill.value);
                     setSelectedBaselineOverride(null);
                   }}

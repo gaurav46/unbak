@@ -1,8 +1,12 @@
-import { Component, type ErrorInfo, type ReactNode } from 'react';
+import { Component, createRef, type ErrorInfo, type ReactNode, type RefObject } from 'react';
 import { CircleExclamationPoint, RefreshCw } from 'lucide-react';
+import { getFocusableElements, isElementFocusable } from '../lib/focusTrap';
 
 const ERROR_ACTION_BUTTON_BASE =
   'inline-flex items-center justify-center gap-1.5 rounded-full min-h-9 px-4 py-2 text-xs leading-4 font-medium transition-colors focus-ring-visible';
+
+const FOCUSABLE_HEADING_SELECTOR =
+  'h1[tabindex], h2[tabindex], h3[tabindex], h4[tabindex], h5[tabindex], h6[tabindex]';
 
 export interface ErrorBoundaryProps {
   children: ReactNode;
@@ -16,6 +20,10 @@ export interface ErrorBoundaryProps {
   resetLabel?: string;
   /** Optional callback invoked when the user resets the boundary. */
   onReset?: () => void;
+  /** Optional element to focus after recovery when connected and focusable. */
+  recoveryFocusRef?: RefObject<HTMLElement | null>;
+  /** Optional extra classes applied to the persistent focus-recovery wrapper. */
+  className?: string;
   /** Render centered full-viewport fallback (used for the root boundary in `main.tsx`). */
   fullScreen?: boolean;
   /** Render a compact inline fallback for embedded panels and form sections. */
@@ -42,6 +50,31 @@ export function isChunkLoadError(error: unknown): boolean {
   );
 }
 
+function tryFocusElement(target: HTMLElement | null | undefined, boundary: HTMLElement): boolean {
+  if (!target || !target.isConnected) return false;
+  if (target.closest('[aria-hidden="true"]')) return false;
+  if (!isElementFocusable(target, boundary)) return false;
+  target.focus();
+  return document.activeElement === target;
+}
+
+function tryFocusRecoveredDescendant(container: HTMLElement): boolean {
+  const headings = container.querySelectorAll<HTMLElement>(FOCUSABLE_HEADING_SELECTOR);
+  for (const heading of headings) {
+    if (tryFocusElement(heading, container)) {
+      return true;
+    }
+  }
+
+  for (const control of getFocusableElements(container)) {
+    if (tryFocusElement(control, container)) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 /**
  * Reusable React 19 error boundary with an accessible `role="alert"` recovery panel.
  *
@@ -50,6 +83,11 @@ export function isChunkLoadError(error: unknown): boolean {
  * requirements without pulling `FormControls` into the initial entry chunk.
  */
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
+  private containerRef = createRef<HTMLDivElement>();
+  private pendingFocusRecovery = false;
+  private recoveryObserver: MutationObserver | null = null;
+  private observedContainer: HTMLDivElement | null = null;
+
   constructor(props: ErrorBoundaryProps) {
     super(props);
     this.state = { hasError: false, isChunkLoad: false };
@@ -63,14 +101,115 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     // Error details are intentionally not surfaced in the UI to keep error banners value-free.
   }
 
+  override componentDidUpdate(_prevProps: ErrorBoundaryProps, prevState: ErrorBoundaryState): void {
+    if (!prevState.hasError && this.state.hasError) {
+      this.pendingFocusRecovery = false;
+      this.stopRecoveryObserver();
+      return;
+    }
+
+    if (prevState.hasError && !this.state.hasError) {
+      const shouldRecoverFocus = this.pendingFocusRecovery;
+      this.pendingFocusRecovery = false;
+      if (!shouldRecoverFocus) return;
+      this.recoverFocusAfterReset();
+    }
+  }
+
+  override componentWillUnmount(): void {
+    this.pendingFocusRecovery = false;
+    this.stopRecoveryObserver();
+  }
+
+  private handleContainerFocusOut = (): void => {
+    this.stopRecoveryObserver();
+  };
+
+  private stopRecoveryObserver(): void {
+    if (this.recoveryObserver) {
+      this.recoveryObserver.disconnect();
+      this.recoveryObserver = null;
+    }
+    if (this.observedContainer) {
+      this.observedContainer.removeEventListener('focusout', this.handleContainerFocusOut);
+      this.observedContainer = null;
+    }
+  }
+
+  private tryFocusExplicitTarget(container: HTMLElement): boolean {
+    const target = this.props.recoveryFocusRef?.current;
+    if (!target || !target.isConnected) return false;
+    const boundary = container.contains(target) ? container : document.documentElement;
+    return tryFocusElement(target, boundary);
+  }
+
+  private recoverFocusAfterReset(): void {
+    const container = this.containerRef.current;
+    if (!container || !container.isConnected) return;
+
+    const active = document.activeElement;
+    if (active instanceof HTMLElement && active !== container && container.contains(active)) {
+      return;
+    }
+
+    if (this.tryFocusExplicitTarget(container)) {
+      return;
+    }
+
+    // Anchor focus on the persistent boundary container immediately so activeElement never drops
+    // to document.body while synchronous or Suspense-backed children mount (WCAG 2.2 SC 2.4.3).
+    container.focus();
+
+    if (document.activeElement === container && tryFocusRecoveredDescendant(container)) {
+      return;
+    }
+
+    if (document.activeElement === container && typeof MutationObserver !== 'undefined') {
+      this.startRecoveryObserver(container);
+    }
+  }
+
+  private startRecoveryObserver(container: HTMLDivElement): void {
+    this.stopRecoveryObserver();
+    this.observedContainer = container;
+    container.addEventListener('focusout', this.handleContainerFocusOut);
+
+    const observer = new MutationObserver(() => {
+      if (this.state.hasError || document.activeElement !== container) {
+        this.stopRecoveryObserver();
+        return;
+      }
+
+      if (this.tryFocusExplicitTarget(container) || tryFocusRecoveredDescendant(container)) {
+        this.stopRecoveryObserver();
+      }
+    });
+
+    observer.observe(container, { childList: true, subtree: true });
+    this.recoveryObserver = observer;
+  }
+
   private handleReset = (): void => {
+    const container = this.containerRef.current;
+    const active = document.activeElement;
+    this.pendingFocusRecovery = Boolean(
+      container && active instanceof HTMLElement && container.contains(active),
+    );
     this.props.onReset?.();
     this.setState({ hasError: false, isChunkLoad: false });
   };
 
   override render(): ReactNode {
+    const wrapperClassName = this.props.className
+      ? `min-w-0 focus-ring-visible ${this.props.className}`
+      : 'min-w-0 focus-ring-visible';
+
     if (!this.state.hasError) {
-      return this.props.children;
+      return (
+        <div ref={this.containerRef} tabIndex={-1} className={wrapperClassName}>
+          {this.props.children}
+        </div>
+      );
     }
 
     const {
@@ -136,18 +275,20 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       </section>
     );
 
-    if (fullScreen) {
-      return (
-        <div className="min-h-screen bg-surface text-on-surface flex items-center justify-center p-6">
-          {card}
-        </div>
-      );
-    }
+    const fallback = fullScreen ? (
+      <div className="min-h-screen bg-surface text-on-surface flex items-center justify-center p-6">
+        {card}
+      </div>
+    ) : inline ? (
+      <div className="py-1">{card}</div>
+    ) : (
+      <div className="min-h-[50vh] py-8 flex items-center justify-center">{card}</div>
+    );
 
-    if (inline) {
-      return <div className="py-1">{card}</div>;
-    }
-
-    return <div className="min-h-[50vh] py-8 flex items-center justify-center">{card}</div>;
+    return (
+      <div ref={this.containerRef} tabIndex={-1} className={wrapperClassName}>
+        {fallback}
+      </div>
+    );
   }
 }
