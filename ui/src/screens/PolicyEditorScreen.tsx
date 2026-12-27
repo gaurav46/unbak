@@ -9,6 +9,7 @@ import {
   useState,
   type ChangeEvent,
   type ReactNode,
+  type RefObject,
   type SubmitEvent,
 } from 'react';
 import {
@@ -23,6 +24,7 @@ import {
   GitCompare,
   Info,
   LinkHorizontal,
+  LoaderCircle,
   Lock,
   Pencil,
   Plus,
@@ -123,6 +125,7 @@ import {
   LoadingStatus,
   type LiveStatusAction,
 } from '../components/LiveStatusRegion';
+import { ModalDialog } from '../components/ModalDialog';
 import { NoApproverCallout } from '../components/NoApproverCallout';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PermissionNotice } from '../components/PermissionNotice';
@@ -293,6 +296,50 @@ const TablePreviewPanel = lazyWithRetry(
     })),
   { id: 'table-preview-panel' },
 );
+
+function LazyModalLoadingFallback({
+  title = 'Opening drawer',
+  loadingLabel,
+  returnFocusRef,
+  onClose,
+}: {
+  title?: string;
+  loadingLabel: string;
+  returnFocusRef: RefObject<HTMLElement | null>;
+  onClose: () => void;
+}) {
+  const titleId = useId();
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  return (
+    <ModalDialog
+      open={true}
+      onClose={onClose}
+      labelledBy={titleId}
+      initialFocusRef={cancelButtonRef}
+      returnFocusRef={returnFocusRef}
+      className="w-full max-w-md p-6"
+    >
+      <div className="flex flex-col gap-4">
+        <Heading level="dialog" id={titleId}>
+          {title}
+        </Heading>
+        <LoadingStatus className="flex items-center gap-2.5 text-sm text-on-surface-variant">
+          <LoaderCircle
+            className="h-4 w-4 shrink-0 animate-spin text-indigo-600"
+            aria-hidden="true"
+          />
+          <span>{loadingLabel}</span>
+        </LoadingStatus>
+        <div className="flex items-center justify-end pt-2">
+          <OutlinedButton ref={cancelButtonRef} tone="neutral" onClick={onClose}>
+            Cancel
+          </OutlinedButton>
+        </div>
+      </div>
+    </ModalDialog>
+  );
+}
 
 const COLUMN_ACTIONS = POLICY_COLUMN_ACTIONS;
 const ROW_OVERRIDE_ACTIONS = POLICY_ROW_OVERRIDE_ACTIONS;
@@ -1889,6 +1936,8 @@ function PolicyVersionEditor({
   const submitButtonRef = useRef<HTMLButtonElement | null>(null);
   const undoButtonRef = useRef<HTMLButtonElement | null>(null);
   const recommendationsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const historyTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const virtualFksTriggerRef = useRef<HTMLButtonElement | null>(null);
   const armDiscardFocusRestore = useDismissFocusRestore({
     isVisible: dirty,
     returnFocusRef: undoButtonRef,
@@ -3155,23 +3204,35 @@ function PolicyVersionEditor({
       : undefined;
   const activeOverrideSpec = activeOverrideRaw ? normalizeRowOverride(activeOverrideRaw) : null;
 
+  const previewTriggerRef = useRef<HTMLButtonElement | null>(null);
   const paramTriggerRef = useRef<HTMLButtonElement | null>(null);
   const overrideTriggerRef = useRef<HTMLButtonElement | null>(null);
 
-  const handlePreviewColumnForTable = (targetTableKey: string, column: string) => {
+  const openVirtualFksModal = useCallback((trigger?: HTMLButtonElement | null) => {
+    virtualFksTriggerRef.current = trigger ?? null;
+    setVirtualFksModalOpen(true);
+  }, []);
+
+  const handlePreviewColumnForTable = (
+    targetTableKey: string,
+    column: string,
+    trigger?: HTMLButtonElement | null,
+  ) => {
     setParamTarget(null);
     setOverrideTarget(null);
     setPreviewTarget((prev) => {
       if (prev && prev.tableKey === targetTableKey && prev.column === column) {
+        previewTriggerRef.current = null;
         return null;
       }
+      previewTriggerRef.current = trigger ?? null;
       return { tableKey: targetTableKey, column };
     });
   };
 
-  const handlePreviewColumn = (column: string) => {
+  const handlePreviewColumn = (column: string, trigger?: HTMLButtonElement | null) => {
     if (!activeKey) return;
-    handlePreviewColumnForTable(activeKey, column);
+    handlePreviewColumnForTable(activeKey, column, trigger);
   };
 
   const handleConfigureColumnForTable = (
@@ -3572,6 +3633,7 @@ function PolicyVersionEditor({
               <span className="text-slate-500">No versions yet</span>
             )}
             <OutlinedButton
+              ref={historyTriggerRef}
               disabled={policy.latest_version === 0}
               onClick={() => setHistoryOpen(true)}
               size="sm"
@@ -3756,7 +3818,7 @@ function PolicyVersionEditor({
               )}
               <OutlinedButton
                 tone={effectiveVirtualFks.length > 0 ? 'primary' : 'neutral'}
-                onClick={() => setVirtualFksModalOpen(true)}
+                onClick={(e) => openVirtualFksModal(e.currentTarget)}
               >
                 <LinkHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
                 Foreign keys ({policyFkStats.totalFkCount + effectiveVirtualFks.length})
@@ -4762,7 +4824,7 @@ function PolicyVersionEditor({
               virtualFkCount={effectiveVirtualFks.length}
               showInheritedFks={showInheritedFks}
               onChangeShowInheritedFks={setShowInheritedFks}
-              onOpenVirtualFks={() => setVirtualFksModalOpen(true)}
+              onOpenVirtualFks={openVirtualFksModal}
               onOverrideFkInheritance={handleOverrideFkInheritance}
               onRevertFkInheritance={handleRevertFkInheritance}
               onPreviewColumn={handlePreviewColumnForTable}
@@ -4793,7 +4855,7 @@ function PolicyVersionEditor({
               virtualFkCount={effectiveVirtualFks.length}
               showInheritedFks={showInheritedFks}
               onChangeShowInheritedFks={setShowInheritedFks}
-              onOpenVirtualFks={() => setVirtualFksModalOpen(true)}
+              onOpenVirtualFks={openVirtualFksModal}
               onOverrideFkInheritance={handleOverrideFkInheritance}
               onRevertFkInheritance={handleRevertFkInheritance}
               activeParamColumn={activeParamColumn?.column ?? null}
@@ -4833,6 +4895,7 @@ function PolicyVersionEditor({
           title="Unable to open Column preview"
           description="Something went wrong while opening the column preview drawer. Your unsaved policy edits are still intact."
           chunkDescription="The column preview drawer could not be loaded after a brief network interruption. Your unsaved policy edits are still intact."
+          returnFocusRef={previewTriggerRef}
           onReset={() => {
             ColumnPreviewDrawer.reset();
           }}
@@ -4841,7 +4904,15 @@ function PolicyVersionEditor({
             handleClosePreview();
           }}
         >
-          <Suspense fallback={null}>
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                loadingLabel="Loading column preview…"
+                returnFocusRef={previewTriggerRef}
+                onClose={handleClosePreview}
+              />
+            }
+          >
             <ColumnPreviewDrawer
               key={`${policy.id}:${tableKey(previewRule)}:${activePreviewColumn.column}`}
               policyId={policy.id}
@@ -4868,7 +4939,15 @@ function PolicyVersionEditor({
             handleCloseParams();
           }}
         >
-          <Suspense fallback={null}>
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                loadingLabel="Loading template editor…"
+                returnFocusRef={paramTriggerRef}
+                onClose={handleCloseParams}
+              />
+            }
+          >
             <TemplateEditorDrawer
               key={`${policy.id}:${tableKey(paramRule)}:${activeParamColumn.column}:template`}
               policyId={policy.id}
@@ -4922,7 +5001,15 @@ function PolicyVersionEditor({
             handleCloseParams();
           }}
         >
-          <Suspense fallback={null}>
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                loadingLabel="Loading transform parameters…"
+                returnFocusRef={paramTriggerRef}
+                onClose={handleCloseParams}
+              />
+            }
+          >
             <TransformPresetDrawer
               key={`${policy.id}:${tableKey(paramRule)}:${activeParamColumn.column}`}
               policyId={policy.id}
@@ -4982,7 +5069,15 @@ function PolicyVersionEditor({
               handleCloseOverride();
             }}
           >
-            <Suspense fallback={null}>
+            <Suspense
+              fallback={
+                <LazyModalLoadingFallback
+                  loadingLabel="Loading transform parameters…"
+                  returnFocusRef={overrideTriggerRef}
+                  onClose={handleCloseOverride}
+                />
+              }
+            >
               <TransformPresetDrawer
                 key={`${policy.id}:${tableKey(overrideRule)}:row-${overrideTarget.rowRuleIndex}:${overrideTarget.column}`}
                 policyId={policy.id}
@@ -5051,6 +5146,7 @@ function PolicyVersionEditor({
           title="Unable to open Version history"
           description="Something went wrong while opening version history. Your unsaved policy edits are still intact."
           chunkDescription="The version history drawer could not be loaded after a brief network interruption. Your unsaved policy edits are still intact."
+          returnFocusRef={historyTriggerRef}
           onReset={() => {
             PolicyVersionHistoryDrawer.reset();
           }}
@@ -5059,7 +5155,15 @@ function PolicyVersionEditor({
             setHistoryOpen(false);
           }}
         >
-          <Suspense fallback={null}>
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                loadingLabel="Loading version history…"
+                returnFocusRef={historyTriggerRef}
+                onClose={() => setHistoryOpen(false)}
+              />
+            }
+          >
             <PolicyVersionHistoryDrawer
               open={true}
               policy={policy}
@@ -5089,7 +5193,15 @@ function PolicyVersionEditor({
             closeRecommendationsDrawer();
           }}
         >
-          <Suspense fallback={null}>
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                loadingLabel="Loading recommended rules…"
+                returnFocusRef={recommendationsTriggerRef}
+                onClose={closeRecommendationsDrawer}
+              />
+            }
+          >
             <RecommendedRulesDrawer
               open={true}
               openKey={recommendationsOpenKey}
@@ -5114,6 +5226,7 @@ function PolicyVersionEditor({
           title="Unable to open Virtual foreign keys"
           description="Something went wrong while opening virtual foreign keys. Your unsaved policy edits are still intact."
           chunkDescription="The virtual foreign keys dialog could not be loaded after a brief network interruption. Your unsaved policy edits are still intact."
+          returnFocusRef={virtualFksTriggerRef}
           onReset={() => {
             PolicyVirtualForeignKeysModal.reset();
           }}
@@ -5122,7 +5235,16 @@ function PolicyVersionEditor({
             setVirtualFksModalOpen(false);
           }}
         >
-          <Suspense fallback={null}>
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                title="Opening dialog"
+                loadingLabel="Loading virtual foreign keys…"
+                returnFocusRef={virtualFksTriggerRef}
+                onClose={() => setVirtualFksModalOpen(false)}
+              />
+            }
+          >
             <PolicyVirtualForeignKeysModal
               open={true}
               onClose={() => setVirtualFksModalOpen(false)}
@@ -5152,7 +5274,16 @@ function PolicyVersionEditor({
             setPreSubmitOpen(false);
           }}
         >
-          <Suspense fallback={null}>
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                title="Opening dialog"
+                loadingLabel="Loading pre-submit review…"
+                returnFocusRef={submitButtonRef}
+                onClose={() => setPreSubmitOpen(false)}
+              />
+            }
+          >
             <PreSubmitDiffDialog
               open={true}
               policy={policy}
@@ -5192,7 +5323,7 @@ interface TableRuleEditorProps {
   virtualFkCount?: number;
   showInheritedFks?: boolean;
   onChangeShowInheritedFks?: (next: boolean) => void;
-  onOpenVirtualFks?: () => void;
+  onOpenVirtualFks?: (trigger?: HTMLButtonElement | null) => void;
   onOverrideFkInheritance?: (
     tableKey: string,
     columnName: string,
@@ -5203,7 +5334,7 @@ interface TableRuleEditorProps {
   activeOverrideTarget?: { rowRuleIndex: number; column: string } | null;
   transformPresets: readonly TransformPresetRecord[];
   presetsQueryStatus?: PickerQueryStatus;
-  onPreviewColumn?: (column: string) => void;
+  onPreviewColumn?: (column: string, trigger?: HTMLButtonElement | null) => void;
   onConfigureColumn?: (column: string, trigger?: HTMLButtonElement | null) => void;
   onConfigureRowOverride?: (
     rowRuleIndex: number,
@@ -6450,7 +6581,9 @@ function TableRuleEditor({
                     : undefined
                 }
                 onPreviewColumn={
-                  onPreviewColumn ? (_tableKey, name) => onPreviewColumn(name) : undefined
+                  onPreviewColumn
+                    ? (_tableKey, name, trigger) => onPreviewColumn(name, trigger)
+                    : undefined
                 }
                 onFilterSimilarColumns={onFilterSimilarColumns}
                 onOverrideFkInheritance={onOverrideFkInheritance}
@@ -6732,14 +6865,18 @@ interface AllColumnsRuleEditorProps {
   virtualFkCount?: number;
   showInheritedFks?: boolean;
   onChangeShowInheritedFks?: (next: boolean) => void;
-  onOpenVirtualFks?: () => void;
+  onOpenVirtualFks?: (trigger?: HTMLButtonElement | null) => void;
   onOverrideFkInheritance?: (
     tableKey: string,
     columnName: string,
     inheritance: ColumnFkInheritanceDto,
   ) => void;
   onRevertFkInheritance?: (tableKey: string, columnName: string) => void;
-  onPreviewColumn?: (targetTableKey: string, column: string) => void;
+  onPreviewColumn?: (
+    targetTableKey: string,
+    column: string,
+    trigger?: HTMLButtonElement | null,
+  ) => void;
   onConfigureColumn?: (
     targetTableKey: string,
     column: string,

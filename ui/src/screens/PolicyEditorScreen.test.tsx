@@ -7176,4 +7176,99 @@ describe('PolicyEditorScreen submission locks and re-entry protection', () => {
     expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
     expect(screen.getByLabelText(/entity type/i)).toHaveValue('unsaved_chunk_guard_entity');
   });
+
+  it('shows an accessible, Escape-dismissible loading dialog while lazy overlays load and restores focus on dismiss', async () => {
+    resetAllLazyLoaders();
+    const user = userEvent.setup();
+
+    let blockHistory = true;
+    let resolveHistory: (() => void) | null = null;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'policy-version-history-drawer' && blockHistory) {
+        return new Promise((resolve, reject) => {
+          resolveHistory = () => {
+            void importer().then(resolve, reject);
+          };
+        });
+      }
+      return importer();
+    });
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    const historyBtn = screen.getByRole('button', { name: /version history/i });
+    await user.click(historyBtn);
+
+    const loadingDialog = await screen.findByRole('dialog', { name: 'Opening drawer' });
+    expect(within(loadingDialog).getByRole('status')).toHaveTextContent('Loading version history…');
+    expect(within(loadingDialog).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+
+    // Pressing Escape dismisses the loading dialog and restores focus to the trigger button.
+    await user.keyboard('{Escape}');
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(historyBtn).toHaveFocus();
+
+    // Once the chunk resolves, reopening renders the real drawer cleanly.
+    blockHistory = false;
+    resolveHistory!();
+    await user.click(historyBtn);
+    const drawer = await screen.findByRole('dialog', { name: /version history/i });
+    expect(await within(drawer).findByTestId('version-history-item-v3')).toBeInTheDocument();
+  });
+
+  it('restores focus to trigger buttons when dismissing DialogErrorBoundary for ColumnPreviewDrawer, PolicyVersionHistoryDrawer, and PolicyVirtualForeignKeysModal', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    resetAllLazyLoaders();
+    const user = userEvent.setup();
+
+    const failingIds = new Set([
+      'column-preview-drawer',
+      'policy-version-history-drawer',
+      'policy-virtual-foreign-keys-modal',
+    ]);
+    setLazyImportInterceptor((id, importer) => {
+      if (id && failingIds.has(id)) {
+        return Promise.reject(
+          new TypeError(`Failed to fetch dynamically imported module: ${id}.js`),
+        );
+      }
+      return importer();
+    });
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    // 1. Version History trigger
+    const historyBtn = screen.getByRole('button', { name: /version history/i });
+    await user.click(historyBtn);
+    const historyRecovery = await screen.findByRole('dialog', {
+      name: /unable to open version history/i,
+    });
+    await user.click(within(historyRecovery).getByRole('button', { name: 'Close' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(historyBtn).toHaveFocus();
+
+    // 2. Virtual Foreign Keys toolbar trigger
+    const virtualFksBtn = screen.getByRole('button', { name: /foreign keys/i });
+    await user.click(virtualFksBtn);
+    const virtualFksRecovery = await screen.findByRole('dialog', {
+      name: /unable to open virtual foreign keys/i,
+    });
+    await user.click(within(virtualFksRecovery).getByRole('button', { name: 'Close' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(virtualFksBtn).toHaveFocus();
+
+    // 3. Column Preview trigger
+    const previewBtn = await screen.findByRole('button', { name: /^preview mrn$/i });
+    await user.click(previewBtn);
+    const previewRecovery = await screen.findByRole('dialog', {
+      name: /unable to open column preview/i,
+    });
+    await user.click(within(previewRecovery).getByRole('button', { name: 'Close' }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(previewBtn).toHaveFocus();
+  });
 });
