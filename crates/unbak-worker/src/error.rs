@@ -337,6 +337,15 @@ mod tests {
         assert_eq!(source_auth.kind_label(), "auth");
         assert!(!source_auth.is_retryable());
 
+        let transient_auth = WorkerError::stage(
+            FailureOrigin::Source,
+            unbak_core::Error::transient("source_read", "HTTP 401 unauthorized"),
+        );
+        assert_eq!(transient_auth.failure_origin(), FailureOrigin::Source);
+        assert_eq!(transient_auth.error_category(), "auth");
+        assert_eq!(transient_auth.kind_label(), "auth");
+        assert!(!transient_auth.is_retryable());
+
         let sink_timeout = WorkerError::stage(
             FailureOrigin::Sink,
             unbak_core::Error::transient("sink_write", "write timeout on batch commit"),

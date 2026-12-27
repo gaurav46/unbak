@@ -21619,6 +21619,41 @@ impl MetadataStore for InMemoryStore {
         req: FailPartitionRequest,
         now: Timestamp,
     ) -> Result<FailPartitionOutcome> {
+        const VALID_FAILURE_ORIGINS: &[&str] =
+            &["source", "sink", "policy", "worker", "control_plane"];
+        const VALID_ERROR_CATEGORIES: &[&str] = &[
+            "auth",
+            "config",
+            "rate_limit",
+            "transient",
+            "data",
+            "lease_lost",
+            "bug",
+        ];
+
+        let validated_failure_origin = match req.failure_origin.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(origin) if VALID_FAILURE_ORIGINS.contains(&origin) => Some(origin.to_owned()),
+            Some(_) => {
+                return Err(ServerError::Validation(format!(
+                    "invalid failure_origin: must be one of {}",
+                    VALID_FAILURE_ORIGINS.join(", ")
+                )));
+            }
+        };
+        let validated_error_category = match req.error_category.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(category) if VALID_ERROR_CATEGORIES.contains(&category) => {
+                Some(category.to_owned())
+            }
+            Some(_) => {
+                return Err(ServerError::Validation(format!(
+                    "invalid error_category: must be one of {}",
+                    VALID_ERROR_CATEGORIES.join(", ")
+                )));
+            }
+        };
+
         self.ingest_inline_partition_logs_fail_open(
             partition_row_id,
             &req.worker_id,
@@ -21707,16 +21742,8 @@ impl MetadataStore for InMemoryStore {
                 );
                 part.error_kind = Some(req.error_kind);
                 part.error_detail = Some(crate::store::sanitize_error_detail(&req.error_detail));
-                part.failure_origin = req
-                    .failure_origin
-                    .as_deref()
-                    .map(crate::store::sanitize_error_detail)
-                    .filter(|value| !value.is_empty());
-                part.error_category = req
-                    .error_category
-                    .as_deref()
-                    .map(crate::store::sanitize_error_detail)
-                    .filter(|value| !value.is_empty());
+                part.failure_origin = validated_failure_origin;
+                part.error_category = validated_error_category;
                 if !can_retry {
                     part.next_attempt_at = None;
                     part.finished_at.get_or_insert(now);

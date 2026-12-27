@@ -180,9 +180,14 @@ impl Error {
         }
     }
 
-    /// Returns `true` when the failure is transient and not an explicit cancellation.
+    /// Returns `true` when the failure is transient and not an explicit cancellation or
+    /// non-retryable authentication/authorization failure.
     pub fn is_retryable(&self) -> bool {
-        matches!(self, Self::Transient { .. } | Self::Io(_))
+        match self {
+            Self::Transient { detail, .. } => !detail_indicates_auth(detail),
+            Self::Io(_) => true,
+            _ => false,
+        }
     }
 
     /// Infer the default [`FailureOrigin`] from this core error when stage context is not attached.
@@ -316,9 +321,30 @@ fn origin_from_context(context: &str) -> FailureOrigin {
     }
 }
 
+fn contains_http_status(lower: &str, code: &str) -> bool {
+    let bytes = lower.as_bytes();
+    let mut offset = 0;
+    while let Some(rel) = lower[offset..].find(code) {
+        let start = offset + rel;
+        let end = start + code.len();
+        let left_ok = start == 0 || !bytes[start - 1].is_ascii_alphanumeric();
+        let right_ok = end == bytes.len() || !bytes[end].is_ascii_alphanumeric();
+        if left_ok && right_ok {
+            let prev_word = lower[..start]
+                .split(|c: char| !c.is_ascii_alphanumeric())
+                .rfind(|tok| !tok.is_empty() && !tok.bytes().all(|b| b.is_ascii_digit()));
+            if matches!(prev_word, Some("http" | "status" | "code")) {
+                return true;
+            }
+        }
+        offset = end;
+    }
+    false
+}
+
 fn detail_indicates_rate_limit(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
-    lower.contains("429")
+    contains_http_status(&lower, "429")
         || lower.contains("rate limit")
         || lower.contains("rate_limit")
         || lower.contains("too many requests")
@@ -327,8 +353,8 @@ fn detail_indicates_rate_limit(detail: &str) -> bool {
 
 fn detail_indicates_auth(detail: &str) -> bool {
     let lower = detail.to_ascii_lowercase();
-    lower.contains("401")
-        || lower.contains("403")
+    contains_http_status(&lower, "401")
+        || contains_http_status(&lower, "403")
         || lower.contains("unauthorized")
         || lower.contains("forbidden")
         || lower.contains("authentication")
@@ -514,5 +540,45 @@ mod tests {
         };
         assert_eq!(dup_err.failure_origin(), FailureOrigin::Sink);
         assert_eq!(dup_err.category_label(), "data");
+    }
+
+    #[test]
+    fn numeric_substrings_do_not_false_positive_as_http_status_codes() {
+        for detail in [
+            "4012 rows failed to decode",
+            "connection reset on port 4030",
+            "connection reset on port 403",
+            "read timeout at byte offset 429",
+            "failed after 401 rows",
+            "page 4290 checksum mismatch",
+        ] {
+            let transient = Error::transient("source_postgres", detail);
+            assert_eq!(
+                transient.category_label(),
+                "transient",
+                "unexpected classification for `{detail}`"
+            );
+            assert!(transient.is_retryable());
+
+            let data = Error::data("source_postgres", detail);
+            assert_eq!(
+                data.category_label(),
+                "data",
+                "unexpected classification for `{detail}`"
+            );
+        }
+
+        // Legitimate HTTP status contexts still match and auth is non-retryable.
+        let transient_auth = Error::transient("source_postgres", "HTTP 401 unauthorized");
+        assert_eq!(transient_auth.category_label(), "auth");
+        assert!(!transient_auth.is_retryable());
+
+        let http11_403 = Error::transient("sink_iceberg", "HTTP/1.1 403");
+        assert_eq!(http11_403.category_label(), "auth");
+        assert!(!http11_403.is_retryable());
+
+        let status_429 = Error::transient("sink_clickhouse", "status=429");
+        assert_eq!(status_429.category_label(), "rate_limit");
+        assert!(status_429.is_retryable());
     }
 }

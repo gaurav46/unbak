@@ -7297,14 +7297,17 @@ const RunPartitionRow = memo(function RunPartitionRow({
       >
         {p.error_detail ? <div className="font-mono">{p.error_detail}</div> : '—'}
         {remediationLink && onNavigate && (
-          <button
-            type="button"
+          <ActionButton
+            tone="outlined-primary"
+            size="sm"
             onClick={() => onNavigate(remediationLink.route)}
-            className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:text-indigo-900 underline underline-offset-2 focus-ring-visible rounded"
+            className="mt-1"
           >
-            <span>{remediationLink.inlineLinkLabel}</span>
-            <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
-          </button>
+            <span className="inline-flex items-center gap-1">
+              <span>{remediationLink.inlineLinkLabel}</span>
+              <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+            </span>
+          </ActionButton>
         )}
       </div>
       <div role="cell" aria-colindex={7} className="px-3 py-2 text-right tabular-nums">
@@ -8676,20 +8679,23 @@ function RunDetail({
                 </div>
               </div>
               {remediationSummary.remediationLink && onNavigate && (
-                <button
-                  type="button"
-                  onClick={() => onNavigate(remediationSummary.remediationLink!.route)}
-                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors focus-ring-visible ${
+                <ActionButton
+                  tone={
                     remediationSummary.tone === 'rose'
-                      ? 'border-rose-300 bg-white text-rose-900 hover:bg-rose-100/60'
+                      ? 'outlined-danger'
                       : remediationSummary.tone === 'sky'
-                        ? 'border-sky-300 bg-white text-sky-900 hover:bg-sky-100/60'
-                        : 'border-amber-300 bg-white text-amber-900 hover:bg-amber-100/60'
-                  }`}
+                        ? 'outlined-primary'
+                        : 'outlined-warning'
+                  }
+                  size="sm"
+                  onClick={() => onNavigate(remediationSummary.remediationLink!.route)}
+                  className="shrink-0"
                 >
-                  <span>{remediationSummary.remediationLink.bannerButtonLabel}</span>
-                  <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-                </button>
+                  <span className="inline-flex items-center gap-1.5">
+                    <span>{remediationSummary.remediationLink.bannerButtonLabel}</span>
+                    <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                  </span>
+                </ActionButton>
               )}
             </div>
           </section>
@@ -8780,50 +8786,47 @@ function RunDetail({
                         ).map((chip) => {
                           const active = originFilter === chip.value;
                           return (
-                            <button
+                            <ActionButton
                               key={chip.value}
-                              type="button"
+                              tone={active ? 'outlined-primary' : 'outlined'}
+                              size="sm"
                               aria-pressed={active}
                               onClick={() => setOriginFilter(chip.value)}
-                              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors focus-ring-visible ${
-                                active
-                                  ? 'border-indigo-300 bg-indigo-50 text-indigo-900'
-                                  : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-50'
-                              }`}
+                              className={active ? 'bg-indigo-50' : undefined}
                             >
                               <span>{chip.label}</span>{' '}
                               <span className="tabular-nums opacity-75">({chip.count})</span>
-                            </button>
+                            </ActionButton>
                           );
                         })}
                       </div>
                       <label htmlFor={`partition-category-filter-${run.id}`} className="sr-only">
                         Error Category
                       </label>
-                      <select
+                      <Select
                         id={`partition-category-filter-${run.id}`}
                         aria-label="Error Category"
                         value={categoryFilter}
                         onChange={(e) => setCategoryFilter(e.target.value)}
-                        className="rounded-lg border border-slate-200 bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-slate-300 focus-ring-visible"
+                        className="rounded-lg px-2.5 py-1 text-xs font-medium focus-ring-visible"
                       >
                         {ERROR_CATEGORY_FILTER_OPTIONS.map((opt) => (
                           <option key={opt.value} value={opt.value}>
                             {opt.label}
                           </option>
                         ))}
-                      </select>
+                      </Select>
                       {hasPartitionFilters && (
-                        <button
-                          type="button"
+                        <ActionButton
+                          tone="outlined"
+                          size="sm"
                           onClick={() => {
                             setOriginFilter('all');
                             setCategoryFilter('all');
                           }}
-                          className="rounded-md px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 underline underline-offset-2 focus-ring-visible"
                         >
                           Reset filters
-                        </button>
+                        </ActionButton>
                       )}
                     </div>
                     <div
@@ -8861,16 +8864,17 @@ function RunDetail({
                 {hasPartitionFilters && filteredPartitions.length === 0 ? (
                   <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-6 text-center text-xs text-slate-600">
                     <p>No partitions match the current failure origin or category filters.</p>
-                    <button
-                      type="button"
+                    <ActionButton
+                      tone="outlined"
+                      size="sm"
                       onClick={() => {
                         setOriginFilter('all');
                         setCategoryFilter('all');
                       }}
-                      className="mt-2 inline-flex items-center rounded-lg border border-slate-300 bg-white px-3 py-1 font-semibold text-slate-800 hover:bg-slate-50 focus-ring-visible"
+                      className="mt-2"
                     >
                       Reset filters
-                    </button>
+                    </ActionButton>
                   </div>
                 ) : partitionsViewMode === 'flat' ? (
                   <RunPartitionsTable
@@ -9206,21 +9210,24 @@ function RunDetail({
                                                             : null;
                                                         if (!inlineLink || !onNavigate) return null;
                                                         return (
-                                                          <button
-                                                            type="button"
+                                                          <ActionButton
+                                                            tone="outlined-primary"
+                                                            size="sm"
                                                             onClick={() =>
                                                               onNavigate(inlineLink.route)
                                                             }
-                                                            className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:text-indigo-900 underline underline-offset-2 focus-ring-visible rounded"
+                                                            className="mt-1"
                                                           >
-                                                            <span>
-                                                              {inlineLink.inlineLinkLabel}
+                                                            <span className="inline-flex items-center gap-1">
+                                                              <span>
+                                                                {inlineLink.inlineLinkLabel}
+                                                              </span>
+                                                              <ExternalLink
+                                                                className="h-3 w-3 shrink-0"
+                                                                aria-hidden="true"
+                                                              />
                                                             </span>
-                                                            <ExternalLink
-                                                              className="h-3 w-3 shrink-0"
-                                                              aria-hidden="true"
-                                                            />
-                                                          </button>
+                                                          </ActionButton>
                                                         );
                                                       })()}
                                                     </td>

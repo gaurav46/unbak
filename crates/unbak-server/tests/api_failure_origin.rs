@@ -368,3 +368,88 @@ async fn fail_partition_persists_origin_and_category_and_accepts_legacy_payloads
     assert!(legacy_failed.error_category.is_none());
     assert_eq!(legacy_failed.error_kind.as_deref(), Some("transient"));
 }
+
+#[tokio::test]
+async fn fail_partition_rejects_non_allowlisted_origin_and_category() {
+    let fx = setup_fixture().await;
+
+    let (st, run_val) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", fx.pipeline_id),
+        Some(&fx.operator_tok),
+        Some(json!({})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let _run: Run = serde_json::from_value(run_val).expect("run");
+
+    let (st, lease_val) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&fx.operator_tok),
+        Some(json!({ "worker_id": "worker-validate-1", "lease_ttl_secs": 60 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let leased: RunPartition =
+        serde_json::from_value(lease_val["partition"].clone()).expect("leased partition");
+
+    // Arbitrary failure_origin is rejected with 422 and leaves the lease intact.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/worker/partitions/{}/fail", leased.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "worker_id": "worker-validate-1",
+            "error_kind": "data",
+            "error_detail": "unexpected failure",
+            "retryable": false,
+            "failure_origin": "arbitrary_origin",
+            "error_category": "data"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // Arbitrary error_category is rejected with 422 and leaves the lease intact.
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/worker/partitions/{}/fail", leased.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "worker_id": "worker-validate-1",
+            "error_kind": "data",
+            "error_detail": "unexpected failure",
+            "retryable": false,
+            "failure_origin": "source",
+            "error_category": "arbitrary_category"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+
+    // A valid canonical payload still succeeds on the intact lease.
+    let (st, ok_val) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/worker/partitions/{}/fail", leased.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "worker_id": "worker-validate-1",
+            "error_kind": "rate_limit",
+            "error_detail": "HTTP 429 too many requests",
+            "retryable": true,
+            "failure_origin": "sink",
+            "error_category": "rate_limit"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let ok_part: RunPartition = serde_json::from_value(ok_val).expect("valid failed partition");
+    assert_eq!(ok_part.failure_origin.as_deref(), Some("sink"));
+    assert_eq!(ok_part.error_category.as_deref(), Some("rate_limit"));
+}
