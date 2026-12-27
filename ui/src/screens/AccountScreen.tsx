@@ -67,7 +67,7 @@ import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionC
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
-import { usePendingIds } from '../lib/usePendingIds';
+import { usePendingSet } from '../lib/usePendingSet';
 import type { RegisterDirtyGuard } from '../lib/dirtyGuard';
 import {
   escapePosixSingleQuoted,
@@ -774,10 +774,10 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
   const [actionError, setActionError] = useState<string | null>(null);
   const [revokedConfirmation, setRevokedConfirmation] = useState<string | null>(null);
   const [revokedRevealNotice, setRevokedRevealNotice] = useState<string | null>(null);
-  const { isPending: isRevokingToken, run: runRevokeToken } = usePendingIds();
+  const { isPending: isRevokingToken, run: runRevokeToken } = usePendingSet();
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [sessionConfirmation, setSessionConfirmation] = useState<string | null>(null);
-  const { isPending: isRevokingSession, run: runRevokeSession } = usePendingIds();
+  const { isPending: isRevokingSession, run: runRevokeSession } = usePendingSet();
   const [signingOutOthers, setSigningOutOthers] = useState(false);
   const sessionsHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const scopesGroupRef = useRef<HTMLFieldSetElement | null>(null);
