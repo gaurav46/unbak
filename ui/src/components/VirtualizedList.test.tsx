@@ -1,11 +1,44 @@
 import { useRef, useState } from 'react';
 import { fireEvent, render, screen, within } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { VirtualizedList, type VirtualizedListHandle } from './VirtualizedList';
 
 interface SyntheticItem {
   id: string;
   label: string;
+}
+
+interface VariableHeightItem {
+  id: string;
+  label: string;
+  height: number;
+}
+
+function makeDomRect(width: number, height: number): DOMRect {
+  return {
+    x: 0,
+    y: 0,
+    width,
+    height,
+    top: 0,
+    right: width,
+    bottom: height,
+    left: 0,
+    toJSON: () => ({}),
+  };
+}
+
+function spyDynamicListItemHeights(containerWidth = 400, containerHeight = 320): void {
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (
+    this: HTMLElement,
+  ) {
+    if (this.tagName === 'LI' && this.hasAttribute('data-index')) {
+      const heightAttr = this.querySelector('[data-row-height]')?.getAttribute('data-row-height');
+      const height = heightAttr ? Number(heightAttr) : 40;
+      return makeDomRect(containerWidth, height);
+    }
+    return makeDomRect(containerWidth, containerHeight);
+  });
 }
 
 function buildItems(count: number): SyntheticItem[] {
@@ -16,6 +49,9 @@ function buildItems(count: number): SyntheticItem[] {
 }
 
 describe('VirtualizedList', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
   it('renders virtualized listitems with accurate aria-setsize, 1-based aria-posinset, and data-index', () => {
     const items = buildItems(200);
 
@@ -213,6 +249,7 @@ describe('VirtualizedList', () => {
         overscan={2}
         initialRect={{ width: 400, height: 200 }}
         measureElement={measureSpy}
+        getItemKey={(item) => item.id}
         axis="both"
         ariaLabel="Measured rows"
         itemClassName={(_, index) => (index % 2 === 0 ? 'even-row' : 'odd-row')}
@@ -233,5 +270,210 @@ describe('VirtualizedList', () => {
       expect(item.style.height).toBe('');
       expect(item).toHaveClass(idx % 2 === 0 ? 'even-row' : 'odd-row');
     }
+  });
+
+  it('recomputes measured row positions and total height when dynamic items are filtered', () => {
+    spyDynamicListItemHeights();
+
+    const allItems: VariableHeightItem[] = [
+      { id: 'tall-header', label: 'Tall header row', height: 112 },
+      { id: 'short-a', label: 'Short row A', height: 40 },
+      { id: 'short-b', label: 'Short row B', height: 40 },
+    ];
+
+    function Harness() {
+      const [hideTall, setHideTall] = useState(false);
+      const visibleItems = hideTall
+        ? allItems.filter((item) => item.id !== 'tall-header')
+        : allItems;
+
+      return (
+        <div>
+          <button type="button" onClick={() => setHideTall(true)}>
+            Hide tall row
+          </button>
+          <VirtualizedList
+            items={visibleItems}
+            estimateSize={40}
+            overscan={4}
+            initialRect={{ width: 400, height: 320 }}
+            measureElement={true}
+            getItemKey={(item) => item.id}
+            ariaLabel="Filterable measured rows"
+            renderItem={(item) => <span data-row-height={item.height}>{item.label}</span>}
+          />
+        </div>
+      );
+    }
+
+    render(<Harness />);
+
+    const region = screen.getByRole('region', { name: 'Filterable measured rows' });
+    const list = within(region).getByRole('list');
+    const initialRows = within(list).getAllByRole('listitem');
+    expect(initialRows).toHaveLength(3);
+    expect(initialRows[0]?.style.transform).toBe('translateY(0px)');
+    expect(initialRows[1]?.style.transform).toBe('translateY(112px)');
+    expect(initialRows[2]?.style.transform).toBe('translateY(152px)');
+    expect(list.style.height).toBe('192px');
+
+    // Filter out the tall 112px first row; short-a moves to index 0 and must not inherit 112px.
+    fireEvent.click(screen.getByRole('button', { name: 'Hide tall row' }));
+
+    const filteredRows = within(list).getAllByRole('listitem');
+    expect(filteredRows).toHaveLength(2);
+    expect(filteredRows[0]).toHaveTextContent('Short row A');
+    expect(filteredRows[1]).toHaveTextContent('Short row B');
+    expect(filteredRows[0]?.style.transform).toBe('translateY(0px)');
+    expect(filteredRows[1]?.style.transform).toBe('translateY(40px)');
+    expect(list.style.height).toBe('80px');
+  });
+
+  it('tracks measured row heights by item identity when dynamic items are reordered', () => {
+    spyDynamicListItemHeights();
+
+    const initialItems: VariableHeightItem[] = [
+      { id: 'row-tall', label: 'Tall item', height: 120 },
+      { id: 'row-mid', label: 'Medium item', height: 64 },
+      { id: 'row-short', label: 'Short item', height: 36 },
+    ];
+
+    function Harness() {
+      const [reversed, setReversed] = useState(false);
+      const ordered = reversed ? [...initialItems].reverse() : initialItems;
+
+      return (
+        <div>
+          <button type="button" onClick={() => setReversed(true)}>
+            Reverse order
+          </button>
+          <VirtualizedList
+            items={ordered}
+            estimateSize={40}
+            overscan={4}
+            initialRect={{ width: 400, height: 320 }}
+            measureElement={true}
+            getItemKey={(item) => item.id}
+            ariaLabel="Reorderable measured rows"
+            renderItem={(item) => <span data-row-height={item.height}>{item.label}</span>}
+          />
+        </div>
+      );
+    }
+
+    render(<Harness />);
+
+    const region = screen.getByRole('region', { name: 'Reorderable measured rows' });
+    const list = within(region).getByRole('list');
+    const beforeRows = within(list).getAllByRole('listitem');
+    expect(beforeRows[0]?.style.transform).toBe('translateY(0px)');
+    expect(beforeRows[1]?.style.transform).toBe('translateY(120px)');
+    expect(beforeRows[2]?.style.transform).toBe('translateY(184px)');
+    expect(list.style.height).toBe('220px');
+
+    // Reverse order: 36px, 64px, 120px.
+    fireEvent.click(screen.getByRole('button', { name: 'Reverse order' }));
+
+    const afterRows = within(list).getAllByRole('listitem');
+    expect(afterRows[0]).toHaveTextContent('Short item');
+    expect(afterRows[1]).toHaveTextContent('Medium item');
+    expect(afterRows[2]).toHaveTextContent('Tall item');
+    expect(afterRows[0]?.style.transform).toBe('translateY(0px)');
+    expect(afterRows[1]?.style.transform).toBe('translateY(36px)');
+    expect(afterRows[2]?.style.transform).toBe('translateY(100px)');
+    expect(list.style.height).toBe('220px');
+  });
+
+  it('resets measured row heights when taller items are replaced by shorter items', () => {
+    spyDynamicListItemHeights();
+
+    const tallItems: VariableHeightItem[] = [
+      { id: 'preset-a:row-1', label: 'Long wrapped preset rule', height: 112 },
+      { id: 'preset-a:row-2', label: 'Standard rule', height: 40 },
+    ];
+
+    const shortItems: VariableHeightItem[] = [
+      { id: 'preset-b:row-1', label: 'Short preset rule', height: 40 },
+      { id: 'preset-b:row-2', label: 'Another short rule', height: 40 },
+    ];
+
+    const { rerender } = render(
+      <VirtualizedList
+        items={tallItems}
+        estimateSize={40}
+        overscan={4}
+        initialRect={{ width: 400, height: 320 }}
+        measureElement={true}
+        getItemKey={(item) => item.id}
+        ariaLabel="Replaceable measured rows"
+        renderItem={(item) => <span data-row-height={item.height}>{item.label}</span>}
+      />,
+    );
+
+    const region = screen.getByRole('region', { name: 'Replaceable measured rows' });
+    const list = within(region).getByRole('list');
+    const initialRows = within(list).getAllByRole('listitem');
+    expect(initialRows).toHaveLength(2);
+    expect(initialRows[1]?.style.transform).toBe('translateY(112px)');
+    expect(list.style.height).toBe('152px');
+
+    rerender(
+      <VirtualizedList
+        items={shortItems}
+        estimateSize={40}
+        overscan={4}
+        initialRect={{ width: 400, height: 320 }}
+        measureElement={true}
+        getItemKey={(item) => item.id}
+        ariaLabel="Replaceable measured rows"
+        renderItem={(item) => <span data-row-height={item.height}>{item.label}</span>}
+      />,
+    );
+
+    const updatedRows = within(list).getAllByRole('listitem');
+    expect(updatedRows).toHaveLength(2);
+    expect(updatedRows[0]).toHaveTextContent('Short preset rule');
+    expect(updatedRows[1]?.style.transform).toBe('translateY(40px)');
+    expect(list.style.height).toBe('80px');
+  });
+
+  it('enforces getItemKey at compile time when measureElement is enabled', () => {
+    const items = buildItems(2);
+
+    // Valid: fixed-height list with measureElement={false} and no getItemKey.
+    render(
+      <VirtualizedList
+        items={items}
+        estimateSize={32}
+        measureElement={false}
+        initialRect={{ width: 320, height: 160 }}
+        ariaLabel="Fixed height explicit false"
+        renderItem={(item) => <span>{item.label}</span>}
+      />,
+    );
+    expect(screen.getByRole('region', { name: 'Fixed height explicit false' })).toBeInTheDocument();
+
+    // Compile-time checks: dynamic measurement without getItemKey must be rejected.
+    const checkInvalidUsages = () => (
+      <>
+        {/* @ts-expect-error -- measureElement={true} requires getItemKey */}
+        <VirtualizedList
+          items={items}
+          estimateSize={32}
+          measureElement={true}
+          ariaLabel="Missing key with measureElement true"
+          renderItem={(item) => <span>{item.label}</span>}
+        />
+        {/* @ts-expect-error -- measureElement callback requires getItemKey */}
+        <VirtualizedList
+          items={items}
+          estimateSize={32}
+          measureElement={() => 40}
+          ariaLabel="Missing key with measureElement callback"
+          renderItem={(item) => <span>{item.label}</span>}
+        />
+      </>
+    );
+    expect(checkInvalidUsages).toBeTypeOf('function');
   });
 });

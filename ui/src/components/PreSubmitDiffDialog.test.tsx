@@ -565,4 +565,69 @@ describe('PreSubmitDiffDialog', () => {
       within(table).getByText('tokenize(key=patient-token-key, fpe=true)'),
     ).toBeInTheDocument();
   });
+
+  it('preserves keyboard focus on Confirm & Submit with aria-disabled and blocks duplicate activations while submitting', async () => {
+    const user = userEvent.setup();
+    const policy = makePolicy({ latest_version: 1, latest_approved_version: null });
+    const candidate = makeVersion(1, CANDIDATE_DEFINITION);
+    const onConfirmSubmit = vi.fn();
+    const onClose = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, staleTime: 0 },
+        mutations: { retry: false },
+      },
+    });
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <PreSubmitDiffDialog
+          open
+          policy={policy}
+          candidate={candidate}
+          submitting={false}
+          submitError={null}
+          onClose={onClose}
+          onConfirmSubmit={onConfirmSubmit}
+        />
+      </QueryClientProvider>,
+    );
+
+    const dialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v1/i,
+    });
+    const submitBtn = within(dialog).getByRole('button', { name: /confirm & submit v1/i });
+    submitBtn.focus();
+    expect(submitBtn).toHaveFocus();
+
+    await user.keyboard('{Enter}');
+    expect(onConfirmSubmit).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <PreSubmitDiffDialog
+          open
+          policy={policy}
+          candidate={candidate}
+          submitting
+          submitError={null}
+          onClose={onClose}
+          onConfirmSubmit={onConfirmSubmit}
+        />
+      </QueryClientProvider>,
+    );
+
+    const pendingBtn = within(dialog).getByRole('button', { name: /submitting…/i });
+    expect(pendingBtn).toHaveFocus();
+    expect(pendingBtn).not.toBeDisabled();
+    expect(pendingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(pendingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(within(dialog).getByRole('button', { name: /^cancel$/i })).toBeDisabled();
+
+    await user.click(pendingBtn);
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    expect(onConfirmSubmit).toHaveBeenCalledTimes(1);
+    expect(pendingBtn).toHaveFocus();
+  });
 });

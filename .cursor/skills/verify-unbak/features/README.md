@@ -12,7 +12,7 @@ Before driving any feature:
 
 ## Driving Conventions
 
-- **Web UI (Playwright):** Target accessible roles (`getByRole`), form labels (`getByLabel`), headings, and route paths (`/connections`, `/catalog`, `/classifications`, `/policies`, `/presets`, `/approvals`, `/pipelines`, `/keys`, `/users`, `/security`, `/account`). Avoid fragile pixel coordinates or utility CSS classes. Wait until `Loading screen…` is gone before asserting lazy-loaded screen content.
+- **Web UI (Playwright):** Target accessible roles (`getByRole`), form labels (`getByLabel`), headings, and route paths (`/connections`, `/catalog`, `/classifications`, `/policies`, `/presets`, `/approvals`, `/pipelines`, `/keys`, `/users`, `/alerts`, `/security`, `/system`, `/account`). Avoid fragile pixel coordinates or utility CSS classes. Wait until `Loading screen…` is gone before asserting lazy-loaded screen content.
 - **Control-Plane API (`curl`/`jq`):** Authenticate via `POST /api/auth/login` reading passwords from `$ADMIN_PW_FILE` or `$APPROVER_PW_FILE` (never inline secrets in shell history). Pass `Authorization: Bearer ${TOKEN}` and assert HTTP status + JSON fields with `jq -e`.
 - **CLI (`unbak`):** Always pass `--json` when capturing machine-verifiable proof artifacts (`schema_version = "1"`). Remember that `catalog`, `plan`, and `run` require `--demo` in standalone mode, while `verify`, `openapi`, and `lake views` run without `--demo`.
 

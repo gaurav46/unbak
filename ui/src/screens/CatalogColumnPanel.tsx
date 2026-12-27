@@ -11,10 +11,16 @@ import {
 import { createPortal } from 'react-dom';
 import { flexRender, useTable, type HeaderGroup, type Row } from '@tanstack/react-table';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { AlertCircle, ListFilter, RefreshCw, Search, X } from 'lucide-react';
+import { CircleExclamationPoint, ListFilter, RefreshCw, Search, X } from 'lucide-react';
 import type { CatalogTable } from '../api/types';
 import { CountBadge } from '../components/CountBadge';
-import { Checkbox, OutlinedButton, TextInput, Heading } from '../components/FormControls';
+import {
+  ActionButton,
+  Checkbox,
+  OutlinedButton,
+  TextInput,
+  Heading,
+} from '../components/FormControls';
 import type { CatalogEmptyContext } from '../components/SchemaChangesPanel';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SkeletonTableRows } from '../components/Skeleton';
@@ -180,7 +186,10 @@ function CatalogVirtualizedGrid({
                   className="sticky left-4 inline-flex flex-wrap items-center gap-4 rounded-lg border border-rose-200 bg-rose-50 px-4 py-3"
                 >
                   <div className="flex items-center gap-2.5 min-w-0 text-xs text-rose-900">
-                    <AlertCircle className="h-4 w-4 text-rose-600 shrink-0" aria-hidden="true" />
+                    <CircleExclamationPoint
+                      className="h-4 w-4 text-rose-600 shrink-0"
+                      aria-hidden="true"
+                    />
                     <span className="font-medium">
                       Unable to display columns because the catalog failed to load.
                     </span>
@@ -963,13 +972,9 @@ export function CatalogColumnPanel({
               >
                 Clear all
               </button>
-              <button
-                type="button"
-                onClick={() => closeFiltersPopover(true)}
-                className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700 transition-colors cursor-pointer"
-              >
+              <ActionButton tone="primary" size="sm" onClick={() => closeFiltersPopover(true)}>
                 Done
-              </button>
+              </ActionButton>
             </div>
           </div>,
           document.body,

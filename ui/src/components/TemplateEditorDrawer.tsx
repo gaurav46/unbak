@@ -1,10 +1,10 @@
 import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useMutation } from '@tanstack/react-query';
 import {
-  AlertCircle,
   ArrowRight,
-  CheckCircle2,
-  Code2,
+  CircleCheck,
+  CircleExclamationPoint,
+  CodeXml,
   Eye,
   Lock,
   RefreshCw,
@@ -392,7 +392,7 @@ export function TemplateEditorDrawer({
               htmlFor="template-expression-input"
               className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-ink-muted"
             >
-              <Code2 className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+              <CodeXml className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
               Template Expression
             </label>
             <div className="flex items-center gap-1.5">
@@ -565,7 +565,7 @@ export function TemplateEditorDrawer({
           {/* Inline Validation Banner */}
           {validation.valid ? (
             <div className="flex items-center gap-2 rounded-md border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-800">
-              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+              <CircleCheck className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
               <span>
                 Valid template ·{' '}
                 {validation.referencedColumns.length === 0
@@ -582,7 +582,7 @@ export function TemplateEditorDrawer({
             >
               {validation.errors.map((err, i) => (
                 <div key={i} className="flex items-start gap-2">
-                  <AlertCircle
+                  <CircleExclamationPoint
                     className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
                     aria-hidden="true"
                   />

@@ -58,6 +58,10 @@ const SPILL_PAGE_BYTES: usize = 4096;
 /// Number of 32-byte key digests stored per 4 KiB page.
 const DIGESTS_PER_PAGE: usize = SPILL_PAGE_BYTES / KEY_DIGEST_BYTES;
 
+/// Number of contiguous 4 KiB pages read per batch when scanning a spill file for fence keys
+/// (64 pages = 256 KiB).
+const FENCE_INDEX_READ_BATCH_PAGES: usize = 64;
+
 /// Maximum number of sorted files merged in one streaming k-way merge pass to stay well below
 /// OS open file-descriptor limits.
 const MAX_MERGE_FAN_IN: usize = 256;
@@ -602,7 +606,11 @@ impl MergeSource {
     }
 }
 
-fn merge_sorted_streams(out_path: &Path, mut sources: Vec<MergeSource>) -> std::io::Result<u64> {
+fn merge_sorted_streams(
+    out_path: &Path,
+    mut sources: Vec<MergeSource>,
+    max_fence_keys: usize,
+) -> std::io::Result<(u64, Option<Vec<KeyDigest>>)> {
     let out_file = create_private_spill_file(out_path)?;
     let mut writer = BufWriter::new(out_file);
     let mut heap: BinaryHeap<Reverse<(KeyDigest, usize)>> =
@@ -620,6 +628,9 @@ fn merge_sorted_streams(out_path: &Path, mut sources: Vec<MergeSource>) -> std::
         }
     }
 
+    let digests_per_page_u64 = u64::try_from(DIGESTS_PER_PAGE).unwrap_or(128);
+    let mut collect_fence_keys = max_fence_keys > 0;
+    let mut fence_keys: Vec<KeyDigest> = Vec::new();
     let mut last_written: Option<KeyDigest> = None;
     let mut written_count: u64 = 0;
 
@@ -629,6 +640,15 @@ fn merge_sorted_streams(out_path: &Path, mut sources: Vec<MergeSource>) -> std::
                 drop(writer);
                 let _ = fs::remove_file(out_path);
                 return Err(err);
+            }
+            if collect_fence_keys && written_count.is_multiple_of(digests_per_page_u64) {
+                if fence_keys.len() < max_fence_keys {
+                    fence_keys.push(digest);
+                } else {
+                    fence_keys.clear();
+                    fence_keys.shrink_to_fit();
+                    collect_fence_keys = false;
+                }
             }
             last_written = Some(digest);
             written_count = written_count.saturating_add(1);
@@ -650,7 +670,31 @@ fn merge_sorted_streams(out_path: &Path, mut sources: Vec<MergeSource>) -> std::
         return Err(err);
     }
     drop(writer);
-    Ok(written_count)
+    let captured_fence = if collect_fence_keys && !fence_keys.is_empty() {
+        Some(fence_keys)
+    } else {
+        None
+    };
+    Ok((written_count, captured_fence))
+}
+
+fn try_acquire_fence_index_permit(
+    budget: &ByteBudget,
+    num_pages: usize,
+) -> unbak_core::Result<Option<BudgetPermit>> {
+    let Some(index_bytes) = num_pages.checked_mul(KEY_DIGEST_BYTES) else {
+        return Ok(None);
+    };
+    // Keep at least one digest of headroom in the budget so downstream waves can insert keys
+    // without being starved by sealed fence indexes.
+    let max_index_bytes = budget.capacity().saturating_sub(KEY_DIGEST_BYTES);
+    if index_bytes == 0
+        || index_bytes > max_index_bytes
+        || budget.available() < index_bytes.saturating_add(KEY_DIGEST_BYTES)
+    {
+        return Ok(None);
+    }
+    budget.try_acquire(index_bytes)
 }
 
 fn build_fence_index(
@@ -666,38 +710,71 @@ fn build_fence_index(
     let Ok(num_pages) = usize::try_from(num_pages_u64) else {
         return Ok((None, None));
     };
-    let Some(index_bytes) = num_pages.checked_mul(KEY_DIGEST_BYTES) else {
-        return Ok((None, None));
-    };
-    // Keep at least one digest of headroom in the budget so downstream waves can insert keys
-    // without being starved by sealed fence indexes.
-    let max_index_bytes = budget.capacity().saturating_sub(KEY_DIGEST_BYTES);
-    if index_bytes == 0
-        || index_bytes > max_index_bytes
-        || budget.available() < index_bytes.saturating_add(KEY_DIGEST_BYTES)
-    {
-        return Ok((None, None));
-    }
-    let Some(permit) = budget.try_acquire(index_bytes)? else {
+    let Some(permit) = try_acquire_fence_index_permit(budget, num_pages)? else {
         return Ok((None, None));
     };
 
-    let mut fence_keys = Vec::with_capacity(num_pages);
+    let digest_bytes_u64 = u64::try_from(KEY_DIGEST_BYTES).unwrap_or(32);
     let page_bytes_u64 = u64::try_from(SPILL_PAGE_BYTES).unwrap_or(4096);
-    let mut buf = [0_u8; KEY_DIGEST_BYTES];
-    for page_idx in 0..num_pages {
-        let page_idx_u64 =
-            u64::try_from(page_idx).map_err(|_| Error::bug("fence index page_idx overflow"))?;
-        let offset = page_idx_u64
+    let total_file_bytes = count
+        .checked_mul(digest_bytes_u64)
+        .ok_or_else(|| Error::bug("fence index file size overflow"))?;
+
+    let max_batch_pages = num_pages.min(FENCE_INDEX_READ_BATCH_PAGES);
+    let max_batch_bytes = max_batch_pages
+        .checked_mul(SPILL_PAGE_BYTES)
+        .ok_or_else(|| Error::bug("fence index batch size overflow"))?;
+    let buf_len = usize::try_from(total_file_bytes).map_or(max_batch_bytes, |file_bytes| {
+        file_bytes.min(max_batch_bytes)
+    });
+    let mut batch_buf = vec![0_u8; buf_len];
+
+    let mut fence_keys = Vec::with_capacity(num_pages);
+    let mut start_page = 0usize;
+    while start_page < num_pages {
+        let pages_in_batch = (num_pages - start_page).min(FENCE_INDEX_READ_BATCH_PAGES);
+        let start_page_u64 =
+            u64::try_from(start_page).map_err(|_| Error::bug("fence index page_idx overflow"))?;
+        let offset = start_page_u64
             .checked_mul(page_bytes_u64)
             .ok_or_else(|| Error::bug("fence index offset overflow"))?;
-        file.read_exact_at(offset, &mut buf).map_err(|err| {
+        let remaining_file_bytes = total_file_bytes
+            .checked_sub(offset)
+            .ok_or_else(|| Error::bug("fence index remaining bytes underflow"))?;
+        let desired_bytes = u64::try_from(pages_in_batch)
+            .map_err(|_| Error::bug("fence index batch page count overflow"))?
+            .checked_mul(page_bytes_u64)
+            .ok_or_else(|| Error::bug("fence index batch byte count overflow"))?;
+        let read_bytes_u64 = desired_bytes.min(remaining_file_bytes);
+        let read_bytes = usize::try_from(read_bytes_u64)
+            .map_err(|_| Error::bug("fence index read size overflow"))?;
+        let read_slice = batch_buf
+            .get_mut(..read_bytes)
+            .ok_or_else(|| Error::bug("fence index batch buffer too small"))?;
+
+        file.read_exact_at(offset, read_slice).map_err(|err| {
             Error::transient(
                 "kept_key_fence_index",
-                format!("failed to read fence key for page {page_idx}: {err}"),
+                format!("failed to read fence keys starting at page {start_page}: {err}"),
             )
         })?;
-        fence_keys.push(buf);
+
+        for rel_page in 0..pages_in_batch {
+            let rel_offset = rel_page
+                .checked_mul(SPILL_PAGE_BYTES)
+                .ok_or_else(|| Error::bug("fence index relative offset overflow"))?;
+            let end_offset = rel_offset
+                .checked_add(KEY_DIGEST_BYTES)
+                .ok_or_else(|| Error::bug("fence index digest end overflow"))?;
+            let digest_bytes = read_slice
+                .get(rel_offset..end_offset)
+                .ok_or_else(|| Error::bug("fence index batch missing page digest"))?;
+            let mut digest = [0_u8; KEY_DIGEST_BYTES];
+            digest.copy_from_slice(digest_bytes);
+            fence_keys.push(digest);
+        }
+
+        start_page += pages_in_batch;
     }
 
     Ok((Some(Arc::new(fence_keys)), Some(permit)))
@@ -1399,7 +1476,7 @@ impl KeptKeyStore {
                 }
                 let seq = self.next_spill_seq();
                 let tmp_path = self.spill_dir.join(format!("merge-{seq:06}.bin"));
-                merge_sorted_streams(&tmp_path, sources).map_err(|err| {
+                let _ = merge_sorted_streams(&tmp_path, sources, 0).map_err(|err| {
                     Error::transient(
                         "kept_key_seal_merge",
                         format!("failed to compact spill chunks: {err}"),
@@ -1431,12 +1508,15 @@ impl KeptKeyStore {
 
         let seq = self.next_spill_seq();
         let sealed_path = self.spill_dir.join(format!("sealed-{seq:06}.bin"));
-        let total_count = merge_sorted_streams(&sealed_path, sources).map_err(|err| {
-            Error::transient(
-                "kept_key_seal_merge",
-                format!("failed to compact spill chunks: {err}"),
-            )
-        })?;
+        let max_fence_keys =
+            self.budget.capacity().saturating_sub(KEY_DIGEST_BYTES) / KEY_DIGEST_BYTES;
+        let (total_count, captured_fence_keys) =
+            merge_sorted_streams(&sealed_path, sources, max_fence_keys).map_err(|err| {
+                Error::transient(
+                    "kept_key_seal_merge",
+                    format!("failed to compact spill chunks: {err}"),
+                )
+            })?;
         drop(held_permit);
 
         for old_path in superseded_paths {
@@ -1444,6 +1524,7 @@ impl KeptKeyStore {
         }
 
         let sealed_state = if total_count == 0 {
+            drop(captured_fence_keys);
             let _ = fs::remove_file(&sealed_path);
             BucketState::Sealed {
                 sealed: Arc::new(SealedKeySet::Empty),
@@ -1459,8 +1540,19 @@ impl KeptKeyStore {
                         format!("failed to open compacted spill file: {err}"),
                     )
                 })?);
-            let (fence_index, index_permit) =
-                build_fence_index(&self.budget, &read_file, total_count)?;
+            let (fence_index, index_permit) = match captured_fence_keys {
+                Some(fence_keys) => {
+                    if let Some(permit) =
+                        try_acquire_fence_index_permit(&self.budget, fence_keys.len())?
+                    {
+                        (Some(Arc::new(fence_keys)), Some(permit))
+                    } else {
+                        drop(fence_keys);
+                        (None, None)
+                    }
+                }
+                None => (None, None),
+            };
             BucketState::Sealed {
                 sealed: Arc::new(SealedKeySet::Spilled(SealedSpilledFile {
                     path: sealed_path,
@@ -5560,5 +5652,344 @@ mod tests {
                 .expect("fk bound excl"),
         );
         assert_eq!(fk_ptr_1, fk_ptr_2, "fk exclude predicate must not re-bind");
+    }
+
+    fn synthetic_sorted_digests(count: usize) -> Vec<KeyDigest> {
+        let mut digests = Vec::with_capacity(count);
+        for i in 0..count {
+            let mut d = [0_u8; KEY_DIGEST_BYTES];
+            let bytes = (i as u64).to_be_bytes();
+            d[..8].copy_from_slice(&bytes);
+            d[31] = (i & 0xff) as u8;
+            digests.push(d);
+        }
+        digests
+    }
+
+    #[test]
+    fn merge_sorted_streams_inline_fence_keys_match_sorted_parity_and_respect_cap() {
+        let temp_dir = std::env::temp_dir().join(format!("unbak-merge-fence-{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        let unique_count = DIGESTS_PER_PAGE * 3 + 17; // 4 pages, partial final page
+        let expected_sorted = synthetic_sorted_digests(unique_count);
+        let expected_fence = build_fence_keys_from_sorted(&expected_sorted);
+        assert_eq!(expected_fence.len(), 4);
+
+        // Split into 3 overlapping sorted streams with duplicates across streams.
+        let mut s0 = Vec::new();
+        let mut s1 = Vec::new();
+        let mut s2 = Vec::new();
+        for (idx, &digest) in expected_sorted.iter().enumerate() {
+            match idx % 3 {
+                0 => s0.push(digest),
+                1 => s1.push(digest),
+                _ => s2.push(digest),
+            }
+            if idx % 11 == 0 {
+                s0.push(digest);
+                s2.push(digest);
+            }
+        }
+        s0.sort_unstable();
+        s0.dedup();
+        s1.sort_unstable();
+        s1.dedup();
+        s2.sort_unstable();
+        s2.dedup();
+
+        let make_sources = || {
+            vec![
+                MergeSource::Memory {
+                    digests: s0.clone(),
+                    cursor: 0,
+                },
+                MergeSource::Memory {
+                    digests: s1.clone(),
+                    cursor: 0,
+                },
+                MergeSource::Memory {
+                    digests: s2.clone(),
+                    cursor: 0,
+                },
+            ]
+        };
+
+        // Exact cap fits all 4 fence keys and matches build_fence_keys_from_sorted.
+        let out_exact = temp_dir.join("exact.bin");
+        let (written, captured) =
+            merge_sorted_streams(&out_exact, make_sources(), expected_fence.len())
+                .expect("merge exact cap");
+        assert_eq!(written, unique_count as u64);
+        assert_eq!(captured.as_deref(), Some(expected_fence.as_slice()));
+
+        // Cap below page count clears and disables inline collection.
+        let out_capped = temp_dir.join("capped.bin");
+        let (written_capped, captured_capped) =
+            merge_sorted_streams(&out_capped, make_sources(), expected_fence.len() - 1)
+                .expect("merge below cap");
+        assert_eq!(written_capped, unique_count as u64);
+        assert_eq!(captured_capped, None);
+
+        // Zero cap (intermediate reduction pass) skips collection entirely.
+        let out_zero = temp_dir.join("zero.bin");
+        let (written_zero, captured_zero) =
+            merge_sorted_streams(&out_zero, make_sources(), 0).expect("merge zero cap");
+        assert_eq!(written_zero, unique_count as u64);
+        assert_eq!(captured_zero, None);
+
+        // Empty merge produces count 0 and no fence keys.
+        let out_empty = temp_dir.join("empty.bin");
+        let (written_empty, captured_empty) =
+            merge_sorted_streams(&out_empty, Vec::new(), 16).expect("merge empty");
+        assert_eq!(written_empty, 0);
+        assert_eq!(captured_empty, None);
+
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn compact_and_seal_multi_page_merge_matches_sorted_fence_index_parity() {
+        let budget = Arc::new(ByteBudget::new(4096).expect("4 KiB budget"));
+        {
+            let store = KeptKeyStore::with_budget(Arc::clone(&budget), std::env::temp_dir())
+                .expect("store");
+            let key_set = KeySetId {
+                source_table: TableId::new("dbo", "merge_parity"),
+                columns: vec!["id".to_owned()],
+            };
+
+            let unique_count = DIGESTS_PER_PAGE * 3 + 116; // 500 keys across 4 pages
+            let mut keys: Vec<Vec<u8>> = (0..unique_count)
+                .map(|i| format!("PARITY-{i:06}").into_bytes())
+                .collect();
+            // Add duplicates to exercise deduplication during k-way merge.
+            for i in 0..50 {
+                keys.push(format!("PARITY-{i:06}").into_bytes());
+            }
+
+            let mut expected_digests: Vec<KeyDigest> =
+                keys.iter().map(|k| store.hash_key(k)).collect();
+            expected_digests.sort_unstable();
+            expected_digests.dedup();
+            let expected_fence = build_fence_keys_from_sorted(&expected_digests);
+
+            insert_test_keys(&store, &key_set, keys).expect("insert");
+            assert!(
+                store.spill_count() >= 2,
+                "expected multiple spill chunks to exercise k-way merge compaction"
+            );
+
+            store.seal_key_set(&key_set).expect("seal");
+
+            let actual_fence = {
+                let guard = store.inner.lock().expect("lock");
+                let Some(BucketState::Sealed { sealed, .. }) = guard.buckets.get(&key_set) else {
+                    panic!("expected sealed bucket");
+                };
+                let SealedKeySet::Spilled(spilled) = sealed.as_ref() else {
+                    panic!("expected spilled sealed bucket");
+                };
+                assert_eq!(spilled.count, unique_count as u64);
+                spilled
+                    .fence_index
+                    .clone()
+                    .expect("expected inline captured fence index")
+            };
+
+            assert_eq!(
+                actual_fence.as_slice(),
+                expected_fence.as_slice(),
+                "inline captured fence index must match build_fence_keys_from_sorted"
+            );
+            assert_eq!(
+                budget.stats().in_use,
+                expected_fence.len() * KEY_DIGEST_BYTES,
+                "fence index permit must match captured fence key byte size"
+            );
+
+            let lookups: Vec<Option<Vec<u8>>> = (0..unique_count + 20)
+                .map(|i| Some(format!("PARITY-{i:06}").into_bytes()))
+                .collect();
+            let hits = contains_test_keys(&store, &key_set, &lookups).expect("contains");
+            assert!(hits[..unique_count].iter().all(|&b| b));
+            assert!(hits[unique_count..].iter().all(|&b| !b));
+        }
+        assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn build_fence_index_batched_reads_handle_partial_pages_and_single_chunk_fallback() {
+        let temp_dir = std::env::temp_dir().join(format!("unbak-batch-fence-{}", Uuid::new_v4()));
+        fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        let counts = [
+            1usize,
+            DIGESTS_PER_PAGE,
+            DIGESTS_PER_PAGE * 3 + 17,
+            DIGESTS_PER_PAGE * (FENCE_INDEX_READ_BATCH_PAGES + 2) + 5,
+        ];
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("1 MiB budget"));
+
+        for (case_idx, count) in counts.into_iter().enumerate() {
+            let mut digests = synthetic_sorted_digests(count);
+            let expected = build_fence_keys_from_sorted(&digests);
+            let path = temp_dir.join(format!("chunk-{case_idx}.bin"));
+            let (chunk, _) = SpillChunk::write_sorted(path, &mut digests).expect("write chunk");
+
+            let (fence_opt, permit_opt) =
+                build_fence_index(&budget, &chunk.file, chunk.count).expect("build_fence_index");
+            let fence = fence_opt.expect("expected fence index");
+            let permit = permit_opt.expect("expected fence permit");
+            assert_eq!(
+                fence.as_slice(),
+                expected.as_slice(),
+                "batched build_fence_index mismatch for count={count}"
+            );
+            assert_eq!(permit.bytes(), expected.len() * KEY_DIGEST_BYTES);
+            drop(permit);
+        }
+        assert_eq!(budget.stats().in_use, 0);
+
+        // Single-chunk adoption fallback when the unsealed chunk lacks a retained fence index
+        // and ends on a partial final page.
+        {
+            let store = KeptKeyStore::with_budget(Arc::clone(&budget), std::env::temp_dir())
+                .expect("store");
+            let key_set = KeySetId {
+                source_table: TableId::new("dbo", "single_chunk_fallback"),
+                columns: vec!["id".to_owned()],
+            };
+
+            let count = DIGESTS_PER_PAGE * 2 + 44; // 300 keys: 2 full pages + partial final page
+            let mut digests: Vec<KeyDigest> = (0..count)
+                .map(|i| store.hash_key(format!("SINGLE-{i:06}").as_bytes()))
+                .collect();
+            let chunk_path = store
+                .spill_dir()
+                .expect("spill_dir")
+                .join("single-fallback.bin");
+            let (chunk, expected_fence) =
+                SpillChunk::write_sorted(chunk_path, &mut digests).expect("write single chunk");
+            assert!(chunk.fence_index.is_none());
+
+            {
+                let mut guard = store.inner.lock().expect("lock");
+                guard.buckets.insert(
+                    key_set.clone(),
+                    BucketState::Mutable(MutableBucket {
+                        in_memory: HashSet::new(),
+                        permit: None,
+                        spilled: vec![chunk],
+                        spilling_in_flight: Vec::new(),
+                    }),
+                );
+            }
+
+            store.seal_key_set(&key_set).expect("seal single chunk");
+
+            let actual_fence = {
+                let guard = store.inner.lock().expect("lock");
+                let Some(BucketState::Sealed { sealed, .. }) = guard.buckets.get(&key_set) else {
+                    panic!("expected sealed bucket");
+                };
+                let SealedKeySet::Spilled(spilled) = sealed.as_ref() else {
+                    panic!("expected spilled sealed bucket");
+                };
+                assert_eq!(spilled.count, count as u64);
+                spilled
+                    .fence_index
+                    .clone()
+                    .expect("single-chunk fallback must rebuild fence index")
+            };
+
+            assert_eq!(actual_fence.as_slice(), expected_fence.as_slice());
+            assert_eq!(
+                budget.stats().in_use,
+                expected_fence.len() * KEY_DIGEST_BYTES
+            );
+
+            let lookups: Vec<Option<Vec<u8>>> = (0..count + 10)
+                .map(|i| Some(format!("SINGLE-{i:06}").into_bytes()))
+                .collect();
+            let hits = contains_test_keys(&store, &key_set, &lookups).expect("contains");
+            assert!(hits[..count].iter().all(|&b| b));
+            assert!(hits[count..].iter().all(|&b| !b));
+        }
+
+        assert_eq!(budget.stats().in_use, 0);
+        let _ = fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn compact_and_seal_rejects_inline_fence_index_when_budget_headroom_is_exhausted() {
+        // Capacity 1024B allows max_fence_keys = 31 during merge_sorted_streams,
+        // so 200 keys (2 pages = 64B) are captured inline, but holding 960B externally
+        // leaves only 64B available (< 64B + 32B headroom), forcing clean unindexed fallback.
+        let budget = Arc::new(ByteBudget::new(1024).expect("1024B budget"));
+        {
+            let store = KeptKeyStore::with_budget(Arc::clone(&budget), std::env::temp_dir())
+                .expect("store");
+            let key_set = KeySetId {
+                source_table: TableId::new("dbo", "budget_exhausted"),
+                columns: vec!["id".to_owned()],
+            };
+
+            let spill_dir = store.spill_dir().expect("spill_dir");
+            let mut digests_a: Vec<KeyDigest> = (0..100)
+                .map(|i| store.hash_key(format!("EXH-{i:06}").as_bytes()))
+                .collect();
+            let mut digests_b: Vec<KeyDigest> = (100..200)
+                .map(|i| store.hash_key(format!("EXH-{i:06}").as_bytes()))
+                .collect();
+            let (chunk_a, _) =
+                SpillChunk::write_sorted(spill_dir.join("exh-a.bin"), &mut digests_a)
+                    .expect("write chunk a");
+            let (chunk_b, _) =
+                SpillChunk::write_sorted(spill_dir.join("exh-b.bin"), &mut digests_b)
+                    .expect("write chunk b");
+            {
+                let mut guard = store.inner.lock().expect("lock");
+                guard.buckets.insert(
+                    key_set.clone(),
+                    BucketState::Mutable(MutableBucket {
+                        in_memory: HashSet::new(),
+                        permit: None,
+                        spilled: vec![chunk_a, chunk_b],
+                        spilling_in_flight: Vec::new(),
+                    }),
+                );
+            }
+
+            // Occupy 960B externally so only 64B remains (< 64B index + 32B headroom).
+            let external_permit = budget
+                .try_acquire(1024 - KEY_DIGEST_BYTES * 2)
+                .expect("try_acquire")
+                .expect("external permit");
+            assert_eq!(budget.available(), KEY_DIGEST_BYTES * 2);
+
+            store.seal_key_set(&key_set).expect("seal under exhaustion");
+
+            let (fence_len, _) = sealed_spilled_stats(&store, &key_set).expect("stats");
+            assert_eq!(
+                fence_len, None,
+                "sealed bucket must fall back to unindexed when headroom is exhausted"
+            );
+            assert_eq!(
+                budget.stats().in_use,
+                external_permit.bytes(),
+                "no fence index permit may be held after rejection"
+            );
+            drop(external_permit);
+            assert_eq!(budget.stats().in_use, 0);
+
+            let lookups: Vec<Option<Vec<u8>>> = (0..215)
+                .map(|i| Some(format!("EXH-{i:06}").into_bytes()))
+                .collect();
+            let hits = contains_test_keys(&store, &key_set, &lookups).expect("contains");
+            assert!(hits[..200].iter().all(|&b| b));
+            assert!(hits[200..].iter().all(|&b| !b));
+        }
+        assert_eq!(budget.stats().in_use, 0);
     }
 }

@@ -5440,15 +5440,21 @@ async fn complete_discovery_job(
             EventSeverity::Success,
         );
         if completed.schema_changes_detected > 0 {
-            let severity = if completed.breaking_changes_detected > 0 {
-                EventSeverity::Warning
+            let (drift_kind, severity) = if completed.breaking_changes_detected > 0 {
+                (
+                    RealtimeEventKind::SchemaDriftBreaking,
+                    EventSeverity::Warning,
+                )
             } else {
-                EventSeverity::Info
+                (
+                    RealtimeEventKind::SchemaDriftNonBreaking,
+                    EventSeverity::Info,
+                )
             };
             emit_event_with_route_context(
                 &state,
                 &user,
-                RealtimeEventKind::SchemaDriftDetected,
+                drift_kind,
                 "snapshot",
                 completed.snapshot.id.to_string(),
                 Some(completed.snapshot.connection_id.to_string()),

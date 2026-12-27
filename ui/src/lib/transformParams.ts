@@ -322,6 +322,86 @@ function splitRustFlags(raw: string): { enabled: string; disabled: string } {
   };
 }
 
+type RegexScanStop<TResult> = { kind: 'stop'; result: TResult };
+type RegexScanStep<TResult> = RegexScanStop<TResult> | { kind: 'jump'; nextIndex: number };
+
+interface RustRegexScannerVisitor<TResult> {
+  onEscape?: (
+    index: number,
+    next: string | undefined,
+    inClass: boolean,
+  ) => RegexScanStop<TResult> | void;
+  onClassChar?: (ch: string, index: number) => void;
+  onChar: (ch: string, index: number) => RegexScanStep<TResult> | void;
+}
+
+/**
+ * Walk a Rust `regex` pattern while tracking nested character-class state
+ * (`inClass`, `charClassDepth`, `charClassStart`) and bounds-checked backslash escapes.
+ */
+function scanRustRegexPattern<TResult = never>(
+  pattern: string,
+  visitor: RustRegexScannerVisitor<TResult>,
+): TResult | undefined {
+  let inClass = false;
+  let charClassDepth = 0;
+  let charClassStart = false;
+
+  for (let i = 0; i < pattern.length;) {
+    const ch = pattern[i]!;
+    if (ch === '\\') {
+      const next = pattern[i + 1];
+      const stop = visitor.onEscape?.(i, next, inClass);
+      if (stop !== undefined) {
+        return stop.result;
+      }
+      charClassStart = false;
+      i += next !== undefined ? 2 : 1;
+      continue;
+    }
+    if (inClass) {
+      visitor.onClassChar?.(ch, i);
+      if (ch === ']' && !charClassStart) {
+        if (charClassDepth > 0) {
+          charClassDepth -= 1;
+        } else {
+          inClass = false;
+        }
+      } else if (ch === '[') {
+        charClassDepth += 1;
+        charClassStart = true;
+        i += 1;
+        continue;
+      } else if (ch === '^' && charClassStart) {
+        i += 1;
+        continue;
+      }
+      charClassStart = false;
+      i += 1;
+      continue;
+    }
+    if (ch === '[') {
+      inClass = true;
+      charClassDepth = 0;
+      charClassStart = true;
+      visitor.onClassChar?.(ch, i);
+      i += 1;
+      continue;
+    }
+    const step = visitor.onChar(ch, i);
+    if (step !== undefined) {
+      if (step.kind === 'stop') {
+        return step.result;
+      }
+      i = Math.max(i + 1, step.nextIndex);
+      continue;
+    }
+    i += 1;
+  }
+
+  return undefined;
+}
+
 /**
  * Translate Rust `regex` inline flags (`(?i)`, `(?im)`, `(?-i)`) and scoped flag groups
  * (`(?i:...)`, `(?i-m:...)`) into a JS-compatible pattern and flag string in linear time,
@@ -332,76 +412,45 @@ function translateRustRegexForJs(
   allowScopedModifiers = true,
 ): { source: string; flags: string } {
   let out = '';
-  let inClass = false;
-  let charClassDepth = 0;
-  let charClassStart = false;
   const activeFlags = new Set<string>();
 
-  for (let i = 0; i < pattern.length; i += 1) {
-    const ch = pattern[i]!;
-    if (ch === '\\') {
+  scanRustRegexPattern(pattern, {
+    onEscape(_index, next) {
+      out += next !== undefined ? `\\${next}` : '\\';
+    },
+    onClassChar(ch) {
       out += ch;
-      if (i + 1 < pattern.length) {
-        out += pattern[i + 1]!;
-        i += 1;
+    },
+    onChar(ch, i) {
+      if (ch === '(' && pattern[i + 1] === '?') {
+        let j = i + 2;
+        while (j < pattern.length && RUST_INLINE_FLAG_CHARS.has(pattern[j]!)) {
+          j += 1;
+        }
+        const rawFlags = pattern.slice(i + 2, j);
+        const terminator = pattern[j];
+        if (isRustFlagSequence(rawFlags) && (terminator === ')' || terminator === ':')) {
+          const { enabled, disabled } = splitRustFlags(rawFlags);
+          if (terminator === ')') {
+            for (const f of enabled) activeFlags.add(f);
+            for (const f of disabled) activeFlags.delete(f);
+            return { kind: 'jump', nextIndex: j + 1 };
+          }
+          // Scoped flag group `(?flags:...)`.
+          if (allowScopedModifiers && (enabled.length > 0 || disabled.length > 0)) {
+            const modSpec = `${enabled}${disabled.length > 0 ? `-${disabled}` : ''}`;
+            out += `(?${modSpec}:`;
+          } else {
+            for (const f of enabled) activeFlags.add(f);
+            out += '(?:';
+          }
+          return { kind: 'jump', nextIndex: j + 1 };
+        }
       }
-      charClassStart = false;
-      continue;
-    }
-    if (inClass) {
       out += ch;
-      if (ch === ']' && !charClassStart) {
-        if (charClassDepth > 0) {
-          charClassDepth -= 1;
-        } else {
-          inClass = false;
-        }
-      } else if (ch === '[') {
-        charClassDepth += 1;
-        charClassStart = true;
-        continue;
-      } else if (ch === '^' && charClassStart) {
-        continue;
-      }
-      charClassStart = false;
-      continue;
-    }
-    if (ch === '[') {
-      inClass = true;
-      charClassDepth = 0;
-      charClassStart = true;
-      out += ch;
-      continue;
-    }
-    if (ch === '(' && pattern[i + 1] === '?') {
-      let j = i + 2;
-      while (j < pattern.length && RUST_INLINE_FLAG_CHARS.has(pattern[j]!)) {
-        j += 1;
-      }
-      const rawFlags = pattern.slice(i + 2, j);
-      const terminator = pattern[j];
-      if (isRustFlagSequence(rawFlags) && (terminator === ')' || terminator === ':')) {
-        const { enabled, disabled } = splitRustFlags(rawFlags);
-        if (terminator === ')') {
-          for (const f of enabled) activeFlags.add(f);
-          for (const f of disabled) activeFlags.delete(f);
-          i = j;
-          continue;
-        }
-        // Scoped flag group `(?flags:...)`.
-        if (allowScopedModifiers && (enabled.length > 0 || disabled.length > 0)) {
-          const modSpec = `${enabled}${disabled.length > 0 ? `-${disabled}` : ''}`;
-          out += `(?${modSpec}:`;
-        } else {
-          for (const f of enabled) activeFlags.add(f);
-          out += '(?:';
-        }
-        i = j;
-        continue;
-      }
-    }
-    out += ch;
-  }
+      return undefined;
+    },
+  });
 
   return { source: out, flags: Array.from(activeFlags).join('') };
 }
@@ -428,74 +477,57 @@ function extractRegexErrorReason(err: unknown): string | null {
  * - returns `null` when valid or a plain-language error message when invalid.
  */
 export function validateRustRegexPattern(pattern: string): string | null {
-  let inClass = false;
-  let charClassDepth = 0;
-  let charClassStart = false;
   let hasUnicodePropertyEscape = false;
   let normalized = '';
 
-  for (let i = 0; i < pattern.length; i += 1) {
-    const ch = pattern[i]!;
-    if (ch === '\\') {
-      const next = pattern[i + 1];
+  const validationError = scanRustRegexPattern<string>(pattern, {
+    onEscape(i, next, inClass) {
       if (!inClass && next !== undefined && next >= '1' && next <= '9') {
-        return 'Backreferences (\\1–\\9) are not supported by Rust regex.';
+        return {
+          kind: 'stop',
+          result: 'Backreferences (\\1–\\9) are not supported by Rust regex.',
+        };
       }
       if (!inClass && next === 'k' && pattern[i + 2] === '<') {
-        return 'Backreferences are not supported by Rust regex.';
+        return { kind: 'stop', result: 'Backreferences are not supported by Rust regex.' };
       }
       if ((next === 'p' || next === 'P') && pattern[i + 2] === '{') {
         hasUnicodePropertyEscape = true;
       }
+      normalized += next !== undefined ? `\\${next}` : '\\';
+      return undefined;
+    },
+    onClassChar(ch) {
       normalized += ch;
-      if (next !== undefined) {
-        normalized += next;
-        i += 1;
-      }
-      charClassStart = false;
-      continue;
-    }
-    if (inClass) {
-      normalized += ch;
-      if (ch === ']' && !charClassStart) {
-        if (charClassDepth > 0) {
-          charClassDepth -= 1;
-        } else {
-          inClass = false;
+    },
+    onChar(ch, i) {
+      if (ch === '(' && pattern[i + 1] === '?') {
+        const afterQ = pattern[i + 2];
+        if (afterQ === '=' || afterQ === '!') {
+          return {
+            kind: 'stop',
+            result: 'Lookahead assertions are not supported by Rust regex.',
+          };
         }
-      } else if (ch === '[') {
-        charClassDepth += 1;
-        charClassStart = true;
-        continue;
-      } else if (ch === '^' && charClassStart) {
-        continue;
+        if (afterQ === '<' && (pattern[i + 3] === '=' || pattern[i + 3] === '!')) {
+          return {
+            kind: 'stop',
+            result: 'Lookbehind assertions are not supported by Rust regex.',
+          };
+        }
+        // Translate Rust `(?P<name>...)` named capture groups to JS `(?<name>...)`.
+        if (afterQ === 'P' && pattern[i + 3] === '<') {
+          normalized += '(?<';
+          return { kind: 'jump', nextIndex: i + 4 };
+        }
       }
-      charClassStart = false;
-      continue;
-    }
-    if (ch === '[') {
-      inClass = true;
-      charClassDepth = 0;
-      charClassStart = true;
       normalized += ch;
-      continue;
-    }
-    if (ch === '(' && pattern[i + 1] === '?') {
-      const afterQ = pattern[i + 2];
-      if (afterQ === '=' || afterQ === '!') {
-        return 'Lookahead assertions are not supported by Rust regex.';
-      }
-      if (afterQ === '<' && (pattern[i + 3] === '=' || pattern[i + 3] === '!')) {
-        return 'Lookbehind assertions are not supported by Rust regex.';
-      }
-      // Translate Rust `(?P<name>...)` named capture groups to JS `(?<name>...)`.
-      if (afterQ === 'P' && pattern[i + 3] === '<') {
-        normalized += '(?<';
-        i += 3;
-        continue;
-      }
-    }
-    normalized += ch;
+      return undefined;
+    },
+  });
+
+  if (validationError !== undefined) {
+    return validationError;
   }
 
   try {
@@ -549,96 +581,89 @@ export function inspectRegexPattern(pattern: string): RegexPatternInspection {
     return { valid: false, error: 'Regex pattern exceeds maximum of 1024 bytes.' };
   }
 
-  let inClass = false;
-  let charClassDepth = 0;
-  let charClassStart = false;
   const groupStack: boolean[] = [];
   let activeCaptureDepth = 0;
   let nextCaptureIndex = 1;
   const topLevelCaptureIndices: number[] = [];
 
-  for (let i = 0; i < pattern.length; i += 1) {
-    const ch = pattern[i];
-    if (ch === '\\') {
-      const next = pattern[i + 1];
+  const scanError = scanRustRegexPattern<RegexPatternInspection>(pattern, {
+    onEscape(_i, next, inClass) {
       if (!inClass && next !== undefined && next >= '1' && next <= '9') {
         return {
-          valid: false,
-          error: 'Backreferences (\\1–\\9) are not supported by linear-time regex.',
+          kind: 'stop',
+          result: {
+            valid: false,
+            error: 'Backreferences (\\1–\\9) are not supported by linear-time regex.',
+          },
         };
       }
-      i += 1;
-      charClassStart = false;
-      continue;
-    }
-    if (inClass) {
-      if (ch === ']' && !charClassStart) {
-        if (charClassDepth > 0) {
-          charClassDepth -= 1;
+      return undefined;
+    },
+    onChar(ch, i) {
+      if (ch === '(') {
+        if (pattern[i + 1] === '?') {
+          const afterQ = pattern[i + 2];
+          if (afterQ === '=' || afterQ === '!') {
+            return {
+              kind: 'stop',
+              result: {
+                valid: false,
+                error: 'Lookahead assertions are not supported by linear-time regex.',
+              },
+            };
+          }
+          if (afterQ === '<' && (pattern[i + 3] === '=' || pattern[i + 3] === '!')) {
+            return {
+              kind: 'stop',
+              result: {
+                valid: false,
+                error: 'Lookbehind assertions are not supported by linear-time regex.',
+              },
+            };
+          }
+          if (afterQ === 'P' && pattern[i + 3] === '<') {
+            return {
+              kind: 'stop',
+              result: {
+                valid: false,
+                error:
+                  'Named capture groups (?P<name>...) are not supported; use unnamed (...) groups.',
+              },
+            };
+          }
+          if (afterQ === '<') {
+            return {
+              kind: 'stop',
+              result: {
+                valid: false,
+                error:
+                  'Named capture groups (?<name>...) are not supported; use unnamed (...) groups.',
+              },
+            };
+          }
+          // Non-capturing group `(?:...)`, flag group `(?i:...)`, or inline flag `(?i)`.
+          groupStack.push(false);
         } else {
-          inClass = false;
+          groupStack.push(true);
+          const groupIdx = nextCaptureIndex;
+          nextCaptureIndex += 1;
+          if (activeCaptureDepth === 0) {
+            topLevelCaptureIndices.push(groupIdx);
+          }
+          activeCaptureDepth += 1;
         }
-      } else if (ch === '[') {
-        charClassDepth += 1;
-        charClassStart = true;
-        continue;
-      } else if (ch === '^' && charClassStart) {
-        continue;
+      } else if (ch === ')') {
+        const wasCapturing = groupStack.pop();
+        if (wasCapturing) {
+          activeCaptureDepth = Math.max(0, activeCaptureDepth - 1);
+        }
       }
-      charClassStart = false;
-      continue;
-    }
-    if (ch === '[') {
-      inClass = true;
-      charClassDepth = 0;
-      charClassStart = true;
-      continue;
-    }
-    if (ch === '(') {
-      if (pattern[i + 1] === '?') {
-        const afterQ = pattern[i + 2];
-        if (afterQ === '=' || afterQ === '!') {
-          return {
-            valid: false,
-            error: 'Lookahead assertions are not supported by linear-time regex.',
-          };
-        }
-        if (afterQ === '<' && (pattern[i + 3] === '=' || pattern[i + 3] === '!')) {
-          return {
-            valid: false,
-            error: 'Lookbehind assertions are not supported by linear-time regex.',
-          };
-        }
-        if (afterQ === 'P' && pattern[i + 3] === '<') {
-          return {
-            valid: false,
-            error:
-              'Named capture groups (?P<name>...) are not supported; use unnamed (...) groups.',
-          };
-        }
-        if (afterQ === '<') {
-          return {
-            valid: false,
-            error: 'Named capture groups (?<name>...) are not supported; use unnamed (...) groups.',
-          };
-        }
-        // Non-capturing group `(?:...)`, flag group `(?i:...)`, or inline flag `(?i)`.
-        groupStack.push(false);
-      } else {
-        groupStack.push(true);
-        const groupIdx = nextCaptureIndex;
-        nextCaptureIndex += 1;
-        if (activeCaptureDepth === 0) {
-          topLevelCaptureIndices.push(groupIdx);
-        }
-        activeCaptureDepth += 1;
-      }
-    } else if (ch === ')') {
-      const wasCapturing = groupStack.pop();
-      if (wasCapturing) {
-        activeCaptureDepth = Math.max(0, activeCaptureDepth - 1);
-      }
-    }
+      return undefined;
+    },
+  });
+
+  if (scanError !== undefined) {
+    return scanError;
   }
 
   try {

@@ -32,8 +32,10 @@ test.describe('unbak governance UI: end-to-end smoke flow', () => {
     await page.goto('/');
     await expect(page.getByRole('heading', { name: /sign in to unbak/i })).toBeVisible();
 
-    // 1. Data steward: connections, catalog, classification review.
+    // 1. Data steward: lands on classification queue, then navigates to connections, catalog, and policy editor.
     await signIn(page, 'alex.steward');
+    await expect(page.getByRole('heading', { name: 'Classification Queue' })).toBeVisible();
+    await page.getByRole('link', { name: /connections/i }).click();
     await expect(page.getByRole('heading', { name: 'Connections & Snapshots' })).toBeVisible();
     await expect(page.getByText('ClinicalDW_diff_20261204.bak')).toBeVisible();
 
@@ -52,9 +54,9 @@ test.describe('unbak governance UI: end-to-end smoke flow', () => {
     await expect(page.getByText(/table allow-list \(deny-by-default\)/i)).toBeVisible();
     await signOut(page);
 
-    // 2. Approver: four-eyes approval of a peer-authored version.
+    // 2. Approver: lands directly on Approvals for four-eyes approval of a peer-authored version.
     await signIn(page, 'morgan.approver');
-    await page.getByRole('link', { name: /approvals/i }).click();
+    await expect(page.getByRole('heading', { name: 'Approvals (Four-Eyes)' })).toBeVisible();
     const selfAuthored = page.getByRole('article', {
       name: /approval review for Claims Sandbox Subset version 2/i,
     });
