@@ -5947,4 +5947,271 @@ describe('TransformPresetDrawer', () => {
       'Moved regex rule ([A-Z]{2}[0-9]{4}) to position 1 of 3',
     );
   });
+
+  it('links blocked workspace preset alert to QueryBackedSelect via aria-describedby and merges query error descriptions', async () => {
+    const user = userEvent.setup();
+    const blockedPreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000399',
+      name: 'Keep Raw Values',
+      description: 'Retains values unmodified',
+      action: 'keep',
+      key_name: null,
+      transform_params: null,
+      built_in: false,
+      created_by: 'alex.steward',
+      created_at: '2026-04-01T00:00:00Z',
+      updated_at: '2026-04-01T00:00:00Z',
+    };
+
+    const { unmount } = renderStatefulDrawer({
+      initialPresets: [...SAMPLE_PRESETS, blockedPreset],
+      initialColumnRule: {
+        ...SAMPLE_COLUMN_RULE,
+        action: 'keep',
+        preset_id: blockedPreset.id,
+      },
+    });
+
+    const drawer = screen.getByTestId('transform-preset-drawer');
+    const presetSelect = within(drawer).getByLabelText('Workspace preset');
+    const describedById = presetSelect.getAttribute('aria-describedby');
+    expect(presetSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(describedById).toBeTruthy();
+
+    const alertEl = describedById ? document.getElementById(describedById) : null;
+    expect(alertEl).not.toBeNull();
+    expect(alertEl).toHaveAttribute('role', 'alert');
+    expect(alertEl).toHaveTextContent(/blocked/i);
+
+    await user.click(within(alertEl as HTMLElement).getByRole('button', { name: /use tokenize/i }));
+    expect(presetSelect).not.toHaveAttribute('aria-invalid');
+    expect(presetSelect).not.toHaveAttribute('aria-describedby');
+
+    unmount();
+
+    // Verify QueryBackedSelect still wires its query error banner description when no preset is selected.
+    const queryClient = createQueryClient();
+    const session = issueMockSession('casey.admin');
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={SAMPLE_TABLE_RULE}
+              columnRule={{
+                ...SAMPLE_COLUMN_RULE,
+                preset_id: null,
+              }}
+              presets={SAMPLE_PRESETS}
+              presetsQueryStatus={{
+                isLoading: false,
+                isFetching: false,
+                error: new Error('Preset catalog offline'),
+                onRetry: vi.fn(),
+              }}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={vi.fn()}
+              onClose={vi.fn()}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const erroredSelect = screen.getByLabelText('Workspace preset');
+    const errorBannerId = erroredSelect.getAttribute('aria-describedby');
+    expect(errorBannerId).toBeTruthy();
+    const errorBanner = errorBannerId ? document.getElementById(errorBannerId) : null;
+    expect(errorBanner).not.toBeNull();
+    expect(errorBanner).toHaveTextContent(/could not load transform presets/i);
+  });
+
+  it('sets aria-invalid and aria-describedby on blocked semi-structured leaf action selects', async () => {
+    const user = userEvent.setup();
+    renderStatefulDrawer({
+      initialColumnRule: {
+        column: 'clinical_payload',
+        action: 'json_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          path_rules: [
+            { path: '$.patient.ssn', action: 'keep' },
+            {
+              path: '$.patient.name',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+          ],
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    const blockedCard = screen.getByTestId('path-rule-0');
+    const blockedSelect = within(blockedCard).getByRole('combobox', { name: 'Leaf action' });
+    const warning = within(blockedCard).getByTestId('path-rule-0-blocked-action-warning');
+    expect(warning).toHaveAttribute('role', 'alert');
+    expect(warning.id).toBeTruthy();
+    expect(blockedSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(blockedSelect).toHaveAttribute('aria-describedby', warning.id);
+
+    const allowedCard = screen.getByTestId('path-rule-1');
+    const allowedSelect = within(allowedCard).getByRole('combobox', { name: 'Leaf action' });
+    expect(allowedSelect).not.toHaveAttribute('aria-invalid');
+    expect(allowedSelect).not.toHaveAttribute('aria-describedby');
+    expect(
+      within(allowedCard).queryByTestId('path-rule-1-blocked-action-warning'),
+    ).not.toBeInTheDocument();
+
+    await user.selectOptions(blockedSelect, 'tokenize');
+    expect(blockedSelect).not.toHaveAttribute('aria-invalid');
+    expect(blockedSelect).not.toHaveAttribute('aria-describedby');
+    expect(
+      within(blockedCard).queryByTestId('path-rule-0-blocked-action-warning'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('wires conditional aria-controls on the Live payload preview toggle without dangling references', async () => {
+    const user = userEvent.setup();
+    const { unmount } = renderStatefulDrawer({
+      canPreview: true,
+      initialColumnRule: {
+        column: 'clinical_payload',
+        action: 'json_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          path_rules: [
+            {
+              path: '$.patient.ssn',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+          ],
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    const toggle = screen.getByRole('button', { name: /live payload preview/i });
+    const panel = await screen.findByTestId('semi-structured-payload-preview');
+    expect(panel.id).toBeTruthy();
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(toggle).toHaveAttribute('aria-controls', panel.id);
+
+    await user.click(toggle);
+    expect(toggle).toHaveAttribute('aria-expanded', 'false');
+    expect(toggle).not.toHaveAttribute('aria-controls');
+    expect(screen.queryByTestId('semi-structured-payload-preview')).not.toBeInTheDocument();
+
+    await user.click(toggle);
+    const reopenedPanel = screen.getByTestId('semi-structured-payload-preview');
+    expect(toggle).toHaveAttribute('aria-expanded', 'true');
+    expect(toggle).toHaveAttribute('aria-controls', reopenedPanel.id);
+
+    unmount();
+
+    // When preview fails, the payload panel is not mounted, so aria-controls must be omitted.
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, () =>
+        HttpResponse.json(
+          { error: { code: 'internal', message: 'preview engine unavailable' } },
+          { status: 500 },
+        ),
+      ),
+    );
+    renderStatefulDrawer({
+      canPreview: true,
+      initialColumnRule: {
+        column: 'clinical_payload',
+        action: 'json_mask',
+        classification: 'phi.direct',
+        transform_params: {
+          path_rules: [
+            {
+              path: '$.patient.ssn',
+              action: 'redact',
+              transform_params: { mask_char: '*', keep_last: 4 },
+            },
+          ],
+          on_parse_error: 'null',
+        },
+      },
+    });
+
+    await screen.findByText(/preview engine unavailable/i);
+    const erroredToggle = screen.getByRole('button', { name: /live payload preview/i });
+    expect(erroredToggle).toHaveAttribute('aria-expanded', 'true');
+    expect(erroredToggle).not.toHaveAttribute('aria-controls');
+  });
+
+  it('exposes disclosure attributes on Save as preset and Edit triggers and moves focus to Preset name on open and mode switch', async () => {
+    const user = userEvent.setup();
+    const customPreset: TransformPresetRecord = {
+      id: '00000000-0000-0000-0000-000000000355',
+      name: 'Clinical MRN Tokenize',
+      description: 'Deterministic patient MRN tokenization',
+      action: 'tokenize',
+      key_name: 'patient-token-key',
+      transform_params: null,
+      built_in: false,
+      created_by: 'alex.steward',
+      created_at: '2026-04-01T00:00:00Z',
+      updated_at: '2026-04-01T00:00:00Z',
+    };
+
+    renderStatefulDrawer({
+      initialPresets: [...SAMPLE_PRESETS, customPreset],
+      initialColumnRule: {
+        ...SAMPLE_COLUMN_RULE,
+        preset_id: customPreset.id,
+      },
+    });
+
+    const drawer = screen.getByTestId('transform-preset-drawer');
+    const saveTrigger = within(drawer).getByRole('button', { name: /save as preset/i });
+    const editTrigger = within(drawer).getByRole('button', {
+      name: `Edit preset ${customPreset.name}`,
+    });
+
+    // Collapsed state: both triggers advertise aria-expanded="false" and omit aria-controls.
+    expect(saveTrigger).toHaveAttribute('aria-expanded', 'false');
+    expect(saveTrigger).not.toHaveAttribute('aria-controls');
+    expect(editTrigger).toHaveAttribute('aria-expanded', 'false');
+    expect(editTrigger).not.toHaveAttribute('aria-controls');
+
+    // Open create form -> aria-expanded/aria-controls update and focus moves to Preset name.
+    await user.click(saveTrigger);
+    const saveForm = within(drawer).getByTestId('preset-save-form');
+    expect(saveForm.id).toBeTruthy();
+    expect(saveTrigger).toHaveAttribute('aria-expanded', 'true');
+    expect(saveTrigger).toHaveAttribute('aria-controls', saveForm.id);
+    expect(editTrigger).toHaveAttribute('aria-expanded', 'false');
+    expect(editTrigger).not.toHaveAttribute('aria-controls');
+    const presetNameInput = within(saveForm).getByLabelText('Preset name');
+    expect(presetNameInput).toHaveFocus();
+    expect(presetNameInput).toHaveValue('');
+
+    // Switch directly to edit mode without closing -> disclosure attributes swap and focus moves to Preset name.
+    await user.click(editTrigger);
+    expect(editTrigger).toHaveAttribute('aria-expanded', 'true');
+    expect(editTrigger).toHaveAttribute('aria-controls', saveForm.id);
+    expect(saveTrigger).toHaveAttribute('aria-expanded', 'false');
+    expect(saveTrigger).not.toHaveAttribute('aria-controls');
+    expect(within(saveForm).getByLabelText('Preset name')).toHaveFocus();
+    expect(within(saveForm).getByLabelText('Preset name')).toHaveValue(customPreset.name);
+
+    // Close via Cancel -> form unmounts, triggers reset, and focus returns to Edit trigger.
+    await user.click(within(saveForm).getByRole('button', { name: 'Cancel' }));
+    expect(within(drawer).queryByTestId('preset-save-form')).not.toBeInTheDocument();
+    expect(saveTrigger).toHaveAttribute('aria-expanded', 'false');
+    expect(saveTrigger).not.toHaveAttribute('aria-controls');
+    expect(editTrigger).toHaveAttribute('aria-expanded', 'false');
+    expect(editTrigger).not.toHaveAttribute('aria-controls');
+    expect(editTrigger).toHaveFocus();
+  });
 });
