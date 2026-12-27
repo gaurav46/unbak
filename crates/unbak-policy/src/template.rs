@@ -14,6 +14,7 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::ops::ControlFlow;
 
 /// Maximum permitted UTF-8 byte length of a template string (`4 KiB`).
 pub const MAX_TEMPLATE_BYTES: usize = 4096;
@@ -373,13 +374,17 @@ fn push_segment(
     Ok(())
 }
 
-/// Find the matching `}}` closing delimiter starting at `start`, ignoring `}}` inside
-/// single- or double-quoted filter arguments.
-fn find_placeholder_close(
-    input: &str,
+/// Scan `bytes` starting at `start`, tracking single- and double-quoted regions
+/// (skipping `\` escape pairs inside quotes) and invoking `visit` with each unquoted
+/// byte index.
+///
+/// Returns `ControlFlow::Break(value)` when `visit` exits early, or
+/// `ControlFlow::Continue(has_unclosed_quote)` upon reaching the end of `bytes`.
+fn scan_unquoted_bytes<B>(
+    bytes: &[u8],
     start: usize,
-) -> std::result::Result<usize, TemplateParseError> {
-    let bytes = input.as_bytes();
+    mut visit: impl FnMut(usize) -> ControlFlow<B>,
+) -> ControlFlow<B, bool> {
     let len = bytes.len();
     let mut i = start;
     let mut quote: Option<u8> = None;
@@ -402,16 +407,36 @@ fn find_placeholder_close(
             i += 1;
             continue;
         }
-        if i + 1 < len && b == b'{' && bytes[i + 1] == b'%' {
-            return Err(TemplateParseError::ControlTagForbidden);
-        }
-        if i + 1 < len && b == b'}' && bytes[i + 1] == b'}' {
-            return Ok(i);
+        if let ControlFlow::Break(value) = visit(i) {
+            return ControlFlow::Break(value);
         }
         i += 1;
     }
 
-    Err(TemplateParseError::UnclosedPlaceholder)
+    ControlFlow::Continue(quote.is_some())
+}
+
+/// Find the matching `}}` closing delimiter starting at `start`, ignoring `}}` inside
+/// single- or double-quoted filter arguments.
+fn find_placeholder_close(
+    input: &str,
+    start: usize,
+) -> std::result::Result<usize, TemplateParseError> {
+    let bytes = input.as_bytes();
+    let len = bytes.len();
+    match scan_unquoted_bytes(bytes, start, |i| {
+        let b = bytes[i];
+        if i + 1 < len && b == b'{' && bytes[i + 1] == b'%' {
+            return ControlFlow::Break(Err(TemplateParseError::ControlTagForbidden));
+        }
+        if i + 1 < len && b == b'}' && bytes[i + 1] == b'}' {
+            return ControlFlow::Break(Ok(i));
+        }
+        ControlFlow::Continue(())
+    }) {
+        ControlFlow::Break(result) => result,
+        ControlFlow::Continue(_) => Err(TemplateParseError::UnclosedPlaceholder),
+    }
 }
 
 fn parse_placeholder(expr: &str) -> std::result::Result<TemplatePlaceholder, TemplateParseError> {
@@ -463,45 +488,25 @@ fn split_unquoted(
     delimiter: u8,
 ) -> std::result::Result<Vec<&str>, TemplateParseError> {
     let bytes = input.as_bytes();
-    let len = bytes.len();
     let mut parts = Vec::new();
     let mut start = 0;
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
 
-    while i < len {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < len {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'\'' || b == b'"' {
-            quote = Some(b);
-            i += 1;
-            continue;
-        }
-        if b == delimiter {
+    let scan_result = scan_unquoted_bytes(bytes, 0, |i| {
+        if bytes[i] == delimiter {
             parts.push(&input[start..i]);
             start = i + 1;
         }
-        i += 1;
-    }
+        ControlFlow::<()>::Continue(())
+    });
 
-    if quote.is_some() {
+    if matches!(scan_result, ControlFlow::Continue(true)) {
         return Err(TemplateParseError::InvalidFilterArgs {
             filter: String::from("expression"),
             reason: String::from("unterminated quoted string literal"),
         });
     }
 
-    parts.push(&input[start..len]);
+    parts.push(&input[start..bytes.len()]);
     Ok(parts)
 }
 
@@ -677,32 +682,14 @@ fn parse_truncate_filter(
 
 fn find_unquoted_byte(input: &str, target: u8) -> Option<usize> {
     let bytes = input.as_bytes();
-    let mut i = 0;
-    let mut quote: Option<u8> = None;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if let Some(q) = quote {
-            if b == b'\\' && i + 1 < bytes.len() {
-                i += 2;
-                continue;
-            }
-            if b == q {
-                quote = None;
-            }
-            i += 1;
-            continue;
+    scan_unquoted_bytes(bytes, 0, |i| {
+        if bytes[i] == target {
+            ControlFlow::Break(i)
+        } else {
+            ControlFlow::Continue(())
         }
-        if b == b'\'' || b == b'"' {
-            quote = Some(b);
-            i += 1;
-            continue;
-        }
-        if b == target {
-            return Some(i);
-        }
-        i += 1;
-    }
-    None
+    })
+    .break_value()
 }
 
 fn parse_filter_args(
@@ -927,5 +914,105 @@ mod tests {
             CompiledTemplate::parse(&expr),
             Err(TemplateParseError::FilterChainTooDeep { .. })
         ));
+    }
+
+    #[test]
+    fn handles_escaped_quotes_and_escaped_backslashes_in_filter_args() {
+        let tpl =
+            CompiledTemplate::parse(r#"{{ col | replace: 'a\'b', "c\"d" | append: 'tail\\' }}"#)
+                .expect("escaped quotes and backslashes should parse");
+        assert_eq!(
+            tpl.segments,
+            vec![TemplateSegment::Placeholder(TemplatePlaceholder {
+                column: "col".to_owned(),
+                filters: vec![
+                    TemplateFilter::Replace {
+                        target: "a'b".to_owned(),
+                        replacement: "c\"d".to_owned(),
+                    },
+                    TemplateFilter::Append {
+                        suffix: r"tail\".to_owned(),
+                    },
+                ],
+            })]
+        );
+    }
+
+    #[test]
+    fn ignores_quoted_delimiters_and_rejects_unquoted_control_tag_in_placeholder() {
+        let tpl = CompiledTemplate::parse("{{ col | replace: '}}', '{%' }}")
+            .expect("quoted delimiters should parse");
+        assert_eq!(
+            tpl.segments,
+            vec![TemplateSegment::Placeholder(TemplatePlaceholder {
+                column: "col".to_owned(),
+                filters: vec![TemplateFilter::Replace {
+                    target: "}}".to_owned(),
+                    replacement: "{%".to_owned(),
+                }],
+            })]
+        );
+
+        assert_eq!(
+            CompiledTemplate::parse("{{ col {% if true %} }}"),
+            Err(TemplateParseError::ControlTagForbidden)
+        );
+    }
+
+    #[test]
+    fn handles_quoted_colons_and_commas() {
+        let tpl = CompiledTemplate::parse("{{ col | replace: 'a:b,c', \"d,e:f\" }}")
+            .expect("quoted colons and commas should parse");
+        assert_eq!(
+            tpl.segments,
+            vec![TemplateSegment::Placeholder(TemplatePlaceholder {
+                column: "col".to_owned(),
+                filters: vec![TemplateFilter::Replace {
+                    target: "a:b,c".to_owned(),
+                    replacement: "d,e:f".to_owned(),
+                }],
+            })]
+        );
+
+        assert_eq!(find_unquoted_byte("'a:b':c", b':'), Some(5));
+        assert_eq!(find_unquoted_byte(r#""a\":b":c"#, b':'), Some(7));
+        assert_eq!(find_unquoted_byte("'a:b'", b':'), None);
+    }
+
+    #[test]
+    fn handles_unterminated_quotes_and_trailing_backslash() {
+        assert_eq!(
+            CompiledTemplate::parse("{{ col | append: 'unterminated }}"),
+            Err(TemplateParseError::UnclosedPlaceholder)
+        );
+        assert_eq!(
+            CompiledTemplate::parse(r"{{ col | append: 'trailing\"),
+            Err(TemplateParseError::UnclosedPlaceholder)
+        );
+
+        assert_eq!(
+            split_unquoted("col | append: 'unterminated", b'|'),
+            Err(TemplateParseError::InvalidFilterArgs {
+                filter: String::from("expression"),
+                reason: String::from("unterminated quoted string literal"),
+            })
+        );
+        assert_eq!(
+            split_unquoted(r"'trailing\", b','),
+            Err(TemplateParseError::InvalidFilterArgs {
+                filter: String::from("expression"),
+                reason: String::from("unterminated quoted string literal"),
+            })
+        );
+
+        assert_eq!(
+            parse_filter_args("append", "'unterminated"),
+            Err(TemplateParseError::InvalidFilterArgs {
+                filter: String::from("append"),
+                reason: String::from("unterminated quoted string argument"),
+            })
+        );
+
+        assert_eq!(find_unquoted_byte(r"'a:\", b':'), None);
     }
 }
