@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, within } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { describe, expect, it, vi } from 'vitest';
@@ -105,6 +105,8 @@ function renderDialog(props: {
   policy: Policy;
   candidate: PolicyVersion;
   open?: boolean;
+  submitting?: boolean;
+  submitError?: string | null;
   hasApprover?: boolean;
   canManageUsers?: boolean;
   onOpenUsers?: () => void;
@@ -131,8 +133,8 @@ function renderDialog(props: {
           open={props.open ?? true}
           policy={props.policy}
           candidate={props.candidate}
-          submitting={false}
-          submitError={null}
+          submitting={props.submitting ?? false}
+          submitError={props.submitError ?? null}
           hasApprover={props.hasApprover}
           canManageUsers={props.canManageUsers}
           onOpenUsers={props.onOpenUsers}
@@ -341,9 +343,21 @@ describe('PreSubmitDiffDialog', () => {
 
     const submitButton = within(dialog).getByRole('button', { name: /confirm & submit v4/i });
     expect(submitButton).toBeDisabled();
-    expect(within(dialog).getByTestId('pre-submit-footer-status')).toHaveTextContent(
-      /retry loading the baseline diff before submitting\./i,
+    expect(submitButton).toHaveAttribute(
+      'title',
+      'Retry loading the baseline diff before submitting.',
     );
+    const errorReasonId = submitButton.getAttribute('aria-describedby');
+    expect(errorReasonId).toBeTruthy();
+    expect(document.getElementById(errorReasonId!)).toHaveTextContent(
+      'Retry loading the baseline diff before submitting.',
+    );
+
+    const footerStatus = within(dialog).getByTestId('pre-submit-footer-status');
+    expect(footerStatus).toHaveAttribute('role', 'status');
+    expect(footerStatus).toHaveAttribute('aria-live', 'polite');
+    expect(footerStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(footerStatus).toHaveTextContent(/retry loading the baseline diff before submitting\./i);
 
     const retryButton = within(alert).getByRole('button', { name: /retry/i });
     retryButton.focus();
@@ -358,7 +372,17 @@ describe('PreSubmitDiffDialog', () => {
     expect(dialog.contains(document.activeElement)).toBe(true);
     expect(within(dialog).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
     expect(submitButton).toBeDisabled();
-    expect(within(dialog).getByTestId('pre-submit-footer-status')).toHaveTextContent(
+    expect(submitButton).toHaveAttribute(
+      'title',
+      'Wait for the baseline diff to finish loading before submitting.',
+    );
+    const retryLoadingReasonId = submitButton.getAttribute('aria-describedby');
+    expect(retryLoadingReasonId).toBeTruthy();
+    expect(document.getElementById(retryLoadingReasonId!)).toHaveTextContent(
+      'Wait for the baseline diff to finish loading before submitting.',
+    );
+    expect(within(dialog).getByTestId('pre-submit-footer-status')).toBe(footerStatus);
+    expect(footerStatus).toHaveTextContent(
       /wait for the baseline diff to finish loading before submitting\./i,
     );
 
@@ -368,9 +392,10 @@ describe('PreSubmitDiffDialog', () => {
     expect(within(table).getByText('column dob')).toBeInTheDocument();
     expect(attempts).toBe(2);
     expect(submitButton).toBeEnabled();
-    expect(within(dialog).getByTestId('pre-submit-footer-status')).toHaveTextContent(
-      /baseline v2 diff verified/i,
-    );
+    expect(submitButton).not.toHaveAttribute('aria-describedby');
+    expect(submitButton).not.toHaveAttribute('title');
+    expect(within(dialog).getByTestId('pre-submit-footer-status')).toBe(footerStatus);
+    expect(footerStatus).toHaveTextContent(/baseline v2 diff verified/i);
     expect(document.activeElement).not.toBe(document.body);
     expect(dialog.contains(document.activeElement)).toBe(true);
   });
@@ -403,7 +428,21 @@ describe('PreSubmitDiffDialog', () => {
     });
     const submitButton = within(dialog).getByRole('button', { name: /confirm & submit v4/i });
     expect(submitButton).toBeDisabled();
-    expect(within(dialog).getByTestId('pre-submit-footer-status')).toHaveTextContent(
+    expect(submitButton).toHaveAttribute(
+      'title',
+      'Wait for the baseline diff to finish loading before submitting.',
+    );
+    const loadingReasonId = submitButton.getAttribute('aria-describedby');
+    expect(loadingReasonId).toBeTruthy();
+    expect(document.getElementById(loadingReasonId!)).toHaveTextContent(
+      'Wait for the baseline diff to finish loading before submitting.',
+    );
+
+    const footerStatus = within(dialog).getByTestId('pre-submit-footer-status');
+    expect(footerStatus).toHaveAttribute('role', 'status');
+    expect(footerStatus).toHaveAttribute('aria-live', 'polite');
+    expect(footerStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(footerStatus).toHaveTextContent(
       /wait for the baseline diff to finish loading before submitting\./i,
     );
     expect(onConfirmSubmit).not.toHaveBeenCalled();
@@ -412,9 +451,10 @@ describe('PreSubmitDiffDialog', () => {
 
     await within(dialog).findByTestId('pre-submit-diff-table');
     expect(submitButton).toBeEnabled();
-    expect(within(dialog).getByTestId('pre-submit-footer-status')).toHaveTextContent(
-      /baseline v2 diff verified/i,
-    );
+    expect(submitButton).not.toHaveAttribute('aria-describedby');
+    expect(submitButton).not.toHaveAttribute('title');
+    expect(within(dialog).getByTestId('pre-submit-footer-status')).toBe(footerStatus);
+    expect(footerStatus).toHaveTextContent(/baseline v2 diff verified/i);
   });
 
   it('keeps cached diff visible while disabling submission during a background baseline refetch', async () => {
@@ -461,12 +501,11 @@ describe('PreSubmitDiffDialog', () => {
       queryKey: ['policies', POLICY_ID, 'versions', 2],
     });
 
-    await within(dialog).findByText(
-      /wait for the baseline diff to finish loading before submitting\./i,
-    );
-    expect(within(dialog).getByTestId('pre-submit-footer-status')).toHaveTextContent(
-      /wait for the baseline diff to finish loading before submitting\./i,
-    );
+    await waitFor(() => {
+      expect(within(dialog).getByTestId('pre-submit-footer-status')).toHaveTextContent(
+        /wait for the baseline diff to finish loading before submitting\./i,
+      );
+    });
     expect(submitButton).toBeDisabled();
     expect(within(dialog).getByText('3 changes')).toBeInTheDocument();
     expect(within(dialog).getByTestId('pre-submit-diff-table')).toBeInTheDocument();
@@ -756,5 +795,66 @@ describe('PreSubmitDiffDialog', () => {
     await user.keyboard(' ');
     expect(onConfirmSubmit).toHaveBeenCalledTimes(1);
     expect(pendingBtn).toHaveFocus();
+  });
+
+  it('mounts a persistent assertive error container and renders submitError via FormErrorSummary with an icon and no nested alert role', async () => {
+    const policy = makePolicy({ latest_version: 1, latest_approved_version: null });
+    const candidate = makeVersion(1, CANDIDATE_DEFINITION);
+    const onClose = vi.fn();
+    const onConfirmSubmit = vi.fn();
+    const queryClient = new QueryClient({
+      defaultOptions: {
+        queries: { retry: false, staleTime: 0 },
+        mutations: { retry: false },
+      },
+    });
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <PreSubmitDiffDialog
+          open
+          policy={policy}
+          candidate={candidate}
+          submitting={false}
+          submitError={null}
+          onClose={onClose}
+          onConfirmSubmit={onConfirmSubmit}
+        />
+      </QueryClientProvider>,
+    );
+
+    const dialog = await screen.findByRole('dialog', {
+      name: /review changes before submitting v1/i,
+    });
+    const errorRegion = within(dialog).getByTestId('pre-submit-error-region');
+    expect(errorRegion).toHaveAttribute('aria-live', 'assertive');
+    expect(errorRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(errorRegion).not.toHaveAttribute('role', 'alert');
+    expect(errorRegion).toBeEmptyDOMElement();
+    expect(errorRegion).toHaveClass('sr-only');
+
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <PreSubmitDiffDialog
+          open
+          policy={policy}
+          candidate={candidate}
+          submitting={false}
+          submitError="Version v1 cannot be submitted because a conflicting approval is already open."
+          onClose={onClose}
+          onConfirmSubmit={onConfirmSubmit}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(within(dialog).getByTestId('pre-submit-error-region')).toBe(errorRegion);
+    expect(errorRegion).not.toHaveClass('sr-only');
+    expect(errorRegion).toHaveTextContent(
+      'Version v1 cannot be submitted because a conflicting approval is already open.',
+    );
+    expect(within(errorRegion).queryByRole('alert')).not.toBeInTheDocument();
+    const icon = errorRegion.querySelector('svg');
+    expect(icon).not.toBeNull();
+    expect(icon).toHaveAttribute('aria-hidden', 'true');
   });
 });
