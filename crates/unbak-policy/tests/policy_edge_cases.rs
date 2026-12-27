@@ -1550,3 +1550,117 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
         "expected InvalidRule for key_ref with consistent=false, got {err:?}"
     );
 }
+
+#[test]
+fn generalize_temporal_granularities_compile_and_reject_date32_subday() {
+    let tbl = rich_table_meta();
+    let cls = rich_classifications();
+    let make_policy = |cols: Vec<ColumnPolicy>| PolicySpec {
+        subsetting: None,
+        id: "temporal-gen-pol".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: TableId::new("dbo", "clinical"),
+            columns: cols,
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    // Serde wire-format roundtrip for all six temporal granularities.
+    let wire_cases = [
+        (GeneralizeMode::YearOnly, "\"year_only\""),
+        (GeneralizeMode::MonthOnly, "\"month_only\""),
+        (GeneralizeMode::DayOnly, "\"day_only\""),
+        (GeneralizeMode::HourOnly, "\"hour_only\""),
+        (GeneralizeMode::MinuteOnly, "\"minute_only\""),
+        (GeneralizeMode::SecondOnly, "\"second_only\""),
+    ];
+    for (mode, expected_json) in wire_cases {
+        let json = serde_json::to_string(&mode).expect("serialize GeneralizeMode");
+        assert_eq!(json, expected_json);
+        let parsed: GeneralizeMode =
+            serde_json::from_str(&json).expect("deserialize GeneralizeMode");
+        assert_eq!(parsed, mode);
+    }
+
+    // Date-level granularities succeed on Date32, TimestampMicrosecond, and TimestampNanosecond.
+    for mode in [
+        GeneralizeMode::YearOnly,
+        GeneralizeMode::MonthOnly,
+        GeneralizeMode::DayOnly,
+    ] {
+        for col_name in ["dob", "ts_us", "ts_ns"] {
+            let p = make_policy(vec![ColumnPolicy::new(
+                col_name,
+                ColumnRule::Generalize { mode },
+            )]);
+            PolicyCompiler::compile(&p, &tbl, &cls)
+                .unwrap_or_else(|e| panic!("expected {mode:?} on {col_name} to compile: {e}"));
+        }
+    }
+
+    // Sub-day granularities succeed on TimestampMicrosecond and TimestampNanosecond.
+    for mode in [
+        GeneralizeMode::HourOnly,
+        GeneralizeMode::MinuteOnly,
+        GeneralizeMode::SecondOnly,
+    ] {
+        for col_name in ["ts_us", "ts_ns"] {
+            let p = make_policy(vec![ColumnPolicy::new(
+                col_name,
+                ColumnRule::Generalize { mode },
+            )]);
+            PolicyCompiler::compile(&p, &tbl, &cls)
+                .unwrap_or_else(|e| panic!("expected {mode:?} on {col_name} to compile: {e}"));
+        }
+    }
+
+    // Sub-day granularities must be rejected on Date32 with a clear InvalidRule error.
+    for mode in [
+        GeneralizeMode::HourOnly,
+        GeneralizeMode::MinuteOnly,
+        GeneralizeMode::SecondOnly,
+    ] {
+        let p = make_policy(vec![ColumnPolicy::new(
+            "dob",
+            ColumnRule::Generalize { mode },
+        )]);
+        let err = PolicyCompiler::compile(&p, &tbl, &cls).unwrap_err();
+        match err {
+            PolicyError::InvalidRule { column, reason, .. } => {
+                assert_eq!(column, "dob");
+                assert!(
+                    reason.contains("TimestampMicrosecond or TimestampNanosecond"),
+                    "unexpected reason for {mode:?} on Date32: {reason}"
+                );
+            }
+            other => panic!("expected InvalidRule for {mode:?} on Date32, got {other:?}"),
+        }
+    }
+
+    // Non-temporal columns must reject all temporal granularities.
+    for mode in [
+        GeneralizeMode::MonthOnly,
+        GeneralizeMode::DayOnly,
+        GeneralizeMode::HourOnly,
+        GeneralizeMode::MinuteOnly,
+        GeneralizeMode::SecondOnly,
+    ] {
+        let p = make_policy(vec![ColumnPolicy::new(
+            "name",
+            ColumnRule::Generalize { mode },
+        )]);
+        assert!(
+            matches!(
+                PolicyCompiler::compile(&p, &tbl, &cls),
+                Err(PolicyError::InvalidRule { .. })
+            ),
+            "expected InvalidRule for {mode:?} on Utf8"
+        );
+    }
+}

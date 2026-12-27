@@ -301,6 +301,16 @@ pub enum GeneralizeMode {
     Zip3SafeHarbor,
     /// Truncate date/timestamp values to January 1st of the same year (`YYYY-01-01`).
     YearOnly,
+    /// Truncate date/timestamp values to the first day of the same month (`YYYY-MM-01`).
+    MonthOnly,
+    /// Truncate date/timestamp values to midnight of the same day (`YYYY-MM-DD`).
+    DayOnly,
+    /// Truncate timestamp values to the start of the same hour (`YYYY-MM-DD HH:00:00`).
+    HourOnly,
+    /// Truncate timestamp values to the start of the same minute (`YYYY-MM-DD HH:MM:00`).
+    MinuteOnly,
+    /// Truncate timestamp values to the start of the same second (`YYYY-MM-DD HH:MM:SS`).
+    SecondOnly,
     /// Floor-bucket integer or floating-point values to multiples of the positive bucket width.
     Bucket(i64),
 }

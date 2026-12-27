@@ -1495,3 +1495,261 @@ async fn linked_fake_columns_emit_coherent_identities_and_separate_groups() {
         "distinct link groups must emit distinct identities"
     );
 }
+
+#[tokio::test]
+async fn generalize_temporal_granularities_arrow_and_semi_structured() {
+    const US_PER_SEC: i64 = 1_000_000;
+    const US_PER_MIN: i64 = 60 * US_PER_SEC;
+    const US_PER_HOUR: i64 = 60 * US_PER_MIN;
+
+    const NS_PER_SEC: i64 = 1_000_000_000;
+    const NS_PER_MIN: i64 = 60 * NS_PER_SEC;
+    const NS_PER_HOUR: i64 = 60 * NS_PER_MIN;
+
+    // 1. Date32: leap year (2024-02-29), pre-1970 leap year (1968-02-29), and NULL.
+    let d32 = Date32Array::from(vec![
+        Some(days_from_civil(2024, 2, 29)),
+        Some(days_from_civil(1968, 2, 29)),
+        None,
+    ]);
+    for (mode, expected) in [
+        (
+            GeneralizeMode::YearOnly,
+            [days_from_civil(2024, 1, 1), days_from_civil(1968, 1, 1)],
+        ),
+        (
+            GeneralizeMode::MonthOnly,
+            [days_from_civil(2024, 2, 1), days_from_civil(1968, 2, 1)],
+        ),
+        (
+            GeneralizeMode::DayOnly,
+            [days_from_civil(2024, 2, 29), days_from_civil(1968, 2, 29)],
+        ),
+    ] {
+        let out = generalize_array("dob", &d32, mode).expect("date32 generalize");
+        let arr = out.as_any().downcast_ref::<Date32Array>().unwrap();
+        assert_eq!(arr.value(0), expected[0], "mode={mode:?} row 0");
+        assert_eq!(arr.value(1), expected[1], "mode={mode:?} row 1");
+        assert!(arr.is_null(2), "mode={mode:?} null preserved");
+    }
+
+    // Sub-day modes must be rejected on Date32.
+    for (mode, expected_op) in [
+        (GeneralizeMode::HourOnly, "generalize_hour_only"),
+        (GeneralizeMode::MinuteOnly, "generalize_minute_only"),
+        (GeneralizeMode::SecondOnly, "generalize_second_only"),
+    ] {
+        assert!(
+            matches!(
+                generalize_array("dob", &d32, mode),
+                Err(DeidError::UnsupportedType { operation, .. }) if operation == expected_op
+            ),
+            "expected UnsupportedType({expected_op}) for Date32"
+        );
+    }
+
+    // 2. TimestampMicrosecond: leap day 2024-02-29 14:37:22.456789, pre-1970 1969-12-31 23:59:59.500000 (-500_000 us), and NULL.
+    let leap_us = i64::from(days_from_civil(2024, 2, 29)) * MICROS_PER_DAY
+        + 14 * US_PER_HOUR
+        + 37 * US_PER_MIN
+        + 22 * US_PER_SEC
+        + 456_789;
+    let pre_epoch_us: i64 = -500_000; // 1969-12-31 23:59:59.500000
+    let tus = TimestampMicrosecondArray::from(vec![Some(leap_us), Some(pre_epoch_us), None]);
+
+    let us_cases = [
+        (
+            GeneralizeMode::YearOnly,
+            i64::from(days_from_civil(2024, 1, 1)) * MICROS_PER_DAY,
+            i64::from(days_from_civil(1969, 1, 1)) * MICROS_PER_DAY,
+        ),
+        (
+            GeneralizeMode::MonthOnly,
+            i64::from(days_from_civil(2024, 2, 1)) * MICROS_PER_DAY,
+            i64::from(days_from_civil(1969, 12, 1)) * MICROS_PER_DAY,
+        ),
+        (
+            GeneralizeMode::DayOnly,
+            i64::from(days_from_civil(2024, 2, 29)) * MICROS_PER_DAY,
+            -MICROS_PER_DAY, // 1969-12-31 00:00:00.000000
+        ),
+        (
+            GeneralizeMode::HourOnly,
+            i64::from(days_from_civil(2024, 2, 29)) * MICROS_PER_DAY + 14 * US_PER_HOUR,
+            -US_PER_HOUR, // 1969-12-31 23:00:00.000000
+        ),
+        (
+            GeneralizeMode::MinuteOnly,
+            i64::from(days_from_civil(2024, 2, 29)) * MICROS_PER_DAY
+                + 14 * US_PER_HOUR
+                + 37 * US_PER_MIN,
+            -US_PER_MIN, // 1969-12-31 23:59:00.000000
+        ),
+        (
+            GeneralizeMode::SecondOnly,
+            i64::from(days_from_civil(2024, 2, 29)) * MICROS_PER_DAY
+                + 14 * US_PER_HOUR
+                + 37 * US_PER_MIN
+                + 22 * US_PER_SEC,
+            -US_PER_SEC, // 1969-12-31 23:59:59.000000
+        ),
+    ];
+    for (mode, exp_leap, exp_pre) in us_cases {
+        let out = generalize_array("ts_us", &tus, mode).expect("ts_us generalize");
+        let arr = out
+            .as_any()
+            .downcast_ref::<TimestampMicrosecondArray>()
+            .unwrap();
+        assert_eq!(arr.value(0), exp_leap, "ts_us mode={mode:?} leap");
+        assert_eq!(arr.value(1), exp_pre, "ts_us mode={mode:?} pre-1970");
+        assert!(arr.is_null(2), "ts_us mode={mode:?} null preserved");
+    }
+
+    // 3. TimestampNanosecond: 2024-02-29 14:37:22.456789123, pre-1970 1969-12-31 23:59:59.500000000 (-500_000_000 ns), and NULL.
+    let leap_ns = i64::from(days_from_civil(2024, 2, 29)) * NANOS_PER_DAY
+        + 14 * NS_PER_HOUR
+        + 37 * NS_PER_MIN
+        + 22 * NS_PER_SEC
+        + 456_789_123;
+    let pre_epoch_ns: i64 = -500_000_000;
+    let tns = TimestampNanosecondArray::from(vec![Some(leap_ns), Some(pre_epoch_ns), None]);
+
+    let ns_cases = [
+        (
+            GeneralizeMode::YearOnly,
+            i64::from(days_from_civil(2024, 1, 1)) * NANOS_PER_DAY,
+            i64::from(days_from_civil(1969, 1, 1)) * NANOS_PER_DAY,
+        ),
+        (
+            GeneralizeMode::MonthOnly,
+            i64::from(days_from_civil(2024, 2, 1)) * NANOS_PER_DAY,
+            i64::from(days_from_civil(1969, 12, 1)) * NANOS_PER_DAY,
+        ),
+        (
+            GeneralizeMode::DayOnly,
+            i64::from(days_from_civil(2024, 2, 29)) * NANOS_PER_DAY,
+            -NANOS_PER_DAY,
+        ),
+        (
+            GeneralizeMode::HourOnly,
+            i64::from(days_from_civil(2024, 2, 29)) * NANOS_PER_DAY + 14 * NS_PER_HOUR,
+            -NS_PER_HOUR,
+        ),
+        (
+            GeneralizeMode::MinuteOnly,
+            i64::from(days_from_civil(2024, 2, 29)) * NANOS_PER_DAY
+                + 14 * NS_PER_HOUR
+                + 37 * NS_PER_MIN,
+            -NS_PER_MIN,
+        ),
+        (
+            GeneralizeMode::SecondOnly,
+            i64::from(days_from_civil(2024, 2, 29)) * NANOS_PER_DAY
+                + 14 * NS_PER_HOUR
+                + 37 * NS_PER_MIN
+                + 22 * NS_PER_SEC,
+            -NS_PER_SEC,
+        ),
+    ];
+    for (mode, exp_leap, exp_pre) in ns_cases {
+        let out = generalize_array("ts_ns", &tns, mode).expect("ts_ns generalize");
+        let arr = out
+            .as_any()
+            .downcast_ref::<TimestampNanosecondArray>()
+            .unwrap();
+        assert_eq!(arr.value(0), exp_leap, "ts_ns mode={mode:?} leap");
+        assert_eq!(arr.value(1), exp_pre, "ts_ns mode={mode:?} pre-1970");
+        assert!(arr.is_null(2), "ts_ns mode={mode:?} null preserved");
+    }
+
+    // 4. Extreme negative timestamp (i64::MIN) must return DateOverflow without panicking.
+    let extreme_us = TimestampMicrosecondArray::from(vec![Some(i64::MIN)]);
+    assert!(matches!(
+        generalize_array("ts_us", &extreme_us, GeneralizeMode::SecondOnly),
+        Err(DeidError::DateOverflow { .. })
+    ));
+
+    // 5. Semi-structured JSON leaf generalization across all six temporal granularities.
+    let semi_cases = [
+        (GeneralizeMode::YearOnly, "2026-01-01"),
+        (GeneralizeMode::MonthOnly, "2026-08-01"),
+        (GeneralizeMode::DayOnly, "2026-08-19"),
+        (GeneralizeMode::HourOnly, "2026-08-19T14:00:00Z"),
+        (GeneralizeMode::MinuteOnly, "2026-08-19T14:37:00Z"),
+        (GeneralizeMode::SecondOnly, "2026-08-19T14:37:22Z"),
+    ];
+    let keys = test_provider().await;
+    for (mode, expected) in semi_cases {
+        let tid = TableId::new("dbo", "events");
+        let policy = PolicySpec {
+            subsetting: None,
+            id: "semi-temporal".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::ProdAnalytics,
+            tables: vec![TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
+                table: tid.clone(),
+                columns: vec![ColumnPolicy::new(
+                    "payload",
+                    ColumnRule::JsonMask {
+                        path_rules: vec![unbak_policy::PathMaskRule {
+                            path: "$.created_at".to_owned(),
+                            rule: Box::new(ColumnRule::Generalize { mode }),
+                        }],
+                        on_parse_error: unbak_policy::ParseErrorFallback::Null,
+                    },
+                )],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let tbl = TableMeta {
+            id: tid,
+            columns: vec![ColumnMeta {
+                name: "payload".to_owned(),
+                ordinal: 0,
+                native_type: NativeType::new("nvarchar"),
+                logical_type: LogicalType::Utf8,
+                nullable: true,
+                is_primary_key: false,
+            }],
+            primary_key: vec![],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let cls = BTreeMap::from([("payload".to_owned(), ClassificationLabel::Public)]);
+        let plan = PolicyCompiler::compile(&policy, &tbl, &cls).expect("compile");
+        let transform = DeidTransform::from_plan(plan, keys.as_ref())
+            .await
+            .expect("transform");
+        let schema = Arc::new(Schema::new(vec![Field::new(
+            "payload",
+            DataType::Utf8,
+            true,
+        )]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![Arc::new(StringArray::from(vec![
+                Some(r#"{"created_at":"2026-08-19T14:37:22.456Z"}"#),
+                None,
+            ]))],
+        )
+        .unwrap();
+        let out = transform.apply(batch).expect("apply");
+        let arr = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(arr.value(0)).unwrap();
+        assert_eq!(
+            parsed["created_at"].as_str(),
+            Some(expected),
+            "semi-structured mode={mode:?}"
+        );
+        assert!(arr.is_null(1), "semi-structured null preserved");
+    }
+}

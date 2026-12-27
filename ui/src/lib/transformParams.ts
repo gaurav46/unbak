@@ -792,6 +792,11 @@ export function formatFakeKind(kind: FakeKind): string {
 function formatGeneralizeMode(mode: GeneralizeMode): string {
   if (mode === 'zip3_safe_harbor') return 'ZIP3 Safe Harbor';
   if (mode === 'year_only') return 'Year only';
+  if (mode === 'month_only') return 'Month (YYYY-MM-01)';
+  if (mode === 'day_only') return 'Day (YYYY-MM-DD)';
+  if (mode === 'hour_only') return 'Hour (YYYY-MM-DD HH:00)';
+  if (mode === 'minute_only') return 'Minute (YYYY-MM-DD HH:MM)';
+  if (mode === 'second_only') return 'Second (YYYY-MM-DD HH:MM:SS)';
   return `Bucket(${mode.bucket})`;
 }
 

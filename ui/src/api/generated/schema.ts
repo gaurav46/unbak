@@ -3176,7 +3176,7 @@ export interface components {
         };
         /** @enum {string} */
         FakeKind: "first_name" | "last_name" | "full_name" | "email" | "phone" | "address" | "mrn" | "city" | "company" | "ssn" | "credit_card" | "ip_address" | "uuid" | "state" | "zip" | "country";
-        GeneralizeMode: ("zip3_safe_harbor" | "year_only") | {
+        GeneralizeMode: ("zip3_safe_harbor" | "year_only" | "month_only" | "day_only" | "hour_only" | "minute_only" | "second_only") | {
             /** Format: int64 */
             bucket: number;
         };

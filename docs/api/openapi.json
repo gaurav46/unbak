@@ -3250,7 +3250,12 @@
           {
             "enum": [
               "zip3_safe_harbor",
-              "year_only"
+              "year_only",
+              "month_only",
+              "day_only",
+              "hour_only",
+              "minute_only",
+              "second_only"
             ],
             "type": "string"
           },

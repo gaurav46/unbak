@@ -13435,6 +13435,26 @@ function mockTransformSamples(
           const yearMatch = /^(\d{4})/.exec(input);
           return { input, output: yearMatch ? (yearMatch[1] ?? input) : input };
         }
+        if (mode === 'month_only') {
+          const match = /^(\d{4}-\d{2})/.exec(input);
+          return { input, output: match ? `${match[1]}-01` : input };
+        }
+        if (mode === 'day_only') {
+          const match = /^(\d{4}-\d{2}-\d{2})/.exec(input);
+          return { input, output: match ? (match[1] ?? input) : input };
+        }
+        if (mode === 'hour_only') {
+          const match = /^(\d{4}-\d{2}-\d{2})([T ])(\d{2})/.exec(input);
+          return { input, output: match ? `${match[1]}${match[2]}${match[3]}:00:00` : input };
+        }
+        if (mode === 'minute_only') {
+          const match = /^(\d{4}-\d{2}-\d{2})([T ])(\d{2}:\d{2})/.exec(input);
+          return { input, output: match ? `${match[1]}${match[2]}${match[3]}:00` : input };
+        }
+        if (mode === 'second_only') {
+          const match = /^(\d{4}-\d{2}-\d{2})([T ])(\d{2}:\d{2}:\d{2})/.exec(input);
+          return { input, output: match ? `${match[1]}${match[2]}${match[3]}` : input };
+        }
         if (mode && typeof mode === 'object' && 'bucket' in mode) {
           const width = Math.max(2, mode.bucket);
           const num = Number.parseFloat(input);

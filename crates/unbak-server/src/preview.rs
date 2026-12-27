@@ -2866,7 +2866,17 @@ fn build_array_for_generalize(
 ) -> Option<ArrayRef> {
     match mode {
         GeneralizeMode::Zip3SafeHarbor => Some(Arc::new(StringArray::from(inputs.to_vec()))),
-        GeneralizeMode::YearOnly => build_temporal_array(inputs, logical_type),
+        GeneralizeMode::YearOnly | GeneralizeMode::MonthOnly | GeneralizeMode::DayOnly => {
+            build_temporal_array(inputs, logical_type)
+        }
+        GeneralizeMode::HourOnly | GeneralizeMode::MinuteOnly | GeneralizeMode::SecondOnly => {
+            if matches!(logical_type, LogicalType::Date32) {
+                None
+            } else {
+                build_temporal_array(inputs, logical_type)
+                    .filter(|arr| !matches!(arr.data_type(), DataType::Date32))
+            }
+        }
         GeneralizeMode::Bucket(_) => {
             if inputs.iter().all(|s| s.parse::<i64>().is_ok()) {
                 let vals: Vec<i64> = inputs
@@ -2935,11 +2945,24 @@ fn parse_iso_timestamp_micros(s: &str) -> Option<i64> {
     let hour: i64 = parts.next()?.parse().ok()?;
     let minute: i64 = parts.next()?.parse().ok()?;
     let sec_part = parts.next().unwrap_or("0");
-    let sec_whole: i64 = sec_part.split('.').next()?.parse().ok()?;
+    let mut sec_split = sec_part.splitn(2, '.');
+    let sec_whole: i64 = sec_split.next()?.parse().ok()?;
     if !(0..24).contains(&hour) || !(0..60).contains(&minute) || !(0..60).contains(&sec_whole) {
         return None;
     }
-    let time_micros = (hour * 3_600 + minute * 60 + sec_whole) * 1_000_000;
+    let frac_micros: i64 = if let Some(frac) = sec_split.next() {
+        if frac.is_empty() || !frac.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        let mut padded = [b'0'; 6];
+        for (slot, b) in padded.iter_mut().zip(frac.bytes()) {
+            *slot = b;
+        }
+        std::str::from_utf8(&padded).ok()?.parse().ok()?
+    } else {
+        0
+    };
+    let time_micros = (hour * 3_600 + minute * 60 + sec_whole) * 1_000_000 + frac_micros;
     day_micros.checked_add(time_micros)
 }
 
@@ -3054,8 +3077,12 @@ pub fn parse_logical_type(raw: &str) -> (LogicalType, Option<String>) {
         "large_binary" | "largebinary" => (LogicalType::LargeBinary, None),
         "date32" | "date" => (LogicalType::Date32, None),
         "time64[ns]" | "time64nanosecond" => (LogicalType::Time64Nanosecond, None),
-        "timestamp[us]" | "timestampmicrosecond" => (LogicalType::TimestampMicrosecond, None),
-        "timestamp[ns]" | "timestampnanosecond" => (LogicalType::TimestampNanosecond, None),
+        "timestamp[us]" | "timestamp_us" | "timestampmicrosecond" => {
+            (LogicalType::TimestampMicrosecond, None)
+        }
+        "timestamp[ns]" | "timestamp_ns" | "timestampnanosecond" => {
+            (LogicalType::TimestampNanosecond, None)
+        }
         "uuid" => (LogicalType::Uuid, None),
         s if s.starts_with("decimal(") && s.ends_with(')') => {
             let inner = &s["decimal(".len()..s.len() - 1];
