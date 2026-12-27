@@ -90,6 +90,10 @@ function itemKey(item: Pick<RecommendedColumnRule, 'table_ref' | 'column_name'>)
   return `${item.table_ref}.${item.column_name}`;
 }
 
+function sanitizeDomIdToken(value: string): string {
+  return value.replace(/[^A-Za-z0-9_-]+/g, '-').replace(/^-+|-+$/g, '') || 'row';
+}
+
 export function RecommendedRulesDrawer({
   open,
   openKey,
@@ -307,6 +311,10 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
       : keysLoading
         ? 'Loading key list… You can enter a key name manually.'
         : null;
+  const safeRowId = sanitizeDomIdToken(rowKey);
+  const presetBlockAlertId = `recommendation-preset-block-${safeRowId}`;
+  const manualKeyHintId = `rec-key-hint-${safeRowId}`;
+  const hasPresetBlock = Boolean(presetBlockReason);
 
   return (
     <div
@@ -321,6 +329,8 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
             aria-label={`Select ${rowKey}`}
             checked={isChecked}
             disabled={disabled}
+            invalid={hasPresetBlock}
+            aria-describedby={hasPresetBlock ? presetBlockAlertId : undefined}
             onChange={() => onToggleChecked(rowKey)}
           />
           <div className="min-w-0">
@@ -357,6 +367,8 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
           aria-label={`Recommended action for ${rowKey}`}
           value={action}
           disabled={disabled}
+          invalid={hasPresetBlock}
+          aria-describedby={hasPresetBlock ? presetBlockAlertId : undefined}
           onChange={(e) => onActionChange(rowKey, e.target.value as ColumnAction)}
           className="shrink-0 w-40 text-xs py-1 px-2"
         >
@@ -392,6 +404,7 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
 
       {presetBlockReason && (
         <div
+          id={presetBlockAlertId}
           role="alert"
           data-testid={`recommendation-preset-block-${rowKey}`}
           className="ml-6 flex items-start gap-2 rounded border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800"
@@ -436,6 +449,7 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
               <TextInput
                 id={`rec-key-${rowKey}`}
                 aria-label={`Tokenization key for ${rowKey}`}
+                aria-describedby={manualKeyHint ? manualKeyHintId : undefined}
                 value={tokenKey}
                 disabled={disabled}
                 placeholder="Key name (e.g. patient-token-key)"
@@ -445,7 +459,9 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
             )}
           </div>
           {!(canReadKeys && tokenizationKeys.length > 0) && manualKeyHint && (
-            <p className="text-[11px] text-slate-500">{manualKeyHint}</p>
+            <p id={manualKeyHintId} className="text-[11px] text-slate-500">
+              {manualKeyHint}
+            </p>
           )}
         </div>
       )}
