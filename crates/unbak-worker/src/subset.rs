@@ -2265,6 +2265,19 @@ struct BoundSinglePredicate {
     predicate: BoundPredicate,
 }
 
+struct BoundRootColumns {
+    schema: SchemaRef,
+    key_columns: Option<Vec<usize>>,
+    parent_filters: Vec<Vec<usize>>,
+    emit_key_sets: Vec<Vec<usize>>,
+}
+
+struct BoundForeignKeyColumns {
+    schema: SchemaRef,
+    filters: Vec<Vec<usize>>,
+    emit_key_sets: Vec<Vec<usize>>,
+}
+
 fn get_or_bind_predicates(
     cache: &RwLock<Option<Arc<BoundPredicateList>>>,
     schema: &SchemaRef,
@@ -2360,26 +2373,36 @@ fn evaluate_exclusions(
     Ok(keep)
 }
 
+fn export_kept_key_set(
+    batch: &RecordBatch,
+    export: &KeySetExport,
+    indices: &[usize],
+    store: &KeptKeyStore,
+    key_buf: &mut Vec<u8>,
+) -> unbak_core::Result<()> {
+    let encoder = BatchKeyEncoder::try_new(batch, indices)?;
+    let mut digests = Vec::with_capacity(batch.num_rows());
+    for row_idx in 0..batch.num_rows() {
+        if encoder.encode_row_into(row_idx, key_buf)? {
+            digests.push(store.hash_key(key_buf));
+        }
+    }
+    store.insert_digests(&export.id, digests)
+}
+
 fn export_kept_keys(
     batch: &RecordBatch,
     exports: &[KeySetExport],
+    export_col_indices: &[Vec<usize>],
     store: &KeptKeyStore,
 ) -> unbak_core::Result<()> {
     if batch.num_rows() == 0 || exports.is_empty() {
         return Ok(());
     }
-    let schema = batch.schema();
+    debug_assert_eq!(exports.len(), export_col_indices.len());
     let mut key_buf = Vec::new();
-    for export in exports {
-        let indices = resolve_col_indices(&schema, &export.id.columns)?;
-        let encoder = BatchKeyEncoder::try_new(batch, &indices)?;
-        let mut digests = Vec::with_capacity(batch.num_rows());
-        for row_idx in 0..batch.num_rows() {
-            if encoder.encode_row_into(row_idx, &mut key_buf)? {
-                digests.push(store.hash_key(&key_buf));
-            }
-        }
-        store.insert_digests(&export.id, digests)?;
+    for (export, indices) in exports.iter().zip(export_col_indices) {
+        export_kept_key_set(batch, export, indices, store, &mut key_buf)?;
     }
     Ok(())
 }
@@ -2396,20 +2419,20 @@ fn filter_batch_by_vec(batch: &RecordBatch, keep: &[bool]) -> unbak_core::Result
 fn apply_fk_filters_all(
     batch: &RecordBatch,
     filters: &[ForeignKeyFilter],
+    filter_col_indices: &[Vec<usize>],
     key_store: &KeptKeyStore,
     keep: &mut [bool],
 ) -> unbak_core::Result<()> {
     if filters.is_empty() || !keep.iter().any(|&b| b) {
         return Ok(());
     }
-    let schema = batch.schema();
+    debug_assert_eq!(filters.len(), filter_col_indices.len());
     let mut key_buf = Vec::new();
     let mut query_rows: Vec<usize> = Vec::new();
     let mut query_digests: Vec<Option<KeyDigest>> = Vec::new();
 
-    for filter in filters {
-        let indices = resolve_col_indices(&schema, &filter.local_columns)?;
-        let encoder = BatchKeyEncoder::try_new(batch, &indices)?;
+    for (filter, indices) in filters.iter().zip(filter_col_indices) {
+        let encoder = BatchKeyEncoder::try_new(batch, indices)?;
         query_rows.clear();
         query_digests.clear();
 
@@ -2458,6 +2481,9 @@ pub struct RootSampleTransform {
     exclude_predicates: Vec<RowPredicate>,
     bound_exclude_predicates: RwLock<Option<Arc<BoundPredicateList>>>,
     emit_key_sets: Vec<KeySetExport>,
+    emit_matches_key_columns: Vec<bool>,
+    matching_emit_count: usize,
+    bound_columns: RwLock<Option<Arc<BoundRootColumns>>>,
     key_store: Arc<KeptKeyStore>,
 }
 
@@ -2481,6 +2507,12 @@ impl RootSampleTransform {
         base_hasher.update(table.to_string().as_bytes());
         base_hasher.update(b"\0");
 
+        let emit_matches_key_columns: Vec<bool> = emit_key_sets
+            .iter()
+            .map(|export| export.id.columns == key_columns)
+            .collect();
+        let matching_emit_count = emit_matches_key_columns.iter().filter(|&&m| m).count();
+
         Self {
             sample_percent,
             base_hasher,
@@ -2491,6 +2523,9 @@ impl RootSampleTransform {
             exclude_predicates,
             bound_exclude_predicates: RwLock::new(None),
             emit_key_sets,
+            emit_matches_key_columns,
+            matching_emit_count,
+            bound_columns: RwLock::new(None),
             key_store,
         }
     }
@@ -2500,7 +2535,52 @@ impl RootSampleTransform {
     #[must_use]
     pub fn with_parent_filters(mut self, parent_filters: Vec<ForeignKeyFilter>) -> Self {
         self.parent_filters = parent_filters;
+        self.bound_columns = RwLock::new(None);
         self
+    }
+
+    fn get_or_bind_columns(&self, schema: &SchemaRef) -> unbak_core::Result<Arc<BoundRootColumns>> {
+        {
+            let guard = self
+                .bound_columns
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = guard.as_ref()
+                && (Arc::ptr_eq(&cached.schema, schema)
+                    || cached.schema.as_ref() == schema.as_ref())
+            {
+                return Ok(Arc::clone(cached));
+            }
+        }
+
+        let key_columns = if self.sample_percent < 100.0 {
+            Some(resolve_col_indices(schema, &self.key_columns)?)
+        } else {
+            None
+        };
+        let parent_filters = self
+            .parent_filters
+            .iter()
+            .map(|filter| resolve_col_indices(schema, &filter.local_columns))
+            .collect::<unbak_core::Result<Vec<_>>>()?;
+        let emit_key_sets = self
+            .emit_key_sets
+            .iter()
+            .map(|export| resolve_col_indices(schema, &export.id.columns))
+            .collect::<unbak_core::Result<Vec<_>>>()?;
+
+        let entry = Arc::new(BoundRootColumns {
+            schema: Arc::clone(schema),
+            key_columns,
+            parent_filters,
+            emit_key_sets,
+        });
+        let mut guard = self
+            .bound_columns
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(Arc::clone(&entry));
+        Ok(entry)
     }
 
     #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
@@ -2562,10 +2642,17 @@ impl Transform for RootSampleTransform {
             }
         }
 
+        let bound_cols = self.get_or_bind_columns(batch.schema_ref())?;
+        let mut reused_digests = if self.sample_percent < 100.0 && self.matching_emit_count > 0 {
+            Some(Vec::new())
+        } else {
+            None
+        };
+        let mut key_encoder_and_buf = None;
+
         if self.sample_percent < 100.0 {
-            let schema = batch.schema();
-            let key_indices = resolve_col_indices(&schema, &self.key_columns)?;
-            let encoder = BatchKeyEncoder::try_new(&batch, &key_indices)?;
+            let key_indices = bound_cols.key_columns.as_deref().unwrap_or(&[]);
+            let encoder = BatchKeyEncoder::try_new(&batch, key_indices)?;
             let mut key_buf = Vec::with_capacity(key_indices.len().saturating_mul(16));
             for (row_idx, slot) in keep.iter_mut().enumerate() {
                 if !*slot {
@@ -2577,7 +2664,12 @@ impl Transform for RootSampleTransform {
                 }
                 if !self.row_in_sample(&key_buf) {
                     *slot = false;
+                } else if let Some(ref mut digests) = reused_digests {
+                    digests.push(self.key_store.hash_key(&key_buf));
                 }
+            }
+            if reused_digests.is_some() && !self.parent_filters.is_empty() {
+                key_encoder_and_buf = Some((encoder, key_buf));
             }
         }
 
@@ -2594,15 +2686,32 @@ impl Transform for RootSampleTransform {
                 apply_fk_filters_all(
                     &batch,
                     &self.parent_filters,
+                    &bound_cols.parent_filters,
                     &self.key_store,
                     &mut parent_keep,
                 )?;
 
-                for (slot, matched_parent) in keep.iter_mut().zip(parent_keep) {
-                    *slot |= matched_parent;
+                if let (Some(digests), Some((encoder, key_buf))) =
+                    (&mut reused_digests, &mut key_encoder_and_buf)
+                {
+                    for (row_idx, (slot, matched_parent)) in
+                        keep.iter_mut().zip(parent_keep).enumerate()
+                    {
+                        if matched_parent {
+                            *slot = true;
+                            if encoder.encode_row_into(row_idx, key_buf)? {
+                                digests.push(self.key_store.hash_key(key_buf));
+                            }
+                        }
+                    }
+                } else {
+                    for (slot, matched_parent) in keep.iter_mut().zip(parent_keep) {
+                        *slot |= matched_parent;
+                    }
                 }
             }
         }
+        drop(key_encoder_and_buf);
 
         let filtered = if keep.iter().all(|&b| b) && keep.len() == n {
             batch
@@ -2610,7 +2719,43 @@ impl Transform for RootSampleTransform {
             filter_batch_by_vec(&batch, &keep)?
         };
 
-        export_kept_keys(&filtered, &self.emit_key_sets, &self.key_store)?;
+        if let Some(mut digests) = reused_digests {
+            if filtered.num_rows() > 0 {
+                let mut remaining_matching = self.matching_emit_count;
+                let mut extra_key_buf = Vec::new();
+                for ((export, indices), &matches_key_cols) in self
+                    .emit_key_sets
+                    .iter()
+                    .zip(&bound_cols.emit_key_sets)
+                    .zip(&self.emit_matches_key_columns)
+                {
+                    if matches_key_cols {
+                        remaining_matching -= 1;
+                        let to_insert = if remaining_matching == 0 {
+                            std::mem::take(&mut digests)
+                        } else {
+                            digests.clone()
+                        };
+                        self.key_store.insert_digests(&export.id, to_insert)?;
+                    } else {
+                        export_kept_key_set(
+                            &filtered,
+                            export,
+                            indices,
+                            &self.key_store,
+                            &mut extra_key_buf,
+                        )?;
+                    }
+                }
+            }
+        } else {
+            export_kept_keys(
+                &filtered,
+                &self.emit_key_sets,
+                &bound_cols.emit_key_sets,
+                &self.key_store,
+            )?;
+        }
         Ok(filtered)
     }
 }
@@ -2631,6 +2776,7 @@ pub struct ForeignKeyFilterTransform {
     exclude_predicates: Vec<RowPredicate>,
     bound_exclude_predicates: RwLock<Option<Arc<BoundPredicateList>>>,
     emit_key_sets: Vec<KeySetExport>,
+    bound_columns: RwLock<Option<Arc<BoundForeignKeyColumns>>>,
     key_store: Arc<KeptKeyStore>,
 }
 
@@ -2649,8 +2795,50 @@ impl ForeignKeyFilterTransform {
             exclude_predicates,
             bound_exclude_predicates: RwLock::new(None),
             emit_key_sets,
+            bound_columns: RwLock::new(None),
             key_store,
         }
+    }
+
+    fn get_or_bind_columns(
+        &self,
+        schema: &SchemaRef,
+    ) -> unbak_core::Result<Arc<BoundForeignKeyColumns>> {
+        {
+            let guard = self
+                .bound_columns
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = guard.as_ref()
+                && (Arc::ptr_eq(&cached.schema, schema)
+                    || cached.schema.as_ref() == schema.as_ref())
+            {
+                return Ok(Arc::clone(cached));
+            }
+        }
+
+        let filters = self
+            .filters
+            .iter()
+            .map(|filter| resolve_col_indices(schema, &filter.local_columns))
+            .collect::<unbak_core::Result<Vec<_>>>()?;
+        let emit_key_sets = self
+            .emit_key_sets
+            .iter()
+            .map(|export| resolve_col_indices(schema, &export.id.columns))
+            .collect::<unbak_core::Result<Vec<_>>>()?;
+
+        let entry = Arc::new(BoundForeignKeyColumns {
+            schema: Arc::clone(schema),
+            filters,
+            emit_key_sets,
+        });
+        let mut guard = self
+            .bound_columns
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(Arc::clone(&entry));
+        Ok(entry)
     }
 }
 
@@ -2673,20 +2861,25 @@ impl Transform for ForeignKeyFilterTransform {
             &self.exclude_predicates,
             &self.bound_exclude_predicates,
         )?;
+        let bound_cols = self.get_or_bind_columns(batch.schema_ref())?;
         if !self.filters.is_empty() && keep.iter().any(|&b| b) {
             match self.combine_mode {
                 FilterCombineMode::All => {
-                    apply_fk_filters_all(&batch, &self.filters, &self.key_store, &mut keep)?;
+                    apply_fk_filters_all(
+                        &batch,
+                        &self.filters,
+                        &bound_cols.filters,
+                        &self.key_store,
+                        &mut keep,
+                    )?;
                 }
                 FilterCombineMode::Any => {
-                    let schema = batch.schema();
                     let mut key_buf = Vec::new();
                     let mut query_rows: Vec<usize> = Vec::new();
                     let mut query_digests: Vec<Option<KeyDigest>> = Vec::new();
                     let mut fk_keep = vec![false; n];
-                    for filter in &self.filters {
-                        let indices = resolve_col_indices(&schema, &filter.local_columns)?;
-                        let encoder = BatchKeyEncoder::try_new(&batch, &indices)?;
+                    for (filter, indices) in self.filters.iter().zip(&bound_cols.filters) {
+                        let encoder = BatchKeyEncoder::try_new(&batch, indices)?;
                         query_rows.clear();
                         query_digests.clear();
                         let mut unresolved_count = 0usize;
@@ -2736,7 +2929,12 @@ impl Transform for ForeignKeyFilterTransform {
             filter_batch_by_vec(&batch, &keep)?
         };
 
-        export_kept_keys(&filtered, &self.emit_key_sets, &self.key_store)?;
+        export_kept_keys(
+            &filtered,
+            &self.emit_key_sets,
+            &bound_cols.emit_key_sets,
+            &self.key_store,
+        )?;
         Ok(filtered)
     }
 }
@@ -6187,5 +6385,572 @@ mod tests {
             assert!(hits[200..].iter().all(|&b| !b));
         }
         assert_eq!(budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn column_index_caches_reuse_identical_schemas_and_rebind_on_schema_change() {
+        let store = Arc::new(KeptKeyStore::in_temp_dir(1024 * 1024).expect("store"));
+        let parent_a_ks = KeySetId {
+            source_table: TableId::new("dbo", "cache_parent_a"),
+            columns: vec!["parent_a".to_owned()],
+        };
+        let parent_b_ks = KeySetId {
+            source_table: TableId::new("dbo", "cache_parent_b"),
+            columns: vec!["parent_b".to_owned()],
+        };
+
+        // Populate parent key sets via canonical encoder.
+        let p_schema = Arc::new(Schema::new(vec![
+            Field::new("parent_a", DataType::Int64, false),
+            Field::new("parent_b", DataType::Int64, false),
+        ]));
+        let p_batch = RecordBatch::try_new(
+            Arc::clone(&p_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![10, 20])),
+                Arc::new(Int64Array::from(vec![100, 200])),
+            ],
+        )
+        .expect("parent batch");
+        export_kept_keys(
+            &p_batch,
+            &[
+                KeySetExport {
+                    id: parent_a_ks.clone(),
+                },
+                KeySetExport {
+                    id: parent_b_ks.clone(),
+                },
+            ],
+            &[vec![0], vec![1]],
+            &store,
+        )
+        .expect("export parent keys");
+        store.seal_key_set(&parent_a_ks).expect("seal a");
+        store.seal_key_set(&parent_b_ks).expect("seal b");
+
+        let root_table = TableId::new("dbo", "cache_root");
+        let root_export = KeySetExport {
+            id: KeySetId {
+                source_table: root_table.clone(),
+                columns: vec!["id".to_owned(), "tenant".to_owned()],
+            },
+        };
+        let root_xform = RootSampleTransform::new(
+            root_table,
+            50.0,
+            "cache-seed".to_owned(),
+            vec!["id".to_owned(), "tenant".to_owned()],
+            None,
+            vec![],
+            vec![root_export.clone()],
+            Arc::clone(&store),
+        );
+
+        let schema1 = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let schema1_equal = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let schema2_reordered = Arc::new(Schema::new(vec![
+            Field::new("payload", DataType::Utf8, false),
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("id", DataType::Int64, false),
+        ]));
+
+        let batch1 = RecordBatch::try_new(
+            Arc::clone(&schema1),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(StringArray::from(vec!["t1", "t1", "t2", "t2"])),
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+            ],
+        )
+        .expect("batch1");
+        let batch2 = RecordBatch::try_new(
+            Arc::clone(&schema1),
+            vec![
+                Arc::new(Int64Array::from(vec![5, 6])),
+                Arc::new(StringArray::from(vec!["t1", "t2"])),
+                Arc::new(StringArray::from(vec!["e", "f"])),
+            ],
+        )
+        .expect("batch2");
+        let batch3 = RecordBatch::try_new(
+            schema1_equal,
+            vec![
+                Arc::new(Int64Array::from(vec![7, 8])),
+                Arc::new(StringArray::from(vec!["t1", "t2"])),
+                Arc::new(StringArray::from(vec!["g", "h"])),
+            ],
+        )
+        .expect("batch3");
+        let batch4 = RecordBatch::try_new(
+            schema2_reordered,
+            vec![
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+                Arc::new(StringArray::from(vec!["t1", "t1", "t2", "t2"])),
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+            ],
+        )
+        .expect("batch4");
+
+        let out1 = root_xform.apply(batch1).expect("root batch1");
+        let root_ptr_1 = Arc::as_ptr(
+            root_xform
+                .bound_columns
+                .read()
+                .expect("read")
+                .as_ref()
+                .expect("bound root cols"),
+        );
+
+        let _ = root_xform.apply(batch2).expect("root batch2");
+        let root_ptr_2 = Arc::as_ptr(
+            root_xform
+                .bound_columns
+                .read()
+                .expect("read")
+                .as_ref()
+                .expect("bound root cols"),
+        );
+        assert_eq!(
+            root_ptr_1, root_ptr_2,
+            "same SchemaRef pointer must hit cache"
+        );
+
+        let _ = root_xform.apply(batch3).expect("root batch3");
+        let root_ptr_3 = Arc::as_ptr(
+            root_xform
+                .bound_columns
+                .read()
+                .expect("read")
+                .as_ref()
+                .expect("bound root cols"),
+        );
+        assert_eq!(root_ptr_1, root_ptr_3, "equal Schema value must hit cache");
+
+        let out4 = root_xform.apply(batch4).expect("root batch4");
+        let root_guard_4 = root_xform.bound_columns.read().expect("read");
+        let root_bound_4 = root_guard_4.as_ref().expect("bound root cols");
+        assert_ne!(
+            root_ptr_1,
+            Arc::as_ptr(root_bound_4),
+            "reordered schema must rebind column indices"
+        );
+        assert_eq!(root_bound_4.key_columns.as_deref(), Some(&[2, 1][..]));
+        assert_eq!(root_bound_4.emit_key_sets, vec![vec![2, 1]]);
+        assert_eq!(
+            out1.num_rows(),
+            out4.num_rows(),
+            "reordered schema with same rows must sample identical row count"
+        );
+        drop(root_guard_4);
+
+        // ForeignKeyFilterTransform cache hit and rebind for both All and Any modes.
+        let fk_filters = vec![
+            ForeignKeyFilter {
+                constraint_name: "fk_a".to_owned(),
+                local_columns: vec!["parent_a".to_owned()],
+                referenced_key_set: parent_a_ks,
+            },
+            ForeignKeyFilter {
+                constraint_name: "fk_b".to_owned(),
+                local_columns: vec!["parent_b".to_owned()],
+                referenced_key_set: parent_b_ks,
+            },
+        ];
+        let fk_export_all = KeySetExport {
+            id: KeySetId {
+                source_table: TableId::new("dbo", "cache_fk_all"),
+                columns: vec!["id".to_owned()],
+            },
+        };
+        let fk_export_any = KeySetExport {
+            id: KeySetId {
+                source_table: TableId::new("dbo", "cache_fk_any"),
+                columns: vec!["id".to_owned()],
+            },
+        };
+
+        let fk_schema1 = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("parent_a", DataType::Int64, false),
+            Field::new("parent_b", DataType::Int64, false),
+        ]));
+        let fk_schema2 = Arc::new(Schema::new(vec![
+            Field::new("parent_b", DataType::Int64, false),
+            Field::new("id", DataType::Int64, false),
+            Field::new("parent_a", DataType::Int64, false),
+        ]));
+
+        let fk_batch1 = RecordBatch::try_new(
+            Arc::clone(&fk_schema1),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Int64Array::from(vec![10, 10, 99, 99])),
+                Arc::new(Int64Array::from(vec![100, 999, 200, 999])),
+            ],
+        )
+        .expect("fk_batch1");
+        let fk_batch2 = RecordBatch::try_new(
+            fk_schema2,
+            vec![
+                Arc::new(Int64Array::from(vec![100, 999, 200, 999])),
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Int64Array::from(vec![10, 10, 99, 99])),
+            ],
+        )
+        .expect("fk_batch2");
+
+        for (mode, export, expected_ids) in [
+            (FilterCombineMode::All, fk_export_all, vec![1]),
+            (FilterCombineMode::Any, fk_export_any, vec![1, 2, 3]),
+        ] {
+            let fk_xform = ForeignKeyFilterTransform::new(
+                fk_filters.clone(),
+                mode,
+                vec![],
+                vec![export],
+                Arc::clone(&store),
+            );
+            let out_a = fk_xform.apply(fk_batch1.clone()).expect("fk batch1");
+            let ptr_a = Arc::as_ptr(
+                fk_xform
+                    .bound_columns
+                    .read()
+                    .expect("read")
+                    .as_ref()
+                    .expect("bound fk cols"),
+            );
+            let _ = fk_xform.apply(fk_batch1.clone()).expect("fk batch1 repeat");
+            let ptr_b = Arc::as_ptr(
+                fk_xform
+                    .bound_columns
+                    .read()
+                    .expect("read")
+                    .as_ref()
+                    .expect("bound fk cols"),
+            );
+            assert_eq!(ptr_a, ptr_b, "FK filter must reuse cached indices");
+
+            let out_c = fk_xform.apply(fk_batch2.clone()).expect("fk batch2");
+            let guard_c = fk_xform.bound_columns.read().expect("read");
+            let bound_c = guard_c.as_ref().expect("bound fk cols");
+            assert_ne!(
+                ptr_a,
+                Arc::as_ptr(bound_c),
+                "reordered FK schema must rebind column indices"
+            );
+            assert_eq!(bound_c.filters, vec![vec![2], vec![0]]);
+            assert_eq!(bound_c.emit_key_sets, vec![vec![1]]);
+
+            let ids_a = out_a
+                .column(0)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id col")
+                .values()
+                .to_vec();
+            let ids_c = out_c
+                .column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .expect("id col reordered")
+                .values()
+                .to_vec();
+            assert_eq!(ids_a, expected_ids);
+            assert_eq!(ids_c, expected_ids);
+        }
+    }
+
+    #[test]
+    fn root_sample_digest_reuse_matches_direct_export_and_skips_empty_filtered_batches() {
+        let store = Arc::new(KeptKeyStore::in_temp_dir(1024 * 1024).expect("store"));
+        let ref_store = Arc::new(KeptKeyStore::in_temp_dir(1024 * 1024).expect("ref store"));
+        let table = TableId::new("dbo", "reuse_equiv");
+
+        let matching_export = KeySetExport {
+            id: KeySetId {
+                source_table: table.clone(),
+                columns: vec!["id".to_owned(), "tenant".to_owned()],
+            },
+        };
+        let reversed_export = KeySetExport {
+            id: KeySetId {
+                source_table: table.clone(),
+                columns: vec!["tenant".to_owned(), "id".to_owned()],
+            },
+        };
+        let alt_export = KeySetExport {
+            id: KeySetId {
+                source_table: table.clone(),
+                columns: vec!["alt_key".to_owned()],
+            },
+        };
+        let exports = vec![
+            matching_export.clone(),
+            reversed_export.clone(),
+            alt_export.clone(),
+        ];
+
+        let transform = RootSampleTransform::new(
+            table.clone(),
+            35.0,
+            "equiv-seed".to_owned(),
+            vec!["id".to_owned(), "tenant".to_owned()],
+            None,
+            vec![],
+            exports.clone(),
+            Arc::clone(&store),
+        );
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("tenant", DataType::Utf8, false),
+            Field::new("alt_key", DataType::Utf8, true),
+        ]));
+        let row_count = 200usize;
+        let ids: Vec<i64> = (0..row_count as i64).collect();
+        let tenants: Vec<String> = (0..row_count).map(|i| format!("t-{}", i % 7)).collect();
+        let alt_keys: Vec<Option<String>> = (0..row_count)
+            .map(|i| (i % 5 != 0).then(|| format!("ALT-{i:04}")))
+            .collect();
+        let batch = RecordBatch::try_new(
+            Arc::clone(&schema),
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(StringArray::from(tenants)),
+                Arc::new(StringArray::from(alt_keys)),
+            ],
+        )
+        .expect("batch");
+
+        let filtered = transform.apply(batch.clone()).expect("apply");
+        assert!(filtered.num_rows() > 0 && filtered.num_rows() < row_count);
+
+        // Populate ref_store directly from `filtered` using export_kept_keys.
+        export_kept_keys(
+            &filtered,
+            &exports,
+            &[vec![0, 1], vec![1, 0], vec![2]],
+            &ref_store,
+        )
+        .expect("ref export");
+
+        for (export, col_indices) in [
+            (&matching_export, vec![0usize, 1]),
+            (&reversed_export, vec![1usize, 0]),
+            (&alt_export, vec![2usize]),
+        ] {
+            store.seal_key_set(&export.id).expect("seal store");
+            ref_store.seal_key_set(&export.id).expect("seal ref_store");
+
+            let encoder = BatchKeyEncoder::try_new(&batch, &col_indices).expect("encoder");
+            let mut buf = Vec::new();
+            let mut probe_store = Vec::with_capacity(row_count);
+            let mut probe_ref = Vec::with_capacity(row_count);
+            for r in 0..row_count {
+                if encoder.encode_row_into(r, &mut buf).expect("encode") {
+                    probe_store.push(Some(store.hash_key(&buf)));
+                    probe_ref.push(Some(ref_store.hash_key(&buf)));
+                } else {
+                    probe_store.push(None);
+                    probe_ref.push(None);
+                }
+            }
+            let actual = store
+                .contains_digests(&export.id, &probe_store)
+                .expect("contains actual");
+            let expected = ref_store
+                .contains_digests(&export.id, &probe_ref)
+                .expect("contains expected");
+            assert_eq!(
+                actual, expected,
+                "exported digests mismatch for {:?}",
+                export.id.columns
+            );
+        }
+
+        // Zero-kept-row batch must skip insert_digests and leave no bucket behind.
+        let empty_store = Arc::new(KeptKeyStore::in_temp_dir(1024 * 1024).expect("empty store"));
+        let empty_export = KeySetExport {
+            id: KeySetId {
+                source_table: table,
+                columns: vec!["id".to_owned(), "tenant".to_owned()],
+            },
+        };
+        let zero_xform = RootSampleTransform::new(
+            TableId::new("dbo", "reuse_empty"),
+            0.0,
+            "zero-seed".to_owned(),
+            vec!["id".to_owned(), "tenant".to_owned()],
+            None,
+            vec![],
+            vec![empty_export.clone()],
+            Arc::clone(&empty_store),
+        );
+        let zero_out = zero_xform.apply(batch).expect("zero apply");
+        assert_eq!(zero_out.num_rows(), 0);
+        let guard = empty_store.inner.lock().expect("lock");
+        assert!(
+            !guard.buckets.contains_key(&empty_export.id),
+            "zero-row filtered batch must skip insert_digests"
+        );
+    }
+
+    #[test]
+    fn root_sample_union_with_parent_filters_reuses_and_exports_extra_rows_skipping_null_keys() {
+        let store = Arc::new(KeptKeyStore::in_temp_dir(1024 * 1024).expect("store"));
+        let ref_store = Arc::new(KeptKeyStore::in_temp_dir(1024 * 1024).expect("ref store"));
+
+        // Seed parent key set with parent_id in {100, 200}.
+        let parent_ks = KeySetId {
+            source_table: TableId::new("dbo", "union_parent"),
+            columns: vec!["parent_id".to_owned()],
+        };
+        let p_schema = Arc::new(Schema::new(vec![Field::new(
+            "parent_id",
+            DataType::Int64,
+            false,
+        )]));
+        let p_batch =
+            RecordBatch::try_new(p_schema, vec![Arc::new(Int64Array::from(vec![100, 200]))])
+                .expect("parent batch");
+        export_kept_keys(
+            &p_batch,
+            &[KeySetExport {
+                id: parent_ks.clone(),
+            }],
+            &[vec![0]],
+            &store,
+        )
+        .expect("export parent");
+        store.seal_key_set(&parent_ks).expect("seal parent");
+
+        let table = TableId::new("dbo", "union_child_root");
+        let id_export = KeySetExport {
+            id: KeySetId {
+                source_table: table.clone(),
+                columns: vec!["id".to_owned()],
+            },
+        };
+        let code_export = KeySetExport {
+            id: KeySetId {
+                source_table: table.clone(),
+                columns: vec!["code".to_owned()],
+            },
+        };
+        let exports = vec![id_export.clone(), code_export.clone()];
+
+        let transform = RootSampleTransform::new(
+            table,
+            25.0,
+            "union-seed".to_owned(),
+            vec!["id".to_owned()],
+            None,
+            vec![RowPredicate::parse("status = 'deleted'").expect("excl pred")],
+            exports.clone(),
+            Arc::clone(&store),
+        )
+        .with_parent_filters(vec![ForeignKeyFilter {
+            constraint_name: "fk_union_parent".to_owned(),
+            local_columns: vec!["parent_id".to_owned()],
+            referenced_key_set: parent_ks,
+        }]);
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("parent_id", DataType::Int64, true),
+            Field::new("code", DataType::Utf8, false),
+            Field::new("status", DataType::Utf8, false),
+        ]));
+
+        // Build rows covering:
+        // - 0..40: non-null id, no parent match (some kept by 25% sampling)
+        // - 40..60: non-null id, parent_id=100 (all kept by union even when sampling rejects)
+        // - row 60: id=NULL, parent_id=200 (kept by union, id digest must be skipped, code exported)
+        // - row 61: id=999, parent_id=100, status='deleted' (excluded, must NOT be kept or exported)
+        let mut ids: Vec<Option<i64>> = (0..60_i64).map(Some).collect();
+        let mut parent_ids: Vec<Option<i64>> = (0..60)
+            .map(|i| if i >= 40 { Some(100) } else { Some(999) })
+            .collect();
+        let mut codes: Vec<String> = (0..60).map(|i| format!("C-{i:03}")).collect();
+        let mut statuses: Vec<&str> = vec!["active"; 60];
+
+        ids.push(None);
+        parent_ids.push(Some(200));
+        codes.push("C-NULL-KEY".to_owned());
+        statuses.push("active");
+
+        ids.push(Some(999));
+        parent_ids.push(Some(100));
+        codes.push("C-EXCLUDED".to_owned());
+        statuses.push("deleted");
+
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(Int64Array::from(ids)),
+                Arc::new(Int64Array::from(parent_ids)),
+                Arc::new(StringArray::from(codes)),
+                Arc::new(StringArray::from(statuses)),
+            ],
+        )
+        .expect("union batch");
+
+        let filtered = transform.apply(batch.clone()).expect("apply union");
+        // All rows 40..60 (20 rows) + row 60 (null id, parent 200) must be kept, plus some from 0..40.
+        assert!(filtered.num_rows() > 21);
+
+        // Verify the NULL-id row survived in `filtered` while excluded row did not.
+        let filtered_codes = filtered
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("code col");
+        let kept_code_values: Vec<&str> = (0..filtered.num_rows())
+            .map(|i| filtered_codes.value(i))
+            .collect();
+        assert!(kept_code_values.contains(&"C-NULL-KEY"));
+        assert!(!kept_code_values.contains(&"C-EXCLUDED"));
+
+        // Verify exported key sets match direct export_kept_keys on `filtered`.
+        export_kept_keys(&filtered, &exports, &[vec![0], vec![2]], &ref_store).expect("ref export");
+
+        for (export, col_indices) in [(&id_export, vec![0usize]), (&code_export, vec![2usize])] {
+            store.seal_key_set(&export.id).expect("seal store");
+            ref_store.seal_key_set(&export.id).expect("seal ref_store");
+
+            let encoder = BatchKeyEncoder::try_new(&batch, &col_indices).expect("encoder");
+            let mut buf = Vec::new();
+            let mut probe_store = Vec::with_capacity(batch.num_rows());
+            let mut probe_ref = Vec::with_capacity(batch.num_rows());
+            for r in 0..batch.num_rows() {
+                if encoder.encode_row_into(r, &mut buf).expect("encode") {
+                    probe_store.push(Some(store.hash_key(&buf)));
+                    probe_ref.push(Some(ref_store.hash_key(&buf)));
+                } else {
+                    probe_store.push(None);
+                    probe_ref.push(None);
+                }
+            }
+            let actual = store
+                .contains_digests(&export.id, &probe_store)
+                .expect("contains actual");
+            let expected = ref_store
+                .contains_digests(&export.id, &probe_ref)
+                .expect("contains expected");
+            assert_eq!(
+                actual, expected,
+                "union exported digests mismatch for {:?}",
+                export.id.columns
+            );
+        }
     }
 }
