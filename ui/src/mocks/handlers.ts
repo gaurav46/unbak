@@ -1026,7 +1026,7 @@ const PQC_REPLAY_CACHE_TTL_MS = 600_000;
 const textEncoder = new TextEncoder();
 
 function toBase64Url(bytes: Uint8Array): string {
-  return bytesToBase64(bytes).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+  return bytesToBase64(bytes).replaceAll('+', '-').replaceAll('/', '_').replace(/=+$/g, '');
 }
 
 async function computeEnvelopeReplayDigest(envelope: PqcEncryptedEnvelope): Promise<string> {
@@ -1241,7 +1241,7 @@ function findForbiddenCredentialKey(value: unknown, path = ''): string | null {
   if (value && typeof value === 'object' && !Array.isArray(value)) {
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
       const next = path ? `${path}.${k}` : k;
-      const normalized = k.toLowerCase().replace(/-/g, '_');
+      const normalized = k.toLowerCase().replaceAll('-', '_');
       if (
         path === '' &&
         normalized === 'tls_client_secret_id' &&
@@ -3245,9 +3245,9 @@ export const handlers: HttpHandler[] = [
           kid: pqc.tokenKeyId,
         }),
       )
-        .replace(/\+/g, '-')
-        .replace(/\//g, '_')
-        .replace(/=+$/, '')}.${id.replace(/-/g, '')}`;
+        .replaceAll('+', '-')
+        .replaceAll('/', '_')
+        .replace(/=+$/, '')}.${id.replaceAll('-', '')}`;
       const stored = {
         id,
         user_id: caller.id,
@@ -3573,7 +3573,7 @@ export const handlers: HttpHandler[] = [
         throw validation('expires_in_hours must be between 1 and 168');
       }
       const id = nextMockId(MOCK_ID_KIND.user);
-      const rawToken = `unbak_inv_${id.replace(/-/g, '')}.${Math.random().toString(36).slice(2, 14)}`;
+      const rawToken = `unbak_inv_${id.replaceAll('-', '')}.${Math.random().toString(36).slice(2, 14)}`;
       const nowIso = new Date().toISOString();
       const expiresAt = new Date(Date.now() + hours * 3600 * 1000).toISOString();
       const smtpActive = state.smtpSettings.configured;
@@ -3626,7 +3626,7 @@ export const handlers: HttpHandler[] = [
     if (inv.status !== 'pending') {
       throw conflict(`cannot resend invitation in status \`${inv.status}\``);
     }
-    const rawToken = `unbak_inv_${inv.id.replace(/-/g, '')}.${Math.random().toString(36).slice(2, 14)}`;
+    const rawToken = `unbak_inv_${inv.id.replaceAll('-', '')}.${Math.random().toString(36).slice(2, 14)}`;
     const nowIso = new Date().toISOString();
     inv.raw_token = rawToken;
     inv.expires_at = new Date(Date.now() + 72 * 3600 * 1000).toISOString();
@@ -3799,7 +3799,7 @@ export const handlers: HttpHandler[] = [
       );
       if (matched && matched.email) {
         const id = nextMockId(MOCK_ID_KIND.user);
-        const rawToken = `unbak_rst_${id.replace(/-/g, '')}.${Math.random().toString(36).slice(2, 14)}`;
+        const rawToken = `unbak_rst_${id.replaceAll('-', '')}.${Math.random().toString(36).slice(2, 14)}`;
         state.passwordResets.push({
           id,
           user_id: matched.id,
@@ -13618,8 +13618,8 @@ function compileMockRowPredicate(input: string): MockPredicateCompileResult {
         if (op === 'LIKE') {
           const escaped = strLit
             .replace(/[.+^${}()|[\]\\]/g, '\\$&')
-            .replace(/%/g, '.*')
-            .replace(/_/g, '.');
+            .replaceAll('%', '.*')
+            .replaceAll('_', '.');
           return new RegExp(`^${escaped}$`, 'i').test(val);
         }
         const numVal = Number(val);
