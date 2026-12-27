@@ -14879,4 +14879,275 @@ describe('PipelinesRunsScreen', () => {
     expect(checkTailBtn).not.toHaveAttribute('aria-busy', 'true');
     expect(checkTailBtn).not.toHaveAttribute('aria-disabled', 'true');
   });
+
+  it('defaults unset source naming mode to the selected sink default in ClonePipelineModal once sinks load', async () => {
+    const user = userEvent.setup();
+    const initialState = createInitialMockState();
+    const pipelinesWithUnsetIcebergMode = initialState.pipelines.map((p) =>
+      p.id === PIPELINE_CLAIMS ? { ...p, destination_namespace_mode: null } : p,
+    );
+    const sinksDeferred: { resolve: (() => void) | null } = { resolve: null };
+    let sinksReleased = false;
+    let capturedCloneBody: Record<string, unknown> | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(pipelinesWithUnsetIcebergMode)),
+      http.get(`${API_BASE}/sinks`, async () => {
+        if (!sinksReleased) {
+          await new Promise<void>((resolve) => {
+            sinksDeferred.resolve = resolve;
+          });
+        }
+        return HttpResponse.json(initialState.sinks);
+      }),
+      http.post(`${API_BASE}/pipelines/${PIPELINE_CLAIMS}/clone`, async ({ request }) => {
+        capturedCloneBody = (await request.clone().json()) as Record<string, unknown>;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+
+    await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
+    const dialog = await screen.findByRole('dialog', { name: /clone pipeline/i });
+
+    // While sinks are still loading, neither hardcoded ClickHouse nor Iceberg default is forced yet.
+    const sinkDefaultRadio = await within(dialog).findByRole('radio', { name: /^sink default$/i });
+    const mirrorSourceRadio = within(dialog).getByRole('radio', {
+      name: /^mirror source schema$/i,
+    });
+    expect(sinkDefaultRadio).toHaveAttribute('aria-checked', 'false');
+    expect(mirrorSourceRadio).toHaveAttribute('aria-checked', 'false');
+
+    // Once sinks finish loading, effectiveNamingMode reactively resolves to Iceberg's source_defined default.
+    sinksReleased = true;
+    sinksDeferred.resolve?.();
+    await waitFor(() => expect(mirrorSourceRadio).toHaveAttribute('aria-checked', 'true'));
+    expect(sinkDefaultRadio).toHaveAttribute('aria-checked', 'false');
+
+    await user.click(within(dialog).getByRole('button', { name: /^clone pipeline$/i }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(capturedCloneBody).toHaveProperty('destination_namespace_mode', 'source_defined');
+  });
+
+  it('reconciles naming mode on sink kind switch while preserving explicit selections and inherited custom mode in ClonePipelineModal', async () => {
+    const user = userEvent.setup();
+    let capturedCloneBody: Record<string, unknown> | null = null;
+
+    server.use(
+      http.post(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/clone`, async ({ request }) => {
+        capturedCloneBody = (await request.clone().json()) as Record<string, unknown>;
+        return undefined;
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    // 1. Switching from a ClickHouse policy to an Iceberg policy reconciles the default to source_defined,
+    // even if the operator edited table prefix without changing the naming mode.
+    await user.click(
+      screen.getByRole('button', { name: /^clone clinical-lowerenv-to-clickhouse$/i }),
+    );
+    const dialog1 = await screen.findByRole('dialog', { name: /clone pipeline/i });
+    const sinkDefault1 = await within(dialog1).findByRole('radio', { name: /^sink default$/i });
+    const mirrorSource1 = within(dialog1).getByRole('radio', { name: /^mirror source schema$/i });
+    expect(sinkDefault1).toHaveAttribute('aria-checked', 'true');
+
+    const prefixInput1 = within(dialog1).getByLabelText(/table prefix/i);
+    await user.clear(prefixInput1);
+    await user.type(prefixInput1, 'copy_');
+
+    const claimsOption1 = await within(dialog1).findByRole('option', {
+      name: 'Claims Sandbox Subset',
+    });
+    await user.selectOptions(within(dialog1).getByLabelText(/^policy$/i), claimsOption1);
+    await waitFor(() => expect(mirrorSource1).toHaveAttribute('aria-checked', 'true'));
+    await waitFor(() => expect(within(dialog1).getByLabelText(/policy version/i)).toHaveValue('1'));
+
+    await user.click(within(dialog1).getByRole('button', { name: /^clone pipeline$/i }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(capturedCloneBody).toHaveProperty('destination_namespace_mode', 'source_defined');
+    expect(capturedCloneBody).toHaveProperty('destination_table_prefix', 'copy_');
+
+    // 2. Explicit user mode selection stays intact across sink kind changes.
+    capturedCloneBody = null;
+    await user.click(
+      screen.getByRole('button', { name: /^clone clinical-lowerenv-to-clickhouse$/i }),
+    );
+    const dialog2 = await screen.findByRole('dialog', { name: /clone pipeline/i });
+    const nameInput2 = within(dialog2).getByLabelText(/new pipeline name/i);
+    await user.clear(nameInput2);
+    await user.type(nameInput2, 'clinical-explicit-mode-copy');
+    const sinkDefault2 = await within(dialog2).findByRole('radio', { name: /^sink default$/i });
+    const mirrorSource2 = within(dialog2).getByRole('radio', { name: /^mirror source schema$/i });
+    await user.click(mirrorSource2);
+    expect(mirrorSource2).toHaveAttribute('aria-checked', 'true');
+    await user.click(sinkDefault2);
+    expect(sinkDefault2).toHaveAttribute('aria-checked', 'true');
+
+    const claimsOption2 = await within(dialog2).findByRole('option', {
+      name: 'Claims Sandbox Subset',
+    });
+    await user.selectOptions(within(dialog2).getByLabelText(/^policy$/i), claimsOption2);
+    await waitFor(() => expect(within(dialog2).getByLabelText(/policy version/i)).toHaveValue('1'));
+    expect(sinkDefault2).toHaveAttribute('aria-checked', 'true');
+
+    await user.click(within(dialog2).getByRole('button', { name: /^clone pipeline$/i }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(capturedCloneBody).toHaveProperty('destination_namespace_mode', 'destination_defined');
+  });
+
+  it('preserves inherited custom mode across sink switches and non-default source mode on same-sink-kind switches in ClonePipelineModal', async () => {
+    const user = userEvent.setup();
+    const initialState = createInitialMockState();
+    const clinicalPolicy = initialState.policies.find((p) => p.id === POLICY_CLINICAL)!;
+    const secondClickhousePolicyId = '00000000-0000-4000-8008-000000000099';
+    const secondClickhousePolicy = {
+      ...clinicalPolicy,
+      id: secondClickhousePolicyId,
+      name: 'Secondary ClickHouse Policy',
+      latest_approved_version: 1,
+    };
+    const policiesWithSecondCh = [...initialState.policies, secondClickhousePolicy];
+    const customAndSameSinkPipelines: Pipeline[] = initialState.pipelines.map((p) =>
+      p.id === PIPELINE_CLINICAL
+        ? {
+            ...p,
+            destination_namespace_mode: 'custom',
+            destination_namespace_format: 'tenant_${SOURCE_NAMESPACE}',
+            destination_table_prefix: 'stg_',
+          }
+        : p,
+    );
+    const sameSinkPipelineId = '00000000-0000-4000-8011-000000000099';
+    const baseClinicalPipeline = initialState.pipelines.find((p) => p.id === PIPELINE_CLINICAL)!;
+    customAndSameSinkPipelines.push({
+      ...baseClinicalPipeline,
+      id: sameSinkPipelineId,
+      name: 'clinical-mirror-ch',
+      destination_namespace_mode: 'source_defined',
+      destination_namespace_format: null,
+      destination_table_prefix: 'ch_',
+    });
+
+    let capturedCustomBody: Record<string, unknown> | null = null;
+    let capturedSameSinkBody: Record<string, unknown> | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json(policiesWithSecondCh)),
+      http.get(`${API_BASE}/policies/${secondClickhousePolicyId}/versions`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8009-000000000099',
+            policy_id: secondClickhousePolicyId,
+            version: 1,
+            state: 'approved',
+            author_id: clinicalPolicy.created_by,
+            created_at: '2026-11-18T09:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/policies/${secondClickhousePolicyId}/versions/1`, () =>
+        HttpResponse.json({
+          id: '00000000-0000-4000-8009-000000000099',
+          policy_id: secondClickhousePolicyId,
+          version: 1,
+          state: 'approved',
+          author_id: clinicalPolicy.created_by,
+          definition: { tables: [] },
+          created_at: '2026-11-18T09:00:00Z',
+        }),
+      ),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(customAndSameSinkPipelines)),
+      http.post(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/clone`, async ({ request }) => {
+        capturedCustomBody = (await request.clone().json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            ...baseClinicalPipeline,
+            id: '00000000-0000-4000-8011-000000000101',
+            name:
+              typeof capturedCustomBody.name === 'string'
+                ? capturedCustomBody.name
+                : 'cloned-custom',
+          },
+          { status: 201 },
+        );
+      }),
+      http.post(`${API_BASE}/pipelines/${sameSinkPipelineId}/clone`, async ({ request }) => {
+        capturedSameSinkBody = (await request.clone().json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            ...baseClinicalPipeline,
+            id: '00000000-0000-4000-8011-000000000102',
+            name:
+              typeof capturedSameSinkBody.name === 'string'
+                ? capturedSameSinkBody.name
+                : 'cloned-same-sink',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    // 1. Inherited custom mode and namespace format survive switching from ClickHouse to Iceberg.
+    await user.click(
+      screen.getByRole('button', { name: /clone clinical-lowerenv-to-clickhouse/i }),
+    );
+    const customDialog = await screen.findByRole('dialog', { name: /clone pipeline/i });
+    const customRadio = await within(customDialog).findByRole('radio', {
+      name: /^custom template$/i,
+    });
+    expect(customRadio).toHaveAttribute('aria-checked', 'true');
+    expect(within(customDialog).getByLabelText(/namespace format/i)).toHaveValue(
+      'tenant_${SOURCE_NAMESPACE}',
+    );
+
+    const claimsOption = await within(customDialog).findByRole('option', {
+      name: 'Claims Sandbox Subset',
+    });
+    await user.selectOptions(within(customDialog).getByLabelText(/^policy$/i), claimsOption);
+    await waitFor(() =>
+      expect(within(customDialog).getByLabelText(/policy version/i)).toHaveValue('1'),
+    );
+    expect(customRadio).toHaveAttribute('aria-checked', 'true');
+    expect(within(customDialog).getByLabelText(/namespace format/i)).toHaveValue(
+      'tenant_${SOURCE_NAMESPACE}',
+    );
+
+    await user.click(within(customDialog).getByRole('button', { name: /^clone pipeline$/i }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(capturedCustomBody).toHaveProperty('destination_namespace_mode', 'custom');
+    expect(capturedCustomBody).toHaveProperty(
+      'destination_namespace_format',
+      'tenant_${SOURCE_NAMESPACE}',
+    );
+    expect(capturedCustomBody).toHaveProperty('destination_table_prefix', 'stg_');
+
+    // 2. Switching between two ClickHouse policies (same sink kind) keeps non-default source_defined mode.
+    await user.click(screen.getByRole('button', { name: /clone clinical-mirror-ch/i }));
+    const sameSinkDialog = await screen.findByRole('dialog', { name: /clone pipeline/i });
+    const mirrorRadio = await within(sameSinkDialog).findByRole('radio', {
+      name: /^mirror source schema$/i,
+    });
+    expect(mirrorRadio).toHaveAttribute('aria-checked', 'true');
+
+    await user.selectOptions(
+      within(sameSinkDialog).getByLabelText(/^policy$/i),
+      secondClickhousePolicyId,
+    );
+    await waitFor(() =>
+      expect(within(sameSinkDialog).getByLabelText(/policy version/i)).toHaveValue('1'),
+    );
+    expect(mirrorRadio).toHaveAttribute('aria-checked', 'true');
+
+    await user.click(within(sameSinkDialog).getByRole('button', { name: /^clone pipeline$/i }));
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+    expect(capturedSameSinkBody).toHaveProperty('destination_namespace_mode', 'source_defined');
+    expect(capturedSameSinkBody).toHaveProperty('destination_table_prefix', 'ch_');
+  });
 });
