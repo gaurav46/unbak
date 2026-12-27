@@ -10,6 +10,11 @@ import type {
   PolicySubsetEstimateRequest,
   PolicySubsetEstimateResponse,
 } from '../api/types';
+import {
+  MAX_LAZY_RETRIES,
+  resetAllLazyLoaders,
+  setLazyImportInterceptor,
+} from '../lib/lazyWithRetry';
 import * as policyColumnRows from '../lib/policyColumnRows';
 import * as policyDiff from '../lib/policyDiff';
 import * as policyDraftStorage from '../lib/policyDraftStorage';
@@ -187,7 +192,7 @@ describe('PolicyEditorScreen', () => {
 
     // Edit tokenization key name via Transform & Preset drawer and verify summary pill updates.
     await user.click(screen.getByRole('button', { name: /configure parameters for mrn/i }));
-    const presetDrawer = screen.getByRole('dialog', { name: /transform & preset/i });
+    const presetDrawer = await screen.findByRole('dialog', { name: /transform & preset/i });
     const keyInput = within(presetDrawer).getByLabelText(/^key name$/i);
     await user.clear(keyInput);
     await user.type(keyInput, 'custom-mrn-key');
@@ -1349,7 +1354,7 @@ describe('PolicyEditorScreen', () => {
 
     // Default selection is the active approved baseline (v2) showing Diff v2 -> v3 (Latest).
     expect(within(drawer).getByText(/diff v2 → v3 \(latest\)/i)).toBeInTheDocument();
-    expect(within(drawer).getByTestId('version-history-diff-table')).toBeInTheDocument();
+    expect(await within(drawer).findByTestId('version-history-diff-table')).toBeInTheDocument();
 
     // Filter by Approved -> only v2 remains.
     await user.click(within(drawer).getByRole('button', { name: /^approved$/i }));
@@ -1588,7 +1593,7 @@ describe('PolicyEditorScreen', () => {
 
     const diffPanel = screen.getByTestId('policy-baseline-diff');
     expect(diffPanel).toHaveTextContent(/diff approved v2 -> v3/i);
-    expect(diffPanel).toHaveTextContent(/column zip_code/i);
+    expect(await within(diffPanel).findByText(/column zip_code/i)).toBeInTheDocument();
 
     // Switch to Analytics Prod Export (v1 draft, no approved version) -> Initial version baseline.
     const policiesAside = screen.getByRole('complementary', { name: /^policies$/i });
@@ -3237,7 +3242,7 @@ describe('PolicyEditorScreen', () => {
     }
 
     await user.click(
-      within(screen.getByTestId('policy-subsetting-panel')).getByRole('button', {
+      await within(screen.getByTestId('policy-subsetting-panel')).findByRole('button', {
         name: /add virtual fk/i,
       }),
     );
@@ -7082,5 +7087,93 @@ describe('PolicyEditorScreen submission locks and re-entry protection', () => {
     await waitFor(() =>
       expect(screen.getByText(/restored policy "Legacy Billing Masking"/i)).toBeInTheDocument(),
     );
+  });
+
+  it('does not dynamically import inactive drawers, dialogs, diff table, preview panel, or subsetting body on initial load when subsetting is disabled', async () => {
+    resetAllLazyLoaders();
+    const loadedIds: string[] = [];
+    setLazyImportInterceptor((id, importer) => {
+      if (id) {
+        loadedIds.push(id);
+      }
+      return importer();
+    });
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    const forbiddenInitialIds = [
+      'column-preview-drawer',
+      'template-editor-drawer',
+      'transform-preset-drawer',
+      'policy-diff-table',
+      'policy-version-history-drawer',
+      'policy-virtual-foreign-keys-modal',
+      'pre-submit-diff-dialog',
+      'recommended-rules-drawer',
+      'table-preview-panel',
+      'subsetting-panel-body',
+    ];
+    for (const lazyId of forbiddenInitialIds) {
+      expect(loadedIds).not.toContain(lazyId);
+    }
+  });
+
+  it('isolates lazy drawer chunk failures in DialogErrorBoundary, preserves unsaved policy edits, and recovers on retry', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    resetAllLazyLoaders();
+    const user = userEvent.setup();
+
+    let shouldFailChunk = true;
+    let attempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'policy-version-history-drawer') {
+        attempts += 1;
+        if (shouldFailChunk) {
+          return Promise.reject(
+            new TypeError(
+              'Failed to fetch dynamically imported module: PolicyVersionHistoryDrawer-err123.js',
+            ),
+          );
+        }
+      }
+      return importer();
+    });
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    // Make an unsaved edit before triggering a lazy drawer chunk failure.
+    const entityType = await screen.findByLabelText(/entity type/i);
+    await user.clear(entityType);
+    await user.type(entityType, 'unsaved_chunk_guard_entity');
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    // Open Version History while its chunk is failing -> DialogErrorBoundary catches the error.
+    await user.click(screen.getByRole('button', { name: /version history/i }));
+    const recoveryDialog = await screen.findByRole('dialog', {
+      name: /unable to open version history/i,
+    });
+    const alert = within(recoveryDialog).getByRole('alert');
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(alert).toHaveTextContent(
+      /could not be loaded after a brief network interruption\. Your unsaved policy edits are still intact\./i,
+    );
+    expect(alert).not.toHaveTextContent('PolicyVersionHistoryDrawer-err123.js');
+
+    // Unsaved edits remain intact underneath the recovery modal.
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('unsaved_chunk_guard_entity');
+
+    // Once connectivity recovers, clicking Try again calls .reset() and opens the drawer cleanly.
+    shouldFailChunk = false;
+    await user.click(within(recoveryDialog).getByRole('button', { name: 'Try again' }));
+
+    const drawer = await screen.findByRole('dialog', { name: /version history/i });
+    expect(await within(drawer).findByTestId('version-history-item-v3')).toBeInTheDocument();
+    expect(screen.getByTestId('unsaved-changes-badge')).toBeInTheDocument();
+    expect(screen.getByLabelText(/entity type/i)).toHaveValue('unsaved_chunk_guard_entity');
   });
 });

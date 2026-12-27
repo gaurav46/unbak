@@ -37,7 +37,7 @@ import { ActionButton, Checkbox, Select, TextArea, TextInput } from '../componen
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import type { PickerQueryStatus } from '../components/PickerQueryState';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
-import { SchemaDriftInlineBadge } from '../components/SchemaChangesPanel';
+import { SchemaDriftInlineBadge } from '../components/SchemaDriftInlineBadge';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SimilarColumnsPopover } from '../components/SimilarColumnsPopover';
 import { ClassificationBadge } from '../components/StatusBadge';
