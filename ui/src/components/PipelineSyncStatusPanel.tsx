@@ -432,11 +432,7 @@ export function PipelineSyncStatusPanelProfilerProvider({
   children?: ReactNode;
 }): ReactNode {
   if (import.meta.env.MODE === 'test' && SyncPanelProfilerContext) {
-    return (
-      <SyncPanelProfilerContext.Provider value={value}>
-        {children}
-      </SyncPanelProfilerContext.Provider>
-    );
+    return <SyncPanelProfilerContext value={value}>{children}</SyncPanelProfilerContext>;
   }
   return children ?? null;
 }
