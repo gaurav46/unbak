@@ -728,6 +728,10 @@ const ApprovalCard = memo(function ApprovalCard({
   const diffError = currentExportError ?? previousBaselineError ?? approvedBaselineError;
   const isWaitingForViewport =
     needsAnyExport && !isCardActive && !exportAuthorized && currentDefinition === null;
+  const isWaitingForViewportRef = useRef(isWaitingForViewport);
+  useEffect(() => {
+    isWaitingForViewportRef.current = isWaitingForViewport;
+  }, [isWaitingForViewport]);
   const armLazyLoadFocusRestore = useDismissFocusRestore({
     isVisible: isWaitingForViewport,
     returnFocusRef: activePanelRef,
@@ -745,6 +749,7 @@ const ApprovalCard = memo(function ApprovalCard({
         const hit = observerEntries[0];
         if (hit) {
           if (
+            isWaitingForViewportRef.current &&
             hit.isIntersecting &&
             lazyLoadPlaceholderRef.current?.contains(document.activeElement)
           ) {
