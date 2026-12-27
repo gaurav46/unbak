@@ -5178,7 +5178,7 @@ describe('PipelinesRunsScreen', () => {
     const partitionsRegion = within(detail).getByRole('region', { name: 'Run partitions table' });
     const table = within(partitionsRegion).getByRole('table', { name: 'Run partitions' });
     expect(table).toHaveAttribute('aria-rowcount', '501');
-    expect(table).toHaveAttribute('aria-colcount', '8');
+    expect(table).toHaveAttribute('aria-colcount', '9');
 
     const initialDataRows = within(table).getAllByRole('row').slice(1);
     expect(initialDataRows.length).toBeGreaterThan(0);
@@ -6612,7 +6612,7 @@ describe('PipelinesRunsScreen', () => {
 
     // Runs with >= 100 partitions default to the flat All partitions virtualized table.
     const flatTable = await screen.findByRole('table', { name: 'Run partitions' });
-    expect(flatTable).toHaveAttribute('aria-colcount', '8');
+    expect(flatTable).toHaveAttribute('aria-colcount', '9');
     expect(within(flatTable).getByRole('columnheader', { name: 'Duration' })).toBeInTheDocument();
 
     // Retrying row has amber styling, countdown badge, error detail, and Retry Now action.
@@ -12684,6 +12684,248 @@ describe('PipelinesRunsScreen', () => {
     expect(
       screen.queryByRole('button', { name: /resume schedule for analytics-manual-export/i }),
     ).not.toBeInTheDocument();
+  });
+
+  it('renders checkpoint progress bars, Resumed badges, and inline Reset state confirmation for operators', async () => {
+    const user = userEvent.setup();
+    const runId = '00000000-0000-4000-800d-000000009701';
+    const resetCalls: string[] = [];
+
+    let currentRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      status: 'running',
+      read_mode: 'streaming',
+      partitions_completed: 1,
+      partitions_total: 3,
+      data_committed: false,
+      post_job_results: [],
+      destination_targets: [],
+      rows_in: 450_000,
+      rows_out: 450_000,
+      bytes_written: 64_000_000,
+      key_versions: { hmac: 3 },
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-26T10:00:00Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage-9701',
+      partitions: [
+        {
+          id: '00000000-0000-4000-8010-000000009701',
+          run_id: runId,
+          partition_id: 'public.orders#000',
+          table_schema: 'public',
+          table_name: 'orders',
+          spec: { kind: 'full_table' },
+          status: 'leased',
+          attempts: 2,
+          max_attempts: 3,
+          lease_owner: 'worker-eu-west-1a',
+          lease_expires_at: '2026-12-26T10:05:00Z',
+          started_at: '2026-12-26T10:01:00Z',
+          finished_at: null,
+          error_kind: null,
+          error_detail: null,
+          next_attempt_at: null,
+          write_manifest: null,
+          checkpoint: {
+            cursor: { kind: 'key_range_offset', offset: 150000 },
+            rows_processed: 150000,
+            bytes_processed: 22000000,
+            staged_artifacts: ['part-000.parquet'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-8010-000000009702',
+          run_id: runId,
+          partition_id: 'public.events#001',
+          table_schema: 'public',
+          table_name: 'events',
+          spec: { kind: 'full_table' },
+          status: 'failed',
+          attempts: 2,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          started_at: '2026-12-26T10:00:10Z',
+          finished_at: '2026-12-26T10:01:20Z',
+          error_kind: 'transient',
+          error_detail: 'transient network reset',
+          next_attempt_at: null,
+          write_manifest: null,
+          checkpoint: {
+            cursor: { kind: 'pg_ctid', block: 1420, offset: 18 },
+            rows_processed: 50000,
+            bytes_processed: 8000000,
+            staged_artifacts: ['part-001.parquet'],
+          },
+        },
+        {
+          id: '00000000-0000-4000-8010-000000009703',
+          run_id: runId,
+          partition_id: 'public.users#002',
+          table_schema: 'public',
+          table_name: 'users',
+          spec: { kind: 'full_table' },
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          started_at: '2026-12-26T10:00:05Z',
+          finished_at: '2026-12-26T10:00:45Z',
+          error_kind: null,
+          error_detail: null,
+          next_attempt_at: null,
+          write_manifest: {
+            partition_id: 'public.users#002',
+            rows_in: 250000,
+            rows_out: 250000,
+            bytes_written: 34000000,
+            artifact_ids: ['part-002.parquet'],
+          },
+          checkpoint: {
+            cursor: { kind: 'key_range_offset', offset: 250000 },
+            rows_processed: 250000,
+            bytes_processed: 34000000,
+            staged_artifacts: ['part-002.parquet'],
+          },
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([currentRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(currentRun)),
+      http.post(
+        `${API_BASE}/runs/${runId}/partitions/:partitionId/reset-checkpoint`,
+        ({ params }) => {
+          const pid = decodeURIComponent(String(params.partitionId));
+          resetCalls.push(pid);
+          currentRun = {
+            ...currentRun,
+            partitions: currentRun.partitions.map((p) =>
+              p.id === pid || p.partition_id === pid ? { ...p, checkpoint: null } : p,
+            ),
+          };
+          return HttpResponse.json(currentRun);
+        },
+      ),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+    const allPartitionsBtn = within(detail).getByRole('button', { name: /^All partitions/i });
+    await user.click(allPartitionsBtn);
+
+    const table = within(detail).getByRole('table', { name: 'Run partitions' });
+    expect(within(table).getByRole('columnheader', { name: 'Checkpoint' })).toBeInTheDocument();
+    expect(within(table).getByText(/key 150000/)).toBeInTheDocument();
+    expect(within(table).getByText(/ctid \(1420,18\)/)).toBeInTheDocument();
+    expect(within(table).getByText('100% · 250K rows')).toBeInTheDocument();
+    expect(within(table).getAllByText('Resumed').length).toBeGreaterThanOrEqual(2);
+
+    const resetBtn = within(table).getByRole('button', {
+      name: /reset state for partition public\.events#001/i,
+    });
+    await user.click(resetBtn);
+
+    expect(within(table).getByText('Reset checkpoint to row 0?')).toBeInTheDocument();
+    await user.click(within(table).getByRole('button', { name: 'Cancel' }));
+    expect(within(table).queryByText('Reset checkpoint to row 0?')).not.toBeInTheDocument();
+
+    await user.click(
+      within(table).getByRole('button', {
+        name: /reset state for partition public\.events#001/i,
+      }),
+    );
+    await user.click(
+      within(table).getByRole('button', {
+        name: /confirm reset checkpoint for partition public\.events#001/i,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(resetCalls).toEqual(['00000000-0000-4000-8010-000000009702']);
+      expect(within(table).queryByText(/ctid \(1420,18\)/)).not.toBeInTheDocument();
+    });
+    expect(within(table).getByText('No checkpoint')).toBeInTheDocument();
+  });
+
+  it('disables inline Reset state controls for users without runs:execute permission', async () => {
+    const user = userEvent.setup();
+    const runId = '00000000-0000-4000-800d-000000009702';
+
+    const viewerRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      snapshot_id: '00000000-0000-4000-8003-000000000001',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      status: 'failed',
+      read_mode: 'streaming',
+      partitions_completed: 0,
+      partitions_total: 1,
+      data_committed: false,
+      post_job_results: [],
+      destination_targets: [],
+      rows_in: 50_000,
+      rows_out: 50_000,
+      bytes_written: 8_000_000,
+      key_versions: { hmac: 3 },
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-26T10:00:00Z',
+      finished_at: '2026-12-26T10:01:00Z',
+      commit_id: null,
+      stage_id: 'stage-9702',
+      partitions: [
+        {
+          id: '00000000-0000-4000-8010-000000009704',
+          run_id: runId,
+          partition_id: 'public.events#001',
+          table_schema: 'public',
+          table_name: 'events',
+          spec: { kind: 'full_table' },
+          status: 'failed',
+          attempts: 2,
+          max_attempts: 3,
+          lease_owner: null,
+          lease_expires_at: null,
+          started_at: '2026-12-26T10:00:10Z',
+          finished_at: '2026-12-26T10:01:00Z',
+          error_kind: 'transient',
+          error_detail: 'transient network reset',
+          next_attempt_at: null,
+          write_manifest: null,
+          checkpoint: {
+            cursor: { kind: 'pg_ctid', block: 1420, offset: 18 },
+            rows_processed: 50000,
+            bytes_processed: 8000000,
+            staged_artifacts: [],
+          },
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([viewerRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(viewerRun)),
+    );
+
+    renderAppAs('pat.viewer', 'pipelines');
+
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+    const allPartitionsBtn = within(detail).getByRole('button', { name: /^All partitions/i });
+    await user.click(allPartitionsBtn);
+
+    const table = within(detail).getByRole('table', { name: 'Run partitions' });
+    const resetBtn = within(table).getByRole('button', {
+      name: /reset state for partition public\.events#001/i,
+    });
+    expect(resetBtn).toBeDisabled();
   });
 
   it('labels retired policy versions honestly in EditPipelineForm, warns inline, and blocks saving until an approved version is selected', async () => {

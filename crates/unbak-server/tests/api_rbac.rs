@@ -1972,6 +1972,32 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
     .await;
     assert_eq!(st, StatusCode::CONFLICT);
 
+    // Viewer cannot reset a partition checkpoint (403).
+    let p0_row_id = failed_run["partitions"][0]["id"]
+        .as_str()
+        .expect("partition row id");
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/runs/{run_b_id}/partitions/{p0_row_id}/reset-checkpoint"),
+        Some(&viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Operator can reset a failed partition's checkpoint (200) -> checkpoint is null.
+    let (st, reset_b) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/runs/{run_b_id}/partitions/{p0_row_id}/reset-checkpoint"),
+        Some(&op_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(reset_b["partitions"][0]["checkpoint"].is_null());
+
     // Operator retries failed partitions on Run B -> transitions back to running.
     let (st, retried_b) = send_json(
         &app,

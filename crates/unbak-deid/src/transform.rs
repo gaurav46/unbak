@@ -13,11 +13,11 @@ use arrow_select::take::take;
 #[cfg(test)]
 use arrow_select::zip::zip;
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
-use unbak_core::{KeyProvider, SecretBytes, Transform};
+use unbak_core::{ByteBudget, KeyProvider, SecretBytes, Transform};
 use unbak_policy::{
     BoundPredicate, ColumnRule, CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan,
-    DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityType,
-    ParsedConstant, RowPredicate, TableMode,
+    CompiledTemplate, DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS,
+    EntityType, ParsedConstant, RowPredicate, TableMode,
 };
 use unbak_types::LogicalType;
 use zeroize::Zeroizing;
@@ -55,6 +55,7 @@ use crate::semi_structured::{
 use crate::sequential::{
     SequentialCounter, sequential_integer_array, sequential_integer_array_with_counter,
 };
+use crate::template::evaluate_template_array;
 use crate::tokenize::{CompiledTokenizePlan, tokenize_array, tokenize_array_compiled};
 
 /// Test-only counters verifying per-batch offset caching and masked conditional execution.
@@ -151,6 +152,7 @@ where
 /// `(entity_key_column, entity_type, key_ref, link_group)` tuple.
 struct BatchDeidContext<'a> {
     batch: &'a RecordBatch,
+    out_slots: Vec<Option<ArrayRef>>,
     entity_keys: BTreeMap<&'a str, EntityKeyColumn<'a>>,
     evaluated_outputs: BTreeMap<&'a str, ArrayRef>,
     date_offsets: BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>,
@@ -163,9 +165,10 @@ struct BatchDeidContext<'a> {
 }
 
 impl<'a> BatchDeidContext<'a> {
-    fn new(batch: &'a RecordBatch) -> Self {
+    fn new(batch: &'a RecordBatch, output_col_count: usize) -> Self {
         Self {
             batch,
+            out_slots: vec![None; output_col_count],
             entity_keys: BTreeMap::new(),
             evaluated_outputs: BTreeMap::new(),
             date_offsets: BTreeMap::new(),
@@ -211,6 +214,9 @@ pub struct DeidTransform {
     /// retries until coordinator-backed range leasing is implemented).
     base_sequential_counters: Vec<Option<SequentialCounter>>,
     conditional_sequential_counters: Vec<Option<SequentialCounter>>,
+    base_template: Vec<Option<CompiledTemplate>>,
+    conditional_template: Vec<Option<CompiledTemplate>>,
+    output_col_indices: BTreeMap<String, usize>,
     conditional_rules_by_column: Vec<Vec<usize>>,
     bound_schema: RwLock<Option<Arc<BoundSchemaCache>>>,
     bound_excludes: RwLock<Option<Arc<BoundPredicateCache>>>,
@@ -220,6 +226,7 @@ pub struct DeidTransform {
     categorical_profiles: BTreeMap<String, CategoricalProfile>,
     entity_links: Option<EntityLinkMap>,
     date_ref: DateShiftRef,
+    byte_budget: Option<Arc<ByteBudget>>,
 }
 
 impl fmt::Debug for DeidTransform {
@@ -268,6 +275,7 @@ impl DeidTransform {
             base_tokenize,
             base_column_hmac,
             base_sequential_counters,
+            base_template,
         ) = compile_base_column_plans(&plan, &table_name, &keys, &mut categorical_profilers)?;
 
         let (
@@ -279,6 +287,7 @@ impl DeidTransform {
             conditional_tokenize,
             conditional_column_hmac,
             conditional_sequential_counters,
+            conditional_template,
         ) = compile_conditional_rules(
             &plan,
             &table_name,
@@ -288,6 +297,10 @@ impl DeidTransform {
         )?;
 
         let column_eval_order = compute_column_eval_order(&plan, &output_col_indices);
+        let owned_output_col_indices: BTreeMap<String, usize> = output_col_indices
+            .into_iter()
+            .map(|(k, v)| (k.to_owned(), v))
+            .collect();
 
         Ok(Self {
             plan,
@@ -307,6 +320,9 @@ impl DeidTransform {
             conditional_column_hmac,
             base_sequential_counters,
             conditional_sequential_counters,
+            base_template,
+            conditional_template,
+            output_col_indices: owned_output_col_indices,
             conditional_rules_by_column,
             bound_schema: RwLock::new(None),
             bound_excludes: RwLock::new(None),
@@ -316,7 +332,15 @@ impl DeidTransform {
             categorical_profiles: BTreeMap::new(),
             entity_links: None,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
+            byte_budget: None,
         })
+    }
+
+    /// Attach an optional [`ByteBudget`] so template output buffers are charged before allocation.
+    #[must_use]
+    pub fn with_byte_budget(mut self, budget: Arc<ByteBudget>) -> Self {
+        self.byte_budget = Some(budget);
+        self
     }
 
     /// Attach an optional `patient ↔ member` [`EntityLinkMap`] so `member` entities inherit their
@@ -478,8 +502,9 @@ impl DeidTransform {
 
         let n = filtered.num_rows();
 
-        // 2. Per-batch context holding lazily borrowed entity-key columns and date-shift caches.
-        let mut ctx = BatchDeidContext::new(&filtered);
+        // 2. Per-batch context holding lazily borrowed entity-key columns, date-shift caches,
+        //    and pre-allocated output slots for topological template evaluation.
+        let mut ctx = BatchDeidContext::new(&filtered, self.plan.output_columns.len());
         #[cfg(test)]
         {
             ctx.stats = exclusion_stats;
@@ -501,9 +526,9 @@ impl DeidTransform {
             }
         }
 
-        // 4. Transform each output column in topological dependency order (so chained partitioned
-        //    categorical columns see their parent's resampled values), then assemble in exact
-        //    compiled output order (hidden & Drop columns are never emitted).
+        // 4. Transform each output column in unified topological order (covering both
+        //    partitioned categorical `partition_by` and `Template` sibling references), then
+        //    assemble in exact compiled output order (hidden & Drop columns are never emitted).
         let out_arrays =
             self.evaluate_output_columns(&filtered, &bound_schema, &cond_masks, n, &mut ctx)?;
 
@@ -526,7 +551,6 @@ impl DeidTransform {
         n: usize,
         ctx: &mut BatchDeidContext<'a>,
     ) -> Result<Vec<ArrayRef>> {
-        let mut out_slots: Vec<Option<ArrayRef>> = vec![None; self.plan.output_columns.len()];
         let mut active_overrides = Vec::new();
         let mut winning_slot = Vec::new();
         for &col_idx in &self.column_eval_order {
@@ -571,11 +595,11 @@ impl DeidTransform {
             )?;
             ctx.evaluated_outputs
                 .insert(col_plan.name.as_str(), Arc::clone(&out_col));
-            out_slots[col_idx] = Some(out_col);
+            ctx.out_slots[col_idx] = Some(out_col);
         }
 
-        out_slots
-            .into_iter()
+        ctx.out_slots
+            .drain(..)
             .enumerate()
             .map(|(col_idx, slot)| {
                 slot.ok_or_else(|| DeidError::MissingColumn {
@@ -620,6 +644,9 @@ impl DeidTransform {
                 self.conditional_sequential_counters
                     .get(cond_idx)
                     .and_then(Option::as_ref),
+                self.conditional_template
+                    .get(cond_idx)
+                    .and_then(Option::as_ref),
                 cond.entity_type.as_ref().or(col_plan.entity_type.as_ref()),
                 cond.entity_key_column
                     .as_deref()
@@ -646,6 +673,7 @@ impl DeidTransform {
                 self.base_sequential_counters
                     .get(col_idx)
                     .and_then(Option::as_ref),
+                self.base_template.get(col_idx).and_then(Option::as_ref),
                 col_plan.entity_type.as_ref(),
                 col_plan.entity_key_column.as_deref(),
                 col_plan.consistency_key_column.as_deref(),
@@ -1033,6 +1061,7 @@ impl DeidTransform {
         compiled_tokenize: Option<&'a CompiledTokenizePlan>,
         compiled_column_hmac: Option<&'a CompiledColumnRuleHmac>,
         compiled_sequential_counter: Option<&'a SequentialCounter>,
+        compiled_template: Option<&'a CompiledTemplate>,
         entity_type: Option<&'a EntityType>,
         entity_key_column: Option<&'a str>,
         consistency_key_column: Option<&'a str>,
@@ -1535,6 +1564,51 @@ impl DeidTransform {
                     &mut ctx.categorical_rng,
                 )
             }
+            ColumnRule::Template {
+                template,
+                preserve_nulls,
+                on_null_reference,
+            } => {
+                let owned_compiled;
+                let compiled = if let Some(c) = compiled_template {
+                    c
+                } else {
+                    owned_compiled = CompiledTemplate::parse(template).map_err(|err| {
+                        DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
+                            table: self.plan.table.to_string(),
+                            column: col_plan.name.clone(),
+                            reason: format!("invalid `template`: {err}"),
+                        })
+                    })?;
+                    &owned_compiled
+                };
+                let mut sibling_arrays: BTreeMap<&str, &ArrayRef> = BTreeMap::new();
+                for ref_col in compiled.referenced_columns_ordered() {
+                    let ref_idx =
+                        *self
+                            .output_col_indices
+                            .get(ref_col.as_str())
+                            .ok_or_else(|| DeidError::MissingColumn {
+                                column: ref_col.clone(),
+                            })?;
+                    let arr = ctx.out_slots[ref_idx].as_ref().ok_or_else(|| {
+                        DeidError::MissingColumn {
+                            column: ref_col.clone(),
+                        }
+                    })?;
+                    sibling_arrays.insert(ref_col.as_str(), arr);
+                }
+                evaluate_template_array(
+                    &col_plan.name,
+                    compiled,
+                    src_arr.as_ref(),
+                    &sibling_arrays,
+                    *preserve_nulls,
+                    *on_null_reference,
+                    row_indices,
+                    self.byte_budget.as_deref(),
+                )
+            }
         }
     }
 
@@ -1818,17 +1892,32 @@ fn compute_column_eval_order(
     let n = plan.output_columns.len();
     let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut has_any_dep = false;
-    let mut add_deps_for = |idx: usize, rule: &ColumnRule| {
-        if let ColumnRule::Categorical { partition_by, .. } = rule {
+    let mut add_deps_for = |idx: usize, rule: &ColumnRule| match rule {
+        ColumnRule::Categorical { partition_by, .. } => {
             for part_col in partition_by {
                 if let Some(&dep_idx) = output_col_indices.get(part_col.as_str())
                     && dep_idx != idx
+                    && !deps[idx].contains(&dep_idx)
                 {
                     deps[idx].push(dep_idx);
                     has_any_dep = true;
                 }
             }
         }
+        ColumnRule::Template { template, .. } => {
+            if let Ok(compiled) = CompiledTemplate::parse(template) {
+                for dep_col in compiled.referenced_columns() {
+                    if let Some(&dep_idx) = output_col_indices.get(dep_col.as_str())
+                        && dep_idx != idx
+                        && !deps[idx].contains(&dep_idx)
+                    {
+                        deps[idx].push(dep_idx);
+                        has_any_dep = true;
+                    }
+                }
+            }
+        }
+        _ => {}
     };
     for (idx, col_plan) in plan.output_columns.iter().enumerate() {
         add_deps_for(idx, &col_plan.rule);
@@ -1960,6 +2049,24 @@ fn compile_sequential_counter_for_rule(
     }
 }
 
+fn compile_template_for_rule(
+    table_name: &str,
+    column: &str,
+    rule: &ColumnRule,
+) -> Result<Option<CompiledTemplate>> {
+    let ColumnRule::Template { template, .. } = rule else {
+        return Ok(None);
+    };
+    let compiled = CompiledTemplate::parse(template).map_err(|err| {
+        DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: column.to_owned(),
+            reason: format!("invalid `template`: {err}"),
+        })
+    })?;
+    Ok(Some(compiled))
+}
+
 type CompiledBasePlans<'a> = (
     HashMap<&'a str, usize>,
     Vec<Option<CompiledSemiStructuredPlan>>,
@@ -1969,6 +2076,7 @@ type CompiledBasePlans<'a> = (
     Vec<Option<CompiledTokenizePlan>>,
     Vec<Option<CompiledColumnRuleHmac>>,
     Vec<Option<SequentialCounter>>,
+    Vec<Option<CompiledTemplate>>,
 );
 
 fn compile_base_column_plans<'a>(
@@ -1986,6 +2094,7 @@ fn compile_base_column_plans<'a>(
     let mut base_tokenize = Vec::with_capacity(plan.output_columns.len());
     let mut base_column_hmac = Vec::with_capacity(plan.output_columns.len());
     let mut base_sequential_counters = Vec::with_capacity(plan.output_columns.len());
+    let mut base_template = Vec::with_capacity(plan.output_columns.len());
 
     for (col_idx, col_plan) in plan.output_columns.iter().enumerate() {
         output_col_indices
@@ -2030,6 +2139,11 @@ fn compile_base_column_plans<'a>(
             &col_plan.name,
             &col_plan.rule,
         )?);
+        base_template.push(compile_template_for_rule(
+            table_name,
+            &col_plan.name,
+            &col_plan.rule,
+        )?);
         register_categorical_profiler(categorical_profilers, &col_plan.name, &col_plan.rule);
     }
 
@@ -2042,6 +2156,7 @@ fn compile_base_column_plans<'a>(
         base_tokenize,
         base_column_hmac,
         base_sequential_counters,
+        base_template,
     ))
 }
 
@@ -2054,6 +2169,7 @@ type CompiledConditionalPlans = (
     Vec<Option<CompiledTokenizePlan>>,
     Vec<Option<CompiledColumnRuleHmac>>,
     Vec<Option<SequentialCounter>>,
+    Vec<Option<CompiledTemplate>>,
 );
 
 fn compile_conditional_rules(
@@ -2072,6 +2188,7 @@ fn compile_conditional_rules(
     let mut conditional_tokenize = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_column_hmac = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_sequential_counters = Vec::with_capacity(plan.conditional_rules.len());
+    let mut conditional_template = Vec::with_capacity(plan.conditional_rules.len());
 
     for (cond_idx, cond) in plan.conditional_rules.iter().enumerate() {
         let base_col = output_col_indices
@@ -2125,6 +2242,11 @@ fn compile_conditional_rules(
             &cond.column,
             &cond.rule,
         )?);
+        conditional_template.push(compile_template_for_rule(
+            table_name,
+            &cond.column,
+            &cond.rule,
+        )?);
         register_categorical_profiler(categorical_profilers, &cond.column, &cond.rule);
     }
 
@@ -2137,6 +2259,7 @@ fn compile_conditional_rules(
         conditional_tokenize,
         conditional_column_hmac,
         conditional_sequential_counters,
+        conditional_template,
     ))
 }
 
@@ -3014,6 +3137,7 @@ mod tests {
                 conditional_rules: cond_rules,
                 entity_binding: None,
                 required_key_refs: BTreeSet::new(),
+                evaluation_order: vec![0],
             };
 
         // 1. Invalid JSONPath syntax in base column fails fast in `from_plan`.
@@ -3617,6 +3741,7 @@ mod tests {
             conditional_rules: vec![],
             entity_binding: None,
             required_key_refs: BTreeSet::from(["k-fake".to_owned(), "k-shift".to_owned()]),
+            evaluation_order: (0..7).collect(),
         };
 
         let xform = DeidTransform::from_plan(plan, &keys).await.expect("xform");
@@ -4209,6 +4334,7 @@ mod tests {
             conditional_rules: vec![],
             entity_binding: None,
             required_key_refs: BTreeSet::new(),
+            evaluation_order: vec![0],
         };
 
         let transform = DeidTransform::from_plan(plan, &keys)
@@ -4546,7 +4672,7 @@ mod tests {
     ) -> ArrayRef {
         let col_plan = &xform.plan.output_columns[output_col_idx];
         let src_arr = batch.column(input_col_idx);
-        let mut ctx = BatchDeidContext::new(batch);
+        let mut ctx = BatchDeidContext::new(batch, xform.plan.output_columns.len());
         let mut current = xform
             .apply_column_slot(output_col_idx, col_plan, None, src_arr, None, &mut ctx)
             .expect("oracle base");
@@ -7336,5 +7462,204 @@ mod tests {
         assert!(msg.contains("diagnosis_code"));
         assert!(!msg.contains("DEPT_1"));
         assert!(!msg.contains("DX_1"));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn dag_template_evaluates_siblings_before_dependents_and_preserves_column_order() {
+        use unbak_policy::NullReferenceBehavior;
+
+        let keys = test_keys().await;
+        let table = TableId::new("dbo", "employees");
+        // Schema intentionally places `work_email` and `summary` BEFORE `first_name` and `last_name`.
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col_meta(0, "employee_id", LogicalType::Int64, false),
+                col_meta(1, "work_email", LogicalType::Utf8, true),
+                col_meta(2, "summary", LogicalType::Utf8, true),
+                col_meta(3, "first_name", LogicalType::Utf8, true),
+                col_meta(4, "last_name", LogicalType::Utf8, true),
+            ],
+            primary_key: vec!["employee_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+
+        let policy = PolicySpec {
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            id: "pol-template-dag".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
+                table: table.clone(),
+                columns: vec![
+                    ColumnPolicy::new("employee_id", ColumnRule::Drop),
+                    ColumnPolicy::new(
+                        "work_email",
+                        ColumnRule::Template {
+                            template: "{{ first_name | downcase }}.{{ last_name | downcase }}@example.test"
+                                .to_owned(),
+                            preserve_nulls: true,
+                            on_null_reference: NullReferenceBehavior::Empty,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "summary",
+                        ColumnRule::Template {
+                            template: "{{ first_name | slice: 0, 1 | upcase }}. {{ last_name }} <{{ work_email }}>".to_owned(),
+                            preserve_nulls: true,
+                            on_null_reference: NullReferenceBehavior::PropagateNull,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "first_name",
+                        ColumnRule::Fake {
+                            key_ref: "k-fake".to_owned(),
+                            kind: FakeKind::FirstName,
+                            link_group: None,
+                            consistent_with: None,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "last_name",
+                        ColumnRule::Fake {
+                            key_ref: "k-fake".to_owned(),
+                            kind: FakeKind::LastName,
+                            link_group: None,
+                            consistent_with: None,
+                        },
+                    ),
+                ],
+                row_rules: vec![],
+                entity_binding: Some(EntityBinding {
+                    table: table.clone(),
+                    primary_entity: EntityType::Patient,
+                    key_column: "employee_id".to_owned(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+
+        let classifications = BTreeMap::from([
+            ("employee_id".to_owned(), ClassificationLabel::PhiDirect),
+            ("work_email".to_owned(), ClassificationLabel::PhiDirect),
+            ("summary".to_owned(), ClassificationLabel::PhiDirect),
+            ("first_name".to_owned(), ClassificationLabel::PhiDirect),
+            ("last_name".to_owned(), ClassificationLabel::PhiDirect),
+        ]);
+        let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
+        // Verify original output column order is preserved.
+        let out_names: Vec<&str> = plan
+            .output_columns
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(
+            out_names,
+            vec!["work_email", "summary", "first_name", "last_name"]
+        );
+        // Verify evaluation_order evaluates first_name (2) and last_name (3) before work_email (0),
+        // and work_email (0) before summary (1).
+        let pos = |idx: usize| {
+            plan.evaluation_order
+                .iter()
+                .position(|&v| v == idx)
+                .unwrap()
+        };
+        assert!(pos(2) < pos(0));
+        assert!(pos(3) < pos(0));
+        assert!(pos(0) < pos(1));
+
+        let transform = DeidTransform::from_plan(plan, &keys)
+            .await
+            .expect("from_plan");
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("work_email", DataType::Utf8, true),
+            Field::new("summary", DataType::Utf8, true),
+            Field::new("first_name", DataType::Utf8, true),
+            Field::new("last_name", DataType::Utf8, true),
+            Field::new("employee_id", DataType::Int64, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec![
+                    Some("orig1@real.invalid"),
+                    None,
+                    Some("orig3@real.invalid"),
+                ])),
+                Arc::new(StringArray::from(vec![Some("s1"), Some("s2"), Some("s3")])),
+                Arc::new(StringArray::from(vec![Some("Alice"), Some("Bob"), None])),
+                Arc::new(StringArray::from(vec![
+                    Some("Smith"),
+                    Some("Jones"),
+                    Some("Taylor"),
+                ])),
+                Arc::new(Int64Array::from(vec![100_i64, 101, 102])),
+            ],
+        )
+        .unwrap();
+
+        let out = transform.apply_inner(&batch).expect("apply");
+        assert_eq!(out.num_columns(), 4);
+        assert_eq!(out.schema().field(0).name(), "work_email");
+        assert_eq!(out.schema().field(1).name(), "summary");
+        assert_eq!(out.schema().field(2).name(), "first_name");
+        assert_eq!(out.schema().field(3).name(), "last_name");
+
+        let emails = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let summaries = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let firsts = out
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let lasts = out
+            .column(3)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+
+        // Row 0: work_email uses transformed first_name + last_name; summary uses transformed work_email.
+        let expected_email_0 = format!(
+            "{}.{}@example.test",
+            firsts.value(0).to_lowercase(),
+            lasts.value(0).to_lowercase()
+        );
+        assert_eq!(emails.value(0), expected_email_0);
+        assert_ne!(emails.value(0), "alice.smith@example.test");
+        let expected_summary_0 = format!(
+            "{}. {} <{}>",
+            firsts.value(0).chars().next().unwrap().to_uppercase(),
+            lasts.value(0),
+            expected_email_0
+        );
+        assert_eq!(summaries.value(0), expected_summary_0);
+
+        // Row 1: work_email preserves NULL; summary has on_null_reference=PropagateNull so NULL propagates!
+        assert!(emails.is_null(1));
+        assert!(summaries.is_null(1));
+
+        // Row 2: first_name is NULL; work_email has on_null_reference=Empty, summary has PropagateNull.
+        assert!(firsts.is_null(2));
+        assert_eq!(
+            emails.value(2),
+            format!(".{}@example.test", lasts.value(2).to_lowercase())
+        );
+        assert!(summaries.is_null(2));
     }
 }

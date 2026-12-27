@@ -102,6 +102,8 @@ export function formatColumnActionLabel(action: ColumnAction): string {
       return 'Sequential integer';
     case 'random_number':
       return 'Random number';
+    case 'template':
+      return 'Template';
     default: {
       const _exhaustive: never = action;
       return _exhaustive;
@@ -815,6 +817,49 @@ function formatLogicalTypeParam(target: LogicalTypeParam): string {
   return `fixed_size_binary(${target.fixed_size_binary})`;
 }
 
+function copyConsistentParams(
+  clean: TransformParams,
+  params: TransformParams,
+  options: { requireConsistentFlag: boolean },
+): void {
+  if (options.requireConsistentFlag) {
+    if (params.consistent !== undefined && params.consistent !== null) {
+      clean.consistent = params.consistent;
+    }
+    if (params.consistent !== true) {
+      return;
+    }
+  }
+  if (params.consistent_with !== undefined && params.consistent_with !== null) {
+    const trimmedRef = params.consistent_with.trim();
+    if (trimmedRef.length > 0) {
+      clean.consistent_with = trimmedRef;
+    }
+  }
+}
+
+function sanitizeCompositeLeafAction(leaf: RegexCaptureGroupParam): RegexCaptureGroupParam {
+  const leafAction: ColumnAction =
+    leaf.action === 'json_mask' ||
+    leaf.action === 'xml_mask' ||
+    leaf.action === 'regex_mask' ||
+    leaf.action === 'categorical'
+      ? 'null'
+      : leaf.action;
+  const subParams = sanitizeTransformParamsForAction(leafAction, leaf.transform_params);
+  const nextLeaf: RegexCaptureGroupParam = {
+    action: leafAction,
+  };
+  const trimmedKey = leaf.key_name?.trim();
+  if (actionSupportsKeyName(leafAction, subParams) && trimmedKey) {
+    nextLeaf.key_name = trimmedKey;
+  }
+  if (subParams) {
+    nextLeaf.transform_params = subParams;
+  }
+  return nextLeaf;
+}
+
 /**
  * Strip fields from `params` that do not belong to `action`, returning `null` if empty.
  */
@@ -848,12 +893,7 @@ export function sanitizeTransformParamsForAction(
           clean.link_group = trimmedGroup;
         }
       }
-      if (params.consistent_with !== undefined && params.consistent_with !== null) {
-        const trimmedRef = params.consistent_with.trim();
-        if (trimmedRef.length > 0) {
-          clean.consistent_with = trimmedRef;
-        }
-      }
+      copyConsistentParams(clean, params, { requireConsistentFlag: false });
       break;
     case 'date_shift':
       if (params.max_days !== undefined && params.max_days !== null) {
@@ -862,12 +902,7 @@ export function sanitizeTransformParamsForAction(
       if (params.generalize_over_89 !== undefined && params.generalize_over_89 !== null) {
         clean.generalize_over_89 = params.generalize_over_89;
       }
-      if (params.consistent_with !== undefined && params.consistent_with !== null) {
-        const trimmedRef = params.consistent_with.trim();
-        if (trimmedRef.length > 0) {
-          clean.consistent_with = trimmedRef;
-        }
-      }
+      copyConsistentParams(clean, params, { requireConsistentFlag: false });
       break;
     case 'generalize':
       if (params.mode !== undefined && params.mode !== null) {
@@ -882,27 +917,10 @@ export function sanitizeTransformParamsForAction(
     case 'json_mask':
     case 'xml_mask': {
       if (Array.isArray(params.path_rules)) {
-        clean.path_rules = params.path_rules.map((sub) => {
-          const leafAction: ColumnAction =
-            sub.action === 'json_mask' ||
-            sub.action === 'xml_mask' ||
-            sub.action === 'regex_mask' ||
-            sub.action === 'categorical'
-              ? 'null'
-              : sub.action;
-          const subParams = sanitizeTransformParamsForAction(leafAction, sub.transform_params);
-          const nextSub: PathRuleParam = {
-            path: sub.path,
-            action: leafAction,
-          };
-          if (actionSupportsKeyName(leafAction, subParams) && sub.key_name?.trim()) {
-            nextSub.key_name = sub.key_name.trim();
-          }
-          if (subParams) {
-            nextSub.transform_params = subParams;
-          }
-          return nextSub;
-        });
+        clean.path_rules = params.path_rules.map((sub): PathRuleParam => ({
+          path: sub.path,
+          ...sanitizeCompositeLeafAction(sub),
+        }));
       }
       if (params.on_parse_error !== undefined && params.on_parse_error !== null) {
         clean.on_parse_error = params.on_parse_error;
@@ -913,19 +931,7 @@ export function sanitizeTransformParamsForAction(
       if (params.preserve_case !== undefined && params.preserve_case !== null) {
         clean.preserve_case = params.preserve_case;
       }
-      if (params.consistent !== undefined && params.consistent !== null) {
-        clean.consistent = params.consistent;
-      }
-      if (
-        params.consistent === true &&
-        params.consistent_with !== undefined &&
-        params.consistent_with !== null
-      ) {
-        const trimmedRef = params.consistent_with.trim();
-        if (trimmedRef.length > 0) {
-          clean.consistent_with = trimmedRef;
-        }
-      }
+      copyConsistentParams(clean, params, { requireConsistentFlag: true });
       break;
     case 'noise':
       if (params.noise_mode !== undefined && params.noise_mode !== null) {
@@ -940,19 +946,7 @@ export function sanitizeTransformParamsForAction(
       if (params.max !== undefined && params.max !== null) {
         clean.max = params.max;
       }
-      if (params.consistent !== undefined && params.consistent !== null) {
-        clean.consistent = params.consistent;
-      }
-      if (
-        params.consistent === true &&
-        params.consistent_with !== undefined &&
-        params.consistent_with !== null
-      ) {
-        const trimmedRef = params.consistent_with.trim();
-        if (trimmedRef.length > 0) {
-          clean.consistent_with = trimmedRef;
-        }
-      }
+      copyConsistentParams(clean, params, { requireConsistentFlag: true });
       if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
         clean.preserve_nulls = params.preserve_nulls;
       }
@@ -969,26 +963,7 @@ export function sanitizeTransformParamsForAction(
       if (Array.isArray(params.regex_rules)) {
         clean.regex_rules = params.regex_rules.map((rule) => ({
           pattern: rule.pattern,
-          groups: rule.groups.map((grp) => {
-            const leafAction: ColumnAction =
-              grp.action === 'json_mask' ||
-              grp.action === 'xml_mask' ||
-              grp.action === 'regex_mask' ||
-              grp.action === 'categorical'
-                ? 'null'
-                : grp.action;
-            const subParams = sanitizeTransformParamsForAction(leafAction, grp.transform_params);
-            const nextGroup: RegexCaptureGroupParam = {
-              action: leafAction,
-            };
-            if (actionSupportsKeyName(leafAction, subParams) && grp.key_name?.trim()) {
-              nextGroup.key_name = grp.key_name.trim();
-            }
-            if (subParams) {
-              nextGroup.transform_params = subParams;
-            }
-            return nextGroup;
-          }),
+          groups: rule.groups.map((grp) => sanitizeCompositeLeafAction(grp)),
         }));
       }
       if (params.replace_all !== undefined && params.replace_all !== null) {
@@ -1000,19 +975,7 @@ export function sanitizeTransformParamsForAction(
       break;
     }
     case 'categorical':
-      if (params.consistent !== undefined && params.consistent !== null) {
-        clean.consistent = params.consistent;
-      }
-      if (
-        params.consistent === true &&
-        params.consistent_with !== undefined &&
-        params.consistent_with !== null
-      ) {
-        const trimmedRef = params.consistent_with.trim();
-        if (trimmedRef.length > 0) {
-          clean.consistent_with = trimmedRef;
-        }
-      }
+      copyConsistentParams(clean, params, { requireConsistentFlag: true });
       if (params.max_categories !== undefined && params.max_categories !== null) {
         clean.max_categories = params.max_categories;
       }
@@ -1041,18 +1004,17 @@ export function sanitizeTransformParamsForAction(
           ...(entry.weight !== undefined && entry.weight !== null ? { weight: entry.weight } : {}),
         }));
       }
-      if (params.consistent !== undefined && params.consistent !== null) {
-        clean.consistent = params.consistent;
+      copyConsistentParams(clean, params, { requireConsistentFlag: true });
+      break;
+    case 'template':
+      if (params.template !== undefined && params.template !== null) {
+        clean.template = params.template;
       }
-      if (
-        params.consistent === true &&
-        params.consistent_with !== undefined &&
-        params.consistent_with !== null
-      ) {
-        const trimmedRef = params.consistent_with.trim();
-        if (trimmedRef.length > 0) {
-          clean.consistent_with = trimmedRef;
-        }
+      if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+        clean.preserve_nulls = params.preserve_nulls;
+      }
+      if (params.on_null_reference !== undefined && params.on_null_reference !== null) {
+        clean.on_null_reference = params.on_null_reference;
       }
       break;
     case 'sequential_integer':
@@ -1323,6 +1285,13 @@ export function seedTransformParamsForAction(
       ...(sanitized?.consistent_with ? { consistent_with: sanitized.consistent_with } : {}),
     };
   }
+  if (action === 'template' && (!sanitized?.template || sanitized.template.length === 0)) {
+    return {
+      template: 'REDACTED',
+      preserve_nulls: sanitized?.preserve_nulls ?? true,
+      on_null_reference: sanitized?.on_null_reference ?? 'empty',
+    };
+  }
   return sanitized;
 }
 
@@ -1542,6 +1511,18 @@ export function summarizeColumnParams(
       }
       return parts.join(' · ');
     }
+    case 'template': {
+      const tpl = params?.template ?? '';
+      const snippet = tpl.length > 36 ? `${tpl.slice(0, 35)}…` : tpl || 'Template';
+      const parts: string[] = [snippet];
+      if (params?.on_null_reference === 'propagate_null') {
+        parts.push('propagate null');
+      }
+      if (params?.preserve_nulls === false) {
+        parts.push('overwrite nulls');
+      }
+      return parts.join(' · ');
+    }
     case 'keep':
     case 'drop':
     case 'null':
@@ -1681,6 +1662,12 @@ export function formatTransformParamsForDiff(params: TransformParams | null | un
   }
   if (params.max_partitions !== undefined && params.max_partitions !== null) {
     parts.push(`max_partitions=${params.max_partitions}`);
+  }
+  if (params.template !== undefined && params.template !== null) {
+    parts.push(`template=${JSON.stringify(params.template)}`);
+  }
+  if (params.on_null_reference !== undefined && params.on_null_reference !== null) {
+    parts.push(`on_null_reference=${params.on_null_reference}`);
   }
   return parts;
 }

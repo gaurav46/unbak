@@ -37,6 +37,7 @@ pub mod redact;
 pub mod regex_mask;
 pub mod semi_structured;
 pub mod sequential;
+pub mod template;
 pub mod tokenize;
 pub mod transform;
 
@@ -73,6 +74,9 @@ pub use semi_structured::{
 };
 pub use sequential::{
     SequentialCounter, sequential_integer_array, sequential_integer_array_with_counter,
+};
+pub use template::{
+    MAX_RENDERED_TEMPLATE_BYTES, MAX_SPLIT_PARTS, evaluate_template_array, evaluate_template_row,
 };
 pub use tokenize::{tokenize_array, tokenize_str};
 pub use transform::DeidTransform;

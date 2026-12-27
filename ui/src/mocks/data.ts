@@ -3,6 +3,7 @@
  * (`src/api/generated/schema.ts`). Every value here is synthetic: no real people, systems or
  * backups.
  */
+import { parseTemplate } from '../lib/templateParser';
 import type {
   ApprovalRecord,
   AuditEntry,
@@ -1492,6 +1493,9 @@ export function validateTransformParams(
     if (action === 'random_number') {
       return `${context}: \`random_number\` requires \`transform_params.min\` and \`transform_params.max\` with min < max`;
     }
+    if (action === 'template') {
+      return `${context}: \`template\` requires \`transform_params.template\``;
+    }
     return null;
   }
 
@@ -1518,6 +1522,7 @@ export function validateTransformParams(
   const hasConstantOnly = params.value !== undefined;
   const hasSequentialInteger = params.start !== undefined || params.step !== undefined;
   const hasPreserveNulls = params.preserve_nulls !== undefined;
+  const hasTemplateOnly = params.template !== undefined || params.on_null_reference !== undefined;
   const isSemiStructured = action === 'json_mask' || action === 'xml_mask';
 
   if (hasRedact && action !== 'redact') {
@@ -1574,9 +1579,13 @@ export function validateTransformParams(
     action !== 'noise' &&
     action !== 'constant' &&
     action !== 'sequential_integer' &&
-    action !== 'random_number'
+    action !== 'random_number' &&
+    action !== 'template'
   ) {
-    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, or \`random_number\`, not \`${action}\``;
+    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, \`random_number\`, or \`template\`, not \`${action}\``;
+  }
+  if (hasTemplateOnly && action !== 'template') {
+    return `${context}: template parameters (\`template\`, \`on_null_reference\`) are only valid for action \`template\`, not \`${action}\``;
   }
   if (action === 'sequential_integer') {
     if (params.start !== undefined && params.start !== null && !Number.isInteger(params.start)) {
@@ -1604,6 +1613,15 @@ export function validateTransformParams(
     }
     if (params.min >= params.max) {
       return `${context}: \`random_number\` min (${params.min}) must be strictly less than max (${params.max})`;
+    }
+  }
+  if (action === 'template') {
+    if (!params.template) {
+      return `${context}: \`template\` requires a non-empty \`template\` expression`;
+    }
+    const parsed = parseTemplate(params.template);
+    if (!parsed.ok) {
+      return `${context}: invalid template: ${parsed.error}`;
     }
   }
   if (action === 'noise') {

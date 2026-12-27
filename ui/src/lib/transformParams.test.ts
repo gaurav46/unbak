@@ -576,12 +576,41 @@ describe('policyJson and policyDiff with transform_params', () => {
       mask_char: '*',
       regex_rules: [
         {
-          pattern: '^ID-([0-9]{4})$',
+          pattern: '^ID-([0-9]{4})-([A-Z]{2})-([0-9]+)-([a-z]+)-([0-9]+)-([0-9]+)-([0-9]+)$',
           groups: [
             {
               action: 'character_scramble',
               key_name: 'ignored-because-random',
               transform_params: { preserve_case: true, consistent: false, max_days: 30 },
+            },
+            {
+              action: 'tokenize',
+              key_name: '  tok-key  ',
+              transform_params: { format_preserving: true, mask_char: '#' },
+            },
+            {
+              action: 'tokenize',
+              key_name: '   ',
+            },
+            {
+              action: 'json_mask',
+              key_name: 'dropped-key',
+              transform_params: { on_parse_error: 'redact' },
+            },
+            {
+              action: 'xml_mask',
+              key_name: 'dropped-key',
+              transform_params: { on_parse_error: 'null' },
+            },
+            {
+              action: 'regex_mask',
+              key_name: 'dropped-key',
+              transform_params: { replace_all: true },
+            },
+            {
+              action: 'categorical',
+              key_name: 'dropped-key',
+              transform_params: { consistent: true, max_categories: 10 },
             },
           ],
         },
@@ -592,12 +621,24 @@ describe('policyJson and policyDiff with transform_params', () => {
     expect(sanitized).toEqual({
       regex_rules: [
         {
-          pattern: '^ID-([0-9]{4})$',
+          pattern: '^ID-([0-9]{4})-([A-Z]{2})-([0-9]+)-([a-z]+)-([0-9]+)-([0-9]+)-([0-9]+)$',
           groups: [
             {
               action: 'character_scramble',
               transform_params: { preserve_case: true, consistent: false },
             },
+            {
+              action: 'tokenize',
+              key_name: 'tok-key',
+              transform_params: { format_preserving: true },
+            },
+            {
+              action: 'tokenize',
+            },
+            { action: 'null' },
+            { action: 'null' },
+            { action: 'null' },
+            { action: 'null' },
           ],
         },
       ],
@@ -1132,15 +1173,93 @@ describe('policyJson and policyDiff with transform_params', () => {
       consistent: false,
     });
 
-    // Preserves consistent_with on date_shift and fake.
+    // Preserves consistent_with on date_shift and fake, trims whitespace, and keeps consistent unset.
     expect(
       sanitizeTransformParamsForAction('date_shift', {
         max_days: 90,
-        consistent_with: 'account_id',
+        consistent: true,
+        consistent_with: '  account_id  ',
       }),
     ).toEqual({
       max_days: 90,
       consistent_with: 'account_id',
+    });
+    expect(
+      sanitizeTransformParamsForAction('fake', {
+        kind: 'email',
+        consistent: false,
+        consistent_with: '  patient_id  ',
+      }),
+    ).toEqual({
+      kind: 'email',
+      consistent_with: 'patient_id',
+    });
+    expect(
+      sanitizeTransformParamsForAction('fake', {
+        kind: 'email',
+        consistent_with: '   ',
+      }),
+    ).toEqual({
+      kind: 'email',
+    });
+
+    // Trims consistent_with when consistent is true and strips it when false or omitted on categorical/custom_categorical.
+    expect(
+      sanitizeTransformParamsForAction('categorical', {
+        consistent: true,
+        consistent_with: '  member_id  ',
+        max_categories: 25,
+      }),
+    ).toEqual({
+      consistent: true,
+      consistent_with: 'member_id',
+      max_categories: 25,
+    });
+    expect(
+      sanitizeTransformParamsForAction('categorical', {
+        consistent: false,
+        consistent_with: 'member_id',
+        max_categories: 25,
+      }),
+    ).toEqual({
+      consistent: false,
+      max_categories: 25,
+    });
+    expect(
+      sanitizeTransformParamsForAction('categorical', {
+        consistent_with: 'member_id',
+      }),
+    ).toBeNull();
+    expect(
+      sanitizeTransformParamsForAction('custom_categorical', {
+        values: [{ value: 'Gold', weight: 2 }],
+        consistent: true,
+        consistent_with: '  household_id  ',
+      }),
+    ).toEqual({
+      values: [{ value: 'Gold', weight: 2 }],
+      consistent: true,
+      consistent_with: 'household_id',
+    });
+    expect(
+      sanitizeTransformParamsForAction('custom_categorical', {
+        values: [{ value: 'Gold', weight: 2 }],
+        consistent: false,
+        consistent_with: 'household_id',
+      }),
+    ).toEqual({
+      values: [{ value: 'Gold', weight: 2 }],
+      consistent: false,
+    });
+    expect(
+      sanitizeTransformParamsForAction('custom_categorical', {
+        values: [{ value: 'Gold', weight: 2 }],
+        consistent: true,
+        consistent_with: '   ',
+      }),
+    ).toEqual({
+      values: [{ value: 'Gold', weight: 2 }],
+      consistent: true,
     });
 
     // Parameter summary includes `keyed by <column>`.

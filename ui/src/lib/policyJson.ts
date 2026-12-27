@@ -50,6 +50,7 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'custom_categorical',
   'sequential_integer',
   'random_number',
+  'template',
 ];
 
 export const POLICY_ROW_OVERRIDE_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
@@ -113,6 +114,8 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'step',
   'partition_by',
   'max_partitions',
+  'template',
+  'on_null_reference',
 ]);
 const ALLOWED_ROW_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
   'action',
@@ -691,6 +694,24 @@ function validateTransformParams(
       };
     }
     params.step = raw.step;
+  }
+  if (raw.template !== undefined && raw.template !== null) {
+    if (typeof raw.template !== 'string' || raw.template.length === 0) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.template for ${context}: expected a non-empty string.`,
+      };
+    }
+    params.template = raw.template;
+  }
+  if (raw.on_null_reference !== undefined && raw.on_null_reference !== null) {
+    if (raw.on_null_reference !== 'empty' && raw.on_null_reference !== 'propagate_null') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.on_null_reference "${describeValue(raw.on_null_reference)}" for ${context}: expected "empty" or "propagate_null".`,
+      };
+    }
+    params.on_null_reference = raw.on_null_reference;
   }
   return { ok: true, value: Object.keys(params).length > 0 ? params : null };
 }

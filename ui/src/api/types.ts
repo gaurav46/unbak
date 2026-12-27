@@ -99,6 +99,7 @@ export type FakeKind = Schemas['FakeKind'];
 export type CustomCategoryValue = Schemas['CustomCategoryValue'];
 export type GeneralizeMode = Schemas['GeneralizeMode'];
 export type NoiseMode = Schemas['NoiseMode'];
+export type NullReferenceBehavior = Schemas['NullReferenceBehavior'];
 export type LogicalTypeParam = Schemas['LogicalTypeParam'];
 export type TransformParams = Schemas['TransformParams'];
 export type TransformPresetRecord = Schemas['TransformPresetRecord'];

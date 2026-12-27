@@ -11,9 +11,9 @@ use unbak_types::LogicalType;
 use crate::error::{PolicyError, Result};
 use crate::model::{
     ClassificationLabel, ColumnRule, EntityBinding, EntityType, EnvironmentTag, GeneralizeMode,
-    NoMatchFallback, ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RegexMaskRule,
-    RowRule, TableMode, TablePolicy, validate_custom_categories, validate_link_group,
-    validate_max_categories, validate_max_partitions,
+    NoMatchFallback, NullReferenceBehavior, ParseErrorFallback, PathMaskRule, PolicySpec,
+    PolicyState, RegexMaskRule, RowRule, TableMode, TablePolicy, validate_custom_categories,
+    validate_link_group, validate_max_categories, validate_max_partitions,
 };
 use crate::predicate::RowPredicate;
 use crate::regex_mask::{
@@ -27,6 +27,7 @@ use crate::semi_structured::{
     validate_semi_structured_path_rules_bounds,
 };
 use crate::subset::{CompiledPolicyPlan, compile_policy_inner};
+use crate::template::CompiledTemplate;
 
 /// Maximum number of trailing characters that [`ColumnRule::Redact`] may preserve on a
 /// [`ClassificationLabel::PhiDirect`] or [`ClassificationLabel::FreeTextPossiblePhi`] column in
@@ -102,6 +103,9 @@ pub struct CompiledTablePlan {
     pub selection: Selection,
     /// Ordered output columns emitted after transformation (never contains `Drop` or hidden columns).
     pub output_columns: Vec<CompiledColumnPlan>,
+    /// Topological evaluation order of indices into [`Self::output_columns`] so sibling columns
+    /// referenced by [`ColumnRule::Template`] rules are transformed before their dependents.
+    pub evaluation_order: Vec<usize>,
     /// Columns projected from the source solely as transform/predicate inputs and dropped from output.
     pub hidden_columns: Vec<String>,
     /// Row exclusion predicates (`ExcludeWhen`); rows matching any predicate are dropped.
@@ -267,6 +271,7 @@ impl PolicyCompiler {
             .collect();
 
         let mut seen_cols = BTreeSet::new();
+        let mut dropped_cols = BTreeSet::new();
         let mut output_columns = Vec::new();
         let mut required_key_refs = BTreeSet::new();
         let mut helper_cols = BTreeSet::new();
@@ -290,6 +295,7 @@ impl PolicyCompiler {
 
             // Explicitly dropped columns are omitted completely from projection & output.
             if matches!(col_pol.rule, ColumnRule::Drop) {
+                dropped_cols.insert(col_pol.name.clone());
                 continue;
             }
 
@@ -405,6 +411,7 @@ impl PolicyCompiler {
             let projection =
                 Projection::for_table(&catalog_table.id, projected_cols)?.resolve(catalog_table)?;
             let selection = Selection::new(catalog_table.id.clone(), projection);
+            let evaluation_order: Vec<usize> = (0..output_columns.len()).collect();
             return Ok(CompiledTablePlan {
                 policy_id: policy.id.clone(),
                 policy_version: policy.version,
@@ -413,6 +420,7 @@ impl PolicyCompiler {
                 mode: table_policy.mode,
                 selection,
                 output_columns,
+                evaluation_order,
                 hidden_columns: Vec::new(),
                 exclude_predicates: Vec::new(),
                 conditional_rules: Vec::new(),
@@ -594,6 +602,18 @@ impl PolicyCompiler {
 
         validate_categorical_partition_cycles(&table_name, &output_columns, &conditional_rules)?;
 
+        // Validate template sibling column references, enforce lower-env sibling guardrails,
+        // and compute deterministic topological evaluation order across all output columns.
+        let evaluation_order = resolve_template_evaluation_order(
+            policy.environment,
+            &table_name,
+            &catalog_cols,
+            &dropped_cols,
+            &output_columns,
+            &output_col_idx,
+            &conditional_rules,
+        )?;
+
         // Build minimal projection: output columns in policy order, followed by any hidden helper
         // columns needed by transforms or row predicates.
         let mut projected_cols: Vec<String> =
@@ -627,6 +647,7 @@ impl PolicyCompiler {
             mode: table_policy.mode,
             selection,
             output_columns,
+            evaluation_order,
             hidden_columns,
             exclude_predicates,
             conditional_rules,
@@ -751,6 +772,13 @@ fn map_semi_structured_error(
                 reason: format!(
                     "`categorical` is forbidden at path_rules[{index}]; use `custom_categorical` instead"
                 ),
+            }
+        }
+        SemiStructuredValidationError::NestedTemplateForbidden { index, .. } => {
+            PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!("`template` is forbidden at path_rules[{index}]"),
             }
         }
         SemiStructuredValidationError::LowerEnvParseErrorFallbackForbidden { label, .. }
@@ -1680,7 +1708,240 @@ fn validate_column_rule(
                 Ok(plain_rule(col_meta.logical_type.clone(), nullable))
             }
         }
+        ColumnRule::Template {
+            template,
+            preserve_nulls,
+            on_null_reference,
+        } => {
+            require_utf8(table_name, col_meta, "template")?;
+            CompiledTemplate::parse(template).map_err(|err| PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_meta.name.clone(),
+                reason: format!("invalid `template`: {err}"),
+            })?;
+            let nullable = (col_meta.nullable && *preserve_nulls)
+                || matches!(on_null_reference, NullReferenceBehavior::PropagateNull);
+            Ok(plain_rule(col_meta.logical_type.clone(), nullable))
+        }
     }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn register_template_dependencies(
+    environment: EnvironmentTag,
+    table_name: &str,
+    catalog_cols: &BTreeMap<&str, &ColumnMeta>,
+    dropped_cols: &BTreeSet<String>,
+    output_columns: &[CompiledColumnPlan],
+    output_col_idx: &BTreeMap<String, usize>,
+    conditional_rules: &[CompiledConditionalRule],
+    target_idx: usize,
+    template_str: &str,
+    deps_of: &mut [BTreeSet<usize>],
+    dependents: &mut [Vec<usize>],
+) -> Result<()> {
+    let target_name = &output_columns[target_idx].name;
+    let compiled =
+        CompiledTemplate::parse(template_str).map_err(|err| PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: target_name.clone(),
+            reason: format!("invalid `template`: {err}"),
+        })?;
+    for ref_col in compiled.referenced_columns_ordered() {
+        if !catalog_cols.contains_key(ref_col.as_str()) {
+            return Err(PolicyError::UnknownColumn {
+                table: table_name.to_owned(),
+                column: ref_col.clone(),
+            });
+        }
+        if dropped_cols.contains(ref_col) {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: target_name.clone(),
+                reason: format!("`template` references dropped column `{ref_col}`"),
+            });
+        }
+        if ref_col == target_name {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: target_name.clone(),
+                reason: format!("`template` column `{target_name}` cannot reference itself"),
+            });
+        }
+        let Some(&ref_idx) = output_col_idx.get(ref_col) else {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: target_name.clone(),
+                reason: format!(
+                    "`template` references column `{ref_col}` which is not included in the table output"
+                ),
+            });
+        };
+
+        // Enforce lower-env privacy guardrail on referenced sibling columns.
+        let ref_plan = &output_columns[ref_idx];
+        enforce_lower_env_rule(
+            environment,
+            table_name,
+            &ref_plan.name,
+            ref_plan.classification,
+            &ref_plan.rule,
+        )?;
+        for cond in conditional_rules {
+            if cond.column == ref_plan.name {
+                enforce_lower_env_rule(
+                    environment,
+                    table_name,
+                    &ref_plan.name,
+                    ref_plan.classification,
+                    &cond.rule,
+                )?;
+            }
+        }
+
+        if deps_of[target_idx].insert(ref_idx) {
+            dependents[ref_idx].push(target_idx);
+        }
+    }
+    Ok(())
+}
+
+fn resolve_template_evaluation_order(
+    environment: EnvironmentTag,
+    table_name: &str,
+    catalog_cols: &BTreeMap<&str, &ColumnMeta>,
+    dropped_cols: &BTreeSet<String>,
+    output_columns: &[CompiledColumnPlan],
+    output_col_idx: &BTreeMap<String, usize>,
+    conditional_rules: &[CompiledConditionalRule],
+) -> Result<Vec<usize>> {
+    let n = output_columns.len();
+    let mut deps_of: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
+
+    for (idx, col) in output_columns.iter().enumerate() {
+        if let ColumnRule::Template { template, .. } = &col.rule {
+            register_template_dependencies(
+                environment,
+                table_name,
+                catalog_cols,
+                dropped_cols,
+                output_columns,
+                output_col_idx,
+                conditional_rules,
+                idx,
+                template,
+                &mut deps_of,
+                &mut dependents,
+            )?;
+        }
+    }
+    for cond in conditional_rules {
+        if let ColumnRule::Template { template, .. } = &cond.rule
+            && let Some(&target_idx) = output_col_idx.get(&cond.column)
+        {
+            register_template_dependencies(
+                environment,
+                table_name,
+                catalog_cols,
+                dropped_cols,
+                output_columns,
+                output_col_idx,
+                conditional_rules,
+                target_idx,
+                template,
+                &mut deps_of,
+                &mut dependents,
+            )?;
+        }
+    }
+
+    // Fast path when no template dependencies exist: preserve schema order directly.
+    if deps_of.iter().all(BTreeSet::is_empty) {
+        return Ok((0..n).collect());
+    }
+
+    let mut in_degree: Vec<usize> = deps_of.iter().map(BTreeSet::len).collect();
+    let mut ready: BTreeSet<usize> = (0..n).filter(|&i| in_degree[i] == 0).collect();
+    let mut evaluation_order = Vec::with_capacity(n);
+
+    while let Some(u) = ready.pop_first() {
+        evaluation_order.push(u);
+        for &v in &dependents[u] {
+            in_degree[v] = in_degree[v].saturating_sub(1);
+            if in_degree[v] == 0 {
+                ready.insert(v);
+            }
+        }
+    }
+
+    if evaluation_order.len() < n {
+        let cycle = find_template_cycle(&deps_of, &in_degree, output_columns);
+        let first_col = cycle
+            .first()
+            .cloned()
+            .unwrap_or_else(|| output_columns[0].name.clone());
+        return Err(PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: first_col,
+            reason: format!(
+                "`template` dependency cycle detected: {}",
+                cycle.join(" -> ")
+            ),
+        });
+    }
+
+    Ok(evaluation_order)
+}
+
+fn find_template_cycle(
+    deps_of: &[BTreeSet<usize>],
+    in_degree: &[usize],
+    output_columns: &[CompiledColumnPlan],
+) -> Vec<String> {
+    let n = output_columns.len();
+    // 0 = unvisited, 1 = on stack, 2 = done
+    let mut state = vec![0_u8; n];
+    let mut stack: Vec<usize> = Vec::new();
+
+    for start in 0..n {
+        if in_degree[start] == 0 || state[start] != 0 {
+            continue;
+        }
+        if let Some(cycle_indices) = dfs_find_cycle(start, deps_of, &mut state, &mut stack) {
+            return cycle_indices
+                .into_iter()
+                .map(|i| output_columns[i].name.clone())
+                .collect();
+        }
+    }
+    Vec::new()
+}
+
+fn dfs_find_cycle(
+    node: usize,
+    deps_of: &[BTreeSet<usize>],
+    state: &mut [u8],
+    stack: &mut Vec<usize>,
+) -> Option<Vec<usize>> {
+    state[node] = 1;
+    stack.push(node);
+    for &dep in &deps_of[node] {
+        if state[dep] == 1 {
+            if let Some(pos) = stack.iter().position(|&x| x == dep) {
+                let mut cycle = stack[pos..].to_vec();
+                cycle.push(dep);
+                return Some(cycle);
+            }
+        } else if state[dep] == 0
+            && let Some(cycle) = dfs_find_cycle(dep, deps_of, state, stack)
+        {
+            return Some(cycle);
+        }
+    }
+    stack.pop();
+    state[node] = 2;
+    None
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -2114,6 +2375,13 @@ fn validate_composite_leaf_rule(
                         .unwrap_or(EntityType::Patient),
                 );
             }
+        }
+        ColumnRule::Template { .. } => {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!("`template` is forbidden as a leaf sub-rule at {location}"),
+            });
         }
     }
     Ok(())
@@ -3952,5 +4220,240 @@ mod semi_structured_tests {
         )
         .expect_err("RandomNumber with consistent: true must require key_ref");
         assert!(matches!(err, PolicyError::InvalidRule { .. }));
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn template_dag_ordering_cycles_and_guardrails() {
+        let table = TableId::new("dbo", "people");
+        let col =
+            |ordinal: u32, name: &str, logical_type: LogicalType, nullable: bool| ColumnMeta {
+                name: name.to_owned(),
+                ordinal,
+                logical_type,
+                nullable,
+                native_type: unbak_types::NativeType::new("varchar"),
+                is_primary_key: false,
+            };
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col(0, "work_email", LogicalType::Utf8, true),
+                col(1, "first_name", LogicalType::Utf8, true),
+                col(2, "last_name", LogicalType::Utf8, true),
+                col(3, "age", LogicalType::Int32, true),
+                col(4, "dropped_col", LogicalType::Utf8, true),
+                col(5, "status", LogicalType::Utf8, false),
+            ],
+            primary_key: vec![],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let classifications = BTreeMap::from([
+            ("work_email".to_owned(), ClassificationLabel::PhiDirect),
+            ("first_name".to_owned(), ClassificationLabel::PhiDirect),
+            ("last_name".to_owned(), ClassificationLabel::PhiDirect),
+            ("age".to_owned(), ClassificationLabel::Public),
+            ("dropped_col".to_owned(), ClassificationLabel::PhiDirect),
+            ("status".to_owned(), ClassificationLabel::Public),
+        ]);
+        let make_policy =
+            |env: EnvironmentTag, cols: Vec<ColumnPolicy>, row_rules: Vec<RowRule>| PolicySpec {
+                subsetting: None,
+                virtual_foreign_keys: Vec::new(),
+                id: "pol-tpl".to_owned(),
+                version: 1,
+                state: PolicyState::Approved,
+                environment: env,
+                tables: vec![TablePolicy {
+                    mode: TableMode::DeIdentify,
+                    table: table.clone(),
+                    columns: cols,
+                    row_rules,
+                    entity_binding: None,
+                    extra_entity_keys: BTreeMap::new(),
+                }],
+            };
+
+        // 1. Valid reverse-order DAG + conditional template override.
+        let valid = make_policy(
+            EnvironmentTag::LowerEnv,
+            vec![
+                ColumnPolicy::new(
+                    "work_email",
+                    ColumnRule::Template {
+                        template: "{{ first_name | downcase }}@example.test".to_owned(),
+                        preserve_nulls: true,
+                        on_null_reference: NullReferenceBehavior::Empty,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "first_name",
+                    ColumnRule::Constant {
+                        value: "Alex".to_owned(),
+                        preserve_nulls: true,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "last_name",
+                    ColumnRule::Constant {
+                        value: "Rivera".to_owned(),
+                        preserve_nulls: true,
+                    },
+                ),
+                ColumnPolicy::new("age", ColumnRule::Keep),
+                ColumnPolicy::new("dropped_col", ColumnRule::Drop),
+                ColumnPolicy::new("status", ColumnRule::Keep),
+            ],
+            vec![RowRule::ConditionalColumn {
+                when: RowPredicate::parse("status = 'vip'").expect("predicate"),
+                column: "work_email".to_owned(),
+                rule: ColumnRule::Template {
+                    template: "{{ first_name | downcase }}.{{ last_name | downcase }}@vip.test"
+                        .to_owned(),
+                    preserve_nulls: true,
+                    on_null_reference: NullReferenceBehavior::Empty,
+                },
+            }],
+        );
+        let plan = PolicyCompiler::compile(&valid, &meta, &classifications).expect("valid DAG");
+        let idx_of = |name: &str| {
+            plan.output_columns
+                .iter()
+                .position(|c| c.name == name)
+                .unwrap()
+        };
+        let pos_of = |name: &str| {
+            let idx = idx_of(name);
+            plan.evaluation_order
+                .iter()
+                .position(|&v| v == idx)
+                .unwrap()
+        };
+        assert!(pos_of("first_name") < pos_of("work_email"));
+        assert!(pos_of("last_name") < pos_of("work_email"));
+
+        // 2. Self-reference rejected.
+        let self_ref = make_policy(
+            EnvironmentTag::LowerEnv,
+            vec![
+                ColumnPolicy::new(
+                    "work_email",
+                    ColumnRule::Template {
+                        template: "{{ work_email | downcase }}".to_owned(),
+                        preserve_nulls: true,
+                        on_null_reference: NullReferenceBehavior::Empty,
+                    },
+                ),
+                ColumnPolicy::new("first_name", ColumnRule::Null),
+                ColumnPolicy::new("last_name", ColumnRule::Null),
+                ColumnPolicy::new("age", ColumnRule::Keep),
+                ColumnPolicy::new("dropped_col", ColumnRule::Drop),
+                ColumnPolicy::new("status", ColumnRule::Keep),
+            ],
+            vec![],
+        );
+        let err = PolicyCompiler::compile(&self_ref, &meta, &classifications).unwrap_err();
+        assert!(err.to_string().contains("cannot reference itself"));
+
+        // 3. Multi-column cycle rejected (work_email -> first_name -> work_email).
+        let cycle = make_policy(
+            EnvironmentTag::LowerEnv,
+            vec![
+                ColumnPolicy::new(
+                    "work_email",
+                    ColumnRule::Template {
+                        template: "{{ first_name }}@example.test".to_owned(),
+                        preserve_nulls: true,
+                        on_null_reference: NullReferenceBehavior::Empty,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "first_name",
+                    ColumnRule::Template {
+                        template: "{{ work_email }}".to_owned(),
+                        preserve_nulls: true,
+                        on_null_reference: NullReferenceBehavior::Empty,
+                    },
+                ),
+                ColumnPolicy::new("last_name", ColumnRule::Null),
+                ColumnPolicy::new("age", ColumnRule::Keep),
+                ColumnPolicy::new("dropped_col", ColumnRule::Drop),
+                ColumnPolicy::new("status", ColumnRule::Keep),
+            ],
+            vec![],
+        );
+        let err = PolicyCompiler::compile(&cycle, &meta, &classifications).unwrap_err();
+        assert!(err.to_string().contains("dependency cycle detected"));
+
+        // 4. Dropped sibling rejected.
+        let dropped = make_policy(
+            EnvironmentTag::LowerEnv,
+            vec![
+                ColumnPolicy::new(
+                    "work_email",
+                    ColumnRule::Template {
+                        template: "{{ dropped_col }}@example.test".to_owned(),
+                        preserve_nulls: true,
+                        on_null_reference: NullReferenceBehavior::Empty,
+                    },
+                ),
+                ColumnPolicy::new("first_name", ColumnRule::Null),
+                ColumnPolicy::new("last_name", ColumnRule::Null),
+                ColumnPolicy::new("age", ColumnRule::Keep),
+                ColumnPolicy::new("dropped_col", ColumnRule::Drop),
+                ColumnPolicy::new("status", ColumnRule::Keep),
+            ],
+            vec![],
+        );
+        let err = PolicyCompiler::compile(&dropped, &meta, &classifications).unwrap_err();
+        assert!(err.to_string().contains("dropped"));
+
+        // 5. Non-string target column rejected.
+        let non_string = make_policy(
+            EnvironmentTag::LowerEnv,
+            vec![
+                ColumnPolicy::new("work_email", ColumnRule::Null),
+                ColumnPolicy::new("first_name", ColumnRule::Null),
+                ColumnPolicy::new("last_name", ColumnRule::Null),
+                ColumnPolicy::new(
+                    "age",
+                    ColumnRule::Template {
+                        template: "{{ status }}".to_owned(),
+                        preserve_nulls: true,
+                        on_null_reference: NullReferenceBehavior::Empty,
+                    },
+                ),
+                ColumnPolicy::new("dropped_col", ColumnRule::Drop),
+                ColumnPolicy::new("status", ColumnRule::Keep),
+            ],
+            vec![],
+        );
+        let err = PolicyCompiler::compile(&non_string, &meta, &classifications).unwrap_err();
+        assert!(err.to_string().contains("Utf8"));
+
+        // 6. Unknown sibling column rejected.
+        let unknown = make_policy(
+            EnvironmentTag::LowerEnv,
+            vec![
+                ColumnPolicy::new(
+                    "work_email",
+                    ColumnRule::Template {
+                        template: "{{ missing_col }}@example.test".to_owned(),
+                        preserve_nulls: true,
+                        on_null_reference: NullReferenceBehavior::Empty,
+                    },
+                ),
+                ColumnPolicy::new("first_name", ColumnRule::Null),
+                ColumnPolicy::new("last_name", ColumnRule::Null),
+                ColumnPolicy::new("age", ColumnRule::Keep),
+                ColumnPolicy::new("dropped_col", ColumnRule::Drop),
+                ColumnPolicy::new("status", ColumnRule::Keep),
+            ],
+            vec![],
+        );
+        let err = PolicyCompiler::compile(&unknown, &meta, &classifications).unwrap_err();
+        assert!(err.to_string().contains("missing_col"));
     }
 }
