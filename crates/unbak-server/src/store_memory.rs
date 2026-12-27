@@ -2,12 +2,11 @@
 //! governance enforcement, granular RBAC permissions, NIST PQC (`ML-KEM-768` + `ML-DSA-65`),
 //! envelope-encrypted secret storage, and hash-chained + PQC-signed audit logging.
 
-use std::borrow::Cow;
 use std::cmp::Reverse;
 use std::collections::btree_map::Entry as BTreeEntry;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
-use std::ops::Bound;
+use std::ops::{Bound, Range};
 use std::path::PathBuf;
 #[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -7520,7 +7519,132 @@ impl AuditVerifyCheckpoint {
     }
 }
 
-#[derive(Default)]
+/// Maximum number of candidate `Arc<AuditEntry>` references gathered per `audit_read()` lock
+/// acquisition during multi-filter scans so concurrent `audit_log.write()` commits are not stalled.
+const AUDIT_FILTER_SCAN_CHUNK_SIZE: usize = 512;
+
+/// Streaming min-heap k-way merge over strictly ascending, disjoint `&[usize]` index buckets.
+struct KWayMergeAsc<'a> {
+    buckets: Vec<&'a [usize]>,
+    heap: BinaryHeap<Reverse<(usize, usize, usize)>>,
+}
+
+impl<'a> KWayMergeAsc<'a> {
+    fn new(buckets: Vec<&'a [usize]>) -> Self {
+        let initial: Vec<_> = buckets
+            .iter()
+            .enumerate()
+            .filter_map(|(bucket_idx, slice)| {
+                slice.first().map(|&first| Reverse((first, bucket_idx, 0)))
+            })
+            .collect();
+        Self {
+            buckets,
+            heap: BinaryHeap::from(initial),
+        }
+    }
+}
+
+impl Iterator for KWayMergeAsc<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let Reverse((val, bucket_idx, pos)) = self.heap.pop()?;
+        let next_pos = pos + 1;
+        if let Some(&next_val) = self.buckets[bucket_idx].get(next_pos) {
+            self.heap.push(Reverse((next_val, bucket_idx, next_pos)));
+        }
+        Some(val)
+    }
+}
+
+/// Streaming max-heap k-way merge over strictly ascending, disjoint `&[usize]` index buckets,
+/// yielding indices in strictly descending order.
+struct KWayMergeDesc<'a> {
+    buckets: Vec<&'a [usize]>,
+    heap: BinaryHeap<(usize, usize, usize)>,
+}
+
+impl<'a> KWayMergeDesc<'a> {
+    fn new(buckets: Vec<&'a [usize]>) -> Self {
+        let initial: Vec<_> = buckets
+            .iter()
+            .enumerate()
+            .filter_map(|(bucket_idx, slice)| {
+                slice
+                    .last()
+                    .map(|&last| (last, bucket_idx, slice.len() - 1))
+            })
+            .collect();
+        Self {
+            buckets,
+            heap: BinaryHeap::from(initial),
+        }
+    }
+}
+
+impl Iterator for KWayMergeDesc<'_> {
+    type Item = usize;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let (val, bucket_idx, pos) = self.heap.pop()?;
+        if let Some(prev_pos) = pos.checked_sub(1)
+            && let Some(&prev_val) = self.buckets[bucket_idx].get(prev_pos)
+        {
+            self.heap.push((prev_val, bucket_idx, prev_pos));
+        }
+        Some(val)
+    }
+}
+
+/// Query candidate index representation distinguishing contiguous ranges, borrowed exact slices,
+/// and multi-bucket k-way merge streams.
+enum AuditCandidates<'a> {
+    Range(Range<usize>),
+    Slice(&'a [usize]),
+    Buckets {
+        buckets: Vec<&'a [usize]>,
+        total_len: usize,
+    },
+}
+
+impl AuditCandidates<'_> {
+    fn len(&self) -> usize {
+        match self {
+            Self::Range(range) => range.len(),
+            Self::Slice(slice) => slice.len(),
+            Self::Buckets { total_len, .. } => *total_len,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+/// Owned descriptor of the selected candidate index source so multi-filter scans can release
+/// `audit_read()` between bounded chunks and resume from an index cursor.
+enum AuditCandidatePlan {
+    Range(Range<usize>),
+    ActorId(Uuid),
+    ActorRole(String),
+    ResourceKind(String),
+    ResourceId(String),
+    Status(AuditStatus),
+    ActionPrefix(String),
+    OccurredAtRange {
+        from: Option<Timestamp>,
+        to: Option<Timestamp>,
+    },
+}
+
+struct CandidateSelection<'a> {
+    candidates: AuditCandidates<'a>,
+    plan: AuditCandidatePlan,
+    /// True when `candidates` already satisfies every active filter in `AuditListParams`.
+    exact_match: bool,
+}
+
 struct AuditLogState {
     entries: Vec<Arc<AuditEntry>>,
     by_actor_id: HashMap<Uuid, Vec<usize>>,
@@ -7531,8 +7655,28 @@ struct AuditLogState {
     by_resource_id: HashMap<String, Vec<usize>>,
     by_pipeline_id: HashMap<Uuid, Vec<usize>>,
     by_occurred_at: BTreeMap<Timestamp, Vec<usize>>,
+    timestamps_monotonic: bool,
     checkpoint: AuditVerifyCheckpoint,
     mutation_epoch: u64,
+}
+
+impl Default for AuditLogState {
+    fn default() -> Self {
+        Self {
+            entries: Vec::new(),
+            by_actor_id: HashMap::new(),
+            by_actor_role: HashMap::new(),
+            by_action: BTreeMap::new(),
+            by_status: HashMap::new(),
+            by_resource_kind: HashMap::new(),
+            by_resource_id: HashMap::new(),
+            by_pipeline_id: HashMap::new(),
+            by_occurred_at: BTreeMap::new(),
+            timestamps_monotonic: true,
+            checkpoint: AuditVerifyCheckpoint::default(),
+            mutation_epoch: 0,
+        }
+    }
 }
 
 impl AuditLogState {
@@ -7545,6 +7689,11 @@ impl AuditLogState {
 
     fn push(&mut self, entry: AuditEntry) {
         let idx = self.entries.len();
+        if let Some(prev) = self.entries.last()
+            && entry.occurred_at < prev.occurred_at
+        {
+            self.timestamps_monotonic = false;
+        }
         if let Some(actor_id) = entry.actor_id {
             self.by_actor_id.entry(actor_id).or_default().push(idx);
         }
@@ -7622,79 +7771,111 @@ impl AuditLogState {
         self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
     }
 
-    fn update_exact_candidate<'a>(best: &mut Option<Cow<'a, [usize]>>, slice: &'a [usize]) -> bool {
+    fn update_exact_candidate<'a>(
+        best: &mut Option<(AuditCandidates<'a>, AuditCandidatePlan)>,
+        slice: &'a [usize],
+        make_plan: impl FnOnce() -> AuditCandidatePlan,
+    ) -> bool {
         if slice.is_empty() {
-            *best = Some(Cow::Borrowed(&[]));
+            *best = Some((AuditCandidates::Slice(&[]), AuditCandidatePlan::Range(0..0)));
             return true;
         }
-        if best.as_ref().is_none_or(|b| slice.len() < b.len()) {
-            *best = Some(Cow::Borrowed(slice));
+        if best.as_ref().is_none_or(|(b, _)| slice.len() < b.len()) {
+            *best = Some((AuditCandidates::Slice(slice), make_plan()));
         }
         false
     }
 
-    fn collect_range_candidates<'a, I>(
+    /// Collect references to non-empty sorted `&[usize]` bucket slices without copying or sorting
+    /// the underlying indices. Aborts early and returns `None` if the cumulative length reaches
+    /// `limit_exclusive`.
+    fn collect_range_buckets<'a, I>(
         buckets: I,
         limit_exclusive: Option<usize>,
-    ) -> Option<Cow<'a, [usize]>>
+    ) -> Option<AuditCandidates<'a>>
     where
         I: Iterator<Item = &'a Vec<usize>>,
     {
         let mut single: Option<&'a [usize]> = None;
-        let mut collected: Option<Vec<usize>> = None;
-        let mut count: usize = 0;
+        let mut multi: Option<Vec<&'a [usize]>> = None;
+        let mut total_len: usize = 0;
 
         for positions in buckets {
             if positions.is_empty() {
                 continue;
             }
-            count = count.saturating_add(positions.len());
+            total_len = total_len.saturating_add(positions.len());
             if let Some(max) = limit_exclusive
-                && count >= max
+                && total_len >= max
             {
                 return None;
             }
-            if let Some(ref mut vec) = collected {
-                vec.extend_from_slice(positions);
+            if let Some(ref mut vec) = multi {
+                vec.push(positions.as_slice());
             } else if let Some(first) = single.take() {
-                let mut vec = Vec::with_capacity(count);
-                vec.extend_from_slice(first);
-                vec.extend_from_slice(positions);
-                collected = Some(vec);
+                multi = Some(vec![first, positions.as_slice()]);
             } else {
                 single = Some(positions.as_slice());
             }
         }
 
-        if let Some(mut vec) = collected {
-            vec.sort_unstable();
-            Some(Cow::Owned(vec))
+        if let Some(buckets) = multi {
+            Some(AuditCandidates::Buckets { buckets, total_len })
         } else if let Some(slice) = single {
-            Some(Cow::Borrowed(slice))
+            Some(AuditCandidates::Slice(slice))
         } else {
-            Some(Cow::Borrowed(&[]))
+            Some(AuditCandidates::Slice(&[]))
         }
     }
 
-    /// Return the smallest sorted candidate index list for normalized filter parameters,
-    /// or `None` when no filters are active (enabling the O(limit) unfiltered slice fast path).
-    fn candidate_indices(&self, params: &AuditListParams) -> Option<Cow<'_, [usize]>> {
-        let mut best: Option<Cow<'_, [usize]>> = None;
+    /// Select the smallest candidate index source for normalized filter parameters and indicate
+    /// whether it already satisfies every active filter in `params`.
+    fn candidate_indices(&self, params: &AuditListParams) -> CandidateSelection<'_> {
+        let has_time_range = params.from.is_some() || params.to.is_some();
+        let active_filters = usize::from(params.actor_id.is_some())
+            + usize::from(params.actor_role.is_some())
+            + usize::from(params.action.is_some())
+            + usize::from(params.resource_kind.is_some())
+            + usize::from(params.resource_id.is_some())
+            + usize::from(has_time_range)
+            + usize::from(params.status.is_some());
+
+        if active_filters == 0 {
+            let full = 0..self.entries.len();
+            return CandidateSelection {
+                candidates: AuditCandidates::Range(full.clone()),
+                plan: AuditCandidatePlan::Range(full),
+                exact_match: true,
+            };
+        }
+
+        let mut best: Option<(AuditCandidates<'_>, AuditCandidatePlan)> = None;
 
         if let Some(actor_id) = params.actor_id {
             let slice = self
                 .by_actor_id
                 .get(&actor_id)
                 .map_or(&[][..], Vec::as_slice);
-            if Self::update_exact_candidate(&mut best, slice) {
-                return best;
+            if Self::update_exact_candidate(&mut best, slice, || {
+                AuditCandidatePlan::ActorId(actor_id)
+            }) {
+                return CandidateSelection {
+                    candidates: AuditCandidates::Slice(&[]),
+                    plan: AuditCandidatePlan::Range(0..0),
+                    exact_match: true,
+                };
             }
         }
         if let Some(ref actor_role) = params.actor_role {
             let key = actor_role.to_ascii_lowercase();
             let slice = self.by_actor_role.get(&key).map_or(&[][..], Vec::as_slice);
-            if Self::update_exact_candidate(&mut best, slice) {
-                return best;
+            if Self::update_exact_candidate(&mut best, slice, || AuditCandidatePlan::ActorRole(key))
+            {
+                return CandidateSelection {
+                    candidates: AuditCandidates::Slice(&[]),
+                    plan: AuditCandidatePlan::Range(0..0),
+                    exact_match: true,
+                };
             }
         }
         if let Some(ref resource_kind) = params.resource_kind {
@@ -7703,21 +7884,63 @@ impl AuditLogState {
                 .by_resource_kind
                 .get(&key)
                 .map_or(&[][..], Vec::as_slice);
-            if Self::update_exact_candidate(&mut best, slice) {
-                return best;
+            if Self::update_exact_candidate(&mut best, slice, || {
+                AuditCandidatePlan::ResourceKind(key)
+            }) {
+                return CandidateSelection {
+                    candidates: AuditCandidates::Slice(&[]),
+                    plan: AuditCandidatePlan::Range(0..0),
+                    exact_match: true,
+                };
             }
         }
         if let Some(ref resource_id) = params.resource_id {
             let key = resource_id.to_ascii_lowercase();
             let slice = self.by_resource_id.get(&key).map_or(&[][..], Vec::as_slice);
-            if Self::update_exact_candidate(&mut best, slice) {
-                return best;
+            if Self::update_exact_candidate(&mut best, slice, || {
+                AuditCandidatePlan::ResourceId(key)
+            }) {
+                return CandidateSelection {
+                    candidates: AuditCandidates::Slice(&[]),
+                    plan: AuditCandidatePlan::Range(0..0),
+                    exact_match: true,
+                };
             }
         }
         if let Some(status) = params.status {
             let slice = self.by_status.get(&status).map_or(&[][..], Vec::as_slice);
-            if Self::update_exact_candidate(&mut best, slice) {
-                return best;
+            if Self::update_exact_candidate(&mut best, slice, || AuditCandidatePlan::Status(status))
+            {
+                return CandidateSelection {
+                    candidates: AuditCandidates::Slice(&[]),
+                    plan: AuditCandidatePlan::Range(0..0),
+                    exact_match: true,
+                };
+            }
+        }
+
+        // When timestamps are monotonic, resolve `from`/`to` in O(log N) with zero allocations
+        // before inspecting `by_action` buckets so `limit_exclusive` is as tight as possible.
+        if has_time_range && self.timestamps_monotonic {
+            let start = params.from.map_or(0, |from| {
+                self.entries.partition_point(|e| e.occurred_at < from)
+            });
+            let end = params.to.map_or(self.entries.len(), |to| {
+                self.entries.partition_point(|e| e.occurred_at <= to)
+            });
+            let range = start..end.max(start);
+            if range.is_empty() {
+                return CandidateSelection {
+                    candidates: AuditCandidates::Range(0..0),
+                    plan: AuditCandidatePlan::Range(0..0),
+                    exact_match: true,
+                };
+            }
+            if best.as_ref().is_none_or(|(b, _)| range.len() < b.len()) {
+                best = Some((
+                    AuditCandidates::Range(range.clone()),
+                    AuditCandidatePlan::Range(range),
+                ));
             }
         }
 
@@ -7728,16 +7951,23 @@ impl AuditLogState {
                 .take_while(|(action, _)| action.starts_with(action_prefix.as_str()))
                 .map(|(_, positions)| positions);
             if let Some(candidate) =
-                Self::collect_range_candidates(buckets, best.as_ref().map(|b| b.len()))
+                Self::collect_range_buckets(buckets, best.as_ref().map(|(b, _)| b.len()))
             {
                 if candidate.is_empty() {
-                    return Some(candidate);
+                    return CandidateSelection {
+                        candidates: candidate,
+                        plan: AuditCandidatePlan::Range(0..0),
+                        exact_match: true,
+                    };
                 }
-                best = Some(candidate);
+                best = Some((
+                    candidate,
+                    AuditCandidatePlan::ActionPrefix(action_prefix.clone()),
+                ));
             }
         }
 
-        if params.from.is_some() || params.to.is_some() {
+        if has_time_range && !self.timestamps_monotonic {
             let lower = params.from.map_or(Bound::Unbounded, Bound::Included);
             let upper = params.to.map_or(Bound::Unbounded, Bound::Included);
             let buckets = self
@@ -7745,13 +7975,261 @@ impl AuditLogState {
                 .range((lower, upper))
                 .map(|(_, positions)| positions);
             if let Some(candidate) =
-                Self::collect_range_candidates(buckets, best.as_ref().map(|b| b.len()))
+                Self::collect_range_buckets(buckets, best.as_ref().map(|(b, _)| b.len()))
             {
-                best = Some(candidate);
+                if candidate.is_empty() {
+                    return CandidateSelection {
+                        candidates: candidate,
+                        plan: AuditCandidatePlan::Range(0..0),
+                        exact_match: true,
+                    };
+                }
+                best = Some((
+                    candidate,
+                    AuditCandidatePlan::OccurredAtRange {
+                        from: params.from,
+                        to: params.to,
+                    },
+                ));
             }
         }
 
-        best
+        let (candidates, plan) = best.unwrap_or_else(|| {
+            let full = 0..self.entries.len();
+            (
+                AuditCandidates::Range(full.clone()),
+                AuditCandidatePlan::Range(full),
+            )
+        });
+        let exact_match = candidates.is_empty() || active_filters <= 1;
+        CandidateSelection {
+            candidates,
+            plan,
+            exact_match,
+        }
+    }
+
+    /// Materialize only the `[offset, offset + limit)` page of `Arc<AuditEntry>` references when
+    /// `candidates` already satisfies every active filter.
+    fn collect_exact_arcs(
+        &self,
+        candidates: AuditCandidates<'_>,
+        order: AuditSortOrder,
+        offset: usize,
+        limit: usize,
+    ) -> (Vec<Arc<AuditEntry>>, usize) {
+        let total = candidates.len();
+        let start = offset.min(total);
+        let end = start.saturating_add(limit).min(total);
+        let take = end - start;
+        if take == 0 {
+            return (Vec::new(), total);
+        }
+
+        let arcs = match candidates {
+            AuditCandidates::Range(range) => match order {
+                AuditSortOrder::Asc => self.entries[range.start + start..range.start + end]
+                    .iter()
+                    .map(Arc::clone)
+                    .collect(),
+                AuditSortOrder::Desc => {
+                    let desc_start = range.end.saturating_sub(end);
+                    let desc_end = range.end.saturating_sub(start);
+                    self.entries[desc_start..desc_end]
+                        .iter()
+                        .rev()
+                        .map(Arc::clone)
+                        .collect()
+                }
+            },
+            AuditCandidates::Slice(slice) => match order {
+                AuditSortOrder::Asc => slice[start..end]
+                    .iter()
+                    .filter_map(|&idx| self.entries.get(idx).map(Arc::clone))
+                    .collect(),
+                AuditSortOrder::Desc => {
+                    let desc_start = total.saturating_sub(end);
+                    let desc_end = total.saturating_sub(start);
+                    slice[desc_start..desc_end]
+                        .iter()
+                        .rev()
+                        .filter_map(|&idx| self.entries.get(idx).map(Arc::clone))
+                        .collect()
+                }
+            },
+            AuditCandidates::Buckets { buckets, .. } => match order {
+                AuditSortOrder::Asc => KWayMergeAsc::new(buckets)
+                    .skip(start)
+                    .take(take)
+                    .filter_map(|idx| self.entries.get(idx).map(Arc::clone))
+                    .collect(),
+                AuditSortOrder::Desc => KWayMergeDesc::new(buckets)
+                    .skip(start)
+                    .take(take)
+                    .filter_map(|idx| self.entries.get(idx).map(Arc::clone))
+                    .collect(),
+            },
+        };
+        (arcs, total)
+    }
+
+    /// Collect at most `max_items` `Arc<AuditEntry>` references in `order` from `candidates`
+    /// restricted to indices in `[min_idx, max_idx_exclusive)`, returning the chunk and the last
+    /// emitted index for cursor-based resumption.
+    fn collect_chunk_arcs_from_candidates(
+        &self,
+        candidates: AuditCandidates<'_>,
+        order: AuditSortOrder,
+        min_idx: usize,
+        max_idx_exclusive: usize,
+        max_items: usize,
+    ) -> (Vec<Arc<AuditEntry>>, Option<usize>) {
+        if min_idx >= max_idx_exclusive || max_items == 0 {
+            return (Vec::new(), None);
+        }
+
+        let mut chunk = Vec::with_capacity(max_items.min(candidates.len()));
+        let mut last_idx = None;
+
+        match candidates {
+            AuditCandidates::Range(range) => {
+                let start = range.start.max(min_idx);
+                let end = range.end.min(max_idx_exclusive).min(self.entries.len());
+                if start >= end {
+                    return (chunk, None);
+                }
+                match order {
+                    AuditSortOrder::Asc => {
+                        let chunk_end = start.saturating_add(max_items).min(end);
+                        chunk.extend(self.entries[start..chunk_end].iter().map(Arc::clone));
+                        last_idx = (start < chunk_end).then(|| chunk_end - 1);
+                    }
+                    AuditSortOrder::Desc => {
+                        let chunk_start = end.saturating_sub(max_items).max(start);
+                        chunk.extend(self.entries[chunk_start..end].iter().rev().map(Arc::clone));
+                        last_idx = (chunk_start < end).then_some(chunk_start);
+                    }
+                }
+            }
+            AuditCandidates::Slice(slice) => {
+                let start_pos = slice.partition_point(|&i| i < min_idx);
+                let end_pos = slice.partition_point(|&i| i < max_idx_exclusive);
+                if start_pos >= end_pos {
+                    return (chunk, None);
+                }
+                match order {
+                    AuditSortOrder::Asc => {
+                        let chunk_end = start_pos.saturating_add(max_items).min(end_pos);
+                        for &idx in &slice[start_pos..chunk_end] {
+                            if let Some(entry) = self.entries.get(idx) {
+                                chunk.push(Arc::clone(entry));
+                                last_idx = Some(idx);
+                            }
+                        }
+                    }
+                    AuditSortOrder::Desc => {
+                        let chunk_start = end_pos.saturating_sub(max_items).max(start_pos);
+                        for &idx in slice[chunk_start..end_pos].iter().rev() {
+                            if let Some(entry) = self.entries.get(idx) {
+                                chunk.push(Arc::clone(entry));
+                                last_idx = Some(idx);
+                            }
+                        }
+                    }
+                }
+            }
+            AuditCandidates::Buckets { buckets, .. } => {
+                let bounded: Vec<&[usize]> = buckets
+                    .into_iter()
+                    .filter_map(|slice| {
+                        let s = slice.partition_point(|&i| i < min_idx);
+                        let e = slice.partition_point(|&i| i < max_idx_exclusive);
+                        (s < e).then_some(&slice[s..e])
+                    })
+                    .collect();
+                if bounded.is_empty() {
+                    return (chunk, None);
+                }
+                match order {
+                    AuditSortOrder::Asc => {
+                        for idx in KWayMergeAsc::new(bounded).take(max_items) {
+                            if let Some(entry) = self.entries.get(idx) {
+                                chunk.push(Arc::clone(entry));
+                                last_idx = Some(idx);
+                            }
+                        }
+                    }
+                    AuditSortOrder::Desc => {
+                        for idx in KWayMergeDesc::new(bounded).take(max_items) {
+                            if let Some(entry) = self.entries.get(idx) {
+                                chunk.push(Arc::clone(entry));
+                                last_idx = Some(idx);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        (chunk, last_idx)
+    }
+
+    /// Re-resolve `plan` against the current `AuditLogState` and collect the next bounded chunk
+    /// within `[min_idx, max_idx_exclusive)`.
+    fn collect_chunk_arcs_from_plan(
+        &self,
+        plan: &AuditCandidatePlan,
+        order: AuditSortOrder,
+        min_idx: usize,
+        max_idx_exclusive: usize,
+        max_items: usize,
+    ) -> (Vec<Arc<AuditEntry>>, Option<usize>) {
+        let candidates = match plan {
+            AuditCandidatePlan::Range(range) => AuditCandidates::Range(range.clone()),
+            AuditCandidatePlan::ActorId(actor_id) => AuditCandidates::Slice(
+                self.by_actor_id
+                    .get(actor_id)
+                    .map_or(&[][..], Vec::as_slice),
+            ),
+            AuditCandidatePlan::ActorRole(role) => {
+                AuditCandidates::Slice(self.by_actor_role.get(role).map_or(&[][..], Vec::as_slice))
+            }
+            AuditCandidatePlan::ResourceKind(kind) => AuditCandidates::Slice(
+                self.by_resource_kind
+                    .get(kind)
+                    .map_or(&[][..], Vec::as_slice),
+            ),
+            AuditCandidatePlan::ResourceId(id) => {
+                AuditCandidates::Slice(self.by_resource_id.get(id).map_or(&[][..], Vec::as_slice))
+            }
+            AuditCandidatePlan::Status(status) => {
+                AuditCandidates::Slice(self.by_status.get(status).map_or(&[][..], Vec::as_slice))
+            }
+            AuditCandidatePlan::ActionPrefix(prefix) => {
+                let buckets = self
+                    .by_action
+                    .range::<str, _>((Bound::Included(prefix.as_str()), Bound::Unbounded))
+                    .take_while(|(action, _)| action.starts_with(prefix.as_str()))
+                    .map(|(_, positions)| positions);
+                Self::collect_range_buckets(buckets, None).unwrap_or(AuditCandidates::Slice(&[]))
+            }
+            AuditCandidatePlan::OccurredAtRange { from, to } => {
+                let lower = from.map_or(Bound::Unbounded, Bound::Included);
+                let upper = to.map_or(Bound::Unbounded, Bound::Included);
+                let buckets = self
+                    .by_occurred_at
+                    .range((lower, upper))
+                    .map(|(_, positions)| positions);
+                Self::collect_range_buckets(buckets, None).unwrap_or(AuditCandidates::Slice(&[]))
+            }
+        };
+        self.collect_chunk_arcs_from_candidates(
+            candidates,
+            order,
+            min_idx,
+            max_idx_exclusive,
+            max_items,
+        )
     }
 }
 
@@ -8706,6 +9184,37 @@ impl InMemoryStore {
         }
     }
 
+    /// Test helper: directly seed pre-built [`AuditEntry`] records into the in-memory audit log
+    /// and advance the verification checkpoint so large-scale query benchmarks can populate
+    /// tens of thousands of entries without per-entry ML-DSA-65 signing overhead.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn seed_audit_entries(&self, entries: Vec<AuditEntry>) -> Result<()> {
+        let mut log = self.audit_write()?;
+        log.entries.reserve(entries.len());
+        for entry in entries {
+            log.push(entry);
+        }
+        let total_len = log.entries.len();
+        let last_entry_hash = log
+            .entries
+            .last()
+            .map_or_else(|| GENESIS_PREV_HASH.to_owned(), |e| e.entry_hash.clone());
+        let signed_entries = log
+            .entries
+            .iter()
+            .filter(|e| e.pqc_signature_b64.is_some())
+            .count();
+        log.checkpoint = AuditVerifyCheckpoint {
+            verified_len: total_len,
+            last_entry_hash,
+            chain_valid: true,
+            pqc_verified: true,
+            signed_entries: u64::try_from(signed_entries).unwrap_or(u64::MAX),
+            error: None,
+        };
+        Ok(())
+    }
+
     /// Test helper: directly seed a SHA-256 hashed bearer token for `user_id` without PQC
     /// issuance or audit logging.
     #[cfg(any(test, feature = "test-support"))]
@@ -9419,6 +9928,125 @@ impl InMemoryStore {
         self.audit_log
             .write()
             .map_err(|_| ServerError::Internal("audit log lock poisoned".to_owned()))
+    }
+
+    /// Execute an audit query against `AuditLogState`, returning only `Arc<AuditEntry>` references
+    /// for the requested `[offset, offset + limit)` page so deep `AuditEntry` cloning happens
+    /// outside `audit_read()`.
+    ///
+    /// - When the selected candidate source satisfies every active filter (`exact_match`), total
+    ///   is computed in O(1)/O(K) and only the requested page is materialized under one short lock.
+    /// - When multiple filters require evaluating `matches_audit_filters`, candidates are gathered
+    ///   in bounded `AUDIT_FILTER_SCAN_CHUNK_SIZE` chunks, releasing `audit_read()` before filter
+    ///   evaluation and between chunks so concurrent `audit_log.write()` commits are not stalled.
+    #[expect(clippy::type_complexity)]
+    fn collect_audit_query_arcs(
+        &self,
+        params: &AuditListParams,
+        order: AuditSortOrder,
+        offset: usize,
+        limit: usize,
+        capture_verify: bool,
+    ) -> Result<(
+        Vec<Arc<AuditEntry>>,
+        usize,
+        Option<(AuditVerifyCheckpoint, u64, Vec<Arc<AuditEntry>>)>,
+    )> {
+        let (snapshot_len, verify_snapshot, first_result) = {
+            let log = self.audit_read()?;
+            let full_total = log.entries.len();
+            let verify_snapshot = if capture_verify {
+                let checkpoint = if log.checkpoint.verified_len <= full_total {
+                    log.checkpoint.clone()
+                } else {
+                    AuditVerifyCheckpoint::default()
+                };
+                let captured_epoch = log.mutation_epoch;
+                let suffix = if checkpoint.verified_len < full_total {
+                    log.entries[checkpoint.verified_len..full_total].to_vec()
+                } else {
+                    Vec::new()
+                };
+                Some((checkpoint, captured_epoch, suffix))
+            } else {
+                None
+            };
+
+            let selection = log.candidate_indices(params);
+            if selection.exact_match {
+                let (arcs, total) =
+                    log.collect_exact_arcs(selection.candidates, order, offset, limit);
+                return Ok((arcs, total, verify_snapshot));
+            }
+
+            let (first_chunk, last_idx) = log.collect_chunk_arcs_from_candidates(
+                selection.candidates,
+                order,
+                0,
+                full_total,
+                AUDIT_FILTER_SCAN_CHUNK_SIZE,
+            );
+            (
+                full_total,
+                verify_snapshot,
+                (first_chunk, last_idx, selection.plan),
+            )
+        };
+
+        let (mut chunk, mut last_idx, plan) = first_result;
+        let mut matched: Vec<Arc<AuditEntry>> =
+            Vec::with_capacity(limit.min(MAX_AUDIT_EXPORT_LIMIT));
+        let mut total: usize = 0;
+        let mut min_idx: usize = 0;
+        let mut max_idx_exclusive: usize = snapshot_len;
+
+        loop {
+            let chunk_len = chunk.len();
+            for entry in chunk {
+                if matches_audit_filters(&entry, params) {
+                    if total >= offset && matched.len() < limit {
+                        matched.push(entry);
+                    }
+                    total = total.saturating_add(1);
+                }
+            }
+
+            if chunk_len < AUDIT_FILTER_SCAN_CHUNK_SIZE {
+                break;
+            }
+            let Some(emitted) = last_idx else {
+                break;
+            };
+            match order {
+                AuditSortOrder::Asc => {
+                    min_idx = emitted.saturating_add(1);
+                }
+                AuditSortOrder::Desc => {
+                    max_idx_exclusive = emitted;
+                }
+            }
+            if min_idx >= max_idx_exclusive {
+                break;
+            }
+
+            let next = {
+                let log = self.audit_read()?;
+                log.collect_chunk_arcs_from_plan(
+                    &plan,
+                    order,
+                    min_idx,
+                    max_idx_exclusive,
+                    AUDIT_FILTER_SCAN_CHUNK_SIZE,
+                )
+            };
+            chunk = next.0;
+            last_idx = next.1;
+            if chunk.is_empty() {
+                break;
+            }
+        }
+
+        Ok((matched, total, verify_snapshot))
     }
 
     fn run_logs_read(&self) -> Result<RwLockReadGuard<'_, BTreeMap<Uuid, RunLogBuffer>>> {
@@ -25226,77 +25854,13 @@ impl MetadataStore for InMemoryStore {
             .clamp(1, MAX_AUDIT_PAGE_LIMIT);
         let offset = params.offset.unwrap_or(0);
 
-        let (entries, total, has_more, checkpoint, captured_epoch, suffix) = {
-            let log = self.audit_read()?;
-            let full_total = log.entries.len();
-            let (entries, total, has_more) = match log.candidate_indices(&params) {
-                None => {
-                    let total = full_total;
-                    let start = offset.min(total);
-                    let end = start.saturating_add(limit).min(total);
-                    let entries = match params.order {
-                        AuditSortOrder::Asc => log.entries[start..end]
-                            .iter()
-                            .map(|e| e.as_ref().clone())
-                            .collect(),
-                        AuditSortOrder::Desc => {
-                            let desc_start = total.saturating_sub(end);
-                            let desc_end = total.saturating_sub(start);
-                            log.entries[desc_start..desc_end]
-                                .iter()
-                                .rev()
-                                .map(|e| e.as_ref().clone())
-                                .collect()
-                        }
-                    };
-                    (entries, total, end < total)
-                }
-                Some(candidates) => {
-                    let mut total: usize = 0;
-                    let mut entries = Vec::with_capacity(limit.min(candidates.len()));
-                    match params.order {
-                        AuditSortOrder::Asc => {
-                            for idx in candidates.iter().copied() {
-                                if let Some(entry) = log.entries.get(idx)
-                                    && matches_audit_filters(entry, &params)
-                                {
-                                    if total >= offset && entries.len() < limit {
-                                        entries.push(entry.as_ref().clone());
-                                    }
-                                    total = total.saturating_add(1);
-                                }
-                            }
-                        }
-                        AuditSortOrder::Desc => {
-                            for idx in candidates.iter().rev().copied() {
-                                if let Some(entry) = log.entries.get(idx)
-                                    && matches_audit_filters(entry, &params)
-                                {
-                                    if total >= offset && entries.len() < limit {
-                                        entries.push(entry.as_ref().clone());
-                                    }
-                                    total = total.saturating_add(1);
-                                }
-                            }
-                        }
-                    }
-                    let end = offset.min(total).saturating_add(entries.len());
-                    (entries, total, end < total)
-                }
-            };
-            let checkpoint = if log.checkpoint.verified_len <= full_total {
-                log.checkpoint.clone()
-            } else {
-                AuditVerifyCheckpoint::default()
-            };
-            let captured_epoch = log.mutation_epoch;
-            let suffix = if checkpoint.verified_len < full_total {
-                log.entries[checkpoint.verified_len..full_total].to_vec()
-            } else {
-                Vec::new()
-            };
-            (entries, total, has_more, checkpoint, captured_epoch, suffix)
-        };
+        let (entry_arcs, total, verify_snapshot) =
+            self.collect_audit_query_arcs(&params, params.order, offset, limit, true)?;
+        let (checkpoint, captured_epoch, suffix) =
+            verify_snapshot.unwrap_or_else(|| (AuditVerifyCheckpoint::default(), 0, Vec::new()));
+        let entries: Vec<AuditEntry> = entry_arcs.into_iter().map(|e| e.as_ref().clone()).collect();
+        let end = offset.min(total).saturating_add(entries.len());
+        let has_more = end < total;
 
         let (chain_valid, pqc_verified) = if suffix.is_empty() {
             (checkpoint.chain_valid, checkpoint.pqc_verified)
@@ -25331,35 +25895,9 @@ impl MetadataStore for InMemoryStore {
     ) -> Result<AuditExportResult> {
         let params = params.normalized()?;
         let cap = max_rows.clamp(1, MAX_AUDIT_EXPORT_LIMIT);
-        let log = self.audit_read()?;
-        let (entries, total_matching) = match log.candidate_indices(&params) {
-            None => {
-                let total_matching = log.entries.len();
-                let take = cap.min(total_matching);
-                (
-                    log.entries[..take]
-                        .iter()
-                        .map(|e| e.as_ref().clone())
-                        .collect(),
-                    total_matching,
-                )
-            }
-            Some(candidates) => {
-                let mut entries = Vec::with_capacity(cap.min(candidates.len()));
-                let mut total_matching: usize = 0;
-                for idx in candidates.iter().copied() {
-                    if let Some(entry) = log.entries.get(idx)
-                        && matches_audit_filters(entry, &params)
-                    {
-                        total_matching = total_matching.saturating_add(1);
-                        if entries.len() < cap {
-                            entries.push(entry.as_ref().clone());
-                        }
-                    }
-                }
-                (entries, total_matching)
-            }
-        };
+        let (entry_arcs, total_matching, _) =
+            self.collect_audit_query_arcs(&params, AuditSortOrder::Asc, 0, cap, false)?;
+        let entries: Vec<AuditEntry> = entry_arcs.into_iter().map(|e| e.as_ref().clone()).collect();
         Ok(AuditExportResult {
             truncated: total_matching > entries.len(),
             total_matching: u64::try_from(total_matching).unwrap_or(u64::MAX),
@@ -30956,6 +31494,445 @@ mod tests {
                     "export entries mismatch for {base_case:?} cap={cap}"
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn list_audit_monotonic_timestamp_slicing_and_duplicate_timestamps() {
+        let store = InMemoryStore::new();
+        let base_ts = Timestamp::from_second(1_700_000_000).expect("valid base timestamp");
+        let ts_offsets = [10_i64, 10, 20, 20, 20, 30, 40, 40];
+
+        let mut seeded = Vec::with_capacity(ts_offsets.len());
+        for (idx, offset_secs) in ts_offsets.into_iter().enumerate() {
+            let seq = u64::try_from(idx + 1).expect("seq");
+            seeded.push(AuditEntry {
+                seq,
+                id: Uuid::new_v4(),
+                occurred_at: base_ts + SignedDuration::from_secs(offset_secs),
+                actor_id: None,
+                actor_role: "operator".to_owned(),
+                action: format!("policy.step.{idx}"),
+                status: AuditStatus::Succeeded,
+                error_message: None,
+                resource_kind: "policy".to_owned(),
+                resource_id: format!("pol-{idx}"),
+                metadata: json!({ "seq": seq }),
+                prev_hash: GENESIS_PREV_HASH.to_owned(),
+                entry_hash: format!("hash-{seq}"),
+                pqc_key_id: None,
+                pqc_algorithm: None,
+                pqc_signature_b64: None,
+            });
+        }
+        store
+            .seed_audit_entries(seeded.clone())
+            .expect("seed monotonic entries");
+
+        {
+            let log = store.audit_read().expect("audit read");
+            assert!(log.timestamps_monotonic);
+            let window = AuditListParams {
+                from: Some(base_ts + SignedDuration::from_secs(20)),
+                to: Some(base_ts + SignedDuration::from_secs(30)),
+                ..Default::default()
+            };
+            let selection = log.candidate_indices(&window);
+            assert!(selection.exact_match);
+            assert!(matches!(
+                selection.candidates,
+                AuditCandidates::Range(Range { start: 2, end: 6 })
+            ));
+        }
+
+        let cases = [
+            AuditListParams {
+                from: Some(base_ts + SignedDuration::from_secs(20)),
+                ..Default::default()
+            },
+            AuditListParams {
+                to: Some(base_ts + SignedDuration::from_secs(20)),
+                ..Default::default()
+            },
+            AuditListParams {
+                from: Some(base_ts + SignedDuration::from_secs(20)),
+                to: Some(base_ts + SignedDuration::from_secs(30)),
+                ..Default::default()
+            },
+            AuditListParams {
+                from: Some(base_ts + SignedDuration::from_secs(15)),
+                to: Some(base_ts + SignedDuration::from_secs(19)),
+                ..Default::default()
+            },
+            AuditListParams {
+                from: Some(base_ts + SignedDuration::from_secs(50)),
+                ..Default::default()
+            },
+        ];
+
+        for base_case in cases {
+            let normalized = base_case.normalized().expect("normalize");
+            let expected_asc: Vec<u64> = seeded
+                .iter()
+                .filter(|e| matches_audit_filters(e, &normalized))
+                .map(|e| e.seq)
+                .collect();
+            let expected_desc: Vec<u64> = expected_asc.iter().copied().rev().collect();
+
+            for (order, expected) in [
+                (AuditSortOrder::Asc, &expected_asc),
+                (AuditSortOrder::Desc, &expected_desc),
+            ] {
+                for (limit, offset) in [(2, 0), (2, 1), (3, 2), (10, 0), (2, 20)] {
+                    let mut query = base_case.clone();
+                    query.order = order;
+                    query.limit = Some(limit);
+                    query.offset = Some(offset);
+                    let page = store.list_audit(query).await.expect("list_audit");
+                    let start = offset.min(expected.len());
+                    let end = start.saturating_add(limit).min(expected.len());
+                    assert_eq!(
+                        page.total,
+                        u64::try_from(expected.len()).unwrap_or(u64::MAX)
+                    );
+                    assert_eq!(page.has_more, end < expected.len());
+                    assert_eq!(
+                        page.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                        expected[start..end]
+                    );
+                }
+            }
+
+            for cap in [1, 3, 10] {
+                let mut query = base_case.clone();
+                query.order = AuditSortOrder::Desc;
+                let exported = store
+                    .list_audit_export(query, cap)
+                    .await
+                    .expect("list_audit_export");
+                let take = cap.min(expected_asc.len());
+                assert_eq!(
+                    exported.total_matching,
+                    u64::try_from(expected_asc.len()).unwrap_or(u64::MAX)
+                );
+                assert_eq!(exported.truncated, expected_asc.len() > take);
+                assert_eq!(
+                    exported.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                    expected_asc[..take]
+                );
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn list_audit_non_monotonic_timestamp_fallback_matches_linear_parity() {
+        let store = InMemoryStore::new();
+        let base_ts = Timestamp::from_second(1_700_000_000).expect("valid base timestamp");
+        let ts_offsets = [10_i64, 20, 30, 15, 25, 10, 35, 20];
+
+        let mut seeded = Vec::with_capacity(ts_offsets.len());
+        for (idx, offset_secs) in ts_offsets.into_iter().enumerate() {
+            let seq = u64::try_from(idx + 1).expect("seq");
+            seeded.push(AuditEntry {
+                seq,
+                id: Uuid::new_v4(),
+                occurred_at: base_ts + SignedDuration::from_secs(offset_secs),
+                actor_id: None,
+                actor_role: "admin".to_owned(),
+                action: "run.start".to_owned(),
+                status: AuditStatus::Succeeded,
+                error_message: None,
+                resource_kind: "run".to_owned(),
+                resource_id: format!("run-{idx}"),
+                metadata: json!({ "seq": seq }),
+                prev_hash: GENESIS_PREV_HASH.to_owned(),
+                entry_hash: format!("hash-{seq}"),
+                pqc_key_id: None,
+                pqc_algorithm: None,
+                pqc_signature_b64: None,
+            });
+        }
+        store
+            .seed_audit_entries(seeded.clone())
+            .expect("seed non-monotonic entries");
+
+        {
+            let log = store.audit_read().expect("audit read");
+            assert!(!log.timestamps_monotonic);
+            let window = AuditListParams {
+                from: Some(base_ts + SignedDuration::from_secs(15)),
+                to: Some(base_ts + SignedDuration::from_secs(25)),
+                ..Default::default()
+            };
+            let selection = log.candidate_indices(&window);
+            assert!(selection.exact_match);
+            assert!(matches!(
+                selection.candidates,
+                AuditCandidates::Buckets { total_len: 4, .. }
+            ));
+        }
+
+        let window = AuditListParams {
+            from: Some(base_ts + SignedDuration::from_secs(15)),
+            to: Some(base_ts + SignedDuration::from_secs(25)),
+            ..Default::default()
+        };
+        let normalized = window.normalized().expect("normalize");
+        let expected_asc: Vec<u64> = seeded
+            .iter()
+            .filter(|e| matches_audit_filters(e, &normalized))
+            .map(|e| e.seq)
+            .collect();
+        let expected_desc: Vec<u64> = expected_asc.iter().copied().rev().collect();
+        assert_eq!(expected_asc, vec![2, 4, 5, 8]);
+
+        for (order, expected) in [
+            (AuditSortOrder::Asc, &expected_asc),
+            (AuditSortOrder::Desc, &expected_desc),
+        ] {
+            for (limit, offset) in [(2, 0), (2, 1), (2, 2), (5, 0), (2, 10)] {
+                let mut query = window.clone();
+                query.order = order;
+                query.limit = Some(limit);
+                query.offset = Some(offset);
+                let page = store.list_audit(query).await.expect("list_audit");
+                let start = offset.min(expected.len());
+                let end = start.saturating_add(limit).min(expected.len());
+                assert_eq!(page.total, 4);
+                assert_eq!(page.has_more, end < expected.len());
+                assert_eq!(
+                    page.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                    expected[start..end]
+                );
+            }
+        }
+
+        let exported = store
+            .list_audit_export(window, 3)
+            .await
+            .expect("list_audit_export");
+        assert_eq!(exported.total_matching, 4);
+        assert!(exported.truncated);
+        assert_eq!(
+            exported.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            vec![2, 4, 5]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_audit_multi_bucket_action_prefix_kway_merge_asc_and_desc() {
+        let store = InMemoryStore::new();
+        let base_ts = Timestamp::from_second(1_700_000_000).expect("valid base timestamp");
+        let actions = [
+            "policy.create",
+            "run.start",
+            "policy.version.submit",
+            "Policy.Create",
+            "policy.version.approve",
+            "policy_other",
+            "policy.archive",
+            "policy.version.reject",
+        ];
+
+        let mut seeded = Vec::with_capacity(48);
+        for idx in 0..48usize {
+            let seq = u64::try_from(idx + 1).expect("seq");
+            seeded.push(AuditEntry {
+                seq,
+                id: Uuid::new_v4(),
+                occurred_at: base_ts + SignedDuration::from_secs(i64::try_from(idx).expect("secs")),
+                actor_id: None,
+                actor_role: "admin".to_owned(),
+                action: actions[idx % actions.len()].to_owned(),
+                status: AuditStatus::Succeeded,
+                error_message: None,
+                resource_kind: "policy".to_owned(),
+                resource_id: format!("pol-{idx}"),
+                metadata: json!({ "seq": seq }),
+                prev_hash: GENESIS_PREV_HASH.to_owned(),
+                entry_hash: format!("hash-{seq}"),
+                pqc_key_id: None,
+                pqc_algorithm: None,
+                pqc_signature_b64: None,
+            });
+        }
+        store
+            .seed_audit_entries(seeded.clone())
+            .expect("seed action entries");
+
+        let prefix_query = AuditListParams {
+            action: Some("policy.".to_owned()),
+            ..Default::default()
+        };
+        let normalized = prefix_query.normalized().expect("normalize");
+        let expected_asc: Vec<u64> = seeded
+            .iter()
+            .filter(|e| matches_audit_filters(e, &normalized))
+            .map(|e| e.seq)
+            .collect();
+        let expected_desc: Vec<u64> = expected_asc.iter().copied().rev().collect();
+        assert_eq!(expected_asc.len(), 30);
+
+        {
+            let log = store.audit_read().expect("audit read");
+            let selection = log.candidate_indices(&normalized);
+            assert!(selection.exact_match);
+            assert!(matches!(
+                selection.candidates,
+                AuditCandidates::Buckets { total_len: 30, .. }
+            ));
+        }
+
+        for (order, expected) in [
+            (AuditSortOrder::Asc, &expected_asc),
+            (AuditSortOrder::Desc, &expected_desc),
+        ] {
+            for (limit, offset) in [(1, 0), (5, 0), (5, 7), (7, 25), (50, 0), (5, 30)] {
+                let mut query = prefix_query.clone();
+                query.order = order;
+                query.limit = Some(limit);
+                query.offset = Some(offset);
+                let page = store.list_audit(query).await.expect("list_audit");
+                let start = offset.min(expected.len());
+                let end = start.saturating_add(limit).min(expected.len());
+                assert_eq!(page.total, 30);
+                assert_eq!(page.has_more, end < expected.len());
+                assert_eq!(
+                    page.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                    expected[start..end]
+                );
+            }
+        }
+
+        let exported = store
+            .list_audit_export(
+                AuditListParams {
+                    action: Some("policy.".to_owned()),
+                    order: AuditSortOrder::Desc,
+                    ..Default::default()
+                },
+                12,
+            )
+            .await
+            .expect("list_audit_export");
+        assert_eq!(exported.total_matching, 30);
+        assert!(exported.truncated);
+        assert_eq!(
+            exported.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+            expected_asc[..12]
+        );
+    }
+
+    #[tokio::test]
+    async fn list_audit_multi_filter_chunked_scan_exceeding_chunk_size_matches_linear_parity() {
+        let store = InMemoryStore::new();
+        let base_ts = Timestamp::from_second(1_700_000_000).expect("valid base timestamp");
+        let actions = [
+            "policy.create",
+            "policy.version.approve",
+            "policy.archive",
+            "run.start",
+        ];
+        let roles = ["admin", "operator", "data_steward"];
+        let total_entries = AUDIT_FILTER_SCAN_CHUNK_SIZE * 2 + 275;
+
+        let mut seeded = Vec::with_capacity(total_entries);
+        for idx in 0..total_entries {
+            let seq = u64::try_from(idx + 1).expect("seq");
+            seeded.push(AuditEntry {
+                seq,
+                id: Uuid::new_v4(),
+                occurred_at: base_ts + SignedDuration::from_secs(i64::try_from(idx).expect("secs")),
+                actor_id: None,
+                actor_role: roles[idx % roles.len()].to_owned(),
+                action: actions[idx % actions.len()].to_owned(),
+                status: AuditStatus::Succeeded,
+                error_message: None,
+                resource_kind: "policy".to_owned(),
+                resource_id: format!("pol-{}", idx % 17),
+                metadata: json!({ "seq": seq }),
+                prev_hash: GENESIS_PREV_HASH.to_owned(),
+                entry_hash: format!("hash-{seq}"),
+                pqc_key_id: None,
+                pqc_algorithm: None,
+                pqc_signature_b64: None,
+            });
+        }
+        store
+            .seed_audit_entries(seeded.clone())
+            .expect("seed chunked entries");
+
+        let multi_cases = [
+            // Exercises Slice plan (by_actor_role) + action prefix across >2 chunks.
+            AuditListParams {
+                actor_role: Some("ADMIN".to_owned()),
+                action: Some("policy.".to_owned()),
+                ..Default::default()
+            },
+            // Exercises Range plan (monotonic from/to) + actor_role across >2 chunks.
+            AuditListParams {
+                actor_role: Some("operator".to_owned()),
+                from: Some(base_ts + SignedDuration::from_secs(50)),
+                to: Some(base_ts + SignedDuration::from_secs(1_150)),
+                ..Default::default()
+            },
+            // Exercises Buckets plan (by_action) + from/to across >2 chunks.
+            AuditListParams {
+                action: Some("policy.".to_owned()),
+                from: Some(base_ts + SignedDuration::from_secs(10)),
+                to: Some(base_ts + SignedDuration::from_secs(1_250)),
+                ..Default::default()
+            },
+        ];
+
+        for base_case in multi_cases {
+            let normalized = base_case.normalized().expect("normalize");
+            let expected_asc: Vec<u64> = seeded
+                .iter()
+                .filter(|e| matches_audit_filters(e, &normalized))
+                .map(|e| e.seq)
+                .collect();
+            let expected_desc: Vec<u64> = expected_asc.iter().copied().rev().collect();
+            assert!(expected_asc.len() > 200);
+
+            for (order, expected) in [
+                (AuditSortOrder::Asc, &expected_asc),
+                (AuditSortOrder::Desc, &expected_desc),
+            ] {
+                for (limit, offset) in [(25, 0), (25, 100), (50, expected.len().saturating_sub(10))]
+                {
+                    let mut query = base_case.clone();
+                    query.order = order;
+                    query.limit = Some(limit);
+                    query.offset = Some(offset);
+                    let page = store.list_audit(query).await.expect("list_audit");
+                    let start = offset.min(expected.len());
+                    let end = start.saturating_add(limit).min(expected.len());
+                    assert_eq!(
+                        page.total,
+                        u64::try_from(expected.len()).unwrap_or(u64::MAX)
+                    );
+                    assert_eq!(page.has_more, end < expected.len());
+                    assert_eq!(
+                        page.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                        expected[start..end]
+                    );
+                }
+            }
+
+            let exported = store
+                .list_audit_export(base_case, 120)
+                .await
+                .expect("list_audit_export");
+            assert_eq!(
+                exported.total_matching,
+                u64::try_from(expected_asc.len()).unwrap_or(u64::MAX)
+            );
+            assert!(exported.truncated);
+            assert_eq!(
+                exported.entries.iter().map(|e| e.seq).collect::<Vec<_>>(),
+                expected_asc[..120]
+            );
         }
     }
 
