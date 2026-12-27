@@ -367,6 +367,11 @@ export function TemplateEditorDrawer({
     [cancelActivePreview, policyId],
   );
 
+  const previewPayloadRef = useRef(previewPayload);
+  useEffect(() => {
+    previewPayloadRef.current = previewPayload;
+  }, [previewPayload]);
+
   // Debounced live row-aligned preview whenever the template is valid
   useEffect(() => {
     if (!previewEnabled) {
@@ -380,20 +385,14 @@ export function TemplateEditorDrawer({
 
     debounceTimerRef.current = window.setTimeout(() => {
       debounceTimerRef.current = null;
-      executePreviewRequest(activeRequestKey, previewPayload);
+      executePreviewRequest(activeRequestKey, previewPayloadRef.current);
     }, PREVIEW_DEBOUNCE_MS);
 
     return () => {
       cancelActivePreview();
       requestSeqRef.current += 1;
     };
-  }, [
-    previewEnabled,
-    activeRequestKey,
-    previewPayload,
-    cancelActivePreview,
-    executePreviewRequest,
-  ]);
+  }, [previewEnabled, activeRequestKey, cancelActivePreview, executePreviewRequest]);
 
   const triggerManualPreview = () => {
     if (!previewEnabled) return;

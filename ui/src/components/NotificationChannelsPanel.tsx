@@ -3314,7 +3314,6 @@ export function NotificationChannelsPanel({
                             <OutlinedButton
                               ref={webhookRowFocusHandoff.register('prop:add')}
                               id="notif-add-payload-property"
-                              aria-invalid={fieldErrors.payloadProperties ? true : undefined}
                               aria-describedby={
                                 fieldErrors.payloadProperties
                                   ? 'notif-payload-properties-error'

@@ -3852,7 +3852,7 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     await waitFor(() => {
       expect(document.activeElement).toBe(addPropertyBtn);
     });
-    expect(addPropertyBtn).toHaveAttribute('aria-invalid', 'true');
+    expect(addPropertyBtn).not.toHaveAttribute('aria-invalid');
     expect(addPropertyBtn).toHaveAttribute('aria-describedby', 'notif-payload-properties-error');
 
     const errorAlert = within(formRegion).getByRole('alert');
