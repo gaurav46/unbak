@@ -91,7 +91,7 @@ import { Tabs, type TabItem } from './Tabs';
 import { useSession } from '../context/SessionContext';
 import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
 import { formatTimestamp } from '../lib/format';
-import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 import { usePendingSet } from '../lib/usePendingSet';
 
@@ -967,6 +967,13 @@ export function NotificationChannelsPanel({
   const armUnresolvedPipelinesFocusRestore = useDismissFocusRestore({
     isVisible: unresolvedPipelineIds.length > 0,
     returnFocusRef: pipelinesFieldsetRef,
+  });
+  const {
+    armRemovalFocus: armUnresolvedPipelineChipFocus,
+    getItemRef: getUnresolvedPipelineChipRef,
+  } = useListRemovalFocus({
+    itemCount: unresolvedPipelineIds.length,
+    fallbackRef: pipelinesFieldsetRef,
   });
   const removeUnresolvedPipelines = useCallback(() => {
     if (unresolvedPipelineIds.length === 0) {
@@ -3255,17 +3262,23 @@ export function NotificationChannelsPanel({
                             <OutlinedButton
                               ref={webhookRowFocusHandoff.register('prop:add')}
                               id="notif-add-payload-property"
+                              aria-invalid={fieldErrors.payloadProperties ? true : undefined}
+                              aria-describedby={
+                                fieldErrors.payloadProperties
+                                  ? 'notif-payload-properties-error'
+                                  : undefined
+                              }
                               onClick={() => addPayloadPropertyRow()}
                               disabled={payloadProperties.length >= MAX_PAYLOAD_PROPERTIES}
                             >
                               <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                               Add property
                             </OutlinedButton>
-                            {fieldErrors.payloadProperties && (
-                              <p role="alert" className="text-[11px] font-medium text-rose-700">
-                                {fieldErrors.payloadProperties}
-                              </p>
-                            )}
+                            <FieldError
+                              id="notif-payload-properties-error"
+                              error={fieldErrors.payloadProperties}
+                              className="mt-0 text-[11px]"
+                            />
 
                             {/* Available event variables */}
                             <div className="space-y-2 pt-1">
@@ -3654,7 +3667,7 @@ export function NotificationChannelsPanel({
                         </p>
                       )}
                       <div className="flex flex-wrap gap-1.5">
-                        {unresolvedPipelineIds.map((pid) => {
+                        {unresolvedPipelineIds.map((pid, index) => {
                           const shortId = pid.slice(0, 8);
                           return (
                             <span
@@ -3670,12 +3683,11 @@ export function NotificationChannelsPanel({
                                 <span className="font-mono">{shortId}</span>)
                               </span>
                               <button
+                                ref={getUnresolvedPipelineChipRef(index)}
                                 type="button"
                                 aria-label={`Remove ${canReadCatalog ? 'deleted' : 'scoped'} pipeline ${shortId}`}
                                 onClick={() => {
-                                  if (unresolvedPipelineIds.length === 1) {
-                                    armUnresolvedPipelinesFocusRestore();
-                                  }
+                                  armUnresolvedPipelineChipFocus(index);
                                   togglePipelineId(pid);
                                 }}
                                 className={`rounded p-0.5 focus-ring-visible ${
@@ -4016,7 +4028,7 @@ export function NotificationChannelsPanel({
                             {canRetry && (
                               <OutlinedButton
                                 size="sm"
-                                disabled={isRetrying}
+                                pending={isRetrying}
                                 aria-label={
                                   isRetrying
                                     ? `Retrying delivery ${shortDeliveryId}`
@@ -4173,24 +4185,19 @@ export function NotificationChannelsPanel({
               <OutlinedButton onClick={() => setSmtpDialogOpen(false)}>Cancel</OutlinedButton>
               <OutlinedButton
                 onClick={() => void handleTestDraftSmtp()}
-                disabled={
-                  testSmtpSettings.isPending ||
-                  updateSmtpSettings.isPending ||
-                  clearSmtpSettings.isPending
-                }
+                pending={testSmtpSettings.isPending}
+                disabled={updateSmtpSettings.isPending || clearSmtpSettings.isPending}
               >
                 <Send className="h-3.5 w-3.5" aria-hidden="true" />
                 {testSmtpSettings.isPending ? 'Testing…' : 'Test SMTP'}
               </OutlinedButton>
               <ActionButton
                 type="submit"
-                disabled={
-                  updateSmtpSettings.isPending ||
-                  clearSmtpSettings.isPending ||
-                  testSmtpSettings.isPending
-                }
+                pending={updateSmtpSettings.isPending}
+                pendingLabel="Saving…"
+                disabled={clearSmtpSettings.isPending || testSmtpSettings.isPending}
               >
-                {updateSmtpSettings.isPending ? 'Saving…' : 'Save SMTP settings'}
+                Save SMTP settings
               </ActionButton>
             </div>
           </div>
