@@ -1017,6 +1017,7 @@ interface ImportPipelineModalProps {
   open: boolean;
   pipelines: readonly Pipeline[];
   workspaceTags: readonly PipelineTag[];
+  returnFocusRef?: RefObject<HTMLElement | null>;
   onClose: () => void;
   onImported: (pipeline: Pipeline, mode: PipelineImportMode) => void;
 }
@@ -1025,6 +1026,7 @@ export function ImportPipelineModal({
   open,
   pipelines,
   workspaceTags,
+  returnFocusRef,
   onClose,
   onImported,
 }: ImportPipelineModalProps) {
@@ -1399,6 +1401,7 @@ export function ImportPipelineModal({
       open={open}
       onClose={onClose}
       labelledBy={titleId}
+      returnFocusRef={returnFocusRef}
       preventClose={importPipeline.isPending}
       className="w-full max-w-2xl rounded-xl border border-slate-200 bg-white shadow-xl"
       dialogTestId="import-pipeline-modal"

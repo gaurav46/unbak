@@ -1,12 +1,14 @@
 import {
   Fragment,
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
   type Dispatch,
+  type ReactNode,
   type SetStateAction,
   type SubmitEvent,
 } from 'react';
@@ -63,14 +65,12 @@ import {
   healthStatusLabel,
   PipelineRunSparkline,
 } from '../components/PipelineRunSparkline';
-import { PipelineSyncStatusPanel } from '../components/PipelineSyncStatusPanel';
 import { DetailPopover } from '../components/DetailPopover';
 import {
   type HealthQueryState,
   HealthStatusFilterChips,
   WorkspaceHealthAlert,
 } from '../components/WorkspaceHealthStrip';
-import { RunTimelinePanel } from '../components/RunTimelinePanel';
 import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
 import { VirtualizedList } from '../components/VirtualizedList';
 import {
@@ -132,9 +132,9 @@ import type {
 import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
-import { DestinationNamingSection } from '../components/DestinationNamingSection';
+import { DialogErrorBoundary } from '../components/DialogErrorBoundary';
 import { EmptyState } from '../components/EmptyState';
-import { ImportPipelineModal } from '../components/ImportPipelineModal';
+import { ErrorBoundary } from '../components/ErrorBoundary';
 import {
   ActionButton,
   ClearableTextInput,
@@ -154,7 +154,6 @@ import { ModalDialog } from '../components/ModalDialog';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PermissionNotice } from '../components/PermissionNotice';
 import {
-  PostJobScriptsEditor,
   draftsToPostJobScriptInputs,
   getPostJobListErrorId,
   getPostJobScriptFieldId,
@@ -164,7 +163,7 @@ import {
   type PostJobScriptDraft,
   type PostJobScriptFocusRequest,
   type PostJobScriptsValidationResult,
-} from '../components/PostJobScriptsEditor';
+} from '../lib/postJobScriptsForm';
 import {
   defaultNamespaceModeForSink,
   sinkDefaultNamespace,
@@ -232,7 +231,92 @@ import { buildAbsoluteRouteUrl, type AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
+import { lazyWithRetry, type ResettableLazyHandle } from '../lib/lazyWithRetry';
 import { useLiveClock } from '../lib/useLiveClock';
+
+const PipelineSyncStatusPanel = lazyWithRetry(
+  () =>
+    import('../components/PipelineSyncStatusPanel').then((m) => ({
+      default: m.PipelineSyncStatusPanel,
+    })),
+  { id: 'pipeline-sync-status-panel' },
+);
+
+const RunTimelinePanel = lazyWithRetry(
+  () =>
+    import('../components/RunTimelinePanel').then((m) => ({
+      default: m.RunTimelinePanel,
+    })),
+  { id: 'run-timeline-panel' },
+);
+
+const DestinationNamingSection = lazyWithRetry(
+  () =>
+    import('../components/DestinationNamingSection').then((m) => ({
+      default: m.DestinationNamingSection,
+    })),
+  { id: 'destination-naming-section' },
+);
+
+const ImportPipelineModal = lazyWithRetry(
+  () =>
+    import('../components/ImportPipelineModal').then((m) => ({
+      default: m.ImportPipelineModal,
+    })),
+  { id: 'import-pipeline-modal' },
+);
+
+const PostJobScriptsEditor = lazyWithRetry(
+  () =>
+    import('../components/PostJobScriptsEditor').then((m) => ({
+      default: m.PostJobScriptsEditor,
+    })),
+  { id: 'post-job-scripts-editor' },
+);
+
+function LazyInlineSection({
+  loader,
+  title,
+  loadingLabel,
+  headingLevel = 'h3',
+  children,
+}: {
+  loader: ResettableLazyHandle;
+  title: string;
+  loadingLabel: string;
+  headingLevel?: 'h3' | 'h4';
+  children: ReactNode;
+}) {
+  useEffect(() => {
+    return () => {
+      loader.resetIfFailed();
+    };
+  }, [loader]);
+
+  return (
+    <ErrorBoundary
+      inline
+      headingLevel={headingLevel}
+      title={title}
+      chunkDescription="This section could not be loaded after a brief network interruption. Your current screen and unsaved changes are still intact."
+      description="Something went wrong while displaying this section. Your current screen and unsaved changes are still intact."
+      onReset={() => {
+        loader.reset();
+      }}
+    >
+      <Suspense
+        fallback={
+          <LoadingStatus className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3 text-xs font-medium text-slate-600">
+            <LoaderCircle className="h-3.5 w-3.5 animate-spin text-indigo-600" aria-hidden="true" />
+            <span>{loadingLabel}</span>
+          </LoadingStatus>
+        }
+      >
+        {children}
+      </Suspense>
+    </ErrorBoundary>
+  );
+}
 
 const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
   'planned',
@@ -414,6 +498,7 @@ export function PipelinesRunsScreen({
   );
   const [cloneSource, setCloneSource] = useState<Pipeline | null>(null);
   const [importModalOpen, setImportModalOpen] = useState(false);
+  const importJsonButtonRef = useRef<HTMLButtonElement | null>(null);
   const exportingPipelines = usePendingSet<string>();
   const exportPipeline = useExportPipeline();
   const [runOptionsTarget, setRunOptionsTarget] = useState<{
@@ -1286,6 +1371,7 @@ export function PipelinesRunsScreen({
                   </div>
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
                     <OutlinedButton
+                      ref={importJsonButtonRef}
                       disabled={!canCreate}
                       disabledReason="Importing pipelines requires the Operator or Admin role."
                       onClick={() => {
@@ -2088,21 +2174,28 @@ export function PipelinesRunsScreen({
                           )}
                           {isStatusExpanded && (
                             <div id={statusPanelId}>
-                              <PipelineSyncStatusPanel
-                                pipelineId={pipe.id}
-                                pipelineName={pipe.name}
-                                selectedRunId={activeRunId}
-                                onSelectRun={selectRunFromSummary}
-                                canClear={canStart}
-                                clearDisabledReason={CLEAR_DESTINATION_DISABLED_REASON}
-                                onClearTable={(tableName) => {
-                                  setActionError(null);
-                                  setClearTarget({
-                                    pipeline: pipe,
-                                    initialSelectedTables: [tableName],
-                                  });
-                                }}
-                              />
+                              <LazyInlineSection
+                                loader={PipelineSyncStatusPanel}
+                                title="Unable to load Pipeline Sync Status."
+                                loadingLabel="Loading pipeline sync status…"
+                                headingLevel="h4"
+                              >
+                                <PipelineSyncStatusPanel
+                                  pipelineId={pipe.id}
+                                  pipelineName={pipe.name}
+                                  selectedRunId={activeRunId}
+                                  onSelectRun={selectRunFromSummary}
+                                  canClear={canStart}
+                                  clearDisabledReason={CLEAR_DESTINATION_DISABLED_REASON}
+                                  onClearTable={(tableName) => {
+                                    setActionError(null);
+                                    setClearTarget({
+                                      pipeline: pipe,
+                                      initialSelectedTables: [tableName],
+                                    });
+                                  }}
+                                />
+                              </LazyInlineSection>
                             </div>
                           )}
                         </div>
@@ -2613,21 +2706,40 @@ export function PipelinesRunsScreen({
         }}
       />
 
-      <ImportPipelineModal
-        key={importModalOpen ? 'import-open' : 'import-closed'}
-        open={importModalOpen}
-        pipelines={pipelines}
-        workspaceTags={workspaceTags}
-        onClose={() => setImportModalOpen(false)}
-        onImported={(imported, mode) => {
-          setImportModalOpen(false);
-          announce(
-            mode === 'create'
-              ? `Imported pipeline "${imported.name}".`
-              : `Updated pipeline "${imported.name}" from JSON import.`,
-          );
-        }}
-      />
+      {importModalOpen && (
+        <DialogErrorBoundary
+          title="Unable to open Import Pipeline JSON"
+          chunkDescription="This dialog could not be loaded after a brief network interruption. Your current screen and session are still intact."
+          description="Something went wrong while opening this dialog. Your current screen and session are still intact."
+          dismissLabel="Close"
+          returnFocusRef={importJsonButtonRef}
+          onReset={() => {
+            ImportPipelineModal.reset();
+          }}
+          onDismiss={() => {
+            ImportPipelineModal.resetIfFailed();
+            setImportModalOpen(false);
+          }}
+        >
+          <Suspense fallback={null}>
+            <ImportPipelineModal
+              open={true}
+              pipelines={pipelines}
+              workspaceTags={workspaceTags}
+              returnFocusRef={importJsonButtonRef}
+              onClose={() => setImportModalOpen(false)}
+              onImported={(imported, mode) => {
+                setImportModalOpen(false);
+                announce(
+                  mode === 'create'
+                    ? `Imported pipeline "${imported.name}".`
+                    : `Updated pipeline "${imported.name}" from JSON import.`,
+                );
+              }}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
+      )}
 
       <ManagePipelineTagsModal
         open={manageTagsOpen}
@@ -4503,38 +4615,45 @@ function ClonePipelineModal({
         </div>
 
         <div className="sm:col-span-2">
-          <DestinationNamingSection
-            idPrefix="clone-pipeline"
-            sink={selectedSink}
-            expectedSinkId={effectiveSinkId}
-            isSinkLoading={sinksQuery.isLoading}
-            sinkError={sinksQuery.error}
-            tables={policyTables}
-            draft={namingDraft}
-            onChange={(next) => {
-              setNamingDraft(next);
-              setError(null);
-            }}
-            otherPipelines={allPipelines}
-            isPipelinesLoading={pipelinesQuery.isLoading}
-            pipelinesError={pipelinesQuery.error}
-            policyTablesByKey={policyTablesByKey}
-            isTablesLoading={
-              Boolean(policyId) &&
-              (approvedVersionsQuery.isLoading ||
-                (effectiveVersion !== null && policyVersionQuery.isLoading))
-            }
-            tablesError={policyVersionQuery.error}
-            isSiblingTablesLoading={siblingPolicyTables.isLoading}
-            siblingTablesError={siblingPolicyTables.error}
-            onRetry={() => {
-              if (sinksQuery.error) void sinksQuery.refetch();
-              if (pipelinesQuery.error) void pipelinesQuery.refetch();
-              onNamingRetry();
-            }}
-            isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
-            disabled={clonePipeline.isPending}
-          />
+          <LazyInlineSection
+            loader={DestinationNamingSection}
+            title="Unable to load Destination Naming."
+            loadingLabel="Loading destination naming options…"
+            headingLevel="h3"
+          >
+            <DestinationNamingSection
+              idPrefix="clone-pipeline"
+              sink={selectedSink}
+              expectedSinkId={effectiveSinkId}
+              isSinkLoading={sinksQuery.isLoading}
+              sinkError={sinksQuery.error}
+              tables={policyTables}
+              draft={namingDraft}
+              onChange={(next) => {
+                setNamingDraft(next);
+                setError(null);
+              }}
+              otherPipelines={allPipelines}
+              isPipelinesLoading={pipelinesQuery.isLoading}
+              pipelinesError={pipelinesQuery.error}
+              policyTablesByKey={policyTablesByKey}
+              isTablesLoading={
+                Boolean(policyId) &&
+                (approvedVersionsQuery.isLoading ||
+                  (effectiveVersion !== null && policyVersionQuery.isLoading))
+              }
+              tablesError={policyVersionQuery.error}
+              isSiblingTablesLoading={siblingPolicyTables.isLoading}
+              siblingTablesError={siblingPolicyTables.error}
+              onRetry={() => {
+                if (sinksQuery.error) void sinksQuery.refetch();
+                if (pipelinesQuery.error) void pipelinesQuery.refetch();
+                onNamingRetry();
+              }}
+              isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
+              disabled={clonePipeline.isPending}
+            />
+          </LazyInlineSection>
         </div>
 
         <div className="sm:col-span-2">
@@ -4890,54 +5009,68 @@ function EditPipelineForm({
           />
         </div>
         <div className="sm:col-span-2">
-          <DestinationNamingSection
-            idPrefix={`edit-pipeline-${pipeline.id}`}
-            sink={selectedSink}
-            expectedSinkId={pipeline.sink_id}
-            isSinkLoading={sinksQuery.isLoading}
-            sinkError={sinksQuery.error}
-            tables={policyTables}
-            draft={namingDraft}
-            onChange={(next) => {
-              setNamingDraft(next);
-              setError(null);
-            }}
-            otherPipelines={allPipelines}
-            isPipelinesLoading={pipelinesQuery.isLoading}
-            pipelinesError={pipelinesQuery.error}
-            policyTablesByKey={policyTablesByKey}
-            currentPipelineId={pipeline.id}
-            isTablesLoading={policyVersionQuery.isLoading}
-            tablesError={policyVersionQuery.error}
-            isSiblingTablesLoading={siblingPolicyTables.isLoading}
-            siblingTablesError={siblingPolicyTables.error}
-            onRetry={() => {
-              if (sinksQuery.error) void sinksQuery.refetch();
-              if (pipelinesQuery.error) void pipelinesQuery.refetch();
-              onNamingRetry();
-            }}
-            isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
-            disabled={update.isPending}
-          />
+          <LazyInlineSection
+            loader={DestinationNamingSection}
+            title="Unable to load Destination Naming."
+            loadingLabel="Loading destination naming options…"
+            headingLevel="h4"
+          >
+            <DestinationNamingSection
+              idPrefix={`edit-pipeline-${pipeline.id}`}
+              sink={selectedSink}
+              expectedSinkId={pipeline.sink_id}
+              isSinkLoading={sinksQuery.isLoading}
+              sinkError={sinksQuery.error}
+              tables={policyTables}
+              draft={namingDraft}
+              onChange={(next) => {
+                setNamingDraft(next);
+                setError(null);
+              }}
+              otherPipelines={allPipelines}
+              isPipelinesLoading={pipelinesQuery.isLoading}
+              pipelinesError={pipelinesQuery.error}
+              policyTablesByKey={policyTablesByKey}
+              currentPipelineId={pipeline.id}
+              isTablesLoading={policyVersionQuery.isLoading}
+              tablesError={policyVersionQuery.error}
+              isSiblingTablesLoading={siblingPolicyTables.isLoading}
+              siblingTablesError={siblingPolicyTables.error}
+              onRetry={() => {
+                if (sinksQuery.error) void sinksQuery.refetch();
+                if (pipelinesQuery.error) void pipelinesQuery.refetch();
+                onNamingRetry();
+              }}
+              isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
+              disabled={update.isPending}
+            />
+          </LazyInlineSection>
         </div>
         <div className="sm:col-span-2">
-          <PostJobScriptsEditor
-            idPrefix={`edit-pipeline-${pipeline.id}`}
+          <LazyInlineSection
+            loader={PostJobScriptsEditor}
+            title="Unable to load Post-Job Scripts editor."
+            loadingLabel="Loading post-job scripts editor…"
             headingLevel="h4"
-            scripts={postJobScripts}
-            onChange={(next) => {
-              setPostJobScripts(next);
-              setPostJobValidation((prev) => refreshPostJobScriptsValidation(prev, next));
-              setError(null);
-            }}
-            disabled={update.isPending}
-            validation={postJobValidation}
-            focusRequest={postJobFocusRequest}
-            sqlDialect={
-              sinkKindFromRecord(selectedSink) === 'clickhouse' ? 'clickhouse' : 'default'
-            }
-            allowedDatabase={sinkConfiguredClickHouseDatabase(selectedSink)}
-          />
+          >
+            <PostJobScriptsEditor
+              idPrefix={`edit-pipeline-${pipeline.id}`}
+              headingLevel="h4"
+              scripts={postJobScripts}
+              onChange={(next) => {
+                setPostJobScripts(next);
+                setPostJobValidation((prev) => refreshPostJobScriptsValidation(prev, next));
+                setError(null);
+              }}
+              disabled={update.isPending}
+              validation={postJobValidation}
+              focusRequest={postJobFocusRequest}
+              sqlDialect={
+                sinkKindFromRecord(selectedSink) === 'clickhouse' ? 'clickhouse' : 'default'
+              }
+              allowedDatabase={sinkConfiguredClickHouseDatabase(selectedSink)}
+            />
+          </LazyInlineSection>
         </div>
         <div className="sm:col-span-2">
           <PipelineTagSelector
@@ -6976,57 +7109,73 @@ function CreatePipelineForm({
         />
       )}
       <div className="sm:col-span-2">
-        <DestinationNamingSection
-          idPrefix="create-pipeline"
-          sink={selectedSink}
-          expectedSinkId={expectedSinkId}
-          isSinkLoading={sinksQuery.isLoading}
-          sinkError={sinksQuery.error}
-          tables={policyTables}
-          draft={namingDraft}
-          onChange={(next) => {
-            setNamingModeOverride(next.mode);
-            setNamingFormat(next.format);
-            setTablePrefix(next.tablePrefix);
-            setError(null);
-          }}
-          otherPipelines={allPipelines}
-          isPipelinesLoading={pipelinesQuery.isLoading}
-          pipelinesError={pipelinesQuery.error}
-          policyTablesByKey={policyTablesByKey}
-          isTablesLoading={
-            Boolean(activePolicyId) &&
-            (approvedVersionsQuery.isLoading ||
-              (effectiveVersion !== null && policyVersionQuery.isLoading))
-          }
-          tablesError={policyVersionQuery.error}
-          isSiblingTablesLoading={siblingPolicyTables.isLoading}
-          siblingTablesError={siblingPolicyTables.error}
-          onRetry={() => {
-            if (sinksQuery.error) void sinksQuery.refetch();
-            if (pipelinesQuery.error) void pipelinesQuery.refetch();
-            onNamingRetry();
-          }}
-          isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
-          disabled={create.isPending}
-        />
+        <LazyInlineSection
+          loader={DestinationNamingSection}
+          title="Unable to load Destination Naming."
+          loadingLabel="Loading destination naming options…"
+          headingLevel="h3"
+        >
+          <DestinationNamingSection
+            idPrefix="create-pipeline"
+            sink={selectedSink}
+            expectedSinkId={expectedSinkId}
+            isSinkLoading={sinksQuery.isLoading}
+            sinkError={sinksQuery.error}
+            tables={policyTables}
+            draft={namingDraft}
+            onChange={(next) => {
+              setNamingModeOverride(next.mode);
+              setNamingFormat(next.format);
+              setTablePrefix(next.tablePrefix);
+              setError(null);
+            }}
+            otherPipelines={allPipelines}
+            isPipelinesLoading={pipelinesQuery.isLoading}
+            pipelinesError={pipelinesQuery.error}
+            policyTablesByKey={policyTablesByKey}
+            isTablesLoading={
+              Boolean(activePolicyId) &&
+              (approvedVersionsQuery.isLoading ||
+                (effectiveVersion !== null && policyVersionQuery.isLoading))
+            }
+            tablesError={policyVersionQuery.error}
+            isSiblingTablesLoading={siblingPolicyTables.isLoading}
+            siblingTablesError={siblingPolicyTables.error}
+            onRetry={() => {
+              if (sinksQuery.error) void sinksQuery.refetch();
+              if (pipelinesQuery.error) void pipelinesQuery.refetch();
+              onNamingRetry();
+            }}
+            isRetrying={sinksQuery.isFetching || pipelinesQuery.isFetching || isNamingRetrying}
+            disabled={create.isPending}
+          />
+        </LazyInlineSection>
       </div>
       <div className="sm:col-span-2">
-        <PostJobScriptsEditor
-          idPrefix="create-pipeline"
+        <LazyInlineSection
+          loader={PostJobScriptsEditor}
+          title="Unable to load Post-Job Scripts editor."
+          loadingLabel="Loading post-job scripts editor…"
           headingLevel="h3"
-          scripts={postJobScripts}
-          onChange={(next) => {
-            setPostJobScripts(next);
-            setPostJobValidation((prev) => refreshPostJobScriptsValidation(prev, next));
-            setError(null);
-          }}
-          disabled={create.isPending}
-          validation={postJobValidation}
-          focusRequest={postJobFocusRequest}
-          sqlDialect={sinkKindFromRecord(selectedSink) === 'clickhouse' ? 'clickhouse' : 'default'}
-          allowedDatabase={sinkConfiguredClickHouseDatabase(selectedSink)}
-        />
+        >
+          <PostJobScriptsEditor
+            idPrefix="create-pipeline"
+            headingLevel="h3"
+            scripts={postJobScripts}
+            onChange={(next) => {
+              setPostJobScripts(next);
+              setPostJobValidation((prev) => refreshPostJobScriptsValidation(prev, next));
+              setError(null);
+            }}
+            disabled={create.isPending}
+            validation={postJobValidation}
+            focusRequest={postJobFocusRequest}
+            sqlDialect={
+              sinkKindFromRecord(selectedSink) === 'clickhouse' ? 'clickhouse' : 'default'
+            }
+            allowedDatabase={sinkConfiguredClickHouseDatabase(selectedSink)}
+          />
+        </LazyInlineSection>
       </div>
       <div className="sm:col-span-2">
         <PipelineTagSelector
@@ -9932,11 +10081,18 @@ function RunDetail({
                 )}
               </div>
             ) : tabId === 'timeline' ? (
-              <RunTimelinePanel
-                key={run.id}
-                run={run}
-                onInspectPartition={handleInspectPartitionFromTimeline}
-              />
+              <LazyInlineSection
+                loader={RunTimelinePanel}
+                title="Unable to load Run Timeline."
+                loadingLabel="Loading run timeline…"
+                headingLevel="h4"
+              >
+                <RunTimelinePanel
+                  key={run.id}
+                  run={run}
+                  onInspectPartition={handleInspectPartitionFromTimeline}
+                />
+              </LazyInlineSection>
             ) : tabId === 'logs' ? (
               <JobLogPanel key={run.id} run={run} />
             ) : (
