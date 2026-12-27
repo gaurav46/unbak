@@ -1,10 +1,15 @@
 import { useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
+import {
+  MAX_LAZY_RETRIES,
+  resetAllLazyLoaders,
+  setLazyImportInterceptor,
+} from '../lib/lazyWithRetry';
 import { server } from '../mocks/server';
 import type {
   CatalogTable,
@@ -84,6 +89,34 @@ const TABLES: PolicyTableRule[] = [
 ];
 
 describe('SubsettingPanel', () => {
+  beforeAll(async () => {
+    render(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={{
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'warmup-seed',
+          lookup_mode: 'full',
+          out_of_subset_mode: 'full',
+          cycle_break_edges: [],
+          virtual_foreign_keys: [],
+        }}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+    await screen.findByRole('combobox', { name: 'Target table' });
+    cleanup();
+  });
+
   it('enables subsetting and renders the FK cascade preview with waves and truncate roles', async () => {
     const user = userEvent.setup();
     const onChange = vi.fn();
@@ -3916,5 +3949,74 @@ describe('SubsettingPanel', () => {
       expect(within(summary).getByRole('status')).toBe(statusRegion);
       expect(statusRegion).toBeEmptyDOMElement();
     });
+  });
+
+  it('defers loading SubsettingPanelBody until subsetting is enabled and recovers from chunk failures via ErrorBoundary', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    resetAllLazyLoaders();
+    const user = userEvent.setup();
+
+    let shouldFail = true;
+    let bodyAttempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'subsetting-panel-body') {
+        bodyAttempts += 1;
+        if (shouldFail) {
+          return Promise.reject(
+            new TypeError(
+              'Failed to fetch dynamically imported module: SubsettingPanelBody-err.js',
+            ),
+          );
+        }
+      }
+      return importer();
+    });
+
+    const { rerender } = render(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={null}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByLabelText('Enable percentage subsetting')).not.toBeChecked();
+    expect(bodyAttempts).toBe(0);
+
+    rerender(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={{
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'retry-seed',
+          lookup_mode: 'full',
+          out_of_subset_mode: 'full',
+          cycle_break_edges: [],
+          virtual_foreign_keys: [],
+        }}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const alert = await screen.findByRole('alert');
+    expect(bodyAttempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(alert).toHaveTextContent(/unable to load subsetting configuration/i);
+
+    shouldFail = false;
+    await user.click(within(alert).getByRole('button', { name: 'Try again' }));
+
+    expect(await screen.findByRole('combobox', { name: 'Target table' })).toBeInTheDocument();
+    expect(screen.getByTestId('policy-subsetting-panel')).toHaveTextContent('1 target · 2 waves');
   });
 });

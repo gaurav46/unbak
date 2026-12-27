@@ -6,7 +6,7 @@ export interface FkPropagationSummaryBannerProps {
   stats: FkPropagationSummaryStats;
   showInheritedFks: boolean;
   onChangeShowInheritedFks: (next: boolean) => void;
-  onOpenVirtualFks?: () => void;
+  onOpenVirtualFks?: (trigger?: HTMLButtonElement | null) => void;
   scopeLabel?: string;
 }
 
@@ -64,7 +64,7 @@ export function FkPropagationSummaryBanner({
         {onOpenVirtualFks && (
           <button
             type="button"
-            onClick={onOpenVirtualFks}
+            onClick={(e) => onOpenVirtualFks(e.currentTarget)}
             className="text-xs font-semibold text-emerald-800 hover:text-emerald-950 hover:underline whitespace-nowrap"
           >
             Manage virtual FKs
