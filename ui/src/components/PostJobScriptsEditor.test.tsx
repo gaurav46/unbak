@@ -4,14 +4,14 @@ import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { focusFieldById } from './FormControls';
 import {
-  PostJobScriptsEditor,
   draftsToPostJobScriptInputs,
   getPostJobListErrorId,
   postJobScriptsToDrafts,
   validatePostJobScripts,
   type PostJobScriptDraft,
   type PostJobScriptsValidationResult,
-} from './PostJobScriptsEditor';
+} from '../lib/postJobScriptsForm';
+import { PostJobScriptsEditor } from './PostJobScriptsEditor';
 
 function makeDraft(overrides: Partial<PostJobScriptDraft> = {}): PostJobScriptDraft {
   return {
