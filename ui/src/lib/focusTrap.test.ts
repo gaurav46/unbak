@@ -91,7 +91,7 @@ describe('focusTrap', () => {
     it('excludes native controls with negative tabindex (-1, -2, or DOM property) while keeping isElementFocusable true for programmatic focus', () => {
       const container = createContainer(`
         <input id="search" type="text" />
-        <button id="btn-tabgable" type="button">Tabbable</button>
+        <button id="btn-tabbable" type="button">Tabbable</button>
         <button id="btn-neg-one" type="button" role="option" tabindex="-1">Option -1</button>
         <button id="btn-neg-two" type="button" tabindex="-2">Option -2</button>
         <a id="link-neg-one" href="#x" tabindex="-1">Link -1</a>
@@ -102,7 +102,7 @@ describe('focusTrap', () => {
       propNegBtn.tabIndex = -1;
 
       const ids = getFocusableElements(container).map((el) => el.id);
-      expect(ids).toEqual(['search', 'btn-tabgable']);
+      expect(ids).toEqual(['search', 'btn-tabbable']);
 
       // Programmatic initialFocusRef targets with tabindex="-1" remain valid for isElementFocusable.
       const negOneBtn = container.querySelector<HTMLElement>('#btn-neg-one')!;
