@@ -22,6 +22,10 @@ pub const MAX_CHECKPOINT_ARTIFACT_ID_LEN: usize = 1024;
 /// [`crate::ByteBudget`].
 pub const MAX_CHECKPOINT_TOTAL_ARTIFACT_BYTES: usize = 512 * 1024;
 
+/// Maximum number of out-of-order sequenced sink flushes buffered in [`CheckpointTracker`]
+/// awaiting an earlier contiguous sequence number.
+pub const MAX_PENDING_SEQUENCED_FLUSHES: usize = 1_024;
+
 /// Value-free cursor position within a single leased partition.
 ///
 /// Never stores raw column payloads or PII; only structural integer key-range offsets or
@@ -169,6 +173,10 @@ struct TrackerState {
     pending_flushes: BTreeMap<u64, SequencedFlush>,
     /// Latest durably flushed cursor ready to be sent on the next worker heartbeat.
     latest_cursor: Option<CheckpointCursor>,
+    /// Set once a checkpoint metadata cap (artifact count, total artifact bytes, invalid artifact
+    /// identifier, or out-of-order flush buffer limit) is hit. Once frozen, `latest_cursor`,
+    /// totals, and `staged_artifacts` stop advancing so resume never skips an unrecorded artifact.
+    checkpoint_frozen: bool,
 }
 
 /// Thread-safe per-partition coordinator bridging source batch cursors, sink durable flush
@@ -236,7 +244,9 @@ impl CheckpointTracker {
     /// [`Self::commit_source_batch_to_sink`] remains aligned for subsequent batches even when a
     /// batch has no extractable cursor (for example, all-null key values).
     pub fn record_source_batch_cursor_opt(&self, cursor: Option<CheckpointCursor>) {
-        if let Ok(mut guard) = self.state.lock() {
+        if let Ok(mut guard) = self.state.lock()
+            && !guard.checkpoint_frozen
+        {
             guard.source_cursors.push_back(cursor);
         }
     }
@@ -247,6 +257,7 @@ impl CheckpointTracker {
     /// source), this is a no-op.
     pub fn commit_source_batch_to_sink(&self, rows_out: u64) {
         if let Ok(mut guard) = self.state.lock()
+            && !guard.checkpoint_frozen
             && let Some(cursor_opt) = guard.source_cursors.pop_front()
         {
             guard.sink_rows_enqueued = guard.sink_rows_enqueued.saturating_add(rows_out);
@@ -258,7 +269,10 @@ impl CheckpointTracker {
     /// Record a sequential durable sink flush (for example, a finalized Iceberg Parquet file).
     ///
     /// Advances [`Self::latest_checkpoint`] only up to source batches whose rows are completely
-    /// covered by the cumulative flushed row count.
+    /// covered by the cumulative flushed row count. If recording `artifact_id` would exceed
+    /// [`MAX_CHECKPOINT_ARTIFACTS`] or [`MAX_CHECKPOINT_TOTAL_ARTIFACT_BYTES`], checkpoint
+    /// advancement freezes at the last consistent flush boundary so a future resume never skips
+    /// an unrecorded artifact.
     pub fn record_sink_flush(&self, flushed_rows: u64, flushed_bytes: u64, artifact_id: String) {
         if let Ok(mut guard) = self.state.lock() {
             apply_contiguous_flush(&mut guard, flushed_rows, flushed_bytes, artifact_id);
@@ -268,8 +282,11 @@ impl CheckpointTracker {
     /// Record a sequenced durable sink flush that may complete out of order (for example,
     /// concurrent ClickHouse HTTP `INSERT` flushes).
     ///
-    /// Buffers out-of-order completions until all preceding sequence numbers have flushed so
-    /// [`Self::latest_checkpoint`] never advances past an un-flushed earlier batch.
+    /// Buffers out-of-order completions up to [`MAX_PENDING_SEQUENCED_FLUSHES`] until all
+    /// preceding sequence numbers have flushed so [`Self::latest_checkpoint`] never advances past
+    /// an un-flushed earlier batch. Stale sequences below `next_flush_seq` are ignored. If the
+    /// out-of-order buffer limit is exceeded, checkpoint advancement freezes at the last
+    /// contiguous flush boundary and pending buffers are cleared to keep memory bounded.
     pub fn record_sequenced_sink_flush(
         &self,
         flush_seq: u64,
@@ -278,20 +295,35 @@ impl CheckpointTracker {
         artifact_id: String,
     ) {
         if let Ok(mut guard) = self.state.lock() {
-            guard.pending_flushes.insert(
-                flush_seq,
-                SequencedFlush {
-                    rows: flushed_rows,
-                    bytes: flushed_bytes,
-                    artifact_id,
-                },
-            );
-            while let Some(next) = {
-                let expected = guard.next_flush_seq;
-                guard.pending_flushes.remove(&expected)
-            } {
+            if guard.checkpoint_frozen || flush_seq < guard.next_flush_seq {
+                return;
+            }
+            if flush_seq == guard.next_flush_seq {
                 guard.next_flush_seq = guard.next_flush_seq.saturating_add(1);
-                apply_contiguous_flush(&mut guard, next.rows, next.bytes, next.artifact_id);
+                apply_contiguous_flush(&mut guard, flushed_rows, flushed_bytes, artifact_id);
+                while !guard.checkpoint_frozen {
+                    let expected = guard.next_flush_seq;
+                    let Some(next) = guard.pending_flushes.remove(&expected) else {
+                        break;
+                    };
+                    guard.next_flush_seq = guard.next_flush_seq.saturating_add(1);
+                    apply_contiguous_flush(&mut guard, next.rows, next.bytes, next.artifact_id);
+                }
+            } else {
+                if !guard.pending_flushes.contains_key(&flush_seq)
+                    && guard.pending_flushes.len() >= MAX_PENDING_SEQUENCED_FLUSHES
+                {
+                    freeze_checkpoint(&mut guard, "pending_sequenced_flushes_cap_exceeded");
+                    return;
+                }
+                guard.pending_flushes.insert(
+                    flush_seq,
+                    SequencedFlush {
+                        rows: flushed_rows,
+                        bytes: flushed_bytes,
+                        artifact_id,
+                    },
+                );
             }
         }
     }
@@ -323,6 +355,16 @@ impl CheckpointTracker {
         self.fallback_reset.load(Ordering::SeqCst)
     }
 
+    /// Returns `true` if checkpoint advancement was frozen because a metadata or out-of-order
+    /// flush cap was reached.
+    #[must_use]
+    pub fn is_checkpoint_frozen(&self) -> bool {
+        self.state
+            .lock()
+            .ok()
+            .is_some_and(|guard| guard.checkpoint_frozen)
+    }
+
     /// Return a snapshot of the latest durably flushed [`PartitionCheckpoint`], if any.
     #[must_use]
     pub fn latest_checkpoint(&self) -> Option<PartitionCheckpoint> {
@@ -337,28 +379,62 @@ impl CheckpointTracker {
     }
 }
 
+fn freeze_checkpoint(state: &mut TrackerState, reason: &'static str) {
+    if !state.checkpoint_frozen {
+        state.checkpoint_frozen = true;
+        state.source_cursors.clear();
+        state.sink_batches.clear();
+        state.pending_flushes.clear();
+        tracing::warn!(
+            reason,
+            staged_artifacts = state.staged_artifacts.len(),
+            staged_artifact_bytes = state.staged_artifact_bytes,
+            "checkpoint advancement frozen at last consistent flush boundary"
+        );
+    }
+}
+
+fn is_valid_artifact_id(artifact: &str) -> bool {
+    artifact.len() <= MAX_CHECKPOINT_ARTIFACT_ID_LEN
+        && !artifact.bytes().any(|b| b < 0x20 || b == 0x7F)
+        && !Path::new(artifact)
+            .components()
+            .any(|component| matches!(component, Component::ParentDir))
+}
+
 fn apply_contiguous_flush(
     state: &mut TrackerState,
     flushed_rows: u64,
     flushed_bytes: u64,
     artifact_id: String,
 ) {
+    if state.checkpoint_frozen {
+        return;
+    }
+
+    if !artifact_id.is_empty() {
+        if !is_valid_artifact_id(&artifact_id) {
+            freeze_checkpoint(state, "invalid_artifact_id");
+            return;
+        }
+        if state.staged_artifacts.len() >= MAX_CHECKPOINT_ARTIFACTS {
+            freeze_checkpoint(state, "staged_artifacts_count_cap_exceeded");
+            return;
+        }
+        let next_total_bytes = state
+            .staged_artifact_bytes
+            .saturating_add(artifact_id.len());
+        if next_total_bytes > MAX_CHECKPOINT_TOTAL_ARTIFACT_BYTES {
+            freeze_checkpoint(state, "staged_artifacts_bytes_cap_exceeded");
+            return;
+        }
+        state.staged_artifact_bytes = next_total_bytes;
+        state.staged_artifacts.push(artifact_id);
+    }
+
     state.attempt_rows_flushed = state.attempt_rows_flushed.saturating_add(flushed_rows);
     state.total_rows_flushed = state.total_rows_flushed.saturating_add(flushed_rows);
     state.total_bytes_flushed = state.total_bytes_flushed.saturating_add(flushed_bytes);
-    if !artifact_id.is_empty()
-        && artifact_id.len() <= MAX_CHECKPOINT_ARTIFACT_ID_LEN
-        && state.staged_artifacts.len() < MAX_CHECKPOINT_ARTIFACTS
-        && state
-            .staged_artifact_bytes
-            .saturating_add(artifact_id.len())
-            <= MAX_CHECKPOINT_TOTAL_ARTIFACT_BYTES
-    {
-        state.staged_artifact_bytes = state
-            .staged_artifact_bytes
-            .saturating_add(artifact_id.len());
-        state.staged_artifacts.push(artifact_id);
-    }
 
     let mut advanced_cursor = None;
     while let Some(&(batch_watermark, cursor_opt)) = state.sink_batches.front() {
@@ -531,5 +607,102 @@ mod tests {
         tracker.mark_fallback_reset();
         assert!(tracker.initial_checkpoint().is_none());
         assert_eq!(tracker.fallback_artifacts(), vec!["part-00000.parquet"]);
+    }
+
+    #[test]
+    fn tracker_freezes_cursor_when_artifact_count_cap_exceeded() {
+        let initial = PartitionCheckpoint {
+            cursor: CheckpointCursor::KeyRangeOffset { offset: 100 },
+            rows_processed: 100,
+            bytes_processed: 1000,
+            staged_artifacts: (0..MAX_CHECKPOINT_ARTIFACTS - 1)
+                .map(|i| format!("a{i}"))
+                .collect(),
+        };
+        let tracker = CheckpointTracker::new(Some(initial));
+
+        // 4_096th artifact fits within the cap and advances the cursor.
+        tracker.record_source_batch_cursor(CheckpointCursor::KeyRangeOffset { offset: 200 });
+        tracker.commit_source_batch_to_sink(50);
+        tracker.record_sink_flush(50, 500, "last-fit".to_owned());
+        assert!(!tracker.is_checkpoint_frozen());
+        let cp = tracker.latest_checkpoint().expect("checkpoint at cap");
+        assert_eq!(cp.cursor, CheckpointCursor::KeyRangeOffset { offset: 200 });
+        assert_eq!(cp.rows_processed, 150);
+        assert_eq!(cp.bytes_processed, 1500);
+        assert_eq!(cp.staged_artifacts.len(), MAX_CHECKPOINT_ARTIFACTS);
+
+        // 4_097th artifact exceeds the cap: freeze instead of advancing cursor without artifact.
+        tracker.record_source_batch_cursor(CheckpointCursor::KeyRangeOffset { offset: 300 });
+        tracker.commit_source_batch_to_sink(50);
+        tracker.record_sink_flush(50, 500, "overflow-artifact".to_owned());
+        assert!(tracker.is_checkpoint_frozen());
+        let frozen_cp = tracker.latest_checkpoint().expect("frozen checkpoint");
+        assert_eq!(frozen_cp, cp);
+        assert!(frozen_cp.validate().is_ok());
+
+        // Subsequent flushes remain frozen.
+        tracker.record_source_batch_cursor(CheckpointCursor::KeyRangeOffset { offset: 400 });
+        tracker.commit_source_batch_to_sink(50);
+        tracker.record_sink_flush(50, 500, "after-freeze".to_owned());
+        assert_eq!(tracker.latest_checkpoint(), Some(cp));
+    }
+
+    #[test]
+    fn tracker_freezes_cursor_when_artifact_bytes_cap_exceeded() {
+        // 512 artifacts * 1024 bytes = 512 KiB (exact cap).
+        let initial = PartitionCheckpoint {
+            cursor: CheckpointCursor::KeyRangeOffset { offset: 500 },
+            rows_processed: 500,
+            bytes_processed: 5000,
+            staged_artifacts: vec!["x".repeat(MAX_CHECKPOINT_ARTIFACT_ID_LEN); 512],
+        };
+        let tracker = CheckpointTracker::new(Some(initial.clone()));
+        assert!(!tracker.is_checkpoint_frozen());
+
+        tracker.record_source_batch_cursor(CheckpointCursor::KeyRangeOffset { offset: 600 });
+        tracker.commit_source_batch_to_sink(100);
+        tracker.record_sink_flush(100, 1000, "y".to_owned());
+
+        assert!(tracker.is_checkpoint_frozen());
+        assert_eq!(tracker.latest_checkpoint(), Some(initial));
+    }
+
+    #[test]
+    fn tracker_bounds_pending_sequenced_flushes_and_ignores_stale_sequences() {
+        let initial = PartitionCheckpoint {
+            cursor: CheckpointCursor::KeyRangeOffset { offset: 50 },
+            rows_processed: 25,
+            bytes_processed: 500,
+            staged_artifacts: vec!["tok-0".to_owned()],
+        };
+        let tracker = CheckpointTracker::new(Some(initial.clone()));
+
+        // Stale sequence (< next_flush_seq == 1) is ignored without buffering.
+        tracker.record_sequenced_sink_flush(0, 10, 100, "stale".to_owned());
+        assert!(!tracker.is_checkpoint_frozen());
+        assert_eq!(tracker.latest_checkpoint(), Some(initial.clone()));
+
+        // Buffer up to MAX_PENDING_SEQUENCED_FLUSHES out-of-order entries (skipping seq 1).
+        for offset in 0..MAX_PENDING_SEQUENCED_FLUSHES {
+            let seq = 2 + u64::try_from(offset).expect("fits u64");
+            tracker.record_sequenced_sink_flush(seq, 1, 10, format!("tok-{seq}"));
+        }
+        assert!(!tracker.is_checkpoint_frozen());
+        assert_eq!(tracker.latest_checkpoint(), Some(initial.clone()));
+
+        // One more out-of-order entry exceeds MAX_PENDING_SEQUENCED_FLUSHES and freezes tracker.
+        let overflow_seq = 2 + u64::try_from(MAX_PENDING_SEQUENCED_FLUSHES).expect("fits u64");
+        tracker.record_sequenced_sink_flush(overflow_seq, 1, 10, "tok-overflow".to_owned());
+        assert!(tracker.is_checkpoint_frozen());
+        assert_eq!(
+            tracker.state.lock().expect("lock").pending_flushes.len(),
+            0,
+            "pending_flushes must be cleared once frozen"
+        );
+
+        // Even if seq 1 arrives later, checkpoint stays frozen at the last consistent state.
+        tracker.record_sequenced_sink_flush(1, 25, 500, "tok-1".to_owned());
+        assert_eq!(tracker.latest_checkpoint(), Some(initial));
     }
 }

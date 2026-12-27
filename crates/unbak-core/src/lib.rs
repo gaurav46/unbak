@@ -47,7 +47,7 @@ pub use channel::{
 };
 pub use checkpoint::{
     CheckpointCursor, CheckpointTracker, MAX_CHECKPOINT_ARTIFACT_ID_LEN, MAX_CHECKPOINT_ARTIFACTS,
-    MAX_CHECKPOINT_TOTAL_ARTIFACT_BYTES, PartitionCheckpoint,
+    MAX_CHECKPOINT_TOTAL_ARTIFACT_BYTES, MAX_PENDING_SEQUENCED_FLUSHES, PartitionCheckpoint,
 };
 pub use classification::{ClassificationLabel, ParseClassificationLabelError};
 pub use ctx::{Ctx, KeyProvider, RunId};
