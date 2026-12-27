@@ -1,4 +1,4 @@
-import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { type InfiniteData, QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
@@ -10,7 +10,7 @@ import {
   DEFAULT_PROBE_POLL_INTERVAL_MS,
   setProbePollIntervalMs,
 } from '../api/hooks';
-import type { Connection, RealtimeEventKind } from '../api/types';
+import type { ClassificationListResponse, Connection, RealtimeEventKind } from '../api/types';
 import {
   allowedConnectorSecretPurposes,
   creatableConnectorSecretPurposes,
@@ -2473,20 +2473,40 @@ describe('ConnectionsSnapshotsScreen', () => {
     const qc3of6 = new QueryClient({
       defaultOptions: { queries: { retry: false, gcTime: Infinity } },
     });
-    qc3of6.setQueryData(
-      ['snapshots', '00000000-0000-4000-8003-000000000001', 'classifications'],
-      [
+    const reviewedClassificationsCache: InfiniteData<ClassificationListResponse, number> = {
+      pages: [
         {
-          id: '00000000-0000-4000-8007-000000000001',
-          snapshot_id: '00000000-0000-4000-8003-000000000001',
-          table_name: 'dbo.patients',
-          column_name: 'ssn',
-          category: 'phi.direct',
-          detector: 'hipaa_ssn',
-          confidence: 0.99,
-          status: 'accepted',
+          items: [
+            {
+              id: '00000000-0000-4000-8007-000000000001',
+              snapshot_id: '00000000-0000-4000-8003-000000000001',
+              column_id: '00000000-0000-4000-8005-000000000001',
+              table_ref: 'dbo.patients',
+              column_name: 'ssn',
+              suggested_label: 'phi.direct',
+              score: 0.99,
+              detector: 'hipaa_ssn',
+              evidence_hash: 'sha256:synthetic',
+              masked_samples: ['***-**-****'],
+              status: 'accepted',
+              approved_classification: null,
+              recommended_action: 'tokenize_or_fake',
+            },
+          ],
+          total: 1,
+          snapshot_total: 1,
+          limit: 50,
+          offset: 0,
+          has_more: false,
+          has_reviewed: true,
+          tables: ['dbo.patients'],
         },
       ],
+      pageParams: [0],
+    };
+    qc3of6.setQueryData<InfiniteData<ClassificationListResponse, number>>(
+      ['snapshots', '00000000-0000-4000-8003-000000000001', 'classifications', {}],
+      reviewedClassificationsCache,
     );
     const stewardSession = issueMockSession('alex.steward');
     const view3of6 = render(
