@@ -171,7 +171,7 @@ const INVALID_LINK_GROUP_OVERRIDE_ERROR =
 
 function cloneParams(params: TransformParams | null | undefined): TransformParams | null {
   if (!params) return null;
-  return JSON.parse(JSON.stringify(params)) as TransformParams;
+  return structuredClone(params);
 }
 
 function formatPreviewPayload(raw: string, action: ColumnAction): string {
