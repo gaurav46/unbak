@@ -1,5 +1,6 @@
 import {
   memo,
+  Suspense,
   useCallback,
   useEffect,
   useId,
@@ -8,6 +9,7 @@ import {
   useState,
   type ChangeEvent,
   type ReactNode,
+  type RefObject,
   type SubmitEvent,
 } from 'react';
 import {
@@ -22,6 +24,7 @@ import {
   GitCompare,
   Info,
   LinkHorizontal,
+  LoaderCircle,
   Lock,
   Pencil,
   Plus,
@@ -95,9 +98,8 @@ import type {
 import type { ScreenId } from '../components/AppShell';
 import { ActionGuardrailField, LowerEnvGuardrailNotice } from '../components/ActionGuardrailField';
 import { AsyncSection } from '../components/AsyncSection';
-import { ColumnPreviewDrawer } from '../components/ColumnPreviewDrawer';
-import { TemplateEditorDrawer } from '../components/TemplateEditorDrawer';
-import { TransformPresetDrawer } from '../components/TransformPresetDrawer';
+import { DialogErrorBoundary } from '../components/DialogErrorBoundary';
+import { ErrorBoundary } from '../components/ErrorBoundary';
 import { TransformPresetOptions } from '../components/TransformPresetOptions';
 import { EmptyState } from '../components/EmptyState';
 import {
@@ -123,27 +125,19 @@ import {
   LoadingStatus,
   type LiveStatusAction,
 } from '../components/LiveStatusRegion';
+import { ModalDialog } from '../components/ModalDialog';
 import { NoApproverCallout } from '../components/NoApproverCallout';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { FkPropagationSummaryBanner } from '../components/FkPropagationSummaryBanner';
-import { PolicyDiffTable } from '../components/PolicyDiffTable';
-import { PolicyVersionHistoryDrawer } from '../components/PolicyVersionHistoryDrawer';
-import { PolicyVirtualForeignKeysModal } from '../components/PolicyVirtualForeignKeysModal';
 import { QueryBackedSelect, type PickerQueryStatus } from '../components/PickerQueryState';
-import { PreSubmitDiffDialog } from '../components/PreSubmitDiffDialog';
 import { PrivacyHubSummaryStrip } from '../components/PrivacyHubSummaryStrip';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
-import {
-  RecommendedRulesDrawer,
-  type AppliedRecommendedRule,
-} from '../components/RecommendedRulesDrawer';
-import { formatChangeKindLabel } from '../components/SchemaChangesPanel';
+import type { AppliedRecommendedRule } from '../components/RecommendedRulesDrawer';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { StageHandoffBar } from '../components/StageHandoffBar';
 import { PolicyStateBadge } from '../components/StatusBadge';
 import { SubsettingPanel } from '../components/SubsettingPanel';
-import { TablePreviewPanel } from '../components/TablePreviewPanel';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { VirtualizedList, type VirtualizedListHandle } from '../components/VirtualizedList';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
@@ -207,11 +201,13 @@ import {
 } from '../lib/policyJson';
 import {
   formatActorName,
+  formatChangeKindLabel,
   formatClassificationLabel,
   formatPolicyEnvironment,
   formatPolicyVersionState,
   formatTargetMode,
 } from '../lib/presentation';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
 import {
   formatPrivacySummaryVersionLabel,
   hashPolicyPrivacySummaryRequest,
@@ -236,6 +232,114 @@ import {
   PolicyColumnGrid,
   type PolicyColumnGridRow,
 } from './PolicyColumnGrid';
+
+const ColumnPreviewDrawer = lazyWithRetry(
+  () =>
+    import('../components/ColumnPreviewDrawer').then((m) => ({
+      default: m.ColumnPreviewDrawer,
+    })),
+  { id: 'column-preview-drawer' },
+);
+const TemplateEditorDrawer = lazyWithRetry(
+  () =>
+    import('../components/TemplateEditorDrawer').then((m) => ({
+      default: m.TemplateEditorDrawer,
+    })),
+  { id: 'template-editor-drawer' },
+);
+const TransformPresetDrawer = lazyWithRetry(
+  () =>
+    import('../components/TransformPresetDrawer').then((m) => ({
+      default: m.TransformPresetDrawer,
+    })),
+  { id: 'transform-preset-drawer' },
+);
+const PolicyDiffTable = lazyWithRetry(
+  () =>
+    import('../components/PolicyDiffTable').then((m) => ({
+      default: m.PolicyDiffTable,
+    })),
+  { id: 'policy-diff-table' },
+);
+const PolicyVersionHistoryDrawer = lazyWithRetry(
+  () =>
+    import('../components/PolicyVersionHistoryDrawer').then((m) => ({
+      default: m.PolicyVersionHistoryDrawer,
+    })),
+  { id: 'policy-version-history-drawer' },
+);
+const PolicyVirtualForeignKeysModal = lazyWithRetry(
+  () =>
+    import('../components/PolicyVirtualForeignKeysModal').then((m) => ({
+      default: m.PolicyVirtualForeignKeysModal,
+    })),
+  { id: 'policy-virtual-foreign-keys-modal' },
+);
+const PreSubmitDiffDialog = lazyWithRetry(
+  () =>
+    import('../components/PreSubmitDiffDialog').then((m) => ({
+      default: m.PreSubmitDiffDialog,
+    })),
+  { id: 'pre-submit-diff-dialog' },
+);
+const RecommendedRulesDrawer = lazyWithRetry(
+  () =>
+    import('../components/RecommendedRulesDrawer').then((m) => ({
+      default: m.RecommendedRulesDrawer,
+    })),
+  { id: 'recommended-rules-drawer' },
+);
+const TablePreviewPanel = lazyWithRetry(
+  () =>
+    import('../components/TablePreviewPanel').then((m) => ({
+      default: m.TablePreviewPanel,
+    })),
+  { id: 'table-preview-panel' },
+);
+
+function LazyModalLoadingFallback({
+  title = 'Opening drawer',
+  loadingLabel,
+  returnFocusRef,
+  onClose,
+}: {
+  title?: string;
+  loadingLabel: string;
+  returnFocusRef: RefObject<HTMLElement | null>;
+  onClose: () => void;
+}) {
+  const titleId = useId();
+  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  return (
+    <ModalDialog
+      open={true}
+      onClose={onClose}
+      labelledBy={titleId}
+      initialFocusRef={cancelButtonRef}
+      returnFocusRef={returnFocusRef}
+      className="w-full max-w-md p-6"
+    >
+      <div className="flex flex-col gap-4">
+        <Heading level="dialog" id={titleId}>
+          {title}
+        </Heading>
+        <LoadingStatus className="flex items-center gap-2.5 text-sm text-on-surface-variant">
+          <LoaderCircle
+            className="h-4 w-4 shrink-0 animate-spin text-indigo-600"
+            aria-hidden="true"
+          />
+          <span>{loadingLabel}</span>
+        </LoadingStatus>
+        <div className="flex items-center justify-end pt-2">
+          <OutlinedButton ref={cancelButtonRef} tone="neutral" onClick={onClose}>
+            Cancel
+          </OutlinedButton>
+        </div>
+      </div>
+    </ModalDialog>
+  );
+}
 
 const COLUMN_ACTIONS = POLICY_COLUMN_ACTIONS;
 const ROW_OVERRIDE_ACTIONS = POLICY_ROW_OVERRIDE_ACTIONS;
@@ -1832,6 +1936,8 @@ function PolicyVersionEditor({
   const submitButtonRef = useRef<HTMLButtonElement | null>(null);
   const undoButtonRef = useRef<HTMLButtonElement | null>(null);
   const recommendationsTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const historyTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const virtualFksTriggerRef = useRef<HTMLButtonElement | null>(null);
   const armDiscardFocusRestore = useDismissFocusRestore({
     isVisible: dirty,
     returnFocusRef: undoButtonRef,
@@ -2221,6 +2327,11 @@ function PolicyVersionEditor({
       !isSyncingCoverage &&
       Boolean(resolvedPrivacySummary && resolvedPrivacySummary.summary.total_recommendations > 0));
 
+  const armRecommendationsFocusRestore = useDismissFocusRestore({
+    isVisible: Boolean(resolvedPrivacySummary && effectiveRecommendationsOpen),
+    returnFocusRef: recommendationsTriggerRef,
+  });
+
   const openRecommendationsDrawer = () => {
     if (isSyncingCoverage || !resolvedPrivacySummary) return;
     setRecommendationsOpenKey((k) => k + 1);
@@ -2228,6 +2339,7 @@ function PolicyVersionEditor({
   };
 
   const closeRecommendationsDrawer = () => {
+    armRecommendationsFocusRestore();
     setRecommendationsOpen(false);
     setPanelDismissed(true);
     onConsumePanel?.();
@@ -3098,23 +3210,35 @@ function PolicyVersionEditor({
       : undefined;
   const activeOverrideSpec = activeOverrideRaw ? normalizeRowOverride(activeOverrideRaw) : null;
 
+  const previewTriggerRef = useRef<HTMLButtonElement | null>(null);
   const paramTriggerRef = useRef<HTMLButtonElement | null>(null);
   const overrideTriggerRef = useRef<HTMLButtonElement | null>(null);
 
-  const handlePreviewColumnForTable = (targetTableKey: string, column: string) => {
+  const openVirtualFksModal = useCallback((trigger?: HTMLButtonElement | null) => {
+    virtualFksTriggerRef.current = trigger ?? null;
+    setVirtualFksModalOpen(true);
+  }, []);
+
+  const handlePreviewColumnForTable = (
+    targetTableKey: string,
+    column: string,
+    trigger?: HTMLButtonElement | null,
+  ) => {
     setParamTarget(null);
     setOverrideTarget(null);
     setPreviewTarget((prev) => {
       if (prev && prev.tableKey === targetTableKey && prev.column === column) {
+        previewTriggerRef.current = null;
         return null;
       }
+      previewTriggerRef.current = trigger ?? null;
       return { tableKey: targetTableKey, column };
     });
   };
 
-  const handlePreviewColumn = (column: string) => {
+  const handlePreviewColumn = (column: string, trigger?: HTMLButtonElement | null) => {
     if (!activeKey) return;
-    handlePreviewColumnForTable(activeKey, column);
+    handlePreviewColumnForTable(activeKey, column, trigger);
   };
 
   const handleConfigureColumnForTable = (
@@ -3515,6 +3639,7 @@ function PolicyVersionEditor({
               <span className="text-slate-500">No versions yet</span>
             )}
             <OutlinedButton
+              ref={historyTriggerRef}
               disabled={policy.latest_version === 0}
               onClick={() => setHistoryOpen(true)}
               size="sm"
@@ -3699,7 +3824,7 @@ function PolicyVersionEditor({
               )}
               <OutlinedButton
                 tone={effectiveVirtualFks.length > 0 ? 'primary' : 'neutral'}
-                onClick={() => setVirtualFksModalOpen(true)}
+                onClick={(e) => openVirtualFksModal(e.currentTarget)}
               >
                 <LinkHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
                 Foreign keys ({policyFkStats.totalFkCount + effectiveVirtualFks.length})
@@ -4238,43 +4363,61 @@ function PolicyVersionEditor({
               isRetrying={baselineVersionQuery.isFetching}
             />
           ) : (
-            <PolicyDiffTable
-              key={`${policy.id}:${latestApprovedVersion?.id ?? 'initial'}:${
-                isViewingHistory
-                  ? `v${selectedVersionNumber}`
-                  : dirty
-                    ? `draft-v${policy.latest_version}`
-                    : `v${policy.latest_version}`
-              }`}
-              entries={baselineDiff}
-              ariaLabel={
-                latestApprovedVersion
-                  ? `${policy.name} diff against approved v${latestApprovedVersion.version}`
-                  : `${policy.name} initial version diff`
-              }
-              keyPrefix={`${policy.id}:${latestApprovedVersion?.id ?? 'initial'}:${
-                isViewingHistory
-                  ? `v${selectedVersionNumber}`
-                  : dirty
-                    ? `draft-v${policy.latest_version}`
-                    : `v${policy.latest_version}`
-              }`}
-              beforeLabel={
-                latestApprovedVersion ? `Approved v${latestApprovedVersion.version}` : 'Baseline'
-              }
-              afterLabel={
-                isViewingHistory
-                  ? `v${selectedVersionNumber}`
-                  : dirty
-                    ? 'Current draft'
-                    : `v${policy.latest_version}`
-              }
-              emptyMessage={
-                latestApprovedVersion
-                  ? `No differences from approved v${latestApprovedVersion.version}.`
-                  : 'No tables or columns configured yet.'
-              }
-            />
+            <ErrorBoundary
+              title="Unable to load policy diff."
+              description="Something went wrong while loading the baseline comparison. Your policy edits are still intact."
+              onReset={() => {
+                PolicyDiffTable.reset();
+              }}
+            >
+              <Suspense
+                fallback={
+                  <LoadingStatus as="p" className="text-xs text-slate-600">
+                    Loading policy diff…
+                  </LoadingStatus>
+                }
+              >
+                <PolicyDiffTable
+                  key={`${policy.id}:${latestApprovedVersion?.id ?? 'initial'}:${
+                    isViewingHistory
+                      ? `v${selectedVersionNumber}`
+                      : dirty
+                        ? `draft-v${policy.latest_version}`
+                        : `v${policy.latest_version}`
+                  }`}
+                  entries={baselineDiff}
+                  ariaLabel={
+                    latestApprovedVersion
+                      ? `${policy.name} diff against approved v${latestApprovedVersion.version}`
+                      : `${policy.name} initial version diff`
+                  }
+                  keyPrefix={`${policy.id}:${latestApprovedVersion?.id ?? 'initial'}:${
+                    isViewingHistory
+                      ? `v${selectedVersionNumber}`
+                      : dirty
+                        ? `draft-v${policy.latest_version}`
+                        : `v${policy.latest_version}`
+                  }`}
+                  beforeLabel={
+                    latestApprovedVersion
+                      ? `Approved v${latestApprovedVersion.version}`
+                      : 'Baseline'
+                  }
+                  afterLabel={
+                    isViewingHistory
+                      ? `v${selectedVersionNumber}`
+                      : dirty
+                        ? 'Current draft'
+                        : `v${policy.latest_version}`
+                  }
+                  emptyMessage={
+                    latestApprovedVersion
+                      ? `No differences from approved v${latestApprovedVersion.version}.`
+                      : 'No tables or columns configured yet.'
+                  }
+                />
+              </Suspense>
+            </ErrorBoundary>
           )}
         </section>
       )}
@@ -4687,7 +4830,7 @@ function PolicyVersionEditor({
               virtualFkCount={effectiveVirtualFks.length}
               showInheritedFks={showInheritedFks}
               onChangeShowInheritedFks={setShowInheritedFks}
-              onOpenVirtualFks={() => setVirtualFksModalOpen(true)}
+              onOpenVirtualFks={openVirtualFksModal}
               onOverrideFkInheritance={handleOverrideFkInheritance}
               onRevertFkInheritance={handleRevertFkInheritance}
               onPreviewColumn={handlePreviewColumnForTable}
@@ -4718,7 +4861,7 @@ function PolicyVersionEditor({
               virtualFkCount={effectiveVirtualFks.length}
               showInheritedFks={showInheritedFks}
               onChangeShowInheritedFks={setShowInheritedFks}
-              onOpenVirtualFks={() => setVirtualFksModalOpen(true)}
+              onOpenVirtualFks={openVirtualFksModal}
               onOverrideFkInheritance={handleOverrideFkInheritance}
               onRevertFkInheritance={handleRevertFkInheritance}
               activeParamColumn={activeParamColumn?.column ?? null}
@@ -4754,92 +4897,164 @@ function PolicyVersionEditor({
       </div>
 
       {previewRule && activePreviewColumn && (
-        <ColumnPreviewDrawer
-          key={`${policy.id}:${tableKey(previewRule)}:${activePreviewColumn.column}`}
-          policyId={policy.id}
-          snapshotId={snapshot?.id ?? null}
-          tableRule={previewRule}
-          columnRule={activePreviewColumn}
-          onClose={handleClosePreview}
-        />
+        <DialogErrorBoundary
+          title="Unable to open Column preview"
+          description="Something went wrong while opening the column preview drawer. Your unsaved policy edits are still intact."
+          chunkDescription="The column preview drawer could not be loaded after a brief network interruption. Your unsaved policy edits are still intact."
+          returnFocusRef={previewTriggerRef}
+          onReset={() => {
+            ColumnPreviewDrawer.reset();
+          }}
+          onDismiss={() => {
+            ColumnPreviewDrawer.resetIfFailed();
+            handleClosePreview();
+          }}
+        >
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                loadingLabel="Loading column preview…"
+                returnFocusRef={previewTriggerRef}
+                onClose={handleClosePreview}
+              />
+            }
+          >
+            <ColumnPreviewDrawer
+              key={`${policy.id}:${tableKey(previewRule)}:${activePreviewColumn.column}`}
+              policyId={policy.id}
+              snapshotId={snapshot?.id ?? null}
+              tableRule={previewRule}
+              columnRule={activePreviewColumn}
+              onClose={handleClosePreview}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
       )}
 
       {paramRule && activeParamColumn && activeParamColumn.action === 'template' && (
-        <TemplateEditorDrawer
-          key={`${policy.id}:${tableKey(paramRule)}:${activeParamColumn.column}:template`}
-          policyId={policy.id}
-          snapshotId={snapshot?.id ?? null}
-          environment={policy.environment}
-          tableRule={paramRule}
-          columnRule={activeParamColumn}
-          catalogClassifications={
-            new Map(
-              (catalogTableByKey.get(tableKey(paramRule))?.columns ?? [])
-                .filter((c) => Boolean(c.classification_label))
-                .map((c) => [c.name, c.classification_label as ClassificationLabel]),
-            )
-          }
-          editable={editable && paramRule.mode !== 'preserve_destination'}
-          canPreview={canPreview}
-          onApply={(patch) => {
-            if (!editable || paramRule.mode === 'preserve_destination') return;
-            const targetTableKey = tableKey(paramRule);
-            update((tables) =>
-              tables.map((t) =>
-                tableKey(t) === targetTableKey && t.mode !== 'preserve_destination'
-                  ? {
-                      ...t,
-                      columns: t.columns.map((c) =>
-                        c.column === activeParamColumn.column ? { ...c, ...patch } : c,
-                      ),
-                    }
-                  : t,
-              ),
-            );
-          }}
-          onClose={handleCloseParams}
+        <DialogErrorBoundary
+          title="Unable to open Template editor"
+          description="Something went wrong while opening the template editor drawer. Your unsaved policy edits are still intact."
+          chunkDescription="The template editor drawer could not be loaded after a brief network interruption. Your unsaved policy edits are still intact."
           returnFocusRef={paramTriggerRef}
-        />
+          onReset={() => {
+            TemplateEditorDrawer.reset();
+          }}
+          onDismiss={() => {
+            TemplateEditorDrawer.resetIfFailed();
+            handleCloseParams();
+          }}
+        >
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                loadingLabel="Loading template editor…"
+                returnFocusRef={paramTriggerRef}
+                onClose={handleCloseParams}
+              />
+            }
+          >
+            <TemplateEditorDrawer
+              key={`${policy.id}:${tableKey(paramRule)}:${activeParamColumn.column}:template`}
+              policyId={policy.id}
+              snapshotId={snapshot?.id ?? null}
+              environment={policy.environment}
+              tableRule={paramRule}
+              columnRule={activeParamColumn}
+              catalogClassifications={
+                new Map(
+                  (catalogTableByKey.get(tableKey(paramRule))?.columns ?? [])
+                    .filter((c) => Boolean(c.classification_label))
+                    .map((c) => [c.name, c.classification_label as ClassificationLabel]),
+                )
+              }
+              editable={editable && paramRule.mode !== 'preserve_destination'}
+              canPreview={canPreview}
+              onApply={(patch) => {
+                if (!editable || paramRule.mode === 'preserve_destination') return;
+                const targetTableKey = tableKey(paramRule);
+                update((tables) =>
+                  tables.map((t) =>
+                    tableKey(t) === targetTableKey && t.mode !== 'preserve_destination'
+                      ? {
+                          ...t,
+                          columns: t.columns.map((c) =>
+                            c.column === activeParamColumn.column ? { ...c, ...patch } : c,
+                          ),
+                        }
+                      : t,
+                  ),
+                );
+              }}
+              onClose={handleCloseParams}
+              returnFocusRef={paramTriggerRef}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
       )}
 
       {paramRule && activeParamColumn && activeParamColumn.action !== 'template' && (
-        <TransformPresetDrawer
-          key={`${policy.id}:${tableKey(paramRule)}:${activeParamColumn.column}`}
-          policyId={policy.id}
-          snapshotId={snapshot?.id ?? null}
-          environment={policy.environment}
-          tableRule={paramRule}
-          columnRule={activeParamColumn}
-          catalogColumns={catalogTableByKey
-            .get(tableKey(paramRule))
-            ?.columns.map((c) => ({ name: c.name, dataType: c.logical_type }))}
-          presets={transformPresets}
-          presetsQueryStatus={presetsQueryStatus}
-          editable={editable && paramRule.mode !== 'preserve_destination'}
-          canAuthor={canAuthor}
-          canPreview={canPreview}
-          onUpdateColumn={(patch) => {
-            if (!editable || paramRule.mode === 'preserve_destination') return;
-            const targetTableKey = tableKey(paramRule);
-            update((tables) =>
-              tables.map((t) =>
-                tableKey(t) === targetTableKey && t.mode !== 'preserve_destination'
-                  ? {
-                      ...t,
-                      columns: t.columns.map((c) =>
-                        c.column === activeParamColumn.column ? { ...c, ...patch } : c,
-                      ),
-                    }
-                  : t,
-              ),
-            );
-          }}
-          onClose={handleCloseParams}
-          onManagePresets={
-            onNavigate ? () => void onNavigate({ screen: 'presets', params: {} }) : undefined
-          }
+        <DialogErrorBoundary
+          title="Unable to open Transform parameters"
+          description="Something went wrong while opening the transform parameters drawer. Your unsaved policy edits are still intact."
+          chunkDescription="The transform parameters drawer could not be loaded after a brief network interruption. Your unsaved policy edits are still intact."
           returnFocusRef={paramTriggerRef}
-        />
+          onReset={() => {
+            TransformPresetDrawer.reset();
+          }}
+          onDismiss={() => {
+            TransformPresetDrawer.resetIfFailed();
+            handleCloseParams();
+          }}
+        >
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                loadingLabel="Loading transform parameters…"
+                returnFocusRef={paramTriggerRef}
+                onClose={handleCloseParams}
+              />
+            }
+          >
+            <TransformPresetDrawer
+              key={`${policy.id}:${tableKey(paramRule)}:${activeParamColumn.column}`}
+              policyId={policy.id}
+              snapshotId={snapshot?.id ?? null}
+              environment={policy.environment}
+              tableRule={paramRule}
+              columnRule={activeParamColumn}
+              catalogColumns={catalogTableByKey
+                .get(tableKey(paramRule))
+                ?.columns.map((c) => ({ name: c.name, dataType: c.logical_type }))}
+              presets={transformPresets}
+              presetsQueryStatus={presetsQueryStatus}
+              editable={editable && paramRule.mode !== 'preserve_destination'}
+              canAuthor={canAuthor}
+              canPreview={canPreview}
+              onUpdateColumn={(patch) => {
+                if (!editable || paramRule.mode === 'preserve_destination') return;
+                const targetTableKey = tableKey(paramRule);
+                update((tables) =>
+                  tables.map((t) =>
+                    tableKey(t) === targetTableKey && t.mode !== 'preserve_destination'
+                      ? {
+                          ...t,
+                          columns: t.columns.map((c) =>
+                            c.column === activeParamColumn.column ? { ...c, ...patch } : c,
+                          ),
+                        }
+                      : t,
+                  ),
+                );
+              }}
+              onClose={handleCloseParams}
+              onManagePresets={
+                onNavigate ? () => void onNavigate({ screen: 'presets', params: {} }) : undefined
+              }
+              returnFocusRef={paramTriggerRef}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
       )}
 
       {overrideTarget &&
@@ -4847,120 +5062,248 @@ function PolicyVersionEditor({
         activeOverrideRowRule &&
         activeOverrideColumn &&
         activeOverrideSpec && (
-          <TransformPresetDrawer
-            key={`${policy.id}:${tableKey(overrideRule)}:row-${overrideTarget.rowRuleIndex}:${overrideTarget.column}`}
-            policyId={policy.id}
-            snapshotId={snapshot?.id ?? null}
-            environment={policy.environment}
-            tableRule={overrideRule}
-            columnRule={activeOverrideColumn}
-            catalogColumns={catalogTableByKey
-              .get(tableKey(overrideRule))
-              ?.columns.map((c) => ({ name: c.name, dataType: c.logical_type }))}
-            presets={transformPresets}
-            presetsQueryStatus={presetsQueryStatus}
-            editable={editable && overrideRule.mode !== 'preserve_destination'}
-            canAuthor={canAuthor}
-            canPreview={canPreview}
-            onUpdateColumn={() => {
-              // Unused in conditional-override mode; edits are committed via conditionalOverride.onApply.
-            }}
-            conditionalOverride={{
-              rowRuleIndex: overrideTarget.rowRuleIndex,
-              predicate: activeOverrideRowRule.when ?? '',
-              override: activeOverrideSpec,
-              siblingColumns: Object.keys(activeOverrideRowRule.column_overrides ?? {}).filter(
-                (col) => col !== overrideTarget.column,
-              ),
-              onApply: (nextPredicate: string, nextOverride: RowColumnOverrideSpec) => {
-                if (!editable || overrideRule.mode === 'preserve_destination') return;
-                const targetTableKey = tableKey(overrideRule);
-                const targetRowIdx = overrideTarget.rowRuleIndex;
-                const targetCol = overrideTarget.column;
-                const compacted: RowColumnOverride = compactRowOverride(nextOverride);
-                update((tables) =>
-                  tables.map((t) => {
-                    if (tableKey(t) !== targetTableKey || t.mode === 'preserve_destination') {
-                      return t;
-                    }
-                    const nextRows = (t.rows ?? []).map((rr, i) => {
-                      if (i !== targetRowIdx) return rr;
-                      return {
-                        ...rr,
-                        when: nextPredicate,
-                        column_overrides: {
-                          ...(rr.column_overrides ?? {}),
-                          [targetCol]: compacted,
-                        },
-                      };
-                    });
-                    return { ...t, rows: nextRows };
-                  }),
-                );
-                setOverrideTarget(null);
-              },
-            }}
-            onClose={handleCloseOverride}
-            onManagePresets={
-              onNavigate ? () => void onNavigate({ screen: 'presets', params: {} }) : undefined
-            }
+          <DialogErrorBoundary
+            title="Unable to open Transform parameters"
+            description="Something went wrong while opening the conditional override drawer. Your unsaved policy edits are still intact."
+            chunkDescription="The transform parameters drawer could not be loaded after a brief network interruption. Your unsaved policy edits are still intact."
             returnFocusRef={overrideTriggerRef}
-          />
+            onReset={() => {
+              TransformPresetDrawer.reset();
+            }}
+            onDismiss={() => {
+              TransformPresetDrawer.resetIfFailed();
+              handleCloseOverride();
+            }}
+          >
+            <Suspense
+              fallback={
+                <LazyModalLoadingFallback
+                  loadingLabel="Loading transform parameters…"
+                  returnFocusRef={overrideTriggerRef}
+                  onClose={handleCloseOverride}
+                />
+              }
+            >
+              <TransformPresetDrawer
+                key={`${policy.id}:${tableKey(overrideRule)}:row-${overrideTarget.rowRuleIndex}:${overrideTarget.column}`}
+                policyId={policy.id}
+                snapshotId={snapshot?.id ?? null}
+                environment={policy.environment}
+                tableRule={overrideRule}
+                columnRule={activeOverrideColumn}
+                catalogColumns={catalogTableByKey
+                  .get(tableKey(overrideRule))
+                  ?.columns.map((c) => ({ name: c.name, dataType: c.logical_type }))}
+                presets={transformPresets}
+                presetsQueryStatus={presetsQueryStatus}
+                editable={editable && overrideRule.mode !== 'preserve_destination'}
+                canAuthor={canAuthor}
+                canPreview={canPreview}
+                onUpdateColumn={() => {
+                  // Unused in conditional-override mode; edits are committed via conditionalOverride.onApply.
+                }}
+                conditionalOverride={{
+                  rowRuleIndex: overrideTarget.rowRuleIndex,
+                  predicate: activeOverrideRowRule.when ?? '',
+                  override: activeOverrideSpec,
+                  siblingColumns: Object.keys(activeOverrideRowRule.column_overrides ?? {}).filter(
+                    (col) => col !== overrideTarget.column,
+                  ),
+                  onApply: (nextPredicate: string, nextOverride: RowColumnOverrideSpec) => {
+                    if (!editable || overrideRule.mode === 'preserve_destination') return;
+                    const targetTableKey = tableKey(overrideRule);
+                    const targetRowIdx = overrideTarget.rowRuleIndex;
+                    const targetCol = overrideTarget.column;
+                    const compacted: RowColumnOverride = compactRowOverride(nextOverride);
+                    update((tables) =>
+                      tables.map((t) => {
+                        if (tableKey(t) !== targetTableKey || t.mode === 'preserve_destination') {
+                          return t;
+                        }
+                        const nextRows = (t.rows ?? []).map((rr, i) => {
+                          if (i !== targetRowIdx) return rr;
+                          return {
+                            ...rr,
+                            when: nextPredicate,
+                            column_overrides: {
+                              ...(rr.column_overrides ?? {}),
+                              [targetCol]: compacted,
+                            },
+                          };
+                        });
+                        return { ...t, rows: nextRows };
+                      }),
+                    );
+                    setOverrideTarget(null);
+                  },
+                }}
+                onClose={handleCloseOverride}
+                onManagePresets={
+                  onNavigate ? () => void onNavigate({ screen: 'presets', params: {} }) : undefined
+                }
+                returnFocusRef={overrideTriggerRef}
+              />
+            </Suspense>
+          </DialogErrorBoundary>
         )}
 
-      <PolicyVersionHistoryDrawer
-        open={historyOpen}
-        policy={policy}
-        latest={latest}
-        canAuthor={canAuthor && !isArchived}
-        canReviewPreSubmit={Boolean(editable && !dirty && latest?.state === 'draft')}
-        hasUnsavedChanges={dirty}
-        onClose={() => setHistoryOpen(false)}
-        onRestoreVersion={handleRestoreVersion}
-        onOpenPreSubmitDiff={openPreSubmitDialog}
-      />
-
-      {privacySummary && (
-        <RecommendedRulesDrawer
-          open={effectiveRecommendationsOpen}
-          openKey={recommendationsOpenKey}
-          policy={policy}
-          snapshotId={snapshot?.id ?? null}
-          definition={displayedDefinition}
-          summary={privacySummary}
-          canAuthor={canAuthor}
-          editable={editable}
-          canPreview={canPreview}
-          isSyncing={isSyncingCoverage}
-          onClose={closeRecommendationsDrawer}
-          onApplyRules={handleApplyRecommendedRules}
-          returnFocusRef={recommendationsTriggerRef}
-        />
+      {historyOpen && (
+        <DialogErrorBoundary
+          title="Unable to open Version history"
+          description="Something went wrong while opening version history. Your unsaved policy edits are still intact."
+          chunkDescription="The version history drawer could not be loaded after a brief network interruption. Your unsaved policy edits are still intact."
+          returnFocusRef={historyTriggerRef}
+          onReset={() => {
+            PolicyVersionHistoryDrawer.reset();
+          }}
+          onDismiss={() => {
+            PolicyVersionHistoryDrawer.resetIfFailed();
+            setHistoryOpen(false);
+          }}
+        >
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                loadingLabel="Loading version history…"
+                returnFocusRef={historyTriggerRef}
+                onClose={() => setHistoryOpen(false)}
+              />
+            }
+          >
+            <PolicyVersionHistoryDrawer
+              open={true}
+              policy={policy}
+              latest={latest}
+              canAuthor={canAuthor && !isArchived}
+              canReviewPreSubmit={Boolean(editable && !dirty && latest?.state === 'draft')}
+              hasUnsavedChanges={dirty}
+              onClose={() => setHistoryOpen(false)}
+              onRestoreVersion={handleRestoreVersion}
+              onOpenPreSubmitDiff={openPreSubmitDialog}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
       )}
 
-      <PolicyVirtualForeignKeysModal
-        open={virtualFksModalOpen}
-        onClose={() => setVirtualFksModalOpen(false)}
-        editable={editable}
-        catalogTables={catalogTables}
-        policyVirtualFks={displayedDefinition.virtual_foreign_keys ?? []}
-        legacySubsettingVirtualFks={displayedDefinition.subsetting?.virtual_foreign_keys ?? []}
-        onSavePolicyVirtualFks={updatePolicyVirtualForeignKeys}
-      />
+      {privacySummary && effectiveRecommendationsOpen && (
+        <DialogErrorBoundary
+          title="Unable to open Recommended rules"
+          description="Something went wrong while opening recommended rules. Your unsaved policy edits are still intact."
+          chunkDescription="The recommended rules drawer could not be loaded after a brief network interruption. Your unsaved policy edits are still intact."
+          returnFocusRef={recommendationsTriggerRef}
+          onReset={() => {
+            RecommendedRulesDrawer.reset();
+          }}
+          onDismiss={() => {
+            RecommendedRulesDrawer.resetIfFailed();
+            closeRecommendationsDrawer();
+          }}
+        >
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                loadingLabel="Loading recommended rules…"
+                returnFocusRef={recommendationsTriggerRef}
+                onClose={closeRecommendationsDrawer}
+              />
+            }
+          >
+            <RecommendedRulesDrawer
+              open={true}
+              openKey={recommendationsOpenKey}
+              policy={policy}
+              snapshotId={snapshot?.id ?? null}
+              definition={displayedDefinition}
+              summary={privacySummary}
+              canAuthor={canAuthor}
+              editable={editable}
+              canPreview={canPreview}
+              isSyncing={isSyncingCoverage}
+              onClose={closeRecommendationsDrawer}
+              onApplyRules={handleApplyRecommendedRules}
+              returnFocusRef={recommendationsTriggerRef}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
+      )}
 
-      {latest && (
-        <PreSubmitDiffDialog
-          open={preSubmitOpen}
-          policy={policy}
-          candidate={latest}
-          submitting={submitApprovalLock.isPending || submitVersion.isPending}
-          submitError={preSubmitError}
-          hasApprover={hasApprover}
-          canManageUsers={canManageUsers}
-          onOpenUsers={onOpenUsers}
-          onClose={() => setPreSubmitOpen(false)}
-          onConfirmSubmit={submitForApproval}
-        />
+      {virtualFksModalOpen && (
+        <DialogErrorBoundary
+          title="Unable to open Virtual foreign keys"
+          description="Something went wrong while opening virtual foreign keys. Your unsaved policy edits are still intact."
+          chunkDescription="The virtual foreign keys dialog could not be loaded after a brief network interruption. Your unsaved policy edits are still intact."
+          returnFocusRef={virtualFksTriggerRef}
+          onReset={() => {
+            PolicyVirtualForeignKeysModal.reset();
+          }}
+          onDismiss={() => {
+            PolicyVirtualForeignKeysModal.resetIfFailed();
+            setVirtualFksModalOpen(false);
+          }}
+        >
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                title="Opening dialog"
+                loadingLabel="Loading virtual foreign keys…"
+                returnFocusRef={virtualFksTriggerRef}
+                onClose={() => setVirtualFksModalOpen(false)}
+              />
+            }
+          >
+            <PolicyVirtualForeignKeysModal
+              open={true}
+              onClose={() => setVirtualFksModalOpen(false)}
+              editable={editable}
+              catalogTables={catalogTables}
+              policyVirtualFks={displayedDefinition.virtual_foreign_keys ?? []}
+              legacySubsettingVirtualFks={
+                displayedDefinition.subsetting?.virtual_foreign_keys ?? []
+              }
+              onSavePolicyVirtualFks={updatePolicyVirtualForeignKeys}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
+      )}
+
+      {latest && preSubmitOpen && (
+        <DialogErrorBoundary
+          title="Unable to open Submit for approval"
+          description="Something went wrong while opening the pre-submit review dialog. Your unsaved policy edits are still intact."
+          chunkDescription="The pre-submit review dialog could not be loaded after a brief network interruption. Your unsaved policy edits are still intact."
+          returnFocusRef={submitButtonRef}
+          onReset={() => {
+            PreSubmitDiffDialog.reset();
+          }}
+          onDismiss={() => {
+            PreSubmitDiffDialog.resetIfFailed();
+            setPreSubmitOpen(false);
+          }}
+        >
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                title="Opening dialog"
+                loadingLabel="Loading pre-submit review…"
+                returnFocusRef={submitButtonRef}
+                onClose={() => setPreSubmitOpen(false)}
+              />
+            }
+          >
+            <PreSubmitDiffDialog
+              open={true}
+              policy={policy}
+              candidate={latest}
+              submitting={submitApprovalLock.isPending || submitVersion.isPending}
+              submitError={preSubmitError}
+              hasApprover={hasApprover}
+              canManageUsers={canManageUsers}
+              onOpenUsers={onOpenUsers}
+              onClose={() => setPreSubmitOpen(false)}
+              onConfirmSubmit={submitForApproval}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
       )}
     </div>
   );
@@ -4986,7 +5329,7 @@ interface TableRuleEditorProps {
   virtualFkCount?: number;
   showInheritedFks?: boolean;
   onChangeShowInheritedFks?: (next: boolean) => void;
-  onOpenVirtualFks?: () => void;
+  onOpenVirtualFks?: (trigger?: HTMLButtonElement | null) => void;
   onOverrideFkInheritance?: (
     tableKey: string,
     columnName: string,
@@ -4997,7 +5340,7 @@ interface TableRuleEditorProps {
   activeOverrideTarget?: { rowRuleIndex: number; column: string } | null;
   transformPresets: readonly TransformPresetRecord[];
   presetsQueryStatus?: PickerQueryStatus;
-  onPreviewColumn?: (column: string) => void;
+  onPreviewColumn?: (column: string, trigger?: HTMLButtonElement | null) => void;
   onConfigureColumn?: (column: string, trigger?: HTMLButtonElement | null) => void;
   onConfigureRowOverride?: (
     rowRuleIndex: number,
@@ -5918,23 +6261,39 @@ function TableRuleEditor({
       className="space-y-3"
       renderPanel={(tabId) =>
         tabId === 'preview' ? (
-          <TablePreviewPanel
-            policyId={policyId}
-            snapshotId={snapshotId}
-            environment={environment}
-            tableRule={rule}
-            catalogColumns={catalog?.columns.map((c) => ({
-              name: c.name,
-              dataType: c.logical_type,
-            }))}
-            presets={transformPresets}
-            presetsQueryStatus={presetsQueryStatus}
-            editable={rulesEditable}
-            canAuthor={canAuthor}
-            canPreview={canPreview}
-            onUpdateColumn={handleUpdatePreviewColumn}
-            onManagePresets={onManagePresets}
-          />
+          <ErrorBoundary
+            title="Unable to load table preview."
+            description="Something went wrong while loading the table preview panel. Your policy edits are still intact."
+            onReset={() => {
+              TablePreviewPanel.reset();
+            }}
+          >
+            <Suspense
+              fallback={
+                <LoadingStatus as="p" className="text-xs text-slate-600">
+                  Loading table preview…
+                </LoadingStatus>
+              }
+            >
+              <TablePreviewPanel
+                policyId={policyId}
+                snapshotId={snapshotId}
+                environment={environment}
+                tableRule={rule}
+                catalogColumns={catalog?.columns.map((c) => ({
+                  name: c.name,
+                  dataType: c.logical_type,
+                }))}
+                presets={transformPresets}
+                presetsQueryStatus={presetsQueryStatus}
+                editable={rulesEditable}
+                canAuthor={canAuthor}
+                canPreview={canPreview}
+                onUpdateColumn={handleUpdatePreviewColumn}
+                onManagePresets={onManagePresets}
+              />
+            </Suspense>
+          </ErrorBoundary>
         ) : (
           <div className="space-y-4">
             <section
@@ -6285,7 +6644,9 @@ function TableRuleEditor({
                     : undefined
                 }
                 onPreviewColumn={
-                  onPreviewColumn ? (_tableKey, name) => onPreviewColumn(name) : undefined
+                  onPreviewColumn
+                    ? (_tableKey, name, trigger) => onPreviewColumn(name, trigger)
+                    : undefined
                 }
                 onFilterSimilarColumns={onFilterSimilarColumns}
                 onOverrideFkInheritance={onOverrideFkInheritance}
@@ -6568,14 +6929,18 @@ interface AllColumnsRuleEditorProps {
   virtualFkCount?: number;
   showInheritedFks?: boolean;
   onChangeShowInheritedFks?: (next: boolean) => void;
-  onOpenVirtualFks?: () => void;
+  onOpenVirtualFks?: (trigger?: HTMLButtonElement | null) => void;
   onOverrideFkInheritance?: (
     tableKey: string,
     columnName: string,
     inheritance: ColumnFkInheritanceDto,
   ) => void;
   onRevertFkInheritance?: (tableKey: string, columnName: string) => void;
-  onPreviewColumn?: (targetTableKey: string, column: string) => void;
+  onPreviewColumn?: (
+    targetTableKey: string,
+    column: string,
+    trigger?: HTMLButtonElement | null,
+  ) => void;
   onConfigureColumn?: (
     targetTableKey: string,
     column: string,

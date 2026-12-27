@@ -10,6 +10,8 @@ use std::error::Error as StdError;
 use std::fmt;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -195,6 +197,12 @@ pub struct WorkerProbeRuntime {
     /// Optional additional trusted TLS root certificates (used in unit tests).
     #[cfg(test)]
     custom_root_certs: Vec<CertificateDer<'static>>,
+    /// Test-only counter tracking `resolve_and_validate` invocations via `bootstrap_http_client`.
+    #[cfg(test)]
+    resolve_and_validate_calls: Arc<AtomicUsize>,
+    /// Test-only counter tracking `build_tunneled_http_client` invocations.
+    #[cfg(test)]
+    build_tunneled_http_client_calls: Arc<AtomicUsize>,
     /// Lazily initialized shared TLS client configuration reused across probes.
     cached_tls_config: Arc<OnceLock<std::result::Result<Arc<ClientConfig>, String>>>,
     /// Lazily initialized shared SSRF-validating HTTP client reused across probes.
@@ -231,9 +239,25 @@ impl WorkerProbeRuntime {
             semaphore: Arc::new(Semaphore::new(max_concurrent_probes.max(1))),
             #[cfg(test)]
             custom_root_certs: Vec::new(),
+            #[cfg(test)]
+            resolve_and_validate_calls: Arc::new(AtomicUsize::new(0)),
+            #[cfg(test)]
+            build_tunneled_http_client_calls: Arc::new(AtomicUsize::new(0)),
             cached_tls_config: Arc::new(OnceLock::new()),
             cached_http_client: Arc::new(OnceLock::new()),
         }
+    }
+
+    /// Number of `resolve_and_validate` lookups performed by `bootstrap_http_client` (tests only).
+    #[cfg(test)]
+    fn resolve_and_validate_calls(&self) -> usize {
+        self.resolve_and_validate_calls.load(Ordering::SeqCst)
+    }
+
+    /// Number of `build_tunneled_http_client` calls performed by this runtime (tests only).
+    #[cfg(test)]
+    fn build_tunneled_http_client_calls(&self) -> usize {
+        self.build_tunneled_http_client_calls.load(Ordering::SeqCst)
     }
 
     /// Attach additional trusted DER root certificates for TLS verification (used in tests).
@@ -405,6 +429,9 @@ impl WorkerProbeRuntime {
             message: invalid_url_message.to_owned(),
             hint: invalid_url_hint.map(str::to_owned),
         })?;
+        #[cfg(test)]
+        self.resolve_and_validate_calls
+            .fetch_add(1, Ordering::SeqCst);
         let _addr = resolve_and_validate(&host, port, self.probe_policy)
             .await
             .map_err(|err| HttpClientBootstrapError {
@@ -425,6 +452,9 @@ impl WorkerProbeRuntime {
         url: &str,
         forward_addr: SocketAddr,
     ) -> std::result::Result<(PinnedHttpClient, String), HttpClientBootstrapError> {
+        #[cfg(test)]
+        self.build_tunneled_http_client_calls
+            .fetch_add(1, Ordering::SeqCst);
         let mut parsed = reqwest::Url::parse(url).map_err(|_| HttpClientBootstrapError {
             message: "Invalid ClickHouse HTTP(S) endpoint URL".to_owned(),
             hint: Some("Provide a valid `http://` or `https://` ClickHouse URL.".to_owned()),
@@ -890,15 +920,9 @@ async fn run_worker_stages<C: ProbeLeaseClient>(
     }
 
     let stage2 = if stage1_ok {
-        execute_stage_two(
-            lease,
-            creds.as_ref(),
-            runtime,
-            stage1.pg_session,
-            clickhouse_forwarder.as_ref(),
-        )
-        .await
+        execute_stage_two(lease, creds.as_ref(), runtime, stage1.session).await
     } else {
+        drop(stage1.session);
         skipped_stage(stage2_name)
     };
     steps.push(stage2);
@@ -1309,16 +1333,27 @@ async fn unwrap_lease_tls_client_auth(
     }
 }
 
+struct ClickHouseProbeSession {
+    pinned: PinnedHttpClient,
+    request_url: String,
+}
+
+enum StageOneSession {
+    None,
+    Postgres(PgStream),
+    ClickHouse(ClickHouseProbeSession),
+}
+
 struct StageOneResult {
     step: ProbeStepResult,
-    pg_session: Option<PgStream>,
+    session: StageOneSession,
 }
 
 impl StageOneResult {
     fn fatal(started: Instant, message: impl Into<String>, hint: Option<String>) -> Self {
         Self {
             step: fatal_step("TLS & Credentials", started, message, hint),
-            pg_session: None,
+            session: StageOneSession::None,
         }
     }
 }
@@ -1338,12 +1373,11 @@ async fn execute_stage_one(
         }
         (ProbeJobTargetKind::Connection, "mssql-bak") => StageOneResult {
             step: probe_mssql_bak_stage1(&spec.config, creds, runtime).await,
-            pg_session: None,
+            session: StageOneSession::None,
         },
-        (ProbeJobTargetKind::Sink, "clickhouse") => StageOneResult {
-            step: probe_clickhouse_auth(&spec.config, creds, runtime, clickhouse_forwarder).await,
-            pg_session: None,
-        },
+        (ProbeJobTargetKind::Sink, "clickhouse") => {
+            probe_clickhouse_auth(&spec.config, creds, runtime, clickhouse_forwarder).await
+        }
         (ProbeJobTargetKind::Sink, "iceberg") => StageOneResult {
             step: probe_iceberg_catalog(
                 spec.object_store_url.as_deref(),
@@ -1352,7 +1386,7 @@ async fn execute_stage_one(
                 runtime,
             )
             .await,
-            pg_session: None,
+            session: StageOneSession::None,
         },
         _ => StageOneResult {
             step: ProbeStepResult {
@@ -1362,7 +1396,7 @@ async fn execute_stage_one(
                 hint: Some("Check the connector kind and retry.".to_owned()),
                 latency_ms: Some(0),
             },
-            pg_session: None,
+            session: StageOneSession::None,
         },
     }
 }
@@ -1371,13 +1405,12 @@ async fn execute_stage_two(
     lease: &LeasedProbeJob,
     creds: Option<&ProbeCredentials>,
     runtime: &WorkerProbeRuntime,
-    pg_session: Option<PgStream>,
-    clickhouse_forwarder: Option<&SshLoopbackForwarder>,
+    stage1_session: StageOneSession,
 ) -> ProbeStepResult {
     let spec = &lease.target;
     match (lease.job.target_kind, spec.connector_kind.as_str()) {
         (ProbeJobTargetKind::Connection, "postgres") => {
-            if let Some(stream) = pg_session {
+            if let StageOneSession::Postgres(stream) = stage1_session {
                 probe_postgres_read_access(stream).await
             } else {
                 skipped_stage("Read Access")
@@ -1387,7 +1420,11 @@ async fn execute_stage_two(
             probe_mssql_bak_stage2(&spec.config, creds, runtime).await
         }
         (ProbeJobTargetKind::Sink, "clickhouse") => {
-            probe_clickhouse_database(&spec.config, creds, runtime, clickhouse_forwarder).await
+            if let StageOneSession::ClickHouse(session) = stage1_session {
+                probe_clickhouse_database(&spec.config, creds, session).await
+            } else {
+                skipped_stage("Write Access")
+            }
         }
         (ProbeJobTargetKind::Sink, "iceberg") => {
             probe_iceberg_warehouse_write(
@@ -2088,7 +2125,7 @@ async fn probe_postgres_auth(
                         hint: None,
                         latency_ms: Some(elapsed_ms(started)),
                     },
-                    pg_session: Some(stream),
+                    session: StageOneSession::Postgres(stream),
                 };
             }
             b'S' | b'K' | b'N' => {
@@ -2820,13 +2857,18 @@ async fn probe_clickhouse_auth(
     creds: Option<&ProbeCredentials>,
     runtime: &WorkerProbeRuntime,
     forwarder: Option<&SshLoopbackForwarder>,
-) -> ProbeStepResult {
+) -> StageOneResult {
     let started = Instant::now();
     let url = clickhouse_url(config);
-    let (PinnedHttpClient { client, host, port }, request_url) = if let Some(fwd) = forwarder {
+    let (pinned, request_url) = if let Some(fwd) = forwarder {
         match runtime.build_tunneled_http_client(url, fwd.local_addr()) {
             Ok(pair) => pair,
-            Err(err) => return err.into_fatal_step("TLS & Credentials", started),
+            Err(err) => {
+                return StageOneResult {
+                    step: err.into_fatal_step("TLS & Credentials", started),
+                    session: StageOneSession::None,
+                };
+            }
         }
     } else {
         match runtime
@@ -2838,11 +2880,16 @@ async fn probe_clickhouse_auth(
             .await
         {
             Ok(pinned) => (pinned, url.to_owned()),
-            Err(err) => return err.into_fatal_step("TLS & Credentials", started),
+            Err(err) => {
+                return StageOneResult {
+                    step: err.into_fatal_step("TLS & Credentials", started),
+                    session: StageOneSession::None,
+                };
+            }
         }
     };
 
-    let req = apply_clickhouse_auth(client.post(&request_url), config, creds)
+    let req = apply_clickhouse_auth(pinned.client.post(&request_url), config, creds)
         .body("SELECT 1 FORMAT TabSeparated");
 
     match req.send().await {
@@ -2850,26 +2897,37 @@ async fn probe_clickhouse_auth(
             let status = resp.status();
             let body = read_bounded_text(resp, MAX_PROBE_RESPONSE_BYTES).await;
             if status.is_success() && body.trim() == "1" {
-                ProbeStepResult {
-                    name: "TLS & Credentials".to_owned(),
-                    status: ProbeStepStatus::Pass,
-                    message: format!(
-                        "Authenticated to ClickHouse `{host}:{port}` and verified `SELECT 1`"
-                    ),
-                    hint: None,
-                    latency_ms: Some(elapsed_ms(started)),
+                let message = format!(
+                    "Authenticated to ClickHouse `{}:{}` and verified `SELECT 1`",
+                    pinned.host, pinned.port
+                );
+                StageOneResult {
+                    step: ProbeStepResult {
+                        name: "TLS & Credentials".to_owned(),
+                        status: ProbeStepStatus::Pass,
+                        message,
+                        hint: None,
+                        latency_ms: Some(elapsed_ms(started)),
+                    },
+                    session: StageOneSession::ClickHouse(ClickHouseProbeSession {
+                        pinned,
+                        request_url,
+                    }),
                 }
             } else if status.as_u16() == 401 || status.as_u16() == 403 {
-                fatal_step("TLS & Credentials", started, format!(
+                StageOneResult::fatal(
+                    started,
+                    format!(
                         "ClickHouse rejected credentials (HTTP {})",
                         status.as_u16()
-                    ), Some(
+                    ),
+                    Some(
                         "Verify the ClickHouse username and password stored in the attached secret."
                             .to_owned(),
-                    ))
+                    ),
+                )
             } else {
-                fatal_step(
-                    "TLS & Credentials",
+                StageOneResult::fatal(
                     started,
                     format!(
                         "ClickHouse `SELECT 1` probe failed (HTTP {}): {}",
@@ -2883,11 +2941,12 @@ async fn probe_clickhouse_auth(
                 )
             }
         }
-        Err(err) => fatal_step(
-            "TLS & Credentials",
+        Err(err) => StageOneResult::fatal(
             started,
             format!(
-                "ClickHouse request to `{host}:{port}` failed: {}",
+                "ClickHouse request to `{}:{}` failed: {}",
+                pinned.host,
+                pinned.port,
                 sanitize_reqwest_error(err)
             ),
             Some(
@@ -2901,12 +2960,10 @@ async fn probe_clickhouse_auth(
 async fn probe_clickhouse_database(
     config: &serde_json::Value,
     creds: Option<&ProbeCredentials>,
-    runtime: &WorkerProbeRuntime,
-    forwarder: Option<&SshLoopbackForwarder>,
+    session: ClickHouseProbeSession,
 ) -> ProbeStepResult {
     const STEP_NAME: &str = "Write Access";
     let started = Instant::now();
-    let url = clickhouse_url(config);
     let database = config
         .get("database")
         .and_then(serde_json::Value::as_str)
@@ -2914,20 +2971,10 @@ async fn probe_clickhouse_database(
         .filter(|s| !s.is_empty())
         .unwrap_or("default");
 
-    let (PinnedHttpClient { client, .. }, request_url) = if let Some(fwd) = forwarder {
-        match runtime.build_tunneled_http_client(url, fwd.local_addr()) {
-            Ok(pair) => pair,
-            Err(err) => return err.into_fatal_step(STEP_NAME, started),
-        }
-    } else {
-        match runtime
-            .bootstrap_http_client(url, "Invalid ClickHouse URL", None)
-            .await
-        {
-            Ok(pinned) => (pinned, url.to_owned()),
-            Err(err) => return err.into_fatal_step(STEP_NAME, started),
-        }
-    };
+    let ClickHouseProbeSession {
+        pinned: PinnedHttpClient { client, .. },
+        request_url,
+    } = session;
 
     if database.len() > 128
         || !database
@@ -4690,7 +4737,7 @@ mod tests {
             Some("Verify the server certificate chain.")
         );
         assert!(with_hint.step.latency_ms.is_some());
-        assert!(with_hint.pg_session.is_none());
+        assert!(matches!(with_hint.session, StageOneSession::None));
 
         let without_hint = StageOneResult::fatal(started, String::from("SCRAM error"), None);
         assert_eq!(without_hint.step.name, "TLS & Credentials");
@@ -4698,7 +4745,7 @@ mod tests {
         assert_eq!(without_hint.step.message, "SCRAM error");
         assert!(without_hint.step.hint.is_none());
         assert!(without_hint.step.latency_ms.is_some());
-        assert!(without_hint.pg_session.is_none());
+        assert!(matches!(without_hint.session, StageOneSession::None));
     }
 
     #[tokio::test]
@@ -5189,6 +5236,168 @@ mod tests {
             step.hint.is_none(),
             "expected hint: None on S3 DELETE transport failure, got: {:?}",
             step.hint
+        );
+    }
+
+    async fn spawn_mock_clickhouse_unit_server(
+        database: &'static str,
+        reject_auth: bool,
+    ) -> (SocketAddr, Arc<std::sync::Mutex<Vec<String>>>) {
+        use axum::Router;
+        use axum::http::StatusCode;
+        use axum::routing::post;
+
+        let queries = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let recorded = Arc::clone(&queries);
+        let app = Router::new().route(
+            "/",
+            post(move |body: String| {
+                let recorded = Arc::clone(&recorded);
+                async move {
+                    recorded.lock().unwrap().push(body.clone());
+                    if reject_auth {
+                        return (StatusCode::UNAUTHORIZED, "unauthorized".to_owned());
+                    }
+                    if body.contains("SELECT 1") {
+                        return (StatusCode::OK, "1\n".to_owned());
+                    }
+                    if body.contains("system.databases") {
+                        return (StatusCode::OK, format!("{database}\n"));
+                    }
+                    (StatusCode::OK, String::new())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock clickhouse");
+        let addr = listener.local_addr().expect("local addr");
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (addr, queries)
+    }
+
+    fn make_clickhouse_unit_lease(url: &str, database: &str) -> LeasedProbeJob {
+        let mut job = stub_probe_job(Uuid::new_v4(), Vec::new());
+        job.target_kind = ProbeJobTargetKind::Sink;
+        job.connector_kind = "clickhouse".to_owned();
+        LeasedProbeJob {
+            job,
+            target: ProbeJobTargetSpec {
+                target_kind: ProbeJobTargetKind::Sink,
+                target_id: None,
+                connector_kind: "clickhouse".to_owned(),
+                config: json!({
+                    "url": url,
+                    "database": database,
+                }),
+                object_store_url: None,
+                secret_id: None,
+                ssh_tunnel_secret_id: None,
+            },
+            wrapped_secret: None,
+            wrapped_ssh_tunnel_secret: None,
+            wrapped_tls_secret: None,
+        }
+    }
+
+    #[tokio::test]
+    async fn probe_clickhouse_auth_returns_session_on_success_and_none_on_failure() {
+        let runtime =
+            WorkerProbeRuntime::new(None, ProbePolicy::allow_loopback_for_tests(), None, 2);
+
+        let (ok_addr, _ok_queries) = spawn_mock_clickhouse_unit_server("analytics", false).await;
+        let ok_url = format!("http://{ok_addr}");
+        let ok_cfg = json!({"url": ok_url, "database": "analytics"});
+        let ok_res = probe_clickhouse_auth(&ok_cfg, None, &runtime, None).await;
+        assert_eq!(ok_res.step.name, "TLS & Credentials");
+        assert_eq!(ok_res.step.status, ProbeStepStatus::Pass);
+        match ok_res.session {
+            StageOneSession::ClickHouse(session) => {
+                assert_eq!(session.pinned.host, "127.0.0.1");
+                assert_eq!(session.pinned.port, ok_addr.port());
+                assert_eq!(session.request_url, ok_url);
+            }
+            _ => panic!("expected StageOneSession::ClickHouse on Stage 1 success"),
+        }
+
+        let (err_addr, _err_queries) = spawn_mock_clickhouse_unit_server("analytics", true).await;
+        let err_url = format!("http://{err_addr}");
+        let err_cfg = json!({"url": err_url, "database": "analytics"});
+        let err_res = probe_clickhouse_auth(&err_cfg, None, &runtime, None).await;
+        assert_eq!(err_res.step.name, "TLS & Credentials");
+        assert_eq!(err_res.step.status, ProbeStepStatus::Fatal);
+        assert!(
+            matches!(err_res.session, StageOneSession::None),
+            "expected StageOneSession::None when Stage 1 fails"
+        );
+    }
+
+    #[tokio::test]
+    async fn execute_stage_two_skips_clickhouse_write_access_when_session_missing() {
+        let lease = make_clickhouse_unit_lease("http://127.0.0.1:8123", "analytics");
+        let runtime =
+            WorkerProbeRuntime::new(None, ProbePolicy::allow_loopback_for_tests(), None, 2);
+
+        let step = execute_stage_two(&lease, None, &runtime, StageOneSession::None).await;
+        assert_eq!(step.name, "Write Access");
+        assert_eq!(step.status, ProbeStepStatus::Skipped);
+        assert_eq!(runtime.resolve_and_validate_calls(), 0);
+        assert_eq!(runtime.build_tunneled_http_client_calls(), 0);
+    }
+
+    #[tokio::test]
+    async fn clickhouse_direct_probe_runs_single_resolve_and_validate_across_both_stages() {
+        let (addr, queries) = spawn_mock_clickhouse_unit_server("analytics", false).await;
+        let url = format!("http://{addr}");
+        let lease = make_clickhouse_unit_lease(&url, "analytics");
+        let runtime =
+            WorkerProbeRuntime::new(None, ProbePolicy::allow_loopback_for_tests(), None, 2);
+        let progress_client = MockProbeLeaseClient::new(None, false);
+
+        let steps = run_worker_stages(
+            &lease,
+            &runtime,
+            Some((&progress_client, "worker-ch-direct")),
+        )
+        .await;
+
+        assert_eq!(
+            steps.len(),
+            2,
+            "expected Stage 1 and Stage 2 steps: {steps:?}"
+        );
+        assert_eq!(steps[0].name, "TLS & Credentials");
+        assert_eq!(steps[0].status, ProbeStepStatus::Pass);
+        assert_eq!(steps[1].name, "Write Access");
+        assert_eq!(steps[1].status, ProbeStepStatus::Pass);
+
+        assert_eq!(
+            runtime.resolve_and_validate_calls(),
+            1,
+            "direct ClickHouse probe must perform resolve_and_validate once across both stages"
+        );
+        assert_eq!(runtime.build_tunneled_http_client_calls(), 0);
+
+        let reports = progress_client.progress_reports();
+        assert_eq!(
+            reports.len(),
+            1,
+            "expected Stage 1 progress report before Stage 2"
+        );
+        assert_eq!(reports[0].2.len(), 1);
+        assert_eq!(reports[0].2[0].name, "TLS & Credentials");
+
+        let recorded = queries.lock().unwrap();
+        assert!(recorded.iter().any(|q| q.contains("SELECT 1")));
+        assert!(recorded.iter().any(|q| q.contains("system.databases")));
+        assert!(recorded.iter().any(|q| q.starts_with("CREATE TABLE ")));
+        assert!(recorded.iter().any(|q| q.starts_with("INSERT INTO ")));
+        assert!(
+            recorded
+                .iter()
+                .any(|q| q.starts_with("DROP TABLE IF EXISTS "))
         );
     }
 }
