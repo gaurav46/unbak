@@ -469,4 +469,36 @@ describe('PolicyVirtualForeignKeysModal', () => {
     );
     expect(within(dialog).getByTestId('vfk-non-deidentify-note')).toHaveTextContent('dbo.claims');
   });
+
+  it('flags orphaned legacySubsettingVirtualFks rows with an amber badge and remediation note', () => {
+    render(
+      <ModalHarness
+        legacyEdges={[
+          makeEdge('legacy_valid'),
+          makeEdge('legacy_orphaned_audit', {
+            child_schema: 'dbo',
+            child_table: 'billing_audit',
+            child_columns: ['patient_id'],
+            parent_schema: 'dbo',
+            parent_table: 'patients',
+            parent_columns: ['patient_id'],
+          }),
+        ]}
+      />,
+    );
+
+    const dialog = screen.getByTestId('policy-virtual-fks-modal');
+    const validRow = within(dialog).getByTestId('vfk-legacy-edge-row');
+    expect(validRow).toHaveTextContent('legacy_valid');
+    expect(within(validRow).queryByTestId('vfk-legacy-orphan-badge')).not.toBeInTheDocument();
+
+    const orphanRow = within(dialog).getByTestId('vfk-legacy-orphaned-edge-row');
+    expect(orphanRow).toHaveTextContent('legacy_orphaned_audit');
+    expect(within(orphanRow).getByTestId('vfk-legacy-orphan-badge')).toHaveTextContent(
+      'Not in policy: dbo.billing_audit',
+    );
+    expect(orphanRow).toHaveTextContent(
+      /dbo\.billing_audit was removed from this policy and will block save until re-included or updated in Subsetting/i,
+    );
+  });
 });

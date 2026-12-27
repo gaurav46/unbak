@@ -7549,7 +7549,8 @@ describe('PolicyEditorScreen virtual FK scoping and orphan warnings', () => {
     await screen.findByText('v3');
 
     // Open Virtual Foreign Keys modal and add a valid edge between two included tables.
-    await user.click(screen.getByRole('button', { name: /foreign keys/i }));
+    const headerForeignKeysButton = screen.getByRole('button', { name: /^foreign keys\s*\(/i });
+    await user.click(headerForeignKeysButton);
     const dialog = await screen.findByTestId('policy-virtual-fks-modal');
 
     const childTableSelect = within(dialog).getByLabelText('Child table (referencing)');
@@ -7597,7 +7598,8 @@ describe('PolicyEditorScreen virtual FK scoping and orphan warnings', () => {
       expect(screen.queryByTestId('policy-virtual-fks-modal')).not.toBeInTheDocument(),
     );
 
-    // Remove the affected edge directly from the warning banner -> banner clears.
+    // Remove the affected edge directly from the warning banner -> banner clears and focus
+    // falls back to the persistent header Foreign keys button.
     await user.click(
       within(screen.getByTestId('orphaned-virtual-fks-banner')).getByRole('button', {
         name: /remove affected edge/i,
@@ -7606,5 +7608,57 @@ describe('PolicyEditorScreen virtual FK scoping and orphan warnings', () => {
     await waitFor(() =>
       expect(screen.queryByTestId('orphaned-virtual-fks-banner')).not.toBeInTheDocument(),
     );
+    expect(headerForeignKeysButton).toHaveFocus();
+  });
+
+  it('restores focus to the persistent header Foreign keys button when removing the last orphaned edge inside the modal unmounts the banner', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    const headerForeignKeysButton = screen.getByRole('button', { name: /foreign keys/i });
+    await user.click(headerForeignKeysButton);
+    const dialog = await screen.findByTestId('policy-virtual-fks-modal');
+
+    await user.type(within(dialog).getByLabelText('Edge name'), 'vfk_encounters_patient');
+    await user.selectOptions(
+      within(dialog).getByLabelText('Child table (referencing)'),
+      'dbo.Encounters',
+    );
+    await user.selectOptions(within(dialog).getByLabelText('Child column'), 'patient_id');
+    await user.selectOptions(
+      within(dialog).getByLabelText('Parent table (referenced PK)'),
+      'dbo.Patients',
+    );
+    await user.selectOptions(within(dialog).getByLabelText('Parent column'), 'patient_id');
+    await user.click(within(dialog).getByRole('button', { name: 'Add virtual foreign key' }));
+    await user.click(within(dialog).getByRole('button', { name: 'Done' }));
+    await waitFor(() =>
+      expect(screen.queryByTestId('policy-virtual-fks-modal')).not.toBeInTheDocument(),
+    );
+
+    // Uncheck dbo.Encounters to surface the orphan banner, then open the modal from the banner.
+    await user.click(screen.getByRole('switch', { name: 'Include table dbo.Encounters' }));
+    const banner = await screen.findByTestId('orphaned-virtual-fks-banner');
+    await user.click(within(banner).getByRole('button', { name: /open virtual foreign keys/i }));
+
+    // Removing the last orphaned edge inside the modal unmounts the banner behind it.
+    const reopenedDialog = await screen.findByTestId('policy-virtual-fks-modal');
+    await user.click(
+      within(reopenedDialog).getByRole('button', {
+        name: 'Remove virtual foreign key vfk_encounters_patient',
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId('orphaned-virtual-fks-banner')).not.toBeInTheDocument(),
+    );
+
+    // Closing the modal falls back focus to the persistent header Foreign keys button.
+    await user.click(within(reopenedDialog).getByRole('button', { name: 'Done' }));
+    await waitFor(() =>
+      expect(screen.queryByTestId('policy-virtual-fks-modal')).not.toBeInTheDocument(),
+    );
+    expect(headerForeignKeysButton).toHaveFocus();
   });
 });

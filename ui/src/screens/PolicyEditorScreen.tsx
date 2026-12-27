@@ -2068,6 +2068,8 @@ function PolicyVersionEditor({
   const recommendationsTriggerRef = useRef<HTMLButtonElement | null>(null);
   const historyTriggerRef = useRef<HTMLButtonElement | null>(null);
   const virtualFksTriggerRef = useRef<HTMLButtonElement | null>(null);
+  const virtualFksHeaderButtonRef = useRef<HTMLButtonElement | null>(null);
+  const orphanBannerOpenVirtualFksRef = useRef<HTMLButtonElement | null>(null);
   const armDiscardFocusRestore = useDismissFocusRestore({
     isVisible: dirty,
     returnFocusRef: undoButtonRef,
@@ -2691,12 +2693,22 @@ function PolicyVersionEditor({
     [updateDraftState, setMessage],
   );
 
+  const armOrphanBannerFocusRestore = useDismissFocusRestore({
+    isVisible: !isViewingHistory && editable && orphanedPolicyVirtualFks.length > 0,
+    returnFocusRef:
+      orphanedLegacyVirtualFks.length > 0
+        ? orphanBannerOpenVirtualFksRef
+        : virtualFksHeaderButtonRef,
+    fallbackRef: virtualFksHeaderButtonRef,
+  });
+
   const handleRemoveOrphanedVirtualFks = useCallback(() => {
     if (!editable || orphanedPolicyVirtualFks.length === 0) return;
     const orphanedIndices = new Set(orphanedPolicyVirtualFks.map((item) => item.index));
     const current = displayedDefinition.virtual_foreign_keys ?? [];
     const next = current.filter((_, idx) => !orphanedIndices.has(idx));
     const removedCount = current.length - next.length;
+    armOrphanBannerFocusRestore();
     updatePolicyVirtualForeignKeys(next);
     if (removedCount > 0) {
       announce(
@@ -2707,6 +2719,7 @@ function PolicyVersionEditor({
     editable,
     orphanedPolicyVirtualFks,
     displayedDefinition.virtual_foreign_keys,
+    armOrphanBannerFocusRestore,
     updatePolicyVirtualForeignKeys,
     announce,
   ]);
@@ -3996,6 +4009,7 @@ function PolicyVersionEditor({
                 </OutlinedButton>
               )}
               <OutlinedButton
+                ref={virtualFksHeaderButtonRef}
                 tone={effectiveVirtualFks.length > 0 ? 'primary' : 'neutral'}
                 onClick={(e) => openVirtualFksModal(e.currentTarget)}
               >
@@ -4865,6 +4879,7 @@ function PolicyVersionEditor({
               </div>
               <div className="flex flex-wrap items-center gap-2 shrink-0">
                 <OutlinedButton
+                  ref={orphanBannerOpenVirtualFksRef}
                   tone="warning"
                   size="sm"
                   onClick={(e) => openVirtualFksModal(e.currentTarget)}
@@ -5508,6 +5523,7 @@ function PolicyVersionEditor({
                 displayedDefinition.subsetting?.virtual_foreign_keys ?? []
               }
               onSavePolicyVirtualFks={updatePolicyVirtualForeignKeys}
+              returnFocusRef={virtualFksHeaderButtonRef}
             />
           </Suspense>
         </DialogErrorBoundary>

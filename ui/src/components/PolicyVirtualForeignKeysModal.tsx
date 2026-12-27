@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useMemo, useRef, useState, type RefObject } from 'react';
 import { ArrowRight, LinkHorizontal, Plus, Trash, TriangleExclamationPoint } from 'lucide-react';
 import type { CatalogTable, PolicyVirtualForeignKey, TableMode } from '../api/types';
 import { getOrphanedVirtualFkMissingTables } from '../lib/fkInheritance';
@@ -37,6 +37,8 @@ export interface PolicyVirtualForeignKeysModalProps {
   policyVirtualFks: readonly PolicyVirtualForeignKey[];
   legacySubsettingVirtualFks: readonly PolicyVirtualForeignKey[];
   onSavePolicyVirtualFks: (next: PolicyVirtualForeignKey[]) => void;
+  /** Optional fallback element to focus on close when the original trigger has unmounted. */
+  returnFocusRef?: RefObject<HTMLElement | null>;
 }
 
 export function PolicyVirtualForeignKeysModal({
@@ -48,6 +50,7 @@ export function PolicyVirtualForeignKeysModal({
   policyVirtualFks,
   legacySubsettingVirtualFks,
   onSavePolicyVirtualFks,
+  returnFocusRef,
 }: PolicyVirtualForeignKeysModalProps) {
   const [name, setName] = useState('');
   const [childTableRef, setChildTableRef] = useState('');
@@ -269,6 +272,7 @@ export function PolicyVirtualForeignKeysModal({
       onClose={onClose}
       labelledBy="policy-virtual-fks-modal-title"
       describedBy="policy-virtual-fks-modal-desc"
+      returnFocusRef={returnFocusRef}
       dialogTestId="policy-virtual-fks-modal"
       className="flex max-h-[calc(100dvh-2rem)] w-full max-w-2xl flex-col rounded-xl border border-slate-200 bg-white shadow-xl"
       header={
@@ -403,22 +407,57 @@ export function PolicyVirtualForeignKeysModal({
               These edges are configured inside subsetting and remain active for both subsetting and
               PK generator propagation.
             </p>
-            <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-slate-50/70">
-              {legacySubsettingVirtualFks.map((vfk, idx) => (
-                <li
-                  key={`legacy-${vfk.name}-${idx}`}
-                  className="flex flex-wrap items-center gap-1.5 px-3 py-2 font-mono text-[11px] text-slate-700"
-                >
-                  <span className="font-semibold">{vfk.name}:</span>
-                  <span>
-                    {vfk.child_schema}.{vfk.child_table}({vfk.child_columns.join(', ')})
-                  </span>
-                  <ArrowRight className="h-3 w-3 shrink-0 text-slate-400" aria-hidden="true" />
-                  <span>
-                    {vfk.parent_schema}.{vfk.parent_table}({vfk.parent_columns.join(', ')})
-                  </span>
-                </li>
-              ))}
+            <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-slate-50/70 overflow-hidden">
+              {legacySubsettingVirtualFks.map((vfk, idx) => {
+                const missingTables = getOrphanedVirtualFkMissingTables(
+                  vfk,
+                  includedTableModeByKey,
+                );
+                const isOrphaned = missingTables.length > 0;
+                return (
+                  <li
+                    key={`legacy-${vfk.name}-${idx}`}
+                    data-testid={
+                      isOrphaned ? 'vfk-legacy-orphaned-edge-row' : 'vfk-legacy-edge-row'
+                    }
+                    className={`space-y-1 px-3 py-2 text-xs ${
+                      isOrphaned ? 'border-l-4 border-l-amber-600 bg-amber-50/70' : ''
+                    }`}
+                  >
+                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-700">
+                      {isOrphaned && (
+                        <TriangleExclamationPoint
+                          className="h-3.5 w-3.5 shrink-0 text-amber-700"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <span className="font-semibold text-slate-900">{vfk.name}:</span>
+                      <span>
+                        {vfk.child_schema}.{vfk.child_table}({vfk.child_columns.join(', ')})
+                      </span>
+                      <ArrowRight className="h-3 w-3 shrink-0 text-slate-400" aria-hidden="true" />
+                      <span>
+                        {vfk.parent_schema}.{vfk.parent_table}({vfk.parent_columns.join(', ')})
+                      </span>
+                      {isOrphaned && (
+                        <span
+                          data-testid="vfk-legacy-orphan-badge"
+                          className="inline-flex items-center rounded-md border border-amber-300 bg-amber-100 px-1.5 py-0.5 font-sans text-[11px] font-semibold text-amber-900"
+                        >
+                          Not in policy: {missingTables.join(', ')}
+                        </span>
+                      )}
+                    </div>
+                    {isOrphaned && (
+                      <p className="text-[11px] text-amber-900">
+                        <span className="font-mono font-medium">{missingTables.join(' and ')}</span>{' '}
+                        {missingTables.length === 1 ? 'was' : 'were'} removed from this policy and
+                        will block save until re-included or updated in Subsetting.
+                      </p>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           </div>
         )}
