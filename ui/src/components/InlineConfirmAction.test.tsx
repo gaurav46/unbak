@@ -436,4 +436,40 @@ describe('InlineConfirmAction', () => {
     await user.keyboard('{Escape}');
     expect(screen.getByRole('button', { name: /reset item/i })).toHaveFocus();
   });
+
+  it('forwards optional triggerAriaLabel and confirmAriaLabel while keeping visible labels short', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+
+    render(
+      <InlineConfirmAction
+        triggerLabel="Reset state"
+        triggerAriaLabel="Reset state for partition public.events#001"
+        confirmLabel="Reset"
+        confirmAriaLabel="Confirm reset checkpoint for partition public.events#001"
+        confirmGroupLabel="Confirm reset checkpoint for partition public.events#001"
+        onConfirm={onConfirm}
+      />,
+    );
+
+    const triggerBtn = screen.getByRole('button', {
+      name: 'Reset state for partition public.events#001',
+    });
+    expect(triggerBtn).toHaveTextContent('Reset state');
+    await user.click(triggerBtn);
+
+    expect(
+      screen.getByRole('group', {
+        name: 'Confirm reset checkpoint for partition public.events#001',
+      }),
+    ).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: /^cancel$/i })).toHaveFocus();
+
+    const confirmBtn = screen.getByRole('button', {
+      name: 'Confirm reset checkpoint for partition public.events#001',
+    });
+    expect(confirmBtn).toHaveTextContent('Reset');
+    await user.click(confirmBtn);
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
 });
