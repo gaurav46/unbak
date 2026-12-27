@@ -13,11 +13,13 @@ Streams governed, projected, filtered snapshots from PostgreSQL using `COPY (SEL
   `int2`, `int4`, `int8`, `float4`, `float8`, `numeric(p, s)`,
   `text`/`varchar`/`bpchar`/`char`/`json`/`jsonb`/`xml` as `LogicalType::Utf8`,
   `bytea`, `uuid`, `date`, `time`, `timestamp`, `timestamptz`) into `unbak_types::LogicalType`.
-- **Clean-room `PGCOPY` binary wire codec** (`copy_binary`): parses and encodes PostgreSQL's
-  `PGCOPY\n\xff\r\n\0` binary wire format, including PostgreSQL's base-10000 `numeric` wire layout,
-  PostgreSQL 2000-01-01 date/timestamp epoch conversion, RFC 4122 16-byte UUIDs, `NULL`
-  handling, and an incremental chunk-boundary-agnostic decoder (`PgCopyStreamDecoder`) that streams
-  Arrow `RecordBatch`es as wire chunks arrive without buffering full partitions.
+- **Clean-room `PGCOPY` binary wire codec** (`copy_binary`): parses PostgreSQL's
+  `PGCOPY\n\xff\r\n\0` binary wire format by default, including PostgreSQL's base-10000 `numeric`
+  wire layout, PostgreSQL 2000-01-01 date/timestamp epoch conversion, RFC 4122 16-byte UUIDs,
+  `NULL` handling, and an incremental chunk-boundary-agnostic decoder (`PgCopyStreamDecoder`) that
+  streams Arrow `RecordBatch`es as wire chunks arrive without buffering full partitions. The wire
+  encoders (`encode_copy_binary`, `encode_copy_binary_batch`, and `encode_pg_numeric`) require
+  `features = ["test-support"]` (or crate unit tests).
 - **Injection-safe SQL query generator** (`query`): builds `COPY (SELECT <projected> FROM
   "schema"."table" WHERE <key_range> AND <predicate>) TO STDOUT (FORMAT binary)` with strict
   PostgreSQL identifier quoting (`"..."` doubling internal quotes) and AST-validated predicate
@@ -30,7 +32,23 @@ Streams governed, projected, filtered snapshots from PostgreSQL using `COPY (SEL
   began before an invalidation are never cached),
   pluggable chunked `PostgresBackend` trait (`copy_to_stdout_stream`) for live drivers, per-batch
   `BudgetPermit` handoff over a bounded channel, and a deterministic streaming in-memory `PGCOPY`
-  backend (`InMemoryPostgresBackend`) for offline testing.
+  backend (`InMemoryPostgresBackend`) for offline testing, available only under the optional
+  `test-support` feature (or crate unit tests).
+
+## Cargo Features
+
+- `default = []`: enables the PostgreSQL `Source` connector, SQL query generator, type mapper, and
+  streaming `PGCOPY` binary decoder with no test-only dependencies.
+- `test-support = ["dep:arrow-select"]`: enables the optional `arrow-select` dependency and exports
+  the `PGCOPY` wire encoders (`encode_copy_binary`, `encode_copy_binary_batch`,
+  `encode_pg_numeric`) and `InMemoryPostgresBackend` for offline tests.
+
+Downstream crates can enable `test-support` in `[dev-dependencies]`:
+
+```toml
+[dev-dependencies]
+source-postgres = { path = "../source-postgres", features = ["test-support"] }
+```
 
 ## Safety and Security Invariants
 

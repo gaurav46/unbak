@@ -200,6 +200,89 @@ describe('postJobSql', () => {
       });
       expect(unqualifiedOk.status).toBe('valid');
     });
+
+    it('handles ClickHouse backslash and doubled-quote escapes in literals and quoted identifiers', () => {
+      const validPartitionEscapes = validatePostJobSql(
+        [
+          "OPTIMIZE TABLE analytics.orders PARTITION '2026\\'01' FINAL;",
+          "OPTIMIZE TABLE analytics.orders PARTITION '2026''01' FINAL;",
+        ].join('\n'),
+        {
+          dialect: 'clickhouse',
+          allowedDatabase: 'analytics',
+        },
+      );
+      expect(validPartitionEscapes.status).toBe('valid');
+      expect(validPartitionEscapes.diagnostics).toEqual([]);
+
+      const escapedExternalFn = validatePostJobSql(
+        "SELECT * FROM `u\\rl`('http://127.0.0.1:1/marker', 'RawBLOB');",
+        {
+          dialect: 'clickhouse',
+          allowedDatabase: 'analytics',
+        },
+      );
+      expect(escapedExternalFn.status).toBe('error');
+      expect(escapedExternalFn.diagnostics[0]?.message).toMatch(
+        /external table function `url\(\)`/i,
+      );
+
+      const escapedDoubleQuotedIdent = validatePostJobSql(
+        'SYSTEM REFRESH VIEW "analytics"."mv""bad";',
+        {
+          dialect: 'clickhouse',
+          allowedDatabase: 'analytics',
+        },
+      );
+      expect(escapedDoubleQuotedIdent.status).toBe('error');
+      expect(escapedDoubleQuotedIdent.diagnostics[0]?.message).toMatch(/`mv"bad`/);
+
+      const escapedBacktickIdent = validatePostJobSql(
+        'SYSTEM REFRESH VIEW `analytics`.`mv\\`bad`;',
+        {
+          dialect: 'clickhouse',
+          allowedDatabase: 'analytics',
+        },
+      );
+      expect(escapedBacktickIdent.status).toBe('error');
+      expect(escapedBacktickIdent.diagnostics[0]?.message).toMatch(/`mv`bad`/);
+    });
+
+    it('rejects trailing tokens on dictionary, materialized view, and optimize commands with exact coordinates', () => {
+      const cases: Array<[string, string, string]> = [
+        [
+          'SYSTEM RELOAD DICTIONARY analytics.dict_codes FORMAT TabSeparated;',
+          'FORMAT',
+          'Unexpected trailing tokens in `SYSTEM RELOAD DICTIONARY` statement.',
+        ],
+        [
+          'REFRESH MATERIALIZED VIEW analytics.mv_orders SETTINGS max_threads = 1;',
+          'SETTINGS',
+          'Unexpected trailing tokens in `REFRESH MATERIALIZED VIEW` statement.',
+        ],
+        [
+          'OPTIMIZE TABLE analytics.orders FINAL EXTRA;',
+          'EXTRA',
+          'Unexpected trailing tokens in `OPTIMIZE TABLE` statement.',
+        ],
+      ];
+
+      for (const [sql, trailingToken, expectedMessage] of cases) {
+        const result = validatePostJobSql(sql, {
+          dialect: 'clickhouse',
+          allowedDatabase: 'analytics',
+        });
+        expect(result.status, `expected error for: ${sql}`).toBe('error');
+        expect(result.diagnostics).toHaveLength(1);
+        const diag = result.diagnostics[0]!;
+        expect(diag.severity).toBe('error');
+        expect(diag.source).toBe('safety');
+        expect(diag.message).toBe(expectedMessage);
+        expect(diag.line).toBe(1);
+        expect(diag.offset).toBe(sql.indexOf(trailingToken));
+        expect(diag.column).toBe(sql.indexOf(trailingToken) + 1);
+      }
+    });
   });
 
   describe('beautifyPostJobSql', () => {
@@ -250,6 +333,16 @@ describe('postJobSql', () => {
       expect(result.error?.column).toBe(8);
       expect(result.error?.offset).toBe(malformed.indexOf("'unclosed"));
       expect(result.error?.message).not.toContain('\n');
+    });
+
+    it('preserves raw quote slices without backslash escaping and trims trailing spaces on line comments', () => {
+      const input = "-- note with trailing spaces   \nselect 'foo\\', 'it''s', $tag$select 1$tag$;";
+      const result = beautifyPostJobSql(input);
+      expect(result.error).toBeNull();
+      expect(result.changed).toBe(true);
+      expect(result.formatted).toBe(
+        "-- note with trailing spaces\nSELECT\n  'foo\\',\n  'it''s',\n  $tag$select 1$tag$;",
+      );
     });
   });
 });

@@ -1126,4 +1126,83 @@ describe('AppShell sticky header offset', () => {
     expect(screen.queryByRole('dialog', { name: /command palette/i })).not.toBeInTheDocument();
     expect(sidebarSearchButton).toHaveFocus();
   });
+
+  describe('search shortcut hint platform detection', () => {
+    function stubNavigatorPlatform({
+      userAgent,
+      userAgentData,
+    }: {
+      userAgent: string;
+      userAgentData?: { platform?: string };
+    }) {
+      vi.stubGlobal('navigator', {
+        ...window.navigator,
+        userAgent,
+        userAgentData,
+      });
+    }
+
+    async function renderAndAssertShortcutHint(expectedHint: '⌘K' | 'Ctrl+K') {
+      renderAppAs('casey.admin', 'connections');
+      await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+      const sidebarSearchButton = screen.getByRole('button', { name: /^search\.\.\.$/i });
+      const headerSearchButton = screen.getByRole('button', { name: /^search console$/i });
+
+      expect(sidebarSearchButton.querySelector('kbd')).toHaveTextContent(expectedHint);
+      expect(headerSearchButton.querySelector('kbd')).toHaveTextContent(expectedHint);
+    }
+
+    it('renders ⌘K when navigator.userAgentData.platform is macOS', async () => {
+      stubNavigatorPlatform({
+        userAgent: 'Mozilla/5.0 (X11; Linux x86_64)',
+        userAgentData: { platform: 'macOS' },
+      });
+
+      await renderAndAssertShortcutHint('⌘K');
+    });
+
+    it('renders Ctrl+K when navigator.userAgentData.platform is Windows', async () => {
+      stubNavigatorPlatform({
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)',
+        userAgentData: { platform: 'Windows' },
+      });
+
+      await renderAndAssertShortcutHint('Ctrl+K');
+    });
+
+    it('falls back to navigator.userAgent for Apple platforms when userAgentData is absent', async () => {
+      stubNavigatorPlatform({
+        userAgent: 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15',
+      });
+
+      await renderAndAssertShortcutHint('⌘K');
+    });
+
+    it('falls back to navigator.userAgent for non-Apple platforms when userAgentData is absent', async () => {
+      stubNavigatorPlatform({
+        userAgent: 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) Gecko/20100101 Firefox/135.0',
+      });
+
+      await renderAndAssertShortcutHint('Ctrl+K');
+    });
+
+    it('falls back to navigator.userAgent when userAgentData.platform is empty', async () => {
+      stubNavigatorPlatform({
+        userAgent: 'Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X)',
+        userAgentData: { platform: '' },
+      });
+
+      await renderAndAssertShortcutHint('⌘K');
+    });
+
+    it('renders Ctrl+K when userAgentData.platform is empty and userAgent is non-Apple', async () => {
+      stubNavigatorPlatform({
+        userAgent: 'Mozilla/5.0 (X11; Linux x86_64)',
+        userAgentData: { platform: '' },
+      });
+
+      await renderAndAssertShortcutHint('Ctrl+K');
+    });
+  });
 });

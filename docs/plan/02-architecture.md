@@ -19,7 +19,7 @@
                                                                             commit once per run (coordinator)
 ```
 
-- **Workers** are the only components that touch source bytes, decrypted pages and unmasked values.
+- **Workers** are the only components that touch source bytes, decoded pages and unmasked values.
   The server never sees row data, except for sampled values during classification. Those samples are
   produced by a worker job and stored masked unless an approver opens them.
 - **Embedding:** a host system can (a) link `unbak-core` and the connector crates, (b) drive the
@@ -37,7 +37,7 @@ crates/
   unbak-deid/          tokenize (HMAC-SHA256, 8-round mixed-radix Feistel FPE), fakers, date shift, generalize
   unbak-keys/          envelope encryption (AES-256-GCM + ML-KEM-768/ML-DSA-65 PQC): file KEK provider, DEK wrap/unwrap, safe zeroizing SecretBytes (#![forbid(unsafe_code)])
   unbak-classify/      name/type rules, value profilers (regex, Luhn, NPI, SSN, MRN, DOB…), scoring
-  source-mssql-bak/    container (MSSQLBAK/MTF), XPRESS/ZSTD, encryption, pages, records, catalog, LOB, PAGE, columnstore
+  source-mssql-bak/    container (MSSQLBAK/MTF), XPRESS/ZSTD, pages, records, catalog, LOB, PAGE, columnstore
   source-postgres/     PostgreSQL streaming PGCOPY binary codec (`PgCopyStreamDecoder`), projection/predicate pushdown, key-range partitioning
   sink-clickhouse/     Native format encoder, HTTP/TCP insert, stage + swap, dedup tokens, shard-aware writers
   sink-iceberg/        custom pure-Rust Iceberg v2 metadata & ZSTD Parquet writer (local PathBuf warehouse_root), LakeCatalog trait with InMemorySqlCatalog + canonical Postgres SQL queries, coordinator commit
@@ -124,7 +124,7 @@ chains, row-overflow) are resolved by a bounded cross-partition LOB fetch, not b
 
 ## 2.5 Pipeline runtime (inside one worker)
 
-`range read → decompress → decrypt → page route → record decode → column build (Arrow) → select/filter → de-id → encode (Native / Parquet) → insert / write file`
+`range read → decompress → page route → record decode → column build (Arrow) → select/filter → de-id → encode (Native / Parquet) → insert / write file`
 
 - One `ByteBudget` token allocator per worker covers read-ahead, decompressed blocks, column
   builders and in-flight writes. Queues are bounded, so a slow sink throttles the readers.

@@ -456,6 +456,52 @@ function validateAndApplySshTunnelConfig(
   return sshSecretId;
 }
 
+type ObjectStorageFieldKey = 'endpointUrl' | 'accountName';
+type AzureUriInfo = ReturnType<typeof parseAzureUri>;
+
+interface ObjectStorageFormFields {
+  accountName: string;
+  endpointUrl: string;
+  region: string;
+  aliasConflicts?: { endpointUrl?: UrlAliasConflict };
+}
+
+function validateObjectStorageFields(
+  form: Pick<ObjectStorageFormFields, 'endpointUrl' | 'accountName' | 'aliasConflicts'>,
+  azureInfo: AzureUriInfo,
+  recordError: (field: ObjectStorageFieldKey, message: string) => void,
+): { endpointUrl: string; accountName: string } {
+  const endpointUrl = form.endpointUrl.trim();
+  const accountName = form.accountName.trim();
+  if (form.aliasConflicts?.endpointUrl) {
+    recordError(
+      'endpointUrl',
+      'Resolve the conflicting endpoint_url and endpoint values before saving.',
+    );
+  } else if (endpointUrl && !HTTP_SCHEME_RE.test(endpointUrl)) {
+    recordError('endpointUrl', 'Endpoint URL must start with http:// or https://.');
+  }
+  if (azureInfo.isAzure) {
+    if (azureInfo.account && accountName && accountName.toLowerCase() !== azureInfo.account) {
+      recordError(
+        'accountName',
+        `Storage Account Name (${accountName}) does not match URI authority (${azureInfo.account}).`,
+      );
+    } else if (!endpointUrl && !azureInfo.account && !accountName) {
+      recordError(
+        'accountName',
+        'Storage Account Name is required for Azure URIs unless a custom Endpoint URL or @<account> URI authority is provided.',
+      );
+    } else if (!endpointUrl && accountName && !AZURE_ACCOUNT_NAME_RE.test(accountName)) {
+      recordError(
+        'accountName',
+        'Storage Account Name must be 3 to 24 lowercase letters and numbers (a-z, 0-9).',
+      );
+    }
+  }
+  return { endpointUrl, accountName };
+}
+
 export type ConnectionFieldKey =
   | 'name'
   | 'uri'
@@ -590,37 +636,12 @@ export function validateAndBuildConnectionPayload(
       }
     }
     if (form.databaseFilter.trim()) config.database_filter = form.databaseFilter.trim();
-    const endpointUrl = form.endpointUrl.trim();
-    if (form.aliasConflicts?.endpointUrl) {
-      recordError(
-        'endpointUrl',
-        'Resolve the conflicting endpoint_url and endpoint values before saving.',
-      );
-    } else if (endpointUrl && !HTTP_SCHEME_RE.test(endpointUrl)) {
-      recordError('endpointUrl', 'Endpoint URL must start with http:// or https://.');
-    } else if (endpointUrl) {
+    const { endpointUrl, accountName } = validateObjectStorageFields(form, azureInfo, recordError);
+    if (!fieldErrors.endpointUrl && endpointUrl) {
       config.endpoint_url = endpointUrl;
     }
-    if (azureInfo.isAzure) {
-      const accountName = form.accountName.trim();
-      if (azureInfo.account && accountName && accountName.toLowerCase() !== azureInfo.account) {
-        recordError(
-          'accountName',
-          `Storage Account Name (${accountName}) does not match URI authority (${azureInfo.account}).`,
-        );
-      } else if (!endpointUrl && !azureInfo.account && !accountName) {
-        recordError(
-          'accountName',
-          'Storage Account Name is required for Azure URIs unless a custom Endpoint URL or @<account> URI authority is provided.',
-        );
-      } else if (!endpointUrl && accountName && !AZURE_ACCOUNT_NAME_RE.test(accountName)) {
-        recordError(
-          'accountName',
-          'Storage Account Name must be 3 to 24 lowercase letters and numbers (a-z, 0-9).',
-        );
-      } else if (accountName) {
-        config.account_name = accountName;
-      }
+    if (azureInfo.isAzure && !fieldErrors.accountName && accountName) {
+      config.account_name = accountName;
     }
     if (!azureInfo.isAzure && form.region.trim()) config.region = form.region.trim();
   } else if (form.kind === 'postgres') {
@@ -862,8 +883,6 @@ export function validateAndBuildSinkPayload(
     const azureInfo = parseAzureUri(url);
     const namespace = form.namespace.trim();
     const catalogUri = form.catalogUri.trim();
-    const endpointUrl = form.endpointUrl.trim();
-    const accountName = form.accountName.trim();
     const region = form.region.trim();
     if (!url) {
       recordError('objectStoreUrl', 'Object Store URL is required for Apache Iceberg sinks.');
@@ -886,32 +905,7 @@ export function validateAndBuildSinkPayload(
     } else if (catalogUri && !HTTP_SCHEME_RE.test(catalogUri)) {
       recordError('catalogUri', 'Catalog URI must start with http:// or https://.');
     }
-    if (form.aliasConflicts?.endpointUrl) {
-      recordError(
-        'endpointUrl',
-        'Resolve the conflicting endpoint_url and endpoint values before saving.',
-      );
-    } else if (endpointUrl && !HTTP_SCHEME_RE.test(endpointUrl)) {
-      recordError('endpointUrl', 'Endpoint URL must start with http:// or https://.');
-    }
-    if (azureInfo.isAzure) {
-      if (azureInfo.account && accountName && accountName.toLowerCase() !== azureInfo.account) {
-        recordError(
-          'accountName',
-          `Storage Account Name (${accountName}) does not match URI authority (${azureInfo.account}).`,
-        );
-      } else if (!endpointUrl && !azureInfo.account && !accountName) {
-        recordError(
-          'accountName',
-          'Storage Account Name is required for Azure URIs unless a custom Endpoint URL or @<account> URI authority is provided.',
-        );
-      } else if (!endpointUrl && accountName && !AZURE_ACCOUNT_NAME_RE.test(accountName)) {
-        recordError(
-          'accountName',
-          'Storage Account Name must be 3 to 24 lowercase letters and numbers (a-z, 0-9).',
-        );
-      }
-    }
+    const { endpointUrl, accountName } = validateObjectStorageFields(form, azureInfo, recordError);
     if (
       !fieldErrors.objectStoreUrl &&
       !fieldErrors.namespace &&
@@ -1915,6 +1909,185 @@ function UrlAliasConflictNotice({
   );
 }
 
+function useConnectorKindChange<
+  TForm extends SshTunnelFormFields & {
+    name: string;
+    kind: string;
+    secretId: string;
+    advancedJson: string;
+  },
+>(opts: {
+  targetKind: 'connection' | 'sink';
+  value: TForm;
+  onChange: (next: TForm) => void;
+  isTargetLocked: boolean;
+  keys: readonly SecretRef[];
+  createEmptyForm: (kind: string) => TForm;
+  kindOptions: readonly { readonly value: string; readonly label: string }[];
+}) {
+  const [clearedSecretNotice, setClearedSecretNotice] = useState<string | null>(null);
+  const { targetKind, value, onChange, isTargetLocked, keys, createEmptyForm, kindOptions } = opts;
+
+  const handleKindChange = (nextKind: string) => {
+    if (isTargetLocked || nextKind === value.kind) return;
+    const nextForm = createEmptyForm(nextKind);
+    nextForm.name = value.name;
+    const selectedKey =
+      value.secretId.trim() !== '' ? keys.find((k) => k.id === value.secretId) : undefined;
+    const allowed = allowedConnectorSecretPurposes(targetKind, nextKind);
+    if (selectedKey && !allowed.includes(selectedKey.purpose)) {
+      nextForm.secretId = '';
+      const nextKindLabel = kindOptions.find((k) => k.value === nextKind)?.label ?? nextKind;
+      setClearedSecretNotice(
+        `Previous ${selectedKey.purpose} secret (${selectedKey.name}) was cleared because ${nextKindLabel} does not accept ${selectedKey.purpose}.`,
+      );
+    } else {
+      nextForm.secretId = value.secretId;
+      setClearedSecretNotice(null);
+    }
+    onChange(nextForm);
+  };
+
+  const handleTailPatch = (
+    patch: Partial<SshTunnelFormFields & { advancedJson: string; secretId: string }>,
+  ) => {
+    if ('secretId' in patch && patch.secretId) setClearedSecretNotice(null);
+    onChange({ ...value, ...patch });
+  };
+
+  return {
+    handleKindChange,
+    handleTailPatch,
+    clearedSecretNotice: value.secretId === '' ? clearedSecretNotice : null,
+  };
+}
+
+function AzureAccountDetectionStatus({ account }: { account: string | null }) {
+  return (
+    <div role="status" aria-live="polite" aria-atomic="true">
+      {account && (
+        <p className="mt-1.5 text-xs text-emerald-700">
+          Detected Azure storage account: <code className="font-mono font-semibold">{account}</code>{' '}
+          (from URI authority).
+        </p>
+      )}
+    </div>
+  );
+}
+
+function AzureStorageAccountField(props: {
+  idPrefix: string;
+  azureAccount: string | null;
+  value: ObjectStorageFormFields;
+  onChange: (accountName: string) => void;
+  error?: string;
+  locked: boolean;
+}) {
+  return (
+    <FormField
+      id={`${props.idPrefix}-account-name`}
+      label="Storage Account Name"
+      error={props.error}
+      hint="Optional when embedded in abfss:// URI; required for az:// without a custom endpoint."
+    >
+      {(controlProps) => (
+        <LockedFieldControl locked={props.locked}>
+          <TextInput
+            {...controlProps}
+            type="text"
+            required={!props.value.endpointUrl.trim() && !props.azureAccount}
+            disabled={props.locked}
+            value={props.value.accountName}
+            onChange={(e) => props.onChange(e.target.value)}
+            placeholder={props.azureAccount ?? 'prodstorage01'}
+            className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+              props.locked ? LOCKED_INPUT_CLASS : ''
+            }`}
+          />
+        </LockedFieldControl>
+      )}
+    </FormField>
+  );
+}
+
+function ObjectStorageEndpointField(props: {
+  idPrefix: string;
+  value: ObjectStorageFormFields;
+  azureUri: AzureUriInfo;
+  onChange: (endpointUrl: string) => void;
+  error?: string;
+  inputRef: RefObject<HTMLInputElement | null>;
+  locked: boolean;
+  className?: string;
+}) {
+  const placeholder = props.azureUri.isAzure
+    ? `https://${
+        props.azureUri.account || props.value.accountName.trim() || 'prodstorage01'
+      }.blob.core.windows.net`
+    : 'https://s3.synthetic.example';
+  return (
+    <div className={props.className}>
+      {props.value.aliasConflicts?.endpointUrl && (
+        <UrlAliasConflictNotice
+          conflict={props.value.aliasConflicts.endpointUrl}
+          returnFocusRef={props.inputRef}
+          disabled={props.locked}
+          onSelectValue={props.onChange}
+        />
+      )}
+      <FormField
+        id={`${props.idPrefix}-endpoint-url`}
+        label="Endpoint URL (optional)"
+        error={props.error}
+      >
+        {(controlProps) => (
+          <LockedFieldControl locked={props.locked}>
+            <TextInput
+              {...controlProps}
+              ref={props.inputRef}
+              type="text"
+              disabled={props.locked}
+              value={props.value.endpointUrl}
+              onChange={(e) => props.onChange(e.target.value)}
+              placeholder={placeholder}
+              className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+                props.locked ? LOCKED_INPUT_CLASS : ''
+              }`}
+            />
+          </LockedFieldControl>
+        )}
+      </FormField>
+    </div>
+  );
+}
+
+function ObjectStorageRegionField(props: {
+  idPrefix: string;
+  value: string;
+  onChange: (region: string) => void;
+  locked: boolean;
+}) {
+  return (
+    <FormField id={`${props.idPrefix}-region`} label="Region (optional)">
+      {(controlProps) => (
+        <LockedFieldControl locked={props.locked}>
+          <TextInput
+            {...controlProps}
+            type="text"
+            disabled={props.locked}
+            value={props.value}
+            onChange={(e) => props.onChange(e.target.value)}
+            placeholder="us-east-1"
+            className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
+              props.locked ? LOCKED_INPUT_CLASS : ''
+            }`}
+          />
+        </LockedFieldControl>
+      )}
+    </FormField>
+  );
+}
+
 export function ConnectionStructuredFields({
   mode = 'add',
   baselineSecrets,
@@ -1940,7 +2113,6 @@ export function ConnectionStructuredFields({
   onCreateTlsSecret?: () => void;
 }) {
   const endpointUrlInputRef = useRef<HTMLInputElement>(null);
-  const [clearedSecretNotice, setClearedSecretNotice] = useState<string | null>(null);
   const { isTargetLocked, isBastionLocked } = computeConnectorSecretLocks({
     mode,
     canManageKeys: tailKeyProps.canManageKeys,
@@ -1950,27 +2122,15 @@ export function ConnectionStructuredFields({
     tlsClientSecretId: value.tlsClientSecretId,
   });
 
-  const handleKindChange = (nextKind: string) => {
-    if (isTargetLocked || nextKind === value.kind) return;
-    const nextForm = emptyConnectionForm(nextKind);
-    nextForm.name = value.name;
-    const selectedKey =
-      value.secretId.trim() !== ''
-        ? tailKeyProps.keys.find((k) => k.id === value.secretId)
-        : undefined;
-    const allowed = allowedConnectorSecretPurposes('connection', nextKind);
-    if (selectedKey && !allowed.includes(selectedKey.purpose)) {
-      nextForm.secretId = '';
-      const nextKindLabel = SOURCE_KINDS.find((k) => k.value === nextKind)?.label ?? nextKind;
-      setClearedSecretNotice(
-        `Previous ${selectedKey.purpose} secret (${selectedKey.name}) was cleared because ${nextKindLabel} does not accept ${selectedKey.purpose}.`,
-      );
-    } else {
-      nextForm.secretId = value.secretId;
-      setClearedSecretNotice(null);
-    }
-    onChange(nextForm);
-  };
+  const { handleKindChange, handleTailPatch, clearedSecretNotice } = useConnectorKindChange({
+    targetKind: 'connection',
+    value,
+    onChange,
+    isTargetLocked,
+    keys: tailKeyProps.keys,
+    createEmptyForm: emptyConnectionForm,
+    kindOptions: SOURCE_KINDS,
+  });
 
   return (
     <div className="space-y-3">
@@ -2015,9 +2175,6 @@ export function ConnectionStructuredFields({
       {value.kind === 'mssql-bak' ? (
         (() => {
           const azureUri = parseAzureUri(value.uri);
-          const azureEndpointPlaceholder = `https://${
-            azureUri.account || value.accountName.trim() || 'prodstorage01'
-          }.blob.core.windows.net`;
           return (
             <div data-guide-section="network" className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="sm:col-span-2">
@@ -2059,40 +2216,17 @@ export function ConnectionStructuredFields({
                     </LockedFieldControl>
                   )}
                 </FormField>
-                <div role="status" aria-live="polite" aria-atomic="true">
-                  {azureUri.account && (
-                    <p className="mt-1.5 text-xs text-emerald-700">
-                      Detected Azure storage account:{' '}
-                      <code className="font-mono font-semibold">{azureUri.account}</code> (from URI
-                      authority).
-                    </p>
-                  )}
-                </div>
+                <AzureAccountDetectionStatus account={azureUri.account} />
               </div>
               {azureUri.isAzure && (
-                <FormField
-                  id={`${idPrefix}-account-name`}
-                  label="Storage Account Name"
+                <AzureStorageAccountField
+                  idPrefix={idPrefix}
+                  azureAccount={azureUri.account}
+                  value={value}
+                  onChange={(accountName) => onChange({ ...value, accountName })}
                   error={fieldErrors.accountName}
-                  hint="Optional when embedded in abfss:// URI; required for az:// without a custom endpoint."
-                >
-                  {(controlProps) => (
-                    <LockedFieldControl locked={isTargetLocked}>
-                      <TextInput
-                        {...controlProps}
-                        type="text"
-                        required={!value.endpointUrl.trim() && !azureUri.account}
-                        disabled={isTargetLocked}
-                        value={value.accountName}
-                        onChange={(e) => onChange({ ...value, accountName: e.target.value })}
-                        placeholder={azureUri.account ?? 'prodstorage01'}
-                        className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
-                          isTargetLocked ? LOCKED_INPUT_CLASS : ''
-                        }`}
-                      />
-                    </LockedFieldControl>
-                  )}
-                </FormField>
+                  locked={isTargetLocked}
+                />
               )}
               {!azureUri.isAzure && (
                 <FormField
@@ -2112,54 +2246,21 @@ export function ConnectionStructuredFields({
                   )}
                 </FormField>
               )}
-              <div>
-                {value.aliasConflicts?.endpointUrl && (
-                  <UrlAliasConflictNotice
-                    conflict={value.aliasConflicts.endpointUrl}
-                    returnFocusRef={endpointUrlInputRef}
-                    disabled={isTargetLocked}
-                    onSelectValue={(endpointUrl) =>
-                      onChange({
-                        ...value,
-                        endpointUrl,
-                        aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
-                      })
-                    }
-                  />
-                )}
-                <FormField
-                  id={`${idPrefix}-endpoint-url`}
-                  label="Endpoint URL (optional)"
-                  error={fieldErrors.endpointUrl}
-                >
-                  {(controlProps) => (
-                    <LockedFieldControl locked={isTargetLocked}>
-                      <TextInput
-                        {...controlProps}
-                        ref={endpointUrlInputRef}
-                        type="text"
-                        disabled={isTargetLocked}
-                        value={value.endpointUrl}
-                        onChange={(e) =>
-                          onChange({
-                            ...value,
-                            endpointUrl: e.target.value,
-                            aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
-                          })
-                        }
-                        placeholder={
-                          azureUri.isAzure
-                            ? azureEndpointPlaceholder
-                            : 'https://s3.synthetic.example'
-                        }
-                        className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
-                          isTargetLocked ? LOCKED_INPUT_CLASS : ''
-                        }`}
-                      />
-                    </LockedFieldControl>
-                  )}
-                </FormField>
-              </div>
+              <ObjectStorageEndpointField
+                idPrefix={idPrefix}
+                value={value}
+                azureUri={azureUri}
+                onChange={(endpointUrl) =>
+                  onChange({
+                    ...value,
+                    endpointUrl,
+                    aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
+                  })
+                }
+                error={fieldErrors.endpointUrl}
+                inputRef={endpointUrlInputRef}
+                locked={isTargetLocked}
+              />
               {azureUri.isAzure ? (
                 <FormField
                   id={`${idPrefix}-database-filter`}
@@ -2178,23 +2279,12 @@ export function ConnectionStructuredFields({
                   )}
                 </FormField>
               ) : (
-                <FormField id={`${idPrefix}-region`} label="Region (optional)">
-                  {(controlProps) => (
-                    <LockedFieldControl locked={isTargetLocked}>
-                      <TextInput
-                        {...controlProps}
-                        type="text"
-                        disabled={isTargetLocked}
-                        value={value.region}
-                        onChange={(e) => onChange({ ...value, region: e.target.value })}
-                        placeholder="us-east-1"
-                        className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
-                          isTargetLocked ? LOCKED_INPUT_CLASS : ''
-                        }`}
-                      />
-                    </LockedFieldControl>
-                  )}
-                </FormField>
+                <ObjectStorageRegionField
+                  idPrefix={idPrefix}
+                  value={value.region}
+                  onChange={(region) => onChange({ ...value, region })}
+                  locked={isTargetLocked}
+                />
               )}
             </div>
           );
@@ -2334,14 +2424,9 @@ export function ConnectionStructuredFields({
         isBastionLocked={isBastionLocked}
         advancedJsonPlaceholder='{"connect_timeout_secs": 15}'
         value={value}
-        onPatch={(patch) => {
-          if ('secretId' in patch && patch.secretId) {
-            setClearedSecretNotice(null);
-          }
-          onChange({ ...value, ...patch });
-        }}
+        onPatch={handleTailPatch}
         fieldErrors={fieldErrors}
-        clearedSecretNotice={value.secretId === '' ? clearedSecretNotice : null}
+        clearedSecretNotice={clearedSecretNotice}
       />
     </div>
   );
@@ -2372,7 +2457,6 @@ export function SinkStructuredFields({
   const clickhouseEndpointInputRef = useRef<HTMLInputElement>(null);
   const icebergCatalogUriInputRef = useRef<HTMLInputElement>(null);
   const icebergEndpointUrlInputRef = useRef<HTMLInputElement>(null);
-  const [clearedSecretNotice, setClearedSecretNotice] = useState<string | null>(null);
   const { isTargetLocked, isBastionLocked } = computeConnectorSecretLocks({
     mode,
     canManageKeys: tailKeyProps.canManageKeys,
@@ -2381,27 +2465,15 @@ export function SinkStructuredFields({
     sshTunnelSecretId: value.sshTunnelSecretId,
   });
 
-  const handleKindChange = (nextKind: string) => {
-    if (isTargetLocked || nextKind === value.kind) return;
-    const nextForm = emptySinkForm(nextKind);
-    nextForm.name = value.name;
-    const selectedKey =
-      value.secretId.trim() !== ''
-        ? tailKeyProps.keys.find((k) => k.id === value.secretId)
-        : undefined;
-    const allowed = allowedConnectorSecretPurposes('sink', nextKind);
-    if (selectedKey && !allowed.includes(selectedKey.purpose)) {
-      nextForm.secretId = '';
-      const nextKindLabel = SINK_KINDS.find((k) => k.value === nextKind)?.label ?? nextKind;
-      setClearedSecretNotice(
-        `Previous ${selectedKey.purpose} secret (${selectedKey.name}) was cleared because ${nextKindLabel} does not accept ${selectedKey.purpose}.`,
-      );
-    } else {
-      nextForm.secretId = value.secretId;
-      setClearedSecretNotice(null);
-    }
-    onChange(nextForm);
-  };
+  const { handleKindChange, handleTailPatch, clearedSecretNotice } = useConnectorKindChange({
+    targetKind: 'sink',
+    value,
+    onChange,
+    isTargetLocked,
+    keys: tailKeyProps.keys,
+    createEmptyForm: emptySinkForm,
+    kindOptions: SINK_KINDS,
+  });
 
   return (
     <div className="space-y-3">
@@ -2508,9 +2580,6 @@ export function SinkStructuredFields({
         (() => {
           const azureUri = parseAzureUri(value.objectStoreUrl);
           const isS3 = S3_SCHEME_RE.test(value.objectStoreUrl.trim());
-          const azureEndpointPlaceholder = `https://${
-            azureUri.account || value.accountName.trim() || 'prodstorage01'
-          }.blob.core.windows.net`;
           return (
             <div data-guide-section="network" className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <div className="sm:col-span-2">
@@ -2547,15 +2616,7 @@ export function SinkStructuredFields({
                     </LockedFieldControl>
                   )}
                 </FormField>
-                <div role="status" aria-live="polite" aria-atomic="true">
-                  {azureUri.account && (
-                    <p className="mt-1.5 text-xs text-emerald-700">
-                      Detected Azure storage account:{' '}
-                      <code className="font-mono font-semibold">{azureUri.account}</code> (from URI
-                      authority).
-                    </p>
-                  )}
-                </div>
+                <AzureAccountDetectionStatus account={azureUri.account} />
               </div>
               <FormField
                 id={`${idPrefix}-namespace`}
@@ -2619,96 +2680,38 @@ export function SinkStructuredFields({
                 </FormField>
               </div>
               {azureUri.isAzure && (
-                <FormField
-                  id={`${idPrefix}-account-name`}
-                  label="Storage Account Name"
+                <AzureStorageAccountField
+                  idPrefix={idPrefix}
+                  azureAccount={azureUri.account}
+                  value={value}
+                  onChange={(accountName) => onChange({ ...value, accountName })}
                   error={fieldErrors.accountName}
-                  hint="Optional when embedded in abfss:// URI; required for az:// without a custom endpoint."
-                >
-                  {(controlProps) => (
-                    <LockedFieldControl locked={isTargetLocked}>
-                      <TextInput
-                        {...controlProps}
-                        type="text"
-                        required={!value.endpointUrl.trim() && !azureUri.account}
-                        disabled={isTargetLocked}
-                        value={value.accountName}
-                        onChange={(e) => onChange({ ...value, accountName: e.target.value })}
-                        placeholder={azureUri.account ?? 'prodstorage01'}
-                        className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
-                          isTargetLocked ? LOCKED_INPUT_CLASS : ''
-                        }`}
-                      />
-                    </LockedFieldControl>
-                  )}
-                </FormField>
+                  locked={isTargetLocked}
+                />
               )}
-              <div className={azureUri.isAzure || isS3 ? undefined : 'sm:col-span-2'}>
-                {value.aliasConflicts?.endpointUrl && (
-                  <UrlAliasConflictNotice
-                    conflict={value.aliasConflicts.endpointUrl}
-                    returnFocusRef={icebergEndpointUrlInputRef}
-                    disabled={isTargetLocked}
-                    onSelectValue={(endpointUrl) =>
-                      onChange({
-                        ...value,
-                        endpointUrl,
-                        aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
-                      })
-                    }
-                  />
-                )}
-                <FormField
-                  id={`${idPrefix}-endpoint-url`}
-                  label="Endpoint URL (optional)"
-                  error={fieldErrors.endpointUrl}
-                >
-                  {(controlProps) => (
-                    <LockedFieldControl locked={isTargetLocked}>
-                      <TextInput
-                        {...controlProps}
-                        ref={icebergEndpointUrlInputRef}
-                        type="text"
-                        disabled={isTargetLocked}
-                        value={value.endpointUrl}
-                        onChange={(e) =>
-                          onChange({
-                            ...value,
-                            endpointUrl: e.target.value,
-                            aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
-                          })
-                        }
-                        placeholder={
-                          azureUri.isAzure
-                            ? azureEndpointPlaceholder
-                            : 'https://s3.synthetic.example'
-                        }
-                        className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
-                          isTargetLocked ? LOCKED_INPUT_CLASS : ''
-                        }`}
-                      />
-                    </LockedFieldControl>
-                  )}
-                </FormField>
-              </div>
+              <ObjectStorageEndpointField
+                idPrefix={idPrefix}
+                value={value}
+                azureUri={azureUri}
+                onChange={(endpointUrl) =>
+                  onChange({
+                    ...value,
+                    endpointUrl,
+                    aliasConflicts: clearAliasConflict(value.aliasConflicts, 'endpointUrl'),
+                  })
+                }
+                error={fieldErrors.endpointUrl}
+                inputRef={icebergEndpointUrlInputRef}
+                locked={isTargetLocked}
+                className={azureUri.isAzure || isS3 ? undefined : 'sm:col-span-2'}
+              />
               {isS3 && (
-                <FormField id={`${idPrefix}-region`} label="Region (optional)">
-                  {(controlProps) => (
-                    <LockedFieldControl locked={isTargetLocked}>
-                      <TextInput
-                        {...controlProps}
-                        type="text"
-                        disabled={isTargetLocked}
-                        value={value.region}
-                        onChange={(e) => onChange({ ...value, region: e.target.value })}
-                        placeholder="us-east-1"
-                        className={`w-full rounded-md px-2.5 py-1.5 text-sm font-mono ${
-                          isTargetLocked ? LOCKED_INPUT_CLASS : ''
-                        }`}
-                      />
-                    </LockedFieldControl>
-                  )}
-                </FormField>
+                <ObjectStorageRegionField
+                  idPrefix={idPrefix}
+                  value={value.region}
+                  onChange={(region) => onChange({ ...value, region })}
+                  locked={isTargetLocked}
+                />
               )}
             </div>
           );
@@ -2723,14 +2726,9 @@ export function SinkStructuredFields({
         isBastionLocked={isBastionLocked}
         advancedJsonPlaceholder='{"retries": 3}'
         value={value}
-        onPatch={(patch) => {
-          if ('secretId' in patch && patch.secretId) {
-            setClearedSecretNotice(null);
-          }
-          onChange({ ...value, ...patch });
-        }}
+        onPatch={handleTailPatch}
         fieldErrors={fieldErrors}
-        clearedSecretNotice={value.secretId === '' ? clearedSecretNotice : null}
+        clearedSecretNotice={clearedSecretNotice}
       />
     </div>
   );
