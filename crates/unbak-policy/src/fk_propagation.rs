@@ -2,8 +2,9 @@
 //!
 //! Deterministic, key-preserving rules ([`ColumnRule::Tokenize`] and self-keyed consistent
 //! [`ColumnRule::CharacterScramble`]) configured on a referenced parent column are propagated
-//! transitively to referencing child foreign-key columns across all active
-//! [`TableMode::DeIdentify`] tables, regardless of whether percentage subsetting is configured.
+//! transitively to referencing child foreign-key columns across all active row-emitting tables
+//! ([`TableMode::DeIdentify`] and [`TableMode::Incremental`]), regardless of whether percentage
+//! subsetting is configured.
 //!
 //! [`propagate_fk_diagnostics`] is the single shared propagation engine used by both
 //! [`crate::PolicyCompiler`] (via `propagate_fk_rules`, which fails fast on the first conflict)
@@ -195,7 +196,8 @@ pub struct FkPropagationColumn {
 pub struct FkPropagationTable {
     /// Qualified table identifier.
     pub table: TableId,
-    /// Table processing mode; only [`TableMode::DeIdentify`] tables participate in propagation.
+    /// Table processing mode; only row-emitting tables ([`TableMode::DeIdentify`] and
+    /// [`TableMode::Incremental`]) participate in propagation.
     pub mode: TableMode,
     /// Explicitly allow-listed columns on this table (deny-by-default).
     pub columns: Vec<FkPropagationColumn>,
@@ -219,7 +221,8 @@ pub struct FkPropagationEdge {
 /// Input-neutral policy graph supplied to [`propagate_fk_diagnostics`].
 #[derive(Debug, Clone, Default)]
 pub struct FkPropagationInput {
-    /// All tables configured in the policy (filtered to [`TableMode::DeIdentify`] internally).
+    /// All tables configured in the policy (filtered to row-emitting tables via
+    /// [`TableMode::emits_source_rows`] internally).
     pub tables: Vec<FkPropagationTable>,
     /// Candidate physical and virtual foreign-key edges (filtered to active tables and minus
     /// `cycle_break_edges` internally).
@@ -316,17 +319,8 @@ pub(crate) struct FkPropagationResult {
 /// Returns `true` when `rule` is a deterministic, key-preserving generator eligible for
 /// automatic propagation from a referenced parent column to referencing child foreign keys.
 #[must_use]
-pub const fn is_propagatable_pk_rule(rule: &ColumnRule) -> bool {
-    matches!(
-        rule,
-        ColumnRule::Tokenize { .. }
-            | ColumnRule::CharacterScramble {
-                consistent: true,
-                key_ref: Some(_),
-                consistent_with: None,
-                ..
-            }
-    )
+pub fn is_propagatable_pk_rule(rule: &ColumnRule) -> bool {
+    PropagatableGenerator::from_column_rule(rule).is_some()
 }
 
 #[derive(Debug, Clone)]
@@ -338,16 +332,16 @@ struct PropagatedOrigin {
 
 /// Run the shared fixed-point foreign-key propagation engine without short-circuiting.
 ///
-/// Filters `input.tables` to active [`TableMode::DeIdentify`] tables, filters `input.edges` to
-/// edges between active tables minus `input.cycle_break_edges`, seeds propagatable generators, and
-/// iterates to a fixed point bounded by `edges.len().saturating_add(2)` while recording every
-/// `Inherited`, `Overridden`, and `Conflict` outcome.
+/// Filters `input.tables` to active row-emitting tables ([`TableMode::emits_source_rows`]),
+/// filters `input.edges` to edges between active tables minus `input.cycle_break_edges`, seeds
+/// propagatable generators, and iterates to a fixed point bounded by `edges.len().saturating_add(2)`
+/// while recording every `Inherited`, `Overridden`, and `Conflict` outcome.
 #[must_use]
 pub fn propagate_fk_diagnostics(input: &FkPropagationInput) -> FkPropagationDiagnostics {
     let mut active_tables: BTreeMap<TableId, BTreeMap<String, &FkPropagationColumn>> =
         BTreeMap::new();
     for table in &input.tables {
-        if table.mode != TableMode::DeIdentify {
+        if !table.mode.emits_source_rows() {
             continue;
         }
         let cols = table.columns.iter().map(|c| (c.name.clone(), c)).collect();
@@ -515,7 +509,8 @@ fn apply_diagnostic_edge(
     true
 }
 
-/// Propagate deterministic primary-key generators across all active `DeIdentify` tables.
+/// Propagate deterministic primary-key generators across all active row-emitting tables
+/// ([`TableMode::DeIdentify`] and [`TableMode::Incremental`]).
 ///
 /// # Errors
 /// Returns [`PolicyError::DiamondForeignKeyConflict`] if multiple FK paths supply conflicting
@@ -1013,5 +1008,86 @@ mod tests {
         let outcome = &diag.outcomes[&(child, "parent_id".to_owned())];
         assert_eq!(outcome.status, FkPropagationStatus::Inherited);
         assert_eq!(outcome.generator, draft_tok);
+    }
+
+    #[test]
+    fn incremental_tables_participate_in_diagnostics_and_non_emitting_modes_remain_excluded() {
+        let parent = TableId::new("dbo", "patients");
+        let child = TableId::new("dbo", "encounters");
+        let preserved = TableId::new("dbo", "audit_archive");
+        let generator = PropagatableGenerator::tokenize(Some("patient_key"), true);
+
+        let input = FkPropagationInput {
+            tables: vec![
+                table(
+                    &parent,
+                    TableMode::Incremental,
+                    vec![col(
+                        "patient_id",
+                        FkColumnRuleState::Propagatable(generator.clone()),
+                        false,
+                    )],
+                ),
+                table(
+                    &child,
+                    TableMode::Incremental,
+                    vec![col("patient_id", FkColumnRuleState::Keep, false)],
+                ),
+                table(
+                    &preserved,
+                    TableMode::PreserveDestination,
+                    vec![col("patient_id", FkColumnRuleState::Keep, false)],
+                ),
+            ],
+            edges: vec![
+                edge(
+                    &child,
+                    &parent,
+                    "fk_encounters_patients",
+                    false,
+                    &[("patient_id", "patient_id")],
+                ),
+                edge(
+                    &preserved,
+                    &parent,
+                    "fk_archive_patients",
+                    false,
+                    &[("patient_id", "patient_id")],
+                ),
+            ],
+            cycle_break_edges: BTreeSet::new(),
+        };
+
+        let diag = propagate_fk_diagnostics(&input);
+        let outcome = &diag.outcomes[&(child, "patient_id".to_owned())];
+        assert_eq!(outcome.status, FkPropagationStatus::Inherited);
+        assert_eq!(outcome.source_table, parent);
+        assert_eq!(outcome.generator, generator);
+        assert!(
+            !diag
+                .outcomes
+                .contains_key(&(preserved, "patient_id".to_owned()))
+        );
+    }
+
+    #[test]
+    fn is_propagatable_pk_rule_matches_from_column_rule_on_whitespace() {
+        let blank_key = ColumnRule::CharacterScramble {
+            preserve_case: true,
+            consistent: true,
+            key_ref: Some("   ".to_owned()),
+            consistent_with: None,
+        };
+        assert!(!is_propagatable_pk_rule(&blank_key));
+        assert!(PropagatableGenerator::from_column_rule(&blank_key).is_none());
+
+        let blank_consistent_with = ColumnRule::CharacterScramble {
+            preserve_case: true,
+            consistent: true,
+            key_ref: Some("k1".to_owned()),
+            consistent_with: Some("   ".to_owned()),
+        };
+        assert!(is_propagatable_pk_rule(&blank_consistent_with));
+        assert!(PropagatableGenerator::from_column_rule(&blank_consistent_with).is_some());
     }
 }

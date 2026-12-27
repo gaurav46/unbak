@@ -780,7 +780,7 @@ fn resolve_policy_fk_inheritance(
         .tables
         .iter()
         .map(|table| {
-            if table.mode == TableMode::DeIdentify {
+            if table.mode.emits_source_rows() {
                 for col in &table.columns {
                     source_params.insert(
                         (
@@ -4506,5 +4506,101 @@ mod tests {
             crate::models::FkInheritanceStatus::Conflict
         );
         assert!(conflict_fk.conflict_reason.is_some());
+    }
+
+    #[test]
+    fn resolve_policy_fk_inheritance_preserves_transform_params_from_incremental_parent() {
+        let catalog_tables = vec![
+            CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                primary_key: vec!["patient_id".to_owned()],
+                estimated_rows: Some(100),
+                estimated_bytes: None,
+                description: None,
+                columns: Vec::new(),
+                foreign_keys: Vec::new(),
+            },
+            CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "encounters".to_owned(),
+                primary_key: vec!["encounter_id".to_owned()],
+                estimated_rows: Some(250),
+                estimated_bytes: None,
+                description: None,
+                columns: Vec::new(),
+                foreign_keys: vec![crate::models::CatalogFkDto {
+                    constraint_name: "fk_encounters_patients".to_owned(),
+                    columns: vec!["patient_id".to_owned()],
+                    referenced_schema: "dbo".to_owned(),
+                    referenced_table: "patients".to_owned(),
+                    referenced_columns: vec!["patient_id".to_owned()],
+                }],
+            },
+        ];
+
+        let expected_params = TransformParams {
+            format_preserving: Some(true),
+            ..Default::default()
+        };
+
+        let definition = PolicyDefinition {
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            tables: vec![
+                PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "patients".to_owned(),
+                    mode: TableMode::Incremental,
+                    incremental: None,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "patient_id".to_owned(),
+                        action: ColumnAction::Tokenize,
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        entity_type: None,
+                        key_name: Some("patient_id_key".to_owned()),
+                        transform_params: Some(expected_params.clone()),
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    }],
+                    rows: Vec::new(),
+                },
+                PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "encounters".to_owned(),
+                    mode: TableMode::Incremental,
+                    incremental: None,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "patient_id".to_owned(),
+                        action: ColumnAction::Keep,
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    }],
+                    rows: Vec::new(),
+                },
+            ],
+        };
+
+        let resolved = resolve_policy_fk_inheritance(&definition, &catalog_tables);
+        let child_fk = resolved
+            .get(&(TableId::new("dbo", "encounters"), "patient_id".to_owned()))
+            .expect("expected fk inheritance for incremental tables");
+        assert_eq!(
+            child_fk.status,
+            crate::models::FkInheritanceStatus::Inherited
+        );
+        assert_eq!(child_fk.inherited_transform_params, Some(expected_params));
     }
 }
