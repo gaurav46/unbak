@@ -10579,6 +10579,15 @@ export function setJobLogRenderObserver(observer: JobLogRenderObserver | null): 
   jobLogRenderObserver = observer;
 }
 
+function useTestJobLogRenderObserver(component: 'JobLogPanel' | 'JobLogList'): void {
+  useEffect(() => {
+    jobLogRenderObserver?.(component);
+  });
+}
+
+const useJobLogRenderObserver: (component: 'JobLogPanel' | 'JobLogList') => void =
+  import.meta.env.MODE === 'test' ? useTestJobLogRenderObserver : () => {};
+
 interface JobLogRowProps {
   entry: RunLogEntry;
   rowIndex: number;
@@ -10657,9 +10666,7 @@ const JobLogList = memo(function JobLogList({
   const internalScrollContainerRef = useRef<HTMLDivElement | null>(null);
   const scrollContainerRef = externalScrollContainerRef ?? internalScrollContainerRef;
 
-  useEffect(() => {
-    jobLogRenderObserver?.('JobLogList');
-  });
+  useJobLogRenderObserver('JobLogList');
 
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
   const rowVirtualizer = useVirtualizer({
@@ -10733,9 +10740,7 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
     message: string;
   } | null>(null);
 
-  useEffect(() => {
-    jobLogRenderObserver?.('JobLogPanel');
-  });
+  useJobLogRenderObserver('JobLogPanel');
 
   const parsedAttempt = attemptFilter ? Number.parseInt(attemptFilter, 10) : undefined;
   const activeFilters = {
