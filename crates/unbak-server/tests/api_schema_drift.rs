@@ -12,7 +12,7 @@ use axum::body::Body;
 use axum::http::{Method, Request, StatusCode, header};
 use serde_json::{Value, json};
 use tower::ServiceExt;
-use unbak_server::events::RealtimeEventKind;
+use unbak_server::events::{EventSeverity, RealtimeEventKind};
 use unbak_server::models::{
     ApplySchemaChangesToDraftResponse, AuditListResponse, AuditVerifyResponse, CatalogColumnDto,
     CatalogTableDto, ClassificationLabel, ColumnAction, CompleteDiscoveryJobRequest,
@@ -284,9 +284,11 @@ async fn schema_drift_ledger_pipeline_gates_idempotent_retry_and_auto_resolve() 
     assert_eq!(snap1.schema_changes_detected, 0);
     assert_eq!(snap1.breaking_changes_detected, 0);
 
-    // Drain broadcast events and ensure no SchemaDriftDetected was emitted for snapshot 1.
+    // Drain broadcast events and ensure no schema drift event was emitted for snapshot 1.
     while let Ok(ev) = events_rx.try_recv() {
         assert_ne!(ev.event.kind, RealtimeEventKind::SchemaDriftDetected);
+        assert_ne!(ev.event.kind, RealtimeEventKind::SchemaDriftBreaking);
+        assert_ne!(ev.event.kind, RealtimeEventKind::SchemaDriftNonBreaking);
     }
 
     // 3. Author & approve lower-env policy v1 allow-listing patient_id, legacy_mrn, zip_code.
@@ -413,14 +415,22 @@ async fn schema_drift_ledger_pipeline_gates_idempotent_retry_and_auto_resolve() 
     assert_eq!(snap2.schema_changes_detected, 3);
     assert_eq!(snap2.breaking_changes_detected, 2);
 
-    // Verify SchemaDriftDetected event was broadcast.
+    // Verify a single SchemaDriftBreaking event (with Warning severity) was broadcast
+    // even when both breaking and non-breaking changes occurred in the same snapshot.
     let mut drift_events = Vec::new();
     while let Ok(ev) = events_rx.try_recv() {
-        if ev.event.kind == RealtimeEventKind::SchemaDriftDetected {
+        if matches!(
+            ev.event.kind,
+            RealtimeEventKind::SchemaDriftDetected
+                | RealtimeEventKind::SchemaDriftBreaking
+                | RealtimeEventKind::SchemaDriftNonBreaking
+        ) {
             drift_events.push(ev.event.clone());
         }
     }
     assert_eq!(drift_events.len(), 1);
+    assert_eq!(drift_events[0].kind, RealtimeEventKind::SchemaDriftBreaking);
+    assert_eq!(drift_events[0].severity, EventSeverity::Warning);
     assert_eq!(drift_events[0].screen, "catalog");
     assert_eq!(drift_events[0].resource_id, snap2.snapshot.id.to_string());
     assert!(drift_events[0].summary.contains("3 schema change(s)"));
@@ -2967,6 +2977,7 @@ async fn preview_schema_changes_for_draft_large_schema_indexed_lookups() {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }
                 })
                 .collect(),
@@ -2982,6 +2993,7 @@ async fn preview_schema_changes_for_draft_large_schema_indexed_lookups() {
                 definition: PolicyDefinition {
                     tables: policy_tables,
                     subsetting: None,
+                    virtual_foreign_keys: Vec::new(),
                 },
             },
         )
@@ -3593,4 +3605,112 @@ async fn schema_changes_summary_endpoint_enforces_rbac_filters_by_connection_and
             unresolved_breaking_count: 0,
         }
     );
+}
+
+#[tokio::test]
+async fn non_breaking_only_drift_emits_schema_drift_non_breaking_event() {
+    let store = Arc::new(InMemoryStore::new());
+    let state = AppState::new(store.clone());
+    let mut events_rx = state.events.subscribe();
+    let app = build_router(state);
+
+    let admin_pw = format!("pw-{}", Uuid::new_v4().simple());
+    let operator_pw = format!("pw-{}", Uuid::new_v4().simple());
+    let admin_tok =
+        create_and_login(&app, &store, "admin.drift.nb", &admin_pw, vec![Role::Admin]).await;
+    let operator_tok = create_and_login(
+        &app,
+        &store,
+        "operator.drift.nb",
+        &operator_pw,
+        vec![Role::Operator],
+    )
+    .await;
+
+    let (status, conn_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&admin_tok),
+        Some(json!({
+            "name": "Additive Drift Conn",
+            "kind": "mssql_bak",
+            "config": { "path": "/backups/additive.bak" }
+        })),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED);
+    let conn_id: Uuid = serde_json::from_value(conn_val["id"].clone()).expect("conn_id");
+
+    let snap1_tables = vec![CatalogTableDto {
+        id: Uuid::new_v4(),
+        schema_name: "dbo".to_owned(),
+        table_name: "Orders".to_owned(),
+        primary_key: vec!["order_id".to_owned()],
+        estimated_rows: Some(50),
+        estimated_bytes: Some(8_192),
+        description: None,
+        columns: vec![col(0, "order_id", "bigint", "int64", false, true)],
+        foreign_keys: Vec::new(),
+    }];
+    let (_, _, snap1) = run_discovery(
+        &app,
+        &admin_tok,
+        &operator_tok,
+        conn_id,
+        "worker-drift-nb",
+        "orders_v1.bak",
+        snap1_tables,
+    )
+    .await;
+    assert_eq!(snap1.schema_changes_detected, 0);
+    while events_rx.try_recv().is_ok() {}
+
+    // Discover snapshot 2 with only an additive nullable column (non-breaking).
+    let snap2_tables = vec![CatalogTableDto {
+        id: Uuid::new_v4(),
+        schema_name: "dbo".to_owned(),
+        table_name: "Orders".to_owned(),
+        primary_key: vec!["order_id".to_owned()],
+        estimated_rows: Some(55),
+        estimated_bytes: Some(9_216),
+        description: None,
+        columns: vec![
+            col(0, "order_id", "bigint", "int64", false, true),
+            col(1, "notes", "nvarchar(200)", "utf8", true, false),
+        ],
+        foreign_keys: Vec::new(),
+    }];
+    let (_, _, snap2) = run_discovery(
+        &app,
+        &admin_tok,
+        &operator_tok,
+        conn_id,
+        "worker-drift-nb",
+        "orders_v2.bak",
+        snap2_tables,
+    )
+    .await;
+    assert_eq!(snap2.schema_changes_detected, 1);
+    assert_eq!(snap2.breaking_changes_detected, 0);
+
+    let mut drift_events = Vec::new();
+    while let Ok(ev) = events_rx.try_recv() {
+        if matches!(
+            ev.event.kind,
+            RealtimeEventKind::SchemaDriftDetected
+                | RealtimeEventKind::SchemaDriftBreaking
+                | RealtimeEventKind::SchemaDriftNonBreaking
+        ) {
+            drift_events.push(ev.event.clone());
+        }
+    }
+    assert_eq!(drift_events.len(), 1);
+    assert_eq!(
+        drift_events[0].kind,
+        RealtimeEventKind::SchemaDriftNonBreaking
+    );
+    assert_eq!(drift_events[0].severity, EventSeverity::Info);
+    assert_eq!(drift_events[0].screen, "catalog");
+    assert_eq!(drift_events[0].resource_id, snap2.snapshot.id.to_string());
 }

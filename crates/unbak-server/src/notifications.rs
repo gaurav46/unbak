@@ -256,7 +256,9 @@ pub fn console_path_for_event(event: &RealtimeEvent) -> String {
         RealtimeEventKind::PipelineFailureWarning | RealtimeEventKind::PipelineAutoDisabled => {
             "/pipelines".to_owned()
         }
-        RealtimeEventKind::SchemaDriftDetected => "/catalog?view=changes".to_owned(),
+        RealtimeEventKind::SchemaDriftDetected
+        | RealtimeEventKind::SchemaDriftBreaking
+        | RealtimeEventKind::SchemaDriftNonBreaking => "/catalog?view=changes".to_owned(),
         RealtimeEventKind::PolicyVersionSubmitted
         | RealtimeEventKind::PolicyVersionApproved
         | RealtimeEventKind::PolicyVersionRejected => {
@@ -4187,9 +4189,11 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             }],
                             rows: vec![],
                         }],
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -4236,6 +4240,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -4265,6 +4272,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -4324,9 +4334,11 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
+            virtual_foreign_keys: Vec::new(),
         }
     }
 
@@ -4586,6 +4598,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -9133,5 +9148,81 @@ mod tests {
         );
 
         server.abort();
+    }
+
+    #[test]
+    fn split_schema_drift_routing_and_legacy_fanout_deduplicates_channels() {
+        let breaking_event = test_event(RealtimeEventKind::SchemaDriftBreaking);
+        let non_breaking_event = test_event(RealtimeEventKind::SchemaDriftNonBreaking);
+        assert_eq!(
+            console_path_for_event(&breaking_event),
+            "/catalog?view=changes"
+        );
+        assert_eq!(
+            console_path_for_event(&non_breaking_event),
+            "/catalog?view=changes"
+        );
+
+        let breaking_only = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            "https://hooks.example.com/breaking".to_owned(),
+            vec![RealtimeEventKind::SchemaDriftBreaking],
+            None,
+        );
+        let non_breaking_only = test_channel(
+            NotificationChannelKind::SlackWebhook,
+            "https://hooks.slack.com/services/T000/B000/NONBREAKING".to_owned(),
+            vec![RealtimeEventKind::SchemaDriftNonBreaking],
+            None,
+        );
+        let legacy_only = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            "https://hooks.example.com/legacy".to_owned(),
+            vec![RealtimeEventKind::SchemaDriftDetected],
+            None,
+        );
+        let combined_legacy_and_breaking = test_channel(
+            NotificationChannelKind::GenericWebhook,
+            "https://hooks.example.com/combined".to_owned(),
+            vec![
+                RealtimeEventKind::SchemaDriftBreaking,
+                RealtimeEventKind::SchemaDriftDetected,
+                RealtimeEventKind::SchemaDriftNonBreaking,
+            ],
+            None,
+        );
+
+        let snapshot = crate::NotificationRoutingSnapshot::from_channels([
+            &breaking_only,
+            &non_breaking_only,
+            &legacy_only,
+            &combined_legacy_and_breaking,
+        ]);
+
+        assert!(snapshot.is_subscribed(RealtimeEventKind::SchemaDriftBreaking));
+        assert!(snapshot.is_subscribed(RealtimeEventKind::SchemaDriftNonBreaking));
+        assert!(snapshot.is_subscribed(RealtimeEventKind::SchemaDriftDetected));
+
+        let breaking_ids: Vec<Uuid> = snapshot
+            .channels_for(RealtimeEventKind::SchemaDriftBreaking)
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(breaking_ids.len(), 3);
+        assert!(breaking_ids.contains(&breaking_only.id));
+        assert!(breaking_ids.contains(&legacy_only.id));
+        assert!(breaking_ids.contains(&combined_legacy_and_breaking.id));
+        assert!(!breaking_ids.contains(&non_breaking_only.id));
+
+        let non_breaking_ids: Vec<Uuid> = snapshot
+            .channels_for(RealtimeEventKind::SchemaDriftNonBreaking)
+            .iter()
+            .map(|c| c.id)
+            .collect();
+        assert_eq!(non_breaking_ids.len(), 3);
+        assert!(non_breaking_ids.contains(&non_breaking_only.id));
+        assert!(non_breaking_ids.contains(&legacy_only.id));
+        assert!(non_breaking_ids.contains(&combined_legacy_and_breaking.id));
+        assert!(!non_breaking_ids.contains(&breaking_only.id));
     }
 }

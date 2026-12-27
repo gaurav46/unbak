@@ -1081,7 +1081,8 @@ describe('PolicyEditorScreen', () => {
     const submittingBtn = await within(confirmDialog).findByRole('button', {
       name: /submitting…/i,
     });
-    expect(submittingBtn).toBeDisabled();
+    expect(submittingBtn).not.toBeDisabled();
+    expect(submittingBtn).toHaveAttribute('aria-disabled', 'true');
     expect(submittingBtn).toHaveAttribute('aria-busy', 'true');
 
     resolveSubmit();
@@ -2564,7 +2565,16 @@ describe('PolicyEditorScreen', () => {
     for (const tbl of initialWithDef!.definition!.tables) {
       expect(Object.keys(tbl).sort()).toEqual(['columns', 'mode', 'schema_name', 'table_name']);
       for (const col of tbl.columns) {
-        expect(Object.keys(col).sort()).toEqual(['action', 'classification', 'column']);
+        for (const k of Object.keys(col)) {
+          expect([
+            'action',
+            'classification',
+            'column',
+            'fk_override',
+            'key_name',
+            'transform_params',
+          ]).toContain(k);
+        }
       }
     }
 
@@ -6225,6 +6235,239 @@ describe('PolicyEditorScreen', () => {
 
     await user.click(applyBtn);
     expect(mrnActionSelect).toHaveValue('redact');
+  });
+
+  it('preserves saved v1 rules across a 409 clone retry from a dirty v0 policy', async () => {
+    const user = userEvent.setup();
+
+    let versionSaveCalls = 0;
+    const cloneBodies: Array<Record<string, unknown>> = [];
+    server.use(
+      http.post(`${API_BASE}/policies/:id/versions`, () => {
+        versionSaveCalls += 1;
+        return undefined;
+      }),
+      http.post(`${API_BASE}/policies/:id/clone`, async ({ request }) => {
+        cloneBodies.push((await request.clone().json()) as Record<string, unknown>);
+        return undefined;
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    // Create a brand-new v0 policy.
+    await user.click(screen.getByRole('button', { name: /new policy/i }));
+    const createForm = screen.getByRole('form', { name: /create policy/i });
+    await within(createForm).findByRole('option', { name: 'claims-postgres' });
+    await user.type(within(createForm).getByLabelText(/^name$/i), 'V0 Source Policy');
+    await user.click(within(createForm).getByRole('button', { name: /^create policy$/i }));
+    expect(await screen.findByRole('heading', { name: 'V0 Source Policy' })).toBeInTheDocument();
+
+    // Edit rules on the v0 policy so it enters dirty state.
+    await user.click(await screen.findByRole('switch', { name: /include table dbo\.Patients/i }));
+    await user.click(await screen.findByRole('checkbox', { name: /allow column patient_id/i }));
+    const rowRulesSection = await screen.findByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'V0_CLONE_RETRY'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+    expect(await screen.findByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    // Open Clone panel and choose Save as v1 first, then clone v1.
+    await user.click(screen.getByRole('button', { name: /^clone$/i }));
+    const cloneForm = screen.getByRole('form', { name: /clone policy/i });
+    await user.click(
+      within(cloneForm).getByRole('radio', { name: /save as v1 first, then clone v1/i }),
+    );
+
+    // Submit with an existing active policy name to trigger HTTP 409 conflict on clone.
+    const nameInput = within(cloneForm).getByLabelText(/^new policy name$/i);
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Lower-Env Clinical De-ID');
+    await user.click(within(cloneForm).getByRole('button', { name: /^create clone$/i }));
+
+    // Save succeeded once, clone failed with 409, panel stays open with saved-v1 note and checked copy-rules box.
+    expect(await within(cloneForm).findByRole('alert')).toHaveTextContent(/already exists/i);
+    expect(versionSaveCalls).toBe(1);
+    expect(cloneBodies).toHaveLength(1);
+    expect(cloneBodies[0]).toMatchObject({
+      name: 'Lower-Env Clinical De-ID',
+      copy_rules: true,
+      source_version: 1,
+    });
+
+    const savedNote = within(cloneForm).getByTestId('clone-saved-version-note');
+    expect(savedNote).toHaveTextContent(/draft v1 was saved on "V0 Source Policy"/i);
+    const copyCheckbox = within(cloneForm).getByRole('checkbox', {
+      name: /copy v1 allow-list and column rules as draft v1/i,
+    });
+    expect(copyCheckbox).toBeChecked();
+
+    // Rename and retry -> sends copy_rules: true and source_version: 1 without saving a second version.
+    await user.clear(nameInput);
+    await user.type(nameInput, 'V0 Retried Clone');
+    await user.click(within(cloneForm).getByRole('button', { name: /^create clone$/i }));
+
+    expect(await screen.findByRole('heading', { name: 'V0 Retried Clone' })).toBeInTheDocument();
+    expect(versionSaveCalls).toBe(1);
+    expect(cloneBodies).toHaveLength(2);
+    expect(cloneBodies[1]).toMatchObject({
+      name: 'V0 Retried Clone',
+      copy_rules: true,
+      source_version: 1,
+    });
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+      'Cloned policy "V0 Retried Clone" with draft v1 rules.',
+    );
+    expect(
+      await screen.findByText(/exclude when facility_code = 'V0_CLONE_RETRY'/i),
+    ).toBeInTheDocument();
+  });
+
+  it('allows unchecking copy-rules before retrying a failed v0 save-first clone to create an empty v0 clone', async () => {
+    const user = userEvent.setup();
+
+    let versionSaveCalls = 0;
+    const cloneBodies: Array<Record<string, unknown>> = [];
+    server.use(
+      http.post(`${API_BASE}/policies/:id/versions`, () => {
+        versionSaveCalls += 1;
+        return undefined;
+      }),
+      http.post(`${API_BASE}/policies/:id/clone`, async ({ request }) => {
+        cloneBodies.push((await request.clone().json()) as Record<string, unknown>);
+        return undefined;
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    await user.click(screen.getByRole('button', { name: /new policy/i }));
+    const createForm = screen.getByRole('form', { name: /create policy/i });
+    await within(createForm).findByRole('option', { name: 'claims-postgres' });
+    await user.type(within(createForm).getByLabelText(/^name$/i), 'V0 Opt Out Source');
+    await user.click(within(createForm).getByRole('button', { name: /^create policy$/i }));
+    expect(await screen.findByRole('heading', { name: 'V0 Opt Out Source' })).toBeInTheDocument();
+
+    await user.click(await screen.findByRole('switch', { name: /include table dbo\.Patients/i }));
+    await user.click(await screen.findByRole('checkbox', { name: /allow column patient_id/i }));
+    const rowRulesSection = await screen.findByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'V0_OPT_OUT'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+
+    await user.click(screen.getByRole('button', { name: /^clone$/i }));
+    const cloneForm = screen.getByRole('form', { name: /clone policy/i });
+    await user.click(
+      within(cloneForm).getByRole('radio', { name: /save as v1 first, then clone v1/i }),
+    );
+    const nameInput = within(cloneForm).getByLabelText(/^new policy name$/i);
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Lower-Env Clinical De-ID');
+    await user.click(within(cloneForm).getByRole('button', { name: /^create clone$/i }));
+
+    expect(await within(cloneForm).findByRole('alert')).toHaveTextContent(/already exists/i);
+
+    const copyCheckbox = within(cloneForm).getByRole('checkbox', {
+      name: /copy v1 allow-list and column rules as draft v1/i,
+    });
+    expect(copyCheckbox).toBeChecked();
+    await user.click(copyCheckbox);
+    expect(copyCheckbox).not.toBeChecked();
+
+    await user.clear(nameInput);
+    await user.type(nameInput, 'V0 Empty Retry Clone');
+    await user.click(within(cloneForm).getByRole('button', { name: /^create clone$/i }));
+
+    expect(
+      await screen.findByRole('heading', { name: 'V0 Empty Retry Clone' }),
+    ).toBeInTheDocument();
+    expect(versionSaveCalls).toBe(1);
+    expect(cloneBodies).toHaveLength(2);
+    expect(cloneBodies[1]).toMatchObject({
+      name: 'V0 Empty Retry Clone',
+      copy_rules: false,
+    });
+    expect(cloneBodies[1]).not.toHaveProperty('source_version');
+    expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+      'Cloned policy "V0 Empty Retry Clone".',
+    );
+  });
+
+  it('clears clone saved-version retry state when canceling or making new unsaved edits after a failed v0 save-first clone', async () => {
+    const user = userEvent.setup();
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    await user.click(screen.getByRole('button', { name: /new policy/i }));
+    const createForm = screen.getByRole('form', { name: /create policy/i });
+    await within(createForm).findByRole('option', { name: 'claims-postgres' });
+    await user.type(within(createForm).getByLabelText(/^name$/i), 'V0 Cancel And Reedit');
+    await user.click(within(createForm).getByRole('button', { name: /^create policy$/i }));
+    expect(
+      await screen.findByRole('heading', { name: 'V0 Cancel And Reedit' }),
+    ).toBeInTheDocument();
+
+    await user.click(await screen.findByRole('switch', { name: /include table dbo\.Patients/i }));
+    await user.click(await screen.findByRole('checkbox', { name: /allow column patient_id/i }));
+    const rowRulesSection = await screen.findByRole('region', { name: /row rules/i });
+    await user.type(
+      within(rowRulesSection).getByLabelText(/row rule expression/i),
+      "facility_code = 'V0_RESET_1'",
+    );
+    await user.click(within(rowRulesSection).getByRole('button', { name: /^add rule$/i }));
+
+    // Trigger save_first -> 409 conflict.
+    await user.click(screen.getByRole('button', { name: /^clone$/i }));
+    let cloneForm = screen.getByRole('form', { name: /clone policy/i });
+    await user.click(
+      within(cloneForm).getByRole('radio', { name: /save as v1 first, then clone v1/i }),
+    );
+    const nameInput = within(cloneForm).getByLabelText(/^new policy name$/i);
+    await user.clear(nameInput);
+    await user.type(nameInput, 'Lower-Env Clinical De-ID');
+    await user.click(within(cloneForm).getByRole('button', { name: /^create clone$/i }));
+
+    expect(await within(cloneForm).findByRole('alert')).toHaveTextContent(/already exists/i);
+    expect(within(cloneForm).getByTestId('clone-saved-version-note')).toBeInTheDocument();
+
+    // 1. Making new unsaved edits while the clone panel is open returns to dirty draft mode and clears the saved-version note.
+    const refreshedRowRules = await screen.findByRole('region', { name: /row rules/i });
+    await user.type(
+      within(refreshedRowRules).getByLabelText(/row rule expression/i),
+      "facility_code = 'V0_RESET_2'",
+    );
+    await user.click(within(refreshedRowRules).getByRole('button', { name: /^add rule$/i }));
+    expect(await screen.findByTestId('unsaved-changes-badge')).toBeInTheDocument();
+    expect(within(cloneForm).queryByTestId('clone-saved-version-note')).not.toBeInTheDocument();
+    expect(within(cloneForm).getByTestId('clone-draft-disposition')).toBeInTheDocument();
+
+    // 2. Save as v2 first -> 409 conflict, then Cancel -> reopening starts clean without the retry note.
+    await user.click(
+      within(cloneForm).getByRole('radio', { name: /save as v2 first, then clone v2/i }),
+    );
+    await user.click(within(cloneForm).getByRole('button', { name: /^create clone$/i }));
+    expect(await within(cloneForm).findByTestId('clone-saved-version-note')).toHaveTextContent(
+      /draft v2 was saved on "V0 Cancel And Reedit"/i,
+    );
+
+    await user.click(within(cloneForm).getByRole('button', { name: /^cancel$/i }));
+    expect(screen.queryByRole('form', { name: /clone policy/i })).not.toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^clone$/i }));
+    cloneForm = screen.getByRole('form', { name: /clone policy/i });
+    expect(within(cloneForm).queryByTestId('clone-saved-version-note')).not.toBeInTheDocument();
+    expect(
+      within(cloneForm).getByRole('checkbox', {
+        name: /copy v2 allow-list and column rules as draft v1/i,
+      }),
+    ).toBeChecked();
   });
 });
 

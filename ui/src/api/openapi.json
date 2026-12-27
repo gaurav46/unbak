@@ -765,6 +765,34 @@
         ],
         "type": "object"
       },
+      "CategoricalPartitionPreviewSummary": {
+        "properties": {
+          "largest_group_size": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_partitions": {
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "observed_partitions": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "smallest_group_size": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "observed_partitions",
+          "max_partitions",
+          "largest_group_size",
+          "smallest_group_size"
+        ],
+        "type": "object"
+      },
       "ChangePasswordRequest": {
         "properties": {
           "current_password": {
@@ -1279,6 +1307,67 @@
         ],
         "type": "string"
       },
+      "ColumnFkInheritanceDto": {
+        "properties": {
+          "conflict_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "constraint_name": {
+            "type": "string"
+          },
+          "inherited_action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "inherited_key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "inherited_transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "is_virtual": {
+            "type": "boolean"
+          },
+          "source_column": {
+            "type": "string"
+          },
+          "source_schema": {
+            "type": "string"
+          },
+          "source_table": {
+            "type": "string"
+          },
+          "source_table_ref": {
+            "type": "string"
+          },
+          "status": {
+            "$ref": "#/components/schemas/FkInheritanceStatus"
+          }
+        },
+        "required": [
+          "status",
+          "source_schema",
+          "source_table",
+          "source_table_ref",
+          "source_column",
+          "constraint_name",
+          "is_virtual",
+          "inherited_action"
+        ],
+        "type": "object"
+      },
       "ColumnPreviewResult": {
         "properties": {
           "action": {
@@ -1308,6 +1397,16 @@
           },
           "logical_type": {
             "type": "string"
+          },
+          "partition_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CategoricalPartitionPreviewSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "sample_source": {
             "$ref": "#/components/schemas/PreviewSampleSource"
@@ -1363,6 +1462,16 @@
             "type": [
               "string",
               "null"
+            ]
+          },
+          "fk_inheritance": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ColumnFkInheritanceDto"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "label": {
@@ -2146,8 +2255,24 @@
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
           },
+          "max_concurrent_partitions": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
+          },
+          "partition_timeout_secs": {
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "policy_id": {
             "format": "uuid",
@@ -2190,6 +2315,14 @@
             "maximum": 86400,
             "minimum": 1,
             "type": "integer"
+          },
+          "run_timeout_secs": {
+            "maximum": 604800,
+            "minimum": 60,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "schedule_cron": {
             "type": [
@@ -3174,11 +3307,23 @@
       },
       "FailPartitionRequest": {
         "properties": {
+          "error_category": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "error_detail": {
             "type": "string"
           },
           "error_kind": {
             "type": "string"
+          },
+          "failure_origin": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "log_entries": {
             "items": {
@@ -3247,12 +3392,25 @@
         ],
         "type": "string"
       },
+      "FkInheritanceStatus": {
+        "enum": [
+          "inherited",
+          "overridden",
+          "conflict"
+        ],
+        "type": "string"
+      },
       "GeneralizeMode": {
         "oneOf": [
           {
             "enum": [
               "zip3_safe_harbor",
-              "year_only"
+              "year_only",
+              "month_only",
+              "day_only",
+              "hour_only",
+              "minute_only",
+              "second_only"
             ],
             "type": "string"
           },
@@ -4609,6 +4767,14 @@
               "null"
             ]
           },
+          "max_concurrent_partitions": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -4616,6 +4782,14 @@
             "format": "date-time",
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "partition_timeout_secs": {
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -4681,6 +4855,14 @@
             "maximum": 86400,
             "minimum": 1,
             "type": "integer"
+          },
+          "run_timeout_secs": {
+            "maximum": 604800,
+            "minimum": 60,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "schedule_cron": {
             "type": [
@@ -4814,8 +4996,24 @@
             "minimum": 1,
             "type": "integer"
           },
+          "max_concurrent_partitions": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
+          },
+          "partition_timeout_secs": {
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "policy_id": {
             "format": "uuid",
@@ -4858,6 +5056,14 @@
             "maximum": 86400,
             "minimum": 1,
             "type": "integer"
+          },
+          "run_timeout_secs": {
+            "maximum": 604800,
+            "minimum": 60,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "schedule_cron": {
             "type": [
@@ -5612,6 +5818,9 @@
               "null"
             ]
           },
+          "fk_override": {
+            "type": "boolean"
+          },
           "key_name": {
             "type": [
               "string",
@@ -5691,6 +5900,12 @@
           "tables": {
             "items": {
               "$ref": "#/components/schemas/PolicyTableRule"
+            },
+            "type": "array"
+          },
+          "virtual_foreign_keys": {
+            "items": {
+              "$ref": "#/components/schemas/PolicyVirtualForeignKey"
             },
             "type": "array"
           }
@@ -7375,6 +7590,8 @@
           "discovery_job_updated",
           "probe_job_updated",
           "schema_drift_detected",
+          "schema_drift_breaking",
+          "schema_drift_non_breaking",
           "catalog_doc_updated",
           "classification_reviewed",
           "classification_rule_pack_created",
@@ -8177,6 +8394,13 @@
               "null"
             ]
           },
+          "connection_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "data_committed": {
             "type": "boolean"
           },
@@ -8207,6 +8431,12 @@
               "$ref": "#/components/schemas/RunDestinationTarget"
             },
             "type": "array"
+          },
+          "failure_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "finished_at": {
             "format": "date-time",
@@ -8247,6 +8477,13 @@
             ]
           },
           "pipeline_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "policy_id": {
+            "format": "uuid",
             "type": [
               "string",
               "null"
@@ -8293,6 +8530,13 @@
             },
             "type": [
               "array",
+              "null"
+            ]
+          },
+          "sink_id": {
+            "format": "uuid",
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -8541,6 +8785,12 @@
             "type": "integer"
           },
           "checkpoint": {},
+          "error_category": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "error_detail": {
             "type": [
               "string",
@@ -8548,6 +8798,12 @@
             ]
           },
           "error_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failure_origin": {
             "type": [
               "string",
               "null"
@@ -9855,6 +10111,14 @@
               "null"
             ]
           },
+          "max_partitions": {
+            "maximum": 10000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "min": {
             "type": [
               "number",
@@ -9895,6 +10159,20 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ParseErrorFallback"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "partition_by": {
+            "oneOf": [
+              {
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
               },
               {
                 "type": "null"
@@ -10440,8 +10718,24 @@
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
           },
+          "max_concurrent_partitions": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
+          },
+          "partition_timeout_secs": {
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "policy_id": {
             "format": "uuid",
@@ -10484,6 +10778,14 @@
             "maximum": 86400,
             "minimum": 1,
             "type": "integer"
+          },
+          "run_timeout_secs": {
+            "maximum": 604800,
+            "minimum": 60,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "schedule_cron": {
             "type": [
@@ -10546,6 +10848,22 @@
             "minimum": 1,
             "type": "integer"
           },
+          "max_concurrent_partitions": {
+            "maximum": 1000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "partition_timeout_secs": {
+            "maximum": 86400,
+            "minimum": 30,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "retry_backoff_multiplier": {
             "maximum": 10.0,
             "minimum": 1.0,
@@ -10565,6 +10883,14 @@
             "maximum": 86400,
             "minimum": 1,
             "type": "integer"
+          },
+          "run_timeout_secs": {
+            "maximum": 604800,
+            "minimum": 60,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "schedule_cron": {
             "type": [

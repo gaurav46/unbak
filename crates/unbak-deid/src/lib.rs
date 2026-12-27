@@ -41,8 +41,8 @@ pub mod tokenize;
 pub mod transform;
 
 pub use categorical::{
-    CategoricalProfile, CategoricalProfiler, WeightedCategoryTable, categorical_array,
-    custom_categorical_array,
+    CategoricalPartitionStats, CategoricalProfile, CategoricalProfiler, WeightedCategoryTable,
+    categorical_array, categorical_array_partitioned, custom_categorical_array,
 };
 pub use character_scramble::{character_scramble_array, character_scramble_str};
 pub use constant::constant_array;

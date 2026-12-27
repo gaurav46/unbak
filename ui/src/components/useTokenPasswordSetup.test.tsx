@@ -430,4 +430,50 @@ describe('useTokenPasswordSetup', () => {
 
     expect(onRefetchToken).toHaveBeenCalledTimes(1);
   });
+
+  it('keeps canSubmit true while pending and ignores duplicate handleSubmit calls during an in-flight submission', async () => {
+    let resolveSubmit!: () => void;
+    const onSubmit = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveSubmit = resolve;
+        }),
+    );
+    const { result } = renderHook(() =>
+      useTokenPasswordSetup(
+        defaultOptions({
+          onSubmitSealedPassword: onSubmit,
+          resetPendingOnSuccess: true,
+        }),
+      ),
+    );
+
+    act(() => {
+      result.current.handlePasswordChange('ValidPass!2026');
+      result.current.handleConfirmPasswordChange('ValidPass!2026');
+    });
+
+    let firstSubmit!: Promise<void>;
+    act(() => {
+      firstSubmit = result.current.handleSubmit(fakeSubmitEvent());
+    });
+
+    expect(result.current.pending).toBe(true);
+    expect(result.current.canSubmit).toBe(true);
+
+    // Duplicate submission while pending is ignored.
+    await act(async () => {
+      await result.current.handleSubmit(fakeSubmitEvent());
+    });
+
+    expect(mockSealChallengedPassword).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      resolveSubmit();
+      await firstSubmit;
+    });
+
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(result.current.pending).toBe(false);
+  });
 });

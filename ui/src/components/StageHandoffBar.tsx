@@ -4,6 +4,7 @@ import {
   type GovernanceStageCompletion,
   type GovernanceStageId,
 } from '../lib/governanceStages';
+import { ActionButton } from './FormControls';
 import { ScrollableRegion } from './ScrollableRegion';
 import { StepStatusIndicator } from './StepStatusIndicator';
 
@@ -160,18 +161,21 @@ export function StageHandoffBar({
           {completedCount} of {GOVERNANCE_STAGES.length} complete
         </span>
         {action && (
-          <button
-            type="button"
+          <ActionButton
+            tone="primary"
+            size="sm"
             onClick={action.onClick}
             disabled={action.disabled}
             title={action.title}
             aria-label={action.ariaLabel}
             data-testid="stage-handoff-action"
-            className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50 disabled:cursor-not-allowed transition-colors whitespace-nowrap shrink-0"
+            className="whitespace-nowrap shrink-0"
           >
-            <span>{action.label}</span>
-            <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
-          </button>
+            <span className="inline-flex items-center gap-1.5">
+              <span>{action.label}</span>
+              <ArrowRight className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+            </span>
+          </ActionButton>
         )}
       </div>
     </section>

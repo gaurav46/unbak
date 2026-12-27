@@ -2946,6 +2946,14 @@ pub struct TransformParams {
     /// Strictly positive increment for `sequential_integer` (default: `1`, must be `>= 1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub step: Option<i64>,
+    /// Optional sibling column names used to partition `categorical` profiling into independent
+    /// conditional frequency distributions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_by: Option<Vec<String>>,
+    /// Optional upper bound on distinct partition tuples tracked during Pass 1 for partitioned
+    /// `categorical` profiling (default: `1_024`, allowed range: `1..=10_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_partitions: Option<usize>,
 }
 
 impl TransformParams {
@@ -2979,6 +2987,8 @@ impl TransformParams {
             && self.max_categories.is_none()
             && self.start.is_none()
             && self.step.is_none()
+            && self.partition_by.is_none()
+            && self.max_partitions.is_none()
     }
 }
 
@@ -3275,6 +3285,11 @@ pub struct ImportTransformPresetsResponse {
     pub error_count: usize,
 }
 
+#[expect(clippy::trivially_copy_pass_by_ref)]
+const fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 /// Per-column policy rule entry.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyColumnRule {
@@ -3297,6 +3312,10 @@ pub struct PolicyColumnRule {
     /// Optional steward or reviewer comment documenting the masking rationale for this column.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub comment: Option<String>,
+    /// Explicit operator opt-out from automatic parent primary-key generator propagation across
+    /// referencing foreign keys.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fk_override: bool,
 }
 
 /// Parameterized conditional column override specification within a [`PolicyRowRule`].
@@ -3588,6 +3607,24 @@ pub struct PolicyDefinition {
     /// Optional policy-level FK-graph percentage subsetting configuration.
     #[serde(default)]
     pub subsetting: Option<PolicySubsettingConfig>,
+    /// Policy-level virtual foreign-key relationships used for primary-key generator propagation
+    /// and FK-graph subsetting even when `subsetting` is not configured.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub virtual_foreign_keys: Vec<PolicyVirtualForeignKey>,
+}
+
+impl PolicyDefinition {
+    /// Return all effective virtual foreign keys declared at the policy level plus any legacy
+    /// entries nested under `subsetting.virtual_foreign_keys`.
+    #[must_use]
+    pub fn effective_virtual_foreign_keys(&self) -> Vec<&PolicyVirtualForeignKey> {
+        let mut combined: Vec<&PolicyVirtualForeignKey> =
+            self.virtual_foreign_keys.iter().collect();
+        if let Some(sub) = self.subsetting.as_ref() {
+            combined.extend(sub.virtual_foreign_keys.iter());
+        }
+        combined
+    }
 }
 
 /// Lifecycle state of an immutable [`PolicyVersion`].
@@ -3973,6 +4010,22 @@ impl fmt::Debug for PreviewSamplePair {
     }
 }
 
+/// Scrubbed partition cardinality summary for a partitioned `categorical` column preview.
+///
+/// Contains only numeric counts so raw cell or partition key values never appear in preview
+/// responses or logs.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CategoricalPartitionPreviewSummary {
+    /// Number of distinct partition key tuples observed in the preview sample.
+    pub observed_partitions: usize,
+    /// Effective `max_partitions` cap configured for the column.
+    pub max_partitions: usize,
+    /// Row count of the largest observed partition group.
+    pub largest_group_size: usize,
+    /// Row count of the smallest observed partition group.
+    pub smallest_group_size: usize,
+}
+
 /// Side-by-side preview result for a single column rule.
 ///
 /// Custom [`fmt::Debug`] redacts sample inputs and outputs so sample values never appear in logs.
@@ -3996,6 +4049,10 @@ pub struct ColumnPreviewResult {
     pub dropped: bool,
     /// Validation warnings emitted by `PolicyCompiler` (for example, forbidden `keep` on `phi.direct` in `lower-env`).
     pub warnings: Vec<String>,
+    /// Observed partition cardinality summary when `action == ColumnAction::Categorical` and
+    /// `partition_by` is non-empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_summary: Option<CategoricalPartitionPreviewSummary>,
 }
 
 impl fmt::Debug for ColumnPreviewResult {
@@ -4010,6 +4067,7 @@ impl fmt::Debug for ColumnPreviewResult {
             .field("sample_count", &self.samples.len())
             .field("dropped", &self.dropped)
             .field("warnings", &self.warnings)
+            .field("partition_summary", &self.partition_summary)
             .finish()
     }
 }
@@ -4199,6 +4257,49 @@ pub enum PrivacyStatus {
     NotSensitive,
 }
 
+/// Resolution status of foreign-key primary-key generator propagation on a child column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FkInheritanceStatus {
+    /// Child FK column automatically inherits its parent PK's deterministic generator.
+    Inherited,
+    /// Child FK column explicitly opted out via `fk_override: true` and uses a custom rule.
+    Overridden,
+    /// Child FK column has an unflagged rule conflict or diamond FK parent conflict.
+    Conflict,
+}
+
+/// Resolved foreign-key inheritance provenance attached to a child column in
+/// [`ColumnPrivacyStatus`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ColumnFkInheritanceDto {
+    /// Inheritance status (`inherited`, `overridden`, or `conflict`).
+    pub status: FkInheritanceStatus,
+    /// Root parent schema name where the propagated generator originates.
+    pub source_schema: String,
+    /// Root parent table name where the propagated generator originates.
+    pub source_table: String,
+    /// Schema-qualified parent table reference (`"schema.table"`).
+    pub source_table_ref: String,
+    /// Root parent column name where the propagated generator originates.
+    pub source_column: String,
+    /// Physical or virtual foreign-key constraint name.
+    pub constraint_name: String,
+    /// Whether the incoming foreign-key edge is a policy-level virtual foreign key.
+    pub is_virtual: bool,
+    /// Deterministic action propagated from the parent primary key.
+    pub inherited_action: ColumnAction,
+    /// Optional logical key reference propagated from the parent primary key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_key_name: Option<String>,
+    /// Optional transform parameters propagated from the parent primary key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inherited_transform_params: Option<TransformParams>,
+    /// Value-free explanation when `status` is `conflict`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conflict_reason: Option<String>,
+}
+
 /// Per-column protection inventory entry returned by `POST /api/policies/{id}/privacy-summary`.
 ///
 /// Never contains raw or unmasked sample cell values.
@@ -4233,6 +4334,10 @@ pub struct ColumnPrivacyStatus {
     /// Optional steward or reviewer comment attached to the column's active policy rule.
     #[serde(default)]
     pub policy_comment: Option<String>,
+    /// Resolved foreign-key primary-key generator inheritance provenance, if this column
+    /// references a parent column with a propagatable generator.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fk_inheritance: Option<ColumnFkInheritanceDto>,
 }
 
 /// A single column belonging to a server-computed cross-table similarity group.
@@ -4914,6 +5019,15 @@ pub struct Pipeline {
     /// Exponential backoff multiplier (`1.0..=10.0`, default: `2.0`).
     #[serde(default = "default_retry_backoff_multiplier")]
     pub retry_backoff_multiplier: f64,
+    /// Optional per-pipeline cap on concurrently leased partitions (`1..=1000`, `None` = unlimited).
+    #[serde(default)]
+    pub max_concurrent_partitions: Option<u32>,
+    /// Optional overall run execution timeout in seconds (`60..=604800`, `None` = unlimited).
+    #[serde(default)]
+    pub run_timeout_secs: Option<u32>,
+    /// Optional per-partition lease execution timeout in seconds (`30..=86400`, `None` = unlimited).
+    #[serde(default)]
+    pub partition_timeout_secs: Option<u32>,
     /// Destination namespace resolution strategy (`destination_defined`, `source_defined`, or `custom`).
     #[serde(default)]
     pub destination_namespace_mode: DestinationNamespaceMode,
@@ -4987,6 +5101,15 @@ pub struct CreatePipelineRequest {
     /// Optional exponential backoff multiplier (`1.0..=10.0`, defaults to `2.0`).
     #[serde(default)]
     pub retry_backoff_multiplier: Option<f64>,
+    /// Optional per-pipeline cap on concurrently leased partitions (`1..=1000`, `None` = unlimited).
+    #[serde(default)]
+    pub max_concurrent_partitions: Option<u32>,
+    /// Optional overall run execution timeout in seconds (`60..=604800`, `None` = unlimited).
+    #[serde(default)]
+    pub run_timeout_secs: Option<u32>,
+    /// Optional per-partition lease execution timeout in seconds (`30..=86400`, `None` = unlimited).
+    #[serde(default)]
+    pub partition_timeout_secs: Option<u32>,
     /// Optional destination namespace mode (`destination_defined`, `source_defined`, or `custom`).
     /// Defaults to `destination_defined` for ClickHouse sinks and `source_defined` for Iceberg sinks.
     #[serde(default)]
@@ -5069,6 +5192,27 @@ pub struct UpdatePipelineRequest {
     /// Optional updated exponential backoff multiplier (`1.0..=10.0`, omitted leaves unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_backoff_multiplier: Option<f64>,
+    /// Optional updated per-pipeline concurrency cap (`1..=1000`; `null` clears to unlimited; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub max_concurrent_partitions: Option<Option<u32>>,
+    /// Optional updated overall run timeout in seconds (`60..=604800`; `null` clears to unlimited; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub run_timeout_secs: Option<Option<u32>>,
+    /// Optional updated per-partition timeout in seconds (`30..=86400`; `null` clears to unlimited; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub partition_timeout_secs: Option<Option<u32>>,
     /// Optional updated destination namespace mode (omitted leaves unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_namespace_mode: Option<DestinationNamespaceMode>,
@@ -5200,6 +5344,15 @@ pub struct PipelineExportConfig {
     /// Exponential backoff multiplier (`1.0..=10.0`).
     #[serde(default = "default_retry_backoff_multiplier")]
     pub retry_backoff_multiplier: f64,
+    /// Optional per-pipeline cap on concurrently leased partitions (`1..=1000`, `None` = unlimited).
+    #[serde(default)]
+    pub max_concurrent_partitions: Option<u32>,
+    /// Optional overall run execution timeout in seconds (`60..=604800`, `None` = unlimited).
+    #[serde(default)]
+    pub run_timeout_secs: Option<u32>,
+    /// Optional per-partition lease execution timeout in seconds (`30..=86400`, `None` = unlimited).
+    #[serde(default)]
+    pub partition_timeout_secs: Option<u32>,
     /// Destination namespace resolution strategy.
     #[serde(default)]
     pub destination_namespace_mode: DestinationNamespaceMode,
@@ -5354,6 +5507,63 @@ pub struct UpdatePipelineScheduleRequest {
     /// Optional exponential backoff multiplier (`1.0..=10.0`). Omitted preserves the existing value.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub retry_backoff_multiplier: Option<f64>,
+    /// Optional per-pipeline concurrency cap (`1..=1000`; `null` clears to unlimited; omitted preserves existing).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub max_concurrent_partitions: Option<Option<u32>>,
+    /// Optional overall run timeout in seconds (`60..=604800`; `null` clears to unlimited; omitted preserves existing).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub run_timeout_secs: Option<Option<u32>>,
+    /// Optional per-partition timeout in seconds (`30..=86400`; `null` clears to unlimited; omitted preserves existing).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub partition_timeout_secs: Option<Option<u32>>,
+}
+
+/// Outcome recorded by the scheduler timeout watchdog when an active run or leased partition
+/// exceeds its configured pipeline timeout.
+#[derive(Debug, Clone)]
+pub enum TimeoutWatchdogOutcome {
+    /// An active run exceeded its pipeline's `run_timeout_secs` and transitioned to `Failed`.
+    RunTimedOut {
+        /// Updated run snapshot (`status == RunStatus::Failed`, `failure_reason` populated).
+        run: Run,
+        /// Owning pipeline snapshot, if still present.
+        pipeline: Option<Pipeline>,
+        /// Optional repeated-failure alert triggered by this terminal run failure.
+        pipeline_alert: Option<PipelineFailureAlert>,
+        /// Configured run timeout in seconds that was exceeded.
+        timeout_secs: u32,
+        /// Safe metadata-only timeout reason recorded on the run.
+        reason: String,
+    },
+    /// A leased partition exceeded its pipeline's `partition_timeout_secs` and lost its lease.
+    PartitionTimedOut {
+        /// Updated partition snapshot (`Pending` if retrying, `Failed` if attempts exhausted).
+        partition: Box<RunPartition>,
+        /// Updated parent run snapshot.
+        run: Run,
+        /// Owning pipeline snapshot, if still present.
+        pipeline: Option<Pipeline>,
+        /// Optional repeated-failure alert if exhausting attempts failed the run.
+        pipeline_alert: Option<PipelineFailureAlert>,
+        /// Configured partition timeout in seconds that was exceeded.
+        timeout_secs: u32,
+        /// Whether another retry attempt was scheduled (`true`) or attempts were exhausted (`false`).
+        will_retry: bool,
+        /// Safe metadata-only timeout reason recorded on the partition (and run if terminal).
+        reason: String,
+    },
 }
 
 /// Repeated-failure alert triggered on a pipeline when a partition fails terminally.
@@ -5765,10 +5975,16 @@ pub struct RunPartition {
     pub checkpoint: Option<serde_json::Value>,
     /// Stored write manifest once completed.
     pub write_manifest: Option<PartitionWriteManifest>,
-    /// Error classification (`"data"`, `"transient"`, `"bug"`) on failure.
+    /// Error classification (`"data"`, `"transient"`, `"bug"`, `"auth"`, `"config"`, `"rate_limit"`, `"lease_lost"`) on failure.
     pub error_kind: Option<String>,
     /// Value-free error detail on failure.
     pub error_detail: Option<String>,
+    /// Structured failure origin (`"source"`, `"sink"`, `"policy"`, `"worker"`, or `"control_plane"`) on failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_origin: Option<String>,
+    /// Refined error category (`"auth"`, `"config"`, `"rate_limit"`, `"transient"`, `"data"`, `"lease_lost"`, or `"bug"`) on failure.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_category: Option<String>,
     /// UTC timestamp when a worker first leased this partition.
     #[serde(default)]
     pub started_at: Option<Timestamp>,
@@ -5806,6 +6022,15 @@ pub struct Run {
     /// Snapshotted pipeline name captured at run start so history stays readable after deletion.
     #[serde(default)]
     pub pipeline_name: Option<String>,
+    /// Source connection ID resolved from the parent pipeline for failure remediation links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<Uuid>,
+    /// Target sink ID resolved from the parent pipeline for failure remediation links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink_id: Option<Uuid>,
+    /// Policy ID resolved from the parent pipeline for failure remediation links.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_id: Option<Uuid>,
     /// Optional source snapshot ID.
     pub snapshot_id: Option<Uuid>,
     /// Approved policy version ID used for this run.
@@ -5879,6 +6104,9 @@ pub struct Run {
     /// Whether this run clears destination tables without reading source data.
     #[serde(default)]
     pub clear_only: bool,
+    /// Optional value-free terminal failure reason (for example, scheduler run or partition timeout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_reason: Option<String>,
     /// Partition rows belonging to this run.
     pub partitions: Vec<RunPartition>,
 }
@@ -6260,12 +6488,18 @@ pub struct ReportedLineageEdge {
 pub struct FailPartitionRequest {
     /// Worker ID reporting the failure.
     pub worker_id: String,
-    /// Error classification (`"data"`, `"transient"`, or `"bug"`).
+    /// Error classification (`"data"`, `"transient"`, `"bug"`, `"auth"`, `"config"`, `"rate_limit"`, or `"lease_lost"`).
     pub error_kind: String,
     /// Value-free error detail.
     pub error_detail: String,
     /// Whether the failure is retryable (transient I/O/network error).
     pub retryable: bool,
+    /// Optional structured failure origin (`"source"`, `"sink"`, `"policy"`, `"worker"`, or `"control_plane"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_origin: Option<String>,
+    /// Optional refined error category (`"auth"`, `"config"`, `"rate_limit"`, `"transient"`, `"data"`, `"lease_lost"`, or `"bug"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_category: Option<String>,
     /// Optional bounded batch of structured, redacted execution logs to ingest before failing.
     #[serde(default)]
     pub log_entries: Vec<PushPartitionLogItem>,
