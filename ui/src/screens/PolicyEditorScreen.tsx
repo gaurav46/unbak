@@ -46,6 +46,7 @@ import {
   useDismissFocusRestore,
   useListRemovalFocus,
 } from '../lib/useDismissFocusRestore';
+import { useSubmissionLock } from '../lib/useSubmissionLock';
 import { useTokenizationKeyPicker } from '../lib/useTokenizationKeyPicker';
 import {
   latestSnapshot,
@@ -684,6 +685,7 @@ function CreatePolicyForm({
   const connections = connectionsQuery.data ?? [];
   const sinks = sinksQuery.data ?? [];
   const createPolicy = useCreatePolicy();
+  const createLock = useSubmissionLock();
   const [name, setName] = useState('');
   const [description, setDescription] = useState('');
   const [environment, setEnvironment] = useState<PolicyEnvironment>('lower-env');
@@ -721,6 +723,7 @@ function CreatePolicyForm({
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (createLock.isLocked() || createPolicy.isPending) return;
     if (!name.trim()) {
       setNameError('Policy name is required.');
       setError(null);
@@ -742,18 +745,29 @@ function CreatePolicyForm({
       setError('Register a source connection and a sink first.');
       return;
     }
+    const release = createLock.acquire();
+    if (!release) return;
     setError(null);
-    createPolicy.mutate(
-      {
-        name: name.trim(),
-        description: description.trim(),
-        environment,
-        target_mode: targetMode,
-        connection_id: conn,
-        sink_id: sink,
-      },
-      { onSuccess: onCreated, onError: (err) => setError(errorMessage(err)) },
-    );
+    try {
+      createPolicy.mutate(
+        {
+          name: name.trim(),
+          description: description.trim(),
+          environment,
+          target_mode: targetMode,
+          connection_id: conn,
+          sink_id: sink,
+        },
+        {
+          onSuccess: onCreated,
+          onError: (err) => setError(errorMessage(err)),
+          onSettled: release,
+        },
+      );
+    } catch (err) {
+      release();
+      throw err;
+    }
   };
 
   return (
@@ -898,7 +912,7 @@ function CreatePolicyForm({
           connections.length === 0 ||
           sinks.length === 0
         }
-        pending={createPolicy.isPending}
+        pending={createLock.isPending || createPolicy.isPending}
         pendingLabel="Creating…"
         size="sm"
       >
@@ -1644,7 +1658,13 @@ function PolicyVersionEditor({
   const [cloneDraftMode, setCloneDraftMode] = useState<'carry' | 'save_first' | 'clone_saved'>(
     'carry',
   );
-  const [cloneSubmitting, setCloneSubmitting] = useState(false);
+  const saveVersionLock = useSubmissionLock();
+  const { run: runSaveVersion } = saveVersionLock;
+  const submitApprovalLock = useSubmissionLock();
+  const saveDetailsLock = useSubmissionLock();
+  const cloneLock = useSubmissionLock();
+  const archiveLock = useSubmissionLock();
+  const restoreLock = useSubmissionLock();
   const [cloneNameError, setCloneNameError] = useState<string | null>(null);
   const [cloneError, setCloneError] = useState<string | null>(null);
 
@@ -2792,35 +2812,37 @@ function PolicyVersionEditor({
     async (options?: {
       restoreFocusOnSuccess?: boolean;
       silent?: boolean;
-    }): Promise<PolicyVersion> => {
-      const normalizedDraft = draft.subsetting
-        ? {
-            ...draft,
-            subsetting: {
-              ...draft.subsetting,
-              targets: draft.subsetting.targets.map((target) => ({
-                ...target,
-                root_predicate: target.root_predicate?.trim() || null,
-              })),
-            },
-          }
-        : draft;
-      const created = await createVersion.mutateAsync(normalizedDraft);
-      if (options?.restoreFocusOnSuccess) {
-        armSaveFocusRestore();
-      }
-      cancelPendingDraftSave();
-      lastPersistedDraftRef.current = null;
-      clearPolicyDraft(user.id, policy.id);
-      setEditState(null);
-      setPendingUndo(null);
-      setShowConflictDiff(false);
-      if (!options?.silent) {
-        setMessage({ tone: 'ok', text: `Saved as draft v${created.version}.` });
-      }
-      return created;
-    },
+    }): Promise<PolicyVersion | undefined> =>
+      runSaveVersion(async () => {
+        const normalizedDraft = draft.subsetting
+          ? {
+              ...draft,
+              subsetting: {
+                ...draft.subsetting,
+                targets: draft.subsetting.targets.map((target) => ({
+                  ...target,
+                  root_predicate: target.root_predicate?.trim() || null,
+                })),
+              },
+            }
+          : draft;
+        const created = await createVersion.mutateAsync(normalizedDraft);
+        if (options?.restoreFocusOnSuccess) {
+          armSaveFocusRestore();
+        }
+        cancelPendingDraftSave();
+        lastPersistedDraftRef.current = null;
+        clearPolicyDraft(user.id, policy.id);
+        setEditState(null);
+        setPendingUndo(null);
+        setShowConflictDiff(false);
+        if (!options?.silent) {
+          setMessage({ tone: 'ok', text: `Saved as draft v${created.version}.` });
+        }
+        return created;
+      }),
     [
+      runSaveVersion,
       createVersion,
       draft,
       armSaveFocusRestore,
@@ -2832,6 +2854,7 @@ function PolicyVersionEditor({
   );
 
   const saveVersion = () => {
+    if (saveVersionLock.isLocked() || createVersion.isPending) return;
     void saveVersionAsync({ restoreFocusOnSuccess: true }).catch((err: unknown) => {
       setMessage({ tone: 'error', text: errorMessage(err) });
     });
@@ -2876,32 +2899,40 @@ function PolicyVersionEditor({
   };
 
   const submitForApproval = () => {
-    if (!latest) return;
+    if (!latest || submitApprovalLock.isLocked() || submitVersion.isPending) return;
+    const release = submitApprovalLock.acquire();
+    if (!release) return;
     setPreSubmitError(null);
-    submitVersion.mutate(latest.version, {
-      onSuccess: (pv) => {
-        setPreSubmitOpen(false);
-        setMessage({
-          tone: 'ok',
-          text: `v${pv.version} submitted for approval.`,
-          action: onNavigate
-            ? {
-                label: 'Open in Approvals',
-                onClick: () =>
-                  onNavigate({
-                    screen: 'approvals',
-                    params: { policyId: policy.id, versionId: pv.id },
-                  }),
-              }
-            : undefined,
-        });
-      },
-      onError: (err) => {
-        const msg = errorMessage(err);
-        setPreSubmitError(msg);
-        setMessage({ tone: 'error', text: msg });
-      },
-    });
+    try {
+      submitVersion.mutate(latest.version, {
+        onSuccess: (pv) => {
+          setPreSubmitOpen(false);
+          setMessage({
+            tone: 'ok',
+            text: `v${pv.version} submitted for approval.`,
+            action: onNavigate
+              ? {
+                  label: 'Open in Approvals',
+                  onClick: () =>
+                    onNavigate({
+                      screen: 'approvals',
+                      params: { policyId: policy.id, versionId: pv.id },
+                    }),
+                }
+              : undefined,
+          });
+        },
+        onError: (err) => {
+          const msg = errorMessage(err);
+          setPreSubmitError(msg);
+          setMessage({ tone: 'error', text: msg });
+        },
+        onSettled: release,
+      });
+    } catch (err) {
+      release();
+      throw err;
+    }
   };
 
   const handleRestoreVersion = (version: PolicyVersion) => {
@@ -3171,84 +3202,138 @@ function PolicyVersionEditor({
 
   const handleSaveDetails = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (saveDetailsLock.isLocked() || updatePolicy.isPending) return;
     if (!editName.trim()) {
       setEditNameError('Policy name is required.');
       setEditError(null);
       focusFieldById('edit-policy-name');
       return;
     }
-    setEditNameError(null);
-    setEditError(null);
-    try {
-      const payload: {
-        name: string;
-        description: string;
-        environment?: PolicyEnvironment;
-        target_mode?: TargetMode;
-        sink_id?: string;
-      } = {
-        name: editName.trim(),
-        description: editDescription.trim(),
-      };
-      if (policy.latest_version === 0) {
-        payload.environment = editEnvironment;
-        payload.target_mode = editTargetMode;
-        payload.sink_id = editSinkId;
+    await saveDetailsLock.run(async () => {
+      setEditNameError(null);
+      setEditError(null);
+      try {
+        const payload: {
+          name: string;
+          description: string;
+          environment?: PolicyEnvironment;
+          target_mode?: TargetMode;
+          sink_id?: string;
+        } = {
+          name: editName.trim(),
+          description: editDescription.trim(),
+        };
+        if (policy.latest_version === 0) {
+          payload.environment = editEnvironment;
+          payload.target_mode = editTargetMode;
+          payload.sink_id = editSinkId;
+        }
+        const updated = await updatePolicy.mutateAsync(payload);
+        setActivePanel('none');
+        setMessage({ tone: 'ok', text: `Updated policy "${updated.name}".` });
+      } catch (err) {
+        setEditError(errorMessage(err));
       }
-      const updated = await updatePolicy.mutateAsync(payload);
-      setActivePanel('none');
-      setMessage({ tone: 'ok', text: `Updated policy "${updated.name}".` });
-    } catch (err) {
-      setEditError(errorMessage(err));
-    }
+    });
   };
 
   const handleCreateClone = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (cloneLock.isLocked() || clonePolicy.isPending) return;
     if (!cloneName.trim()) {
       setCloneNameError('New policy name is required.');
       setCloneError(null);
       focusFieldById('clone-policy-name');
       return;
     }
-    setCloneNameError(null);
-    setCloneError(null);
-    setCloneSubmitting(true);
-    try {
-      const trimmedName = cloneName.trim();
-      const trimmedDescription = cloneDescription.trim();
-      if (dirty && cloneDraftMode === 'carry') {
-        const cloned = await clonePolicy.mutateAsync({
-          sourcePolicyId: policy.id,
-          body: {
-            name: trimmedName,
-            description: trimmedDescription,
-            environment: cloneEnvironment,
-            sink_id: cloneSinkId || undefined,
-            copy_rules: false,
-          },
-        });
-        cancelPendingDraftSave();
-        lastPersistedDraftRef.current = null;
-        transferPolicyDraft(user.id, policy.id, cloned.id, cloned.name, draft);
-        setEditState(null);
-        setPendingUndo(null);
-        setShowConflictDiff(false);
-        onRegisterDirtyGuard?.(null);
-        setActivePanel('none');
-        onScreenMessage?.({
-          tone: 'ok',
-          text: `Cloned policy "${cloned.name}" with your unsaved edits ready as a local draft.`,
-        });
-        onSelectPolicy?.(cloned.id);
-        return;
-      }
+    await cloneLock.run(async () => {
+      setCloneNameError(null);
+      setCloneError(null);
+      try {
+        const trimmedName = cloneName.trim();
+        const trimmedDescription = cloneDescription.trim();
+        if (dirty && cloneDraftMode === 'carry') {
+          const cloned = await clonePolicy.mutateAsync({
+            sourcePolicyId: policy.id,
+            body: {
+              name: trimmedName,
+              description: trimmedDescription,
+              environment: cloneEnvironment,
+              sink_id: cloneSinkId || undefined,
+              copy_rules: false,
+            },
+          });
+          cancelPendingDraftSave();
+          lastPersistedDraftRef.current = null;
+          transferPolicyDraft(user.id, policy.id, cloned.id, cloned.name, draft);
+          setEditState(null);
+          setPendingUndo(null);
+          setShowConflictDiff(false);
+          onRegisterDirtyGuard?.(null);
+          setActivePanel('none');
+          onScreenMessage?.({
+            tone: 'ok',
+            text: `Cloned policy "${cloned.name}" with your unsaved edits ready as a local draft.`,
+          });
+          onSelectPolicy?.(cloned.id);
+          return;
+        }
 
-      if (dirty && cloneDraftMode === 'save_first') {
-        const saved = await saveVersionAsync({ silent: true });
-        setCloneSavedSourceVersion(saved.version);
-        setCloneCopyRules(true);
-        onRegisterDirtyGuard?.(null);
+        if (dirty && cloneDraftMode === 'save_first') {
+          const saved = await saveVersionAsync({ silent: true });
+          if (!saved) return;
+          setCloneSavedSourceVersion(saved.version);
+          setCloneCopyRules(true);
+          onRegisterDirtyGuard?.(null);
+          const cloned = await clonePolicy.mutateAsync({
+            sourcePolicyId: policy.id,
+            body: {
+              name: trimmedName,
+              description: trimmedDescription,
+              environment: cloneEnvironment,
+              sink_id: cloneSinkId || undefined,
+              copy_rules: true,
+              source_version: saved.version,
+            },
+          });
+          setCloneSavedSourceVersion(null);
+          setActivePanel('none');
+          onScreenMessage?.({
+            tone: 'ok',
+            text: `Saved v${saved.version} and cloned policy "${cloned.name}" with draft v1 rules.`,
+          });
+          onSelectPolicy?.(cloned.id);
+          return;
+        }
+
+        if (dirty && cloneDraftMode === 'clone_saved') {
+          const cloned = await clonePolicy.mutateAsync({
+            sourcePolicyId: policy.id,
+            body: {
+              name: trimmedName,
+              description: trimmedDescription,
+              environment: cloneEnvironment,
+              sink_id: cloneSinkId || undefined,
+              copy_rules: policy.latest_version > 0,
+            },
+          });
+          setCloneSavedSourceVersion(null);
+          setActivePanel('none');
+          onScreenMessage?.({
+            tone: 'ok',
+            text: `Cloned policy "${cloned.name}"${cloned.latest_version > 0 ? ' with draft v1 rules' : ''}. Your unsaved edits remain on "${policy.name}".`,
+            action: onSelectPolicy
+              ? {
+                  label: `Open ${cloned.name}`,
+                  onClick: () => onSelectPolicy(cloned.id),
+                }
+              : undefined,
+          });
+          return;
+        }
+
+        const canCopyRules = cloneSavedSourceVersion !== null || policy.latest_version > 0;
+        const shouldCopyRules = canCopyRules && cloneCopyRules;
         const cloned = await clonePolicy.mutateAsync({
           sourcePolicyId: policy.id,
           body: {
@@ -3256,123 +3341,81 @@ function PolicyVersionEditor({
             description: trimmedDescription,
             environment: cloneEnvironment,
             sink_id: cloneSinkId || undefined,
-            copy_rules: true,
-            source_version: saved.version,
+            copy_rules: shouldCopyRules,
+            ...(shouldCopyRules && cloneSavedSourceVersion !== null
+              ? { source_version: cloneSavedSourceVersion }
+              : {}),
           },
         });
         setCloneSavedSourceVersion(null);
         setActivePanel('none');
         onScreenMessage?.({
           tone: 'ok',
-          text: `Saved v${saved.version} and cloned policy "${cloned.name}" with draft v1 rules.`,
+          text: `Cloned policy "${cloned.name}"${cloned.latest_version > 0 ? ' with draft v1 rules' : ''}.`,
         });
         onSelectPolicy?.(cloned.id);
-        return;
+      } catch (err) {
+        setCloneError(errorMessage(err));
       }
-
-      if (dirty && cloneDraftMode === 'clone_saved') {
-        const cloned = await clonePolicy.mutateAsync({
-          sourcePolicyId: policy.id,
-          body: {
-            name: trimmedName,
-            description: trimmedDescription,
-            environment: cloneEnvironment,
-            sink_id: cloneSinkId || undefined,
-            copy_rules: policy.latest_version > 0,
-          },
-        });
-        setCloneSavedSourceVersion(null);
-        setActivePanel('none');
-        onScreenMessage?.({
-          tone: 'ok',
-          text: `Cloned policy "${cloned.name}"${cloned.latest_version > 0 ? ' with draft v1 rules' : ''}. Your unsaved edits remain on "${policy.name}".`,
-          action: onSelectPolicy
-            ? {
-                label: `Open ${cloned.name}`,
-                onClick: () => onSelectPolicy(cloned.id),
-              }
-            : undefined,
-        });
-        return;
-      }
-
-      const canCopyRules = cloneSavedSourceVersion !== null || policy.latest_version > 0;
-      const shouldCopyRules = canCopyRules && cloneCopyRules;
-      const cloned = await clonePolicy.mutateAsync({
-        sourcePolicyId: policy.id,
-        body: {
-          name: trimmedName,
-          description: trimmedDescription,
-          environment: cloneEnvironment,
-          sink_id: cloneSinkId || undefined,
-          copy_rules: shouldCopyRules,
-          ...(shouldCopyRules && cloneSavedSourceVersion !== null
-            ? { source_version: cloneSavedSourceVersion }
-            : {}),
-        },
-      });
-      setCloneSavedSourceVersion(null);
-      setActivePanel('none');
-      onScreenMessage?.({
-        tone: 'ok',
-        text: `Cloned policy "${cloned.name}"${cloned.latest_version > 0 ? ' with draft v1 rules' : ''}.`,
-      });
-      onSelectPolicy?.(cloned.id);
-    } catch (err) {
-      setCloneError(errorMessage(err));
-    } finally {
-      setCloneSubmitting(false);
-    }
+    });
   };
 
   const handleConfirmArchive = async (mode: 'clean' | 'discard' | 'save' = 'clean') => {
-    setArchiveError(null);
-    setArchiveModePending(mode);
-    const draftSnapshot = mode !== 'save' && dirty && editState ? structuredClone(editState) : null;
-    try {
-      let savedVersionNumber: number | null = null;
-      if (mode === 'save' && dirty) {
-        const saved = await saveVersionAsync({ silent: true });
-        savedVersionNumber = saved.version;
-        onRegisterDirtyGuard?.(null);
-      } else {
-        cancelPendingDraftSave();
-        lastPersistedDraftRef.current = null;
-        clearPolicyDraft(user.id, policy.id);
-        setEditState(null);
-        setPendingUndo(null);
-        setShowConflictDiff(false);
-        onRegisterDirtyGuard?.(null);
+    if (archiveLock.isLocked() || archivePolicy.isPending) return;
+    await archiveLock.run(async () => {
+      setArchiveError(null);
+      setArchiveModePending(mode);
+      const draftSnapshot =
+        mode !== 'save' && dirty && editState ? structuredClone(editState) : null;
+      try {
+        let savedVersionNumber: number | null = null;
+        if (mode === 'save' && dirty) {
+          const saved = await saveVersionAsync({ silent: true });
+          if (!saved) return;
+          savedVersionNumber = saved.version;
+          onRegisterDirtyGuard?.(null);
+        } else {
+          cancelPendingDraftSave();
+          lastPersistedDraftRef.current = null;
+          clearPolicyDraft(user.id, policy.id);
+          setEditState(null);
+          setPendingUndo(null);
+          setShowConflictDiff(false);
+          onRegisterDirtyGuard?.(null);
+        }
+        const archived = await archivePolicy.mutateAsync(policy.id);
+        setActivePanel('none');
+        onScreenMessage?.({
+          tone: 'ok',
+          text:
+            savedVersionNumber !== null
+              ? `Saved v${savedVersionNumber} and archived policy "${archived.name}".`
+              : `Archived policy "${archived.name}".`,
+        });
+      } catch (err) {
+        if (draftSnapshot) {
+          lastPersistedDraftRef.current = draftSnapshot;
+          savePolicyDraft(user.id, draftSnapshot);
+          setEditState(draftSnapshot);
+        }
+        setArchiveError(errorMessage(err));
+      } finally {
+        setArchiveModePending(null);
       }
-      const archived = await archivePolicy.mutateAsync(policy.id);
-      setActivePanel('none');
-      onScreenMessage?.({
-        tone: 'ok',
-        text:
-          savedVersionNumber !== null
-            ? `Saved v${savedVersionNumber} and archived policy "${archived.name}".`
-            : `Archived policy "${archived.name}".`,
-      });
-    } catch (err) {
-      if (draftSnapshot) {
-        lastPersistedDraftRef.current = draftSnapshot;
-        savePolicyDraft(user.id, draftSnapshot);
-        setEditState(draftSnapshot);
-      }
-      setArchiveError(errorMessage(err));
-    } finally {
-      setArchiveModePending(null);
-    }
+    });
   };
 
   const handleRestorePolicy = async () => {
-    setMessage(null);
-    try {
-      const restored = await restorePolicy.mutateAsync(policy.id);
-      setMessage({ tone: 'ok', text: `Restored policy "${restored.name}".` });
-    } catch (err) {
-      setMessage({ tone: 'error', text: errorMessage(err) });
-    }
+    if (restoreLock.isLocked() || restorePolicy.isPending) return;
+    await restoreLock.run(async () => {
+      setMessage(null);
+      try {
+        const restored = await restorePolicy.mutateAsync(policy.id);
+        setMessage({ tone: 'ok', text: `Restored policy "${restored.name}".` });
+      } catch (err) {
+        setMessage({ tone: 'error', text: errorMessage(err) });
+      }
+    });
   };
 
   return (
@@ -3507,7 +3550,7 @@ function PolicyVersionEditor({
                 </button>
                 <ActionButton
                   tone="outlined"
-                  pending={restorePolicy.isPending}
+                  pending={restoreLock.isPending || restorePolicy.isPending}
                   pendingLabel="Restoring…"
                   onClick={() => void handleRestorePolicy()}
                   icon={<ArchiveArrowUp className="h-3 w-3" aria-hidden="true" />}
@@ -3561,7 +3604,7 @@ function PolicyVersionEditor({
                   <ActionButton
                     disabled={!editable || !dirty}
                     disabledReason={saveDisabledReason}
-                    pending={createVersion.isPending}
+                    pending={saveVersionLock.isPending || createVersion.isPending}
                     pendingLabel="Saving…"
                     onClick={saveVersion}
                     icon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
@@ -3587,7 +3630,7 @@ function PolicyVersionEditor({
                       tone="outlined"
                       disabled={!editable || dirty || latest?.state !== 'draft'}
                       disabledReason={submitDisabledReason}
-                      pending={submitVersion.isPending}
+                      pending={submitApprovalLock.isPending || submitVersion.isPending}
                       pendingLabel="Submitting…"
                       onClick={openPreSubmitDialog}
                       icon={<Send className="h-3.5 w-3.5" aria-hidden="true" />}
@@ -3759,8 +3802,17 @@ function PolicyVersionEditor({
               </div>
               <FormErrorSummary error={editError} />
               <div className="flex items-center justify-end gap-2 border-t border-slate-200/80 pt-3">
-                <OutlinedButton onClick={() => setActivePanel('none')}>Cancel</OutlinedButton>
-                <ActionButton type="submit" pending={updatePolicy.isPending} pendingLabel="Saving…">
+                <OutlinedButton
+                  disabled={saveDetailsLock.isPending || updatePolicy.isPending}
+                  onClick={() => setActivePanel('none')}
+                >
+                  Cancel
+                </OutlinedButton>
+                <ActionButton
+                  type="submit"
+                  pending={saveDetailsLock.isPending || updatePolicy.isPending}
+                  pendingLabel="Saving…"
+                >
                   Save details
                 </ActionButton>
               </div>
@@ -3921,7 +3973,7 @@ function PolicyVersionEditor({
                   </label>
                 </div>
               </div>
-              {!dirty && cloneSavedSourceVersion !== null && !cloneSubmitting && (
+              {!dirty && cloneSavedSourceVersion !== null && !cloneLock.isPending && (
                 <div
                   role="status"
                   data-testid="clone-saved-version-note"
@@ -3967,7 +4019,7 @@ function PolicyVersionEditor({
                   })()}
                 <div className="flex items-center gap-2">
                   <OutlinedButton
-                    disabled={cloneSubmitting || clonePolicy.isPending}
+                    disabled={cloneLock.isPending || clonePolicy.isPending}
                     onClick={() => {
                       setCloneSavedSourceVersion(null);
                       setActivePanel('none');
@@ -3978,7 +4030,7 @@ function PolicyVersionEditor({
                   </OutlinedButton>
                   <ActionButton
                     type="submit"
-                    pending={cloneSubmitting || clonePolicy.isPending}
+                    pending={cloneLock.isPending || clonePolicy.isPending}
                     pendingLabel={createVersion.isPending ? 'Saving & cloning…' : 'Cloning…'}
                     size="sm"
                   >
@@ -4832,7 +4884,7 @@ function PolicyVersionEditor({
           open={preSubmitOpen}
           policy={policy}
           candidate={latest}
-          submitting={submitVersion.isPending}
+          submitting={submitApprovalLock.isPending || submitVersion.isPending}
           submitError={preSubmitError}
           hasApprover={hasApprover}
           canManageUsers={canManageUsers}

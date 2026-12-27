@@ -13266,4 +13266,144 @@ describe('PipelinesRunsScreen', () => {
     const detailReason = await screen.findByTestId('run-detail-failure-reason');
     expect(detailReason).toHaveTextContent('Run timed out after exceeding 3600s execution timeout');
   });
+
+  it('blocks duplicate CreatePipelineForm submissions on repeated Enter presses and allows retry after error', async () => {
+    const user = userEvent.setup();
+    let createCalls = 0;
+    let resolveFirst: () => void = () => {};
+    server.use(
+      http.post(`${API_BASE}/pipelines`, async ({ request }) => {
+        createCalls += 1;
+        const body = (await request.json()) as { name: string };
+        if (createCalls === 1) {
+          await new Promise<void>((resolve) => {
+            resolveFirst = resolve;
+          });
+          return HttpResponse.json(
+            { error: { code: 'INTERNAL', message: 'temporary pipeline create failure' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json(
+          {
+            ...createInitialMockState().pipelines[0],
+            id: '00000000-0000-4000-8000-000000000099',
+            name: body.name,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+
+    const form = screen.getByRole('form', { name: /create pipeline/i });
+    await within(form).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    const nameInput = within(form).getByLabelText(/pipeline name/i);
+    await user.type(nameInput, 'single-flight-pipeline');
+    await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+    await waitFor(() => expect(within(form).getByLabelText(/policy version/i)).toHaveValue('2'));
+
+    nameInput.focus();
+    await user.keyboard('{Enter}{Enter}');
+    fireEvent.submit(form);
+
+    const submitBtn = await within(form).findByRole('button', { name: /creating…/i });
+    expect(createCalls).toBe(1);
+    expect(submitBtn).not.toBeDisabled();
+    expect(submitBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(submitBtn).toHaveAttribute('aria-busy', 'true');
+
+    resolveFirst();
+    expect(await within(form).findByRole('alert')).toHaveTextContent(
+      /temporary pipeline create failure/i,
+    );
+
+    // Retry after failure must succeed cleanly.
+    await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
+    await waitFor(() => expect(createCalls).toBe(2));
+  });
+
+  it('isolates concurrent pipeline JSON exports per row so settling one does not unlock another', async () => {
+    const createObjectUrlSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockReturnValue('blob:mock-concurrent-export');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const callsById: Record<string, number> = {};
+    const resolversById: Record<string, () => void> = {};
+
+    server.use(
+      http.get(`${API_BASE}/pipelines/:id/export`, async ({ params }) => {
+        const id = String(params.id);
+        callsById[id] = (callsById[id] ?? 0) + 1;
+        await new Promise<void>((resolve) => {
+          resolversById[id] = resolve;
+        });
+        return HttpResponse.json({
+          schema_version: 1,
+          exported_at: '2026-12-26T00:00:00Z',
+          pipeline: { id },
+        });
+      }),
+    );
+
+    try {
+      const user = userEvent.setup();
+      renderAppAs('riley.operator', 'pipelines');
+
+      const exportClinicalBtn = await screen.findByRole('button', {
+        name: /export json for clinical-lowerenv-to-clickhouse/i,
+      });
+      const exportClaimsBtn = await screen.findByRole('button', {
+        name: /export json for claims-to-iceberg-lake/i,
+      });
+
+      // Start export on pipeline A.
+      exportClinicalBtn.focus();
+      await user.keyboard('{Enter}');
+      await waitFor(() => expect(exportClinicalBtn).toHaveTextContent('Exporting…'));
+      expect(exportClinicalBtn).toHaveFocus();
+      expect(exportClinicalBtn).not.toBeDisabled();
+      expect(exportClinicalBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(exportClinicalBtn).toHaveAttribute('aria-busy', 'true');
+
+      // Start export on pipeline B while A is still in flight -> both stay busy & locked.
+      await user.click(exportClaimsBtn);
+      await waitFor(() => expect(exportClaimsBtn).toHaveTextContent('Exporting…'));
+      expect(exportClinicalBtn).toHaveTextContent('Exporting…');
+      expect(exportClinicalBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(exportClinicalBtn).toHaveAttribute('aria-busy', 'true');
+      expect(exportClaimsBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(exportClaimsBtn).toHaveAttribute('aria-busy', 'true');
+
+      // Re-clicking both in-flight buttons must not start duplicate exports.
+      await user.click(exportClinicalBtn);
+      await user.click(exportClaimsBtn);
+      expect(callsById[PIPELINE_CLINICAL]).toBe(1);
+      expect(callsById[PIPELINE_CLAIMS]).toBe(1);
+
+      // Settle B first -> B unlocks while A stays busy and non-reentrant.
+      resolversById[PIPELINE_CLAIMS]?.();
+      await waitFor(() => expect(exportClaimsBtn).toHaveTextContent('Export JSON'));
+      expect(exportClaimsBtn).not.toHaveAttribute('aria-disabled');
+      expect(exportClaimsBtn).not.toHaveAttribute('aria-busy');
+
+      expect(exportClinicalBtn).toHaveTextContent('Exporting…');
+      expect(exportClinicalBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(exportClinicalBtn).toHaveAttribute('aria-busy', 'true');
+      await user.click(exportClinicalBtn);
+      expect(callsById[PIPELINE_CLINICAL]).toBe(1);
+
+      // Settle A -> A unlocks cleanly.
+      resolversById[PIPELINE_CLINICAL]?.();
+      await waitFor(() => expect(exportClinicalBtn).toHaveTextContent('Export JSON'));
+      expect(exportClinicalBtn).not.toHaveAttribute('aria-disabled');
+      expect(exportClinicalBtn).not.toHaveAttribute('aria-busy');
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+    }
+  });
 });

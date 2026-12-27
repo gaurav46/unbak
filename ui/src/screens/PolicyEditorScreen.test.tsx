@@ -6632,3 +6632,407 @@ describe('BulkColumnActionBar', () => {
     expect(onBulkDeny).not.toHaveBeenCalled();
   });
 });
+
+describe('PolicyEditorScreen submission locks and re-entry protection', () => {
+  it('blocks duplicate CreatePolicyForm submissions on repeated Enter presses and allows retry after failure', async () => {
+    const user = userEvent.setup();
+    let createCalls = 0;
+    let resolveFirst: () => void = () => {};
+    server.use(
+      http.post(`${API_BASE}/policies`, async ({ request }) => {
+        createCalls += 1;
+        const body = (await request.json()) as {
+          name: string;
+          description: string;
+          environment: 'lower-env' | 'prod-analytics';
+          target_mode: 'raw' | 'lake';
+          connection_id: string;
+          sink_id: string;
+        };
+        if (createCalls === 1) {
+          await new Promise<void>((resolve) => {
+            resolveFirst = resolve;
+          });
+          return HttpResponse.json(
+            { error: { code: 'INTERNAL', message: 'temporary policy create failure' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8008-000000000099',
+            name: body.name,
+            description: body.description,
+            environment: body.environment,
+            target_mode: body.target_mode,
+            connection_id: body.connection_id,
+            sink_id: body.sink_id,
+            latest_version: 0,
+            approved_version: null,
+            archived_at: null,
+            created_at: '2026-12-26T00:00:00Z',
+            updated_at: '2026-12-26T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await user.click(screen.getByRole('button', { name: /new policy/i }));
+
+    const form = screen.getByRole('form', { name: /create policy/i });
+    const nameInput = within(form).getByLabelText(/^name$/i);
+    await user.type(nameInput, 'Single Flight Policy');
+
+    await user.keyboard('{Enter}{Enter}');
+    fireEvent.submit(form);
+
+    const submitBtn = await within(form).findByRole('button', { name: /creating…/i });
+    expect(createCalls).toBe(1);
+    expect(submitBtn).not.toBeDisabled();
+    expect(submitBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(submitBtn).toHaveAttribute('aria-busy', 'true');
+
+    resolveFirst();
+    expect(await within(form).findByRole('alert')).toHaveTextContent(
+      /temporary policy create failure/i,
+    );
+
+    // Retry after failure must succeed cleanly.
+    await user.click(within(form).getByRole('button', { name: /^create policy$/i }));
+    await waitFor(() => expect(createCalls).toBe(2));
+  });
+
+  it('blocks duplicate Edit policy details submissions, disables Cancel while pending, and re-enables Cancel on settle', async () => {
+    const user = userEvent.setup();
+    let patchCalls = 0;
+    let resolvePatch: () => void = () => {};
+    server.use(
+      http.patch(`${API_BASE}/policies/${POLICY_CLINICAL}`, async () => {
+        patchCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolvePatch = resolve;
+        });
+        return HttpResponse.json(
+          { error: { code: 'INTERNAL', message: 'simulated details save error' } },
+          { status: 500 },
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await user.click(screen.getByRole('button', { name: /edit details/i }));
+
+    const form = screen.getByRole('form', { name: /edit policy details/i });
+    const nameInput = within(form).getByLabelText(/policy name/i);
+    const cancelBtn = within(form).getByRole('button', { name: /^cancel$/i });
+    expect(cancelBtn).toBeEnabled();
+
+    await user.type(nameInput, ' v2');
+    await user.keyboard('{Enter}{Enter}');
+    fireEvent.submit(form);
+
+    const saveBtn = await within(form).findByRole('button', { name: /saving…/i });
+    expect(patchCalls).toBe(1);
+    expect(saveBtn).not.toBeDisabled();
+    expect(saveBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(saveBtn).toHaveAttribute('aria-busy', 'true');
+    expect(cancelBtn).toBeDisabled();
+
+    resolvePatch();
+    expect(await within(form).findByRole('alert')).toHaveTextContent(
+      /simulated details save error/i,
+    );
+    expect(cancelBtn).toBeEnabled();
+  });
+
+  it('guards multi-step save_first clone mode under one lock across both version save and clone phases', async () => {
+    const user = userEvent.setup();
+    const stewardId = '00000000-0000-4000-8001-000000000002';
+    let versionCalls = 0;
+    let cloneCalls = 0;
+    let resolveVersion: () => void = () => {};
+    let resolveClone: () => void = () => {};
+
+    server.use(
+      http.post(`${API_BASE}/policies/${POLICY_CLINICAL}/versions`, async ({ request }) => {
+        versionCalls += 1;
+        const body = (await request.json()) as Record<string, unknown>;
+        await new Promise<void>((resolve) => {
+          resolveVersion = resolve;
+        });
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000044',
+            policy_id: POLICY_CLINICAL,
+            version: 4,
+            state: 'draft',
+            definition: body,
+            created_by: stewardId,
+            created_at: '2026-12-26T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+      http.post(`${API_BASE}/policies/${POLICY_CLINICAL}/clone`, async ({ request }) => {
+        cloneCalls += 1;
+        const body = (await request.json()) as {
+          name: string;
+          description?: string;
+          environment?: 'lower-env' | 'prod-analytics';
+          sink_id?: string;
+        };
+        await new Promise<void>((resolve) => {
+          resolveClone = resolve;
+        });
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8008-000000000088',
+            name: body.name,
+            description: body.description ?? '',
+            environment: body.environment ?? 'lower-env',
+            target_mode: 'raw',
+            connection_id: CONN_CLINICAL,
+            sink_id: body.sink_id ?? SINK_ICEBERG,
+            latest_version: 1,
+            approved_version: null,
+            archived_at: null,
+            created_at: '2026-12-26T00:00:00Z',
+            updated_at: '2026-12-26T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    const entityInput = await screen.findByLabelText(/entity type/i);
+    await user.clear(entityInput);
+    await user.type(entityInput, 'patient_locked_clone');
+    expect(await screen.findByTestId('unsaved-changes-badge')).toBeInTheDocument();
+
+    await user.click(screen.getByRole('button', { name: /^clone$/i }));
+    const form = screen.getByRole('form', { name: /clone policy/i });
+    await user.click(within(form).getByRole('radio', { name: /save as v4 first, then clone v4/i }));
+    const cloneNameInput = within(form).getByLabelText(/^new policy name$/i);
+    await user.clear(cloneNameInput);
+    await user.type(cloneNameInput, 'Locked Save First Clone');
+
+    // Repeated Enter while version save is in flight must not issue a second version save.
+    await user.keyboard('{Enter}{Enter}');
+    fireEvent.submit(form);
+    await waitFor(() => expect(versionCalls).toBe(1));
+    expect(cloneCalls).toBe(0);
+
+    // Resolve version save -> clone phase starts; repeated Enter must not re-run version save or clone.
+    resolveVersion();
+    await waitFor(() => expect(cloneCalls).toBe(1));
+    await user.keyboard('{Enter}');
+    fireEvent.submit(form);
+    expect(versionCalls).toBe(1);
+    expect(cloneCalls).toBe(1);
+
+    resolveClone();
+    await waitFor(() => {
+      expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+        /saved v4 and cloned policy "Locked Save First Clone"/i,
+      );
+    });
+  });
+
+  it('blocks duplicate saveVersion, submitForApproval, save-then-archive, and restorePolicy mutations and preserves focus', async () => {
+    const user = userEvent.setup();
+    const stewardId = '00000000-0000-4000-8001-000000000002';
+    let saveCalls = 0;
+    let resolveSave: () => void = () => {};
+    let submitCalls = 0;
+    let resolveSubmit: () => void = () => {};
+    let archiveVersionCalls = 0;
+    let resolveArchiveVersion: () => void = () => {};
+    let archiveCalls = 0;
+    let resolveArchive: () => void = () => {};
+    let restoreCalls = 0;
+    let resolveRestore: () => void = () => {};
+
+    const prodPolicyId = '00000000-0000-4000-8008-000000000003';
+    const legacyPolicyId = '44444444-4444-4444-4444-444444444404';
+
+    server.use(
+      http.post(`${API_BASE}/policies/${POLICY_CLINICAL}/versions`, async ({ request }) => {
+        saveCalls += 1;
+        const body = (await request.json()) as Record<string, unknown>;
+        await new Promise<void>((resolve) => {
+          resolveSave = resolve;
+        });
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000045',
+            policy_id: POLICY_CLINICAL,
+            version: 4,
+            state: 'draft',
+            definition: body,
+            created_by: stewardId,
+            created_at: '2026-12-26T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+      http.post(`${API_BASE}/policies/${prodPolicyId}/versions/:v/submit`, async ({ params }) => {
+        submitCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveSubmit = resolve;
+        });
+        return HttpResponse.json({
+          id: '00000000-0000-4000-8009-000000000021',
+          policy_id: prodPolicyId,
+          version: Number(params.v),
+          state: 'in_review',
+          definition: { tables: [] },
+          created_by: stewardId,
+          created_at: '2026-12-26T00:00:00Z',
+        });
+      }),
+      http.post(`${API_BASE}/policies/${prodPolicyId}/versions`, async ({ request }) => {
+        archiveVersionCalls += 1;
+        const body = (await request.json()) as Record<string, unknown>;
+        await new Promise<void>((resolve) => {
+          resolveArchiveVersion = resolve;
+        });
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000022',
+            policy_id: prodPolicyId,
+            version: 2,
+            state: 'draft',
+            definition: body,
+            created_by: stewardId,
+            created_at: '2026-12-26T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+      http.post(`${API_BASE}/policies/${prodPolicyId}/archive`, async () => {
+        archiveCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveArchive = resolve;
+        });
+        return HttpResponse.json({
+          id: prodPolicyId,
+          name: 'Analytics Prod Export',
+          description: '',
+          environment: 'prod-analytics',
+          target_mode: 'lake',
+          connection_id: CONN_CLAIMS,
+          sink_id: SINK_ICEBERG,
+          latest_version: 2,
+          approved_version: null,
+          archived_at: '2026-12-26T00:00:00Z',
+          created_at: '2026-12-26T00:00:00Z',
+          updated_at: '2026-12-26T00:00:00Z',
+        });
+      }),
+      http.post(`${API_BASE}/policies/${legacyPolicyId}/restore`, async () => {
+        restoreCalls += 1;
+        await new Promise<void>((resolve) => {
+          resolveRestore = resolve;
+        });
+        return HttpResponse.json({
+          id: legacyPolicyId,
+          name: 'Legacy Billing Masking',
+          description: '',
+          environment: 'lower-env',
+          target_mode: 'raw',
+          connection_id: CONN_CLAIMS,
+          sink_id: SINK_ICEBERG,
+          latest_version: 1,
+          approved_version: 1,
+          archived_at: null,
+          created_at: '2026-12-26T00:00:00Z',
+          updated_at: '2026-12-26T00:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    // 1. Save version: rapid Enter presses issue a single POST /versions and preserve focus.
+    const entityInput = await screen.findByLabelText(/entity type/i);
+    await user.clear(entityInput);
+    await user.type(entityInput, 'patient_single_save');
+    const saveBtn = screen.getByRole('button', { name: /save as v4 \(draft\)/i });
+    saveBtn.focus();
+    await user.keyboard('{Enter}{Enter}');
+    await waitFor(() => expect(saveCalls).toBe(1));
+    expect(saveBtn).toHaveFocus();
+    expect(saveBtn).not.toBeDisabled();
+    expect(saveBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(saveBtn).toHaveAttribute('aria-busy', 'true');
+    resolveSave();
+    await waitFor(() => expect(saveBtn).not.toHaveAttribute('aria-busy'));
+
+    // 2. Submit for approval: rapid clicks on confirm submit issue a single POST /submit.
+    const sidebar = screen.getByRole('complementary', { name: /^policies$/i });
+    await user.click(within(sidebar).getByRole('button', { name: /analytics prod export/i }));
+    await screen.findByRole('heading', { name: 'Analytics Prod Export' });
+    await user.click(await screen.findByRole('button', { name: /submit v1 for approval/i }));
+    const dialog = await screen.findByRole('dialog');
+    const confirmSubmitBtn = within(dialog).getByRole('button', { name: /confirm & submit v1/i });
+    confirmSubmitBtn.focus();
+    await user.keyboard('{Enter}{Enter}');
+    await waitFor(() => expect(submitCalls).toBe(1));
+    expect(confirmSubmitBtn).toHaveFocus();
+    resolveSubmit();
+    await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
+
+    // 3. Save-then-archive: rapid clicks across both save and archive phases issue 1 save + 1 archive.
+    const prodEntity = await screen.findByLabelText(/entity type/i);
+    await user.clear(prodEntity);
+    await user.type(prodEntity, 'claim_archive_lock');
+    await user.click(screen.getByRole('button', { name: /^archive$/i }));
+    const archiveRegion = screen.getByRole('region', { name: /archive policy confirmation/i });
+    const saveAndArchiveBtn = within(archiveRegion).getByRole('button', {
+      name: /save as v2 & archive/i,
+    });
+    saveAndArchiveBtn.focus();
+    await user.keyboard('{Enter}{Enter}');
+    await waitFor(() => expect(archiveVersionCalls).toBe(1));
+    expect(archiveCalls).toBe(0);
+
+    resolveArchiveVersion();
+    await waitFor(() => expect(archiveCalls).toBe(1));
+    await user.keyboard('{Enter}');
+    expect(archiveVersionCalls).toBe(1);
+    expect(archiveCalls).toBe(1);
+    resolveArchive();
+    await waitFor(() =>
+      expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+        /saved v2 and archived policy "Analytics Prod Export"/i,
+      ),
+    );
+
+    // 4. Restore policy: rapid Enter presses issue a single POST /restore and preserve focus.
+    await user.click(within(sidebar).getByRole('switch', { name: /show archived/i }));
+    await user.click(
+      await within(sidebar).findByRole('button', { name: /legacy billing masking/i }),
+    );
+    await screen.findByRole('heading', { name: 'Legacy Billing Masking' });
+    const restoreBtn = screen.getByRole('button', { name: /^restore$/i });
+    restoreBtn.focus();
+    await user.keyboard('{Enter}{Enter}');
+    await waitFor(() => expect(restoreCalls).toBe(1));
+    expect(restoreBtn).toHaveFocus();
+    expect(restoreBtn).not.toBeDisabled();
+    expect(restoreBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(restoreBtn).toHaveAttribute('aria-busy', 'true');
+    resolveRestore();
+    await waitFor(() =>
+      expect(screen.getByText(/restored policy "Legacy Billing Masking"/i)).toBeInTheDocument(),
+    );
+  });
+});
