@@ -4132,8 +4132,7 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn deid_transform_binds_predicates_once_per_schema_across_batches() {
+    async fn build_bind_once_transform() -> DeidTransform {
         let col = |name: &str, ordinal: u32, logical_type: LogicalType, pk: bool| ColumnMeta {
             name: name.to_owned(),
             ordinal,
@@ -4191,7 +4190,12 @@ mod tests {
             .collect();
         let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
         let keys = test_keys().await;
-        let xform = DeidTransform::from_plan(plan, &keys).await.expect("xform");
+        DeidTransform::from_plan(plan, &keys).await.expect("xform")
+    }
+
+    #[tokio::test]
+    async fn deid_transform_binds_predicates_once_per_schema_across_batches() {
+        let xform = build_bind_once_transform().await;
 
         let batch1 = exclusion_test_batch();
         let (out1, stats1) = xform.apply_inner_with_stats(&batch1).expect("batch 1");

@@ -104,6 +104,9 @@ fn collect_propagation_edges(
         if !active_tables.contains(&vfk.child_table) || !active_tables.contains(&vfk.parent_table) {
             continue;
         }
+        if cycle_break_set.contains(&(&vfk.child_table, vfk.name.as_str())) {
+            continue;
+        }
         let column_pairs = vfk
             .child_columns
             .iter()
@@ -118,6 +121,13 @@ fn collect_propagation_edges(
             column_pairs,
         });
     }
+    edges.sort_by(|a, b| {
+        a.child_table
+            .cmp(&b.child_table)
+            .then_with(|| a.is_virtual.cmp(&b.is_virtual))
+            .then_with(|| a.constraint_name.cmp(&b.constraint_name))
+            .then_with(|| a.parent_table.cmp(&b.parent_table))
+    });
     edges
 }
 
@@ -176,7 +186,8 @@ pub(crate) fn propagate_fk_rules(
     }
 
     let mut inheritance: BTreeMap<(TableId, String), ResolvedFkInheritance> = BTreeMap::new();
-    let max_iterations = edges.len().saturating_add(2);
+    let total_column_pairs: usize = edges.iter().map(|edge| edge.column_pairs.len()).sum();
+    let max_iterations = total_column_pairs.saturating_add(2);
 
     for _ in 0..max_iterations {
         let mut changed = false;
@@ -232,6 +243,11 @@ fn apply_edge_propagation(
     };
 
     if matches!(child_col_policy.rule, ColumnRule::Drop) || child_col_policy.fk_override {
+        return Ok(false);
+    }
+
+    // Avoid recording self-referential inheritance on cyclic (A.id -> B.id -> A.id) or self-FK edges.
+    if parent_origin.source_table == edge.child_table && parent_origin.source_column == child_col {
         return Ok(false);
     }
 

@@ -767,6 +767,7 @@ fn propagatable_signature(rule: &PolicyColumnRule) -> Option<PropagatableSignatu
         ColumnAction::CharacterScramble => {
             let params = rule.transform_params.as_ref()?;
             if params.consistent == Some(true)
+                && key_name.is_some()
                 && params
                     .consistent_with
                     .as_deref()
@@ -867,6 +868,13 @@ fn resolve_policy_fk_inheritance<'a>(
         if !active_tables.contains_key(&child_key) || !active_tables.contains_key(&parent_key) {
             continue;
         }
+        if cycle_breaks.contains(&(
+            vfk.child_schema.as_str(),
+            vfk.child_table.as_str(),
+            vfk.name.as_str(),
+        )) {
+            continue;
+        }
         let column_pairs = vfk
             .child_columns
             .iter()
@@ -883,6 +891,25 @@ fn resolve_policy_fk_inheritance<'a>(
             column_pairs,
         });
     }
+
+    edges.sort_by(|a, b| {
+        (
+            a.child_schema,
+            a.child_table,
+            a.is_virtual,
+            a.constraint_name,
+            a.parent_schema,
+            a.parent_table,
+        )
+            .cmp(&(
+                b.child_schema,
+                b.child_table,
+                b.is_virtual,
+                b.constraint_name,
+                b.parent_schema,
+                b.parent_table,
+            ))
+    });
 
     if edges.is_empty() {
         return BTreeMap::new();
@@ -912,7 +939,8 @@ fn resolve_policy_fk_inheritance<'a>(
     let mut resolved_sig: BTreeMap<(&'a str, &'a str, &'a str), PropagatableSignature> =
         BTreeMap::new();
 
-    let max_iterations = edges.len().saturating_add(2);
+    let total_column_pairs: usize = edges.iter().map(|e| e.column_pairs.len()).sum();
+    let max_iterations = total_column_pairs.saturating_add(2);
     for _ in 0..max_iterations {
         let mut changed = false;
         for edge in &edges {
@@ -926,6 +954,12 @@ fn resolve_policy_fk_inheritance<'a>(
                 else {
                     continue;
                 };
+                if parent_origin.source_schema == edge.child_schema
+                    && parent_origin.source_table == edge.child_table
+                    && parent_origin.source_column == *child_col
+                {
+                    continue;
+                }
                 let Some(child_rule) = child_cols.get(*child_col).copied() else {
                     continue;
                 };
@@ -4595,5 +4629,141 @@ mod tests {
             crate::models::FkInheritanceStatus::Conflict
         );
         assert!(conflict_fk.conflict_reason.is_some());
+    }
+
+    #[test]
+    fn privacy_summary_requires_key_name_for_character_scramble_propagation() {
+        let policy_id = Uuid::new_v4();
+        let snapshot_id = Uuid::new_v4();
+        let parent_col_id = Uuid::new_v4();
+        let child_col_id = Uuid::new_v4();
+
+        let catalog_tables = vec![
+            CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                estimated_rows: Some(10),
+                estimated_bytes: None,
+                description: None,
+                primary_key: vec!["patient_code".to_owned()],
+                foreign_keys: Vec::new(),
+                columns: vec![CatalogColumnDto {
+                    id: parent_col_id,
+                    name: "patient_code".to_owned(),
+                    ordinal: 0,
+                    native_type: "varchar".to_owned(),
+                    logical_type: "Utf8".to_owned(),
+                    nullable: false,
+                    is_primary_key: true,
+                    classification_label: Some("phi.direct".to_owned()),
+                    description: None,
+                    unsupported_reason: None,
+                }],
+            },
+            CatalogTableDto {
+                id: Uuid::new_v4(),
+                schema_name: "dbo".to_owned(),
+                table_name: "encounters".to_owned(),
+                estimated_rows: Some(20),
+                estimated_bytes: None,
+                description: None,
+                primary_key: Vec::new(),
+                foreign_keys: vec![crate::models::CatalogFkDto {
+                    constraint_name: "fk_encounters_patient_code".to_owned(),
+                    columns: vec!["patient_code".to_owned()],
+                    referenced_schema: "dbo".to_owned(),
+                    referenced_table: "patients".to_owned(),
+                    referenced_columns: vec!["patient_code".to_owned()],
+                }],
+                columns: vec![CatalogColumnDto {
+                    id: child_col_id,
+                    name: "patient_code".to_owned(),
+                    ordinal: 0,
+                    native_type: "varchar".to_owned(),
+                    logical_type: "Utf8".to_owned(),
+                    nullable: false,
+                    is_primary_key: false,
+                    classification_label: Some("phi.direct".to_owned()),
+                    description: None,
+                    unsupported_reason: None,
+                }],
+            },
+        ];
+
+        let mut approved_labels = BTreeMap::new();
+        approved_labels.insert(parent_col_id, ClassificationLabel::PhiDirect);
+        approved_labels.insert(child_col_id, ClassificationLabel::PhiDirect);
+
+        let definition = PolicyDefinition {
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            tables: vec![
+                PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "patients".to_owned(),
+                    mode: TableMode::DeIdentify,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "patient_code".to_owned(),
+                        action: ColumnAction::CharacterScramble,
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: Some(crate::models::TransformParams {
+                            consistent: Some(true),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    }],
+                    rows: Vec::new(),
+                },
+                PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "encounters".to_owned(),
+                    mode: TableMode::DeIdentify,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "patient_code".to_owned(),
+                        action: ColumnAction::Keep,
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    }],
+                    rows: Vec::new(),
+                },
+            ],
+        };
+
+        let summary = compute_policy_privacy_summary(&PolicyPrivacySummaryInput {
+            policy_id,
+            snapshot_id: Some(snapshot_id),
+            environment: PolicyEnvironment::LowerEnv,
+            definition: &definition,
+            catalog_tables: &catalog_tables,
+            approved_labels: &approved_labels,
+            suggestions: &[],
+            custom_rule_packs: &[],
+            transform_presets: &[],
+        });
+
+        let child = summary
+            .columns
+            .iter()
+            .find(|c| c.table_ref == "dbo.encounters" && c.column_name == "patient_code")
+            .expect("child column present");
+        assert!(
+            child.fk_inheritance.is_none(),
+            "CharacterScramble without key_name must not propagate in privacy summary"
+        );
+        assert_eq!(child.status, PrivacyStatus::AtRisk);
     }
 }

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { CatalogTable, PolicyDefinition } from '../api/types';
 import {
   buildCatalogKeyRoleMap,
+  buildFkInheritanceMap,
   fkColumnKey,
   resolvePolicyFkInheritance,
   summarizeFkInheritance,
@@ -240,5 +241,34 @@ describe('fkInheritance helpers', () => {
     const map = resolvePolicyFkInheritance(def, catalogTables);
     expect(map.get(fkColumnKey('dbo.encounters', 'patient_id'))?.status).toBe('conflict');
     expect(map.get(fkColumnKey('dbo.claims', 'patient_id'))).toBeUndefined();
+  });
+
+  it('guards partial privacy summaries omitting columns and requires key_name for character_scramble propagation', () => {
+    expect(buildFkInheritanceMap({} as never).size).toBe(0);
+
+    const def: PolicyDefinition = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'patients',
+          mode: 'de_identify',
+          columns: [
+            {
+              column: 'patient_id',
+              action: 'character_scramble',
+              transform_params: { consistent: true },
+            },
+          ],
+        },
+        {
+          schema_name: 'dbo',
+          table_name: 'encounters',
+          mode: 'de_identify',
+          columns: [{ column: 'patient_id', action: 'keep' }],
+        },
+      ],
+    };
+    const map = resolvePolicyFkInheritance(def, catalogTables);
+    expect(map.get(fkColumnKey('dbo.encounters', 'patient_id'))).toBeUndefined();
   });
 });

@@ -2549,23 +2549,42 @@ describe('PolicyEditorScreen', () => {
     const entityType = await screen.findByLabelText(/entity type/i);
     await waitFor(() => expect(capturedBodies.length).toBeGreaterThanOrEqual(1));
 
-    // Verify initial payload projects only privacy-relevant fields (no subsetting/rows/entity_type/key_name).
+    // Verify initial payload projects only privacy-relevant fields (including FK propagation inputs,
+    // while omitting subsetting/rows/entity_type/comment/preset_id).
     const initialWithDef = capturedBodies.find(
       (b) => typeof b === 'object' && b !== null && 'definition' in b,
     ) as
       | {
           definition?: {
             subsetting?: unknown;
+            virtual_foreign_keys?: unknown;
             tables: Array<Record<string, unknown> & { columns: Array<Record<string, unknown>> }>;
           };
         }
       | undefined;
     expect(initialWithDef?.definition).toBeDefined();
     expect('subsetting' in initialWithDef!.definition!).toBe(false);
+    const allowedDefKeys = new Set(['tables', 'virtual_foreign_keys']);
+    for (const key of Object.keys(initialWithDef!.definition!)) {
+      expect(allowedDefKeys.has(key)).toBe(true);
+    }
+    const allowedColKeys = new Set([
+      'action',
+      'classification',
+      'column',
+      'fk_override',
+      'key_name',
+      'transform_params',
+    ]);
     for (const tbl of initialWithDef!.definition!.tables) {
       expect(Object.keys(tbl).sort()).toEqual(['columns', 'mode', 'schema_name', 'table_name']);
       for (const col of tbl.columns) {
-        expect(Object.keys(col).sort()).toEqual(['action', 'classification', 'column']);
+        expect(col).toHaveProperty('action');
+        expect(col).toHaveProperty('classification');
+        expect(col).toHaveProperty('column');
+        for (const key of Object.keys(col)) {
+          expect(allowedColKeys.has(key)).toBe(true);
+        }
       }
     }
 

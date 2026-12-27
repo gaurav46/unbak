@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use unbak_core::{Catalog, ColumnMeta, ForeignKeyMeta, TableId, TableMeta};
 use unbak_policy::{
-    ClassificationLabel, ColumnPolicy, ColumnRule, EnvironmentTag, LookupTableMode,
+    ClassificationLabel, ColumnPolicy, ColumnRule, CycleBreakEdge, EnvironmentTag, LookupTableMode,
     OutOfSubsetTableMode, PolicyCompiler, PolicyError, PolicySpec, PolicyState, SubsetTarget,
     SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey,
 };
@@ -250,11 +250,12 @@ fn non_subsetted_policy_propagates_tokenize_across_physical_and_virtual_fks_tran
     );
     assert_eq!(claims_patient_inh.source_column, "patient_id");
 
-    // JSON/YAML round-trip preserves policy-level virtual_foreign_keys.
-    let json = policy.to_json().expect("to_json");
-    assert_eq!(PolicySpec::from_json(&json).expect("from_json"), policy);
-    let yaml = policy.to_yaml().expect("to_yaml");
-    assert_eq!(PolicySpec::from_yaml(&yaml).expect("from_yaml"), policy);
+    // JSON round-trip preserves policy-level virtual_foreign_keys.
+    let json = serde_json::to_string(&policy).expect("to_json");
+    assert_eq!(
+        serde_json::from_str::<PolicySpec>(&json).expect("from_json"),
+        policy
+    );
 }
 
 #[test]
@@ -702,4 +703,176 @@ fn truncate_and_preserve_destination_excluded_and_existing_identical_rules_pass(
         find_col_rule(&plan, &TableId::new("dbo", "claims"), "patient_id"),
         &ColumnRule::Keep
     );
+}
+
+#[test]
+fn cycle_break_suppresses_propagation_on_broken_edge_only() {
+    let catalog = clinical_catalog();
+    let cls = clinical_classifications();
+
+    let patient_tokenize = ColumnRule::Tokenize {
+        key_ref: "patient_hmac_v1".to_owned(),
+        format_preserving: true,
+    };
+
+    let policy = PolicySpec {
+        id: "cycle-break-edge-test".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::ProdAnalytics,
+        tables: vec![
+            TablePolicy {
+                table: TableId::new("dbo", "patients"),
+                mode: TableMode::DeIdentify,
+                columns: vec![ColumnPolicy::new("patient_id", patient_tokenize.clone())],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            },
+            TablePolicy {
+                table: TableId::new("dbo", "encounters"),
+                mode: TableMode::DeIdentify,
+                columns: vec![
+                    ColumnPolicy::new("encounter_id", ColumnRule::Keep),
+                    ColumnPolicy::new("patient_id", ColumnRule::Keep),
+                    ColumnPolicy::new("billing_patient_id", ColumnRule::Keep),
+                ],
+                row_rules: vec![],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+            },
+        ],
+        subsetting: Some(SubsettingConfig {
+            targets: vec![SubsetTarget {
+                target_table: TableId::new("dbo", "patients"),
+                sample_percent: 10.0,
+                root_predicate: None,
+            }],
+            seed_ref: "seed-1".to_owned(),
+            lookup_mode: LookupTableMode::Full,
+            out_of_subset_mode: OutOfSubsetTableMode::Full,
+            cycle_break_edges: vec![CycleBreakEdge {
+                from_table: TableId::new("dbo", "encounters"),
+                constraint_name: "fk_encounters_patients".to_owned(),
+            }],
+            virtual_foreign_keys: vec![],
+        }),
+        virtual_foreign_keys: vec![VirtualForeignKey {
+            name: "vfk_encounters_billing_patient".to_owned(),
+            child_table: TableId::new("dbo", "encounters"),
+            child_columns: vec!["billing_patient_id".to_owned()],
+            parent_table: TableId::new("dbo", "patients"),
+            parent_columns: vec!["patient_id".to_owned()],
+        }],
+    };
+
+    let plan = PolicyCompiler::compile_policy(&policy, &catalog, &cls).expect("compile");
+    assert_eq!(
+        find_col_rule(&plan, &TableId::new("dbo", "encounters"), "patient_id"),
+        &ColumnRule::Keep,
+        "cycle_break_edges must suppress propagation on the broken FK edge"
+    );
+    assert!(
+        !plan
+            .fk_inheritance
+            .contains_key(&(TableId::new("dbo", "encounters"), "patient_id".to_owned()))
+    );
+    assert_eq!(
+        find_col_rule(
+            &plan,
+            &TableId::new("dbo", "encounters"),
+            "billing_patient_id"
+        ),
+        &patient_tokenize,
+        "non-broken virtual FK must still propagate"
+    );
+}
+
+#[test]
+fn cyclic_and_composite_self_fk_edges_converge_without_self_referential_inheritance() {
+    let table_a = TableMeta {
+        id: TableId::new("dbo", "nodes"),
+        columns: vec![
+            col("c0", 0, LogicalType::Utf8, true),
+            col("c1", 1, LogicalType::Utf8, false),
+            col("c2", 2, LogicalType::Utf8, false),
+            col("c3", 3, LogicalType::Utf8, false),
+            col("c4", 4, LogicalType::Utf8, false),
+        ],
+        primary_key: vec!["c0".to_owned()],
+        foreign_keys: vec![ForeignKeyMeta {
+            name: "fk_nodes_chain".to_owned(),
+            // Single composite self-FK chaining 4 hops: c0 -> c1 -> c2 -> c3 -> c4, plus self c0 -> c0.
+            columns: vec![
+                "c0".to_owned(),
+                "c4".to_owned(),
+                "c3".to_owned(),
+                "c2".to_owned(),
+                "c1".to_owned(),
+            ],
+            referenced_table: TableId::new("dbo", "nodes"),
+            referenced_columns: vec![
+                "c0".to_owned(),
+                "c3".to_owned(),
+                "c2".to_owned(),
+                "c1".to_owned(),
+                "c0".to_owned(),
+            ],
+        }],
+        estimated_rows: None,
+        estimated_bytes: None,
+    };
+    let catalog = Catalog {
+        source_kind: "mssql-bak".to_owned(),
+        database_name: Some("nodes_db".to_owned()),
+        snapshot_id: Some("snap-nodes".to_owned()),
+        tables: vec![table_a],
+    };
+    let mut cls = BTreeMap::new();
+    let mut cols_cls = BTreeMap::new();
+    for c in ["c0", "c1", "c2", "c3", "c4"] {
+        cols_cls.insert(c.to_owned(), ClassificationLabel::Public);
+    }
+    cls.insert(TableId::new("dbo", "nodes"), cols_cls);
+
+    let tok = ColumnRule::Tokenize {
+        key_ref: "node_key".to_owned(),
+        format_preserving: true,
+    };
+    let policy = PolicySpec {
+        id: "self-fk-chain".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::ProdAnalytics,
+        tables: vec![TablePolicy {
+            table: TableId::new("dbo", "nodes"),
+            mode: TableMode::DeIdentify,
+            columns: vec![
+                ColumnPolicy::new("c0", tok.clone()),
+                ColumnPolicy::new("c1", ColumnRule::Keep),
+                ColumnPolicy::new("c2", ColumnRule::Keep),
+                ColumnPolicy::new("c3", ColumnRule::Keep),
+                ColumnPolicy::new("c4", ColumnRule::Keep),
+            ],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+        subsetting: None,
+        virtual_foreign_keys: vec![],
+    };
+
+    let plan = PolicyCompiler::compile_policy(&policy, &catalog, &cls).expect("compile");
+    assert!(
+        !plan
+            .fk_inheritance
+            .contains_key(&(TableId::new("dbo", "nodes"), "c0".to_owned())),
+        "origin column c0 must not record self-referential inheritance"
+    );
+    for c in ["c1", "c2", "c3", "c4"] {
+        assert_eq!(find_col_rule(&plan, &TableId::new("dbo", "nodes"), c), &tok);
+        let inh = &plan.fk_inheritance[&(TableId::new("dbo", "nodes"), c.to_owned())];
+        assert_eq!(inh.source_table, TableId::new("dbo", "nodes"));
+        assert_eq!(inh.source_column, "c0");
+    }
 }

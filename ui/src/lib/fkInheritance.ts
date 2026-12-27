@@ -50,7 +50,7 @@ export function buildFkInheritanceMap(
   summary: PolicyPrivacySummaryResponse | null | undefined,
 ): Map<string, ColumnFkInheritanceDto> {
   const map = new Map<string, ColumnFkInheritanceDto>();
-  if (!summary) return map;
+  if (!summary?.columns) return map;
   for (const col of summary.columns) {
     if (col.fk_inheritance) {
       map.set(fkColumnKey(col.table_ref, col.column_name), col.fk_inheritance);
@@ -117,9 +117,10 @@ function isPropagatableRule(rule: PolicyColumnRule): boolean {
   if (rule.action === 'tokenize') return true;
   if (rule.action === 'character_scramble') {
     const params = rule.transform_params;
-    const consistent = params?.consistent !== false;
+    const consistent = params?.consistent === true;
+    const hasKeyName = Boolean(rule.key_name?.trim());
     const hasConsistentWith = Boolean(params?.consistent_with?.trim());
-    return consistent && !hasConsistentWith;
+    return consistent && hasKeyName && !hasConsistentWith;
   }
   return false;
 }
@@ -186,6 +187,12 @@ export function resolvePolicyFkInheritance(
     activeTables.set(tableRef, cols);
   }
 
+  const cycleBreaks = new Set<string>(
+    (definition.subsetting?.cycle_break_edges ?? []).map(
+      (e) => `${e.from_schema}.${e.from_table}\0${e.constraint_name}`,
+    ),
+  );
+
   const edges: FkEdge[] = [];
   for (const tbl of catalogTables) {
     const childRef = `${tbl.schema_name}.${tbl.table_name}`;
@@ -193,6 +200,7 @@ export function resolvePolicyFkInheritance(
     for (const fk of tbl.foreign_keys ?? []) {
       const parentRef = `${fk.referenced_schema}.${fk.referenced_table}`;
       if (!activeTables.has(parentRef)) continue;
+      if (cycleBreaks.has(`${childRef}\0${fk.constraint_name}`)) continue;
       if (fk.columns.length !== fk.referenced_columns.length) continue;
       for (let i = 0; i < fk.columns.length; i += 1) {
         const childColumn = fk.columns[i];
@@ -216,6 +224,7 @@ export function resolvePolicyFkInheritance(
     const childRef = `${vfk.child_schema}.${vfk.child_table}`;
     const parentRef = `${vfk.parent_schema}.${vfk.parent_table}`;
     if (!activeTables.has(childRef) || !activeTables.has(parentRef)) continue;
+    if (cycleBreaks.has(`${childRef}\0${vfk.name}`)) continue;
     if (vfk.child_columns.length !== vfk.parent_columns.length) continue;
     for (let i = 0; i < vfk.child_columns.length; i += 1) {
       const childColumn = vfk.child_columns[i];
@@ -233,6 +242,21 @@ export function resolvePolicyFkInheritance(
       });
     }
   }
+
+  edges.sort((a, b) => {
+    const aChild = `${a.childSchema}.${a.childTable}`;
+    const bChild = `${b.childSchema}.${b.childTable}`;
+    if (aChild !== bChild) return aChild.localeCompare(bChild);
+    if (a.isVirtual !== b.isVirtual) return a.isVirtual ? 1 : -1;
+    if (a.constraintName !== b.constraintName) {
+      return a.constraintName.localeCompare(b.constraintName);
+    }
+    const aParent = `${a.parentSchema}.${a.parentTable}`;
+    const bParent = `${b.parentSchema}.${b.parentTable}`;
+    if (aParent !== bParent) return aParent.localeCompare(bParent);
+    if (a.childColumn !== b.childColumn) return a.childColumn.localeCompare(b.childColumn);
+    return a.parentColumn.localeCompare(b.parentColumn);
+  });
 
   // Seed direct propagatable rules on active tables
   const effectiveSource = new Map<string, PropagatedSource>();
@@ -264,6 +288,14 @@ export function resolvePolicyFkInheritance(
 
       const parentSrc = effectiveSource.get(parentKey);
       if (!parentSrc) continue;
+
+      if (
+        parentSrc.sourceSchema === edge.childSchema &&
+        parentSrc.sourceTable === edge.childTable &&
+        parentSrc.sourceColumn === edge.childColumn
+      ) {
+        continue;
+      }
 
       const childCols = activeTables.get(childRef);
       const childRule = childCols?.get(edge.childColumn);
