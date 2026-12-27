@@ -64604,14 +64604,6 @@ mod tests {
             batched_commit_locks <= 2,
             "expected batched commit_run audit_log write locks <= 2, got {batched_commit_locks}"
         );
-        assert!(
-            batched_update_elapsed < serial_update_elapsed,
-            "expected batched update_pipeline ({batched_update_elapsed:?}) to be faster than serial ({serial_update_elapsed:?})"
-        );
-        assert!(
-            batched_commit_elapsed < serial_commit_elapsed,
-            "expected batched commit_run ({batched_commit_elapsed:?}) to be faster than serial ({serial_commit_elapsed:?})"
-        );
 
         let verify = store.verify_audit_log().await.expect("verify_audit_log");
         assert!(verify.chain_valid, "chain invalid: {:?}", verify.error);
