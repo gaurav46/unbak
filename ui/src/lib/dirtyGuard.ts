@@ -19,8 +19,13 @@ export interface WorkspaceDirtyGuard {
   save: () => Promise<void>;
 }
 
+interface RequestNavigationOptions {
+  /** Optional callback invoked when the user chooses Stay or dismisses the unsaved-changes dialog. */
+  onCancel?: () => void;
+}
+
 export type RegisterDirtyGuard = (guard: WorkspaceDirtyGuard | null) => void;
-export type RequestNavigation = (action: () => void) => boolean;
+export type RequestNavigation = (action: () => void, options?: RequestNavigationOptions) => boolean;
 
 export function sameStringSet(a: readonly string[], b: readonly string[]): boolean {
   if (a.length !== b.length) return false;

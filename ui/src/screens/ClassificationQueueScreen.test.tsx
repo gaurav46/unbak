@@ -4,7 +4,11 @@ import { delay, http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import * as apiHooks from '../api/hooks';
-import type { ClassificationListResponse, ClassificationSuggestion } from '../api/types';
+import type {
+  ClassificationListResponse,
+  ClassificationSuggestion,
+  DiscoveryJob,
+} from '../api/types';
 import * as ProgressBarModule from '../components/ProgressBar';
 import * as SnapshotPickerModule from '../components/SnapshotPicker';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
@@ -3467,5 +3471,248 @@ describe('ClassificationQueueScreen', () => {
         name: /classification suggestion for dbo\.Table_05\.col_0005/i,
       }),
     ).toBeInTheDocument();
+  });
+
+  it('isolates useLiveClock ticks inside QueueDiscoveryStatusStrip with 0 parent re-renders across Queue and Custom Rules tabs', async () => {
+    const startMs = Date.parse('2026-12-26T12:15:00.000Z');
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    vi.setSystemTime(startMs);
+
+    const user = userEvent.setup();
+    const jobId = '00000000-0000-4000-8013-000000000991';
+    const connId = '00000000-0000-4000-8002-000000000001';
+    let currentJob: DiscoveryJob = {
+      id: jobId,
+      connection_id: connId,
+      status: 'pending',
+      trigger_source: 'manual',
+      requested_by: '00000000-0000-4000-8001-000000000006',
+      lease_owner: null,
+      lease_expires_at: null,
+      snapshot_id: null,
+      tables_discovered: 0,
+      suggestions_registered: 0,
+      error_detail: null,
+      created_at: new Date(startMs).toISOString(),
+      started_at: null,
+      finished_at: null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, () => HttpResponse.json([currentJob])),
+    );
+
+    const screenRenderSpy = vi.spyOn(ClassificationQueueScreenModule, 'ClassificationQueueScreen');
+    const snapshotPickerSpy = vi.spyOn(SnapshotPickerModule, 'SnapshotPicker');
+
+    renderAppAs('casey.admin', 'classifications');
+
+    const statusStrip = await screen.findByTestId('queue-discovery-status-strip');
+    expect(statusStrip).toHaveTextContent(/discovery scan queued/i);
+    expect(within(statusStrip).getByText('Just now')).toBeInTheDocument();
+
+    // Advance 5 simulated 1-second ticks during an active pending scan:
+    // the strip updates elapsed time every second while ClassificationQueueScreen performs 0 re-renders.
+    screenRenderSpy.mockClear();
+    snapshotPickerSpy.mockClear();
+
+    for (let sec = 1; sec <= 5; sec += 1) {
+      act(() => {
+        vi.advanceTimersByTime(1_000);
+      });
+      expect(within(statusStrip).getByText(`${sec}s ago`)).toBeInTheDocument();
+    }
+
+    expect(screenRenderSpy).toHaveBeenCalledTimes(0);
+    expect(snapshotPickerSpy).toHaveBeenCalledTimes(0);
+
+    // Advance past WORKER_PENDING_TIMEOUT_MS (15s total) -> timeout warning appears with 0 parent re-renders.
+    act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(statusStrip).toHaveTextContent(/no active unbak-worker has picked up this scan yet/i);
+    expect(within(statusStrip).getByText('Queued 15s ago')).toBeInTheDocument();
+    expect(screenRenderSpy).toHaveBeenCalledTimes(0);
+    expect(snapshotPickerSpy).toHaveBeenCalledTimes(0);
+
+    // Switching to Custom Rules unmounts the status strip and stops clock ticks completely.
+    await user.click(screen.getByRole('tab', { name: /custom rules/i }));
+    await screen.findByRole('heading', { name: /custom sensitivity rule packs/i });
+    expect(screen.queryByTestId('queue-discovery-status-strip')).not.toBeInTheDocument();
+    expect(vi.getTimerCount()).toBe(0);
+
+    screenRenderSpy.mockClear();
+    for (let tick = 0; tick < 5; tick += 1) {
+      act(() => {
+        vi.advanceTimersByTime(1_000);
+      });
+    }
+    expect(screenRenderSpy).toHaveBeenCalledTimes(0);
+
+    // Switch back to Review Queue and verify leased job updates on 1s ticks with 0 parent re-renders.
+    await user.click(screen.getByRole('tab', { name: /review queue/i }));
+    const restoredStrip = await screen.findByTestId('queue-discovery-status-strip');
+    expect(restoredStrip).toBeInTheDocument();
+
+    const leasedAtMs = Date.now();
+    currentJob = {
+      ...currentJob,
+      status: 'leased',
+      lease_owner: 'worker-01',
+      started_at: new Date(leasedAtMs).toISOString(),
+    };
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000992',
+          seq: 9992,
+          occurred_at: new Date(leasedAtMs).toISOString(),
+          kind: 'discovery_job_updated',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000006',
+          actor_username: 'casey.admin',
+          actor_role: 'admin',
+          resource_kind: 'discovery_job',
+          resource_id: jobId,
+          parent_id: connId,
+          summary: 'Discovery scan leased',
+          affected_user_ids: null,
+          severity: 'info',
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('queue-discovery-status-strip')).toHaveTextContent(
+        /scanning source via worker-01/i,
+      );
+    });
+
+    screenRenderSpy.mockClear();
+    act(() => {
+      vi.advanceTimersByTime(2_000);
+    });
+    expect(
+      within(screen.getByTestId('queue-discovery-status-strip')).getByText('2s ago'),
+    ).toBeInTheDocument();
+    expect(screenRenderSpy).toHaveBeenCalledTimes(0);
+
+    // Verify tracked completed job updates relative completion time every 30s with 0 parent re-renders.
+    const completedJobId = '00000000-0000-4000-8013-000000000993';
+    let completedStartMs = 0;
+    server.use(
+      http.post(`${API_BASE}/connections/:id/discover`, () => {
+        completedStartMs = Date.now();
+        currentJob = {
+          id: completedJobId,
+          connection_id: connId,
+          status: 'leased',
+          trigger_source: 'manual',
+          requested_by: '00000000-0000-4000-8001-000000000006',
+          lease_owner: 'worker-02',
+          lease_expires_at: null,
+          snapshot_id: null,
+          tables_discovered: 0,
+          suggestions_registered: 0,
+          error_detail: null,
+          created_at: new Date(completedStartMs).toISOString(),
+          started_at: new Date(completedStartMs).toISOString(),
+          finished_at: null,
+        };
+        return HttpResponse.json(currentJob, { status: 202 });
+      }),
+    );
+
+    // First clear the leased job to failed so Re-scan Sensitivity becomes enabled, then trigger a tracked scan.
+    currentJob = {
+      ...currentJob,
+      status: 'failed',
+      error_detail: 'transient error',
+      finished_at: new Date().toISOString(),
+    };
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000993',
+          seq: 9993,
+          occurred_at: new Date().toISOString(),
+          kind: 'discovery_job_updated',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000006',
+          actor_username: 'casey.admin',
+          actor_role: 'admin',
+          resource_kind: 'discovery_job',
+          resource_id: jobId,
+          parent_id: connId,
+          summary: 'Discovery scan failed',
+          affected_user_ids: null,
+          severity: 'warning',
+        },
+      });
+    });
+
+    const rescanButton = await screen.findByRole('button', { name: /re-scan sensitivity/i });
+    await waitFor(() => expect(rescanButton).toBeEnabled());
+    await user.click(rescanButton);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('queue-discovery-status-strip')).toHaveTextContent(
+        /scanning source via worker-02/i,
+      );
+    });
+
+    const finishedAtMs = Date.now();
+    currentJob = {
+      ...currentJob,
+      status: 'completed',
+      tables_discovered: 2,
+      suggestions_registered: 3,
+      finished_at: new Date(finishedAtMs).toISOString(),
+    };
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000994',
+          seq: 9994,
+          occurred_at: new Date(finishedAtMs).toISOString(),
+          kind: 'discovery_job_updated',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000006',
+          actor_username: 'casey.admin',
+          actor_role: 'admin',
+          resource_kind: 'discovery_job',
+          resource_id: completedJobId,
+          parent_id: connId,
+          summary: 'Discovery scan completed',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('queue-discovery-status-strip')).toHaveTextContent(
+        /last scan completed by worker-02/i,
+      );
+    });
+
+    screenRenderSpy.mockClear();
+    snapshotPickerSpy.mockClear();
+
+    act(() => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(
+      within(screen.getByTestId('queue-discovery-status-strip')).getByText('30s ago'),
+    ).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(
+      within(screen.getByTestId('queue-discovery-status-strip')).getByText('1m ago'),
+    ).toBeInTheDocument();
+    expect(screenRenderSpy).toHaveBeenCalledTimes(0);
+    expect(snapshotPickerSpy).toHaveBeenCalledTimes(0);
   });
 });

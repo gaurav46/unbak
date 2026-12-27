@@ -396,8 +396,7 @@ function ApplyDriftToDraftDrawerContent({
     Boolean(previewQuery.data) &&
     baseVersionNum !== null &&
     !hasPreviewError &&
-    !previewQuery.isFetching &&
-    !applyMutation.isPending;
+    !previewQuery.isFetching;
 
   const armRetryFocusRestore = useDismissFocusRestore({
     isVisible: hasPreviewError,
@@ -418,7 +417,7 @@ function ApplyDriftToDraftDrawerContent({
   }, []);
 
   const handleStageDraft = () => {
-    if (!previewQuery.data || !canSubmit) return;
+    if (!previewQuery.data || !canSubmit || applyMutation.isPending) return;
     setSubmitError(null);
     const columnOverrides: ApplyDriftColumnOverride[] = [];
     const seenOverrideKeys = new Set<string>();

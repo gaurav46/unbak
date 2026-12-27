@@ -73,7 +73,7 @@ export function useTokenPasswordSetup({
   });
   const hasKemKey = Boolean(pqcStatus.kemKey);
   const canSubmit =
-    pqcStatus.webCryptoAvailable && hasKemKey && !pqcStatus.isOffline && isTokenReady && !pending;
+    pqcStatus.webCryptoAvailable && hasKemKey && !pqcStatus.isOffline && isTokenReady;
 
   const handleCoordinatedRetry = async () => {
     isCoordinatedRetryingRef.current = true;
@@ -111,7 +111,7 @@ export function useTokenPasswordSetup({
 
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!isTokenReady) return;
+    if (!isTokenReady || pending) return;
 
     const nextErrors: TokenPasswordFieldErrors = {};
     if (password.length < 8) {

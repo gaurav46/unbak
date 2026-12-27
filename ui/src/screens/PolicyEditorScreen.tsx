@@ -1004,14 +1004,9 @@ function BulkTableActionBar({
           />
           Auto-include excluded tables
         </label>
-        <button
-          type="button"
-          disabled={!canApplyMode}
-          onClick={onBulkApplyMode}
-          className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
-        >
+        <ActionButton tone="primary" size="sm" disabled={!canApplyMode} onClick={onBulkApplyMode}>
           Apply
-        </button>
+        </ActionButton>
       </div>
       <LiveStatusRegion
         message={
@@ -1631,6 +1626,7 @@ function PolicyVersionEditor({
   const [cloneEnvironment, setCloneEnvironment] = useState<PolicyEnvironment>(policy.environment);
   const [cloneSinkId, setCloneSinkId] = useState(policy.sink_id);
   const [cloneCopyRules, setCloneCopyRules] = useState(policy.latest_version > 0);
+  const [cloneSavedSourceVersion, setCloneSavedSourceVersion] = useState<number | null>(null);
   const [cloneDraftMode, setCloneDraftMode] = useState<'carry' | 'save_first' | 'clone_saved'>(
     'carry',
   );
@@ -1767,6 +1763,13 @@ function PolicyVersionEditor({
   const transformPresets = useMemo(() => presetsQuery.data ?? [], [presetsQuery.data]);
 
   const dirty = !isArchived && editState !== null && editState.policyId === policy.id;
+  const [prevDirty, setPrevDirty] = useState(dirty);
+  if (prevDirty !== dirty) {
+    setPrevDirty(dirty);
+    if (dirty) {
+      setCloneSavedSourceVersion(null);
+    }
+  }
   const submitButtonRef = useRef<HTMLButtonElement | null>(null);
   const undoButtonRef = useRef<HTMLButtonElement | null>(null);
   const recommendationsTriggerRef = useRef<HTMLButtonElement | null>(null);
@@ -1890,16 +1893,6 @@ function PolicyVersionEditor({
   }, [pendingUndo, armUndoFocusRestore]);
 
   const editable = canAuthor && !isViewingHistory && !isArchived;
-
-  // Warn before closing or reloading the browser tab while edits are unsaved on an editable policy.
-  useEffect(() => {
-    if (!editable || !dirty) return;
-    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
-      event.preventDefault();
-    };
-    window.addEventListener('beforeunload', handleBeforeUnload);
-    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
-  }, [editable, dirty]);
 
   const [atRiskOnly, setAtRiskOnly] = useState(false);
   const [recommendationsOpen, setRecommendationsOpen] = useState(false);
@@ -3043,6 +3036,7 @@ function PolicyVersionEditor({
     setEditSinkId(policy.sink_id);
     setEditNameError(null);
     setEditError(null);
+    setCloneSavedSourceVersion(null);
     setActivePanel((prev) => (prev === 'edit' ? 'none' : 'edit'));
   };
 
@@ -3052,6 +3046,7 @@ function PolicyVersionEditor({
     setCloneEnvironment(policy.environment);
     setCloneSinkId(policy.sink_id);
     setCloneCopyRules(policy.latest_version > 0);
+    setCloneSavedSourceVersion(null);
     setCloneDraftMode('carry');
     setCloneNameError(null);
     setCloneError(null);
@@ -3060,6 +3055,7 @@ function PolicyVersionEditor({
 
   const openArchivePanel = () => {
     setArchiveError(null);
+    setCloneSavedSourceVersion(null);
     setActivePanel((prev) => (prev === 'archive' ? 'none' : 'archive'));
   };
 
@@ -3140,6 +3136,8 @@ function PolicyVersionEditor({
 
       if (dirty && cloneDraftMode === 'save_first') {
         const saved = await saveVersionAsync({ silent: true });
+        setCloneSavedSourceVersion(saved.version);
+        setCloneCopyRules(true);
         onRegisterDirtyGuard?.(null);
         const cloned = await clonePolicy.mutateAsync({
           sourcePolicyId: policy.id,
@@ -3152,6 +3150,7 @@ function PolicyVersionEditor({
             source_version: saved.version,
           },
         });
+        setCloneSavedSourceVersion(null);
         setActivePanel('none');
         onScreenMessage?.({
           tone: 'ok',
@@ -3172,6 +3171,7 @@ function PolicyVersionEditor({
             copy_rules: policy.latest_version > 0,
           },
         });
+        setCloneSavedSourceVersion(null);
         setActivePanel('none');
         onScreenMessage?.({
           tone: 'ok',
@@ -3186,6 +3186,8 @@ function PolicyVersionEditor({
         return;
       }
 
+      const canCopyRules = cloneSavedSourceVersion !== null || policy.latest_version > 0;
+      const shouldCopyRules = canCopyRules && cloneCopyRules;
       const cloned = await clonePolicy.mutateAsync({
         sourcePolicyId: policy.id,
         body: {
@@ -3193,9 +3195,13 @@ function PolicyVersionEditor({
           description: trimmedDescription,
           environment: cloneEnvironment,
           sink_id: cloneSinkId || undefined,
-          copy_rules: policy.latest_version > 0 ? cloneCopyRules : false,
+          copy_rules: shouldCopyRules,
+          ...(shouldCopyRules && cloneSavedSourceVersion !== null
+            ? { source_version: cloneSavedSourceVersion }
+            : {}),
         },
       });
+      setCloneSavedSourceVersion(null);
       setActivePanel('none');
       onScreenMessage?.({
         tone: 'ok',
@@ -3798,6 +3804,23 @@ function PolicyVersionEditor({
                   </label>
                 </div>
               </div>
+              {!dirty && cloneSavedSourceVersion !== null && !cloneSubmitting && (
+                <div
+                  role="status"
+                  data-testid="clone-saved-version-note"
+                  className="mt-3 flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs text-emerald-900"
+                >
+                  <CircleCheck
+                    className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700"
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {cloneCopyRules
+                      ? `Draft v${cloneSavedSourceVersion} was saved on "${policy.name}" and will be copied when you retry.`
+                      : `Draft v${cloneSavedSourceVersion} was saved on "${policy.name}". Creating the clone without copying rules will start it at v0.`}
+                  </span>
+                </div>
+              )}
               <FormErrorSummary error={cloneError} className="mt-3" />
               <div
                 className={`mt-3.5 flex flex-wrap items-center gap-3 border-t border-slate-200/80 pt-3 ${
@@ -3805,25 +3828,33 @@ function PolicyVersionEditor({
                 }`}
               >
                 {!dirty &&
-                  (policy.latest_version > 0 ? (
-                    <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
-                      <Checkbox
-                        checked={cloneCopyRules}
-                        onChange={(e) => setCloneCopyRules(e.target.checked)}
-                      />
-                      <span>
-                        Copy v{policy.latest_version} allow-list and column rules as draft v1
+                  (() => {
+                    const cloneSourceVersion =
+                      cloneSavedSourceVersion ??
+                      (policy.latest_version > 0 ? policy.latest_version : null);
+                    return cloneSourceVersion !== null ? (
+                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+                        <Checkbox
+                          checked={cloneCopyRules}
+                          onChange={(e) => setCloneCopyRules(e.target.checked)}
+                        />
+                        <span>
+                          Copy v{cloneSourceVersion} allow-list and column rules as draft v1
+                        </span>
+                      </label>
+                    ) : (
+                      <span className="text-xs text-slate-500">
+                        Source policy has no versions yet; clone will start at v0.
                       </span>
-                    </label>
-                  ) : (
-                    <span className="text-xs text-slate-500">
-                      Source policy has no versions yet; clone will start at v0.
-                    </span>
-                  ))}
+                    );
+                  })()}
                 <div className="flex items-center gap-2">
                   <OutlinedButton
                     disabled={cloneSubmitting || clonePolicy.isPending}
-                    onClick={() => setActivePanel('none')}
+                    onClick={() => {
+                      setCloneSavedSourceVersion(null);
+                      setActivePanel('none');
+                    }}
                     size="sm"
                   >
                     Cancel
@@ -4962,14 +4993,14 @@ export function BulkColumnActionBar({
         />
       )}
       {beforeApplyControls}
-      <button
-        type="button"
+      <ActionButton
+        tone="primary"
+        size="sm"
         disabled={!editable || !canApplyBulkAttributes}
         onClick={onBulkApply}
-        className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
       >
         Apply
-      </button>
+      </ActionButton>
       {extraControls}
       {bulkAlertMessage && (
         <p id={bulkAlertId} role="alert" className="w-full text-[11px] font-medium text-rose-800">
@@ -6080,13 +6111,9 @@ function TableRuleEditor({
                         />
                       </>
                     )}
-                    <button
-                      type="button"
-                      onClick={addRowRule}
-                      className="rounded-full bg-indigo-600 px-3 py-1 font-semibold text-white hover:bg-indigo-700"
-                    >
+                    <ActionButton tone="primary" size="sm" onClick={addRowRule}>
                       Add Rule
-                    </button>
+                    </ActionButton>
                   </div>
                   {ruleKind === 'when' && (
                     <LowerEnvGuardrailNotice

@@ -546,6 +546,7 @@ export function ManagePipelineTagsModal({
   const [editName, setEditName] = useState('');
   const [editColor, setEditColor] = useState<PipelineTagColor>('blue');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [deletingTagId, setDeletingTagId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const titleId = useId();
   const newNameRef = useRef<HTMLInputElement | null>(null);
@@ -560,6 +561,7 @@ export function ManagePipelineTagsModal({
     focusHandoff.cancelFocus();
     setEditingId(null);
     setConfirmDeleteId(null);
+    setDeletingTagId(null);
     setError(null);
     onClose();
   };
@@ -622,14 +624,18 @@ export function ManagePipelineTagsModal({
   };
 
   const handleConfirmDelete = (tagId: string, index: number) => {
+    if (deletingTagId === tagId) return;
     setError(null);
     armRemovalFocus(index);
+    setDeletingTagId(tagId);
     deleteTag.mutate(tagId, {
       onSuccess: () => {
-        setConfirmDeleteId(null);
         if (editingId === tagId) setEditingId(null);
       },
-      onError: (err) => setError(errorMessage(err)),
+      onError: (err) => {
+        setDeletingTagId(null);
+        setError(errorMessage(err));
+      },
     });
   };
 
@@ -727,6 +733,7 @@ export function ManagePipelineTagsModal({
               const count = usageCounts.get(tag.id) ?? 0;
               const isEditing = editingId === tag.id;
               const isConfirmingDelete = confirmDeleteId === tag.id;
+              const isDeletingTag = deleteTag.isPending || deletingTagId === tag.id;
               const editBtnHandoffRef = focusHandoff.register(`edit-btn:${tag.id}`);
               const itemRemovalRef = getItemRef(index);
               return (
@@ -796,7 +803,7 @@ export function ManagePipelineTagsModal({
                           </span>
                           <OutlinedButton
                             ref={focusHandoff.register(`delete-cancel:${tag.id}`)}
-                            disabled={deleteTag.isPending}
+                            disabled={isDeletingTag}
                             onClick={() => {
                               setConfirmDeleteId(null);
                               focusHandoff.requestFocus([`delete-btn:${tag.id}`]);
@@ -808,7 +815,7 @@ export function ManagePipelineTagsModal({
                           <ActionButton
                             type="button"
                             tone="danger"
-                            pending={deleteTag.isPending}
+                            pending={isDeletingTag}
                             pendingLabel="Deleting…"
                             onClick={() => handleConfirmDelete(tag.id, index)}
                             size="sm"
