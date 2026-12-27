@@ -2991,7 +2991,7 @@ impl SelectivePlanScratch {
         if self.range_scratch.is_empty() {
             return 0;
         }
-        if !self.range_scratch.windows(2).all(|w| w[0] <= w[1]) {
+        if !self.range_scratch.is_sorted() {
             self.range_scratch.sort_unstable();
         }
         let mut write = 0usize;
