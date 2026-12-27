@@ -48,6 +48,7 @@ export function usePendingSet<TKey extends string = string>(): UsePendingSetResu
     pendingRef.current.add(id);
     if (mountedRef.current) {
       setPendingIds((prev) => {
+        if (prev.has(id)) return prev;
         const next = new Set(prev);
         next.add(id);
         return next;
