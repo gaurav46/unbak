@@ -592,8 +592,10 @@ describe('ApprovalsScreen', () => {
     await user.click(within(peer).getByRole('button', { name: /confirm approve v3/i }));
 
     const approvingBtn = await within(peer).findByRole('button', { name: /approving…/i });
-    expect(approvingBtn).toBeDisabled();
+    expect(approvingBtn).not.toBeDisabled();
+    expect(approvingBtn).toHaveAttribute('aria-disabled', 'true');
     expect(approvingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(approvingBtn).toHaveFocus();
     expect(within(peer).getByRole('button', { name: /reject policy v3/i })).toBeDisabled();
 
     resolveApprove();

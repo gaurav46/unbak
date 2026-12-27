@@ -503,7 +503,7 @@ const ICON_ONLY_BUTTON_SIZES: Record<ButtonSize, string> = {
   lg: 'h-10 w-10 p-0 text-sm',
 };
 
-interface SoftDisableProps {
+export interface SoftDisableProps {
   /** True while the mutation or async action triggered by this control is in flight. */
   pending?: boolean;
   /**
@@ -521,7 +521,7 @@ const SOFT_DISABLE_CLASSES =
 
 type SoftDisabledButtonProps = ComponentPropsWithRef<'button'> & SoftDisableProps;
 
-function SoftDisabledButton({
+export function SoftDisabledButton({
   type = 'button',
   pending = false,
   preserveFocusWhenPending = true,

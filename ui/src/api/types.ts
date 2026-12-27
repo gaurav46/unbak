@@ -178,6 +178,7 @@ export type BulkPipelineScheduleSkipped = Schemas['BulkPipelineScheduleSkipped']
 export type BulkPipelineScheduleError = Schemas['BulkPipelineScheduleError'];
 export type BulkPipelineScheduleResponse = Schemas['BulkPipelineScheduleResponse'];
 export type DryRunResponse = Schemas['DryRunResponse'];
+export type PlannedReadMode = Schemas['PlannedReadMode'];
 export type TableSyncStatus = Schemas['TableSyncStatus'];
 export type PipelineSyncRunPoint = Schemas['PipelineSyncRunPoint'];
 export type PipelineTableFreshness = Schemas['PipelineTableFreshness'];

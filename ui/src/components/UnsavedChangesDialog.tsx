@@ -1,4 +1,4 @@
-import { useId, useRef, type ReactNode } from 'react';
+import { useEffect, useId, useRef, type ReactNode, type RefObject } from 'react';
 import { Save, TriangleExclamationPoint } from 'lucide-react';
 import { ActionButton, OutlinedButton, Heading } from './FormControls';
 import { ModalDialog } from './ModalDialog';
@@ -13,6 +13,8 @@ export interface UnsavedChangesDialogProps {
   saveDisabledReason?: string;
   saving: boolean;
   saveError: string | null;
+  /** Optional fallback element to focus on Stay/Escape when the original trigger has unmounted. */
+  returnFocusRef?: RefObject<HTMLElement | null>;
   onStay: () => void;
   onDiscard: () => void;
   onSaveAndContinue: () => void;
@@ -28,6 +30,7 @@ export function UnsavedChangesDialog({
   saveDisabledReason,
   saving,
   saveError,
+  returnFocusRef,
   onStay,
   onDiscard,
   onSaveAndContinue,
@@ -35,7 +38,13 @@ export function UnsavedChangesDialog({
   const titleId = useId();
   const descriptionId = useId();
   const stayButtonRef = useRef<HTMLButtonElement | null>(null);
+  const defaultReturnFocusRef = useRef<HTMLElement | null>(null);
   const shouldRestoreFocusRef = useRef(true);
+
+  useEffect(() => {
+    if (!open || returnFocusRef) return;
+    defaultReturnFocusRef.current = document.getElementById('main-content');
+  }, [open, returnFocusRef]);
 
   const handleStay = () => {
     shouldRestoreFocusRef.current = true;
@@ -60,6 +69,7 @@ export function UnsavedChangesDialog({
       labelledBy={titleId}
       describedBy={descriptionId}
       initialFocusRef={stayButtonRef}
+      returnFocusRef={returnFocusRef ?? defaultReturnFocusRef}
       preventClose={saving}
       restoreFocusRef={shouldRestoreFocusRef}
       className="w-full max-w-md p-5 space-y-4"

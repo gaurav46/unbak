@@ -31,7 +31,7 @@ import {
   Heading,
 } from '../components/FormControls';
 import { KekMetadataStatus } from '../components/KekMetadataStatus';
-import { LiveStatusRegion } from '../components/LiveStatusRegion';
+import { LiveStatusRegion, type LiveStatusTone } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { PqcKeyManagementPanel } from '../components/PqcKeyManagementPanel';
@@ -346,6 +346,7 @@ export function KeysSecretsScreen({
   );
   const showUseActiveKek = Boolean(activeKekId && displayedRotateKekId.trim() !== activeKekId);
   const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [statusTone, setStatusTone] = useState<LiveStatusTone>('success');
   const [createdSecretBanner, setCreatedSecretBanner] = useState<Pick<
     SecretRef,
     'id' | 'name'
@@ -354,13 +355,38 @@ export function KeysSecretsScreen({
   const rotateKekInputRef = useRef<HTMLInputElement | null>(null);
   const deleteCancelBtnRef = useRef<HTMLButtonElement | null>(null);
   const deleteRestoreTriggerFocusRef = useRef(true);
-  const { copiedValue: copiedSecretId, copy: copySecretValue } = useCopyFeedback();
+  const isMountedRef = useRef(true);
+  const copyRequestIdRef = useRef(0);
+  const deletingRef = useRef(false);
+  const rotatingRef = useRef(false);
+  const { copiedValue: copiedSecretId, copy: copySecretValue } = useCopyFeedback({
+    allowExecCommandFallback: true,
+  });
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const handleCopySecretId = useCallback(
-    (secret: Pick<SecretRef, 'id' | 'name'>) => {
-      void copySecretValue(secret.id);
-      setCreatedSecretBanner(null);
-      setStatusMessage(`Copied secret ID for "${secret.name}" (${secret.id}).`);
+    async (secret: Pick<SecretRef, 'id' | 'name'>) => {
+      const requestId = ++copyRequestIdRef.current;
+      const copied = await copySecretValue(secret.id);
+      if (!isMountedRef.current || copyRequestIdRef.current !== requestId) {
+        return;
+      }
+      if (copied) {
+        setCreatedSecretBanner(null);
+        setStatusTone('success');
+        setStatusMessage(`Copied secret ID for "${secret.name}" (${secret.id}).`);
+        return;
+      }
+      setStatusTone('error');
+      setStatusMessage(
+        `Unable to copy secret ID for "${secret.name}" (${secret.id}). Copy it manually or try again.`,
+      );
     },
     [copySecretValue],
   );
@@ -384,8 +410,9 @@ export function KeysSecretsScreen({
   };
 
   const handleDeleteConfirm = () => {
-    if (!deletingSecret) return;
+    if (!deletingSecret || deleteKey.isPending || deletingRef.current) return;
     const targetSecret = deletingSecret;
+    deletingRef.current = true;
     setDeleteError(null);
     deleteKey.mutate(targetSecret.id, {
       onSuccess: () => {
@@ -394,11 +421,15 @@ export function KeysSecretsScreen({
         if (targetSecret.id === selectedSecretId) {
           onSelectSecret?.(null);
         }
+        setStatusTone('success');
         setStatusMessage(`Deleted "${targetSecret.name}".`);
         setActiveModal(null);
         keysHeadingRef.current?.focus();
       },
       onError: (err) => setDeleteError(errorMessage(err)),
+      onSettled: () => {
+        deletingRef.current = false;
+      },
     });
   };
 
@@ -417,7 +448,7 @@ export function KeysSecretsScreen({
 
   const handleRotateSubmit = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!rotatingSecret) return;
+    if (!rotatingSecret || rotateKey.isPending || rotatingRef.current) return;
     const trimmedTargetKekId = displayedRotateKekId.trim();
     const nextFieldErrors: { kekId?: string; reason?: string } = {};
     if (!trimmedTargetKekId) {
@@ -432,6 +463,7 @@ export function KeysSecretsScreen({
       focusFieldById(nextFieldErrors.kekId ? 'rotate-kek-id' : 'rotate-reason');
       return;
     }
+    rotatingRef.current = true;
     setRotateFieldErrors({});
     setRotateError(null);
     rotateKey.mutate(
@@ -445,12 +477,16 @@ export function KeysSecretsScreen({
       {
         onSuccess: (updated) => {
           setCreatedSecretBanner(null);
+          setStatusTone('success');
           setStatusMessage(
             `Rotated "${updated.name}" to v${updated.version} under KEK ${updated.kek_id}.`,
           );
           setActiveModal(null);
         },
         onError: (err) => setRotateError(errorMessage(err)),
+        onSettled: () => {
+          rotatingRef.current = false;
+        },
       },
     );
   };
@@ -576,7 +612,7 @@ export function KeysSecretsScreen({
 
           <LiveStatusRegion
             message={statusMessage}
-            tone="success"
+            tone={statusTone}
             testId="keys-status-region"
             className="mb-6"
             returnFocusRef={keysHeadingRef}
@@ -584,12 +620,13 @@ export function KeysSecretsScreen({
               createdSecretBanner
                 ? {
                     label: 'Copy ID',
-                    onClick: () => handleCopySecretId(createdSecretBanner),
+                    onClick: () => void handleCopySecretId(createdSecretBanner),
                   }
                 : undefined
             }
             onDismiss={() => {
               setStatusMessage(null);
+              setStatusTone('success');
               setCreatedSecretBanner(null);
             }}
           />
@@ -863,7 +900,7 @@ export function KeysSecretsScreen({
                                 </code>
                                 <button
                                   type="button"
-                                  onClick={() => handleCopySecretId(secret)}
+                                  onClick={() => void handleCopySecretId(secret)}
                                   aria-label={
                                     copiedSecretId === secret.id
                                       ? `Copied ID for secret ${secret.name}`
@@ -975,6 +1012,7 @@ export function KeysSecretsScreen({
             onCreated={(created) => {
               setCreateOpen(false);
               setCreatedSecretBanner({ id: created.id, name: created.name });
+              setStatusTone('success');
               setStatusMessage(
                 `Created "${created.name}" (${created.purpose}, v${created.version}) · Secret ID: ${created.id}`,
               );
@@ -989,6 +1027,7 @@ export function KeysSecretsScreen({
             onUpdated={(updated, valueUpdated) => {
               setActiveModal(null);
               setCreatedSecretBanner(null);
+              setStatusTone('success');
               setStatusMessage(
                 valueUpdated
                   ? `Updated "${updated.name}" to v${updated.version} with a newly encrypted secret value.`

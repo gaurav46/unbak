@@ -42,7 +42,7 @@ import {
   type NavGroupId,
   type ScreenId,
 } from '../lib/screenMeta';
-import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import { useMenuButton } from '../lib/useMenuButton';
 import { Heading } from './FormControls';
@@ -122,6 +122,7 @@ const NAV_ITEMS_BY_GROUP: Record<NavGroupId, readonly NavItem[]> = {
 export interface NavigateOptions {
   replace?: boolean;
   onComplete?: () => void;
+  onCancel?: () => void;
 }
 
 interface AppShellProps {
@@ -208,27 +209,44 @@ export function AppShell({
   );
   const desktopSearchButtonRef = useRef<HTMLButtonElement | null>(null);
   const headerSearchButtonRef = useRef<HTMLButtonElement | null>(null);
+  const commandPaletteShortcutTriggerRef = useRef<HTMLElement | null>(null);
   const commandPaletteRestoreFocusRef = useRef(true);
   const shortcutHint = isMacPlatform() ? '⌘K' : 'Ctrl+K';
 
   const openCommandPalette = (origin: 'desktop' | 'header' | null) => {
     closeDesktopMenu();
     setMobileMenuOpen(false);
+    commandPaletteShortcutTriggerRef.current = null;
     commandPaletteRestoreFocusRef.current = true;
     setCommandPaletteOrigin(origin);
     setCommandPaletteOpen(true);
   };
 
   const closeCommandPalette = () => {
+    commandPaletteShortcutTriggerRef.current = null;
     setCommandPaletteOpen(false);
     setCommandPaletteOrigin(null);
   };
 
   const handleCommandPaletteNavigate = (route: AppRoute) => {
+    const triggerEl =
+      commandPaletteOrigin === 'header'
+        ? headerSearchButtonRef.current
+        : commandPaletteOrigin === 'desktop'
+          ? desktopSearchButtonRef.current
+          : commandPaletteShortcutTriggerRef.current;
     commandPaletteRestoreFocusRef.current = false;
+    commandPaletteShortcutTriggerRef.current = null;
     setCommandPaletteOpen(false);
     setCommandPaletteOrigin(null);
-    handleRouteNavigate(route);
+    handleRouteNavigate(route, {
+      onComplete: () => {
+        restoreFocusOrFallback(mainRef);
+      },
+      onCancel: () => {
+        restoreFocusOrFallback({ current: triggerEl });
+      },
+    });
   };
   const [passwordNotice, setPasswordNotice] = useState<string | null>(null);
   const armPasswordNoticeFocusRestore = useDismissFocusRestore({
@@ -254,6 +272,7 @@ export function AppShell({
       }
       if (commandPaletteOpen) {
         event.preventDefault();
+        commandPaletteShortcutTriggerRef.current = null;
         commandPaletteRestoreFocusRef.current = true;
         setCommandPaletteOpen(false);
         setCommandPaletteOrigin(null);
@@ -263,6 +282,9 @@ export function AppShell({
         return;
       }
       event.preventDefault();
+      const activeEl = document.activeElement;
+      commandPaletteShortcutTriggerRef.current =
+        activeEl instanceof HTMLElement && activeEl !== document.body ? activeEl : null;
       closeDesktopMenu();
       setMobileMenuOpen(false);
       commandPaletteRestoreFocusRef.current = true;

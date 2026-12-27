@@ -341,4 +341,131 @@ describe('GlobalCommandPalette', () => {
     await user.keyboard('{Escape}');
     expect(onClose).toHaveBeenCalledTimes(1);
   });
+
+  it('renders role="alert" error rows with per-category Retry buttons, disables while refetching, refetches only the retried category, and returns focus to the search input on recovery', async () => {
+    const user = userEvent.setup();
+    const requestCounts = {
+      pipelines: 0,
+      policies: 0,
+      connections: 0,
+      sinks: 0,
+    };
+    let resolvePipelineRetry: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, async () => {
+        requestCounts.pipelines += 1;
+        if (requestCounts.pipelines === 1) {
+          return HttpResponse.json({ error: 'backend unavailable' }, { status: 500 });
+        }
+        await new Promise<void>((resolve) => {
+          resolvePipelineRetry = resolve;
+        });
+        return HttpResponse.json(TEST_PIPELINES);
+      }),
+      http.get(`${API_BASE}/policies`, () => {
+        requestCounts.policies += 1;
+        return HttpResponse.json(TEST_POLICIES);
+      }),
+      http.get(`${API_BASE}/connections`, () => {
+        requestCounts.connections += 1;
+        return HttpResponse.json({ error: 'sources unavailable' }, { status: 500 });
+      }),
+      http.get(`${API_BASE}/sinks`, () => {
+        requestCounts.sinks += 1;
+        return HttpResponse.json(TEST_SINKS);
+      }),
+    );
+
+    renderPalette();
+
+    const dialog = screen.getByRole('dialog', { name: /command palette/i });
+    const combobox = within(dialog).getByRole('combobox');
+
+    // Both Pipelines and Sources fail and render role="alert" rows with individual Retry buttons.
+    const alerts = await within(dialog).findAllByRole('alert');
+    expect(alerts).toHaveLength(2);
+    expect(alerts[0]).toHaveTextContent('Unable to load pipelines.');
+    expect(alerts[1]).toHaveTextContent('Unable to load sources.');
+
+    const retryPipelinesButton = within(alerts[0]!).getByRole('button', {
+      name: /retry pipelines/i,
+    });
+    const retrySourcesButton = within(alerts[1]!).getByRole('button', {
+      name: /retry sources/i,
+    });
+
+    // Retry buttons are reachable by Tab (after the scrollable results region) while ArrowDown keeps option selection on valid commands.
+    expect(combobox).toHaveFocus();
+    await user.tab();
+    await user.tab();
+    expect(retryPipelinesButton).toHaveFocus();
+    await user.tab();
+    expect(retrySourcesButton).toHaveFocus();
+
+    // Activate Retry on Pipelines via keyboard.
+    await user.tab({ shift: true });
+    expect(retryPipelinesButton).toHaveFocus();
+    await user.keyboard('{Enter}');
+
+    // Button shows disabled Retrying state while refetch is in flight.
+    await waitFor(() => {
+      expect(retryPipelinesButton).toBeDisabled();
+    });
+    expect(retryPipelinesButton).toHaveTextContent(/retrying…/i);
+    expect(retryPipelinesButton).toHaveAttribute('aria-busy', 'true');
+
+    // Only pipelines was refetched; healthy categories and other failed categories were not.
+    expect(requestCounts).toEqual({
+      pipelines: 2,
+      policies: 1,
+      connections: 1,
+      sinks: 1,
+    });
+
+    // Resolve the retry and verify Pipelines populates, alert removes, and focus returns to input.
+    expect(resolvePipelineRetry).not.toBeNull();
+    resolvePipelineRetry!();
+
+    expect(
+      await within(dialog).findByRole('option', { name: /prod-pg-nightly-mask/i }),
+    ).toBeVisible();
+    expect(within(dialog).queryByText('Unable to load pipelines.')).not.toBeInTheDocument();
+    expect(within(dialog).getByText('Unable to load sources.')).toBeVisible();
+    expect(combobox).toHaveFocus();
+  });
+
+  it('announces filtered result counts and empty-search states in a persistent polite live region', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(TEST_PIPELINES)),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json(TEST_POLICIES)),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json(TEST_CONNECTIONS)),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(TEST_SINKS)),
+    );
+
+    renderPalette();
+
+    const dialog = screen.getByRole('dialog', { name: /command palette/i });
+    const statusRegion = within(dialog).getByRole('status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toHaveClass('sr-only');
+
+    await within(dialog).findByRole('option', { name: /prod-pg-nightly-mask/i });
+    const initialOptionCount = within(dialog).getAllByRole('option').length;
+    expect(statusRegion).toHaveTextContent(`${initialOptionCount} results available.`);
+
+    const combobox = within(dialog).getByRole('combobox');
+    await user.paste('prod-pii-strict-v4');
+    expect(statusRegion).toHaveTextContent('1 result for "prod-pii-strict-v4".');
+
+    await user.clear(combobox);
+    await user.paste('nonexistent-resource-xyz');
+    expect(statusRegion).toHaveTextContent(
+      'No matching commands or resources for "nonexistent-resource-xyz".',
+    );
+    // Same persistent DOM node remains mounted across query updates.
+    expect(within(dialog).getByRole('status')).toBe(statusRegion);
+  });
 });

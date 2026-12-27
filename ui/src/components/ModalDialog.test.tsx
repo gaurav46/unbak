@@ -919,4 +919,200 @@ describe('ModalDialog', () => {
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(launchOuter).toHaveFocus();
   });
+
+  it('locks document scroll while open, compensates scrollbar width preserving safe-area padding, and restores exact prior inline styles on close', async () => {
+    const user = userEvent.setup();
+    const originalInnerWidth = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+    const originalClientWidth = Object.getOwnPropertyDescriptor(
+      document.documentElement,
+      'clientWidth',
+    );
+    const originalHtmlOverflow = document.documentElement.style.overflow;
+    const originalBodyOverflow = document.body.style.overflow;
+    const originalBodyPaddingRight = document.body.style.paddingRight;
+
+    try {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1280 });
+      Object.defineProperty(document.documentElement, 'clientWidth', {
+        configurable: true,
+        value: 1265,
+      });
+
+      // Case 1: Empty prior inline padding preserves env(safe-area-inset-right) via calc().
+      document.documentElement.style.overflow = '';
+      document.body.style.overflow = '';
+      document.body.style.paddingRight = '';
+
+      const first = render(<TestHarness />);
+      await user.click(screen.getByRole('button', { name: /open modal/i }));
+
+      expect(document.documentElement.style.overflow).toBe('hidden');
+      expect(document.body.style.overflow).toBe('hidden');
+      expect(document.body.style.paddingRight).toBe('calc(env(safe-area-inset-right, 0px) + 15px)');
+
+      await user.keyboard('{Escape}');
+      expect(document.documentElement.style.overflow).toBe('');
+      expect(document.body.style.overflow).toBe('');
+      expect(document.body.style.paddingRight).toBe('');
+      first.unmount();
+
+      // Case 2: Existing inline overflow and paddingRight are preserved and restored on unmount.
+      document.documentElement.style.overflow = 'auto';
+      document.body.style.overflow = 'scroll';
+      document.body.style.paddingRight = '10px';
+
+      const second = render(
+        <ModalDialog open onClose={() => {}} labelledBy="inline-padding-title">
+          <h2 id="inline-padding-title">Inline Padding Modal</h2>
+          <button type="button">Close</button>
+        </ModalDialog>,
+      );
+
+      expect(document.documentElement.style.overflow).toBe('hidden');
+      expect(document.body.style.overflow).toBe('hidden');
+      expect(document.body.style.paddingRight).toBe('calc(25px)');
+
+      second.unmount();
+      expect(document.documentElement.style.overflow).toBe('auto');
+      expect(document.body.style.overflow).toBe('scroll');
+      expect(document.body.style.paddingRight).toBe('10px');
+    } finally {
+      document.documentElement.style.overflow = originalHtmlOverflow;
+      document.body.style.overflow = originalBodyOverflow;
+      document.body.style.paddingRight = originalBodyPaddingRight;
+      if (originalInnerWidth) {
+        Object.defineProperty(window, 'innerWidth', originalInnerWidth);
+      }
+      if (originalClientWidth) {
+        Object.defineProperty(document.documentElement, 'clientWidth', originalClientWidth);
+      }
+    }
+  });
+
+  it('keeps document scroll locked across stacked dialogs until the last dialog closes', async () => {
+    const user = userEvent.setup();
+    const originalInnerWidth = Object.getOwnPropertyDescriptor(window, 'innerWidth');
+    const originalClientWidth = Object.getOwnPropertyDescriptor(
+      document.documentElement,
+      'clientWidth',
+    );
+    const originalHtmlOverflow = document.documentElement.style.overflow;
+    const originalBodyOverflow = document.body.style.overflow;
+    const originalBodyPaddingRight = document.body.style.paddingRight;
+
+    function StackedScrollHarness() {
+      const [outerOpen, setOuterOpen] = useState(false);
+      const [innerOpen, setInnerOpen] = useState(false);
+
+      return (
+        <div>
+          <button type="button" onClick={() => setOuterOpen(true)}>
+            Open outer
+          </button>
+          <ModalDialog
+            open={outerOpen}
+            onClose={() => setOuterOpen(false)}
+            labelledBy="stacked-outer-title"
+          >
+            <h2 id="stacked-outer-title">Stacked Outer</h2>
+            <button type="button" onClick={() => setInnerOpen(true)}>
+              Open inner
+            </button>
+          </ModalDialog>
+          <ModalDialog
+            open={innerOpen}
+            onClose={() => setInnerOpen(false)}
+            labelledBy="stacked-inner-title"
+          >
+            <h2 id="stacked-inner-title">Stacked Inner</h2>
+            <button type="button" onClick={() => setInnerOpen(false)}>
+              Close inner
+            </button>
+          </ModalDialog>
+        </div>
+      );
+    }
+
+    try {
+      Object.defineProperty(window, 'innerWidth', { configurable: true, value: 1200 });
+      Object.defineProperty(document.documentElement, 'clientWidth', {
+        configurable: true,
+        value: 1184,
+      });
+
+      document.documentElement.style.overflow = '';
+      document.body.style.overflow = '';
+      document.body.style.paddingRight = '';
+
+      render(<StackedScrollHarness />);
+
+      // Open outer dialog -> locks scroll and applies 16px scrollbar compensation.
+      await user.click(screen.getByRole('button', { name: /open outer/i }));
+      expect(document.documentElement.style.overflow).toBe('hidden');
+      expect(document.body.style.overflow).toBe('hidden');
+      expect(document.body.style.paddingRight).toBe('calc(env(safe-area-inset-right, 0px) + 16px)');
+
+      // Open inner dialog -> remains locked without double-compensating paddingRight.
+      await user.click(screen.getByRole('button', { name: /open inner/i }));
+      expect(document.documentElement.style.overflow).toBe('hidden');
+      expect(document.body.style.overflow).toBe('hidden');
+      expect(document.body.style.paddingRight).toBe('calc(env(safe-area-inset-right, 0px) + 16px)');
+
+      // Close inner dialog -> outer is still open, so scroll stays locked.
+      await user.keyboard('{Escape}');
+      expect(screen.queryByRole('dialog', { name: /stacked inner/i })).not.toBeInTheDocument();
+      expect(screen.getByRole('dialog', { name: /stacked outer/i })).toBeInTheDocument();
+      expect(document.documentElement.style.overflow).toBe('hidden');
+      expect(document.body.style.overflow).toBe('hidden');
+      expect(document.body.style.paddingRight).toBe('calc(env(safe-area-inset-right, 0px) + 16px)');
+
+      // Close outer dialog -> last dialog closed, styles restored.
+      await user.keyboard('{Escape}');
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      expect(document.documentElement.style.overflow).toBe('');
+      expect(document.body.style.overflow).toBe('');
+      expect(document.body.style.paddingRight).toBe('');
+    } finally {
+      document.documentElement.style.overflow = originalHtmlOverflow;
+      document.body.style.overflow = originalBodyOverflow;
+      document.body.style.paddingRight = originalBodyPaddingRight;
+      if (originalInnerWidth) {
+        Object.defineProperty(window, 'innerWidth', originalInnerWidth);
+      }
+      if (originalClientWidth) {
+        Object.defineProperty(document.documentElement, 'clientWidth', originalClientWidth);
+      }
+    }
+  });
+
+  it('prevents scroll chaining with overscroll-contain on backdrop and scrollable body', () => {
+    const { rerender } = render(
+      <ModalDialog open onClose={() => {}} labelledBy="overscroll-default-title">
+        <h2 id="overscroll-default-title">Default Overscroll Modal</h2>
+        <p>Body</p>
+      </ModalDialog>,
+    );
+
+    expect(screen.getByRole('presentation')).toHaveClass('overscroll-contain');
+    expect(screen.getByRole('dialog', { name: /default overscroll modal/i })).toHaveClass(
+      'overscroll-contain',
+    );
+
+    rerender(
+      <ModalDialog
+        open
+        onClose={() => {}}
+        labelledBy="overscroll-slotted-title"
+        backdropClassName="fixed inset-0 z-50 flex justify-end bg-scrim/40"
+        header={<h2 id="overscroll-slotted-title">Slotted Overscroll Modal</h2>}
+      >
+        <p>Scrollable body</p>
+      </ModalDialog>,
+    );
+
+    expect(screen.getByRole('presentation')).toHaveClass('overscroll-contain');
+    expect(screen.getByRole('region', { name: /slotted overscroll modal/i })).toHaveClass(
+      'overscroll-contain',
+    );
+  });
 });
