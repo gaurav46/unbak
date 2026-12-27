@@ -9,7 +9,8 @@ import {
   Layers,
   Server,
   Sparkles,
-  Trash2,
+  Trash,
+  TriangleExclamationPoint,
   X,
 } from 'lucide-react';
 import { ApiClientError, apiCall, errorMessage } from '../api/client';
@@ -100,6 +101,17 @@ type RemoveSampleErrorState =
   | { readonly kind: 'cascade-conflict' }
   | { readonly kind: 'message'; readonly message: string };
 
+const MAX_IMPACT_DEPENDENCY_NAMES = 3;
+
+function formatCappedDependencyNames(names: readonly string[]): string {
+  if (names.length <= MAX_IMPACT_DEPENDENCY_NAMES) {
+    return names.join(', ');
+  }
+  const visible = names.slice(0, MAX_IMPACT_DEPENDENCY_NAMES).join(', ');
+  const remaining = names.length - MAX_IMPACT_DEPENDENCY_NAMES;
+  return `${visible}, +${remaining} more`;
+}
+
 function isCascadeConflictError(err: unknown, usedCascade: boolean): boolean {
   if (err instanceof ApiClientError && err.status === 409 && !usedCascade) {
     return true;
@@ -110,6 +122,8 @@ function isCascadeConflictError(err: unknown, usedCascade: boolean): boolean {
 interface ConnectionsSnapshotsScreenProps {
   selectedConnectionId?: string | null;
   selectedSinkId?: string | null;
+  onSelectConnection?: (connectionId: string | null) => void;
+  onSelectSink?: (sinkId: string | null) => void;
   onInspectSnapshot: (selection: SnapshotSelection) => void;
   onSelectScreen?: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute) => boolean;
@@ -120,6 +134,8 @@ interface ConnectionsSnapshotsScreenProps {
 export function ConnectionsSnapshotsScreen({
   selectedConnectionId = null,
   selectedSinkId = null,
+  onSelectConnection,
+  onSelectSink,
   onInspectSnapshot,
   onSelectScreen,
   onNavigate,
@@ -133,7 +149,10 @@ export function ConnectionsSnapshotsScreen({
   const canReadCredentialKeys = canRegister || canReadKeys;
   const canManageKeys = hasPermission('keys:manage');
   const canReadCatalog = hasPermission('catalog:read');
+  const canReviewClassifications = hasPermission('classifications:review');
   const canAuthorPolicies = hasPermission('policies:author');
+  const canApprovePolicies = hasPermission('policies:approve');
+  const canManageUsers = hasPermission('users:manage');
   const canManagePipelines = hasPermission('pipelines:manage');
 
   const overviewQuery = useConnectionsOverview({ enabled: canReadCatalog });
@@ -192,6 +211,23 @@ export function ConnectionsSnapshotsScreen({
   const sinks = useMemo(() => sinksQuery.data ?? [], [sinksQuery.data]);
   const policies = useMemo(() => policiesQuery.data ?? [], [policiesQuery.data]);
   const pipelines = useMemo(() => pipelinesQuery.data ?? [], [pipelinesQuery.data]);
+  const pipelineUsageReady = pipelinesQuery.isSuccess && !pipelinesQuery.isError;
+  const pipelineCountByConnectionId = useMemo(() => {
+    if (!pipelineUsageReady) return null;
+    const counts = new Map<string, number>();
+    for (const pipeline of pipelines) {
+      counts.set(pipeline.connection_id, (counts.get(pipeline.connection_id) ?? 0) + 1);
+    }
+    return counts;
+  }, [pipelineUsageReady, pipelines]);
+  const pipelineCountBySinkId = useMemo(() => {
+    if (!pipelineUsageReady) return null;
+    const counts = new Map<string, number>();
+    for (const pipeline of pipelines) {
+      counts.set(pipeline.sink_id, (counts.get(pipeline.sink_id) ?? 0) + 1);
+    }
+    return counts;
+  }, [pipelineUsageReady, pipelines]);
 
   // Reuse the exact per-connection snapshot query keys used by ConnectionSnapshots so we reflect
   // live discovery progress without duplicate network requests.
@@ -347,9 +383,15 @@ export function ConnectionsSnapshotsScreen({
       onSuccess: () => {
         for (const connId of deletedSampleConnIds) {
           connCrud.clearEditingIfDeleted(connId);
+          if (connId === selectedConnectionId) {
+            onSelectConnection?.(null);
+          }
         }
         for (const sinkId of deletedSampleSinkIds) {
           sinkCrud.clearEditingIfDeleted(sinkId);
+          if (sinkId === selectedSinkId) {
+            onSelectSink?.(null);
+          }
         }
         setRemoveSampleDialogOpen(false);
         setRemoveSampleError({ kind: 'none' });
@@ -374,27 +416,45 @@ export function ConnectionsSnapshotsScreen({
   });
   const handleSelectStage = resolveStageSelectHandler(onSelectScreen, onNavigate);
 
-  const isGovernanceComplete =
-    governanceReadiness.completedCount === governanceReadiness.totalCount;
-
   const nextStep = useMemo(
     () =>
       computeNextSetupStep({
         hasConnections,
         hasSinks,
         hasSnapshots,
-        isGovernanceComplete,
+        completedStages: governanceReadiness.completedStages,
+        hasApprover: governanceReadiness.hasApprover,
         canManageConnections: canRegister,
+        canReviewClassifications,
+        canAuthorPolicies,
+        canApprovePolicies,
+        canManageUsers,
+        canManagePipelines,
       }),
-    [canRegister, hasConnections, hasSinks, hasSnapshots, isGovernanceComplete],
+    [
+      canApprovePolicies,
+      canAuthorPolicies,
+      canManagePipelines,
+      canManageUsers,
+      canRegister,
+      canReviewClassifications,
+      governanceReadiness.completedStages,
+      governanceReadiness.hasApprover,
+      hasConnections,
+      hasSinks,
+      hasSnapshots,
+    ],
   );
+
+  const needsGovernanceReadiness = hasConnections && hasSinks && hasSnapshots;
 
   const onboardingQueriesLoading =
     overviewQuery.isLoading ||
     sinksQuery.isLoading ||
     policiesQuery.isLoading ||
     pipelinesQuery.isLoading ||
-    !snapshotsSettled;
+    !snapshotsSettled ||
+    (needsGovernanceReadiness && !governanceReadiness.isReady);
 
   const showOnboarding =
     !dismissedOnboarding &&
@@ -403,6 +463,7 @@ export function ConnectionsSnapshotsScreen({
     policiesQuery.isSuccess &&
     pipelinesQuery.isSuccess &&
     snapshotsSettled &&
+    (!needsGovernanceReadiness || governanceReadiness.isReady) &&
     !nextStep.isSetupComplete;
 
   const showPersistentSampleBar =
@@ -454,6 +515,17 @@ export function ConnectionsSnapshotsScreen({
       onSelectScreen?.('classifications');
     }
   };
+
+  const openPipelines =
+    onNavigate || onSelectScreen
+      ? () => {
+          if (onNavigate) {
+            onNavigate({ screen: 'pipelines', params: {} });
+          } else {
+            onSelectScreen?.('pipelines');
+          }
+        }
+      : undefined;
 
   const keysById = useMemo(() => {
     const map = new Map<string, SecretRef>();
@@ -842,6 +914,11 @@ export function ConnectionsSnapshotsScreen({
     mutation.mutate(deleteTarget.id, {
       onSuccess: () => {
         crud.clearEditingIfDeleted(deleteTarget.id);
+        if (isConnection && deleteTarget.id === selectedConnectionId) {
+          onSelectConnection?.(null);
+        } else if (!isConnection && deleteTarget.id === selectedSinkId) {
+          onSelectSink?.(null);
+        }
         setDeleteTarget(null);
       },
       onError: (err) => setDeleteError(errorMessage(err)),
@@ -849,6 +926,145 @@ export function ConnectionsSnapshotsScreen({
   };
 
   const isDeleting = deleteConnection.isPending || deleteSink.isPending;
+
+  const deleteImpactNotice = (() => {
+    if (!deleteTarget) return undefined;
+
+    const isConnection = deleteTarget.kind === 'connection';
+    const pipelinesReady = pipelinesQuery.isSuccess && !pipelinesQuery.isError;
+    const policiesReady = policiesQuery.isSuccess && !policiesQuery.isError;
+    const pipelinesLoading = pipelinesQuery.isLoading;
+    const policiesLoading = policiesQuery.isLoading;
+    const pipelinesFailed = pipelinesQuery.isError;
+    const policiesFailed = policiesQuery.isError;
+
+    const dependentPipelineNames = pipelinesReady
+      ? pipelines
+          .filter((p) =>
+            isConnection ? p.connection_id === deleteTarget.id : p.sink_id === deleteTarget.id,
+          )
+          .map((p) => p.name)
+      : [];
+
+    const dependentPolicyNames = policiesReady
+      ? policies
+          .filter((p) =>
+            isConnection ? p.connection_id === deleteTarget.id : p.sink_id === deleteTarget.id,
+          )
+          .map((p) => p.name)
+      : [];
+
+    let snapshotCount = 0;
+    let snapshotsLoading = false;
+    let snapshotsFailed = false;
+    if (isConnection) {
+      const connIndex = connections.findIndex((c) => c.id === deleteTarget.id);
+      const snapQuery = connIndex >= 0 ? snapshotQueries[connIndex] : undefined;
+      const overviewCount = overviewByConnectionId.get(deleteTarget.id)?.total_snapshot_count;
+      const loadedCount = snapQuery?.data?.length ?? 0;
+      snapshotCount = Math.max(loadedCount, overviewCount ?? 0);
+      if (overviewCount === undefined) {
+        snapshotsLoading = snapQuery?.isLoading ?? false;
+        snapshotsFailed = snapQuery?.isError ?? false;
+      }
+    }
+
+    const totalBlockingCount =
+      dependentPipelineNames.length + dependentPolicyNames.length + snapshotCount;
+    const anyLoading = pipelinesLoading || policiesLoading || snapshotsLoading;
+    const anyFailed = pipelinesFailed || policiesFailed || snapshotsFailed;
+
+    if (totalBlockingCount > 0) {
+      return (
+        <div
+          data-testid="delete-impact-summary"
+          className="rounded-lg border border-rose-200 bg-rose-50/70 p-3.5 text-xs text-slate-800 space-y-2"
+        >
+          <div className="flex items-center gap-2 font-semibold text-rose-800">
+            <TriangleExclamationPoint className="h-4 w-4 shrink-0" aria-hidden="true" />
+            <span>Blocking dependencies ({totalBlockingCount})</span>
+          </div>
+          <ul className="space-y-1.5 text-xs text-slate-800">
+            {dependentPipelineNames.length > 0 && (
+              <li className="flex items-start gap-2">
+                <span className="text-rose-700" aria-hidden="true">
+                  •
+                </span>
+                <span className="min-w-0 wrap-anywhere">
+                  <strong className="font-medium text-slate-900">
+                    Pipelines ({dependentPipelineNames.length}):
+                  </strong>{' '}
+                  <span className="font-mono">
+                    {formatCappedDependencyNames(dependentPipelineNames)}
+                  </span>
+                </span>
+              </li>
+            )}
+            {dependentPolicyNames.length > 0 && (
+              <li className="flex items-start gap-2">
+                <span className="text-rose-700" aria-hidden="true">
+                  •
+                </span>
+                <span className="min-w-0 wrap-anywhere">
+                  <strong className="font-medium text-slate-900">
+                    Policies ({dependentPolicyNames.length}):
+                  </strong>{' '}
+                  <span className="font-mono">
+                    {formatCappedDependencyNames(dependentPolicyNames)}
+                  </span>
+                </span>
+              </li>
+            )}
+            {snapshotCount > 0 && (
+              <li className="flex items-start gap-2">
+                <span className="text-rose-700" aria-hidden="true">
+                  •
+                </span>
+                <span>
+                  <strong className="font-medium text-slate-900">
+                    Snapshots ({snapshotCount}):
+                  </strong>{' '}
+                  {snapshotCount} discovered {snapshotCount === 1 ? 'snapshot' : 'snapshots'}
+                </span>
+              </li>
+            )}
+          </ul>
+          {(anyLoading || anyFailed) && (
+            <p className="text-[11px] text-rose-800/90">
+              {anyLoading
+                ? 'Additional dependency checks are still loading.'
+                : 'Some dependency checks could not be loaded; the server will still block deletion if other references exist.'}
+            </p>
+          )}
+        </div>
+      );
+    }
+
+    if (anyLoading) {
+      return (
+        <div
+          data-testid="delete-impact-note"
+          className="rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600"
+        >
+          Checking dependent pipelines, policies, and snapshots…
+        </div>
+      );
+    }
+
+    if (anyFailed) {
+      return (
+        <div
+          data-testid="delete-impact-note"
+          className="rounded-lg border border-amber-200 bg-amber-50 px-3.5 py-2.5 text-xs text-amber-900"
+        >
+          Unable to verify all dependent pipelines or policies right now. Deletion will still be
+          blocked by the server if references exist.
+        </div>
+      );
+    }
+
+    return undefined;
+  })();
 
   const armOnboardingFocusRestore = useDismissFocusRestore({
     isVisible: showOnboarding,
@@ -889,6 +1105,21 @@ export function ConnectionsSnapshotsScreen({
     }
   };
 
+  const openScreen = (screen: ScreenId) => {
+    if (onNavigate) {
+      onNavigate({ screen, params: {} });
+    } else {
+      onSelectScreen?.(screen);
+    }
+  };
+
+  const isNavigationSetupAction = (kind: NextSetupAction['kind']): boolean =>
+    kind === 'open-classifications' ||
+    kind === 'open-policy-editor' ||
+    kind === 'open-users' ||
+    kind === 'open-approvals' ||
+    kind === 'open-pipelines';
+
   const handleNextSetupAction = (action: NextSetupAction) => {
     switch (action.kind) {
       case 'add-source':
@@ -900,8 +1131,24 @@ export function ConnectionsSnapshotsScreen({
       case 'jump-to-snapshots':
         handleJumpToSnapshotDiscovery();
         break;
-      case 'open-catalog':
-        openCatalog();
+      case 'open-classifications':
+        if (firstDiscoveredSnapshot) {
+          handleReviewSnapshotClassifications(firstDiscoveredSnapshot);
+        } else {
+          openScreen('classifications');
+        }
+        break;
+      case 'open-policy-editor':
+        openScreen('policies');
+        break;
+      case 'open-users':
+        openScreen('users');
+        break;
+      case 'open-approvals':
+        openScreen('approvals');
+        break;
+      case 'open-pipelines':
+        openScreen('pipelines');
         break;
     }
   };
@@ -983,7 +1230,7 @@ export function ConnectionsSnapshotsScreen({
           </div>
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             {nextStep.action &&
-              (nextStep.action.kind !== 'open-catalog' ||
+              (!isNavigationSetupAction(nextStep.action.kind) ||
                 Boolean(onNavigate || onSelectScreen)) && (
                 <ActionButton
                   tone="primary"
@@ -997,11 +1244,11 @@ export function ConnectionsSnapshotsScreen({
                 {hasSampleData && (
                   <ActionButton
                     tone="outlined"
-                    disabled={isSampleBusy}
+                    disabled={seedSampleDataset.isPending}
                     pending={deleteSampleDataset.isPending}
                     pendingLabel="Removing…"
                     onClick={() => handleRemoveSampleDataset('load-sample-button')}
-                    icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                    icon={<Trash className="h-3.5 w-3.5" aria-hidden="true" />}
                   >
                     Remove Sample Data
                   </ActionButton>
@@ -1009,7 +1256,7 @@ export function ConnectionsSnapshotsScreen({
                 <ActionButton
                   ref={loadSampleButtonRef}
                   tone="outlined"
-                  disabled={isSampleBusy}
+                  disabled={deleteSampleDataset.isPending}
                   pending={seedSampleDataset.isPending}
                   pendingLabel="Loading…"
                   onClick={handleLoadSampleDataset}
@@ -1059,7 +1306,7 @@ export function ConnectionsSnapshotsScreen({
               <>
                 <ActionButton
                   tone="outlined"
-                  disabled={isSampleBusy}
+                  disabled={deleteSampleDataset.isPending}
                   pending={seedSampleDataset.isPending}
                   pendingLabel="Loading…"
                   onClick={handleLoadSampleDataset}
@@ -1068,11 +1315,11 @@ export function ConnectionsSnapshotsScreen({
                 </ActionButton>
                 <ActionButton
                   tone="outlined-danger"
-                  disabled={isSampleBusy}
+                  disabled={seedSampleDataset.isPending}
                   pending={deleteSampleDataset.isPending}
                   pendingLabel="Removing…"
                   onClick={() => handleRemoveSampleDataset('sources-heading')}
-                  icon={<Trash2 className="h-3.5 w-3.5" aria-hidden="true" />}
+                  icon={<Trash className="h-3.5 w-3.5" aria-hidden="true" />}
                 >
                   Remove Sample Data
                 </ActionButton>
@@ -1132,7 +1379,7 @@ export function ConnectionsSnapshotsScreen({
             secondaryAction: (
               <ActionButton
                 tone="outlined"
-                disabled={isSampleBusy}
+                disabled={deleteSampleDataset.isPending}
                 pending={seedSampleDataset.isPending}
                 pendingLabel="Loading…"
                 onClick={handleLoadSampleDatasetFromEmptyState}
@@ -1151,6 +1398,14 @@ export function ConnectionsSnapshotsScreen({
           keysById={keysById}
           crud={connCrud}
           selectedItemId={selectedConnectionId}
+          onSelectItem={onSelectConnection}
+          searchPlaceholder="Search sources…"
+          getPipelineUsageCount={
+            pipelineCountByConnectionId
+              ? (conn) => pipelineCountByConnectionId.get(conn.id) ?? 0
+              : undefined
+          }
+          onOpenPipelines={openPipelines}
           renderFields={({
             mode,
             idPrefix,
@@ -1260,6 +1515,12 @@ export function ConnectionsSnapshotsScreen({
           keysById={keysById}
           crud={sinkCrud}
           selectedItemId={selectedSinkId}
+          onSelectItem={onSelectSink}
+          searchPlaceholder="Search sinks…"
+          getPipelineUsageCount={
+            pipelineCountBySinkId ? (sink) => pipelineCountBySinkId.get(sink.id) ?? 0 : undefined
+          }
+          onOpenPipelines={openPipelines}
           renderFields={({
             mode,
             idPrefix,
@@ -1441,6 +1702,7 @@ export function ConnectionsSnapshotsScreen({
         open={deleteTarget !== null}
         resourceLabel={deleteTarget?.kind === 'sink' ? 'target sink' : 'source connection'}
         resourceName={deleteTarget?.name ?? ''}
+        impactNotice={deleteImpactNotice}
         deleting={isDeleting}
         error={deleteError}
         onCancel={() => {

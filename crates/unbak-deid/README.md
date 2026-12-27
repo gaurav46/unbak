@@ -8,24 +8,31 @@ Arrow-native deterministic de-identification engine for unbak
 Implements `unbak_core::Transform` via [`DeidTransform`](src/transform.rs) operating directly on
 Arrow `RecordBatch`es with ten de-identification techniques:
 
-1. **Deterministic Tokenization** (`tokenize.rs`): `HMAC-SHA256(key, entity_type | "|" | value)`
-   encoded to the column's Arrow type, plus a bijective Feistel-based format-preserving mode
-   preserving punctuation/length (e.g., SSN `XXX-XX-XXXX`, phones, MRNs).
-2. **Realistic Consistent Fakes** (`fake.rs`): seeded by
-   `HMAC-SHA256(key, entity_type | "|" | entity_key | "|" | column_name)` by default (using
-   `consistency_key_column` when `consistent_with` is set, otherwise `entity_key_column`), or by an
-   optional `link_group` via `fake_array_with_link_group` and `DOMAIN_FAKE_LINKED` so correlated
-   columns share a synthetic persona, covering all 16 `FakeKind` generators: `FirstName`,
-   `LastName`, `FullName`, `Email` (RFC 2606 `@synthetic.invalid`), `Phone` (NANP `555-01xx`),
-   `Address`, `Mrn` (`SYN-MRN-...`), `City`, `Company`, `Ssn` (non-issued SSA `900..=999` area
-   range), `CreditCard` (Luhn-valid 16-digit test BIN `400000...`), `IpAddress` (RFC 5737
-   documentation IPv4 `TEST-NET-1/2/3`), `Uuid` (RFC 4122 v4), `State` (2-letter US postal code),
-   `Zip` (5-digit US ZIP), and `Country` (ISO 3166-1 country name).
-3. **Per-Entity Date Shift** (`date_shift.rs`): `HMAC-SHA256(key, entity_type | "|" | entity_key)`
-   (using `consistency_key_column` when `consistent_with` is set, otherwise `entity_key_column`)
-   mapped to a consistent non-zero offset in `[-max_days, +max_days]` preserving exact `b - a`
-   intervals across all date/timestamp columns of the entity, with optional HIPAA Safe Harbor
-   DOB > 89 age bucketing and optional `patient ↔ member` link inheritance.
+1. **Deterministic Tokenization** (`tokenize.rs`): domain-separated, `u32` big-endian
+   length-prefixed `HMAC-SHA256` via `hmac_sha256_framed` / `FramedHmacPrefix` (`DOMAIN_TOKENIZE`
+   over `[entity_type, value]`) encoded to the column's Arrow type, plus a bijective Feistel-based
+   format-preserving mode (`DOMAIN_FPE`) preserving punctuation/length (e.g., SSN `XXX-XX-XXXX`,
+   phones, MRNs).
+2. **Realistic Consistent Fakes** (`fake.rs`): seeded by domain-separated, `u32` big-endian
+   length-prefixed `HMAC-SHA256` via `hmac_sha256_framed` / `FramedHmacPrefix` (`DOMAIN_FAKE` over
+   `[entity_type, ENTITY_KEY_PRESENT_TAG, entity_key, column_name]`, or `ENTITY_KEY_ABSENT_TAG`
+   when the key is `NULL`, using `consistency_key_column` when `consistent_with` is set, otherwise
+   `entity_key_column`), or by an optional `link_group` via `fake_array_with_link_group` and
+   `DOMAIN_FAKE_LINKED` so correlated columns share a synthetic persona, covering all 16
+   `FakeKind` generators: `FirstName`, `LastName`, `FullName`, `Email` (RFC 2606
+   `@synthetic.invalid`), `Phone` (NANP `555-01xx`), `Address`, `Mrn` (`SYN-MRN-...`), `City`,
+   `Company`, `Ssn` (non-issued SSA `900..=999` area range), `CreditCard` (Luhn-valid 16-digit test
+   BIN `400000...`), `IpAddress` (RFC 5737 documentation IPv4 `TEST-NET-1/2/3`), `Uuid` (RFC 4122
+   v4), `State` (2-letter US postal code), `Zip` (5-digit US ZIP), and `Country` (ISO 3166-1 country
+   name).
+3. **Per-Entity Date Shift** (`date_shift.rs`): domain-separated, `u32` big-endian length-prefixed
+   `HMAC-SHA256` via `hmac_sha256_framed` / `FramedHmacPrefix` (`DOMAIN_DATE_SHIFT` over
+   `[entity_type, ENTITY_KEY_PRESENT_TAG, entity_key]`, or `ENTITY_KEY_ABSENT_TAG` when the key is
+   `NULL`, using `consistency_key_column` when `consistent_with` is set, otherwise
+   `entity_key_column`) mapped to a consistent non-zero offset in `[-max_days, +max_days]`
+   preserving exact `b - a` intervals across all date/timestamp columns of the entity, with
+   optional HIPAA Safe Harbor DOB > 89 age bucketing and optional `patient ↔ member` link
+   inheritance.
 4. **Null / Redact / Generalize / Cast** (`redact.rs`): all-null, partial masking (`***-**-1234`),
    HIPAA Safe Harbor ZIP3 (mapping all 17 low-population prefixes to `"000"`), year-only date
    generalization, numeric floor-bucketing, and Arrow type casting.

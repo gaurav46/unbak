@@ -1,8 +1,8 @@
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
-  AlertCircle,
   ChevronDown,
   ChevronRight,
+  CircleExclamationPoint,
   GitCommitHorizontal,
   Info,
   Layers,
@@ -453,7 +453,7 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
           className={`w-full ${heightClass} rounded flex items-center overflow-hidden px-1.5 transition-opacity group-hover:opacity-90 ${barToneClasses(segment.tone, segment.inferred)}`}
         >
           {segment.tone === 'error' && segment.widthPct >= 3 && (
-            <AlertCircle className="h-3 w-3 shrink-0 mr-1" aria-hidden="true" />
+            <CircleExclamationPoint className="h-3 w-3 shrink-0 mr-1" aria-hidden="true" />
           )}
           {showInlineDuration && segment.widthPct >= 12 && (
             <span className="font-mono text-[11px] font-medium tabular-nums truncate">
@@ -628,7 +628,10 @@ export function RunTimelinePanel({ run, onInspectPartition }: RunTimelinePanelPr
           <div className="sticky left-0 z-10 w-64 sm:w-72 shrink-0 h-full bg-white px-3.5 py-2 border-r border-outline-variant flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0">
               {row.hasFailure ? (
-                <AlertCircle className="h-4 w-4 text-rose-600 shrink-0" aria-hidden="true" />
+                <CircleExclamationPoint
+                  className="h-4 w-4 text-rose-600 shrink-0"
+                  aria-hidden="true"
+                />
               ) : (
                 <GitCommitHorizontal className="h-4 w-4 text-sky-600 shrink-0" aria-hidden="true" />
               )}

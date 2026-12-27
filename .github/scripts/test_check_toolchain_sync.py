@@ -427,6 +427,115 @@ class CheckToolchainSyncTest(unittest.TestCase):
             self.assertIn("ERROR:", proc.stderr)
             self.assertIn("Dockerfile", proc.stderr)
 
+    def test_composite_action_matching_nightly_passes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(root)
+            action_dir = root / ".github" / "actions" / "run-fuzz-target"
+            action_dir.mkdir(parents=True)
+            (action_dir / "action.yml").write_text(
+                "name: Run fuzz\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                "    - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31\n"
+                "      with:\n"
+                "        toolchain: nightly-2026-12-24\n"
+                "    - name: Run fuzz target\n"
+                "      shell: bash\n"
+                "      run: cargo +nightly-2026-12-24 fuzz run mssql_container\n",
+                encoding="utf-8",
+            )
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertEqual(errors, [])
+
+    def test_composite_action_mismatched_cargo_nightly_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(root)
+            action_dir = root / ".github" / "actions" / "run-fuzz-target"
+            action_dir.mkdir(parents=True)
+            (action_dir / "action.yml").write_text(
+                "name: Run fuzz\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                "    - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31\n"
+                "      with:\n"
+                "        toolchain: nightly-2026-12-24\n"
+                "    - name: Run fuzz target\n"
+                "      shell: bash\n"
+                "      run: cargo +nightly-2026-12-23 fuzz run mssql_container\n",
+                encoding="utf-8",
+            )
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertTrue(
+                any(
+                    "run-fuzz-target/action.yml" in e
+                    and "cargo +nightly-2026-12-23" in e
+                    and "nightly-2026-12-24" in e
+                    for e in errors
+                ),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_composite_action_nightly_drift_vs_workflow_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(root)
+            action_dir = root / ".github" / "actions" / "run-fuzz-target"
+            action_dir.mkdir(parents=True)
+            (action_dir / "action.yml").write_text(
+                "name: Run fuzz\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                "    - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31\n"
+                "      with:\n"
+                "        toolchain: nightly-2026-12-25\n"
+                "    - name: Run fuzz target\n"
+                "      shell: bash\n"
+                "      run: cargo +nightly-2026-12-25 fuzz run mssql_container\n",
+                encoding="utf-8",
+            )
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertTrue(
+                any(
+                    "drifted across workflows" in e
+                    and "run-fuzz-target/action.yml" in e
+                    and "nightly-2026-12-25" in e
+                    for e in errors
+                ),
+                msg=f"unexpected errors: {errors}",
+            )
+
+    def test_composite_action_bad_zig_version_fails(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            _write_repo_fixture(root)
+            action_dir = root / ".github" / "actions" / "zig-helper"
+            action_dir.mkdir(parents=True)
+            (action_dir / "action.yaml").write_text(
+                "name: Zig helper\n"
+                "runs:\n"
+                "  using: composite\n"
+                "  steps:\n"
+                "    - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29\n"
+                "      with:\n"
+                "        version: latest\n",
+                encoding="utf-8",
+            )
+            _, _, _, errors = check_toolchain_sync.check_toolchain_sync(root)
+            self.assertTrue(
+                any(
+                    "zig-helper/action.yaml" in e
+                    and "mlugg/setup-zig" in e
+                    and "latest" in e
+                    for e in errors
+                ),
+                msg=f"unexpected errors: {errors}",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,7 +4,11 @@ import { delay, http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import * as apiHooks from '../api/hooks';
-import type { ClassificationSuggestion } from '../api/types';
+import type {
+  ClassificationListResponse,
+  ClassificationSuggestion,
+  DiscoveryJob,
+} from '../api/types';
 import * as ProgressBarModule from '../components/ProgressBar';
 import * as SnapshotPickerModule from '../components/SnapshotPicker';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
@@ -12,7 +16,29 @@ import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 import * as ClassificationQueueScreenModule from './ClassificationQueueScreen';
 import { UNMASK_VISIBLE_MS } from './ClassificationQueueScreen';
-import * as filterModule from './classificationQueueFilters';
+
+function makeClassificationPage(
+  items: ClassificationSuggestion[],
+  overrides: Partial<ClassificationListResponse> = {},
+): ClassificationListResponse {
+  const limit = overrides.limit ?? Math.max(100, items.length);
+  const offset = overrides.offset ?? 0;
+  const total = overrides.total ?? items.length;
+  const snapshot_total = overrides.snapshot_total ?? total;
+  const tables = overrides.tables ?? [...new Set(items.map((item) => item.table_ref))].sort();
+  const has_reviewed = overrides.has_reviewed ?? items.some((item) => item.status !== 'pending');
+  const has_more = overrides.has_more ?? offset + items.length < total;
+  return {
+    items,
+    total,
+    snapshot_total,
+    has_reviewed,
+    tables,
+    limit,
+    offset,
+    has_more,
+  };
+}
 
 function makeSyntheticSuggestions(count: number): ClassificationSuggestion[] {
   return Array.from({ length: count }, (_, i) => ({
@@ -356,7 +382,7 @@ describe('ClassificationQueueScreen', () => {
     server.use(
       http.get(`${API_BASE}/snapshots/:id/classifications`, async () => {
         await new Promise((resolve) => setTimeout(resolve, 60));
-        return HttpResponse.json([]);
+        return HttpResponse.json(makeClassificationPage([]));
       }),
     );
 
@@ -667,23 +693,26 @@ describe('ClassificationQueueScreen', () => {
     // Serve a snapshot whose only suggestion belongs to public.claims (not dbo.Patients).
     server.use(
       http.get(`${API_BASE}/snapshots/${otherSnapshotOption.value}/classifications`, () =>
-        HttpResponse.json([
-          {
-            id: '00000000-0000-4000-8007-000000000099',
-            snapshot_id: otherSnapshotOption.value,
-            column_id: '00000000-0000-4000-8006-000000000099',
-            table_ref: 'public.claims',
-            column_name: 'claim_number',
-            suggested_label: 'pii',
-            recommended_action: 'tokenize_or_fake',
-            score: 0.94,
-            detector: 'regex.claim_id',
-            match_rate: 0.98,
-            status: 'pending',
-            masked_samples: ['CLM-****-12'],
-            approved_classification: null,
-          },
-        ]),
+        HttpResponse.json(
+          makeClassificationPage([
+            {
+              id: '00000000-0000-4000-8007-000000000099',
+              snapshot_id: otherSnapshotOption.value,
+              column_id: '00000000-0000-4000-8006-000000000099',
+              table_ref: 'public.claims',
+              column_name: 'claim_number',
+              suggested_label: 'pii',
+              recommended_action: 'tokenize_or_fake',
+              score: 0.94,
+              detector: 'regex.claim_id',
+              match_rate: 0.98,
+              status: 'pending',
+              masked_samples: ['CLM-****-12'],
+              evidence_hash: 'ev-claim-99',
+              approved_classification: null,
+            },
+          ]),
+        ),
       ),
     );
 
@@ -940,7 +969,9 @@ describe('ClassificationQueueScreen', () => {
     const unmaskSpy = vi.spyOn(apiHooks, 'useUnmaskSample');
     const items = makeSyntheticSuggestions(1000);
     server.use(
-      http.get(`${API_BASE}/snapshots/:id/classifications`, () => HttpResponse.json(items)),
+      http.get(`${API_BASE}/snapshots/:id/classifications`, () =>
+        HttpResponse.json(makeClassificationPage(items)),
+      ),
     );
 
     renderAppAs('alex.steward', 'classifications');
@@ -985,7 +1016,9 @@ describe('ClassificationQueueScreen', () => {
     const snapshotPickerSpy = vi.spyOn(SnapshotPickerModule, 'SnapshotPicker');
     const items = makeSyntheticSuggestions(500);
     server.use(
-      http.get(`${API_BASE}/snapshots/:id/classifications`, () => HttpResponse.json(items)),
+      http.get(`${API_BASE}/snapshots/:id/classifications`, () =>
+        HttpResponse.json(makeClassificationPage(items)),
+      ),
     );
 
     renderAppAs('alex.steward', 'classifications');
@@ -1036,35 +1069,53 @@ describe('ClassificationQueueScreen', () => {
     });
   });
 
-  it('invokes filterSuggestions once per filter change while still pruning hidden selections', async () => {
-    const filterSpy = vi.spyOn(filterModule, 'filterSuggestions');
-    renderAppAs('alex.steward', 'classifications');
+  it('queries the server once per filter change while still pruning hidden selections', async () => {
+    const requestedSearches: string[] = [];
+    const onRequest = ({ request }: { request: Request }) => {
+      const url = new URL(request.url);
+      if (url.pathname.endsWith('/classifications')) {
+        requestedSearches.push(url.searchParams.get('search') ?? '');
+      }
+    };
+    server.events.on('request:start', onRequest);
 
-    await screen.findByRole('article', {
-      name: /classification suggestion for dbo\.Patients\.ssn/i,
-    });
+    try {
+      renderAppAs('alex.steward', 'classifications');
 
-    // Select all 5 cards so applyFilterChange exercises selection pruning.
-    fireEvent.click(screen.getByRole('button', { name: /toggle select all/i }));
-    expect(screen.getByRole('button', { name: /accept selected \(5\)/i })).toBeEnabled();
+      await screen.findByRole('article', {
+        name: /classification suggestion for dbo\.Patients\.ssn/i,
+      });
 
-    filterSpy.mockClear();
-    const searchInput = screen.getByLabelText(/filter suggestions by table or column/i);
-    fireEvent.change(searchInput, { target: { value: 'ssn' } });
+      // Select all 5 cards so applyFilterChange exercises selection pruning.
+      fireEvent.click(screen.getByRole('button', { name: /toggle select all/i }));
+      expect(screen.getByRole('button', { name: /accept selected \(5\)/i })).toBeEnabled();
 
-    expect(filterSpy).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('button', { name: /accept selected \(1\)/i })).toBeEnabled();
+      requestedSearches.length = 0;
+      const searchInput = screen.getByLabelText(/filter suggestions by table or column/i);
+      fireEvent.change(searchInput, { target: { value: 'ssn' } });
 
-    filterSpy.mockClear();
-    fireEvent.change(searchInput, { target: { value: 'no_match_column' } });
-    expect(filterSpy).toHaveBeenCalledTimes(1);
-    expect(screen.getByRole('button', { name: /accept selected \(0\)/i })).toBeDisabled();
+      await waitFor(() => {
+        expect(requestedSearches).toEqual(['ssn']);
+        expect(screen.getByRole('button', { name: /accept selected \(1\)/i })).toBeEnabled();
+      });
+
+      requestedSearches.length = 0;
+      fireEvent.change(searchInput, { target: { value: 'no_match_column' } });
+      await waitFor(() => {
+        expect(requestedSearches).toEqual(['no_match_column']);
+        expect(screen.getByRole('button', { name: /accept selected \(0\)/i })).toBeDisabled();
+      });
+    } finally {
+      server.events.removeListener('request:start', onRequest);
+    }
   });
 
   it('preserves unmasked samples and auto re-mask timer across scroll virtualization', async () => {
     const items = makeSyntheticSuggestions(100);
     server.use(
-      http.get(`${API_BASE}/snapshots/:id/classifications`, () => HttpResponse.json(items)),
+      http.get(`${API_BASE}/snapshots/:id/classifications`, () =>
+        HttpResponse.json(makeClassificationPage(items)),
+      ),
       http.post(`${API_BASE}/samples/:id/unmask`, () =>
         HttpResponse.json({
           unmasked_samples: ['SYNTH-UNMASKED-0000'],
@@ -1214,7 +1265,9 @@ describe('ClassificationQueueScreen', () => {
     const items = makeSyntheticSuggestions(80);
     const failedTarget = items[60]!;
     server.use(
-      http.get(`${API_BASE}/snapshots/:id/classifications`, () => HttpResponse.json(items)),
+      http.get(`${API_BASE}/snapshots/:id/classifications`, () =>
+        HttpResponse.json(makeClassificationPage(items)),
+      ),
       http.post(`${API_BASE}/classifications/:id/review`, ({ params }) => {
         const id = String(params.id);
         if (id === failedTarget.id) {
@@ -1291,7 +1344,9 @@ describe('ClassificationQueueScreen', () => {
       releaseFirst = resolve;
     });
     server.use(
-      http.get(`${API_BASE}/snapshots/:id/classifications`, () => HttpResponse.json(items)),
+      http.get(`${API_BASE}/snapshots/:id/classifications`, () =>
+        HttpResponse.json(makeClassificationPage(items)),
+      ),
       http.post(`${API_BASE}/samples/:id/unmask`, async ({ params }) => {
         const id = String(params.id);
         if (id === firstId) await firstGate;
@@ -1764,7 +1819,7 @@ describe('ClassificationQueueScreen', () => {
       http.get(`${API_BASE}/snapshots/snap-one-hop/classifications`, async () => {
         classificationsStartedBeforeSnapshotsResolved = !snapshotsResolved;
         await delay(60);
-        return HttpResponse.json(items);
+        return HttpResponse.json(makeClassificationPage(items));
       }),
     );
 
@@ -1795,7 +1850,9 @@ describe('ClassificationQueueScreen', () => {
     }));
 
     server.use(
-      http.get(`${API_BASE}/snapshots/:snapshotId/classifications`, () => HttpResponse.json(items)),
+      http.get(`${API_BASE}/snapshots/:snapshotId/classifications`, () =>
+        HttpResponse.json(makeClassificationPage(items)),
+      ),
       http.post(`${API_BASE}/classifications/:id/review`, () =>
         HttpResponse.json({ error: 'Review service unavailable' }, { status: 503 }),
       ),
@@ -1952,7 +2009,7 @@ describe('ClassificationQueueScreen', () => {
     };
     server.use(
       http.get(`${API_BASE}/snapshots/:snapshotId/classifications`, () =>
-        HttpResponse.json([emptySampleItem]),
+        HttpResponse.json(makeClassificationPage([emptySampleItem])),
       ),
     );
 
@@ -2043,7 +2100,7 @@ describe('ClassificationQueueScreen', () => {
     });
     const announcer = screen.getByTestId('live-announcer');
 
-    vi.useFakeTimers({ shouldAdvanceTime: false });
+    vi.useFakeTimers({ shouldAdvanceTime: false, toFake: ['setTimeout', 'clearTimeout'] });
 
     // Initial mount does not emit an unsolicited filter count announcement.
     act(() => {
@@ -2051,9 +2108,19 @@ describe('ClassificationQueueScreen', () => {
     });
     expect(announcer).toHaveTextContent('');
 
+    const flushServerFilter = async () => {
+      for (let i = 0; i < 5; i += 1) {
+        await act(async () => {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+          await vi.advanceTimersByTimeAsync(0);
+        });
+      }
+    };
+
     // Status filter -> zero-match announcement after 300 ms debounce.
     const statusGroup = screen.getByRole('group', { name: /filter by status/i });
     fireEvent.click(within(statusGroup).getByRole('button', { name: /^rejected$/i }));
+    await flushServerFilter();
     act(() => {
       vi.advanceTimersByTime(200);
     });
@@ -2068,6 +2135,7 @@ describe('ClassificationQueueScreen', () => {
     // Clear filters -> announces restored count.
     const filterRegion = screen.getByRole('region', { name: /filter classification suggestions/i });
     fireEvent.click(within(filterRegion).getByRole('button', { name: /clear filters/i }));
+    await flushServerFilter();
     act(() => {
       vi.advanceTimersByTime(300);
     });
@@ -2076,10 +2144,12 @@ describe('ClassificationQueueScreen', () => {
     // Search filter -> debounced match count.
     const searchInput = screen.getByLabelText(/filter suggestions by table or column/i);
     fireEvent.change(searchInput, { target: { value: 's' } });
+    await flushServerFilter();
     act(() => {
       vi.advanceTimersByTime(150);
     });
     fireEvent.change(searchInput, { target: { value: 'ssn' } });
+    await flushServerFilter();
     act(() => {
       vi.advanceTimersByTime(200);
     });
@@ -2091,9 +2161,10 @@ describe('ClassificationQueueScreen', () => {
     expect(announcer).toHaveTextContent('Showing 1 of 5 suggestions.');
 
     // Clear search, then filter by table, label, and minimum score.
-    fireEvent.change(searchInput, { target: { value: '' } });
     const tableSelect = screen.getByLabelText(/filter by table/i);
+    fireEvent.change(searchInput, { target: { value: '' } });
     fireEvent.change(tableSelect, { target: { value: 'dbo.Patients' } });
+    await flushServerFilter();
     act(() => {
       vi.advanceTimersByTime(300);
     });
@@ -2101,6 +2172,7 @@ describe('ClassificationQueueScreen', () => {
 
     const labelSelect = screen.getByLabelText(/filter by classification label/i);
     fireEvent.change(labelSelect, { target: { value: 'phi.direct' } });
+    await flushServerFilter();
     act(() => {
       vi.advanceTimersByTime(300);
     });
@@ -2108,6 +2180,7 @@ describe('ClassificationQueueScreen', () => {
 
     const minScoreSelect = screen.getByLabelText(/minimum confidence score/i);
     fireEvent.change(minScoreSelect, { target: { value: '95' } });
+    await flushServerFilter();
     act(() => {
       vi.advanceTimersByTime(300);
     });
@@ -2119,6 +2192,7 @@ describe('ClassificationQueueScreen', () => {
     // is not overwritten 300 ms later by a filter announcement.
     fireEvent.click(within(filterRegion).getByRole('button', { name: /clear filters/i }));
     fireEvent.click(within(statusGroup).getByRole('button', { name: /^pending$/i }));
+    await flushServerFilter();
     act(() => {
       vi.advanceTimersByTime(300);
     });
@@ -2301,7 +2375,7 @@ describe('ClassificationQueueScreen', () => {
       }),
       http.get(`${API_BASE}/snapshots/:id/classifications`, () => {
         classificationsFetchCount += 1;
-        return HttpResponse.json(makeSyntheticSuggestions(2));
+        return HttpResponse.json(makeClassificationPage(makeSyntheticSuggestions(2)));
       }),
     );
 
@@ -2615,7 +2689,9 @@ describe('ClassificationQueueScreen', () => {
         return HttpResponse.json(list);
       }),
       http.get(`${API_BASE}/snapshots/:id/classifications`, ({ params }) =>
-        HttpResponse.json(params.id === newSnapId ? newSuggestions : oldSuggestions),
+        HttpResponse.json(
+          makeClassificationPage(params.id === newSnapId ? newSuggestions : oldSuggestions),
+        ),
       ),
       http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) => {
         if (jobStatus === 'none') return HttpResponse.json([]);
@@ -2778,13 +2854,15 @@ describe('ClassificationQueueScreen', () => {
       }),
       http.get(`${API_BASE}/snapshots/:id/classifications`, ({ params }) =>
         HttpResponse.json(
-          makeSyntheticSuggestions(1).map((item) => ({
-            ...item,
-            id: `sug-${String(params.id)}`,
-            snapshot_id: String(params.id),
-            table_ref: params.id === snap2 ? 'dbo.Claims' : 'dbo.Patients',
-            column_name: params.id === snap2 ? 'claim_code' : 'patient_ssn',
-          })),
+          makeClassificationPage(
+            makeSyntheticSuggestions(1).map((item) => ({
+              ...item,
+              id: `sug-${String(params.id)}`,
+              snapshot_id: String(params.id),
+              table_ref: params.id === snap2 ? 'dbo.Claims' : 'dbo.Patients',
+              column_name: params.id === snap2 ? 'claim_code' : 'patient_ssn',
+            })),
+          ),
         ),
       ),
       http.get(`${API_BASE}/connections/:id/discovery-jobs`, ({ params }) => {
@@ -3310,5 +3388,331 @@ describe('ClassificationQueueScreen', () => {
     });
     expect(rulesHeading).toHaveFocus();
     releaseDiscover();
+  });
+
+  it('patches classification status and filtered counts in place after review with zero follow-up GET /classifications requests', async () => {
+    const user = userEvent.setup();
+    let getClassificationsCount = 0;
+    const onRequest = ({ request }: { request: Request }) => {
+      const url = new URL(request.url);
+      if (request.method === 'GET' && url.pathname.endsWith('/classifications')) {
+        getClassificationsCount += 1;
+      }
+    };
+    server.events.on('request:start', onRequest);
+
+    try {
+      renderAppAs('alex.steward', 'classifications');
+
+      const ssnCard = await screen.findByRole('article', {
+        name: /classification suggestion for dbo\.Patients\.ssn/i,
+      });
+      expect(getClassificationsCount).toBe(1);
+
+      await user.click(within(ssnCard).getByRole('button', { name: /^accept$/i }));
+      expect(await within(ssnCard).findByText('accepted')).toBeInTheDocument();
+      // Zero follow-up GET /api/snapshots/{id}/classifications requests after review.
+      expect(getClassificationsCount).toBe(1);
+    } finally {
+      server.events.removeListener('request:start', onRequest);
+    }
+  });
+
+  it('loads additional classification pages via Load more suggestions without duplicating earlier pages', async () => {
+    const user = userEvent.setup();
+    const allItems = makeSyntheticSuggestions(6);
+    const requestedOffsets: number[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/snapshots/:id/classifications`, ({ request }) => {
+        const url = new URL(request.url);
+        const offset = Number(url.searchParams.get('offset') ?? '0');
+        requestedOffsets.push(offset);
+        const pageSize = 4;
+        const pageItems = allItems.slice(offset, offset + pageSize);
+        return HttpResponse.json(
+          makeClassificationPage(pageItems, {
+            limit: pageSize,
+            offset,
+            total: allItems.length,
+            snapshot_total: allItems.length,
+            tables: [...new Set(allItems.map((i) => i.table_ref))].sort(),
+            has_more: offset + pageItems.length < allItems.length,
+          }),
+        );
+      }),
+    );
+
+    renderAppAs('alex.steward', 'classifications');
+
+    await screen.findByRole('article', {
+      name: /classification suggestion for dbo\.Table_00\.col_0000/i,
+    });
+    expect(screen.getByTestId('classification-match-count')).toHaveTextContent(
+      /showing 4 of 6 suggestions/i,
+    );
+
+    const loadMoreBtn = screen.getByRole('button', {
+      name: /load more suggestions \(2 remaining\)/i,
+    });
+    await user.click(loadMoreBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('classification-match-count')).toHaveTextContent(
+        /showing 6 of 6 suggestions/i,
+      );
+    });
+    expect(requestedOffsets).toEqual([0, 4]);
+    expect(
+      screen.queryByRole('button', { name: /load more suggestions/i }),
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole('article', {
+        name: /classification suggestion for dbo\.Table_05\.col_0005/i,
+      }),
+    ).toBeInTheDocument();
+  });
+
+  it('isolates useLiveClock ticks inside QueueDiscoveryStatusStrip with 0 parent re-renders across Queue and Custom Rules tabs', async () => {
+    const startMs = Date.parse('2026-12-26T12:15:00.000Z');
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    vi.setSystemTime(startMs);
+
+    const user = userEvent.setup();
+    const jobId = '00000000-0000-4000-8013-000000000991';
+    const connId = '00000000-0000-4000-8002-000000000001';
+    let currentJob: DiscoveryJob = {
+      id: jobId,
+      connection_id: connId,
+      status: 'pending',
+      trigger_source: 'manual',
+      requested_by: '00000000-0000-4000-8001-000000000006',
+      lease_owner: null,
+      lease_expires_at: null,
+      snapshot_id: null,
+      tables_discovered: 0,
+      suggestions_registered: 0,
+      error_detail: null,
+      created_at: new Date(startMs).toISOString(),
+      started_at: null,
+      finished_at: null,
+    };
+
+    server.use(
+      http.get(`${API_BASE}/connections/:id/discovery-jobs`, () => HttpResponse.json([currentJob])),
+    );
+
+    const screenRenderSpy = vi.spyOn(ClassificationQueueScreenModule, 'ClassificationQueueScreen');
+    const snapshotPickerSpy = vi.spyOn(SnapshotPickerModule, 'SnapshotPicker');
+
+    renderAppAs('casey.admin', 'classifications');
+
+    const statusStrip = await screen.findByTestId('queue-discovery-status-strip');
+    expect(statusStrip).toHaveTextContent(/discovery scan queued/i);
+    expect(within(statusStrip).getByText('Just now')).toBeInTheDocument();
+
+    // Advance 5 simulated 1-second ticks during an active pending scan:
+    // the strip updates elapsed time every second while ClassificationQueueScreen performs 0 re-renders.
+    screenRenderSpy.mockClear();
+    snapshotPickerSpy.mockClear();
+
+    for (let sec = 1; sec <= 5; sec += 1) {
+      act(() => {
+        vi.advanceTimersByTime(1_000);
+      });
+      expect(within(statusStrip).getByText(`${sec}s ago`)).toBeInTheDocument();
+    }
+
+    expect(screenRenderSpy).toHaveBeenCalledTimes(0);
+    expect(snapshotPickerSpy).toHaveBeenCalledTimes(0);
+
+    // Advance past WORKER_PENDING_TIMEOUT_MS (15s total) -> timeout warning appears with 0 parent re-renders.
+    act(() => {
+      vi.advanceTimersByTime(10_000);
+    });
+    expect(statusStrip).toHaveTextContent(/no active unbak-worker has picked up this scan yet/i);
+    expect(within(statusStrip).getByText('Queued 15s ago')).toBeInTheDocument();
+    expect(screenRenderSpy).toHaveBeenCalledTimes(0);
+    expect(snapshotPickerSpy).toHaveBeenCalledTimes(0);
+
+    // Switching to Custom Rules unmounts the status strip and stops clock ticks completely.
+    await user.click(screen.getByRole('tab', { name: /custom rules/i }));
+    await screen.findByRole('heading', { name: /custom sensitivity rule packs/i });
+    expect(screen.queryByTestId('queue-discovery-status-strip')).not.toBeInTheDocument();
+    expect(vi.getTimerCount()).toBe(0);
+
+    screenRenderSpy.mockClear();
+    for (let tick = 0; tick < 5; tick += 1) {
+      act(() => {
+        vi.advanceTimersByTime(1_000);
+      });
+    }
+    expect(screenRenderSpy).toHaveBeenCalledTimes(0);
+
+    // Switch back to Review Queue and verify leased job updates on 1s ticks with 0 parent re-renders.
+    await user.click(screen.getByRole('tab', { name: /review queue/i }));
+    const restoredStrip = await screen.findByTestId('queue-discovery-status-strip');
+    expect(restoredStrip).toBeInTheDocument();
+
+    const leasedAtMs = Date.now();
+    currentJob = {
+      ...currentJob,
+      status: 'leased',
+      lease_owner: 'worker-01',
+      started_at: new Date(leasedAtMs).toISOString(),
+    };
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000992',
+          seq: 9992,
+          occurred_at: new Date(leasedAtMs).toISOString(),
+          kind: 'discovery_job_updated',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000006',
+          actor_username: 'casey.admin',
+          actor_role: 'admin',
+          resource_kind: 'discovery_job',
+          resource_id: jobId,
+          parent_id: connId,
+          summary: 'Discovery scan leased',
+          affected_user_ids: null,
+          severity: 'info',
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('queue-discovery-status-strip')).toHaveTextContent(
+        /scanning source via worker-01/i,
+      );
+    });
+
+    screenRenderSpy.mockClear();
+    act(() => {
+      vi.advanceTimersByTime(2_000);
+    });
+    expect(
+      within(screen.getByTestId('queue-discovery-status-strip')).getByText('2s ago'),
+    ).toBeInTheDocument();
+    expect(screenRenderSpy).toHaveBeenCalledTimes(0);
+
+    // Verify tracked completed job updates relative completion time every 30s with 0 parent re-renders.
+    const completedJobId = '00000000-0000-4000-8013-000000000993';
+    let completedStartMs = 0;
+    server.use(
+      http.post(`${API_BASE}/connections/:id/discover`, () => {
+        completedStartMs = Date.now();
+        currentJob = {
+          id: completedJobId,
+          connection_id: connId,
+          status: 'leased',
+          trigger_source: 'manual',
+          requested_by: '00000000-0000-4000-8001-000000000006',
+          lease_owner: 'worker-02',
+          lease_expires_at: null,
+          snapshot_id: null,
+          tables_discovered: 0,
+          suggestions_registered: 0,
+          error_detail: null,
+          created_at: new Date(completedStartMs).toISOString(),
+          started_at: new Date(completedStartMs).toISOString(),
+          finished_at: null,
+        };
+        return HttpResponse.json(currentJob, { status: 202 });
+      }),
+    );
+
+    // First clear the leased job to failed so Re-scan Sensitivity becomes enabled, then trigger a tracked scan.
+    currentJob = {
+      ...currentJob,
+      status: 'failed',
+      error_detail: 'transient error',
+      finished_at: new Date().toISOString(),
+    };
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000993',
+          seq: 9993,
+          occurred_at: new Date().toISOString(),
+          kind: 'discovery_job_updated',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000006',
+          actor_username: 'casey.admin',
+          actor_role: 'admin',
+          resource_kind: 'discovery_job',
+          resource_id: jobId,
+          parent_id: connId,
+          summary: 'Discovery scan failed',
+          affected_user_ids: null,
+          severity: 'warning',
+        },
+      });
+    });
+
+    const rescanButton = await screen.findByRole('button', { name: /re-scan sensitivity/i });
+    await waitFor(() => expect(rescanButton).toBeEnabled());
+    await user.click(rescanButton);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('queue-discovery-status-strip')).toHaveTextContent(
+        /scanning source via worker-02/i,
+      );
+    });
+
+    const finishedAtMs = Date.now();
+    currentJob = {
+      ...currentJob,
+      status: 'completed',
+      tables_discovered: 2,
+      suggestions_registered: 3,
+      finished_at: new Date(finishedAtMs).toISOString(),
+    };
+    act(() => {
+      emitSimulatedRemotePacket({
+        event: {
+          id: '00000000-0000-4000-8fff-000000000994',
+          seq: 9994,
+          occurred_at: new Date(finishedAtMs).toISOString(),
+          kind: 'discovery_job_updated',
+          screen: 'connections',
+          actor_id: '00000000-0000-4000-8001-000000000006',
+          actor_username: 'casey.admin',
+          actor_role: 'admin',
+          resource_kind: 'discovery_job',
+          resource_id: completedJobId,
+          parent_id: connId,
+          summary: 'Discovery scan completed',
+          affected_user_ids: null,
+          severity: 'success',
+        },
+      });
+    });
+
+    await waitFor(() => {
+      expect(screen.getByTestId('queue-discovery-status-strip')).toHaveTextContent(
+        /last scan completed by worker-02/i,
+      );
+    });
+
+    screenRenderSpy.mockClear();
+    snapshotPickerSpy.mockClear();
+
+    act(() => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(
+      within(screen.getByTestId('queue-discovery-status-strip')).getByText('30s ago'),
+    ).toBeInTheDocument();
+
+    act(() => {
+      vi.advanceTimersByTime(30_000);
+    });
+    expect(
+      within(screen.getByTestId('queue-discovery-status-strip')).getByText('1m ago'),
+    ).toBeInTheDocument();
+    expect(screenRenderSpy).toHaveBeenCalledTimes(0);
+    expect(snapshotPickerSpy).toHaveBeenCalledTimes(0);
   });
 });

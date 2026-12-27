@@ -848,7 +848,27 @@ fn build_paths() -> Value {
     );
     add(
         "/api/snapshots/{id}/classifications",
-        json!({ "get": op("listClassifications", "classification", "List classification suggestions (catalog:read; masked samples require samples:view_masked)", true, json!([id_param.clone()]), None, "200", json!({ "type": "array", "items": ref_schema("ClassificationSuggestion") })) }),
+        json!({
+            "get": op(
+                "listClassifications",
+                "classification",
+                "List paginated, server-filtered classification suggestions (catalog:read; masked samples require samples:view_masked)",
+                true,
+                json!([
+                    id_param.clone(),
+                    { "name": "status", "in": "query", "required": false, "schema": ref_schema("SuggestionStatus") },
+                    { "name": "table_ref", "in": "query", "required": false, "description": "Exact schema-qualified table reference (e.g. dbo.Patients)", "schema": { "type": "string" } },
+                    { "name": "label", "in": "query", "required": false, "description": "Effective sensitivity label (approved_classification.label or suggested_label)", "schema": ref_schema("ClassificationLabel") },
+                    { "name": "min_score", "in": "query", "required": false, "description": "Minimum rounded confidence percentage (0-100)", "schema": { "type": "integer", "minimum": 0, "maximum": 100 } },
+                    { "name": "search", "in": "query", "required": false, "description": "Case-insensitive substring matched against table_ref.column_name", "schema": { "type": "string" } },
+                    { "name": "limit", "in": "query", "required": false, "description": "Maximum number of suggestions to return (default 100, clamped to 1..=500)", "schema": { "type": "integer", "minimum": 1, "maximum": 500 } },
+                    { "name": "offset", "in": "query", "required": false, "description": "Zero-based starting offset into the canonical suggestion ordering (default 0)", "schema": { "type": "integer", "minimum": 0 } }
+                ]),
+                None,
+                "200",
+                ref_schema("ClassificationListResponse")
+            )
+        }),
     );
     add(
         "/api/classifications/{id}/review",
@@ -6636,6 +6656,32 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "ClassificationListResponse",
+        json!({
+            "type": "object",
+            "required": [
+                "items",
+                "total",
+                "snapshot_total",
+                "has_reviewed",
+                "tables",
+                "limit",
+                "offset",
+                "has_more"
+            ],
+            "properties": {
+                "items": { "type": "array", "items": ref_schema("ClassificationSuggestion") },
+                "total": { "type": "integer", "minimum": 0 },
+                "snapshot_total": { "type": "integer", "minimum": 0 },
+                "has_reviewed": { "type": "boolean" },
+                "tables": { "type": "array", "items": { "type": "string" } },
+                "limit": { "type": "integer", "minimum": 1 },
+                "offset": { "type": "integer", "minimum": 0 },
+                "has_more": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
         "RunListResponse",
         json!({
             "type": "object",
@@ -6812,6 +6858,8 @@ fn build_schemas() -> Value {
                 "discovery_job_updated",
                 "probe_job_updated",
                 "schema_drift_detected",
+                "schema_drift_breaking",
+                "schema_drift_non_breaking",
                 "catalog_doc_updated",
                 "classification_reviewed",
                 "classification_rule_pack_created",
@@ -7550,6 +7598,28 @@ mod tests {
                 .is_some_and(|d| d.contains("unbak_pqt_")),
             "bearerAuth description must reference the unbak_pqt_ prefix"
         );
+
+        let classifications_required: Vec<&str> = schemas["ClassificationListResponse"]["required"]
+            .as_array()
+            .expect("ClassificationListResponse.required array")
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        for field in [
+            "items",
+            "total",
+            "snapshot_total",
+            "has_reviewed",
+            "tables",
+            "limit",
+            "offset",
+            "has_more",
+        ] {
+            assert!(
+                classifications_required.contains(&field),
+                "ClassificationListResponse.required missing {field}"
+            );
+        }
 
         let runs_required: Vec<&str> = schemas["RunListResponse"]["required"]
             .as_array()

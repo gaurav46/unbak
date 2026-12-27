@@ -626,19 +626,34 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     expect(hasBearerToken()).toBe(true);
   });
 
-  it('keeps LoginScreen, ActiveSessionConflictDialog, and pqcChallenge out of static entry imports', () => {
+  it('keeps LoginScreen, DialogErrorBoundary, ActiveSessionConflictDialog, FormControls, and pqcChallenge out of static entry imports', () => {
     const appSource = readFileSync(resolve(process.cwd(), 'src/App.tsx'), 'utf8');
+    const authenticatedWorkspaceSource = readFileSync(
+      resolve(process.cwd(), 'src/AuthenticatedWorkspace.tsx'),
+      'utf8',
+    );
+    const errorBoundarySource = readFileSync(
+      resolve(process.cwd(), 'src/components/ErrorBoundary.tsx'),
+      'utf8',
+    );
     const sessionContextSource = readFileSync(
       resolve(process.cwd(), 'src/context/SessionContext.tsx'),
       'utf8',
     );
 
     expect(appSource).not.toMatch(/^\s*import\b[^;]*from\s+['"]\.\/screens\/LoginScreen['"]/m);
-    expect(appSource).not.toMatch(
+    expect(appSource).not.toMatch(/['"]\.\/components\/DialogErrorBoundary['"]/);
+    expect(appSource).not.toMatch(/['"]\.\/components\/ActiveSessionConflictDialog['"]/);
+    expect(appSource).toMatch(/import\(['"]\.\/screens\/LoginScreen['"]\)/);
+
+    expect(errorBoundarySource).not.toMatch(/['"]\.\/FormControls['"]/);
+
+    expect(authenticatedWorkspaceSource).not.toMatch(
       /^\s*import\b[^;]*from\s+['"]\.\/components\/ActiveSessionConflictDialog['"]/m,
     );
-    expect(appSource).toMatch(/import\(['"]\.\/screens\/LoginScreen['"]\)/);
-    expect(appSource).toMatch(/import\(['"]\.\/components\/ActiveSessionConflictDialog['"]\)/);
+    expect(authenticatedWorkspaceSource).toMatch(
+      /import\(['"]\.\/components\/ActiveSessionConflictDialog['"]\)/,
+    );
 
     expect(sessionContextSource).not.toMatch(
       /^\s*import\b[^;]*from\s+['"]\.\.\/lib\/pqcChallenge['"]/m,

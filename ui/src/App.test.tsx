@@ -41,7 +41,10 @@ describe('sign-in', () => {
 
     const userPanel = await screen.findByRole('region', { name: /signed-in user/i });
     expect(within(userPanel).getByText('alex.steward')).toBeInTheDocument();
-    expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: 'Classification Queue', level: 1 }),
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/classifications');
 
     await user.click(within(userPanel).getByRole('button', { name: /account menu$/i }));
     const accountMenu = screen.getByRole('menu', { name: /^account menu$/i });
@@ -54,6 +57,10 @@ describe('sign-in', () => {
 
   it('returns to the login screen when the server rejects the token and restores the active route on same-user re-sign-in', async () => {
     renderAppAs('alex.steward');
+    expect(
+      await screen.findByRole('heading', { name: 'Classification Queue', level: 1 }),
+    ).toBeInTheDocument();
+    expect(await screen.findByText('dbo.Patients.ssn')).toBeInTheDocument();
     // Simulate an expired or revoked token while navigating to a non-default screen.
     setBearerToken('revoked-token');
     const user = userEvent.setup();
@@ -144,9 +151,9 @@ describe('sign-in', () => {
     await user.click(screen.getByRole('button', { name: /^sign in$/i }));
 
     expect(
-      await screen.findByRole('heading', { name: 'Connections & Snapshots', level: 1 }),
+      await screen.findByRole('heading', { name: 'Catalog Explorer', level: 1 }),
     ).toBeInTheDocument();
-    expect(window.location.pathname).toBe('/connections');
+    expect(window.location.pathname).toBe('/catalog');
     expect(loadPolicyDraft(alex.id, policyId)).toBeNull();
   });
 
@@ -178,23 +185,18 @@ describe('sign-in', () => {
     );
     expect(screen.getByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
 
-    // Sign in as a non-admin viewer and verify landing on Connections & Snapshots.
+    // Sign in as a non-admin viewer and verify landing on Catalog Explorer with snapshotSelection cleared.
     await user.type(screen.getByLabelText(/username/i), 'pat.viewer');
     await user.type(screen.getByLabelText(/password/i), MOCK_PASSWORD);
     await user.click(screen.getByRole('button', { name: /^sign in$/i }));
 
     expect(
-      await screen.findByRole('heading', { name: 'Connections & Snapshots', level: 1 }),
+      await screen.findByRole('heading', { name: 'Catalog Explorer', level: 1 }),
     ).toBeInTheDocument();
     await waitFor(() => {
-      expect(document.title).toBe('Connections & Snapshots - unbak');
+      expect(document.title).toBe('Catalog Explorer - unbak');
     });
     expect(screen.queryByText(/administrator permissions required/i)).not.toBeInTheDocument();
-    expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
-
-    // Opening Catalog Explorer confirms snapshotSelection was cleared back to the default snapshot.
-    const viewerNav = screen.getByRole('navigation', { name: /primary navigation/i });
-    await user.click(within(viewerNav).getByRole('link', { name: /catalog explorer/i }));
     expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
     expect(screen.queryByRole('heading', { name: 'public.claims' })).not.toBeInTheDocument();
   });
@@ -203,7 +205,7 @@ describe('sign-in', () => {
 describe('navigation and Connections screen', () => {
   it('renders all twelve primary nav screens against the server API', async () => {
     const user = userEvent.setup();
-    renderAppAs('alex.steward');
+    renderAppAs('alex.steward', 'connections');
 
     expect(await screen.findByRole('link', { name: /skip to main content/i })).toBeInTheDocument();
     expect(document.title).toBe('Connections & Snapshots - unbak');
@@ -297,7 +299,7 @@ describe('navigation and Connections screen', () => {
   });
 
   it('disables registration for roles the server would refuse', async () => {
-    renderAppAs('alex.steward');
+    renderAppAs('alex.steward', 'connections');
     await findConnection('clinical-backups-s3');
     expect(screen.getByRole('button', { name: /add source/i })).toBeDisabled();
     expect(screen.getByRole('button', { name: /add sink/i })).toBeDisabled();
@@ -305,7 +307,7 @@ describe('navigation and Connections screen', () => {
 
   it('navigates to Catalog Explorer when inspecting a snapshot and syncs URL params', async () => {
     const user = userEvent.setup();
-    renderAppAs('alex.steward');
+    renderAppAs('alex.steward', 'connections');
 
     await user.click(
       await screen.findByRole('button', {
@@ -702,6 +704,50 @@ describe('navigation and Connections screen', () => {
 });
 
 describe('permission-aware landing and zero-403 catalog gating', () => {
+  it('routes Approver, Data Steward, Viewer, and Operator to their primary screens from /', async () => {
+    const cases = [
+      {
+        username: 'morgan.approver',
+        heading: 'Approvals (Four-Eyes)',
+        path: '/approvals',
+      },
+      {
+        username: 'alex.steward',
+        heading: 'Classification Queue',
+        path: '/classifications',
+      },
+      {
+        username: 'pat.viewer',
+        heading: 'Catalog Explorer',
+        path: '/catalog',
+      },
+      {
+        username: 'riley.operator',
+        heading: 'Connections & Snapshots',
+        path: '/connections',
+      },
+    ] as const;
+
+    for (const { username, heading, path } of cases) {
+      window.history.replaceState(null, '', '/');
+      const { unmount } = renderAppAs(username);
+      expect(await screen.findByRole('heading', { name: heading, level: 1 })).toBeInTheDocument();
+      await waitFor(() => {
+        expect(window.location.pathname).toBe(path);
+      });
+      unmount();
+    }
+
+    // Explicit deep link to /connections still loads for Approver.
+    window.history.replaceState(null, '', '/connections');
+    const { unmount } = renderAppAs('morgan.approver');
+    expect(
+      await screen.findByRole('heading', { name: 'Connections & Snapshots', level: 1 }),
+    ).toBeInTheDocument();
+    expect(window.location.pathname).toBe('/connections');
+    unmount();
+  });
+
   it('lands an audit-only custom-role user directly on /security with zero 403s and zero alerts', async () => {
     window.history.replaceState(null, '', '/');
     const forbiddenPaths: string[] = [];

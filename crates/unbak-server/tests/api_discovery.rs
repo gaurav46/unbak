@@ -14,10 +14,9 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use unbak_server::models::{
     AuditVerifyResponse, CatalogColumnDto, CatalogResponse, CatalogTableDto, ClassificationLabel,
-    ClassificationSuggestion, CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse,
-    ConnectionOverview, DiscoveryJob, DiscoveryJobStatus, GovernanceReadiness,
-    LeaseDiscoveryJobResponse, LoginResponse, ReportedClassificationSuggestion, Role,
-    SourceSnapshot,
+    CompleteDiscoveryJobRequest, CompleteDiscoveryJobResponse, ConnectionOverview, DiscoveryJob,
+    DiscoveryJobStatus, GovernanceReadiness, LeaseDiscoveryJobResponse, LoginResponse,
+    ReportedClassificationSuggestion, Role, SourceSnapshot,
 };
 use unbak_server::{
     AppState, InMemoryStore, MetadataStore, NewUser, RealtimeEventKind, build_router,
@@ -422,7 +421,9 @@ async fn discovery_queue_enforces_rbac_registers_snapshot_and_masked_suggestions
     )
     .await;
     assert_eq!(status, StatusCode::OK);
-    let cls: Vec<ClassificationSuggestion> = serde_json::from_value(cls_val).expect("cls");
+    let cls_page: unbak_server::models::ClassificationListResponse =
+        serde_json::from_value(cls_val).expect("cls");
+    let cls = cls_page.items;
     assert_eq!(cls.len(), 1);
     assert_eq!(cls[0].column_id, col_id);
     assert_eq!(cls[0].masked_samples, vec!["***-**-4321".to_owned()]);

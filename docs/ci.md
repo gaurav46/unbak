@@ -12,10 +12,10 @@
 | `ci.yml` · **ui-checks**, **ui-unit**, **ui-e2e** & **ui** | same | Runs **ui-checks** (`npm ci`, `npm run gen:api:check`, `npm run format:check`, `npm run lint`, `npm run check:unused`, `npm run typecheck`, `npm run build`), **ui-unit** (`npm ci`, `npm test`), and **ui-e2e** (`npm ci`, cached Playwright Chromium install, `npm run test:e2e` with 2 CI workers, uploading `playwright-report` on failure with 14-day retention) in parallel, aggregated by the stable `UI · lint, typecheck, test, build, e2e` summary check | Yes |
 | `ci.yml` · **docs** | same | Deck HTML matches `docs/deck/source/`; doc-sync contracts pass (`python3 .github/scripts/check_doc_sync.py`); relative Markdown links resolve (lychee, offline) | Yes |
 | `ci.yml` · **helm** | same | `deploy/helm/verify_render.py`: render/CLI contract checks, `NetworkPolicy` rendering, fail-closed guards, and `helm lint` for both opt-out and default-enabled configurations | Yes |
-| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action is pinned to a 40-character commit SHA, every external container image in `Dockerfile`, `Dockerfile.release`, and `deploy/docker-compose.yml` is pinned to a `@sha256:` digest, Rust toolchain versions across `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, and non-nightly workflow steps match `rust-toolchain.toml` while nightly workflow steps and `cargo +nightly-YYYY-MM-DD` invocations share one exact dated `nightly-YYYY-MM-DD` pin (rejecting bare `nightly`, plus exact `X.Y.Z` pins on `mlugg/setup-zig` steps and all `migrations/*.up.sql` files mounted in Compose), release manifest versions (`Cargo.toml` `[workspace.package].version` and internal `crates/` `[workspace.dependencies]` pins, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`) stay consistent, `#[ignore]` tests are reserved for Docker/factory integration rather than manual benchmarks, and `.github/scripts` unit tests (`test_*.py`) pass | Yes |
+| `ci.yml` · **workflows** | same | Verifies every job in `.github/workflows/*.yml` declares a positive integer `timeout-minutes`, every external `uses:` action in `.github/workflows/*.yml` and `.github/actions/*` is pinned to a 40-character commit SHA, every external container image in `Dockerfile`, `Dockerfile.release`, and `deploy/docker-compose.yml` is pinned to a `@sha256:` digest, Rust toolchain versions across `Cargo.toml`, `Dockerfile`, `deploy/docker-compose.yml`, and non-nightly workflow steps match `rust-toolchain.toml` while nightly workflow steps and `cargo +nightly-YYYY-MM-DD` invocations share one exact dated `nightly-YYYY-MM-DD` pin (rejecting bare `nightly`, plus exact `X.Y.Z` pins on `mlugg/setup-zig` steps and all `migrations/*.up.sql` files mounted in Compose), release manifest versions (`Cargo.toml` `[workspace.package].version` and internal `crates/` `[workspace.dependencies]` pins, `deploy/helm/unbak/Chart.yaml`, `ui/package.json`, `ui/package-lock.json`) stay consistent, `#[ignore]` tests are reserved for Docker/factory integration rather than manual benchmarks, and `.github/scripts` unit tests (`test_*.py`) pass | Yes |
 | `ci.yml` · **compose** | same | Validates `deploy/docker-compose.yml` across all profiles (`--profile app --profile ui config --quiet`), starts the default infrastructure services (`postgres`, `clickhouse`, `minio`) until healthy within 120 s (applying all SQL init migrations), runs `python3 .github/scripts/verify_migrations_roundtrip.py` (reverse `.down.sql` rollback, empty catalog check, forward `.up.sql` re-apply, and `pg_dump --schema-only` parity check), and dumps logs on failure before tearing down volumes | Yes |
 | `ci.yml` · **deploy-scripts** | same | Runs Python unit tests under `deploy/dev/` (`python3 -m unittest discover -s deploy/dev -p 'test_*.py' -v`) | Yes |
-| `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) sequentially in one `Containers · build` job on a shared BuildKit daemon (compiling both binaries once in the unified `builder` stage branched from `cacher` with `--locked`, without pushing, and removing `/src/target` in the same layer after stripping `/out/*`); `unbak-server` restores the single `ci-containers-builder` BuildKit GHA cache scope on all events and exports `cache-to` (`mode=max`) only on `main` pushes, while `unbak-worker` reuses the local BuildKit `builder` stage without a second cache export | Yes |
+| `ci.yml` · **containers** | same | Builds both `Dockerfile` targets (`unbak-server`, `unbak-worker`) sequentially in one `Containers · build` job on a shared BuildKit daemon (compiling both binaries once in the unified `builder` stage branched from `cacher` with `--locked`, without pushing, and removing `/src/target` in the same layer after stripping `/out/*`); both `unbak-server` and `unbak-worker` restore the single `ci-containers-builder` BuildKit GHA cache scope on all events, while only `unbak-server` exports `cache-to` (`mode=max`) on `main` pushes so `unbak-worker` reuses the cached `builder` stage (remote or local) without a second cache export | Yes |
 | `pr-title.yml` · **pr-title** | PR (open, edit, reopen, sync), merge queue | PR title follows Conventional Commits (it becomes the squash commit) | Yes |
 | `ci.yml` · **dco** | PR | Every non-bot commit has `Signed-off-by` | When `ENFORCE_DCO=true` |
 | `ci.yml` · **internal-terms** | PR from this repo, push, merge queue, manual | Runs `.github/scripts/check_internal_terms.py`: fails if any tracked file or commit message matches the secret pattern (printing matching file names only), fails closed on invalid regexes or `git`/`grep` errors, and skips when `INTERNAL_TERMS_REGEX` is unset | When the secret is set |
@@ -46,9 +46,10 @@ python3 .github/scripts/check_workflow_pins.py
 python3 .github/scripts/check_container_pins.py
 ```
 
-**Action SHA pinning.** Every external `uses:` reference across `.github/workflows/*.yml` is pinned
-to a full 40-character lowercase commit SHA with a trailing version comment (for example, `# v7.0.1`)
-so upstream tag retargeting cannot inject code into CI or release runners while Dependabot continues
+**Action SHA pinning.** Every external `uses:` reference across `.github/workflows/*.yml` and
+`.github/actions/*` (local composite `action.yml`/`action.yaml` definitions) is pinned to a full
+40-character lowercase commit SHA with a trailing version comment (for example, `# v7.0.1`) so
+upstream tag retargeting cannot inject code into CI or release runners while Dependabot continues
 to open weekly SHA update PRs.
 
 **Container image digest pinning.** Every external image reference in `Dockerfile` (including
@@ -101,11 +102,13 @@ CI never hangs waiting for an unavailable runner.
   and `/out/unbak-worker` so `mode=max` exports only minimal deltas.
   `containers` runs both `unbak-server` and `unbak-worker` sequentially inside a single
   `Containers · build` job on one BuildKit daemon so the shared `cacher` and `builder` stages
-  compile once per run. `Build unbak-server container` uses a single BuildKit cache scope
-  (`cache-from: type=gha,scope=ci-containers-builder`) on all events while exporting
-  `cache-to: type=gha,mode=max,scope=ci-containers-builder` only on `push` to `refs/heads/main`,
-  and `Build unbak-worker container` reuses the local BuildKit daemon's cached `builder` stage
-  without a second cache restore or `mode=max` export.
+  compile once per run. Both `Build unbak-server container` and `Build unbak-worker container`
+  restore from the single BuildKit cache scope (`cache-from: type=gha,scope=ci-containers-builder`)
+  on all events, while only `Build unbak-server container` exports
+  `cache-to: type=gha,mode=max,scope=ci-containers-builder` on `push` to `refs/heads/main`.
+  This lets `Build unbak-worker container` resolve the cached `builder` stage from either the
+  remote GHA cache (when `unbak-server` hits remote cache) or the local BuildKit daemon (when
+  `unbak-server` compiles locally) without a second `mode=max` export.
 - **Main cache pruning (`cache-prune.yml`)**: Runs every 6 hours, on manual `workflow_dispatch`
   (with an optional `dry_run` input), and after successful `push` runs of `CI` on `main` (never on
   pull requests). Top-level permissions remain `contents: read`, with `actions: write` scoped to

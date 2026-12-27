@@ -28,19 +28,6 @@ pub const fn recommended_v1_action(label: SensitivityLabel) -> &'static str {
     }
 }
 
-/// Classifier-specific extension helpers for [`SensitivityLabel`].
-pub trait SensitivityLabelExt {
-    /// Recommended v1 policy action for lower-environment governance reviews.
-    #[must_use]
-    fn recommended_v1_action(self) -> &'static str;
-}
-
-impl SensitivityLabelExt for SensitivityLabel {
-    fn recommended_v1_action(self) -> &'static str {
-        recommended_v1_action(self)
-    }
-}
-
 /// Deterministic severity precedence used only for tie-breaking equal scores.
 ///
 /// Higher values take precedence so safety-critical findings win ties.
@@ -198,7 +185,7 @@ mod tests {
         }
 
         assert_eq!(
-            SensitivityLabel::FreeTextPossiblePhi.recommended_v1_action(),
+            recommended_v1_action(SensitivityLabel::FreeTextPossiblePhi),
             "drop"
         );
     }

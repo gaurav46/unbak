@@ -12,8 +12,7 @@ use serde_json::{Value, json};
 use tower::ServiceExt;
 use unbak_core::{Sensitive, Zeroizing};
 use unbak_server::models::{
-    AuditListResponse, CatalogColumnDto, CatalogTableDto, ClassificationLabel,
-    ClassificationSuggestion, LoginResponse, Role,
+    AuditListResponse, CatalogColumnDto, CatalogTableDto, ClassificationLabel, LoginResponse, Role,
 };
 use unbak_server::{
     AppState, InMemoryStore, MetadataStore, NewClassificationSuggestion, NewUser, build_router,
@@ -417,9 +416,9 @@ async fn full_rbac_matrix_four_eyes_unmask_worker_lease_and_audit_chain() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let viewer_items: Vec<ClassificationSuggestion> =
+    let viewer_page: unbak_server::models::ClassificationListResponse =
         serde_json::from_value(viewer_cls).expect("parse viewer classifications");
-    assert!(viewer_items[0].masked_samples.is_empty());
+    assert!(viewer_page.items[0].masked_samples.is_empty());
 
     let (st, steward_cls) = send_json(
         &h.app,
@@ -430,9 +429,9 @@ async fn full_rbac_matrix_four_eyes_unmask_worker_lease_and_audit_chain() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let steward_items: Vec<ClassificationSuggestion> =
+    let steward_page: unbak_server::models::ClassificationListResponse =
         serde_json::from_value(steward_cls).expect("parse steward classifications");
-    assert_eq!(steward_items[0].masked_samples, vec!["***-**-1234"]);
+    assert_eq!(steward_page.items[0].masked_samples, vec!["***-**-1234"]);
 
     // Classification review: Viewer -> 403; DataSteward -> 200.
     let (st, _) = send_json(
@@ -1503,8 +1502,8 @@ async fn uncovered_handlers_cors_auth_errors_abort_fail_and_store_edge_cases() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    assert_eq!(list_cls[0]["column_name"], "email");
-    assert_eq!(list_cls[1]["column_name"], "zip");
+    assert_eq!(list_cls["items"][0]["column_name"], "email");
+    assert_eq!(list_cls["items"][1]["column_name"], "zip");
 
     // Override without explicit label -> 422; override with label -> 200; second review -> version 2.
     let (st, _) = send_json(

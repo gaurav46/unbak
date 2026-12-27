@@ -1335,4 +1335,50 @@ describe('policyJson and policyDiff with transform_params', () => {
     expect(validateRustRegexPattern('[[broken')).toMatch(/unclosed bracket/i);
     expect(validateRustRegexPattern('member_mrn)')).toMatch(/unmatched closing parenthesis/i);
   });
+
+  it('handles nested brackets, leading ]/^], escaped brackets, and trailing backslashes consistently across regex helpers', () => {
+    // Leading `]` and `^]` inside character classes do not prematurely close the class.
+    expect(validateRustRegexPattern('[]?=]+')).toBeNull();
+    expect(validateRustRegexPattern('[^](?=a)]+')).toBeNull();
+    expect(inspectRegexPattern('[^](a)]([0-9]+)')).toEqual({
+      valid: true,
+      captureGroupCount: 1,
+      topLevelCaptureIndices: [1],
+    });
+    expect(compileRustRegexForJs('[^](?i)]a')).toBeNull();
+    expect(compileRustRegexForJs('[^]a](?i)b')?.flags).toBe('i');
+    expect(compileRustRegexForJs('[]a](?i)b')?.flags).toBe('i');
+
+    // Nested brackets keep inner tokens inside the character class until all depths close.
+    expect(validateRustRegexPattern('[[(?=a)]]+')).toBeNull();
+    expect(inspectRegexPattern('[[(a)]]([0-9]+)')).toEqual({
+      valid: true,
+      captureGroupCount: 1,
+      topLevelCaptureIndices: [1],
+    });
+    expect(compileRustRegexForJs('[[(?i)]]abc')?.flags).toBe('');
+
+    // Escaped brackets inside character classes stay literal and do not alter nesting depth.
+    expect(validateRustRegexPattern('[\\]](?=a)')).toMatch(/lookahead/i);
+    expect(validateRustRegexPattern('[\\[](?=a)')).toMatch(/lookahead/i);
+    expect(inspectRegexPattern('[\\]]([0-9]+)')).toEqual({
+      valid: true,
+      captureGroupCount: 1,
+      topLevelCaptureIndices: [1],
+    });
+    expect(inspectRegexPattern('[\\[]([0-9]+)')).toEqual({
+      valid: true,
+      captureGroupCount: 1,
+      topLevelCaptureIndices: [1],
+    });
+    expect(compileRustRegexForJs('[\\]](?i)abc')?.flags).toBe('i');
+
+    // Trailing backslashes do not skip out of bounds and still surface syntax errors.
+    expect(validateRustRegexPattern('member_mrn\\')).toMatch(/invalid regular expression/i);
+    expect(validateRustRegexPattern('[abc\\')).toMatch(/invalid regular expression/i);
+    expect(inspectRegexPattern('([0-9]+)\\')).toMatchObject({ valid: false });
+    expect(inspectRegexPattern('([0-9]+)[abc\\')).toMatchObject({ valid: false });
+    expect(compileRustRegexForJs('abc\\')).toBeNull();
+    expect(compileRustRegexForJs('[abc\\')).toBeNull();
+  });
 });

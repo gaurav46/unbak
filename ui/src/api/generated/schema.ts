@@ -1869,7 +1869,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List classification suggestions (catalog:read; masked samples require samples:view_masked) */
+        /** List paginated, server-filtered classification suggestions (catalog:read; masked samples require samples:view_masked) */
         get: operations["listClassifications"];
         put?: never;
         post?: never;
@@ -2608,6 +2608,16 @@ export interface components {
         };
         /** @enum {string} */
         ClassificationLabel: "phi.direct" | "phi.quasi" | "pii" | "secret" | "confidential" | "public" | "free_text_possible_phi";
+        ClassificationListResponse: {
+            has_more: boolean;
+            has_reviewed: boolean;
+            items: components["schemas"]["ClassificationSuggestion"][];
+            limit: number;
+            offset: number;
+            snapshot_total: number;
+            tables: string[];
+            total: number;
+        };
         ClassificationRecord: {
             /** Format: uuid */
             column_id: string;
@@ -4139,7 +4149,7 @@ export interface components {
             summary: string;
         };
         /** @enum {string} */
-        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "discovery_job_updated" | "probe_job_updated" | "schema_drift_detected" | "catalog_doc_updated" | "classification_reviewed" | "classification_rule_pack_created" | "classification_rule_pack_updated" | "classification_rule_pack_deleted" | "transform_preset_created" | "transform_preset_updated" | "transform_preset_deleted" | "sample_unmasked" | "policy_created" | "policy_updated" | "policy_archived" | "policy_restored" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "pipeline_updated" | "pipeline_deleted" | "pipeline_failure_warning" | "pipeline_auto_disabled" | "run_started" | "run_updated" | "run_committed" | "run_failed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_updated" | "key_deleted" | "key_rotated" | "pqc_keys_rotated" | "notification_channel_created" | "notification_channel_updated" | "notification_channel_deleted" | "notification_delivery_recorded" | "worker_fleet_updated";
+        RealtimeEventKind: "connection_created" | "connection_updated" | "connection_deleted" | "sink_created" | "sink_updated" | "sink_deleted" | "snapshot_discovered" | "discovery_job_updated" | "probe_job_updated" | "schema_drift_detected" | "schema_drift_breaking" | "schema_drift_non_breaking" | "catalog_doc_updated" | "classification_reviewed" | "classification_rule_pack_created" | "classification_rule_pack_updated" | "classification_rule_pack_deleted" | "transform_preset_created" | "transform_preset_updated" | "transform_preset_deleted" | "sample_unmasked" | "policy_created" | "policy_updated" | "policy_archived" | "policy_restored" | "policy_version_created" | "policy_version_submitted" | "policy_version_approved" | "policy_version_rejected" | "pipeline_created" | "pipeline_updated" | "pipeline_deleted" | "pipeline_failure_warning" | "pipeline_auto_disabled" | "run_started" | "run_updated" | "run_committed" | "run_failed" | "run_aborted" | "user_created" | "user_updated" | "user_deleted" | "user_password_reset" | "user_sessions_revoked" | "role_created" | "role_updated" | "role_deleted" | "key_created" | "key_updated" | "key_deleted" | "key_rotated" | "pqc_keys_rotated" | "notification_channel_created" | "notification_channel_updated" | "notification_channel_deleted" | "notification_delivery_recorded" | "worker_fleet_updated";
         RealtimeEventRouteContext: {
             column?: string | null;
             /** Format: uuid */
@@ -15229,7 +15239,21 @@ export interface operations {
     };
     listClassifications: {
         parameters: {
-            query?: never;
+            query?: {
+                status?: components["schemas"]["SuggestionStatus"];
+                /** @description Exact schema-qualified table reference (e.g. dbo.Patients) */
+                table_ref?: string;
+                /** @description Effective sensitivity label (approved_classification.label or suggested_label) */
+                label?: components["schemas"]["ClassificationLabel"];
+                /** @description Minimum rounded confidence percentage (0-100) */
+                min_score?: number;
+                /** @description Case-insensitive substring matched against table_ref.column_name */
+                search?: string;
+                /** @description Maximum number of suggestions to return (default 100, clamped to 1..=500) */
+                limit?: number;
+                /** @description Zero-based starting offset into the canonical suggestion ordering (default 0) */
+                offset?: number;
+            };
             header?: never;
             path: {
                 /** @description Resource UUID */
@@ -15245,7 +15269,7 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["ClassificationSuggestion"][];
+                    "application/json": components["schemas"]["ClassificationListResponse"];
                 };
             };
             /** @description Unauthorized */
