@@ -1445,6 +1445,8 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
                 key_ref: None,
                 max_categories: Some(500),
                 consistent_with: None,
+                partition_by: Vec::new(),
+                max_partitions: None,
             },
         ),
         ColumnPolicy::new(
@@ -1479,6 +1481,8 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
             key_ref: None,
             max_categories: None,
             consistent_with: None,
+            partition_by: Vec::new(),
+            max_partitions: None,
         },
     );
     let err = PolicyCompiler::compile(&bad_phi_cat, &tbl, &cls).unwrap_err();
@@ -1496,6 +1500,8 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
             key_ref: None,
             max_categories: None,
             consistent_with: None,
+            partition_by: Vec::new(),
+            max_partitions: None,
         },
     );
     let err = PolicyCompiler::compile(&bad_secret_cat, &tbl, &cls).unwrap_err();
@@ -1550,6 +1556,8 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
             key_ref: Some("k-cat".to_owned()),
             max_categories: None,
             consistent_with: None,
+            partition_by: Vec::new(),
+            max_partitions: None,
         },
     );
     let err = PolicyCompiler::compile(&bad_key_ref, &tbl, &cls).unwrap_err();
@@ -1671,4 +1679,291 @@ fn generalize_temporal_granularities_compile_and_reject_date32_subday() {
             "expected InvalidRule for {mode:?} on Utf8"
         );
     }
+}
+
+#[test]
+fn partitioned_categorical_validation_hidden_helpers_and_cycles() {
+    use unbak_policy::{
+        DEFAULT_MAX_CATEGORICAL_PARTITIONS, MAX_CATEGORICAL_PARTITIONS_LIMIT,
+        validate_max_partitions,
+    };
+
+    assert_eq!(
+        validate_max_partitions(None).unwrap(),
+        DEFAULT_MAX_CATEGORICAL_PARTITIONS
+    );
+    assert_eq!(validate_max_partitions(Some(1)).unwrap(), 1);
+    assert_eq!(
+        validate_max_partitions(Some(MAX_CATEGORICAL_PARTITIONS_LIMIT)).unwrap(),
+        MAX_CATEGORICAL_PARTITIONS_LIMIT
+    );
+    assert!(validate_max_partitions(Some(0)).is_err());
+    assert!(validate_max_partitions(Some(MAX_CATEGORICAL_PARTITIONS_LIMIT + 1)).is_err());
+
+    let tbl = TableMeta {
+        id: TableId::new("dbo", "encounters"),
+        columns: vec![
+            col(0, "encounter_id", LogicalType::Int64, false),
+            col(1, "department", LogicalType::Utf8, false),
+            col(2, "age_band", LogicalType::Utf8, true),
+            col(3, "region_code", LogicalType::Utf8, true),
+            col(4, "diagnosis_code", LogicalType::Utf8, true),
+            col(5, "sub_diagnosis", LogicalType::Utf8, true),
+            col(6, "patient_name", LogicalType::Utf8, false),
+        ],
+        primary_key: vec!["encounter_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: None,
+        estimated_bytes: None,
+    };
+    let cls = BTreeMap::from([
+        ("encounter_id".to_owned(), ClassificationLabel::Public),
+        ("department".to_owned(), ClassificationLabel::PhiQuasi),
+        ("age_band".to_owned(), ClassificationLabel::PhiQuasi),
+        ("region_code".to_owned(), ClassificationLabel::PhiQuasi),
+        ("diagnosis_code".to_owned(), ClassificationLabel::PhiQuasi),
+        ("sub_diagnosis".to_owned(), ClassificationLabel::PhiQuasi),
+        ("patient_name".to_owned(), ClassificationLabel::PhiDirect),
+    ]);
+    let policy_with_cols = |columns: Vec<ColumnPolicy>| PolicySpec {
+        id: "pol-part".to_owned(),
+        version: 1,
+        environment: EnvironmentTag::LowerEnv,
+        state: PolicyState::Approved,
+        tables: vec![TablePolicy {
+            table: TableId::new("dbo", "encounters"),
+            mode: unbak_policy::TableMode::DeIdentify,
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+            columns,
+            row_rules: vec![],
+        }],
+        subsetting: None,
+    };
+
+    // Valid: partition by Keep column (`department`) + hidden source column (`region_code`),
+    // and chain `sub_diagnosis` partitioned by Categorical `diagnosis_code`.
+    let valid = policy_with_cols(vec![
+        ColumnPolicy::new("encounter_id", ColumnRule::Keep),
+        ColumnPolicy::new("department", ColumnRule::Keep),
+        ColumnPolicy::new(
+            "diagnosis_code",
+            ColumnRule::Categorical {
+                consistent: false,
+                key_ref: None,
+                max_categories: Some(500),
+                consistent_with: None,
+                partition_by: vec!["department".to_owned(), "region_code".to_owned()],
+                max_partitions: Some(512),
+            },
+        ),
+        ColumnPolicy::new(
+            "sub_diagnosis",
+            ColumnRule::Categorical {
+                consistent: false,
+                key_ref: None,
+                max_categories: None,
+                consistent_with: None,
+                partition_by: vec!["diagnosis_code".to_owned()],
+                max_partitions: None,
+            },
+        ),
+    ]);
+
+    // YAML roundtrip preserves partition_by & max_partitions.
+    let json = serde_json::to_string(&valid).expect("serialize policy JSON");
+    let parsed: PolicySpec = serde_json::from_str(&json).expect("deserialize policy JSON");
+    assert_eq!(parsed, valid);
+
+    let compiled = PolicyCompiler::compile(&valid, &tbl, &cls).expect("valid policy must compile");
+    assert!(
+        compiled.hidden_columns.contains(&"region_code".to_owned()),
+        "hidden partition column must be projected into hidden_columns"
+    );
+    assert!(
+        !compiled
+            .output_columns
+            .iter()
+            .any(|c| c.name == "region_code"),
+        "hidden partition column must not appear in output_columns"
+    );
+    assert!(
+        compiled
+            .selection
+            .projection
+            .columns()
+            .contains(&"region_code".to_owned()),
+        "hidden partition column must be in source projection"
+    );
+
+    // Reject self-reference.
+    let self_ref = policy_with_cols(vec![ColumnPolicy::new(
+        "diagnosis_code",
+        ColumnRule::Categorical {
+            consistent: false,
+            key_ref: None,
+            max_categories: None,
+            consistent_with: None,
+            partition_by: vec!["diagnosis_code".to_owned()],
+            max_partitions: None,
+        },
+    )]);
+    assert!(matches!(
+        PolicyCompiler::compile(&self_ref, &tbl, &cls).unwrap_err(),
+        PolicyError::InvalidRule { .. }
+    ));
+
+    // Reject unknown column.
+    let unknown_col = policy_with_cols(vec![ColumnPolicy::new(
+        "diagnosis_code",
+        ColumnRule::Categorical {
+            consistent: false,
+            key_ref: None,
+            max_categories: None,
+            consistent_with: None,
+            partition_by: vec!["nonexistent_col".to_owned()],
+            max_partitions: None,
+        },
+    )]);
+    assert!(matches!(
+        PolicyCompiler::compile(&unknown_col, &tbl, &cls).unwrap_err(),
+        PolicyError::UnknownColumn { .. }
+    ));
+
+    // Reject duplicates.
+    let dup_col = policy_with_cols(vec![
+        ColumnPolicy::new("department", ColumnRule::Keep),
+        ColumnPolicy::new(
+            "diagnosis_code",
+            ColumnRule::Categorical {
+                consistent: false,
+                key_ref: None,
+                max_categories: None,
+                consistent_with: None,
+                partition_by: vec!["department".to_owned(), "department".to_owned()],
+                max_partitions: None,
+            },
+        ),
+    ]);
+    assert!(matches!(
+        PolicyCompiler::compile(&dup_col, &tbl, &cls).unwrap_err(),
+        PolicyError::InvalidRule { .. }
+    ));
+
+    // Reject disallowed rule type on partition column (e.g. Tokenize).
+    let bad_rule_type = policy_with_cols(vec![
+        ColumnPolicy::new(
+            "department",
+            ColumnRule::Tokenize {
+                key_ref: "k-tok".to_owned(),
+                format_preserving: false,
+            },
+        ),
+        ColumnPolicy::new(
+            "diagnosis_code",
+            ColumnRule::Categorical {
+                consistent: false,
+                key_ref: None,
+                max_categories: None,
+                consistent_with: None,
+                partition_by: vec!["department".to_owned()],
+                max_partitions: None,
+            },
+        ),
+    ]);
+    assert!(matches!(
+        PolicyCompiler::compile(&bad_rule_type, &tbl, &cls).unwrap_err(),
+        PolicyError::InvalidRule { .. }
+    ));
+
+    // Reject 2-node dependency cycle: diagnosis_code <-> sub_diagnosis.
+    let cycle_2 = policy_with_cols(vec![
+        ColumnPolicy::new(
+            "diagnosis_code",
+            ColumnRule::Categorical {
+                consistent: false,
+                key_ref: None,
+                max_categories: None,
+                consistent_with: None,
+                partition_by: vec!["sub_diagnosis".to_owned()],
+                max_partitions: None,
+            },
+        ),
+        ColumnPolicy::new(
+            "sub_diagnosis",
+            ColumnRule::Categorical {
+                consistent: false,
+                key_ref: None,
+                max_categories: None,
+                consistent_with: None,
+                partition_by: vec!["diagnosis_code".to_owned()],
+                max_partitions: None,
+            },
+        ),
+    ]);
+    assert!(matches!(
+        PolicyCompiler::compile(&cycle_2, &tbl, &cls).unwrap_err(),
+        PolicyError::InvalidRule { .. }
+    ));
+
+    // Reject 3-node dependency cycle: age_band -> diagnosis_code -> sub_diagnosis -> age_band.
+    let cycle_3 = policy_with_cols(vec![
+        ColumnPolicy::new(
+            "age_band",
+            ColumnRule::Categorical {
+                consistent: false,
+                key_ref: None,
+                max_categories: None,
+                consistent_with: None,
+                partition_by: vec!["diagnosis_code".to_owned()],
+                max_partitions: None,
+            },
+        ),
+        ColumnPolicy::new(
+            "diagnosis_code",
+            ColumnRule::Categorical {
+                consistent: false,
+                key_ref: None,
+                max_categories: None,
+                consistent_with: None,
+                partition_by: vec!["sub_diagnosis".to_owned()],
+                max_partitions: None,
+            },
+        ),
+        ColumnPolicy::new(
+            "sub_diagnosis",
+            ColumnRule::Categorical {
+                consistent: false,
+                key_ref: None,
+                max_categories: None,
+                consistent_with: None,
+                partition_by: vec!["age_band".to_owned()],
+                max_partitions: None,
+            },
+        ),
+    ]);
+    assert!(matches!(
+        PolicyCompiler::compile(&cycle_3, &tbl, &cls).unwrap_err(),
+        PolicyError::InvalidRule { .. }
+    ));
+
+    // Reject max_partitions out of bounds.
+    let bad_cap = policy_with_cols(vec![
+        ColumnPolicy::new("department", ColumnRule::Keep),
+        ColumnPolicy::new(
+            "diagnosis_code",
+            ColumnRule::Categorical {
+                consistent: false,
+                key_ref: None,
+                max_categories: None,
+                consistent_with: None,
+                partition_by: vec!["department".to_owned()],
+                max_partitions: Some(10_001),
+            },
+        ),
+    ]);
+    assert!(matches!(
+        PolicyCompiler::compile(&bad_cap, &tbl, &cls).unwrap_err(),
+        PolicyError::InvalidRule { .. }
+    ));
 }

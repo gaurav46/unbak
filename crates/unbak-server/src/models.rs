@@ -2932,6 +2932,14 @@ pub struct TransformParams {
     /// Optional upper bound on distinct categories tracked during Pass 1 for `categorical` (default: `10_000`, max: `100_000`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_categories: Option<usize>,
+    /// Optional sibling column names used to partition `categorical` profiling into independent
+    /// conditional frequency distributions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_by: Option<Vec<String>>,
+    /// Optional upper bound on distinct partition tuples tracked during Pass 1 for partitioned
+    /// `categorical` profiling (default: `1_024`, allowed range: `1..=10_000`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_partitions: Option<usize>,
 }
 
 impl TransformParams {
@@ -2963,6 +2971,8 @@ impl TransformParams {
             && self.preserve_nulls.is_none()
             && self.values.is_none()
             && self.max_categories.is_none()
+            && self.partition_by.is_none()
+            && self.max_partitions.is_none()
     }
 }
 
@@ -3984,6 +3994,22 @@ impl fmt::Debug for PreviewSamplePair {
     }
 }
 
+/// Scrubbed partition cardinality summary for a partitioned `categorical` column preview.
+///
+/// Contains only numeric counts so raw cell or partition key values never appear in preview
+/// responses or logs.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CategoricalPartitionPreviewSummary {
+    /// Number of distinct partition key tuples observed in the preview sample.
+    pub observed_partitions: usize,
+    /// Effective `max_partitions` cap configured for the column.
+    pub max_partitions: usize,
+    /// Row count of the largest observed partition group.
+    pub largest_group_size: usize,
+    /// Row count of the smallest observed partition group.
+    pub smallest_group_size: usize,
+}
+
 /// Side-by-side preview result for a single column rule.
 ///
 /// Custom [`fmt::Debug`] redacts sample inputs and outputs so sample values never appear in logs.
@@ -4007,6 +4033,10 @@ pub struct ColumnPreviewResult {
     pub dropped: bool,
     /// Validation warnings emitted by `PolicyCompiler` (for example, forbidden `keep` on `phi.direct` in `lower-env`).
     pub warnings: Vec<String>,
+    /// Observed partition cardinality summary when `action == ColumnAction::Categorical` and
+    /// `partition_by` is non-empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub partition_summary: Option<CategoricalPartitionPreviewSummary>,
 }
 
 impl fmt::Debug for ColumnPreviewResult {
@@ -4021,6 +4051,7 @@ impl fmt::Debug for ColumnPreviewResult {
             .field("sample_count", &self.samples.len())
             .field("dropped", &self.dropped)
             .field("warnings", &self.warnings)
+            .field("partition_summary", &self.partition_summary)
             .finish()
     }
 }

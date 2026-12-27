@@ -4248,7 +4248,17 @@ fn build_schemas() -> Value {
                         { "type": "null" }
                     ]
                 },
-                "max_categories": { "type": ["integer", "null"], "minimum": 1, "maximum": 100000 }
+                "max_categories": { "type": ["integer", "null"], "minimum": 1, "maximum": 100000 },
+                "partition_by": {
+                    "oneOf": [
+                        {
+                            "type": "array",
+                            "items": { "type": "string", "minLength": 1 }
+                        },
+                        { "type": "null" }
+                    ]
+                },
+                "max_partitions": { "type": ["integer", "null"], "minimum": 1, "maximum": 10000 }
             }
         }),
     );
@@ -4967,6 +4977,24 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "CategoricalPartitionPreviewSummary",
+        json!({
+            "type": "object",
+            "required": [
+                "observed_partitions",
+                "max_partitions",
+                "largest_group_size",
+                "smallest_group_size"
+            ],
+            "properties": {
+                "observed_partitions": { "type": "integer", "minimum": 0 },
+                "max_partitions": { "type": "integer", "minimum": 1, "maximum": 10000 },
+                "largest_group_size": { "type": "integer", "minimum": 0 },
+                "smallest_group_size": { "type": "integer", "minimum": 0 }
+            }
+        }),
+    );
+    add(
         "ColumnPreviewResult",
         json!({
             "type": "object",
@@ -4990,7 +5018,8 @@ fn build_schemas() -> Value {
                 "sample_source": ref_schema("PreviewSampleSource"),
                 "samples": { "type": "array", "items": ref_schema("PreviewSamplePair") },
                 "dropped": { "type": "boolean" },
-                "warnings": { "type": "array", "items": { "type": "string" } }
+                "warnings": { "type": "array", "items": { "type": "string" } },
+                "partition_summary": { "anyOf": [ref_schema("CategoricalPartitionPreviewSummary"), { "type": "null" }] }
             }
         }),
     );

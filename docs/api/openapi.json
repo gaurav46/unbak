@@ -765,6 +765,34 @@
         ],
         "type": "object"
       },
+      "CategoricalPartitionPreviewSummary": {
+        "properties": {
+          "largest_group_size": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "max_partitions": {
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "observed_partitions": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "smallest_group_size": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "observed_partitions",
+          "max_partitions",
+          "largest_group_size",
+          "smallest_group_size"
+        ],
+        "type": "object"
+      },
       "ChangePasswordRequest": {
         "properties": {
           "current_password": {
@@ -1367,6 +1395,16 @@
           },
           "logical_type": {
             "type": "string"
+          },
+          "partition_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CategoricalPartitionPreviewSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "sample_source": {
             "$ref": "#/components/schemas/PreviewSampleSource"
@@ -10071,6 +10109,14 @@
               "null"
             ]
           },
+          "max_partitions": {
+            "maximum": 10000,
+            "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "min": {
             "type": [
               "number",
@@ -10111,6 +10157,20 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ParseErrorFallback"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "partition_by": {
+            "oneOf": [
+              {
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "type": "array"
               },
               {
                 "type": "null"

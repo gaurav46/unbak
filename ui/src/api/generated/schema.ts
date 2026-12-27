@@ -2585,6 +2585,12 @@ export interface components {
             schema_name: string;
             table_name: string;
         };
+        CategoricalPartitionPreviewSummary: {
+            largest_group_size: number;
+            max_partitions: number;
+            observed_partitions: number;
+            smallest_group_size: number;
+        };
         ChangePasswordRequest: {
             /** Format: password */
             current_password?: string | null;
@@ -2714,6 +2720,7 @@ export interface components {
             dropped: boolean;
             key_name: string | null;
             logical_type: string;
+            partition_summary?: components["schemas"]["CategoricalPartitionPreviewSummary"] | null;
             sample_source: components["schemas"]["PreviewSampleSource"];
             samples: components["schemas"]["PreviewSamplePair"][];
             warnings: string[];
@@ -4739,11 +4746,13 @@ export interface components {
             max?: number | null;
             max_categories?: number | null;
             max_days?: number | null;
+            max_partitions?: number | null;
             min?: number | null;
             mode?: components["schemas"]["GeneralizeMode"] | null;
             noise_mode?: components["schemas"]["NoiseMode"] | null;
             on_no_match?: components["schemas"]["NoMatchFallback"] | null;
             on_parse_error?: components["schemas"]["ParseErrorFallback"] | null;
+            partition_by?: string[] | null;
             path_rules?: components["schemas"]["PathRuleParam"][] | null;
             preserve_case?: boolean | null;
             preserve_nulls?: boolean | null;

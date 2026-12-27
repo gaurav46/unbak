@@ -2119,6 +2119,8 @@ async fn build_unkeyed_categorical_transform(
                         key_ref: None,
                         max_categories: Some(max_categories),
                         consistent_with: None,
+                        partition_by: Vec::new(),
+                        max_partitions: None,
                     },
                 ),
             ],
@@ -2624,6 +2626,8 @@ async fn build_wide_small_batch_keyed_hmac_transform(
                 key_ref: Some(KEY_FAKE.to_owned()),
                 max_categories: Some(16),
                 consistent_with: None,
+                partition_by: Vec::new(),
+                max_partitions: None,
             },
         ));
         columns.push(ColumnPolicy::new(

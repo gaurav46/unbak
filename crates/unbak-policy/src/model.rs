@@ -178,6 +178,12 @@ pub const DEFAULT_MAX_CATEGORICAL_DISTINCT: usize = 10_000;
 /// Hard upper bound for `max_categories` on [`ColumnRule::Categorical`].
 pub const MAX_CATEGORICAL_DISTINCT_LIMIT: usize = 100_000;
 
+/// Default maximum distinct partition tuples tracked during partitioned [`ColumnRule::Categorical`] profiling.
+pub const DEFAULT_MAX_CATEGORICAL_PARTITIONS: usize = 1_024;
+
+/// Hard upper bound for `max_partitions` on [`ColumnRule::Categorical`].
+pub const MAX_CATEGORICAL_PARTITIONS_LIMIT: usize = 10_000;
+
 /// Maximum number of custom category entries allowed in [`ColumnRule::CustomCategorical`].
 pub const MAX_CUSTOM_CATEGORIES: usize = 1_024;
 
@@ -250,6 +256,26 @@ pub fn validate_max_categories(
     if limit > MAX_CATEGORICAL_DISTINCT_LIMIT {
         return Err(format!(
             "`categorical` max_categories must be <= {MAX_CATEGORICAL_DISTINCT_LIMIT} (got {limit})"
+        ));
+    }
+    Ok(limit)
+}
+
+/// Validate optional `max_partitions` bound for [`ColumnRule::Categorical`].
+///
+/// # Errors
+/// Returns an actionable validation error string when `max_partitions` is `0` or exceeds
+/// [`MAX_CATEGORICAL_PARTITIONS_LIMIT`].
+pub fn validate_max_partitions(
+    max_partitions: Option<usize>,
+) -> std::result::Result<usize, String> {
+    let limit = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
+    if limit == 0 {
+        return Err("`categorical` max_partitions must be >= 1 (got 0)".to_owned());
+    }
+    if limit > MAX_CATEGORICAL_PARTITIONS_LIMIT {
+        return Err(format!(
+            "`categorical` max_partitions must be <= {MAX_CATEGORICAL_PARTITIONS_LIMIT} (got {limit})"
         ));
     }
     Ok(limit)
@@ -672,6 +698,13 @@ pub enum ColumnRule {
         /// `consistent` is `true`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         consistent_with: Option<String>,
+        /// Optional list of sibling column names used to partition category frequency profiling.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        partition_by: Vec<String>,
+        /// Optional maximum number of distinct partition tuples tracked during profiling
+        /// (defaults to [`DEFAULT_MAX_CATEGORICAL_PARTITIONS`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_partitions: Option<usize>,
     },
     /// Single-pass weighted sampling from an approved ordered list of custom category values.
     CustomCategorical {
