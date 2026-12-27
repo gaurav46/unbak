@@ -135,18 +135,17 @@ fn parse_type_name(source_kind: &'static str, raw: &str) -> Result<ParsedTypeNam
         });
     }
 
-    if let Some(open_idx) = trimmed.find('(') {
-        let Some(close_rel) = trimmed[open_idx..].find(')') else {
+    if let Some((prefix_raw, after_open)) = trimmed.split_once('(') {
+        let Some((inside_raw, suffix_raw)) = after_open.split_once(')') else {
             return Err(TypeError::InvalidNativeType {
                 source_kind,
                 native_type: raw.to_owned(),
                 reason: "unclosed parenthesized type modifier",
             });
         };
-        let close_idx = open_idx + close_rel;
-        let prefix = trimmed[..open_idx].trim();
-        let inside = trimmed[open_idx + 1..close_idx].trim();
-        let suffix = trimmed[close_idx + 1..].trim();
+        let prefix = prefix_raw.trim();
+        let inside = inside_raw.trim();
+        let suffix = suffix_raw.trim();
 
         if suffix.contains('(') || suffix.contains(')') {
             return Err(TypeError::InvalidNativeType {

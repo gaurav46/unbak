@@ -117,18 +117,12 @@ pub(crate) fn parse_normalized_local_path(raw: &str) -> Result<PathBuf, LocalPat
         return Err(LocalPathError::MalformedFileUri);
     }
 
-    let decoded = if let Some(idx) = trimmed.find("://") {
-        let scheme = trimmed
-            .get(..idx)
-            .ok_or(LocalPathError::MalformedFileUri)?
-            .to_ascii_lowercase();
+    let decoded = if let Some((scheme_raw, rest_raw)) = trimmed.split_once("://") {
+        let scheme = scheme_raw.to_ascii_lowercase();
         if scheme != "file" {
             return Err(LocalPathError::UnsupportedScheme(scheme));
         }
-        let rest = trimmed
-            .get(idx + 3..)
-            .ok_or(LocalPathError::InvalidFileUri)?
-            .trim();
+        let rest = rest_raw.trim();
         if rest.is_empty() || rest.contains('?') || rest.contains('#') {
             return Err(LocalPathError::InvalidFileUri);
         }

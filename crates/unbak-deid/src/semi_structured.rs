@@ -1865,11 +1865,9 @@ fn decode_xml_entities(raw: &str) -> std::result::Result<Cow<'_, str>, ()> {
     }
     let mut out = String::with_capacity(raw.len());
     let mut rest = raw;
-    while let Some(amp) = rest.find('&') {
-        out.push_str(rest.get(..amp).ok_or(())?);
-        let after_amp = rest.get(amp + 1..).ok_or(())?;
-        let semi = after_amp.find(';').ok_or(())?;
-        let entity = after_amp.get(..semi).ok_or(())?;
+    while let Some((before_amp, after_amp)) = rest.split_once('&') {
+        out.push_str(before_amp);
+        let (entity, after_semi) = after_amp.split_once(';').ok_or(())?;
         match entity {
             "amp" => out.push('&'),
             "lt" => out.push('<'),
@@ -1890,7 +1888,7 @@ fn decode_xml_entities(raw: &str) -> std::result::Result<Cow<'_, str>, ()> {
             }
             _ => return Err(()),
         }
-        rest = after_amp.get(semi + 1..).ok_or(())?;
+        rest = after_semi;
     }
     out.push_str(rest);
     Ok(Cow::Owned(out))

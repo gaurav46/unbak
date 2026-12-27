@@ -281,6 +281,13 @@ const NO_RAW_PRIMARY_BUTTON_RULES = [
     message: RAW_PRIMARY_BUTTON_MESSAGE,
   },
 ];
+
+const NO_LEGACY_CONTEXT_PROVIDER_RULE = {
+  selector: 'JSXOpeningElement[name.type="JSXMemberExpression"][name.property.name="Provider"]',
+  message:
+    'Render `<Context value={...}>` directly instead of deprecated React 19 `<Context.Provider value={...}>`.',
+};
+
 export default defineConfig(
   globalIgnores([
     'dist',
@@ -351,6 +358,7 @@ export default defineConfig(
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
         NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
+        NO_LEGACY_CONTEXT_PROVIDER_RULE,
       ],
     },
   },
@@ -369,6 +377,7 @@ export default defineConfig(
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
         NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
+        NO_LEGACY_CONTEXT_PROVIDER_RULE,
       ],
     },
   },
@@ -387,6 +396,7 @@ export default defineConfig(
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
         NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
+        NO_LEGACY_CONTEXT_PROVIDER_RULE,
       ],
     },
   },
@@ -405,6 +415,7 @@ export default defineConfig(
         NO_LABEL_ARIA_LABEL_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
         NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
+        NO_LEGACY_CONTEXT_PROVIDER_RULE,
       ],
     },
   },

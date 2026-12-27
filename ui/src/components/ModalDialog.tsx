@@ -471,7 +471,7 @@ export function ModalDialog({
         aria-describedby={describedBy}
         className={resolvedDialogClassName}
       >
-        <ModalFocusContext.Provider value={modalFocusContextValue}>
+        <ModalFocusContext value={modalFocusContextValue}>
           {hasSlots ? (
             <>
               {header !== undefined && <div className="shrink-0">{header}</div>}
@@ -495,7 +495,7 @@ export function ModalDialog({
           ) : (
             children
           )}
-        </ModalFocusContext.Provider>
+        </ModalFocusContext>
       </div>
     </div>
   );

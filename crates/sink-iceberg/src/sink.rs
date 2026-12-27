@@ -1157,14 +1157,14 @@ fn extract_remote_table_root(metadata_location: &str) -> Option<String> {
     const REMOTE_SCHEMES: &[&str] = &["s3://", "gs://", "az://", "abfs://", "abfss://", "r2://"];
     let lower = metadata_location.to_ascii_lowercase();
     let scheme = REMOTE_SCHEMES.iter().find(|s| lower.starts_with(*s))?;
-    if let Some(idx) = metadata_location.find("/metadata/")
-        && idx > scheme.len()
+    if let Some((root, _)) = metadata_location.split_once("/metadata/")
+        && root.len() > scheme.len()
     {
-        return metadata_location.get(..idx).map(str::to_owned);
+        return Some(root.to_owned());
     }
-    let last_slash = metadata_location.rfind('/')?;
-    if last_slash > scheme.len() {
-        return metadata_location.get(..last_slash).map(str::to_owned);
+    let (root, _) = metadata_location.rsplit_once('/')?;
+    if root.len() > scheme.len() {
+        return Some(root.to_owned());
     }
     None
 }

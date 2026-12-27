@@ -1,4 +1,4 @@
-import { useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
 import { TriangleExclamationPoint } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { usePipelines, usePipelineWatermarks, useResetPipelineTableWatermark } from '../api/hooks';
@@ -17,7 +17,9 @@ import { asLabel } from '../lib/policyColumnRows';
 import { formatClassificationLabel } from '../lib/presentation';
 import { FieldError, Select } from './FormControls';
 import { InlineConfirmAction } from './InlineConfirmAction';
-import { LiveStatusRegion } from './LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
+import { QueryErrorBanner } from './QueryErrorBanner';
+import { SkeletonBlock } from './Skeleton';
 
 const ORDERABLE_WATERMARK_TYPES = new Set([
   'int8',
@@ -237,9 +239,12 @@ export function IncrementalTableModeConfig({
   const canReadCatalog = hasPermission('catalog:read');
   const canManagePipelines = hasPermission('pipelines:manage');
   const [resetMessage, setResetMessage] = useState<{
+    contextKey: string;
     tone: 'success' | 'error';
     text: string;
   } | null>(null);
+  const [retryingPipelinesError, setRetryingPipelinesError] = useState<unknown>(null);
+  const [retryingWatermarksError, setRetryingWatermarksError] = useState<unknown>(null);
 
   const validation = useMemo(
     () => evaluateIncrementalWatermarkValidation(rule, catalog),
@@ -287,6 +292,24 @@ export function IncrementalTableModeConfig({
     [watermarksQuery.data, rule.schema_name, rule.table_name],
   );
 
+  const activeContextKey = `${policyId}\0${rule.schema_name}\0${rule.table_name}\0${activePipeline?.id ?? ''}`;
+  const activeContextKeyRef = useRef(activeContextKey);
+  const isMountedRef = useRef(true);
+
+  useEffect(() => {
+    activeContextKeyRef.current = activeContextKey;
+  }, [activeContextKey]);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
+
+  const visibleResetMessage =
+    resetMessage && resetMessage.contextKey === activeContextKey ? resetMessage : null;
+
   const handleStrategyChange = (strategy: IncrementalWriteStrategy) => {
     if (!editable) return;
     onChange({ ...config, write_strategy: strategy });
@@ -304,21 +327,39 @@ export function IncrementalTableModeConfig({
     }
   };
 
+  const handlePipelineChange = (nextPipelineId: string) => {
+    setSelectedPipelineId(nextPipelineId);
+    setResetMessage(null);
+    setRetryingWatermarksError(null);
+  };
+
   const handleResetWatermark = async () => {
     if (!activePipeline) return;
+    const requestContextKey = activeContextKey;
+    const targetPipelineId = activePipeline.id;
+    const targetSchema = rule.schema_name;
+    const targetTable = rule.table_name;
     setResetMessage(null);
     try {
       await resetMutation.mutateAsync({
-        pipelineId: activePipeline.id,
-        schema: rule.schema_name,
-        table: rule.table_name,
+        pipelineId: targetPipelineId,
+        schema: targetSchema,
+        table: targetTable,
       });
+      if (!isMountedRef.current || activeContextKeyRef.current !== requestContextKey) {
+        return;
+      }
       setResetMessage({
+        contextKey: requestContextKey,
         tone: 'success',
-        text: `Watermark cleared for ${rule.schema_name}.${rule.table_name}. The next run will perform an initial full load.`,
+        text: `Watermark cleared for ${targetSchema}.${targetTable}. The next run will perform an initial full load.`,
       });
     } catch (err) {
+      if (!isMountedRef.current || activeContextKeyRef.current !== requestContextKey) {
+        return;
+      }
       setResetMessage({
+        contextKey: requestContextKey,
         tone: 'error',
         text: errorMessage(err, 'Failed to reset table watermark.'),
       });
@@ -326,6 +367,7 @@ export function IncrementalTableModeConfig({
   };
 
   const idPrefix = useId();
+  const watermarkStatusStripRef = useRef<HTMLDivElement | null>(null);
   const resetStatusRef = useRef<HTMLDivElement | null>(null);
   const watermarkSelectId = `incremental-watermark-col-${rule.schema_name}-${rule.table_name}`;
   const lookbackInputId = `incremental-lookback-${rule.schema_name}-${rule.table_name}`;
@@ -349,6 +391,16 @@ export function IncrementalTableModeConfig({
   ]
     .filter(Boolean)
     .join(' ');
+
+  const pipelinesBannerError =
+    pipelinesQuery.error ?? (pipelinesQuery.isFetching ? retryingPipelinesError : null);
+  const isPipelinesError = pipelinesQuery.isError || pipelinesBannerError !== null;
+  const isPipelinesLoading = pipelinesQuery.isLoading && !isPipelinesError;
+
+  const watermarksBannerError =
+    watermarksQuery.error ?? (watermarksQuery.isFetching ? retryingWatermarksError : null);
+  const isWatermarksError = watermarksQuery.isError || watermarksBannerError !== null;
+  const isWatermarksLoading = watermarksQuery.isLoading && !isWatermarksError;
 
   return (
     <div data-testid="incremental-config-panel" className="space-y-4 pt-1">
@@ -528,57 +580,138 @@ export function IncrementalTableModeConfig({
 
       {/* Bottom committed watermark status strip */}
       <div
+        ref={watermarkStatusStripRef}
+        tabIndex={-1}
         data-testid="watermark-status-strip"
-        className="-mx-4 -mb-4 mt-3 px-4 py-3 bg-slate-50 border-t border-slate-200 rounded-b-xl"
+        className="-mx-4 -mb-4 mt-3 px-4 py-3 bg-slate-50 border-t border-slate-200 rounded-b-xl focus-ring-visible"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <div className="flex flex-wrap items-center gap-2 min-w-0">
-            {boundPipelines.length > 1 && (
-              <Select
-                aria-label="Pipeline for watermark status"
-                value={activePipeline?.id ?? ''}
-                onChange={(e) => setSelectedPipelineId(e.target.value)}
-                className="rounded-md px-2 py-1 text-[11px]"
-              >
-                {boundPipelines.map((p) => (
-                  <option key={p.id} value={p.id}>
-                    {p.name}
-                  </option>
-                ))}
-              </Select>
-            )}
-            <span className="font-mono text-xs text-slate-700">
-              {!activePipeline
-                ? 'No pipeline bound to this policy yet · Watermark will be tracked per pipeline after first run'
-                : watermarksQuery.isLoading
-                  ? 'Loading committed watermark…'
-                  : tableWatermark
-                    ? `Last committed watermark: ${formatWatermarkValue(tableWatermark.watermark_value)} · ${formatNumber(tableWatermark.last_delta_rows)} delta rows on last run`
-                    : 'Last committed watermark: None yet · Next run will perform an initial full load'}
-            </span>
-          </div>
-
-          {activePipeline && tableWatermark && canManagePipelines && (
-            <InlineConfirmAction
-              triggerLabel="Reset watermark"
-              confirmLabel="Confirm reset"
-              confirmPendingLabel="Resetting…"
-              pending={resetMutation.isPending}
-              confirmGroupLabel={`Confirm watermark reset for ${rule.schema_name}.${rule.table_name}`}
-              confirmSummary={`Clear committed watermark for ${rule.schema_name}.${rule.table_name} on ${activePipeline.name}? Next run will do a full reload.`}
-              onConfirm={handleResetWatermark}
-              fallbackFocusRef={resetStatusRef}
+          {isPipelinesLoading ? (
+            <div
+              data-testid="watermark-status-loading"
+              className="flex flex-1 items-center gap-2 min-w-0 py-0.5"
+            >
+              <div aria-hidden="true" className="flex items-center gap-2 flex-1 min-w-0">
+                <SkeletonBlock className="h-4 w-56 max-w-full" />
+                <SkeletonBlock className="h-4 w-24 shrink-0 hidden sm:block" />
+              </div>
+              <LoadingStatus className="sr-only">Loading bound pipelines…</LoadingStatus>
+            </div>
+          ) : isPipelinesError ? (
+            <QueryErrorBanner
+              compact
+              testId="pipelines-query-error"
+              error={pipelinesBannerError}
+              title="Unable to load bound pipelines."
+              fallback="Failed to load pipelines bound to this policy."
+              onRetry={() => {
+                setRetryingPipelinesError(pipelinesBannerError);
+                void pipelinesQuery.refetch().finally(() => {
+                  if (isMountedRef.current) {
+                    setRetryingPipelinesError(null);
+                  }
+                });
+              }}
+              isRetrying={pipelinesQuery.isFetching}
+              returnFocusRef={watermarkStatusStripRef}
             />
+          ) : !activePipeline ? (
+            <span className="font-mono text-xs text-slate-700">
+              No pipeline bound to this policy yet · Watermark will be tracked per pipeline after
+              first run
+            </span>
+          ) : (
+            <>
+              <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
+                {boundPipelines.length > 1 && (
+                  <Select
+                    aria-label="Pipeline for watermark status"
+                    value={activePipeline.id}
+                    onChange={(e) => handlePipelineChange(e.target.value)}
+                    className="rounded-md px-2 py-1 text-[11px]"
+                  >
+                    {boundPipelines.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </Select>
+                )}
+                {isWatermarksLoading ? (
+                  <div
+                    data-testid="watermark-status-loading"
+                    className="flex flex-1 items-center gap-2 min-w-0 py-0.5"
+                  >
+                    <div aria-hidden="true" className="flex items-center gap-2 flex-1 min-w-0">
+                      <SkeletonBlock className="h-4 w-56 max-w-full" />
+                      <SkeletonBlock className="h-4 w-24 shrink-0 hidden sm:block" />
+                    </div>
+                    <LoadingStatus className="sr-only">Loading committed watermark…</LoadingStatus>
+                  </div>
+                ) : isWatermarksError ? (
+                  <QueryErrorBanner
+                    compact
+                    testId="watermarks-query-error"
+                    error={watermarksBannerError}
+                    title="Unable to load committed watermark."
+                    fallback="Failed to load committed watermark status."
+                    onRetry={() => {
+                      const requestContextKey = activeContextKey;
+                      setRetryingWatermarksError(watermarksBannerError);
+                      void watermarksQuery.refetch().finally(() => {
+                        if (
+                          isMountedRef.current &&
+                          activeContextKeyRef.current === requestContextKey
+                        ) {
+                          setRetryingWatermarksError(null);
+                        }
+                      });
+                    }}
+                    isRetrying={watermarksQuery.isFetching}
+                    returnFocusRef={watermarkStatusStripRef}
+                  />
+                ) : tableWatermark ? (
+                  <span className="font-mono text-xs text-slate-700">
+                    {`Last committed watermark: ${formatWatermarkValue(tableWatermark.watermark_value)} · ${formatNumber(tableWatermark.last_delta_rows)} delta rows on last run`}
+                  </span>
+                ) : (
+                  <span className="font-mono text-xs text-slate-700">
+                    Last committed watermark: None yet · Next run will perform an initial full load
+                  </span>
+                )}
+              </div>
+
+              {!isWatermarksLoading &&
+                !isWatermarksError &&
+                tableWatermark &&
+                canManagePipelines && (
+                  <InlineConfirmAction
+                    triggerLabel="Reset watermark"
+                    confirmLabel="Confirm reset"
+                    confirmPendingLabel="Resetting…"
+                    pending={
+                      resetMutation.isPending &&
+                      resetMutation.variables?.pipelineId === activePipeline.id &&
+                      resetMutation.variables?.schema === rule.schema_name &&
+                      resetMutation.variables?.table === rule.table_name
+                    }
+                    confirmGroupLabel={`Confirm watermark reset for ${rule.schema_name}.${rule.table_name}`}
+                    confirmSummary={`Clear committed watermark for ${rule.schema_name}.${rule.table_name} on ${activePipeline.name}? Next run will do a full reload.`}
+                    onConfirm={handleResetWatermark}
+                    fallbackFocusRef={resetStatusRef}
+                  />
+                )}
+            </>
           )}
         </div>
 
         <LiveStatusRegion
           statusRef={resetStatusRef}
-          message={resetMessage?.text ?? null}
-          tone={resetMessage?.tone === 'error' ? 'error' : 'success'}
+          message={visibleResetMessage?.text ?? null}
+          tone={visibleResetMessage?.tone === 'error' ? 'error' : 'success'}
           variant="inline"
           testId="watermark-reset-status"
-          className={resetMessage ? 'mt-2' : undefined}
+          className={visibleResetMessage ? 'mt-2' : undefined}
         />
       </div>
     </div>

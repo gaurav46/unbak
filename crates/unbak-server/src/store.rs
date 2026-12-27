@@ -1951,8 +1951,7 @@ fn sanitize_header_text(raw: &str, max_len: usize) -> String {
 }
 
 fn extract_product_major(ua: &str, marker: &str) -> Option<String> {
-    let idx = ua.find(marker)?;
-    let rest = &ua[idx + marker.len()..];
+    let (_, rest) = ua.split_once(marker)?;
     let digits: String = rest
         .chars()
         .take_while(char::is_ascii_digit)
@@ -1966,8 +1965,7 @@ fn extract_product_major(ua: &str, marker: &str) -> Option<String> {
 }
 
 fn extract_product_version(ua: &str, marker: &str) -> Option<String> {
-    let idx = ua.find(marker)?;
-    let rest = &ua[idx + marker.len()..];
+    let (_, rest) = ua.split_once(marker)?;
     let ver: String = rest
         .chars()
         .take_while(|c| c.is_ascii_digit() || *c == '.')
@@ -4053,27 +4051,6 @@ pub fn validate_policy_definition(
     validate_policy_definition_with_lookup(environment, definition, |_, _, _| None)
 }
 
-/// Validate a declarative [`PolicyDefinition`] with optional reviewed catalog classifications
-/// keyed by `(schema_name, table_name, column_name)`.
-///
-/// For `lower-env` policies, when a reviewed catalog classification exists for a column, it is
-/// treated as authoritative and any conflicting caller-supplied `col.classification` is rejected.
-///
-/// # Errors
-/// Returns [`ServerError::Validation`] for all [`validate_policy_definition`] failures and when a
-/// `lower-env` column's supplied classification conflicts with its reviewed catalog classification.
-pub fn validate_policy_definition_with_catalog(
-    environment: PolicyEnvironment,
-    definition: &PolicyDefinition,
-    catalog_classifications: &BTreeMap<(String, String, String), ClassificationLabel>,
-) -> Result<()> {
-    validate_policy_definition_with_lookup(environment, definition, |schema, table, column| {
-        catalog_classifications
-            .get(&(schema.to_owned(), table.to_owned(), column.to_owned()))
-            .copied()
-    })
-}
-
 /// Maximum character length allowed for a per-column policy comment.
 pub const MAX_POLICY_COLUMN_COMMENT_LEN: usize = 500;
 
@@ -5738,15 +5715,14 @@ fn validate_mssql_bak_location(
         )));
     }
 
-    let (is_file_uri, local_raw) = if let Some(idx) = trimmed.find("://") {
+    let (is_file_uri, local_raw) = if let Some((scheme_raw, rest)) = trimmed.split_once("://") {
         if field_name == "path" {
             return Err(ServerError::Validation(
                 "mssql-bak config `path` must be a local filesystem path without a URI scheme"
                     .to_owned(),
             ));
         }
-        let scheme = trimmed[..idx].to_ascii_lowercase();
-        let rest = &trimmed[idx + 3..];
+        let scheme = scheme_raw.to_ascii_lowercase();
         if scheme == "file" {
             if rest.contains('?') || rest.contains('#') {
                 return Err(ServerError::Validation(
@@ -6308,9 +6284,9 @@ fn scrub_uri_credentials(input: &str) -> String {
         if uri_tail.starts_with('/') || uri_tail.starts_with('?') {
             let frag_start = uri_tail.find('#').unwrap_or(uri_tail.len());
             let before_frag = &uri_tail[..frag_start];
-            if let Some(q_idx) = before_frag.find('?') {
-                let query_val = &before_frag[q_idx + 1..];
-                out.push_str(&before_frag[..=q_idx]);
+            if let Some((prefix, query_val)) = before_frag.split_once('?') {
+                out.push_str(prefix);
+                out.push('?');
                 if !query_val.is_empty() {
                     out.push_str(REDACTED_ERROR_PLACEHOLDER);
                 }
@@ -7953,29 +7929,34 @@ mod tests {
             ("dbo".to_owned(), "patients".to_owned(), "col_a".to_owned()),
             ClassificationLabel::PhiDirect,
         )]);
+        let catalog_lookup = |schema: &str, table: &str, column: &str| {
+            catalog
+                .get(&(schema.to_owned(), table.to_owned(), column.to_owned()))
+                .copied()
+        };
         let downgraded = single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
         assert!(matches!(
-            validate_policy_definition_with_catalog(
+            validate_policy_definition_with_lookup(
                 PolicyEnvironment::LowerEnv,
                 &downgraded,
-                &catalog
+                catalog_lookup
             ),
             Err(ServerError::Validation(_))
         ));
         let omitted_keep = single_col_policy(None, ColumnAction::Keep);
         assert!(matches!(
-            validate_policy_definition_with_catalog(
+            validate_policy_definition_with_lookup(
                 PolicyEnvironment::LowerEnv,
                 &omitted_keep,
-                &catalog
+                catalog_lookup
             ),
             Err(ServerError::Validation(_))
         ));
         let omitted_tokenize = single_col_policy(None, ColumnAction::Tokenize);
-        validate_policy_definition_with_catalog(
+        validate_policy_definition_with_lookup(
             PolicyEnvironment::LowerEnv,
             &omitted_tokenize,
-            &catalog,
+            catalog_lookup,
         )
         .expect("catalog label resolves omitted classification when action is valid");
         // Public column may be kept in lower-env.

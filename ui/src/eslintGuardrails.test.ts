@@ -265,3 +265,57 @@ describe('ESLint legacy Lucide icon alias guardrails', () => {
     expect(violations).toEqual([]);
   });
 });
+
+describe('ESLint React 19 context provider guardrails', () => {
+  const eslint = new ESLint({ cwd: UI_ROOT });
+
+  async function lintContextProvider(code: string, relativePath: string) {
+    const results = await eslint.lintText(code, {
+      filePath: resolve(UI_ROOT, relativePath),
+    });
+    return results.flatMap((result) =>
+      result.messages.filter((msg) => msg.ruleId === 'no-restricted-syntax'),
+    );
+  }
+
+  it.each([
+    'src/components/ModalDialog.tsx',
+    'src/components/FormControls.tsx',
+    'src/components/ScrollableRegion.tsx',
+    'src/components/RecommendedRulesDrawer.tsx',
+    'src/components/Tabs.tsx',
+  ])('rejects deprecated <Context.Provider> syntax in %s', async (relativePath) => {
+    const violations = await lintContextProvider(
+      `
+      import { createContext, type ReactNode } from 'react';
+
+      const SomeContext = createContext<string>('');
+
+      export function LegacyProvider({ value, children }: { value: string; children: ReactNode }) {
+        return <SomeContext.Provider value={value}>{children}</SomeContext.Provider>;
+      }
+    `,
+      relativePath,
+    );
+
+    expect(violations).toHaveLength(1);
+    expect(violations[0]?.message).toContain('<Context value={...}>');
+  });
+
+  it('allows direct React 19 <Context value={...}> syntax', async () => {
+    const violations = await lintContextProvider(
+      `
+      import { createContext, type ReactNode } from 'react';
+
+      const SomeContext = createContext<string>('');
+
+      export function ModernProvider({ value, children }: { value: string; children: ReactNode }) {
+        return <SomeContext value={value}>{children}</SomeContext>;
+      }
+    `,
+      'src/components/ModalDialog.tsx',
+    );
+
+    expect(violations).toEqual([]);
+  });
+});

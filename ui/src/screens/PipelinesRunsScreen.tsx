@@ -4,7 +4,6 @@ import {
   Suspense,
   useCallback,
   useEffect,
-  useId,
   useMemo,
   useRef,
   useState,
@@ -153,6 +152,7 @@ import {
 } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
+import { LazyModalLoadingFallback } from '../components/LazyModalLoadingFallback';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
@@ -319,50 +319,6 @@ function LazyInlineSection({
         {children}
       </Suspense>
     </ErrorBoundary>
-  );
-}
-
-function LazyModalLoadingFallback({
-  title,
-  loadingLabel,
-  returnFocusRef,
-  onClose,
-}: {
-  title: string;
-  loadingLabel: string;
-  returnFocusRef: RefObject<HTMLElement | null>;
-  onClose: () => void;
-}) {
-  const titleId = useId();
-  const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
-
-  return (
-    <ModalDialog
-      open={true}
-      onClose={onClose}
-      labelledBy={titleId}
-      initialFocusRef={cancelButtonRef}
-      returnFocusRef={returnFocusRef}
-      className="w-full max-w-md p-6"
-    >
-      <div className="flex flex-col gap-4">
-        <Heading level="dialog" id={titleId}>
-          {title}
-        </Heading>
-        <LoadingStatus className="flex items-center gap-2.5 text-sm text-on-surface-variant">
-          <LoaderCircle
-            className="h-4 w-4 shrink-0 animate-spin text-indigo-600"
-            aria-hidden="true"
-          />
-          <span>{loadingLabel}</span>
-        </LoadingStatus>
-        <div className="flex items-center justify-end pt-2">
-          <OutlinedButton ref={cancelButtonRef} tone="neutral" onClick={onClose}>
-            Cancel
-          </OutlinedButton>
-        </div>
-      </div>
-    </ModalDialog>
   );
 }
 
@@ -4410,11 +4366,14 @@ function ClonePipelineModal({
     newRowEnabled: (serialized) => serialized.some((entry) => entry.enabled),
     onMutate: () => setError(null),
   });
-  const [namingDraft, setNamingDraft] = useState<DestinationNamingDraft>(() => ({
-    mode: source?.destination_namespace_mode ?? 'destination_defined',
-    format: source?.destination_namespace_format ?? '',
-    tablePrefix: source?.destination_table_prefix ?? '',
-  }));
+  const [namingModeOverride, setNamingModeOverride] = useState<
+    DestinationNamingDraft['mode'] | null
+  >(() => source?.destination_namespace_mode ?? null);
+  const [hasExplicitNamingMode, setHasExplicitNamingMode] = useState(false);
+  const [namingFormat, setNamingFormat] = useState(
+    () => source?.destination_namespace_format ?? '',
+  );
+  const [tablePrefix, setTablePrefix] = useState(() => source?.destination_table_prefix ?? '');
   const { tagIds, setTagIds, removedDeletedTagCount, dismissRemovedDeletedTagNotice } =
     useReconciledPipelineTagIds({
       initialTagIds: (source?.tags ?? []).map((t) => t.id),
@@ -4435,6 +4394,16 @@ function ClonePipelineModal({
         (source && policyId === source.policy_id ? source.policy_version : null));
   const effectiveSinkId = selectedPolicy?.sink_id ?? source?.sink_id ?? null;
   const selectedSink = sinks.find((s) => s.id === effectiveSinkId) ?? null;
+  const selectedSinkKind = sinkKindFromRecord(selectedSink);
+  const effectiveNamingMode = namingModeOverride ?? defaultNamespaceModeForSink(selectedSink);
+  const namingDraft: DestinationNamingDraft = useMemo(
+    () => ({
+      mode: effectiveNamingMode,
+      format: namingFormat,
+      tablePrefix,
+    }),
+    [effectiveNamingMode, namingFormat, tablePrefix],
+  );
   const {
     policyVersionQuery,
     siblingPolicyTables,
@@ -4518,9 +4487,9 @@ function ClonePipelineModal({
           pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
           ...(shouldSendSchedules ? { schedules: currentSerializedSchedules } : {}),
           schedule_enabled: hasAnyEnabledSchedule,
-          destination_namespace_mode: namingDraft.mode ?? undefined,
+          destination_namespace_mode: effectiveNamingMode ?? undefined,
           destination_namespace_format:
-            namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
+            effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
           destination_table_prefix: namingDraft.tablePrefix.trim() || null,
           tag_ids: tagIds,
         },
@@ -4646,6 +4615,18 @@ function ClonePipelineModal({
             }
             onChange={(e) => {
               const nextId = e.target.value;
+              const nextPolicy = availablePolicies.find((p) => p.id === nextId) ?? null;
+              const nextSinkId = nextPolicy?.sink_id ?? source.sink_id ?? null;
+              const nextSink = sinks.find((s) => s.id === nextSinkId) ?? null;
+              const nextSinkKind = sinkKindFromRecord(nextSink);
+              if (
+                nextSinkKind !== null &&
+                selectedSinkKind !== nextSinkKind &&
+                !hasExplicitNamingMode &&
+                namingModeOverride !== 'custom'
+              ) {
+                setNamingModeOverride(null);
+              }
               setPolicyId(nextId);
               setSelectedVersion(null);
               setError(null);
@@ -4761,7 +4742,12 @@ function ClonePipelineModal({
               tables={policyTables}
               draft={namingDraft}
               onChange={(next) => {
-                setNamingDraft(next);
+                if (next.mode !== effectiveNamingMode) {
+                  setNamingModeOverride(next.mode);
+                  setHasExplicitNamingMode(true);
+                }
+                setNamingFormat(next.format);
+                setTablePrefix(next.tablePrefix);
                 setError(null);
               }}
               otherPipelines={allPipelines}
