@@ -7422,13 +7422,30 @@ describe('PolicyVersionEditor inline disclosure focus and aria-controls', () => 
     expect(editBtn).toHaveAttribute('aria-expanded', 'false');
     expect(editBtn).toHaveFocus();
 
-    // Clean Clone switches policies and restores focus to Policies heading (never document.body).
+    // Failed Clone keeps panel mounted, preserves focus, and does not leave unmount focus restore armed.
+    server.use(
+      http.post(
+        `${API_BASE}/policies/${POLICY_CLINICAL}/clone`,
+        () =>
+          HttpResponse.json(
+            { error: { code: 'conflict', message: 'Clone name already exists.' } },
+            { status: 409 },
+          ),
+        { once: true },
+      ),
+    );
     const cloneBtn = screen.getByRole('button', { name: /^clone$/i });
     await user.click(cloneBtn);
     const cloneForm = screen.getByRole('form', { name: /clone policy/i });
     const cloneNameInput = within(cloneForm).getByLabelText(/new policy name/i);
     await user.clear(cloneNameInput);
     await user.type(cloneNameInput, 'Clinical De-ID Keyboard Clone');
+    await user.click(within(cloneForm).getByRole('button', { name: /create clone/i }));
+    await waitFor(() => expect(screen.getByText(/clone name already exists/i)).toBeInTheDocument());
+    expect(cloneBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(document.activeElement).not.toBe(document.body);
+
+    // Clean Clone switches policies and restores focus to Policies heading (never document.body).
     await user.click(within(cloneForm).getByRole('button', { name: /create clone/i }));
 
     await screen.findByRole('heading', { name: 'Clinical De-ID Keyboard Clone' });
