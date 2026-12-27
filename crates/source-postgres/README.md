@@ -22,14 +22,18 @@ Streams governed, projected, filtered snapshots from PostgreSQL using `COPY (SEL
   `features = ["test-support"]` (or crate unit tests).
 - **Injection-safe SQL query generator** (`query`): builds `COPY (SELECT <projected> FROM
   "schema"."table" WHERE <key_range> AND <predicate>) TO STDOUT (FORMAT binary)` with strict
-  PostgreSQL identifier quoting (`"..."` doubling internal quotes) and AST-validated predicate
-  pushdown.
+  PostgreSQL identifier quoting (`"..."` doubling internal quotes), AST-validated predicate
+  pushdown, and validated `CtidFilter` lower-bound predicates (`(ctid > '(block,offset)'::tid)`)
+  for resuming `PartitionSpec::Streaming` partitions mid-table without re-reading prior heap tuples.
 - **Partition-aware `Source` connector** (`source`): `PostgresSource` implementing
   `unbak_core::Source` (`kind() == "postgres"`) with deterministic key-range partitioning
-  (`PartitionSpec::Range`), a refreshable TTL catalog cache (`PostgresConfig::catalog_cache_ttl`,
-  single-flight refresh, `BTreeMap` table lookup, and `PostgresSource::invalidate_catalog_cache`;
-  a refresh only replaces the cached catalog if it began after the cached one did, and fetches that
-  began before an invalidation are never cached),
+  (`PartitionSpec::Range`), mid-partition checkpoint resumption via `stream_copy_with_checkpoint`
+  (validating `PartitionCheckpoint` and resuming `PartitionSpec::Range` partitions from
+  `CheckpointCursor::KeyRangeOffset` or `PartitionSpec::Streaming` partitions from
+  `CheckpointCursor::PgCtid` via `CtidFilter`), a refreshable TTL catalog cache
+  (`PostgresConfig::catalog_cache_ttl`, single-flight refresh, `BTreeMap` table lookup, and
+  `PostgresSource::invalidate_catalog_cache`; a refresh only replaces the cached catalog if it began
+  after the cached one did, and fetches that began before an invalidation are never cached),
   pluggable chunked `PostgresBackend` trait (`copy_to_stdout_stream`) for live drivers, per-batch
   `BudgetPermit` handoff over a bounded channel, and a deterministic streaming in-memory `PGCOPY`
   backend (`InMemoryPostgresBackend`) for offline testing, available only under the optional

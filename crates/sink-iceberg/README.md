@@ -37,10 +37,14 @@ Apache Iceberg v2 lake destination connector for unbak implementing `unbak_core:
   under `unbak_core::ByteBudget`.
 - **Iceberg Sink (`sink.rs`):** `IcebergSink` implementing `unbak_core::Sink` (`prepare` ->
   `write` -> `commit` / `abort` -> optional `execute_post_commit_sql`) with idempotent partition
-  retries, single-coordinator CAS commits, periodic two-tier `DeltaManifest` compaction triggered
-  at `DEFAULT_MAX_DELTA_MANIFESTS` (`64`), duplicate-partition rejection, and clean `abort`
-  rollback of uncommitted staged files. `IcebergConfig` exposes retention and compaction builder
-  overrides (`with_max_delta_manifests`, `with_metadata_previous_versions_max`,
+  retries, mid-partition checkpoint resumption via `resolve_checkpoint_state` and
+  `write_with_checkpoint` (validating `PartitionCheckpoint`, resuming
+  `PartitionParquetWriter::with_initial_file_seq` from prior staged artifact counts and row/byte
+  totals, and cleaning up prior staged files when `CheckpointTracker::was_fallback_reset()` is
+  set), single-coordinator CAS commits, periodic two-tier `DeltaManifest` compaction triggered at
+  `DEFAULT_MAX_DELTA_MANIFESTS` (`64`), duplicate-partition rejection, and clean `abort` rollback
+  of uncommitted staged files. `IcebergConfig` exposes retention and compaction builder overrides
+  (`with_max_delta_manifests`, `with_metadata_previous_versions_max`,
   `with_max_snapshots_retained`, `with_max_snapshot_log_entries`), plus opt-in
   `duckdb_post_job_enabled` (default `false`) and optional `duckdb_binary_path`; when disabled,
   `IcebergSink::execute_post_commit_sql` returns a data error, and when enabled it renders views

@@ -9,19 +9,26 @@ ClickHouse destination connector for unbak implementing [`unbak_core::Sink`] and
   ClickHouse DDL types (`Bool`, `Int8..64`, `UInt8`, `Float32/64`, `Decimal(P, S)`, `String`,
   `FixedString(N)`, `Date32`, `DateTime64(6/9, 'UTC')`, `UUID`, and `Nullable(...)`), validates and
   backtick-quotes SQL identifiers, and generates `MergeTree()` (`WriteMode::Raw`) and
-  `ReplacingMergeTree(_version)` (`WriteMode::Lake`) table DDL.
+  `ReplacingMergeTree(_version)` (with nullable non-PK columns and `_version UInt64 DEFAULT 0` for
+  both `WriteMode::Lake` and `WriteMode::Incremental`) table DDL.
 - **Native Binary Encoder (`native.rs`):** pure-Rust encoder from Arrow `RecordBatch` to ClickHouse
   `FORMAT Native` wire blocks, including LEB128 varints, exact ClickHouse `Decimal32/64/128` byte
   widths, and ClickHouse two-half little-endian `UUID` layout.
-- **Stage-and-Swap Sink (`sink.rs`):** `ClickHouseSink` stages writes into
+- **Stage-and-Swap / Incremental Sink (`sink.rs`):** `ClickHouseSink` stages writes into
   `<db>.__unbak_stage_<run_id>_<table>`, offloads Native block preparation and encoding onto
   `tokio::task::spawn_blocking` while caching validated per-schema column metadata across batches
   with matching `SchemaRef` pointers, coalesces multiple encoded `FORMAT Native` blocks into each
   HTTP `INSERT` payload up to `min(target_insert_bytes, batch_budget_bytes)` (default
   `target_insert_bytes = 16 MiB`), pipelines up to `max_in_flight_flushes` (minimum `1`, default
   `2`) bounded HTTP `INSERT` requests in a `tokio::task::JoinSet`, tags each flushed payload with a
-  deterministic `insert_deduplication_token=<partition_id>-<flush_idx>`, and commits once per run
-  with atomic `EXCHANGE TABLES` followed by staging cleanup.
+  deterministic `insert_deduplication_token=<partition_id>-<flush_idx>`, and resumes interrupted
+  partitions via `CheckpointTracker` and `PartitionCheckpoint` (`ClickHouseSink::write` and
+  `WriteTotals::from_checkpoint` restore `next_flush_idx`, `rows_written`, `bytes_written`, and
+  completed flush tokens unless `was_fallback_reset()` is set). On `commit`, `WriteMode::Raw` and
+  `WriteMode::Lake` swap once per run with atomic `EXCHANGE TABLES`, whereas
+  `WriteMode::Incremental` appends staged rows into the target table via
+  `INSERT INTO <db>.<target> ... SELECT ... FROM <db>.<stage>` (populating `_version` when not
+  explicitly present in the staged columns), followed by staging cleanup.
 - **Post-Commit SQL (`sink.rs`):** `ClickHouseSink::execute_post_commit_sql` is disabled by default
   and rejects execution unless `ClickHouseConfig::post_commit_sql_enabled` is `true`. When enabled,
   it splits multi-statement post-job SQL scripts and executes each statement sequentially against
