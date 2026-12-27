@@ -4051,27 +4051,6 @@ pub fn validate_policy_definition(
     validate_policy_definition_with_lookup(environment, definition, |_, _, _| None)
 }
 
-/// Validate a declarative [`PolicyDefinition`] with optional reviewed catalog classifications
-/// keyed by `(schema_name, table_name, column_name)`.
-///
-/// For `lower-env` policies, when a reviewed catalog classification exists for a column, it is
-/// treated as authoritative and any conflicting caller-supplied `col.classification` is rejected.
-///
-/// # Errors
-/// Returns [`ServerError::Validation`] for all [`validate_policy_definition`] failures and when a
-/// `lower-env` column's supplied classification conflicts with its reviewed catalog classification.
-pub fn validate_policy_definition_with_catalog(
-    environment: PolicyEnvironment,
-    definition: &PolicyDefinition,
-    catalog_classifications: &BTreeMap<(String, String, String), ClassificationLabel>,
-) -> Result<()> {
-    validate_policy_definition_with_lookup(environment, definition, |schema, table, column| {
-        catalog_classifications
-            .get(&(schema.to_owned(), table.to_owned(), column.to_owned()))
-            .copied()
-    })
-}
-
 /// Maximum character length allowed for a per-column policy comment.
 pub const MAX_POLICY_COLUMN_COMMENT_LEN: usize = 500;
 
@@ -7950,29 +7929,34 @@ mod tests {
             ("dbo".to_owned(), "patients".to_owned(), "col_a".to_owned()),
             ClassificationLabel::PhiDirect,
         )]);
+        let catalog_lookup = |schema: &str, table: &str, column: &str| {
+            catalog
+                .get(&(schema.to_owned(), table.to_owned(), column.to_owned()))
+                .copied()
+        };
         let downgraded = single_col_policy(Some(ClassificationLabel::Public), ColumnAction::Keep);
         assert!(matches!(
-            validate_policy_definition_with_catalog(
+            validate_policy_definition_with_lookup(
                 PolicyEnvironment::LowerEnv,
                 &downgraded,
-                &catalog
+                catalog_lookup
             ),
             Err(ServerError::Validation(_))
         ));
         let omitted_keep = single_col_policy(None, ColumnAction::Keep);
         assert!(matches!(
-            validate_policy_definition_with_catalog(
+            validate_policy_definition_with_lookup(
                 PolicyEnvironment::LowerEnv,
                 &omitted_keep,
-                &catalog
+                catalog_lookup
             ),
             Err(ServerError::Validation(_))
         ));
         let omitted_tokenize = single_col_policy(None, ColumnAction::Tokenize);
-        validate_policy_definition_with_catalog(
+        validate_policy_definition_with_lookup(
             PolicyEnvironment::LowerEnv,
             &omitted_tokenize,
-            &catalog,
+            catalog_lookup,
         )
         .expect("catalog label resolves omitted classification when action is valid");
         // Public column may be kept in lower-env.

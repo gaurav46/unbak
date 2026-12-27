@@ -9516,9 +9516,9 @@ impl InMemoryStore {
     /// NIST FIPS 203 (`ML-KEM-768`) + FIPS 204 (`ML-DSA-65`) keypairs using an ephemeral in-memory
     /// KEK provider.
     ///
-    /// For deployments configured with `UNBAK_KEK_FILE`, use [`InMemoryStore::try_from_env`] (or
-    /// attach an explicit provider via [`InMemoryStore::with_kek_provider`]) so invalid KEK files
-    /// fail closed on startup.
+    /// For deployments configured with `UNBAK_KEK_FILE`, use [`InMemoryStore::try_from_env`] (or,
+    /// under `test-support`, attach an explicit provider via `InMemoryStore::with_kek_provider`) so
+    /// invalid KEK files fail closed on startup.
     pub fn new() -> Self {
         Self::with_argon2_limiter(Argon2Limiter::default())
     }
@@ -9676,6 +9676,7 @@ impl InMemoryStore {
     }
 
     /// Override the [`KekProvider`] used for ADR 0008 envelope encryption of secrets.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn with_kek_provider(mut self, kek_provider: Arc<dyn KekProvider>) -> Self {
         self.kek_provider = kek_provider;

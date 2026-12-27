@@ -3,7 +3,8 @@
 //!
 //! Every control-plane mutation appends an [`AuditEntry`] whose `entry_hash` commits to all
 //! canonical fields plus `prev_hash`, and is additionally signed with `ML-DSA-65` so any
-//! modification, deletion, reordering, or key forgery breaks [`verify_chain_with_pqc_decoded`].
+//! modification, deletion, reordering, or key forgery breaks
+//! [`verify_chain_segment_with_pqc_decoded`].
 
 use std::borrow::Borrow;
 use std::collections::BTreeMap;
@@ -95,38 +96,6 @@ impl EntryHashVersion<'_> {
             Self::V2 { .. } => AUDIT_DOMAIN_V2,
         }
     }
-}
-
-/// Compute the legacy `v1` deterministic canonical SHA-256 hex digest for historical audit entries
-/// written prior to first-class `status` and `error_message` columns.
-#[expect(clippy::too_many_arguments)]
-pub fn compute_entry_hash_v1(
-    seq: u64,
-    id: Uuid,
-    occurred_at: Timestamp,
-    actor_id: Option<Uuid>,
-    actor_role: &str,
-    action: &str,
-    resource_kind: &str,
-    resource_id: &str,
-    metadata: &serde_json::Value,
-    prev_hash: &str,
-) -> Result<String> {
-    let mut meta_buf = Vec::new();
-    compute_entry_hash_with_buf(
-        EntryHashVersion::V1,
-        seq,
-        id,
-        occurred_at,
-        actor_id,
-        actor_role,
-        action,
-        resource_kind,
-        resource_id,
-        metadata,
-        prev_hash,
-        &mut meta_buf,
-    )
 }
 
 /// Compute the deterministic canonical SHA-256 hex digest (`v2`) for an audit entry,
@@ -648,15 +617,6 @@ where
     }
 }
 
-/// Verify both the SHA-256 hash chain AND every NIST FIPS 204 `ML-DSA-65` detached signature
-/// across `entries`, resolving pre-decoded verifying keys by `pqc_key_id`.
-pub fn verify_chain_with_pqc_decoded<K: AsRef<MlDsa65VerifyingKey> + Sync>(
-    entries: &[AuditEntry],
-    verifying_keys: &BTreeMap<String, K>,
-) -> AuditVerifyResponse {
-    verify_chain_segment_with_pqc_decoded(entries, 1, GENESIS_PREV_HASH, verifying_keys)
-}
-
 fn hash_str(hasher: &mut Sha256, value: &str) {
     let bytes = value.as_bytes();
     let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
@@ -809,7 +769,12 @@ mod tests {
         keys.insert(kp1.key_id().to_owned(), kp1.verifying_key());
         keys.insert(kp2.key_id().to_owned(), kp2.verifying_key());
 
-        let report_decoded = verify_chain_with_pqc_decoded(&[e1.clone(), e2.clone()], &keys);
+        let report_decoded = verify_chain_segment_with_pqc_decoded(
+            &[e1.clone(), e2.clone()],
+            1,
+            GENESIS_PREV_HASH,
+            &keys,
+        );
         assert!(report_decoded.chain_valid);
         assert!(report_decoded.pqc_signatures_valid);
         assert_eq!(report_decoded.entries_checked, 2);
@@ -830,7 +795,12 @@ mod tests {
         // Corrupted ML-DSA-65 signature is detected even if SHA-256 chain is intact.
         let mut forged = e2.clone();
         forged.pqc_signature_b64 = Some("AAAA".to_owned());
-        let bad = verify_chain_with_pqc_decoded(&[e1.clone(), forged.clone()], &keys);
+        let bad = verify_chain_segment_with_pqc_decoded(
+            &[e1.clone(), forged.clone()],
+            1,
+            GENESIS_PREV_HASH,
+            &keys,
+        );
         assert!(bad.chain_valid);
         assert!(!bad.pqc_signatures_valid);
         assert!(bad.error.is_some());
@@ -838,7 +808,12 @@ mod tests {
         // Unknown key_id is flagged cleanly.
         let mut partial_keys = BTreeMap::new();
         partial_keys.insert(kp1.key_id().to_owned(), kp1.verifying_key());
-        let missing_key = verify_chain_with_pqc_decoded(&[e1.clone(), e2.clone()], &partial_keys);
+        let missing_key = verify_chain_segment_with_pqc_decoded(
+            &[e1.clone(), e2.clone()],
+            1,
+            GENESIS_PREV_HASH,
+            &partial_keys,
+        );
         assert!(missing_key.chain_valid);
         assert!(!missing_key.pqc_signatures_valid);
         assert!(
@@ -852,7 +827,12 @@ mod tests {
         // by a later entry's signature verification failure.
         let mut only_kp2 = BTreeMap::new();
         only_kp2.insert(kp2.key_id().to_owned(), kp2.verifying_key());
-        let prec1 = verify_chain_with_pqc_decoded(&[e1.clone(), forged], &only_kp2);
+        let prec1 = verify_chain_segment_with_pqc_decoded(
+            &[e1.clone(), forged],
+            1,
+            GENESIS_PREV_HASH,
+            &only_kp2,
+        );
         assert!(prec1.chain_valid);
         assert!(!prec1.pqc_signatures_valid);
         assert!(
@@ -867,7 +847,12 @@ mod tests {
         // Reverse ordering: earlier entry's signature verification failure wins over later unknown key_id.
         let mut forged_e1 = e1.clone();
         forged_e1.pqc_signature_b64 = Some("AAAA".to_owned());
-        let prec2 = verify_chain_with_pqc_decoded(&[forged_e1, e2.clone()], &partial_keys);
+        let prec2 = verify_chain_segment_with_pqc_decoded(
+            &[forged_e1, e2.clone()],
+            1,
+            GENESIS_PREV_HASH,
+            &partial_keys,
+        );
         assert!(prec2.chain_valid);
         assert!(!prec2.pqc_signatures_valid);
         assert!(
@@ -882,7 +867,12 @@ mod tests {
         // Chain error takes priority over PQC signature errors.
         let mut tampered_e1 = e1;
         tampered_e1.metadata = json!({"roles": ["tampered"]});
-        let chain_over_pqc = verify_chain_with_pqc_decoded(&[tampered_e1, e2], &only_kp2);
+        let chain_over_pqc = verify_chain_segment_with_pqc_decoded(
+            &[tampered_e1, e2],
+            1,
+            GENESIS_PREV_HASH,
+            &only_kp2,
+        );
         assert!(!chain_over_pqc.chain_valid);
         assert!(!chain_over_pqc.pqc_signatures_valid);
         assert!(
@@ -1004,7 +994,7 @@ mod tests {
             );
         }
 
-        let report = verify_chain_with_pqc_decoded(&all, &keys);
+        let report = verify_chain_segment_with_pqc_decoded(&all, 1, GENESIS_PREV_HASH, &keys);
         assert!(report.chain_valid, "chain_valid failed: {:?}", report.error);
         assert!(
             report.pqc_signatures_valid,
@@ -1025,7 +1015,9 @@ mod tests {
         let v1_id = Uuid::new_v4();
         let v1_ts = Timestamp::now();
         let v1_meta = json!({"legacy": true});
-        let v1_hash = compute_entry_hash_v1(
+        let mut v1_meta_buf = Vec::new();
+        let v1_hash = compute_entry_hash_with_buf(
+            EntryHashVersion::V1,
             1,
             v1_id,
             v1_ts,
@@ -1036,6 +1028,7 @@ mod tests {
             "pv-legacy",
             &v1_meta,
             GENESIS_PREV_HASH,
+            &mut v1_meta_buf,
         )
         .expect("v1 hash");
         let v1_sig = kp
@@ -1092,7 +1085,12 @@ mod tests {
         );
 
         // Mixed v1 + v2 chain verifies both SHA-256 and ML-DSA-65 cleanly.
-        let report = verify_chain_with_pqc_decoded(&[v1_entry.clone(), v2_entry.clone()], &keys);
+        let report = verify_chain_segment_with_pqc_decoded(
+            &[v1_entry.clone(), v2_entry.clone()],
+            1,
+            GENESIS_PREV_HASH,
+            &keys,
+        );
         assert!(report.chain_valid, "mixed chain failed: {:?}", report.error);
         assert!(
             report.pqc_signatures_valid,
@@ -1183,7 +1181,9 @@ mod tests {
             );
 
             let seq = u64::try_from(idx + 1).expect("u64");
-            let actual_v1_hash = compute_entry_hash_v1(
+            let mut v1_meta_buf = Vec::new();
+            let actual_v1_hash = compute_entry_hash_with_buf(
+                EntryHashVersion::V1,
                 seq,
                 id,
                 occurred_at,
@@ -1194,8 +1194,9 @@ mod tests {
                 "pol-1",
                 metadata,
                 GENESIS_PREV_HASH,
+                &mut v1_meta_buf,
             )
-            .expect("compute_entry_hash_v1");
+            .expect("compute_entry_hash_with_buf v1");
 
             let mut expected_v1_hasher = Sha256::new();
             expected_v1_hasher.update(AUDIT_DOMAIN_V1);

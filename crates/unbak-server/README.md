@@ -261,7 +261,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   - Authenticated admin password mutations (`POST /api/users`, `POST /api/users/{id}/reset-password`)
     wait asynchronously for an Argon2id permit with reserved headroom so unauthenticated login bursts
     cannot starve administrative operations, `/healthz`, or worker lease endpoints.
-- **Lower-environment & policy validation:** `validate_policy_definition_with_catalog`,
+- **Lower-environment & policy validation:** `validate_policy_definition_with_lookup`,
   `is_lower_env_action_forbidden`, and `PolicyCompiler::compile_preview` (used by
   `POST /api/policies/{id}/preview`) require every selected column in a `lower-env` policy to carry a
   classification, treat reviewed catalog classifications as authoritative (rejecting conflicting
@@ -362,7 +362,7 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   hash-chained entry (`AuditEntry`, recording `status` (`succeeded` or `failed`) and optional
   sanitized `error_message`; added in `migrations/0028_audit_log_status_and_error.up.sql`) with a
   detached FIPS 204 `ML-DSA-65` signature verifiable via
-  [`audit::verify_chain_with_pqc_decoded`] and `GET /api/audit/verify`.
+  [`audit::verify_chain_segment_with_pqc_decoded`] and `GET /api/audit/verify`.
   - `GET /api/audit` supports pagination (`limit` default `100` / max `500`, `offset` default `0`,
     returning `total`, `limit`, `offset`, and `has_more`), `order` sorting (`AuditSortOrder`: `Asc`
     oldest-first default or `Desc` newest-first), optional server-side filters
