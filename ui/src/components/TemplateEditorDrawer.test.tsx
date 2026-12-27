@@ -748,4 +748,74 @@ describe('TemplateEditorDrawer', () => {
     expect(screen.queryByText('Pending…')).not.toBeInTheDocument();
     expect(screen.getAllByText('NULL')).toHaveLength(1);
   });
+
+  it('does not abort or re-trigger preview when re-rendered with an equal tableRule reference', async () => {
+    const calls: Array<{
+      signal: AbortSignal | undefined;
+      resolve: (res: PolicyPreviewResponse) => void;
+    }> = [];
+
+    vi.spyOn(hooks, 'previewPolicyColumns').mockImplementation(
+      (_policyId, _body, signal) =>
+        new Promise<PolicyPreviewResponse>((resolve) => {
+          calls.push({ signal, resolve });
+        }),
+    );
+
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+    const onApply = vi.fn();
+    const onClose = vi.fn();
+    const initialTable = makeTableRule();
+    const initialCol = initialTable.columns.find((c) => c.column === 'email')!;
+
+    const { rerender } = render(
+      <QueryClientProvider client={queryClient}>
+        <TemplateEditorDrawer
+          policyId="pol-1"
+          snapshotId="snap-1"
+          environment="lower-env"
+          tableRule={initialTable}
+          columnRule={initialCol}
+          editable={true}
+          canPreview={true}
+          onApply={onApply}
+          onClose={onClose}
+        />
+      </QueryClientProvider>,
+    );
+
+    await waitFor(() => {
+      expect(calls).toHaveLength(1);
+    });
+    expect(calls[0]!.signal!.aborted).toBe(false);
+
+    // Rerender with a brand-new tableRule object having identical serialized content
+    const clonedTable = makeTableRule();
+    const clonedCol = clonedTable.columns.find((c) => c.column === 'email')!;
+    rerender(
+      <QueryClientProvider client={queryClient}>
+        <TemplateEditorDrawer
+          policyId="pol-1"
+          snapshotId="snap-1"
+          environment="lower-env"
+          tableRule={clonedTable}
+          columnRule={clonedCol}
+          editable={true}
+          canPreview={true}
+          onApply={onApply}
+          onClose={onClose}
+        />
+      </QueryClientProvider>,
+    );
+
+    expect(calls[0]!.signal!.aborted).toBe(false);
+    calls[0]!.resolve(makePreviewResponse());
+
+    await waitFor(() => {
+      expect(screen.getByText('maya.patel@example.test')).toBeInTheDocument();
+    });
+    expect(calls).toHaveLength(1);
+  });
 });
