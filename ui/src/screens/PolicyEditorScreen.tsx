@@ -6638,6 +6638,7 @@ function TableRuleEditor({
               </div>
               {rule.mode === 'incremental' && (
                 <IncrementalTableModeConfig
+                  key={`${policyId}:${tableKey(rule)}`}
                   policyId={policyId}
                   rule={rule}
                   catalog={catalog}
