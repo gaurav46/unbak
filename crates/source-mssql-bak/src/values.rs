@@ -243,20 +243,22 @@ pub fn decode_float(raw: &[u8], column: &str) -> BakResult<f64> {
     Ok(f64::from_le_bytes(arr))
 }
 
-/// Decode a SQL Server `decimal(p, s)` or `numeric(p, s)` into an unscaled `i128` for Arrow
-/// `Decimal128(p, s)`.
-///
-/// Wire format: 1 sign byte (`1` = non-negative, `0` = negative) followed by 4, 8, 12, or 16
-/// little-endian unsigned magnitude bytes.
+/// Decode a sign-prefixed little-endian decimal byte slice (`2..=17` bytes: 1 sign byte followed
+/// by `1..=16` unsigned little-endian magnitude bytes) into an unscaled `i128`.
 ///
 /// # Errors
-/// Returns [`BakError::InvalidValue`] on invalid byte length, sign byte, or magnitude overflow.
-pub fn decode_decimal(raw: &[u8], column: &str, sql_type: &str) -> BakResult<i128> {
-    if !matches!(raw.len(), 5 | 9 | 13 | 17) {
+/// Returns [`BakError::InvalidValue`] if `raw.len()` is not in `2..=17`, the sign byte is not `0`
+/// or `1`, or the magnitude overflows `i128`.
+pub(crate) fn decode_signed_decimal_bytes(
+    raw: &[u8],
+    column: &str,
+    sql_type: &str,
+) -> BakResult<i128> {
+    if !(2..=17).contains(&raw.len()) {
         return Err(val_err(
             column,
             sql_type,
-            "decimal byte length must be 5, 9, 13, or 17",
+            "decimal byte length must be in 2..=17",
         ));
     }
 
@@ -285,6 +287,26 @@ pub fn decode_decimal(raw: &[u8], column: &str, sql_type: &str) -> BakResult<i12
             .checked_neg()
             .ok_or_else(|| val_err(column, sql_type, "decimal negation overflow"))
     }
+}
+
+/// Decode a SQL Server `decimal(p, s)` or `numeric(p, s)` into an unscaled `i128` for Arrow
+/// `Decimal128(p, s)`.
+///
+/// Wire format: 1 sign byte (`1` = non-negative, `0` = negative) followed by 4, 8, 12, or 16
+/// little-endian unsigned magnitude bytes.
+///
+/// # Errors
+/// Returns [`BakError::InvalidValue`] on invalid byte length, sign byte, or magnitude overflow.
+pub fn decode_decimal(raw: &[u8], column: &str, sql_type: &str) -> BakResult<i128> {
+    if !matches!(raw.len(), 5 | 9 | 13 | 17) {
+        return Err(val_err(
+            column,
+            sql_type,
+            "decimal byte length must be 5, 9, 13, or 17",
+        ));
+    }
+
+    decode_signed_decimal_bytes(raw, column, sql_type)
 }
 
 /// Decode a SQL Server `money` (8-byte LE `i64` scaled by `10^-4`) into an unscaled `i128` for
