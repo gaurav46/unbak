@@ -72,9 +72,10 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     exceeding the authenticated or per-user cap receive a `too_many_requests` error frame and close
     with RFC 6455 code `1013` (`WS_CLOSE_TRY_AGAIN_LATER`).
   - **Deny-by-default RBAC filtering, continuous re-validation & graceful shutdown:** `EventHub`
-    (`tokio::sync::broadcast`) filters all 55 event kinds per subscriber's effective permissions
+    (`tokio::sync::broadcast`) filters all 57 event kinds per subscriber's effective permissions
     (including `discovery_job_updated`, `probe_job_updated`, `schema_drift_detected`,
-    `policy_updated`, `policy_archived`, `policy_restored`, `pipeline_updated`,
+    `schema_drift_breaking`, `schema_drift_non_breaking`, `policy_updated`, `policy_archived`,
+    `policy_restored`, `pipeline_updated`,
     `pipeline_deleted`, `classification_rule_pack_{created,updated,deleted}`,
     `notification_channel_{created,updated,deleted}`, `notification_delivery_recorded` gated on
     `notifications:manage`, and `worker_fleet_updated` broadcast to all authenticated users, carrying typed
@@ -563,6 +564,13 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     inspect delivery history, and replay failed deliveries. `NotificationChannel` also records
     optional metadata-only `auto_paused_reason` (for example `"scoped_pipeline_deleted"` when its
     last scoped pipeline is deleted).
+  - **Split schema drift emission & legacy routing:** discovery completion emits
+    `schema_drift_breaking` (`Warning` severity) when breaking changes are detected, or
+    `schema_drift_non_breaking` (`Info` severity) otherwise.
+    `NotificationRoutingSnapshot::from_channels` expands legacy `schema_drift_detected` channel
+    subscriptions to both `schema_drift_breaking` and `schema_drift_non_breaking` while deduplicating
+    channels, and `console_path_for_event` routes all three schema drift kinds to
+    `/catalog?view=changes`.
   - Asynchronous alert fan-out dispatches deliveries through bounded per-channel queues
     (`DEFAULT_NOTIFICATION_CHANNEL_QUEUE_CAPACITY` = `1024`), limiting concurrent in-flight
     deliveries per channel to `DEFAULT_NOTIFICATION_MAX_CONCURRENCY_PER_CHANNEL` (`2`) and exiting
