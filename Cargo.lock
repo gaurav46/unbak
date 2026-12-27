@@ -2997,14 +2997,10 @@ dependencies = [
 name = "source-mssql-bak"
 version = "0.1.0"
 dependencies = [
- "aes",
  "arrow-array",
  "arrow-ipc",
  "arrow-schema",
  "async-trait",
- "cbc",
- "cipher",
- "ctr",
  "futures",
  "libc",
  "ruzstd",
@@ -3014,9 +3010,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "unbak-core",
- "unbak-keys",
  "unbak-types",
- "zeroize",
 ]
 
 [[package]]
