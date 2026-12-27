@@ -204,6 +204,7 @@ async fn build_transform(
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            incremental: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: table_id.clone(),
             columns: vec![
@@ -506,6 +507,7 @@ async fn build_semi_structured_transform(
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            incremental: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: table_id.clone(),
             columns: vec![
@@ -646,6 +648,7 @@ async fn build_leaf_rules_transform(meta: &TableMeta, keys: &EnvelopeKeyProvider
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            incremental: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: table_id.clone(),
             columns: vec![
@@ -1058,6 +1061,7 @@ async fn build_linked_fake_transform(
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            incremental: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: table_id.clone(),
             columns,
@@ -1170,6 +1174,7 @@ async fn build_wide_table_transform(
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            incremental: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: table_id.clone(),
             columns,
@@ -1262,6 +1267,7 @@ async fn build_regex_mask_transform(
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            incremental: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: table_id,
             columns: vec![
@@ -1375,6 +1381,7 @@ async fn build_regex_mask_multi_rule_transform(
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            incremental: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: table_id,
             columns: vec![
@@ -1532,6 +1539,7 @@ async fn build_multi_override_transform(
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            incremental: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: table_id,
             columns: vec![
@@ -1738,6 +1746,7 @@ async fn build_multi_rule_semi_transform(
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            incremental: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: meta.id.clone(),
             columns: vec![
@@ -1908,6 +1917,7 @@ async fn build_sparse_semi_transform(
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            incremental: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: meta.id.clone(),
             columns: vec![
@@ -2097,6 +2107,7 @@ async fn build_unkeyed_categorical_transform(
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            incremental: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: meta.id.clone(),
             columns: vec![
@@ -2144,6 +2155,7 @@ async fn build_unkeyed_custom_categorical_transform(
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            incremental: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: meta.id.clone(),
             columns: vec![
@@ -2225,6 +2237,7 @@ async fn build_json_custom_categorical_leaf_transform(
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            incremental: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: table_id,
             columns: vec![
@@ -2380,6 +2393,7 @@ async fn build_constant_transform(
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            incremental: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: meta.id.clone(),
             columns: vec![
@@ -2642,6 +2656,7 @@ async fn build_wide_small_batch_keyed_hmac_transform(
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            incremental: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: meta.id.clone(),
             columns,
@@ -2731,6 +2746,7 @@ async fn build_wide_small_batch_unkeyed_scramble_transform(
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            incremental: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: meta.id.clone(),
             columns,
@@ -2782,6 +2798,7 @@ async fn build_linked_member_transform(
         state: PolicyState::Approved,
         environment: EnvironmentTag::LowerEnv,
         tables: vec![TablePolicy {
+            incremental: None,
             mode: unbak_policy::TableMode::DeIdentify,
             table: table_id.clone(),
             columns: vec![
@@ -2963,6 +2980,7 @@ fn main() {
                 state: PolicyState::Approved,
                 environment: EnvironmentTag::LowerEnv,
                 tables: vec![TablePolicy {
+                    incremental: None,
                     mode: unbak_policy::TableMode::DeIdentify,
                     table: meta_i64.id.clone(),
                     columns: meta_i64

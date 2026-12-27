@@ -408,6 +408,8 @@ const EVENT_SCREEN: Record<RealtimeEventKind, string> = {
   discovery_job_updated: 'connections',
   probe_job_updated: 'connections',
   schema_drift_detected: 'catalog',
+  schema_drift_breaking: 'catalog',
+  schema_drift_non_breaking: 'catalog',
   catalog_doc_updated: 'catalog',
   classification_reviewed: 'classifications',
   classification_rule_pack_created: 'classifications',

@@ -182,7 +182,7 @@ impl Sink for RecordingSink {
             .or_default()
             .extend(collected);
         Ok(PartitionWrite {
-            partition_id: partition.id.clone(),
+            partition_id: partition.id,
             rows_written: rows,
             bytes_written: rows * 16,
             artifact_ids: vec![],

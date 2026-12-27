@@ -61,12 +61,7 @@ impl WatermarkValue {
             }
             LogicalType::TimestampMicrosecond => {
                 let ts = parse_timestamp(trimmed)?;
-                let micros = i64::try_from(ts.as_microsecond()).map_err(|_| {
-                    WorkerError::InvalidConfig(
-                        "stored microsecond timestamp watermark out of i64 range".to_owned(),
-                    )
-                })?;
-                Ok(Self::TimestampMicros(micros))
+                Ok(Self::TimestampMicros(ts.as_microsecond()))
             }
             LogicalType::TimestampNanosecond => {
                 let ts = parse_timestamp(trimmed)?;

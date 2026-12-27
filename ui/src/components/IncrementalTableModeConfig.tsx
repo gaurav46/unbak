@@ -1,5 +1,5 @@
 import { useMemo, useState } from 'react';
-import { AlertTriangle } from 'lucide-react';
+import { TriangleExclamationPoint } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { usePipelines, usePipelineWatermarks, useResetPipelineTableWatermark } from '../api/hooks';
 import type {
@@ -214,7 +214,10 @@ export function IncrementalTableModeConfig({
           </p>
           {orderableColumns.length === 0 && (
             <p className="inline-flex items-start gap-1 text-[11px] text-rose-700">
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+              <TriangleExclamationPoint
+                className="h-3.5 w-3.5 shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
               <span>
                 No orderable integer, date, or timestamp columns were found in the catalog.
               </span>
@@ -222,7 +225,10 @@ export function IncrementalTableModeConfig({
           )}
           {selectedColumn?.nullable && (
             <p className="inline-flex items-start gap-1 text-[11px] text-amber-800">
-              <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+              <TriangleExclamationPoint
+                className="h-3.5 w-3.5 shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
               <span>
                 Selected watermark column is nullable; rows with NULL watermarks will be skipped on
                 delta runs.
@@ -271,7 +277,10 @@ export function IncrementalTableModeConfig({
               <p className="font-mono text-[11px] text-slate-600">Key: {primaryKey.join(', ')}</p>
             ) : (
               <p className="inline-flex items-start gap-1 text-[11px] text-rose-700">
-                <AlertTriangle className="h-3.5 w-3.5 shrink-0 mt-0.5" aria-hidden="true" />
+                <TriangleExclamationPoint
+                  className="h-3.5 w-3.5 shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
                 <span>
                   Table has no primary key. Switch to Append only or declare a primary key.
                 </span>

@@ -6,6 +6,8 @@ import {
   isScreenId,
   parsePublicAuthRoute,
   parseRoute,
+  patchRouteParams,
+  resolveHistoryMode,
   resolveInitialRoute,
   routeFromRealtimeEvent,
   routesEqual,
@@ -479,6 +481,24 @@ describe('router', () => {
       params: { connectionId: 'conn-1', snapshotId: 'snap-2', view: 'changes' },
     });
 
+    for (const driftKind of ['schema_drift_breaking', 'schema_drift_non_breaking'] as const) {
+      expect(
+        routeFromRealtimeEvent(
+          makeEvent({
+            kind: driftKind,
+            screen: 'catalog',
+            resource_kind: 'snapshot',
+            resource_id: 'snap-3',
+            parent_id: 'conn-2',
+            route_context: { connection_id: 'conn-2', snapshot_id: 'snap-3' },
+          }),
+        ),
+      ).toEqual({
+        screen: 'catalog',
+        params: { connectionId: 'conn-2', snapshotId: 'snap-3', view: 'changes' },
+      });
+    }
+
     expect(
       routeFromRealtimeEvent(
         makeEvent({
@@ -620,5 +640,96 @@ describe('router', () => {
     expect(parsePublicAuthRoute('/invite/a/b')).toBeNull();
     expect(parsePublicAuthRoute('/reset-password/')).toBeNull();
     expect(parsePublicAuthRoute('/reset-password/a/b')).toBeNull();
+  });
+
+  it('patches route params while preserving sibling keys, deleting null/undefined, and enforcing allowed screen params', () => {
+    const pipelinesRoute = {
+      screen: 'pipelines' as const,
+      params: { policyId: 'pol-1', pipelineId: 'pipe-1' },
+    };
+
+    expect(patchRouteParams(pipelinesRoute, { runId: 'run-2' })).toEqual({
+      screen: 'pipelines',
+      params: { runId: 'run-2', pipelineId: 'pipe-1', policyId: 'pol-1' },
+    });
+    expect(patchRouteParams(pipelinesRoute, { policyId: null })).toEqual({
+      screen: 'pipelines',
+      params: { pipelineId: 'pipe-1' },
+    });
+    expect(patchRouteParams(pipelinesRoute, { pipelineId: undefined })).toEqual({
+      screen: 'pipelines',
+      params: { policyId: 'pol-1' },
+    });
+
+    // Clearing table/column on classifications preserves tab, connectionId, and snapshotId.
+    const classificationRoute = {
+      screen: 'classifications' as const,
+      params: {
+        tab: 'rules' as const,
+        connectionId: 'conn-1',
+        snapshotId: 'snap-2',
+        table: 'dbo.Patients',
+        column: 'ssn',
+      },
+    };
+    const clearedClassification = patchRouteParams(classificationRoute, {
+      table: null,
+      column: null,
+    });
+    expect(clearedClassification).toEqual({
+      screen: 'classifications',
+      params: { tab: 'rules', connectionId: 'conn-1', snapshotId: 'snap-2' },
+    });
+    expect(serializeRoute(clearedClassification)).toBe(
+      '/classifications?tab=rules&connectionId=conn-1&snapshotId=snap-2',
+    );
+
+    // Enforces ALLOWED_PARAMS_BY_SCREEN and rejects cross-screen, invalid enum, empty, and unsafe values.
+    const patchedKeys = patchRouteParams(
+      { screen: 'keys', params: { secretId: 'sec-1', policyId: 'disallowed' } },
+      {
+        purpose: 'tokenization',
+        unused: 'true',
+        sinkId: 'sink-disallowed',
+        tab: 'roles',
+      },
+    );
+    expect(patchedKeys).toEqual({
+      screen: 'keys',
+      params: { secretId: 'sec-1', purpose: 'tokenization', unused: 'true' },
+    });
+    expect(
+      patchRouteParams(
+        { screen: 'connections', params: { connectionId: 'conn-1' } },
+        { connectionId: '   ', sinkId: 'bad\nid' },
+      ),
+    ).toEqual({
+      screen: 'connections',
+      params: {},
+    });
+  });
+
+  it('resolves explicit history policy for cross-screen, detail, tab, filter, and clear transitions', () => {
+    const connectionsRoute = { screen: 'connections' as const, params: {} };
+    const keysSecretsRoute = { screen: 'keys' as const, params: {} };
+    const keysPqcRoute = { screen: 'keys' as const, params: { tab: 'pqc' as const } };
+    const pipelinesRoute = { screen: 'pipelines' as const, params: { policyId: 'pol-1' } };
+    const pipelinesRunRoute = {
+      screen: 'pipelines' as const,
+      params: { policyId: 'pol-1', runId: 'run-1' },
+    };
+
+    // Cross-screen navigation always defaults to push unless explicitly overridden.
+    expect(resolveHistoryMode(connectionsRoute, keysPqcRoute, 'tab')).toBe('push');
+    expect(resolveHistoryMode(connectionsRoute, keysPqcRoute, 'screen')).toBe('push');
+    expect(resolveHistoryMode(connectionsRoute, keysPqcRoute, 'screen', 'replace')).toBe('replace');
+
+    // In-screen transitions follow explicit policy: detail pushes; tab, filter, clear replace.
+    expect(resolveHistoryMode(pipelinesRoute, pipelinesRunRoute, 'detail')).toBe('push');
+    expect(resolveHistoryMode(keysSecretsRoute, keysPqcRoute, 'tab')).toBe('replace');
+    expect(resolveHistoryMode(keysPqcRoute, keysSecretsRoute, 'tab')).toBe('replace');
+    expect(resolveHistoryMode(pipelinesRoute, pipelinesRunRoute, 'filter')).toBe('replace');
+    expect(resolveHistoryMode(pipelinesRunRoute, pipelinesRoute, 'clear')).toBe('replace');
+    expect(resolveHistoryMode(pipelinesRoute, pipelinesRunRoute, 'filter', 'push')).toBe('push');
   });
 });

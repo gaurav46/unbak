@@ -1204,11 +1204,18 @@ impl NotificationRoutingSnapshot {
             std::array::from_fn(|_| Vec::new());
 
         for channel in enabled {
-            for &kind in &channel.events {
-                let bucket = &mut channels_by_kind[kind.index()];
+            let mut insert_kind = |k: RealtimeEventKind| {
+                let bucket = &mut channels_by_kind[k.index()];
                 if bucket.last().is_none_or(|prev| prev.id != channel.id) {
-                    subscription_mask.insert(kind);
+                    subscription_mask.insert(k);
                     bucket.push(channel.clone());
+                }
+            };
+            for &kind in &channel.events {
+                insert_kind(kind);
+                if kind == RealtimeEventKind::SchemaDriftDetected {
+                    insert_kind(RealtimeEventKind::SchemaDriftBreaking);
+                    insert_kind(RealtimeEventKind::SchemaDriftNonBreaking);
                 }
             }
         }

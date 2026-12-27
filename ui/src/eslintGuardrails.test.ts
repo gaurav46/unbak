@@ -8,9 +8,9 @@ const UI_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 describe('ESLint button primitive guardrails', () => {
   const eslint = new ESLint({ cwd: UI_ROOT });
 
-  async function lintSnippet(code: string) {
+  async function lintSnippet(code: string, relativePath = 'src/components/FormControls.tsx') {
     const results = await eslint.lintText(code, {
-      filePath: resolve(UI_ROOT, 'src/components/FormControls.tsx'),
+      filePath: resolve(UI_ROOT, relativePath),
     });
     return results.flatMap((result) =>
       result.messages.filter((msg) => msg.ruleId === 'no-restricted-syntax'),
@@ -52,6 +52,214 @@ describe('ESLint button primitive guardrails', () => {
           </div>
         );
       }
+    `);
+
+    expect(violations).toEqual([]);
+  });
+
+  it('rejects passing the same pending identifier to both disabled and pending on ActionButton', async () => {
+    const violations = await lintSnippet(`
+      import { ActionButton } from './FormControls';
+
+      export function RedundantPendingButtons({
+        saving,
+        submitting,
+        isRetryPending,
+        canExecute,
+        submitIntent,
+      }: {
+        saving: boolean;
+        submitting: boolean;
+        isRetryPending: boolean;
+        canExecute: boolean;
+        submitIntent: 'save' | 'rescan';
+      }) {
+        return (
+          <div>
+            <ActionButton disabled={submitting} pending={submitting}>Submit</ActionButton>
+            <ActionButton disabled={saving} pending={saving && submitIntent === 'save'}>Save</ActionButton>
+            <ActionButton disabled={!canExecute || isRetryPending} pending={isRetryPending && canExecute}>Retry</ActionButton>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toHaveLength(3);
+    for (const v of violations) {
+      expect(v.message).toContain('preserving keyboard focus');
+    }
+  });
+
+  it('allows non-pending preconditions and sibling-exclusion guards on ActionButton', async () => {
+    const violations = await lintSnippet(`
+      import { ActionButton } from './FormControls';
+
+      export function ValidPendingButtons({
+        saving,
+        isBlocked,
+        isRetryPending,
+        isRetryingThisPartition,
+        canExecute,
+        submitIntent,
+      }: {
+        saving: boolean;
+        isBlocked: boolean;
+        isRetryPending: boolean;
+        isRetryingThisPartition: boolean;
+        canExecute: boolean;
+        submitIntent: 'save' | 'rescan';
+      }) {
+        return (
+          <div>
+            <ActionButton disabled={isBlocked} pending={saving}>Submit</ActionButton>
+            <ActionButton disabled={saving && submitIntent !== 'save'} pending={saving && submitIntent === 'save'}>Save</ActionButton>
+            <ActionButton disabled={!canExecute || (isRetryPending && !isRetryingThisPartition)} pending={isRetryPending && isRetryingThisPartition}>Retry</ActionButton>
+          </div>
+        );
+      }
+    `);
+
+    expect(violations).toEqual([]);
+  });
+
+  it('rejects unmapped bg-black and bg-black/* classes while allowing bg-slate-900/* and bg-scrim/*', async () => {
+    const violations = await lintSnippet(
+      `
+      export function BadBlackHover() {
+        return (
+          <div className="bg-black/40">
+            <button type="button" aria-label="Dismiss" className="rounded-md p-1 hover:bg-black/5">
+              X
+            </button>
+            <div className={\`fixed inset-0 \${'z-50'} bg-black/50\`} />
+          </div>
+        );
+      }
+    `,
+      'src/components/RealtimeNotifications.tsx',
+    );
+
+    expect(violations).toHaveLength(3);
+    expect(violations.every((v) => v.message.includes('bg-slate-900/*'))).toBe(true);
+    expect(violations.every((v) => v.message.includes('bg-scrim/*'))).toBe(true);
+
+    const allowedViolations = await lintSnippet(
+      `
+      export function GoodDarkSafeBackgrounds() {
+        return (
+          <div className="fixed inset-0 bg-scrim/50 dark:bg-scrim/70">
+            <button type="button" aria-label="Dismiss" className="rounded-full p-1 hover:bg-slate-900/10">
+              X
+            </button>
+          </div>
+        );
+      }
+    `,
+      'src/components/RealtimeNotifications.tsx',
+    );
+
+    expect(allowedViolations).toEqual([]);
+  });
+
+  it('rejects raw primary <button> elements outside FormControls.tsx while allowing primitives, icon-only close buttons, and tabs/toggles', async () => {
+    const violations = await lintSnippet(
+      `
+      export function BadRawPrimaryButtons() {
+        return (
+          <div>
+            <button type="button" className="rounded-lg bg-primary px-4 py-2 text-on-primary">
+              Refresh now
+            </button>
+            <button type="button" className="rounded-full bg-indigo-600 px-3 py-1.5 text-white">
+              Save &amp; continue
+            </button>
+            <button type="button" className={\`inline-flex bg-primary \${'shrink-0'}\`}>
+              Retry
+            </button>
+          </div>
+        );
+      }
+    `,
+      'src/components/RealtimeNotifications.tsx',
+    );
+
+    expect(violations).toHaveLength(3);
+    expect(violations.every((v) => v.message.includes('ActionButton'))).toBe(true);
+
+    const allowedInConsumer = await lintSnippet(
+      `
+      import { ActionButton } from './FormControls';
+
+      export function AllowedButtons() {
+        return (
+          <div>
+            <ActionButton tone="primary" size="sm">Refresh now</ActionButton>
+            <button type="button" aria-label="Close" className="h-8 w-8 rounded-full hover:bg-slate-100">
+              X
+            </button>
+            <button type="button" role="tab" aria-selected={true} className="bg-primary text-on-primary">
+              Active tab
+            </button>
+            <button type="button" aria-pressed={true} className="bg-indigo-600 text-white">
+              All Tables
+            </button>
+          </div>
+        );
+      }
+    `,
+      'src/components/RealtimeNotifications.tsx',
+    );
+
+    expect(allowedInConsumer).toEqual([]);
+
+    const allowedInFormControls = await lintSnippet(
+      `
+      export function PrimitiveButton() {
+        return (
+          <button type="button" className="rounded-full bg-primary text-on-primary">
+            Canonical primitive
+          </button>
+        );
+      }
+    `,
+      'src/components/FormControls.tsx',
+    );
+
+    expect(allowedInFormControls).toEqual([]);
+  });
+});
+
+describe('ESLint legacy Lucide icon alias guardrails', () => {
+  const eslint = new ESLint({ cwd: UI_ROOT });
+
+  async function lintLucideImports(code: string) {
+    const results = await eslint.lintText(code, {
+      filePath: resolve(UI_ROOT, 'src/components/FormControls.tsx'),
+    });
+    return results.flatMap((result) =>
+      result.messages.filter((msg) => msg.ruleId === 'no-restricted-imports'),
+    );
+  }
+
+  it('rejects deprecated lucide-react icon aliases and names the canonical replacements', async () => {
+    const violations = await lintLucideImports(`
+      import { AlertTriangle, CheckCircle2, Loader2 } from 'lucide-react';
+
+      export const icons = [AlertTriangle, CheckCircle2, Loader2];
+    `);
+
+    const messages = violations.map((v) => v.message);
+    expect(violations).toHaveLength(3);
+    expect(messages.some((m) => m.includes('TriangleExclamationPoint'))).toBe(true);
+    expect(messages.some((m) => m.includes('CircleCheck'))).toBe(true);
+    expect(messages.some((m) => m.includes('LoaderCircle'))).toBe(true);
+  });
+
+  it('allows canonical lucide-react icon imports', async () => {
+    const violations = await lintLucideImports(`
+      import { CircleCheck, LoaderCircle, TriangleExclamationPoint } from 'lucide-react';
+
+      export const icons = [CircleCheck, LoaderCircle, TriangleExclamationPoint];
     `);
 
     expect(violations).toEqual([]);

@@ -113,6 +113,10 @@ pub enum RealtimeEventKind {
     ProbeJobUpdated,
     /// Schema drift was detected when comparing a newly discovered snapshot against its predecessor.
     SchemaDriftDetected,
+    /// Breaking schema drift (dropped tables/columns, type changes, or PK changes) was detected.
+    SchemaDriftBreaking,
+    /// Non-breaking schema drift (additive tables/columns or safe nullability changes) was detected.
+    SchemaDriftNonBreaking,
     /// Catalog documentation was created or updated.
     CatalogDocUpdated,
     /// A classification suggestion was accepted, rejected, or overridden.
@@ -218,7 +222,10 @@ impl RealtimeEventKind {
             | Self::SnapshotDiscovered
             | Self::DiscoveryJobUpdated
             | Self::ProbeJobUpdated => "connections",
-            Self::CatalogDocUpdated | Self::SchemaDriftDetected => "catalog",
+            Self::CatalogDocUpdated
+            | Self::SchemaDriftDetected
+            | Self::SchemaDriftBreaking
+            | Self::SchemaDriftNonBreaking => "catalog",
             Self::ClassificationReviewed
             | Self::ClassificationRulePackCreated
             | Self::ClassificationRulePackUpdated
@@ -277,7 +284,7 @@ impl RealtimeEventKind {
     }
 
     /// Total number of [`RealtimeEventKind`] variants.
-    pub const COUNT: usize = 55;
+    pub const COUNT: usize = 57;
 
     /// Stable compact index in `0..Self::COUNT` for fixed-size bitmask and snapshot indexing.
     #[must_use]
@@ -338,6 +345,8 @@ impl RealtimeEventKind {
             Self::NotificationChannelDeleted => 52,
             Self::NotificationDeliveryRecorded => 53,
             Self::WorkerFleetUpdated => 54,
+            Self::SchemaDriftBreaking => 55,
+            Self::SchemaDriftNonBreaking => 56,
         }
     }
 }
@@ -1111,6 +1120,8 @@ pub fn can_receive_event(user: &AuthUser, event: &RealtimeEvent) -> bool {
         | RealtimeEventKind::DiscoveryJobUpdated
         | RealtimeEventKind::ProbeJobUpdated
         | RealtimeEventKind::SchemaDriftDetected
+        | RealtimeEventKind::SchemaDriftBreaking
+        | RealtimeEventKind::SchemaDriftNonBreaking
         | RealtimeEventKind::CatalogDocUpdated
         | RealtimeEventKind::ClassificationReviewed
         | RealtimeEventKind::ClassificationRulePackCreated
@@ -2325,6 +2336,8 @@ mod tests {
             RealtimeEventKind::DiscoveryJobUpdated,
             RealtimeEventKind::ProbeJobUpdated,
             RealtimeEventKind::SchemaDriftDetected,
+            RealtimeEventKind::SchemaDriftBreaking,
+            RealtimeEventKind::SchemaDriftNonBreaking,
             RealtimeEventKind::CatalogDocUpdated,
             RealtimeEventKind::ClassificationReviewed,
             RealtimeEventKind::ClassificationRulePackCreated,

@@ -2,7 +2,12 @@ import type { Permission } from '../api/types';
 
 export type GuidedPermission = Extract<
   Permission,
-  'connections:manage' | 'policies:author' | 'pipelines:manage' | 'users:manage'
+  | 'connections:manage'
+  | 'classifications:review'
+  | 'policies:author'
+  | 'policies:approve'
+  | 'pipelines:manage'
+  | 'users:manage'
 >;
 
 interface RbacGuidance {
@@ -17,9 +22,17 @@ const GUIDANCE_BY_PERMISSION: Record<GuidedPermission, RbacGuidance> = {
     requiredRoles: 'Operator or Admin',
     defaultAction: 'manage sources, sinks, and discovery scans',
   },
+  'classifications:review': {
+    requiredRoles: 'Data Steward or Admin',
+    defaultAction: 'review classification suggestions',
+  },
   'policies:author': {
     requiredRoles: 'Data Steward or Admin',
     defaultAction: 'create or edit policies',
+  },
+  'policies:approve': {
+    requiredRoles: 'Approver or Admin',
+    defaultAction: 'approve policy versions',
   },
   'pipelines:manage': {
     requiredRoles: 'Operator or Admin',

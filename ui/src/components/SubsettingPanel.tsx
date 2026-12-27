@@ -1,7 +1,6 @@
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
-  AlertTriangle,
   ArrowDown,
   ArrowRight,
   ArrowUp,
@@ -14,7 +13,8 @@ import {
   Pencil,
   Plus,
   Search,
-  Trash2,
+  Trash,
+  TriangleExclamationPoint,
   X,
   ZoomIn,
   ZoomOut,
@@ -44,7 +44,14 @@ import {
 import { filterDagNodes, layoutSubsetGraph } from '../lib/subsetGraphLayout';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
-import { Checkbox, ClearableTextInput, FieldError, Select, TextInput } from './FormControls';
+import {
+  ActionButton,
+  Checkbox,
+  ClearableTextInput,
+  FieldError,
+  Select,
+  TextInput,
+} from './FormControls';
 import { LiveStatusRegion, LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -1053,7 +1060,10 @@ function CascadePreviewBody({
         <>
           <div className="rounded-md border border-rose-300 bg-rose-50 px-3 py-2 text-xs text-rose-900 space-y-2">
             <div role="alert" className="flex items-start gap-2">
-              <AlertTriangle className="h-4 w-4 shrink-0 text-rose-700 mt-0.5" aria-hidden="true" />
+              <TriangleExclamationPoint
+                className="h-4 w-4 shrink-0 text-rose-700 mt-0.5"
+                aria-hidden="true"
+              />
               <span>{preview.error}</span>
             </div>
             {editable && preview.orphanedVirtualFks.length > 0 && (
@@ -1230,7 +1240,7 @@ function CascadePreviewBody({
             >
               {estimate.caveats.map((caveat) => (
                 <div key={caveat} className="flex items-start gap-2">
-                  <AlertTriangle
+                  <TriangleExclamationPoint
                     className="h-3.5 w-3.5 shrink-0 text-amber-700 mt-0.5"
                     aria-hidden="true"
                   />
@@ -2227,7 +2237,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                           onClick={() => handleRemoveTarget(idx)}
                           className="rounded-md p-1.5 text-slate-500 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-40"
                         >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                       </div>
                     </div>
@@ -2311,16 +2321,17 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                 )}
                 <span>Virtual foreign keys ({virtualForeignKeys.length})</span>
               </button>
-              <button
+              <ActionButton
                 ref={addVirtualFkBtnRef}
-                type="button"
+                tone="primary"
+                size="sm"
                 disabled={!editable || tables.length === 0}
+                icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
                 onClick={handleOpenAddVirtualFk}
-                className="inline-flex items-center gap-1 rounded-md bg-indigo-600 px-2.5 py-1.5 text-xs font-medium text-white shadow-xs hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
+                className="shadow-xs"
               >
-                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Add virtual FK</span>
-              </button>
+                Add virtual FK
+              </ActionButton>
             </div>
 
             {isVfkSectionOpen && virtualForeignKeys.length === 0 && !vfkDraft && (
@@ -2395,7 +2406,7 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                           onClick={() => handleRemoveVirtualFk(idx)}
                           className="rounded-md p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-40"
                         >
-                          <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                          <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                         </button>
                       </div>
                     </li>
@@ -2648,13 +2659,9 @@ export const SubsettingPanel = memo(function SubsettingPanel({
                     >
                       Cancel
                     </button>
-                    <button
-                      type="button"
-                      onClick={handleSaveVirtualFk}
-                      className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700"
-                    >
+                    <ActionButton tone="primary" size="sm" onClick={handleSaveVirtualFk}>
                       Save
-                    </button>
+                    </ActionButton>
                   </div>
                 </div>
               </div>

@@ -1401,8 +1401,12 @@ describe('transient token validation error handling and coordinated retry', () =
 
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
     expect(window.location.pathname).toBe('/');
-    expect(pushStateSpy).toHaveBeenCalledWith(null, '', '/');
-    expect(replaceStateSpy).not.toHaveBeenCalledWith(null, '', '/');
+    expect(pushStateSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ __unbakHistoryIdx: 1 }),
+      '',
+      '/',
+    );
+    expect(replaceStateSpy).not.toHaveBeenCalledWith(expect.anything(), '', '/');
 
     // Simulating browser Back restores the preserved invite route via popstate.
     act(() => {

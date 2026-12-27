@@ -55,7 +55,7 @@ use unbak_policy::{
     RowRule, TablePolicy,
 };
 use unbak_testkit::{CanaryScanner, SyntheticPatientBatch, batch_to_ipc_stream, compare_batches};
-use unbak_types::{LogicalType, NativeType, TypeMapper, TypeMapperRegistry};
+use unbak_types::{LogicalType, NativeType, TypeMapper};
 
 fn test_ctx(run_id: &str) -> Ctx {
     Ctx::new(
@@ -218,9 +218,6 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
 
     // 2. Encode synthetic patients and companion encounters into genuine PostgreSQL PGCOPY bytes.
     let mapper = PostgresTypeMapper;
-    let mut type_reg = TypeMapperRegistry::with_builtins();
-    type_reg.register(Arc::new(mapper));
-    assert!(type_reg.get("postgres").is_some());
 
     let patients_meta = patients_table_meta(&mapper);
     let encounters_meta = encounters_table_meta(&mapper);

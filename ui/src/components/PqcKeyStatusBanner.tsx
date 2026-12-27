@@ -1,5 +1,11 @@
 import { useEffect, useId, useRef, useState, type RefObject } from 'react';
-import { AlertTriangle, ChevronRight, KeyRound, Loader2, RefreshCw } from 'lucide-react';
+import {
+  ChevronRight,
+  KeyRound,
+  LoaderCircle,
+  RefreshCw,
+  TriangleExclamationPoint,
+} from 'lucide-react';
 import { ApiClientError, errorMessage } from '../api/client';
 import { usePqcKeys } from '../api/pqcKeys';
 import type { PqcKeySummary } from '../api/types';
@@ -222,7 +228,7 @@ export function PqcKeyStatusBanner({
           )}
           {isConnecting && (
             <>
-              <Loader2
+              <LoaderCircle
                 className="h-4 w-4 shrink-0 animate-spin text-slate-600"
                 aria-hidden="true"
               />
@@ -265,7 +271,10 @@ export function PqcKeyStatusBanner({
       {isError && (
         <div className="flex items-center justify-between gap-3">
           <div role="alert" className="flex items-start gap-2.5 min-w-0">
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+            <TriangleExclamationPoint
+              className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
+              aria-hidden="true"
+            />
             <div className="min-w-0">
               <div className="font-semibold leading-snug text-rose-900">Server unreachable</div>
               <div className="mt-0.5 text-[11px] leading-tight text-rose-700 wrap-break-word">

@@ -1352,7 +1352,13 @@ describe('TestResultBox', () => {
     const user = userEvent.setup();
     const onSave = vi.fn();
 
-    function Harness({ retrying = false }: { retrying?: boolean }) {
+    function Harness({
+      retrying = false,
+      savingOverride,
+    }: {
+      retrying?: boolean;
+      savingOverride?: boolean;
+    }) {
       const [saving, setSaving] = useState(false);
       return (
         <TestResultBox
@@ -1375,7 +1381,7 @@ describe('TestResultBox', () => {
             onSave();
             setSaving(true);
           }}
-          savingWithoutLiveVerification={saving}
+          savingWithoutLiveVerification={savingOverride ?? saving}
         />
       );
     }
@@ -1407,7 +1413,7 @@ describe('TestResultBox', () => {
     rerender(
       <QueryClientProvider client={queryClient}>
         <LiveAnnouncerProvider>
-          <Harness retrying={true} />
+          <Harness retrying={true} savingOverride={false} />
         </LiveAnnouncerProvider>
       </QueryClientProvider>,
     );

@@ -55,11 +55,23 @@ describe('queryRetry', () => {
     expect(shouldRetryQuery(MAX_QUERY_RETRIES, wrappedNetworkErr)).toBe(false);
   });
 
-  it('does not retry 4xx client errors or aborted requests', () => {
+  it('does not retry 4xx client errors, parse errors, INVALID_RESPONSE, or aborted requests', () => {
     for (const status of [400, 401, 403, 404, 409, 422]) {
       const err = new ApiClientError(status, 'client_error', `status ${status}`);
       expect(shouldRetryQuery(0, err)).toBe(false);
     }
+    const syntaxErr = new SyntaxError('Unexpected token < in JSON at position 0');
+    expect(isTransientQueryError(syntaxErr)).toBe(false);
+    expect(shouldRetryQuery(0, syntaxErr)).toBe(false);
+
+    const invalidResponseErr = new ApiClientError(
+      200,
+      'INVALID_RESPONSE',
+      'Received an unexpected response from unbak-server.',
+    );
+    expect(isTransientQueryError(invalidResponseErr)).toBe(false);
+    expect(shouldRetryQuery(0, invalidResponseErr)).toBe(false);
+
     const abortErr = new DOMException('The operation was aborted.', 'AbortError');
     expect(shouldRetryQuery(0, abortErr)).toBe(false);
   });
