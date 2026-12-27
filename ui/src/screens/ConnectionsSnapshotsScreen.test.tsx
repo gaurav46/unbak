@@ -7622,7 +7622,9 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     // Clicking a pipeline usage badge navigates to the Pipelines screen.
     await user.click(sinkUsageBtn);
-    expect(await screen.findByRole('heading', { name: /^pipelines/i })).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: /^pipelines/i, level: 1 }),
+    ).toBeInTheDocument();
   });
 
   it('omits usage badges and shows a fallback note in DeleteResourceDialog when pipelines or policies queries fail', async () => {
