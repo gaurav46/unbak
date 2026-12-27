@@ -1,3 +1,4 @@
+import { useState } from 'react';
 import { render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
@@ -576,6 +577,66 @@ describe('LeafTransformParamsEditor', () => {
       // Removing chip clears partition_by.
       await user.click(screen.getByLabelText('Remove partition column department'));
       expect(onChange).toHaveBeenLastCalledWith({ max_partitions: 20 });
+    });
+
+    it('restores focus to the next chip, previous chip, or Add partition column select on removal', async () => {
+      const user = userEvent.setup();
+      const columns: readonly TableColumnOption[] = [
+        { name: 'diagnosis_code', dataType: 'utf8', action: 'categorical' },
+        { name: 'department', dataType: 'utf8', action: 'keep' },
+        { name: 'age_band', dataType: 'utf8', action: 'categorical' },
+        { name: 'hidden_region', dataType: 'utf8' },
+      ];
+
+      function PartitionChipsHarness() {
+        const [params, setParams] = useState<TransformParams | null>({
+          partition_by: ['department', 'age_band', 'hidden_region'],
+        });
+        return (
+          <div role="dialog" aria-label="Transform drawer">
+            <button type="button">Close drawer</button>
+            <LeafTransformParamsEditor
+              action="categorical"
+              params={params}
+              editable
+              maxKeepLast={4}
+              draftSourceKey="cat-focus-test"
+              tableColumns={columns}
+              currentColumnName="diagnosis_code"
+              onChange={setParams}
+            />
+          </div>
+        );
+      }
+
+      render(<PartitionChipsHarness />);
+
+      // Removing the first chip moves focus to the next remaining chip (age_band).
+      const removeDepartmentBtn = screen.getByRole('button', {
+        name: 'Remove partition column department',
+      });
+      removeDepartmentBtn.focus();
+      await user.keyboard('{Enter}');
+      expect(document.activeElement).toBe(
+        screen.getByRole('button', { name: 'Remove partition column age_band' }),
+      );
+
+      // Removing the last chip (hidden_region) moves focus to the previous chip (age_band).
+      const removeHiddenRegionBtn = screen.getByRole('button', {
+        name: 'Remove partition column hidden_region',
+      });
+      removeHiddenRegionBtn.focus();
+      await user.keyboard('{Enter}');
+      expect(document.activeElement).toBe(
+        screen.getByRole('button', { name: 'Remove partition column age_band' }),
+      );
+
+      // Removing the final remaining chip moves focus to the Add partition column select, not Close drawer or body.
+      await user.keyboard('{Enter}');
+      const addSelect = screen.getByLabelText('Add partition column');
+      expect(document.activeElement).toBe(addSelect);
+      expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Close drawer' }));
+      expect(document.activeElement).not.toBe(document.body);
     });
   });
 });

@@ -10,14 +10,21 @@ import {
   DEFAULT_PROBE_POLL_INTERVAL_MS,
   setProbePollIntervalMs,
 } from '../api/hooks';
-import type { ClassificationListResponse, Connection, RealtimeEventKind } from '../api/types';
+import type {
+  ClassificationListResponse,
+  Connection,
+  DiscoveryJob,
+  RealtimeEventKind,
+} from '../api/types';
 import {
   allowedConnectorSecretPurposes,
   creatableConnectorSecretPurposes,
 } from '../components/ConnectorFormFields';
+import * as FormControlsModule from '../components/FormControls';
 import { RealtimeConnectionContext, RealtimeProvider } from '../context/RealtimeContext';
 import { SessionProvider } from '../context/SessionContext';
 import { emitSimulatedRemotePacket } from '../lib/realtime/mockRealtimeBus';
+import * as useLiveClockModule from '../lib/useLiveClock';
 import { SECRET_CLICKHOUSE_INGEST, SECRET_PG_CLAIMS } from '../mocks/data';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
@@ -7615,7 +7622,9 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     // Clicking a pipeline usage badge navigates to the Pipelines screen.
     await user.click(sinkUsageBtn);
-    expect(await screen.findByRole('heading', { name: /^pipelines/i })).toBeInTheDocument();
+    expect(
+      await screen.findByRole('heading', { name: /^pipelines/i, level: 1 }),
+    ).toBeInTheDocument();
   });
 
   it('omits usage badges and shows a fallback note in DeleteResourceDialog when pipelines or policies queries fail', async () => {
@@ -7698,5 +7707,237 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(impactSummary).toHaveTextContent('Pipelines (5):');
     expect(impactSummary).toHaveTextContent('pipe-alpha, pipe-beta, pipe-gamma, +2 more');
     expect(impactSummary).not.toHaveTextContent('pipe-delta');
+  });
+
+  it('isolates useLiveClock ticks inside ConnectionScanActionButton and ConnectionDiscoveryStatusStrip with 0 snapshot-row re-renders', async () => {
+    const startMs = Date.parse('2026-12-26T12:15:00.000Z');
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
+    vi.setSystemTime(startMs);
+
+    try {
+      const connId = '00000000-0000-4000-8002-000000000977';
+      const jobId = '00000000-0000-4000-8019-000000000977';
+      const snapshots = [
+        {
+          id: '00000000-0000-4000-8004-000000000901',
+          connection_id: connId,
+          snapshot_key: 'clinical_2026_12_26_full.bak',
+          database_name: 'ClinicalDB',
+          backup_lsn: '42000000010000001',
+          content_hash: 'abcdef1234567890abcdef1234567890',
+          discovered_at: '2026-12-26T10:00:00.000Z',
+        },
+        {
+          id: '00000000-0000-4000-8004-000000000902',
+          connection_id: connId,
+          snapshot_key: 'clinical_2026_12_25_full.bak',
+          database_name: 'ClinicalDB',
+          backup_lsn: '41000000010000001',
+          content_hash: '1234567890abcdef1234567890abcdef',
+          discovered_at: '2026-12-25T10:00:00.000Z',
+        },
+        {
+          id: '00000000-0000-4000-8004-000000000903',
+          connection_id: connId,
+          snapshot_key: 'clinical_2026_12_24_full.bak',
+          database_name: 'ClinicalDB',
+          backup_lsn: '40000000010000001',
+          content_hash: 'fedcba0987654321fedcba0987654321',
+          discovered_at: '2026-12-24T10:00:00.000Z',
+        },
+      ];
+
+      let currentJob: DiscoveryJob = {
+        id: jobId,
+        connection_id: connId,
+        status: 'pending',
+        trigger_source: 'manual',
+        requested_by: '00000000-0000-4000-8001-000000000002',
+        lease_owner: null,
+        lease_expires_at: null,
+        snapshot_id: null,
+        tables_discovered: 0,
+        suggestions_registered: 0,
+        error_detail: null,
+        created_at: new Date(startMs).toISOString(),
+        started_at: null,
+        finished_at: null,
+      };
+
+      server.use(
+        http.get(`${API_BASE}/connections/overview`, () =>
+          HttpResponse.json([
+            {
+              connection: {
+                id: connId,
+                name: 'clock-isolation-source',
+                kind: 'mssql-bak',
+                config: { uri: 's3://synthetic-backups/mssql/clock-isolation/' },
+                secret_id: null,
+                created_by: '00000000-0000-4000-8001-000000000001',
+                created_at: '2026-12-20T00:00:00.000Z',
+              },
+              snapshots,
+              total_snapshot_count: snapshots.length,
+              has_more_snapshots: false,
+              discovery_jobs: [currentJob],
+            },
+          ]),
+        ),
+        http.get(`${API_BASE}/connections/${connId}/snapshots`, () => HttpResponse.json(snapshots)),
+        http.get(`${API_BASE}/connections/${connId}/discovery-jobs`, () =>
+          HttpResponse.json([currentJob]),
+        ),
+      );
+
+      const toLocaleStringSpy = vi.spyOn(Date.prototype, 'toLocaleString');
+      const outlinedButtonSpy = vi.spyOn(FormControlsModule, 'OutlinedButton');
+      const liveClockSpy = vi.spyOn(useLiveClockModule, 'useLiveClock');
+
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+      });
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <SessionProvider initialSession={issueMockSession('riley.operator')}>
+            <RealtimeProvider>
+              <ConnectionsSnapshotsScreen onInspectSnapshot={() => {}} />
+            </RealtimeProvider>
+          </SessionProvider>
+        </QueryClientProvider>,
+      );
+
+      await screen.findByText('clinical_2026_12_26_full.bak');
+      expect(
+        screen.getByText(/discovery scan queued — waiting for an active unbak-worker/i),
+      ).toBeInTheDocument();
+      expect(screen.getByText('just now')).toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: /scan for snapshots on clock-isolation-source/i }),
+      ).toHaveTextContent('Scanning…');
+
+      // Baseline: initial render formatted all 3 snapshot timestamps and rendered 3 Inspect Catalog buttons.
+      expect(toLocaleStringSpy.mock.calls.length).toBeGreaterThanOrEqual(snapshots.length);
+      expect(outlinedButtonSpy.mock.calls.length).toBeGreaterThanOrEqual(snapshots.length);
+
+      // Clear spies after initial hydration so we measure only clock-tick work.
+      toLocaleStringSpy.mockClear();
+      outlinedButtonSpy.mockClear();
+
+      // Advance 5 simulated 1,000 ms ticks while pending:
+      // status strip updates elapsed time every second with 0 snapshot-row re-renders.
+      for (let sec = 1; sec <= 5; sec += 1) {
+        act(() => {
+          vi.advanceTimersByTime(1_000);
+        });
+        expect(screen.getByText(`${sec}s ago`)).toBeInTheDocument();
+      }
+      expect(toLocaleStringSpy).toHaveBeenCalledTimes(0);
+      expect(outlinedButtonSpy).toHaveBeenCalledTimes(0);
+
+      // Advance to 14s (1s before WORKER_PENDING_TIMEOUT_MS): still not timed out.
+      act(() => {
+        vi.advanceTimersByTime(9_000);
+      });
+      expect(screen.getByText('14s ago')).toBeInTheDocument();
+      expect(
+        screen.queryByRole('button', {
+          name: /scan queued \(no worker\) on clock-isolation-source/i,
+        }),
+      ).not.toBeInTheDocument();
+      expect(toLocaleStringSpy).toHaveBeenCalledTimes(0);
+      expect(outlinedButtonSpy).toHaveBeenCalledTimes(0);
+
+      // Advance the 15th second: BOTH scan button and status strip switch to timed-out state in lockstep.
+      act(() => {
+        vi.advanceTimersByTime(1_000);
+      });
+      const queuedBtn = screen.getByRole('button', {
+        name: /scan queued \(no worker\) on clock-isolation-source/i,
+      });
+      expect(queuedBtn).toBeDisabled();
+      const timeoutMessage = screen.getByText(/has picked up this scan yet/i);
+      expect(timeoutMessage).toHaveTextContent(
+        /no active unbak-worker has picked up this scan yet/i,
+      );
+      expect(screen.getByText('Queued 15s ago')).toBeInTheDocument();
+      expect(toLocaleStringSpy).toHaveBeenCalledTimes(0);
+      expect(outlinedButtonSpy).toHaveBeenCalledTimes(0);
+
+      // Subsequent ticks after pendingTimedOut: ConnectionScanActionButton is unsubscribed,
+      // so only ConnectionDiscoveryStatusStrip ticks (1 useLiveClock call per tick) with 0 snapshot-row re-renders.
+      liveClockSpy.mockClear();
+      for (let sec = 16; sec <= 18; sec += 1) {
+        act(() => {
+          vi.advanceTimersByTime(1_000);
+        });
+        expect(screen.getByText(`Queued ${sec}s ago`)).toBeInTheDocument();
+      }
+      expect(toLocaleStringSpy).toHaveBeenCalledTimes(0);
+      expect(outlinedButtonSpy).toHaveBeenCalledTimes(0);
+      expect(liveClockSpy).toHaveBeenCalledTimes(3);
+      expect(liveClockSpy).toHaveBeenNthCalledWith(1, true);
+      expect(liveClockSpy).toHaveBeenNthCalledWith(2, true);
+      expect(liveClockSpy).toHaveBeenNthCalledWith(3, true);
+
+      // Transition job to leased: scan button unsubscribes from useLiveClock while status strip keeps ticking.
+      const leasedAtMs = Date.now();
+      currentJob = {
+        ...currentJob,
+        status: 'leased',
+        lease_owner: 'worker-01',
+        started_at: new Date(leasedAtMs).toISOString(),
+      };
+      await act(async () => {
+        await queryClient.invalidateQueries({
+          queryKey: ['connections', connId, 'discovery-jobs'],
+        });
+      });
+
+      await screen.findByText(/scanning source via/i);
+      expect(
+        screen.getByRole('button', { name: /scan for snapshots on clock-isolation-source/i }),
+      ).toHaveTextContent('Scanning…');
+
+      toLocaleStringSpy.mockClear();
+      outlinedButtonSpy.mockClear();
+      liveClockSpy.mockClear();
+
+      for (let sec = 1; sec <= 3; sec += 1) {
+        act(() => {
+          vi.advanceTimersByTime(1_000);
+        });
+        expect(screen.getByText(`${sec}s ago`)).toBeInTheDocument();
+      }
+      // Zero snapshot-row re-renders and only ConnectionDiscoveryStatusStrip ticks (1 call per tick).
+      expect(toLocaleStringSpy).toHaveBeenCalledTimes(0);
+      expect(outlinedButtonSpy).toHaveBeenCalledTimes(0);
+      expect(liveClockSpy).toHaveBeenCalledTimes(3);
+      expect(liveClockSpy).toHaveBeenNthCalledWith(1, true);
+      expect(liveClockSpy).toHaveBeenNthCalledWith(2, true);
+      expect(liveClockSpy).toHaveBeenNthCalledWith(3, true);
+
+      // Transition job to completed: both leaf components unsubscribe and no 1s interval remains.
+      currentJob = {
+        ...currentJob,
+        status: 'completed',
+        snapshot_id: snapshots[0]?.id ?? null,
+        tables_discovered: 12,
+        finished_at: new Date(Date.now()).toISOString(),
+      };
+      await act(async () => {
+        await queryClient.invalidateQueries({
+          queryKey: ['connections', connId, 'discovery-jobs'],
+        });
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByText(/scanning source via/i)).not.toBeInTheDocument();
+      });
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

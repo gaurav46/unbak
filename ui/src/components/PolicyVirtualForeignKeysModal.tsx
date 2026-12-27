@@ -1,8 +1,24 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useRef, useState } from 'react';
 import { ArrowRight, LinkHorizontal, Plus, Trash } from 'lucide-react';
 import type { CatalogTable, PolicyVirtualForeignKey } from '../api/types';
-import { Select, TextInput } from './FormControls';
+import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
+import { FieldError, focusFieldById, Select, TextInput } from './FormControls';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
+
+const FORM_ERROR_ID = 'vfk-form-error';
+
+type VirtualFkFieldId =
+  | 'vfk-edge-name'
+  | 'vfk-child-table'
+  | 'vfk-child-column'
+  | 'vfk-parent-table'
+  | 'vfk-parent-column';
+
+interface VirtualFkFormError {
+  fieldId: VirtualFkFieldId;
+  message: string;
+}
 
 export interface PolicyVirtualForeignKeysModalProps {
   open: boolean;
@@ -28,7 +44,28 @@ export function PolicyVirtualForeignKeysModal({
   const [childColumn, setChildColumn] = useState('');
   const [parentTableRef, setParentTableRef] = useState('');
   const [parentColumn, setParentColumn] = useState('');
-  const [formError, setFormError] = useState<string | null>(null);
+  const [formError, setFormError] = useState<VirtualFkFormError | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
+  const [prevOpen, setPrevOpen] = useState(open);
+
+  const edgeNameInputRef = useRef<HTMLInputElement | null>(null);
+  const doneButtonRef = useRef<HTMLButtonElement | null>(null);
+  const fallbackRefs = useMemo(() => [doneButtonRef], []);
+
+  if (open !== prevOpen) {
+    setPrevOpen(open);
+    if (!open) {
+      setFormError(null);
+      setStatusMessage(null);
+    }
+  }
+
+  const { armRemovalFocus, getItemRef } = useListRemovalFocus({
+    itemCount: policyVirtualFks.length,
+    fallbackRef: edgeNameInputRef,
+    fallbackRefs,
+    fallbackToMainContent: false,
+  });
 
   const tablesByRef = useMemo(() => {
     const map = new Map<string, CatalogTable>();
@@ -53,22 +90,38 @@ export function PolicyVirtualForeignKeysModal({
     return set;
   }, [policyVirtualFks, legacySubsettingVirtualFks]);
 
+  const failValidation = (fieldId: VirtualFkFieldId, message: string) => {
+    setFormError({ fieldId, message });
+    focusFieldById(fieldId);
+  };
+
   const handleAdd = () => {
     const trimmedName = name.trim();
     if (!trimmedName) {
-      setFormError('Enter a unique name for the virtual foreign key.');
+      failValidation('vfk-edge-name', 'Enter a unique name for the virtual foreign key.');
       return;
     }
     if (existingNames.has(trimmedName.toLowerCase())) {
-      setFormError(`A virtual foreign key named "${trimmedName}" already exists in this policy.`);
+      failValidation(
+        'vfk-edge-name',
+        `A virtual foreign key named "${trimmedName}" already exists in this policy.`,
+      );
       return;
     }
-    if (!childTable || !childColumn) {
-      setFormError('Select a child table and referencing column.');
+    if (!childTable) {
+      failValidation('vfk-child-table', 'Select a child table and referencing column.');
       return;
     }
-    if (!parentTable || !parentColumn) {
-      setFormError('Select a parent table and referenced column.');
+    if (!childColumn) {
+      failValidation('vfk-child-column', 'Select a child table and referencing column.');
+      return;
+    }
+    if (!parentTable) {
+      failValidation('vfk-parent-table', 'Select a parent table and referenced column.');
+      return;
+    }
+    if (!parentColumn) {
+      failValidation('vfk-parent-column', 'Select a parent table and referenced column.');
       return;
     }
     const nextEdge: PolicyVirtualForeignKey = {
@@ -80,16 +133,35 @@ export function PolicyVirtualForeignKeysModal({
       parent_table: parentTable.table_name,
       parent_columns: [parentColumn],
     };
-    onSavePolicyVirtualFks([...policyVirtualFks, nextEdge]);
+    const nextList = [...policyVirtualFks, nextEdge];
+    onSavePolicyVirtualFks(nextList);
     setName('');
     setChildColumn('');
     setParentColumn('');
     setFormError(null);
+    setStatusMessage(
+      `Added virtual foreign key "${trimmedName}". ${nextList.length} ${nextList.length === 1 ? 'edge' : 'edges'} configured.`,
+    );
   };
 
   const handleRemove = (index: number) => {
-    onSavePolicyVirtualFks(policyVirtualFks.filter((_, idx) => idx !== index));
+    const removed = policyVirtualFks[index];
+    const nextList = policyVirtualFks.filter((_, idx) => idx !== index);
+    armRemovalFocus(index);
+    onSavePolicyVirtualFks(nextList);
+    setFormError(null);
+    setStatusMessage(
+      removed
+        ? `Removed virtual foreign key "${removed.name}". ${nextList.length} ${nextList.length === 1 ? 'edge' : 'edges'} remaining.`
+        : `Removed virtual foreign key. ${nextList.length} ${nextList.length === 1 ? 'edge' : 'edges'} remaining.`,
+    );
   };
+
+  const edgeNameInvalid = formError?.fieldId === 'vfk-edge-name';
+  const childTableInvalid = formError?.fieldId === 'vfk-child-table';
+  const childColumnInvalid = Boolean(childTable) && formError?.fieldId === 'vfk-child-column';
+  const parentTableInvalid = formError?.fieldId === 'vfk-parent-table';
+  const parentColumnInvalid = Boolean(parentTable) && formError?.fieldId === 'vfk-parent-column';
 
   return (
     <ModalDialog
@@ -117,6 +189,7 @@ export function PolicyVirtualForeignKeysModal({
       footer={
         <div className="flex justify-end border-t border-slate-100 px-5 py-3">
           <button
+            ref={doneButtonRef}
             type="button"
             onClick={onClose}
             className="rounded-md border border-outline bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
@@ -126,6 +199,14 @@ export function PolicyVirtualForeignKeysModal({
         </div>
       }
     >
+      <LiveStatusRegion
+        message={statusMessage}
+        tone="success"
+        variant="compact"
+        fallbackToMainContent={false}
+        testId="policy-virtual-fks-status"
+        className="mb-3"
+      />
       <div className="space-y-4">
         <div className="space-y-2">
           <div className="flex items-center justify-between">
@@ -164,6 +245,7 @@ export function PolicyVirtualForeignKeysModal({
                   </div>
                   {editable && (
                     <button
+                      ref={getItemRef(idx)}
                       type="button"
                       onClick={() => handleRemove(idx)}
                       aria-label={`Remove virtual foreign key ${vfk.name}`}
@@ -220,8 +302,11 @@ export function PolicyVirtualForeignKeysModal({
                   Edge name
                 </label>
                 <TextInput
+                  ref={edgeNameInputRef}
                   id="vfk-edge-name"
                   value={name}
+                  invalid={edgeNameInvalid}
+                  aria-describedby={edgeNameInvalid ? FORM_ERROR_ID : undefined}
                   onChange={(e) => {
                     setName(e.target.value);
                     setFormError(null);
@@ -240,6 +325,8 @@ export function PolicyVirtualForeignKeysModal({
                 <Select
                   id="vfk-child-table"
                   value={childTableRef}
+                  invalid={childTableInvalid}
+                  aria-describedby={childTableInvalid ? FORM_ERROR_ID : undefined}
                   onChange={(e) => {
                     setChildTableRef(e.target.value);
                     setChildColumn('');
@@ -266,6 +353,8 @@ export function PolicyVirtualForeignKeysModal({
                   id="vfk-child-column"
                   value={childColumn}
                   disabled={!childTable}
+                  invalid={childColumnInvalid}
+                  aria-describedby={childColumnInvalid ? FORM_ERROR_ID : undefined}
                   onChange={(e) => {
                     setChildColumn(e.target.value);
                     setFormError(null);
@@ -290,6 +379,8 @@ export function PolicyVirtualForeignKeysModal({
                 <Select
                   id="vfk-parent-table"
                   value={parentTableRef}
+                  invalid={parentTableInvalid}
+                  aria-describedby={parentTableInvalid ? FORM_ERROR_ID : undefined}
                   onChange={(e) => {
                     setParentTableRef(e.target.value);
                     setParentColumn('');
@@ -316,6 +407,8 @@ export function PolicyVirtualForeignKeysModal({
                   id="vfk-parent-column"
                   value={parentColumn}
                   disabled={!parentTable}
+                  invalid={parentColumnInvalid}
+                  aria-describedby={parentColumnInvalid ? FORM_ERROR_ID : undefined}
                   onChange={(e) => {
                     setParentColumn(e.target.value);
                     setFormError(null);
@@ -331,7 +424,7 @@ export function PolicyVirtualForeignKeysModal({
                 </Select>
               </div>
             </div>
-            {formError && <p className="text-xs font-medium text-rose-700">{formError}</p>}
+            <FieldError id={FORM_ERROR_ID} error={formError?.message} className="mt-0" />
             <div className="flex justify-end">
               <button
                 type="button"

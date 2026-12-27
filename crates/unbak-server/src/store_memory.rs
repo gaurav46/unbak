@@ -1720,10 +1720,25 @@ const AUDIT_QUEUE_CAPACITY: usize = 1024;
 const SCHEDULED_COMMIT_BATCH_SIZE: usize = 128;
 /// Maximum number of queued audit items drained and signed together per audit worker iteration.
 const AUDIT_WORKER_MAX_BATCH_SIZE: usize = 256;
+/// Maximum audit events emitted by a single pipeline create/update/import mutation:
+/// 1 primary event plus up to `2 * MAX_POST_JOB_SCRIPTS_PER_PIPELINE` script diff events
+/// (replacing all existing scripts emits both creates and deletes).
+const MAX_PIPELINE_MUTATION_AUDIT_EVENTS: usize = 1 + 2 * MAX_POST_JOB_SCRIPTS_PER_PIPELINE;
+/// Maximum audit queue slots pre-reserved in one batch by `commit_run`.
+/// Strictly below [`AUDIT_QUEUE_CAPACITY`] so `reserve_audit_slots` cannot deadlock on oversized payloads.
+const COMMIT_RUN_AUDIT_BATCH_LIMIT: usize = AUDIT_WORKER_MAX_BATCH_SIZE;
 const _: () =
     assert!(SCHEDULED_COMMIT_BATCH_SIZE > 0 && SCHEDULED_COMMIT_BATCH_SIZE < AUDIT_QUEUE_CAPACITY);
 const _: () =
     assert!(AUDIT_WORKER_MAX_BATCH_SIZE > 0 && AUDIT_WORKER_MAX_BATCH_SIZE <= AUDIT_QUEUE_CAPACITY);
+const _: () = assert!(
+    MAX_PIPELINE_MUTATION_AUDIT_EVENTS > 0
+        && MAX_PIPELINE_MUTATION_AUDIT_EVENTS <= AUDIT_WORKER_MAX_BATCH_SIZE
+        && MAX_PIPELINE_MUTATION_AUDIT_EVENTS < AUDIT_QUEUE_CAPACITY
+);
+const _: () = assert!(
+    COMMIT_RUN_AUDIT_BATCH_LIMIT > 0 && COMMIT_RUN_AUDIT_BATCH_LIMIT < AUDIT_QUEUE_CAPACITY
+);
 const MAX_CONCURRENT_AUDIT_VERIFICATIONS: usize = 2;
 const AUDIT_VERIFY_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -4895,6 +4910,48 @@ impl StoreInner {
         self.sync_policy_preset_index(policy_id);
     }
 
+    fn commit_draft_policy_version(
+        &mut self,
+        policy_id: Uuid,
+        author_id: Uuid,
+        definition: PolicyDefinition,
+        response_definition: PolicyDefinition,
+        definition_hash: String,
+        target_index: PolicyTargetIndex,
+    ) -> Result<PolicyVersion> {
+        let policy = self
+            .policies
+            .get_mut(&policy_id)
+            .ok_or(ServerError::NotFound {
+                resource: "policy",
+                id: policy_id.to_string(),
+            })?;
+        let next_ver = policy
+            .latest_version
+            .checked_add(1)
+            .ok_or_else(|| ServerError::Internal("policy version overflow".to_owned()))?;
+        policy.latest_version = next_ver;
+        policy.latest_version_state = Some(PolicyVersionState::Draft);
+
+        let pv = PolicyVersion {
+            id: Uuid::new_v4(),
+            policy_id,
+            version: next_ver,
+            state: PolicyVersionState::Draft,
+            author_id,
+            author_display_name: None,
+            author_username: None,
+            definition,
+            definition_hash,
+            created_at: Timestamp::now(),
+            submitted_at: None,
+            finalized_at: None,
+        };
+        let enriched_pv = self.enrich_policy_version_with_definition(&pv, response_definition);
+        self.insert_policy_version_with_target_index(pv, target_index);
+        Ok(enriched_pv)
+    }
+
     fn remove_policy_version(&mut self, key: (Uuid, u32)) -> Option<PolicyVersion> {
         let prev = self.policy_versions.remove(&key)?;
         self.policy_version_key_by_id.remove(&prev.id);
@@ -7872,6 +7929,13 @@ async fn await_audit_entry(rx: oneshot::Receiver<Result<AuditEntry>>) -> Result<
         .map_err(|_| ServerError::Internal("audit signing worker dropped reply".to_owned()))?
 }
 
+async fn await_audit_entries(receivers: Vec<oneshot::Receiver<Result<AuditEntry>>>) -> Result<()> {
+    for rx in receivers {
+        await_audit_entry(rx).await?;
+    }
+    Ok(())
+}
+
 async fn await_audit_batch(
     pending: Vec<(ScheduledTickOutcome, oneshot::Receiver<Result<AuditEntry>>)>,
     outcomes: &mut Vec<ScheduledTickOutcome>,
@@ -7898,6 +7962,7 @@ async fn sign_and_push_audit_batch(
     audit_log: &Arc<RwLock<AuditLogState>>,
     pqc: &Arc<RwLock<PqcKeyState>>,
     events: Vec<AuditEvent>,
+    #[cfg(any(test, feature = "test-support"))] audit_log_write_lock_count: &AtomicUsize,
 ) -> Result<Vec<AuditEntry>> {
     if events.is_empty() {
         return Ok(Vec::new());
@@ -7932,6 +7997,8 @@ async fn sign_and_push_audit_batch(
     .map_err(|e| ServerError::Internal(format!("audit signing task failed: {e}")))??;
 
     {
+        #[cfg(any(test, feature = "test-support"))]
+        audit_log_write_lock_count.fetch_add(1, Ordering::Relaxed);
         let mut log = audit_log
             .write()
             .map_err(|_| ServerError::Internal("audit log lock poisoned".to_owned()))?;
@@ -7948,6 +8015,7 @@ async fn run_audit_worker(
     mut rx: mpsc::Receiver<AuditQueueItem>,
     audit_log: Arc<RwLock<AuditLogState>>,
     pqc: Arc<RwLock<PqcKeyState>>,
+    #[cfg(any(test, feature = "test-support"))] audit_log_write_lock_count: Arc<AtomicUsize>,
 ) {
     let mut batch = Vec::with_capacity(AUDIT_WORKER_MAX_BATCH_SIZE);
     while rx.recv_many(&mut batch, AUDIT_WORKER_MAX_BATCH_SIZE).await > 0 {
@@ -7958,7 +8026,15 @@ async fn run_audit_worker(
             replies.push(item.reply);
         }
 
-        match sign_and_push_audit_batch(&audit_log, &pqc, events).await {
+        match sign_and_push_audit_batch(
+            &audit_log,
+            &pqc,
+            events,
+            #[cfg(any(test, feature = "test-support"))]
+            &audit_log_write_lock_count,
+        )
+        .await
+        {
             Ok(entries) => {
                 for (reply, entry) in replies.into_iter().zip(entries) {
                     // Ignore send errors: caller future may have been cancelled after state commit.
@@ -8210,6 +8286,8 @@ pub struct InMemoryStore {
     inner_read_lock_count: Arc<AtomicUsize>,
     #[cfg(any(test, feature = "test-support"))]
     inner_write_lock_count: Arc<AtomicUsize>,
+    #[cfg(any(test, feature = "test-support"))]
+    audit_log_write_lock_count: Arc<AtomicUsize>,
     allowed_backup_dir: Option<PathBuf>,
     notification_deliveries: Arc<StdMutex<VecDeque<NotificationDelivery>>>,
     notification_routing_tx: Arc<watch::Sender<Arc<NotificationRoutingSnapshot>>>,
@@ -8396,6 +8474,8 @@ impl InMemoryStore {
             inner_read_lock_count: Arc::new(AtomicUsize::new(0)),
             #[cfg(any(test, feature = "test-support"))]
             inner_write_lock_count: Arc::new(AtomicUsize::new(0)),
+            #[cfg(any(test, feature = "test-support"))]
+            audit_log_write_lock_count: Arc::new(AtomicUsize::new(0)),
             allowed_backup_dir: None,
             notification_deliveries: Arc::new(StdMutex::new(VecDeque::new())),
             notification_routing_tx: Arc::new(notification_routing_tx),
@@ -8685,7 +8765,15 @@ impl InMemoryStore {
         {
             let audit_log = Arc::clone(&self.audit_log);
             let pqc = Arc::clone(&self.pqc);
-            handle.spawn(run_audit_worker(rx, audit_log, pqc));
+            #[cfg(any(test, feature = "test-support"))]
+            let audit_log_write_lock_count = Arc::clone(&self.audit_log_write_lock_count);
+            handle.spawn(run_audit_worker(
+                rx,
+                audit_log,
+                pqc,
+                #[cfg(any(test, feature = "test-support"))]
+                audit_log_write_lock_count,
+            ));
         }
     }
 
@@ -9357,6 +9445,16 @@ impl InMemoryStore {
         self.inner_write_lock_count.load(Ordering::Relaxed)
     }
 
+    /// Number of times this store's audit worker acquired the `audit_log` write lock to commit a
+    /// signed batch.
+    ///
+    /// Exposed for tests and benchmarks verifying batched ML-DSA-65 audit signing.
+    #[cfg(any(test, feature = "test-support"))]
+    #[must_use]
+    pub fn audit_log_write_lock_count(&self) -> usize {
+        self.audit_log_write_lock_count.load(Ordering::Relaxed)
+    }
+
     fn publish_notification_routing_snapshot(
         &self,
         channels: &BTreeMap<Uuid, NotificationChannel>,
@@ -9558,6 +9656,57 @@ impl InMemoryStore {
             Ok((result, Some(event)))
         })
         .await
+    }
+
+    /// Execute a state mutation that emits up to `max_events` contiguous audit events.
+    ///
+    /// Pre-reserves `max_events` FIFO audit queue slots before acquiring the `StoreInner` write
+    /// lock, enqueues every emitted event in order before releasing the write lock, immediately
+    /// drops any unused permits, and then awaits all queued audit replies together so the audit
+    /// worker signs the batch in parallel.
+    async fn audited_write_many<T, F>(&self, max_events: usize, mutate: F) -> Result<T>
+    where
+        F: FnOnce(&mut StoreInner) -> Result<(T, Vec<AuditEvent>)>,
+    {
+        if max_events == 0 {
+            let result = {
+                let mut guard = self.write()?;
+                let (result, events) = mutate(&mut guard)?;
+                if !events.is_empty() {
+                    return Err(ServerError::Internal(
+                        "audited_write_many emitted events with zero reserved slots".to_owned(),
+                    ));
+                }
+                result
+            };
+            return Ok(result);
+        }
+        if max_events >= AUDIT_QUEUE_CAPACITY {
+            return Err(ServerError::Internal(format!(
+                "audited_write_many reservation {max_events} must be strictly below AUDIT_QUEUE_CAPACITY ({AUDIT_QUEUE_CAPACITY})"
+            )));
+        }
+        let mut audit_permits = self.reserve_audit_slots(max_events).await?;
+        let (result, audit_rxs) = {
+            let mut guard = self.write()?;
+            let (result, events) = mutate(&mut guard)?;
+            if events.len() > max_events {
+                return Err(ServerError::Internal(format!(
+                    "audited_write_many emitted {} events exceeding {} reserved slots",
+                    events.len(),
+                    max_events
+                )));
+            }
+            let mut rxs = Vec::with_capacity(events.len());
+            for event in events {
+                let slot = audit_permits.take_slot()?;
+                rxs.push(slot.enqueue(event));
+            }
+            (result, rxs)
+        };
+        drop(audit_permits);
+        await_audit_entries(audit_rxs).await?;
+        Ok(result)
     }
 
     async fn transition_probe_job_terminal(
@@ -9972,6 +10121,11 @@ fn mask_discovery_table_samples(
 const MAX_PRESET_PROPAGATE_PRECOMPUTE_RETRIES: usize = 3;
 const MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES: usize = 3;
 
+enum OptimisticCommitOutcome<T> {
+    Committed(T),
+    Retry,
+}
+
 type LowerEnvClassificationSnapshot = BTreeMap<
     Uuid,
     BTreeMap<String, BTreeMap<String, BTreeMap<String, Option<ClassificationLabel>>>>,
@@ -10142,11 +10296,6 @@ struct PreparedPolicyUpdate {
 struct PrecomputedPresetPropagation {
     skipped_results: Vec<PropagatePolicyDraftResult>,
     prepared_updates: Vec<PreparedPolicyUpdate>,
-}
-
-enum PresetPropagateCommitOutcome {
-    Committed(PropagateTransformPresetResponse),
-    Retry,
 }
 
 fn capture_preset_propagation_snapshot(
@@ -11093,6 +11242,84 @@ impl InMemoryStore {
         }
     }
 
+    #[cfg_attr(test, expect(clippy::too_many_arguments))]
+    async fn run_offloaded_optimistic_mutation<
+        Meta,
+        Input,
+        Precomputed,
+        T,
+        SnapshotFn,
+        PrecomputeFn,
+        CommitFn,
+        Hook,
+        HookFut,
+    >(
+        &self,
+        max_retries: usize,
+        task_label: &str,
+        #[cfg(test)] blocking_gate: &StdMutex<Option<AuditVerifyBlockingGate>>,
+        after_precompute_hook: Hook,
+        mut snapshot: SnapshotFn,
+        precompute: PrecomputeFn,
+        mut commit: CommitFn,
+    ) -> Result<T>
+    where
+        Input: Send + 'static,
+        Precomputed: Send + 'static,
+        SnapshotFn: FnMut(&StoreInner) -> Result<(Meta, Input)>,
+        PrecomputeFn: Fn(Input) -> Result<Precomputed> + Send + Clone + 'static,
+        CommitFn: FnMut(
+            &mut StoreInner,
+            Meta,
+            Precomputed,
+            bool,
+        ) -> Result<(OptimisticCommitOutcome<T>, Option<AuditEvent>)>,
+        Hook: FnOnce() -> HookFut,
+        HookFut: std::future::Future<Output = ()>,
+    {
+        let mut after_precompute_hook = Some(after_precompute_hook);
+        let mut attempt = 0usize;
+
+        loop {
+            let (meta, input) = {
+                let guard = self.read()?;
+                snapshot(&guard)?
+            };
+
+            #[cfg(test)]
+            let precompute_gate = blocking_gate.lock().ok().and_then(|slot| slot.clone());
+
+            let precompute_fn = precompute.clone();
+            let precomputed = tokio::task::spawn_blocking(move || {
+                #[cfg(test)]
+                if let Some((entered, release)) = precompute_gate {
+                    entered.wait();
+                    release.wait();
+                }
+
+                precompute_fn(input)
+            })
+            .await
+            .map_err(|err| ServerError::Internal(format!("{task_label} task failed: {err}")))??;
+
+            if let Some(hook) = after_precompute_hook.take() {
+                hook().await;
+            }
+
+            let can_retry = attempt < max_retries;
+            let outcome = self
+                .audited_write_optional(|guard| commit(guard, meta, precomputed, can_retry))
+                .await?;
+
+            match outcome {
+                OptimisticCommitOutcome::Committed(value) => return Ok(value),
+                OptimisticCommitOutcome::Retry => {
+                    attempt += 1;
+                }
+            }
+        }
+    }
+
     async fn propagate_transform_preset_inner<F, Fut>(
         &self,
         actor: &AuthUser,
@@ -11120,122 +11347,83 @@ impl InMemoryStore {
 
         let include_overrides = req.include_overrides;
         let actor_id = actor.id();
-        let mut after_precompute_hook = Some(after_precompute_hook);
-        let mut attempt = 0usize;
 
-        loop {
-            // Phase 1: Under a brief read lock, resolve the preset, previous preset configs,
-            // target policy metadata, latest PolicyVersion definitions, and reviewed LowerEnv
-            // column classifications, capturing concurrency fingerprints for Phase 3 validation.
-            let snapshot = {
-                let guard = self.read()?;
-                capture_preset_propagation_snapshot(&guard, preset_id, &deduped_policy_ids)?
-            };
-
-            let preset_fingerprint = snapshot.preset_fingerprint.clone();
-            let target_fingerprints = snapshot.target_fingerprints.clone();
-            let lower_env_classifications = snapshot.lower_env_classifications.clone();
-            let preset_name = snapshot.preset.name.clone();
-
+        self.run_offloaded_optimistic_mutation(
+            MAX_PRESET_PROPAGATE_PRECOMPUTE_RETRIES,
+            "preset propagation precompute",
             #[cfg(test)]
-            let precompute_gate = self
-                .preset_propagate_blocking_gate
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
+            &self.preset_propagate_blocking_gate,
+            after_precompute_hook,
+            |guard| {
+                // Phase 1: Under a brief read lock, resolve the preset, previous preset configs,
+                // target policy metadata, latest PolicyVersion definitions, and reviewed LowerEnv
+                // column classifications, capturing concurrency fingerprints for Phase 3 validation.
+                let snapshot =
+                    capture_preset_propagation_snapshot(guard, preset_id, &deduped_policy_ids)?;
+                let meta = (
+                    snapshot.preset_fingerprint.clone(),
+                    snapshot.target_fingerprints.clone(),
+                    snapshot.lower_env_classifications.clone(),
+                    snapshot.preset.name.clone(),
+                );
+                Ok((meta, snapshot))
+            },
+            move |snapshot| precompute_preset_propagation(snapshot, actor_id, include_overrides),
+            |guard,
+             (preset_fingerprint, target_fingerprints, lower_env_classifications, preset_name),
+             ready,
+             can_retry| {
+                // Phase 3: Revalidate all captured fingerprints under a single write lock and
+                // commit all prebuilt PolicyVersions, PolicyTargetIndexes, and the single
+                // AuditEvent atomically. On concurrent mutation, release the write lock and retry
+                // Phases 1 & 2 off-lock up to `MAX_PRESET_PROPAGATE_PRECOMPUTE_RETRIES` times
+                // before falling back to locked recomputation so the request still finishes
+                // atomically.
+                let is_fresh = preset_propagation_snapshot_is_fresh(
+                    guard,
+                    &preset_fingerprint,
+                    &target_fingerprints,
+                    &lower_env_classifications,
+                );
 
-            // Phase 2: Release the read lock and run all CPU-heavy work (column/row-override
-            // rewriting, policy validation, SHA-256 JSON hashing, PolicyTargetIndex construction,
-            // and final PolicyVersion assembly) in `spawn_blocking`.
-            let precomputed = tokio::task::spawn_blocking(move || {
-                #[cfg(test)]
-                if let Some((entered, release)) = precompute_gate {
-                    entered.wait();
-                    release.wait();
-                }
-
-                precompute_preset_propagation(snapshot, actor_id, include_overrides)
-            })
-            .await
-            .map_err(|err| {
-                ServerError::Internal(format!("preset propagation precompute task failed: {err}"))
-            })??;
-
-            // Hook point used by unit tests to inject concurrent mutations during the unlocked
-            // window before Phase 3 revalidation.
-            if let Some(hook) = after_precompute_hook.take() {
-                hook().await;
-            }
-
-            // Phase 3: Revalidate all captured fingerprints under a single write lock and commit
-            // all prebuilt PolicyVersions, PolicyTargetIndexes, and the single AuditEvent
-            // atomically. On concurrent mutation, release the write lock and retry Phases 1 & 2
-            // off-lock up to `MAX_PRESET_PROPAGATE_PRECOMPUTE_RETRIES` times before falling back
-            // to locked recomputation so the request still finishes atomically.
-            let mut precomputed_slot = Some(precomputed);
-            let outcome = self
-                .audited_write_optional(|guard| {
-                    let is_fresh = preset_propagation_snapshot_is_fresh(
-                        guard,
-                        &preset_fingerprint,
-                        &target_fingerprints,
-                        &lower_env_classifications,
-                    );
-
-                    if !is_fresh {
-                        if attempt < MAX_PRESET_PROPAGATE_PRECOMPUTE_RETRIES {
-                            return Ok((PresetPropagateCommitOutcome::Retry, None));
-                        }
-                        let fresh_snapshot = capture_preset_propagation_snapshot(
-                            guard,
-                            preset_id,
-                            &deduped_policy_ids,
-                        )?;
-                        let fresh_preset_name = fresh_snapshot.preset.name.clone();
-                        let fresh_precomputed = precompute_preset_propagation(
-                            fresh_snapshot,
-                            actor_id,
-                            include_overrides,
-                        )?;
-                        let (response, audit_event) = commit_precomputed_preset_propagation(
-                            guard,
-                            actor,
-                            fresh_precomputed,
-                            preset_id,
-                            fresh_preset_name,
-                            include_overrides,
-                        );
-                        return Ok((
-                            PresetPropagateCommitOutcome::Committed(response),
-                            Some(audit_event),
-                        ));
+                if !is_fresh {
+                    if can_retry {
+                        return Ok((OptimisticCommitOutcome::Retry, None));
                     }
-
-                    let ready = precomputed_slot.take().ok_or_else(|| {
-                        ServerError::Internal("missing precomputed preset propagation".to_owned())
-                    })?;
+                    let fresh_snapshot =
+                        capture_preset_propagation_snapshot(guard, preset_id, &deduped_policy_ids)?;
+                    let fresh_preset_name = fresh_snapshot.preset.name.clone();
+                    let fresh_precomputed =
+                        precompute_preset_propagation(fresh_snapshot, actor_id, include_overrides)?;
                     let (response, audit_event) = commit_precomputed_preset_propagation(
                         guard,
                         actor,
-                        ready,
+                        fresh_precomputed,
                         preset_id,
-                        preset_name.clone(),
+                        fresh_preset_name,
                         include_overrides,
                     );
-                    Ok((
-                        PresetPropagateCommitOutcome::Committed(response),
+                    return Ok((
+                        OptimisticCommitOutcome::Committed(response),
                         Some(audit_event),
-                    ))
-                })
-                .await?;
-
-            match outcome {
-                PresetPropagateCommitOutcome::Committed(resp) => return Ok(resp),
-                PresetPropagateCommitOutcome::Retry => {
-                    attempt += 1;
+                    ));
                 }
-            }
-        }
+
+                let (response, audit_event) = commit_precomputed_preset_propagation(
+                    guard,
+                    actor,
+                    ready,
+                    preset_id,
+                    preset_name,
+                    include_overrides,
+                );
+                Ok((
+                    OptimisticCommitOutcome::Committed(response),
+                    Some(audit_event),
+                ))
+            },
+        )
+        .await
     }
 
     async fn create_policy_version_inner<F, Fut>(
@@ -11264,11 +11452,6 @@ impl InMemoryStore {
             target_index: PolicyTargetIndex,
         }
 
-        enum CreatePolicyVersionCommitOutcome {
-            Committed(Box<PolicyVersion>),
-            Retry,
-        }
-
         fn commit_create_policy_version(
             guard: &mut StoreInner,
             actor: &AuthUser,
@@ -11278,64 +11461,55 @@ impl InMemoryStore {
             definition_hash: String,
             target_index: PolicyTargetIndex,
         ) -> Result<(PolicyVersion, AuditEvent)> {
-            let policy = guard
-                .policies
-                .get_mut(&policy_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: policy_id.to_string(),
-                })?;
-            let next_ver = policy
-                .latest_version
-                .checked_add(1)
-                .ok_or_else(|| ServerError::Internal("policy version overflow".to_owned()))?;
-            policy.latest_version = next_ver;
-            policy.latest_version_state = Some(PolicyVersionState::Draft);
-
-            let pv = PolicyVersion {
-                id: Uuid::new_v4(),
+            let enriched_pv = guard.commit_draft_policy_version(
                 policy_id,
-                version: next_ver,
-                state: PolicyVersionState::Draft,
-                author_id: actor.id(),
-                author_display_name: None,
-                author_username: None,
+                actor.id(),
                 definition,
+                response_definition,
                 definition_hash,
-                created_at: Timestamp::now(),
-                submitted_at: None,
-                finalized_at: None,
-            };
-            let enriched_pv = guard.enrich_policy_version_with_definition(&pv, response_definition);
-            let pv_id = pv.id;
-            let pv_hash = pv.definition_hash.clone();
-            guard.insert_policy_version_with_target_index(pv, target_index);
+                target_index,
+            )?;
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "policy.version.draft".to_owned(),
                 resource_kind: "policy_version".to_owned(),
-                resource_id: pv_id.to_string(),
-                metadata: json!({"policy_id": policy_id, "version": next_ver, "definition_hash": pv_hash}),
+                resource_id: enriched_pv.id.to_string(),
+                metadata: json!({
+                    "policy_id": policy_id,
+                    "version": enriched_pv.version,
+                    "definition_hash": enriched_pv.definition_hash,
+                }),
                 ..Default::default()
             };
             Ok((enriched_pv, audit_event))
         }
 
-        let mut definition_slot = Some(req.definition);
-        let mut after_precompute_hook = Some(after_precompute_hook);
-        let mut attempt = 0usize;
+        let definition_slot = StdMutex::new(Some(req.definition));
 
-        loop {
-            let definition = definition_slot.take().ok_or_else(|| {
-                ServerError::Internal(
-                    "missing policy definition for create_policy_version".to_owned(),
-                )
-            })?;
+        self.run_offloaded_optimistic_mutation(
+            MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES,
+            "create_policy_version precompute",
+            #[cfg(test)]
+            &self.create_policy_version_blocking_gate,
+            after_precompute_hook,
+            |guard| {
+                let definition = definition_slot
+                    .lock()
+                    .map_err(|_| {
+                        ServerError::Internal(
+                            "create_policy_version definition slot poisoned".to_owned(),
+                        )
+                    })?
+                    .take()
+                    .ok_or_else(|| {
+                        ServerError::Internal(
+                            "missing policy definition for create_policy_version".to_owned(),
+                        )
+                    })?;
 
-            // Phase 1: Snapshot policy metadata and LowerEnv classifications under a short read lock.
-            let (fingerprint, lower_env_classifications) = {
-                let guard = self.read()?;
+                // Phase 1: Snapshot policy metadata and LowerEnv classifications under a short
+                // read lock.
                 let policy = guard
                     .policies
                     .get(&policy_id)
@@ -11356,160 +11530,125 @@ impl InMemoryStore {
                     latest_approved_version: policy.latest_approved_version,
                 };
                 let lower_env = capture_lower_env_classifications_for_definition(
-                    &guard,
+                    guard,
                     policy.connection_id,
                     policy.environment,
                     &definition,
                 );
-                (fp, lower_env)
-            };
-
-            let lower_env_for_blocking = lower_env_classifications.clone();
-            let connection_id = fingerprint.connection_id;
-            let environment = fingerprint.environment;
-
-            #[cfg(test)]
-            let precompute_gate = self
-                .create_policy_version_blocking_gate
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
-
-            // Phase 2: Run validation, SHA-256 JSON hashing, and PolicyTargetIndex construction off-lock.
-            let precomputed =
-                tokio::task::spawn_blocking(move || -> Result<PrecomputedCreatePolicyVersion> {
-                    #[cfg(test)]
-                    if let Some((entered, release)) = precompute_gate {
-                        entered.wait();
-                        release.wait();
-                    }
-
-                    validate_policy_definition_with_lookup(
-                        environment,
-                        &definition,
-                        |schema, table, column| {
-                            lookup_lower_env_classification(
-                                &lower_env_for_blocking,
-                                connection_id,
-                                schema,
-                                table,
-                                column,
-                            )
-                        },
-                    )?;
-                    let definition_hash = hash_policy_definition(&definition)?;
-                    let target_index = PolicyTargetIndex::from_definition(&definition);
-                    let response_definition = definition.clone();
-                    Ok(PrecomputedCreatePolicyVersion {
+                let lower_env_for_blocking = lower_env.clone();
+                let connection_id = fp.connection_id;
+                let environment = fp.environment;
+                Ok((
+                    (fp, lower_env),
+                    (
                         definition,
-                        response_definition,
-                        definition_hash,
-                        target_index,
-                    })
+                        connection_id,
+                        environment,
+                        lower_env_for_blocking,
+                    ),
+                ))
+            },
+            |(definition, connection_id, environment, lower_env_for_blocking)| {
+                // Phase 2: Run validation, SHA-256 JSON hashing, and PolicyTargetIndex
+                // construction off-lock.
+                validate_policy_definition_with_lookup(
+                    environment,
+                    &definition,
+                    |schema, table, column| {
+                        lookup_lower_env_classification(
+                            &lower_env_for_blocking,
+                            connection_id,
+                            schema,
+                            table,
+                            column,
+                        )
+                    },
+                )?;
+                let definition_hash = hash_policy_definition(&definition)?;
+                let target_index = PolicyTargetIndex::from_definition(&definition);
+                let response_definition = definition.clone();
+                Ok(PrecomputedCreatePolicyVersion {
+                    definition,
+                    response_definition,
+                    definition_hash,
+                    target_index,
                 })
-                .await
-                .map_err(|err| {
-                    ServerError::Internal(format!(
-                        "create_policy_version precompute task failed: {err}"
-                    ))
-                })??;
-
-            if let Some(hook) = after_precompute_hook.take() {
-                hook().await;
-            }
-
-            // Phase 3: Revalidate fingerprints under the write lock and commit atomically.
-            let mut precomputed_slot = Some(precomputed);
-            let outcome = self
-                .audited_write_optional(|guard| {
-                    let is_fresh = guard.policies.get(&policy_id).is_some_and(|policy| {
+            },
+            |guard, (fingerprint, lower_env_classifications), ready, can_retry| {
+                // Phase 3: Revalidate fingerprints under the write lock and commit atomically.
+                let is_fresh =
+                    guard.policies.get(&policy_id).is_some_and(|policy| {
                         policy.archived_at.is_none()
                             && policy.connection_id == fingerprint.connection_id
                             && policy.environment == fingerprint.environment
                             && policy.latest_version == fingerprint.latest_version
                             && policy.latest_approved_version == fingerprint.latest_approved_version
-                    }) && lower_env_classifications_are_fresh(
-                        guard,
-                        &lower_env_classifications,
-                    );
+                    }) && lower_env_classifications_are_fresh(guard, &lower_env_classifications);
 
-                    if !is_fresh {
-                        if attempt < MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES {
-                            return Ok((CreatePolicyVersionCommitOutcome::Retry, None));
-                        }
-                        let ready = precomputed_slot.take().ok_or_else(|| {
+                if !is_fresh {
+                    if can_retry {
+                        *definition_slot.lock().map_err(|_| {
                             ServerError::Internal(
-                                "missing precomputed create_policy_version".to_owned(),
+                                "create_policy_version definition slot poisoned".to_owned(),
                             )
-                        })?;
-                        let (fresh_connection_id, fresh_environment) =
-                            {
-                                let policy = guard.policies.get(&policy_id).ok_or(
-                                    ServerError::NotFound {
-                                        resource: "policy",
-                                        id: policy_id.to_string(),
-                                    },
-                                )?;
-                                if policy.archived_at.is_some() {
-                                    return Err(ServerError::Conflict(format!(
-                                        "archived policy `{}` cannot be modified",
-                                        policy.name
-                                    )));
-                                }
-                                (policy.connection_id, policy.environment)
-                            };
-                        guard.validate_policy_definition(
-                            fresh_connection_id,
-                            fresh_environment,
-                            &ready.definition,
-                        )?;
-                        let fresh_hash = hash_policy_definition(&ready.definition)?;
-                        let fresh_target_index =
-                            PolicyTargetIndex::from_definition(&ready.definition);
-                        let (enriched_pv, audit_event) = commit_create_policy_version(
-                            guard,
-                            actor,
-                            policy_id,
-                            ready.definition,
-                            ready.response_definition,
-                            fresh_hash,
-                            fresh_target_index,
-                        )?;
-                        return Ok((
-                            CreatePolicyVersionCommitOutcome::Committed(Box::new(enriched_pv)),
-                            Some(audit_event),
-                        ));
+                        })? = Some(ready.definition);
+                        return Ok((OptimisticCommitOutcome::Retry, None));
                     }
-
-                    let ready = precomputed_slot.take().ok_or_else(|| {
-                        ServerError::Internal(
-                            "missing precomputed create_policy_version".to_owned(),
-                        )
-                    })?;
+                    let (fresh_connection_id, fresh_environment) = {
+                        let policy =
+                            guard
+                                .policies
+                                .get(&policy_id)
+                                .ok_or(ServerError::NotFound {
+                                    resource: "policy",
+                                    id: policy_id.to_string(),
+                                })?;
+                        if policy.archived_at.is_some() {
+                            return Err(ServerError::Conflict(format!(
+                                "archived policy `{}` cannot be modified",
+                                policy.name
+                            )));
+                        }
+                        (policy.connection_id, policy.environment)
+                    };
+                    guard.validate_policy_definition(
+                        fresh_connection_id,
+                        fresh_environment,
+                        &ready.definition,
+                    )?;
+                    let fresh_hash = hash_policy_definition(&ready.definition)?;
+                    let fresh_target_index = PolicyTargetIndex::from_definition(&ready.definition);
                     let (enriched_pv, audit_event) = commit_create_policy_version(
                         guard,
                         actor,
                         policy_id,
                         ready.definition,
                         ready.response_definition,
-                        ready.definition_hash,
-                        ready.target_index,
+                        fresh_hash,
+                        fresh_target_index,
                     )?;
-                    Ok((
-                        CreatePolicyVersionCommitOutcome::Committed(Box::new(enriched_pv)),
+                    return Ok((
+                        OptimisticCommitOutcome::Committed(enriched_pv),
                         Some(audit_event),
-                    ))
-                })
-                .await?;
-
-            match outcome {
-                CreatePolicyVersionCommitOutcome::Committed(pv) => return Ok(*pv),
-                CreatePolicyVersionCommitOutcome::Retry => {
-                    definition_slot = precomputed_slot.map(|p| p.definition);
-                    attempt += 1;
+                    ));
                 }
-            }
-        }
+
+                let (enriched_pv, audit_event) = commit_create_policy_version(
+                    guard,
+                    actor,
+                    policy_id,
+                    ready.definition,
+                    ready.response_definition,
+                    ready.definition_hash,
+                    ready.target_index,
+                )?;
+                Ok((
+                    OptimisticCommitOutcome::Committed(enriched_pv),
+                    Some(audit_event),
+                ))
+            },
+        )
+        .await
     }
 
     async fn apply_schema_changes_to_draft_inner<F, Fut>(
@@ -11571,11 +11710,6 @@ impl InMemoryStore {
             response_definition: PolicyDefinition,
             definition_hash: String,
             target_index: PolicyTargetIndex,
-        }
-
-        enum ApplySchemaChangesCommitOutcome {
-            Committed(Box<ApplySchemaChangesToDraftResponse>),
-            Retry,
         }
 
         fn capture_apply_schema_changes_snapshot(
@@ -12246,52 +12380,27 @@ impl InMemoryStore {
             deduped_ids: Vec<Uuid>,
             ready: PrecomputedApplySchemaChanges,
         ) -> Result<(ApplySchemaChangesToDraftResponse, AuditEvent)> {
-            let policy = guard
-                .policies
-                .get_mut(&policy_id)
-                .ok_or(ServerError::NotFound {
-                    resource: "policy",
-                    id: policy_id.to_string(),
-                })?;
-            let next_ver = policy
-                .latest_version
-                .checked_add(1)
-                .ok_or_else(|| ServerError::Internal("policy version overflow".to_owned()))?;
-            policy.latest_version = next_ver;
-            policy.latest_version_state = Some(PolicyVersionState::Draft);
-
-            let pv = PolicyVersion {
-                id: Uuid::new_v4(),
+            let enriched_pv = guard.commit_draft_policy_version(
                 policy_id,
-                version: next_ver,
-                state: PolicyVersionState::Draft,
-                author_id: actor.id(),
-                author_display_name: None,
-                author_username: None,
-                definition: ready.definition,
-                definition_hash: ready.definition_hash,
-                created_at: Timestamp::now(),
-                submitted_at: None,
-                finalized_at: None,
-            };
-            let enriched_pv =
-                guard.enrich_policy_version_with_definition(&pv, ready.response_definition);
-            let pv_id = pv.id;
-            let pv_hash = pv.definition_hash.clone();
-            guard.insert_policy_version_with_target_index(pv, ready.target_index);
+                actor.id(),
+                ready.definition,
+                ready.response_definition,
+                ready.definition_hash,
+                ready.target_index,
+            )?;
 
             let audit_event = AuditEvent {
                 actor_id: Some(actor.id()),
                 actor_role: actor.primary_role_label(),
                 action: "schema_change.apply_to_draft".to_owned(),
                 resource_kind: "policy_version".to_owned(),
-                resource_id: pv_id.to_string(),
+                resource_id: enriched_pv.id.to_string(),
                 metadata: json!({
                     "policy_id": policy_id,
                     "policy_name": ready.policy_name,
-                    "version": next_ver,
+                    "version": enriched_pv.version,
                     "base_version": ready.base_ver,
-                    "definition_hash": pv_hash,
+                    "definition_hash": enriched_pv.definition_hash,
                     "schema_change_ids": deduped_ids,
                 }),
                 ..Default::default()
@@ -12335,109 +12444,71 @@ impl InMemoryStore {
         let overrides_by_col = Arc::new(overrides_by_col);
 
         let policy_id = req.policy_id;
-        let mut after_precompute_hook = Some(after_precompute_hook);
-        let mut attempt = 0usize;
 
-        loop {
-            // Phase 1: Snapshot policy, base version, schema changes, needed catalog tables,
-            // drift labels, and LowerEnv classifications under a short read lock.
-            let snapshot = {
-                let guard = self.read()?;
-                capture_apply_schema_changes_snapshot(&guard, policy_id, &deduped_ids)?
-            };
-
-            let fingerprint = snapshot.fingerprint.clone();
-            let drift_column_labels = snapshot.drift_column_labels.clone();
-            let lower_env_classifications = snapshot.lower_env_classifications.clone();
-            let overrides_for_blocking = Arc::clone(&overrides_by_col);
-
+        self.run_offloaded_optimistic_mutation(
+            MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES,
+            "apply_schema_changes_to_draft precompute",
             #[cfg(test)]
-            let precompute_gate = self
-                .apply_schema_changes_blocking_gate
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
-
-            // Phase 2: Run drift merging, validation, hashing, and PolicyTargetIndex construction
-            // off-lock in `spawn_blocking`.
-            let precomputed = tokio::task::spawn_blocking(move || {
-                #[cfg(test)]
-                if let Some((entered, release)) = precompute_gate {
-                    entered.wait();
-                    release.wait();
-                }
-
+            &self.apply_schema_changes_blocking_gate,
+            after_precompute_hook,
+            |guard| {
+                // Phase 1: Snapshot policy, base version, schema changes, needed catalog tables,
+                // drift labels, and LowerEnv classifications under a short read lock.
+                let snapshot =
+                    capture_apply_schema_changes_snapshot(guard, policy_id, &deduped_ids)?;
+                let meta = (
+                    snapshot.fingerprint.clone(),
+                    snapshot.drift_column_labels.clone(),
+                    snapshot.lower_env_classifications.clone(),
+                );
+                Ok((meta, (snapshot, Arc::clone(&overrides_by_col))))
+            },
+            |(snapshot, overrides_for_blocking)| {
+                // Phase 2: Run drift merging, validation, hashing, and PolicyTargetIndex
+                // construction off-lock in `spawn_blocking`.
                 precompute_apply_schema_changes(snapshot, &overrides_for_blocking)
-            })
-            .await
-            .map_err(|err| {
-                ServerError::Internal(format!(
-                    "apply_schema_changes_to_draft precompute task failed: {err}"
-                ))
-            })??;
+            },
+            |guard,
+             (fingerprint, drift_column_labels, lower_env_classifications),
+             ready,
+             can_retry| {
+                // Phase 3: Revalidate all fingerprints under the write lock and commit atomically.
+                let is_fresh = apply_schema_changes_snapshot_is_fresh(
+                    guard,
+                    &fingerprint,
+                    &drift_column_labels,
+                    &lower_env_classifications,
+                );
 
-            if let Some(hook) = after_precompute_hook.take() {
-                hook().await;
-            }
-
-            // Phase 3: Revalidate all fingerprints under the write lock and commit atomically.
-            let mut precomputed_slot = Some(precomputed);
-            let outcome = self
-                .audited_write_optional(|guard| {
-                    let is_fresh = apply_schema_changes_snapshot_is_fresh(
-                        guard,
-                        &fingerprint,
-                        &drift_column_labels,
-                        &lower_env_classifications,
-                    );
-
-                    if !is_fresh {
-                        if attempt < MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES {
-                            return Ok((ApplySchemaChangesCommitOutcome::Retry, None));
-                        }
-                        let fresh_snapshot =
-                            capture_apply_schema_changes_snapshot(guard, policy_id, &deduped_ids)?;
-                        let fresh_ready =
-                            precompute_apply_schema_changes(fresh_snapshot, &overrides_by_col)?;
-                        let (resp, audit_event) = commit_apply_schema_changes(
-                            guard,
-                            actor,
-                            policy_id,
-                            deduped_ids.clone(),
-                            fresh_ready,
-                        )?;
-                        return Ok((
-                            ApplySchemaChangesCommitOutcome::Committed(Box::new(resp)),
-                            Some(audit_event),
-                        ));
+                if !is_fresh {
+                    if can_retry {
+                        return Ok((OptimisticCommitOutcome::Retry, None));
                     }
-
-                    let ready = precomputed_slot.take().ok_or_else(|| {
-                        ServerError::Internal(
-                            "missing precomputed apply_schema_changes_to_draft".to_owned(),
-                        )
-                    })?;
+                    let fresh_snapshot =
+                        capture_apply_schema_changes_snapshot(guard, policy_id, &deduped_ids)?;
+                    let fresh_ready =
+                        precompute_apply_schema_changes(fresh_snapshot, &overrides_by_col)?;
                     let (resp, audit_event) = commit_apply_schema_changes(
                         guard,
                         actor,
                         policy_id,
                         deduped_ids.clone(),
-                        ready,
+                        fresh_ready,
                     )?;
-                    Ok((
-                        ApplySchemaChangesCommitOutcome::Committed(Box::new(resp)),
-                        Some(audit_event),
-                    ))
-                })
-                .await?;
-
-            match outcome {
-                ApplySchemaChangesCommitOutcome::Committed(resp) => return Ok(*resp),
-                ApplySchemaChangesCommitOutcome::Retry => {
-                    attempt += 1;
+                    return Ok((OptimisticCommitOutcome::Committed(resp), Some(audit_event)));
                 }
-            }
-        }
+
+                let (resp, audit_event) = commit_apply_schema_changes(
+                    guard,
+                    actor,
+                    policy_id,
+                    deduped_ids.clone(),
+                    ready,
+                )?;
+                Ok((OptimisticCommitOutcome::Committed(resp), Some(audit_event)))
+            },
+        )
+        .await
     }
 
     async fn clone_policy_inner<F, Fut>(
@@ -12489,11 +12560,6 @@ impl InMemoryStore {
             target_mode: TargetMode,
             target_description: String,
             copied_source: Option<(u32, PolicyDefinition, String, PolicyTargetIndex)>,
-        }
-
-        enum ClonePolicyCommitOutcome {
-            Committed(Policy),
-            Retry,
         }
 
         fn capture_clone_policy_snapshot(
@@ -12738,104 +12804,70 @@ impl InMemoryStore {
             (cloned, audit_event)
         }
 
-        let mut after_precompute_hook = Some(after_precompute_hook);
-        let mut attempt = 0usize;
-
-        loop {
-            // Phase 1: Snapshot source policy, target sink check, source PolicyVersion, and
-            // LowerEnv classifications under a short read lock.
-            let snapshot = {
-                let guard = self.read()?;
-                capture_clone_policy_snapshot(&guard, source_policy_id, &req)?
-            };
-
-            let fingerprint = snapshot.fingerprint.clone();
-            let lower_env_classifications = snapshot.lower_env_classifications.clone();
-
+        self.run_offloaded_optimistic_mutation(
+            MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES,
+            "clone_policy precompute",
             #[cfg(test)]
-            let precompute_gate = self
-                .clone_policy_blocking_gate
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
-
+            &self.clone_policy_blocking_gate,
+            after_precompute_hook,
+            |guard| {
+                // Phase 1: Snapshot source policy, target sink check, source PolicyVersion, and
+                // LowerEnv classifications under a short read lock.
+                let snapshot = capture_clone_policy_snapshot(guard, source_policy_id, &req)?;
+                let meta = (
+                    snapshot.fingerprint.clone(),
+                    snapshot.lower_env_classifications.clone(),
+                );
+                Ok((meta, snapshot))
+            },
             // Phase 2: Run validation, SHA-256 JSON hashing, and PolicyTargetIndex construction
             // off-lock in `spawn_blocking`.
-            let precomputed = tokio::task::spawn_blocking(move || {
-                #[cfg(test)]
-                if let Some((entered, release)) = precompute_gate {
-                    entered.wait();
-                    release.wait();
+            precompute_clone_policy,
+            |guard, (fingerprint, lower_env_classifications), ready, can_retry| {
+                // Phase 3: Re-check name uniqueness, sink existence, and captured fingerprints
+                // under the write lock and commit atomically.
+                if guard
+                    .policies
+                    .values()
+                    .any(|p| p.archived_at.is_none() && p.name == req.name)
+                {
+                    return Err(ServerError::Conflict(format!(
+                        "policy `{}` already exists",
+                        req.name
+                    )));
                 }
 
-                precompute_clone_policy(snapshot)
-            })
-            .await
-            .map_err(|err| {
-                ServerError::Internal(format!("clone_policy precompute task failed: {err}"))
-            })??;
+                let is_fresh = clone_policy_snapshot_is_fresh(
+                    guard,
+                    source_policy_id,
+                    &fingerprint,
+                    &lower_env_classifications,
+                );
 
-            if let Some(hook) = after_precompute_hook.take() {
-                hook().await;
-            }
-
-            // Phase 3: Re-check name uniqueness, sink existence, and captured fingerprints under
-            // the write lock and commit atomically.
-            let mut precomputed_slot = Some(precomputed);
-            let outcome = self
-                .audited_write_optional(|guard| {
-                    if guard
-                        .policies
-                        .values()
-                        .any(|p| p.archived_at.is_none() && p.name == req.name)
-                    {
-                        return Err(ServerError::Conflict(format!(
-                            "policy `{}` already exists",
-                            req.name
-                        )));
+                if !is_fresh {
+                    if can_retry {
+                        return Ok((OptimisticCommitOutcome::Retry, None));
                     }
-
-                    let is_fresh = clone_policy_snapshot_is_fresh(
-                        guard,
-                        source_policy_id,
-                        &fingerprint,
-                        &lower_env_classifications,
-                    );
-
-                    if !is_fresh {
-                        if attempt < MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES {
-                            return Ok((ClonePolicyCommitOutcome::Retry, None));
-                        }
-                        let fresh_snapshot =
-                            capture_clone_policy_snapshot(guard, source_policy_id, &req)?;
-                        let fresh_ready = precompute_clone_policy(fresh_snapshot)?;
-                        let (cloned, audit_event) =
-                            commit_clone_policy(guard, actor, source_policy_id, &req, fresh_ready);
-                        return Ok((
-                            ClonePolicyCommitOutcome::Committed(cloned),
-                            Some(audit_event),
-                        ));
-                    }
-
-                    let ready = precomputed_slot.take().ok_or_else(|| {
-                        ServerError::Internal("missing precomputed clone_policy".to_owned())
-                    })?;
+                    let fresh_snapshot =
+                        capture_clone_policy_snapshot(guard, source_policy_id, &req)?;
+                    let fresh_ready = precompute_clone_policy(fresh_snapshot)?;
                     let (cloned, audit_event) =
-                        commit_clone_policy(guard, actor, source_policy_id, &req, ready);
-                    Ok((
-                        ClonePolicyCommitOutcome::Committed(cloned),
+                        commit_clone_policy(guard, actor, source_policy_id, &req, fresh_ready);
+                    return Ok((
+                        OptimisticCommitOutcome::Committed(cloned),
                         Some(audit_event),
-                    ))
-                })
-                .await?;
-
-            match outcome {
-                ClonePolicyCommitOutcome::Committed(cloned) => return Ok(cloned),
-                ClonePolicyCommitOutcome::Retry => {
-                    attempt += 1;
+                    ));
                 }
-            }
-        }
+
+                let (cloned, audit_event) =
+                    commit_clone_policy(guard, actor, source_policy_id, &req, ready);
+                Ok((
+                    OptimisticCommitOutcome::Committed(cloned),
+                    Some(audit_event),
+                ))
+            },
+        )
+        .await
     }
 
     async fn approve_policy_version_inner<F, Fut>(
@@ -12859,11 +12891,6 @@ impl InMemoryStore {
             pv_id: Uuid,
             pv_author_id: Uuid,
             pv_definition_hash: String,
-        }
-
-        enum ApprovePolicyVersionCommitOutcome {
-            Committed(Box<PolicyDecisionResponse>),
-            Retry,
         }
 
         struct ApproveCommitInput {
@@ -13021,14 +13048,16 @@ impl InMemoryStore {
         }
 
         let actor_id = actor.id();
-        let mut after_precompute_hook = Some(after_precompute_hook);
-        let mut attempt = 0usize;
 
-        loop {
-            // Phase 1: Snapshot policy, target PolicyVersion, and LowerEnv classifications under a
-            // short read lock, enforcing four-eyes and InReview state checks.
-            let (fingerprint, definition, lower_env_classifications) = {
-                let guard = self.read()?;
+        self.run_offloaded_optimistic_mutation(
+            MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES,
+            "approve_policy_version validation",
+            #[cfg(test)]
+            &self.approve_policy_version_blocking_gate,
+            after_precompute_hook,
+            |guard| {
+                // Phase 1: Snapshot policy, target PolicyVersion, and LowerEnv classifications
+                // under a short read lock, enforcing four-eyes and InReview state checks.
                 let policy = guard
                     .policies
                     .get(&policy_id)
@@ -13065,171 +13094,139 @@ impl InMemoryStore {
                     pv_definition_hash: pv.definition_hash.clone(),
                 };
                 let lower_env = capture_lower_env_classifications_for_definition(
-                    &guard,
+                    guard,
                     policy.connection_id,
                     policy.environment,
                     &pv.definition,
                 );
-                (fp, pv.definition.clone(), lower_env)
-            };
-
-            let lower_env_for_blocking = lower_env_classifications.clone();
-            let connection_id = fingerprint.connection_id;
-            let environment = fingerprint.environment;
-
-            #[cfg(test)]
-            let precompute_gate = self
-                .approve_policy_version_blocking_gate
-                .lock()
-                .ok()
-                .and_then(|slot| slot.clone());
-
-            // Phase 2: Re-validate governance rules off-lock in `spawn_blocking`.
-            let validated_definition =
-                tokio::task::spawn_blocking(move || -> Result<PolicyDefinition> {
-                    #[cfg(test)]
-                    if let Some((entered, release)) = precompute_gate {
-                        entered.wait();
-                        release.wait();
-                    }
-
-                    validate_policy_definition_with_lookup(
+                let lower_env_for_blocking = lower_env.clone();
+                let connection_id = fp.connection_id;
+                let environment = fp.environment;
+                Ok((
+                    (fp, lower_env),
+                    (
+                        pv.definition.clone(),
+                        connection_id,
                         environment,
-                        &definition,
-                        |schema, table, column| {
-                            lookup_lower_env_classification(
-                                &lower_env_for_blocking,
-                                connection_id,
-                                schema,
-                                table,
-                                column,
-                            )
-                        },
-                    )?;
-                    Ok(definition)
-                })
-                .await
-                .map_err(|err| {
-                    ServerError::Internal(format!(
-                        "approve_policy_version validation task failed: {err}"
-                    ))
-                })??;
+                        lower_env_for_blocking,
+                    ),
+                ))
+            },
+            |(definition, connection_id, environment, lower_env_for_blocking)| {
+                // Phase 2: Re-validate governance rules off-lock in `spawn_blocking`.
+                validate_policy_definition_with_lookup(
+                    environment,
+                    &definition,
+                    |schema, table, column| {
+                        lookup_lower_env_classification(
+                            &lower_env_for_blocking,
+                            connection_id,
+                            schema,
+                            table,
+                            column,
+                        )
+                    },
+                )?;
+                Ok(definition)
+            },
+            |guard, (fingerprint, lower_env_classifications), response_definition, can_retry| {
+                // Phase 3: Revalidate fingerprints under the write lock and commit atomically.
+                let is_fresh = guard.policies.get(&policy_id).is_some_and(|policy| {
+                    policy.archived_at.is_none()
+                        && policy.connection_id == fingerprint.connection_id
+                        && policy.environment == fingerprint.environment
+                        && policy.latest_version == fingerprint.latest_version
+                        && policy.latest_approved_version == fingerprint.latest_approved_version
+                }) && guard
+                    .policy_versions
+                    .get(&(policy_id, version))
+                    .is_some_and(|pv| {
+                        pv.id == fingerprint.pv_id
+                            && pv.state == PolicyVersionState::InReview
+                            && pv.author_id == fingerprint.pv_author_id
+                            && pv.definition_hash == fingerprint.pv_definition_hash
+                    })
+                    && lower_env_classifications_are_fresh(guard, &lower_env_classifications);
 
-            if let Some(hook) = after_precompute_hook.take() {
-                hook().await;
-            }
-
-            // Phase 3: Revalidate fingerprints under the write lock and commit atomically.
-            let mut validated_definition_slot = Some(validated_definition);
-            let outcome = self
-                .audited_write_optional(|guard| {
-                    let is_fresh = guard.policies.get(&policy_id).is_some_and(|policy| {
-                        policy.archived_at.is_none()
-                            && policy.connection_id == fingerprint.connection_id
-                            && policy.environment == fingerprint.environment
-                            && policy.latest_version == fingerprint.latest_version
-                            && policy.latest_approved_version
-                                == fingerprint.latest_approved_version
-                    }) && guard
-                        .policy_versions
-                        .get(&(policy_id, version))
-                        .is_some_and(|pv| {
-                            pv.id == fingerprint.pv_id
-                                && pv.state == PolicyVersionState::InReview
-                                && pv.author_id == fingerprint.pv_author_id
-                                && pv.definition_hash == fingerprint.pv_definition_hash
-                        })
-                        && lower_env_classifications_are_fresh(guard, &lower_env_classifications);
-
-                    if !is_fresh {
-                        if attempt < MAX_POLICY_MUTATION_PRECOMPUTE_RETRIES {
-                            return Ok((ApprovePolicyVersionCommitOutcome::Retry, None));
-                        }
-                        let (fresh_connection_id, fresh_environment) = {
-                            let policy =
-                                guard.policies.get(&policy_id).ok_or(ServerError::NotFound {
+                if !is_fresh {
+                    if can_retry {
+                        return Ok((OptimisticCommitOutcome::Retry, None));
+                    }
+                    let (fresh_connection_id, fresh_environment) = {
+                        let policy =
+                            guard
+                                .policies
+                                .get(&policy_id)
+                                .ok_or(ServerError::NotFound {
                                     resource: "policy",
                                     id: policy_id.to_string(),
                                 })?;
-                            if policy.archived_at.is_some() {
-                                return Err(ServerError::Conflict(format!(
-                                    "archived policy `{}` cannot be modified",
-                                    policy.name
-                                )));
-                            }
-                            (policy.connection_id, policy.environment)
-                        };
-                        let (fresh_author_id, fresh_definition) = {
-                            let pv = guard.policy_versions.get(&(policy_id, version)).ok_or(
-                                ServerError::NotFound {
-                                    resource: "policy_version",
-                                    id: format!("{policy_id}:v{version}"),
-                                },
-                            )?;
-                            enforce_four_eyes(pv.author_id, actor_id)?;
-                            if pv.state != PolicyVersionState::InReview {
-                                return Err(ServerError::Conflict(format!(
-                                    "policy version v{version} must be in_review before approval (current: {:?})",
-                                    pv.state
-                                )));
-                            }
-                            guard.validate_policy_definition(
-                                fresh_connection_id,
-                                fresh_environment,
-                                &pv.definition,
-                            )?;
-                            (pv.author_id, pv.definition.clone())
-                        };
-                        let (resp, audit_event) = commit_approve_policy_version(
-                            guard,
-                            actor,
-                            ApproveCommitInput {
-                                policy_id,
-                                version,
-                                connection_id: fresh_connection_id,
-                                author_id: fresh_author_id,
-                                comment: req.comment.clone(),
-                                response_definition: fresh_definition,
+                        if policy.archived_at.is_some() {
+                            return Err(ServerError::Conflict(format!(
+                                "archived policy `{}` cannot be modified",
+                                policy.name
+                            )));
+                        }
+                        (policy.connection_id, policy.environment)
+                    };
+                    let (fresh_author_id, fresh_definition) = {
+                        let pv = guard.policy_versions.get(&(policy_id, version)).ok_or(
+                            ServerError::NotFound {
+                                resource: "policy_version",
+                                id: format!("{policy_id}:v{version}"),
                             },
                         )?;
-                        return Ok((
-                            ApprovePolicyVersionCommitOutcome::Committed(Box::new(resp)),
-                            Some(audit_event),
-                        ));
-                    }
-
-                    let response_definition =
-                        validated_definition_slot.take().ok_or_else(|| {
-                            ServerError::Internal(
-                                "missing validated approve_policy_version definition".to_owned(),
-                            )
-                        })?;
+                        enforce_four_eyes(pv.author_id, actor_id)?;
+                        if pv.state != PolicyVersionState::InReview {
+                            return Err(ServerError::Conflict(format!(
+                                "policy version v{version} must be in_review before approval (current: {:?})",
+                                pv.state
+                            )));
+                        }
+                        guard.validate_policy_definition(
+                            fresh_connection_id,
+                            fresh_environment,
+                            &pv.definition,
+                        )?;
+                        (pv.author_id, pv.definition.clone())
+                    };
                     let (resp, audit_event) = commit_approve_policy_version(
                         guard,
                         actor,
                         ApproveCommitInput {
                             policy_id,
                             version,
-                            connection_id: fingerprint.connection_id,
-                            author_id: fingerprint.pv_author_id,
+                            connection_id: fresh_connection_id,
+                            author_id: fresh_author_id,
                             comment: req.comment.clone(),
-                            response_definition,
+                            response_definition: fresh_definition,
                         },
                     )?;
-                    Ok((
-                        ApprovePolicyVersionCommitOutcome::Committed(Box::new(resp)),
+                    return Ok((
+                        OptimisticCommitOutcome::Committed(resp),
                         Some(audit_event),
-                    ))
-                })
-                .await?;
-
-            match outcome {
-                ApprovePolicyVersionCommitOutcome::Committed(resp) => return Ok(*resp),
-                ApprovePolicyVersionCommitOutcome::Retry => {
-                    attempt += 1;
+                    ));
                 }
-            }
-        }
+
+                let (resp, audit_event) = commit_approve_policy_version(
+                    guard,
+                    actor,
+                    ApproveCommitInput {
+                        policy_id,
+                        version,
+                        connection_id: fingerprint.connection_id,
+                        author_id: fingerprint.pv_author_id,
+                        comment: req.comment.clone(),
+                        response_definition,
+                    },
+                )?;
+                Ok((
+                    OptimisticCommitOutcome::Committed(resp),
+                    Some(audit_event),
+                ))
+            },
+        )
+        .await
     }
 
     fn list_secrets_matching(
@@ -19289,6 +19286,9 @@ impl MetadataStore for InMemoryStore {
             })??;
 
         let post_job_scripts_input = Arc::new(req.post_job_scripts);
+        let max_audit_events = 1 + post_job_scripts_input
+            .len()
+            .min(MAX_POST_JOB_SCRIPTS_PER_PIPELINE);
         let pipeline_name = req.name;
         let connection_id = req.connection_id;
         let sink_id = req.sink_id;
@@ -19385,7 +19385,7 @@ impl MetadataStore for InMemoryStore {
             // Phase 3: Re-verify bindings, freshness, name uniqueness, and commit atomically.
             let mut precomputed_slot = Some((precomputed_scripts, precomputed_naming_result));
             let outcome = self
-                .audited_write_optional(|guard| {
+                .audited_write_many(max_audit_events, |guard| {
                     let policy = guard.validate_pipeline_write_bindings(
                         connection_id,
                         sink_id,
@@ -19421,7 +19421,7 @@ impl MetadataStore for InMemoryStore {
                             )
                         })?
                     } else if attempt < MAX_PIPELINE_MUTATION_PRECOMPUTE_RETRIES {
-                        return Ok((CreatePipelineCommitOutcome::Retry, None));
+                        return Ok((CreatePipelineCommitOutcome::Retry, Vec::new()));
                     } else {
                         let scripts = validate_and_normalize_post_job_scripts(
                             &post_job_scripts_input,
@@ -19544,9 +19544,18 @@ impl MetadataStore for InMemoryStore {
                         }),
                         ..Default::default()
                     };
+                    let script_events = diff_post_job_script_audit_events(
+                        actor,
+                        pipeline.id,
+                        &[],
+                        &pipeline.post_job_scripts,
+                    );
+                    let mut audit_events = Vec::with_capacity(1 + script_events.len());
+                    audit_events.push(audit_event);
+                    audit_events.extend(script_events);
                     Ok((
                         CreatePipelineCommitOutcome::Committed(Box::new(pipeline)),
-                        Some(audit_event),
+                        audit_events,
                     ))
                 })
                 .await?;
@@ -19559,11 +19568,6 @@ impl MetadataStore for InMemoryStore {
             }
         };
 
-        for event in
-            diff_post_job_script_audit_events(actor, pipeline.id, &[], &pipeline.post_job_scripts)
-        {
-            self.append_audit(event).await?;
-        }
         Ok(pipeline)
     }
 
@@ -20172,7 +20176,6 @@ impl MetadataStore for InMemoryStore {
         let req_tag_ids = req.tag_ids;
 
         let now = Timestamp::now();
-
         struct UpdatePipelineSnapshot {
             existing_sink_id: Uuid,
             next_sink_id: Uuid,
@@ -20200,12 +20203,20 @@ impl MetadataStore for InMemoryStore {
         }
 
         enum UpdatePipelineCommitOutcome {
-            Committed(Box<Pipeline>, Vec<AuditEvent>),
+            Committed(Box<Pipeline>),
             Retry,
         }
 
+        let max_audit_events = match incoming_post_job_scripts.as_ref() {
+            Some(scripts) => {
+                1 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE
+                    + scripts.len().min(MAX_POST_JOB_SCRIPTS_PER_PIPELINE)
+            }
+            None => 1,
+        };
+
         let mut attempt = 0usize;
-        let (updated, script_audit_events) = loop {
+        let updated = loop {
             // Phase 1: Snapshot existing pipeline, target sink, and policy version validation
             // inputs under a short read lock.
             let snapshot = {
@@ -20455,7 +20466,7 @@ impl MetadataStore for InMemoryStore {
             // atomically.
             let mut precomputed_slot = Some(precomputed);
             let outcome = self
-                .audited_write_optional(|guard| {
+                .audited_write_many(max_audit_events, |guard| {
                     let existing = guard.pipelines.get(&pipeline_id).cloned().ok_or_else(|| {
                         ServerError::NotFound {
                             resource: "pipeline",
@@ -20588,7 +20599,7 @@ impl MetadataStore for InMemoryStore {
                             )
                         })?
                     } else if attempt < MAX_PIPELINE_MUTATION_PRECOMPUTE_RETRIES {
-                        return Ok((UpdatePipelineCommitOutcome::Retry, None));
+                        return Ok((UpdatePipelineCommitOutcome::Retry, Vec::new()));
                     } else {
                         let resolved_schedule =
                             if incoming_schedules.is_some() || !schedule_fields_updated {
@@ -20802,29 +20813,24 @@ impl MetadataStore for InMemoryStore {
                         }),
                         ..Default::default()
                     };
+                    let mut audit_events = Vec::with_capacity(1 + script_audit_events.len());
+                    audit_events.push(audit_event);
+                    audit_events.extend(script_audit_events);
                     Ok((
-                        UpdatePipelineCommitOutcome::Committed(
-                            Box::new(updated),
-                            script_audit_events,
-                        ),
-                        Some(audit_event),
+                        UpdatePipelineCommitOutcome::Committed(Box::new(updated)),
+                        audit_events,
                     ))
                 })
                 .await?;
 
             match outcome {
-                UpdatePipelineCommitOutcome::Committed(updated, events) => {
-                    break (*updated, events);
-                }
+                UpdatePipelineCommitOutcome::Committed(updated) => break *updated,
                 UpdatePipelineCommitOutcome::Retry => {
                     attempt += 1;
                 }
             }
         };
 
-        for event in script_audit_events {
-            self.append_audit(event).await?;
-        }
         Ok(updated)
     }
 
@@ -21105,12 +21111,26 @@ impl MetadataStore for InMemoryStore {
         let cfg_destination_table_prefix = cfg.destination_table_prefix;
 
         enum ImportPipelineCommitOutcome {
-            Committed(Box<Pipeline>, Vec<AuditEvent>),
+            Committed(Box<Pipeline>),
             Retry,
         }
 
+        let max_audit_events = match import_mode {
+            PipelineImportMode::Create => {
+                1 + post_job_scripts_input
+                    .len()
+                    .min(MAX_POST_JOB_SCRIPTS_PER_PIPELINE)
+            }
+            PipelineImportMode::Update => {
+                1 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE
+                    + post_job_scripts_input
+                        .len()
+                        .min(MAX_POST_JOB_SCRIPTS_PER_PIPELINE)
+            }
+        };
+
         let mut attempt = 0usize;
-        let (result_pipeline, script_audit_events) = loop {
+        let result_pipeline = loop {
             // Phase 1: Snapshot minimal sink and policy-version validation inputs under a short
             // read lock.
             let (sink_snapshot, pv_snapshot) = {
@@ -21221,7 +21241,7 @@ impl MetadataStore for InMemoryStore {
             // freshness, and commit atomically.
             let mut precomputed_slot = Some((precomputed_scripts, precomputed_naming));
             let outcome = self
-                .audited_write_optional(|guard| {
+                .audited_write_many(max_audit_events, |guard| {
                     let existing = match import_mode {
                         PipelineImportMode::Create => None,
                         PipelineImportMode::Update => {
@@ -21293,7 +21313,7 @@ impl MetadataStore for InMemoryStore {
                             )
                         })?
                     } else if attempt < MAX_PIPELINE_MUTATION_PRECOMPUTE_RETRIES {
-                        return Ok((ImportPipelineCommitOutcome::Retry, None));
+                        return Ok((ImportPipelineCommitOutcome::Retry, Vec::new()));
                     } else {
                         let scripts =
                             validate_and_normalize_post_job_scripts(&post_job_scripts_input, sink)?;
@@ -21491,26 +21511,24 @@ impl MetadataStore for InMemoryStore {
                         }),
                         ..Default::default()
                     };
+                    let mut audit_events = Vec::with_capacity(1 + script_events.len());
+                    audit_events.push(audit_event);
+                    audit_events.extend(script_events);
                     Ok((
-                        ImportPipelineCommitOutcome::Committed(Box::new(pipeline), script_events),
-                        Some(audit_event),
+                        ImportPipelineCommitOutcome::Committed(Box::new(pipeline)),
+                        audit_events,
                     ))
                 })
                 .await?;
 
             match outcome {
-                ImportPipelineCommitOutcome::Committed(pipeline, events) => {
-                    break (*pipeline, events);
-                }
+                ImportPipelineCommitOutcome::Committed(pipeline) => break *pipeline,
                 ImportPipelineCommitOutcome::Retry => {
                     attempt += 1;
                 }
             }
         };
 
-        for event in script_audit_events {
-            self.append_audit(event).await?;
-        }
         Ok(result_pipeline)
     }
 
@@ -24327,9 +24345,17 @@ impl MetadataStore for InMemoryStore {
                 "commit_id must be non-empty".to_owned(),
             ));
         }
-        // Kept outside `audited_write*`: enqueues `run.commit` on success and
-        // `run.commit_rejected` on canary leak failure before returning `ServerError::Validation`.
-        let audit_permit = self.reserve_audit_slot().await?;
+        // Kept outside `audited_write*`: enqueues `run.commit` (plus bounded post-job execution
+        // events) on success and `run.commit_rejected` on canary leak failure before returning
+        // `ServerError::Validation`.
+        let initial_slots = if req.leak_scan_passed {
+            1usize
+                .saturating_add(req.post_job_results.len())
+                .min(COMMIT_RUN_AUDIT_BATCH_LIMIT)
+        } else {
+            1
+        };
+        let mut audit_permits = self.reserve_audit_slots(initial_slots).await?;
         let outcome = {
             let mut guard = self.write()?;
             {
@@ -24361,7 +24387,7 @@ impl MetadataStore for InMemoryStore {
             }
 
             if !req.leak_scan_passed {
-                let audit_rx = audit_permit.enqueue(AuditEvent {
+                let audit_rx = audit_permits.take_slot()?.enqueue(AuditEvent {
                     actor_id: Some(actor.id()),
                     actor_role: actor.primary_role_label(),
                     action: "run.commit_rejected".to_owned(),
@@ -24578,16 +24604,30 @@ impl MetadataStore for InMemoryStore {
                     }),
                     ..Default::default()
                 };
-                let audit_rx = audit_permit.enqueue(audit_event);
-                Ok((final_run, audit_rx, post_job_audit_events))
+                let inline_secondary = initial_slots
+                    .saturating_sub(1)
+                    .min(post_job_audit_events.len());
+                let mut audit_rxs = Vec::with_capacity(1 + inline_secondary);
+                audit_rxs.push(audit_permits.take_slot()?.enqueue(audit_event));
+                for event in post_job_audit_events.drain(..inline_secondary) {
+                    audit_rxs.push(audit_permits.take_slot()?.enqueue(event));
+                }
+                Ok((final_run, audit_rxs, post_job_audit_events))
             }
         };
+        drop(audit_permits);
         match outcome {
-            Ok((result, audit_rx, post_job_audit_events)) => {
-                await_audit_entry(audit_rx).await?;
-                for event in post_job_audit_events {
-                    let permit = self.reserve_audit_slot().await?;
-                    await_audit_entry(permit.enqueue(event)).await?;
+            Ok((result, audit_rxs, mut overflow_events)) => {
+                await_audit_entries(audit_rxs).await?;
+                while !overflow_events.is_empty() {
+                    let chunk_len = overflow_events.len().min(COMMIT_RUN_AUDIT_BATCH_LIMIT);
+                    let mut chunk_permits = self.reserve_audit_slots(chunk_len).await?;
+                    let mut chunk_rxs = Vec::with_capacity(chunk_len);
+                    for event in overflow_events.drain(..chunk_len) {
+                        chunk_rxs.push(chunk_permits.take_slot()?.enqueue(event));
+                    }
+                    drop(chunk_permits);
+                    await_audit_entries(chunk_rxs).await?;
                 }
                 Ok(result)
             }
@@ -59062,7 +59102,7 @@ mod tests {
                 .by_pipeline_id
                 .get(&pipeline.id)
                 .expect("pipeline should be indexed");
-            assert!(indexed.windows(2).all(|w| w[0] < w[1]));
+            assert!(indexed.is_sorted_by(|a, b| a < b));
             assert!(indexed.len() >= 7);
         }
 
@@ -64713,6 +64753,1091 @@ mod tests {
         assert!(
             matches!(archive_err, Err(ServerError::Conflict(_))),
             "expected Conflict when policy archived concurrently, got {archive_err:?}"
+        );
+    }
+
+    async fn setup_post_job_batch_audit_fixture(
+        store: &InMemoryStore,
+        prefix: &str,
+    ) -> (AuthUser, Uuid, Uuid, Uuid, u32) {
+        let operator = mk_fast_user(store, &format!("{prefix}-op"), vec![Role::Operator]).await;
+        let steward =
+            mk_fast_user(store, &format!("{prefix}-steward"), vec![Role::DataSteward]).await;
+        let approver =
+            mk_fast_user(store, &format!("{prefix}-approver"), vec![Role::Approver]).await;
+
+        let conn = store
+            .create_connection(
+                &operator,
+                CreateConnectionRequest {
+                    name: format!("{prefix}-conn"),
+                    kind: "postgres".to_owned(),
+                    config: json!({ "host": "localhost", "port": 5432 }),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create connection");
+        let sink = store
+            .create_sink(
+                &operator,
+                CreateSinkRequest {
+                    name: format!("{prefix}-sink"),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({ "endpoint": "http://localhost:8123", "database": "analytics" }),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("create sink");
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: format!("{prefix}-policy"),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    description: "batched post-job audit test policy".to_owned(),
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("create policy");
+        let pv = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: mk_single_col_policy_def(
+                        "public",
+                        "orders",
+                        "id",
+                        Some(ClassificationLabel::Public),
+                        ColumnAction::Keep,
+                    ),
+                },
+            )
+            .await
+            .expect("create policy version");
+        store
+            .submit_policy_version(&steward, policy.id, pv.version)
+            .await
+            .expect("submit policy version");
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve policy version");
+
+        (operator, conn.id, sink.id, policy.id, pv.version)
+    }
+
+    fn mk_post_job_script_inputs(prefix: &str, count: usize) -> Vec<PostJobScriptInput> {
+        (0..count)
+            .map(|idx| PostJobScriptInput {
+                id: None,
+                name: format!("{prefix}-script-{idx:02}"),
+                sql: format!("OPTIMIZE TABLE analytics.orders_{idx:02};"),
+                enabled: true,
+                timeout_secs: 60,
+                on_failure: PostJobFailurePolicy::WarnContinue,
+            })
+            .collect()
+    }
+
+    fn mk_post_job_results(prefix: &str, count: usize) -> Vec<RecordPostJobResultRequest> {
+        (0..count)
+            .map(|idx| RecordPostJobResultRequest {
+                script_id: Uuid::new_v4(),
+                script_name: format!("{prefix}-result-{idx:02}"),
+                destination_kind: "clickhouse".to_owned(),
+                status: PostJobScriptStatus::Succeeded,
+                on_failure: PostJobFailurePolicy::WarnContinue,
+                duration_ms: 10 + idx as u64,
+                output_summary: Some(format!("ok-{idx:02}")),
+                error_summary: None,
+            })
+            .collect()
+    }
+
+    async fn start_and_complete_single_partition_run(
+        store: &InMemoryStore,
+        operator: &AuthUser,
+        pipeline_id: Uuid,
+        worker_id: &str,
+    ) -> Run {
+        let run = store
+            .start_run(
+                operator,
+                pipeline_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("start run");
+        let leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: worker_id.to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                Timestamp::now(),
+            )
+            .await
+            .expect("lease partition")
+            .expect("partition");
+        store
+            .complete_partition(
+                leased.id,
+                CompletePartitionRequest {
+                    worker_id: worker_id.to_owned(),
+                    write_manifest: crate::models::PartitionWriteManifest {
+                        partition_id: leased.partition_id.clone(),
+                        rows_in: 100,
+                        rows_out: 100,
+                        bytes_written: 1024,
+                        artifact_ids: vec![format!("artifact-{}", run.id)],
+                    },
+                    lineage_edges: Vec::new(),
+                    log_entries: Vec::new(),
+                },
+            )
+            .await
+            .expect("complete partition");
+        run
+    }
+
+    fn audit_entries_since(store: &InMemoryStore, start_len: usize) -> Vec<AuditEntry> {
+        let log = store.audit_read().expect("audit read");
+        log.entries[start_len..]
+            .iter()
+            .map(|entry| (**entry).clone())
+            .collect()
+    }
+
+    #[tokio::test]
+    async fn batched_primary_and_script_audits_for_32_scripts_across_mutations() {
+        let store = InMemoryStore::new();
+        let (operator, conn_id, sink_id, policy_id, policy_version) =
+            setup_post_job_batch_audit_fixture(&store, "batch32").await;
+
+        // 1. create_pipeline with 32 scripts -> 33 contiguous entries in 1 batch.
+        let audit_start = store.audit_read().expect("audit read").entries.len();
+        let locks_before = store.audit_log_write_lock_count();
+        let pipeline = store
+            .create_pipeline(
+                &operator,
+                CreatePipelineRequest {
+                    name: "batch32-pipe".to_owned(),
+                    connection_id: conn_id,
+                    sink_id,
+                    policy_id,
+                    policy_version,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    post_job_scripts: mk_post_job_script_inputs(
+                        "create",
+                        MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
+                    ),
+                    tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                },
+            )
+            .await
+            .expect("create_pipeline with 32 scripts");
+        let locks_after = store.audit_log_write_lock_count();
+        assert_eq!(
+            locks_after - locks_before,
+            1,
+            "create_pipeline with 32 scripts must sign in 1 batch"
+        );
+        let create_entries = audit_entries_since(&store, audit_start);
+        assert_eq!(create_entries.len(), 1 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE);
+        assert_eq!(create_entries[0].action, "pipeline.create");
+        for (idx, entry) in create_entries[1..].iter().enumerate() {
+            assert_eq!(entry.action, "pipeline.post_job_script.create");
+            assert_eq!(entry.seq, create_entries[0].seq + 1 + idx as u64);
+            assert_eq!(entry.metadata["ordinal"], idx);
+        }
+
+        // 2. update_pipeline replacing all 32 scripts -> 65 contiguous entries in 1 batch.
+        let audit_start = store.audit_read().expect("audit read").entries.len();
+        let locks_before = store.audit_log_write_lock_count();
+        let updated = store
+            .update_pipeline(
+                &operator,
+                pipeline.id,
+                UpdatePipelineRequest {
+                    name: None,
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
+                    policy_version: None,
+                    target_mode: None,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    post_job_scripts: Some(mk_post_job_script_inputs(
+                        "replace",
+                        MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
+                    )),
+                    tag_ids: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                },
+            )
+            .await
+            .expect("update_pipeline replacing 32 scripts");
+        let locks_after = store.audit_log_write_lock_count();
+        assert_eq!(
+            locks_after - locks_before,
+            1,
+            "update_pipeline replacing 32 scripts must sign in 1 batch"
+        );
+        let update_entries = audit_entries_since(&store, audit_start);
+        assert_eq!(update_entries.len(), MAX_PIPELINE_MUTATION_AUDIT_EVENTS);
+        assert_eq!(update_entries[0].action, "pipeline.update");
+        for (idx, entry) in update_entries[1..=MAX_POST_JOB_SCRIPTS_PER_PIPELINE]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(entry.action, "pipeline.post_job_script.create");
+            assert_eq!(entry.seq, update_entries[0].seq + 1 + idx as u64);
+        }
+        for (idx, entry) in update_entries[1 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE..]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(entry.action, "pipeline.post_job_script.delete");
+            assert_eq!(
+                entry.seq,
+                update_entries[0].seq + 1 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE as u64 + idx as u64
+            );
+        }
+
+        // 3. import_pipeline in Update mode replacing all 32 scripts -> 65 contiguous entries in 1 batch.
+        let mut exported = store
+            .export_pipeline(updated.id)
+            .await
+            .expect("export_pipeline");
+        exported.pipeline.post_job_scripts =
+            mk_post_job_script_inputs("import", MAX_POST_JOB_SCRIPTS_PER_PIPELINE);
+        let audit_start = store.audit_read().expect("audit read").entries.len();
+        let locks_before = store.audit_log_write_lock_count();
+        store
+            .import_pipeline(
+                &operator,
+                ImportPipelineRequest {
+                    export: exported,
+                    mode: PipelineImportMode::Update,
+                    target_pipeline_id: Some(updated.id),
+                    overrides: None,
+                    activate_schedule: false,
+                },
+            )
+            .await
+            .expect("import_pipeline replacing 32 scripts");
+        let locks_after = store.audit_log_write_lock_count();
+        assert_eq!(
+            locks_after - locks_before,
+            1,
+            "import_pipeline replacing 32 scripts must sign in 1 batch"
+        );
+        let import_entries = audit_entries_since(&store, audit_start);
+        assert_eq!(import_entries.len(), MAX_PIPELINE_MUTATION_AUDIT_EVENTS);
+        assert_eq!(import_entries[0].action, "pipeline.import");
+        for (idx, entry) in import_entries[1..=MAX_POST_JOB_SCRIPTS_PER_PIPELINE]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(entry.action, "pipeline.post_job_script.create");
+            assert_eq!(entry.seq, import_entries[0].seq + 1 + idx as u64);
+        }
+        for (idx, entry) in import_entries[1 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE..]
+            .iter()
+            .enumerate()
+        {
+            assert_eq!(entry.action, "pipeline.post_job_script.delete");
+            assert_eq!(
+                entry.seq,
+                import_entries[0].seq + 1 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE as u64 + idx as u64
+            );
+        }
+
+        // 4. commit_run with 32 post-job results -> 33 contiguous entries in 1 batch.
+        let run = start_and_complete_single_partition_run(
+            &store,
+            &operator,
+            updated.id,
+            "worker-batch32",
+        )
+        .await;
+        let results_32 = mk_post_job_results("commit", MAX_POST_JOB_SCRIPTS_PER_PIPELINE);
+        let audit_start = store.audit_read().expect("audit read").entries.len();
+        let locks_before = store.audit_log_write_lock_count();
+        let committed = store
+            .commit_run(
+                &operator,
+                run.id,
+                CommitRunRequest {
+                    commit_id: "commit-32".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                    post_job_results: results_32.clone(),
+                },
+            )
+            .await
+            .expect("commit_run with 32 results");
+        let locks_after = store.audit_log_write_lock_count();
+        assert_eq!(committed.status, RunStatus::Committed);
+        assert_eq!(
+            locks_after - locks_before,
+            1,
+            "commit_run with 32 post-job results must sign in 1 batch"
+        );
+        let commit_entries = audit_entries_since(&store, audit_start);
+        assert_eq!(commit_entries.len(), 1 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE);
+        assert_eq!(commit_entries[0].action, "run.commit");
+        for (idx, entry) in commit_entries[1..].iter().enumerate() {
+            assert_eq!(entry.action, "run.post_job_script.executed");
+            assert_eq!(entry.seq, commit_entries[0].seq + 1 + idx as u64);
+            assert_eq!(entry.metadata["script_name"], results_32[idx].script_name);
+        }
+
+        // 5. commit_run canary leak rejection with non-empty post_job_results emits only run.commit_rejected.
+        let leak_run = start_and_complete_single_partition_run(
+            &store,
+            &operator,
+            updated.id,
+            "worker-batch32-leak",
+        )
+        .await;
+        let audit_start = store.audit_read().expect("audit read").entries.len();
+        let err = store
+            .commit_run(
+                &operator,
+                leak_run.id,
+                CommitRunRequest {
+                    commit_id: "commit-leak".to_owned(),
+                    leak_scan_passed: false,
+                    fuzzy_pages_measured: 0,
+                    post_job_results: mk_post_job_results("leak", 4),
+                },
+            )
+            .await
+            .expect_err("canary leak must fail commit_run");
+        assert!(matches!(err, ServerError::Validation(_)));
+        let leak_entries = audit_entries_since(&store, audit_start);
+        assert_eq!(leak_entries.len(), 1);
+        assert_eq!(leak_entries[0].action, "run.commit_rejected");
+
+        // 6. Oversized commit_run (> COMMIT_RUN_AUDIT_BATCH_LIMIT) chunks safely without deadlocking.
+        let oversized_run = start_and_complete_single_partition_run(
+            &store,
+            &operator,
+            updated.id,
+            "worker-batch32-oversized",
+        )
+        .await;
+        let oversized_count = COMMIT_RUN_AUDIT_BATCH_LIMIT + 10;
+        let audit_start = store.audit_read().expect("audit read").entries.len();
+        let oversized_committed = tokio::time::timeout(
+            Duration::from_secs(30),
+            store.commit_run(
+                &operator,
+                oversized_run.id,
+                CommitRunRequest {
+                    commit_id: "commit-oversized".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                    post_job_results: mk_post_job_results("oversized", oversized_count),
+                },
+            ),
+        )
+        .await
+        .expect("oversized commit_run must not deadlock")
+        .expect("oversized commit_run succeeds");
+        assert_eq!(oversized_committed.status, RunStatus::Committed);
+        let oversized_entries = audit_entries_since(&store, audit_start);
+        assert_eq!(oversized_entries.len(), 1 + oversized_count);
+        assert_eq!(oversized_entries[0].action, "run.commit");
+        assert!(
+            oversized_entries[1..]
+                .iter()
+                .all(|e| e.action == "run.post_job_script.executed")
+        );
+
+        // 7. Full chain and ML-DSA-65 signature verification.
+        let verify = store.verify_audit_log().await.expect("verify_audit_log");
+        assert!(verify.chain_valid, "chain invalid: {:?}", verify.error);
+        assert!(
+            verify.pqc_signatures_valid,
+            "pqc signatures invalid: {:?}",
+            verify.error
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_32_script_mutations_emit_contiguous_non_interleaved_seqs() {
+        let store = Arc::new(InMemoryStore::new());
+        let (operator, conn_id, sink_id, policy_id, policy_version) =
+            setup_post_job_batch_audit_fixture(&store, "conc32").await;
+
+        let pipe_a = store
+            .create_pipeline(
+                &operator,
+                CreatePipelineRequest {
+                    name: "conc32-pipe-a".to_owned(),
+                    connection_id: conn_id,
+                    sink_id,
+                    policy_id,
+                    policy_version,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    post_job_scripts: mk_post_job_script_inputs(
+                        "init-a",
+                        MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
+                    ),
+                    tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                },
+            )
+            .await
+            .expect("create pipe_a");
+        let pipe_b = store
+            .create_pipeline(
+                &operator,
+                CreatePipelineRequest {
+                    name: "conc32-pipe-b".to_owned(),
+                    connection_id: conn_id,
+                    sink_id,
+                    policy_id,
+                    policy_version,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    post_job_scripts: Vec::new(),
+                    tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                },
+            )
+            .await
+            .expect("create pipe_b");
+        let run_b =
+            start_and_complete_single_partition_run(&store, &operator, pipe_b.id, "worker-conc32")
+                .await;
+
+        let audit_start = store.audit_read().expect("audit read").entries.len();
+
+        let (update_res, commit_res, ()) = tokio::join!(
+            store.update_pipeline(
+                &operator,
+                pipe_a.id,
+                UpdatePipelineRequest {
+                    name: None,
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
+                    policy_version: None,
+                    target_mode: None,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    post_job_scripts: Some(mk_post_job_script_inputs(
+                        "updated-a",
+                        MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
+                    )),
+                    tag_ids: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                },
+            ),
+            store.commit_run(
+                &operator,
+                run_b.id,
+                CommitRunRequest {
+                    commit_id: "conc-commit-b".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                    post_job_results: mk_post_job_results(
+                        "conc-b",
+                        MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
+                    ),
+                },
+            ),
+            async {
+                for i in 0..8 {
+                    store
+                        .create_pipeline_tag(
+                            &operator,
+                            CreatePipelineTagRequest {
+                                name: format!("conc32-tag-{i}"),
+                                color: crate::models::PipelineTagColor::Blue,
+                            },
+                        )
+                        .await
+                        .expect("create tag");
+                }
+            }
+        );
+        update_res.expect("concurrent update_pipeline");
+        commit_res.expect("concurrent commit_run");
+
+        let entries = audit_entries_since(&store, audit_start);
+
+        let pipe_a_id_str = pipe_a.id.to_string();
+        let pipe_a_entries: Vec<&AuditEntry> = entries
+            .iter()
+            .filter(|e| e.resource_id == pipe_a_id_str)
+            .collect();
+        assert_eq!(pipe_a_entries.len(), MAX_PIPELINE_MUTATION_AUDIT_EVENTS);
+        assert_eq!(pipe_a_entries[0].action, "pipeline.update");
+        for (idx, entry) in pipe_a_entries.iter().enumerate() {
+            assert_eq!(
+                entry.seq,
+                pipe_a_entries[0].seq + idx as u64,
+                "pipe_a audit events must be strictly contiguous with no interleaving"
+            );
+        }
+
+        let run_b_id_str = run_b.id.to_string();
+        let run_b_entries: Vec<&AuditEntry> = entries
+            .iter()
+            .filter(|e| e.resource_id == run_b_id_str)
+            .collect();
+        assert_eq!(run_b_entries.len(), 1 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE);
+        assert_eq!(run_b_entries[0].action, "run.commit");
+        for (idx, entry) in run_b_entries.iter().enumerate() {
+            assert_eq!(
+                entry.seq,
+                run_b_entries[0].seq + idx as u64,
+                "run_b audit events must be strictly contiguous with no interleaving"
+            );
+        }
+
+        let verify = store.verify_audit_log().await.expect("verify_audit_log");
+        assert!(verify.chain_valid, "chain invalid: {:?}", verify.error);
+        assert!(
+            verify.pqc_signatures_valid,
+            "pqc signatures invalid: {:?}",
+            verify.error
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn cancelling_caller_after_commit_preserves_all_batched_script_audits() {
+        let store = Arc::new(InMemoryStore::new());
+        let (operator, conn_id, sink_id, policy_id, policy_version) =
+            setup_post_job_batch_audit_fixture(&store, "cancel32").await;
+
+        let pipe = store
+            .create_pipeline(
+                &operator,
+                CreatePipelineRequest {
+                    name: "cancel32-pipe".to_owned(),
+                    connection_id: conn_id,
+                    sink_id,
+                    policy_id,
+                    policy_version,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    post_job_scripts: mk_post_job_script_inputs(
+                        "before-cancel",
+                        MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
+                    ),
+                    tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                },
+            )
+            .await
+            .expect("create pipe");
+        let pipe_run = store
+            .create_pipeline(
+                &operator,
+                CreatePipelineRequest {
+                    name: "cancel32-pipe-run".to_owned(),
+                    connection_id: conn_id,
+                    sink_id,
+                    policy_id,
+                    policy_version,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    post_job_scripts: Vec::new(),
+                    tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                },
+            )
+            .await
+            .expect("create pipe_run");
+        let run = start_and_complete_single_partition_run(
+            &store,
+            &operator,
+            pipe_run.id,
+            "worker-cancel32",
+        )
+        .await;
+
+        let audit_start = store.audit_read().expect("audit read").entries.len();
+
+        // Hold audit_log write lock on a dedicated OS thread so the audit worker blocks before
+        // completing replies while mutations commit state and enqueue all primary + secondary
+        // events onto the FIFO.
+        let lock_acquired = Arc::new(std::sync::Barrier::new(2));
+        let lock_release = Arc::new(std::sync::Barrier::new(2));
+        let audit_log_arc = Arc::clone(&store.audit_log);
+        let acquired_bg = Arc::clone(&lock_acquired);
+        let release_bg = Arc::clone(&lock_release);
+        let holder_thread = std::thread::spawn(move || {
+            let _guard = audit_log_arc.write().expect("hold audit_log");
+            acquired_bg.wait();
+            release_bg.wait();
+        });
+        lock_acquired.wait();
+
+        let store_u = Arc::clone(&store);
+        let op_u = operator.clone();
+        let pipe_id = pipe.id;
+        let update_handle = tokio::spawn(async move {
+            store_u
+                .update_pipeline(
+                    &op_u,
+                    pipe_id,
+                    UpdatePipelineRequest {
+                        name: Some("cancel32-pipe-renamed".to_owned()),
+                        connection_id: None,
+                        sink_id: None,
+                        policy_id: None,
+                        policy_version: None,
+                        target_mode: None,
+                        drift_policy: None,
+                        pre_run_freshness_check_enabled: None,
+                        pre_run_freshness_limit_secs: None,
+                        schedule_cron: None,
+                        schedule_timezone: None,
+                        schedules: None,
+                        retry_max_attempts: None,
+                        retry_initial_delay_secs: None,
+                        retry_max_delay_secs: None,
+                        retry_backoff_multiplier: None,
+                        destination_namespace_mode: None,
+                        destination_namespace_format: None,
+                        destination_table_prefix: None,
+                        post_job_scripts: Some(mk_post_job_script_inputs(
+                            "after-cancel",
+                            MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
+                        )),
+                        tag_ids: None,
+                        max_concurrent_partitions: None,
+                        run_timeout_secs: None,
+                        partition_timeout_secs: None,
+                    },
+                )
+                .await
+        });
+
+        let store_c = Arc::clone(&store);
+        let op_c = operator.clone();
+        let run_id = run.id;
+        let commit_handle = tokio::spawn(async move {
+            store_c
+                .commit_run(
+                    &op_c,
+                    run_id,
+                    CommitRunRequest {
+                        commit_id: "cancel-commit".to_owned(),
+                        leak_scan_passed: true,
+                        fuzzy_pages_measured: 0,
+                        post_job_results: mk_post_job_results(
+                            "cancel-res",
+                            MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
+                        ),
+                    },
+                )
+                .await
+        });
+
+        // Wait until both state mutations have committed under StoreInner::write().
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let (pipe_committed, run_committed) = {
+                let guard = store.read().expect("read store");
+                let p_ok = guard
+                    .pipelines
+                    .get(&pipe_id)
+                    .is_some_and(|p| p.name == "cancel32-pipe-renamed");
+                let r_ok = guard
+                    .runs
+                    .get(&run_id)
+                    .is_some_and(|r| r.status == RunStatus::Committed);
+                (p_ok, r_ok)
+            };
+            if pipe_committed && run_committed {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for mutations to commit state"
+            );
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+
+        // Cancel both caller futures before releasing the audit_log write lock.
+        update_handle.abort();
+        commit_handle.abort();
+        let _ = update_handle.await;
+        let _ = commit_handle.await;
+
+        lock_release.wait();
+        holder_thread.join().expect("holder thread joined");
+
+        // Wait for the audit worker to drain, sign, and commit all 65 + 33 = 98 events.
+        let expected_new =
+            MAX_PIPELINE_MUTATION_AUDIT_EVENTS + 1 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE;
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let current_len = store.audit_read().expect("audit read").entries.len();
+            if current_len >= audit_start + expected_new {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for cancelled batched audits: got {}, expected {}",
+                current_len - audit_start,
+                expected_new
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        let entries = audit_entries_since(&store, audit_start);
+        assert_eq!(entries.len(), expected_new);
+
+        let verify = store.verify_audit_log().await.expect("verify_audit_log");
+        assert!(verify.chain_valid, "chain invalid: {:?}", verify.error);
+        assert!(
+            verify.pqc_signatures_valid,
+            "pqc signatures invalid: {:?}",
+            verify.error
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn batched_32_script_update_pipeline_and_commit_run_benchmark() {
+        let store = InMemoryStore::new();
+        let (operator, conn_id, sink_id, policy_id, policy_version) =
+            setup_post_job_batch_audit_fixture(&store, "bench32").await;
+
+        let pipe = store
+            .create_pipeline(
+                &operator,
+                CreatePipelineRequest {
+                    name: "bench32-pipe".to_owned(),
+                    connection_id: conn_id,
+                    sink_id,
+                    policy_id,
+                    policy_version,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    post_job_scripts: mk_post_job_script_inputs(
+                        "bench-init",
+                        MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
+                    ),
+                    tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                },
+            )
+            .await
+            .expect("create bench pipeline");
+        let pipe_run = store
+            .create_pipeline(
+                &operator,
+                CreatePipelineRequest {
+                    name: "bench32-pipe-run".to_owned(),
+                    connection_id: conn_id,
+                    sink_id,
+                    policy_id,
+                    policy_version,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    post_job_scripts: Vec::new(),
+                    tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                },
+            )
+            .await
+            .expect("create bench run pipeline");
+        let run = start_and_complete_single_partition_run(
+            &store,
+            &operator,
+            pipe_run.id,
+            "worker-bench32",
+        )
+        .await;
+
+        // Baseline: sequential per-event audit signing (65 events for 32-script update, 33 for commit_run).
+        let serial_update_locks_before = store.audit_log_write_lock_count();
+        let t_serial_update = std::time::Instant::now();
+        for idx in 0..MAX_PIPELINE_MUTATION_AUDIT_EVENTS {
+            store
+                .append_audit(AuditEvent {
+                    actor_id: Some(operator.id()),
+                    actor_role: operator.primary_role_label(),
+                    action: "bench.serial.update".to_owned(),
+                    resource_kind: "pipeline".to_owned(),
+                    resource_id: pipe.id.to_string(),
+                    metadata: json!({ "idx": idx }),
+                    ..Default::default()
+                })
+                .await
+                .expect("serial update audit");
+        }
+        let serial_update_elapsed = t_serial_update.elapsed();
+        let serial_update_locks = store.audit_log_write_lock_count() - serial_update_locks_before;
+
+        let serial_commit_locks_before = store.audit_log_write_lock_count();
+        let t_serial_commit = std::time::Instant::now();
+        for idx in 0..(1 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE) {
+            store
+                .append_audit(AuditEvent {
+                    actor_id: Some(operator.id()),
+                    actor_role: operator.primary_role_label(),
+                    action: "bench.serial.commit".to_owned(),
+                    resource_kind: "run".to_owned(),
+                    resource_id: run.id.to_string(),
+                    metadata: json!({ "idx": idx }),
+                    ..Default::default()
+                })
+                .await
+                .expect("serial commit audit");
+        }
+        let serial_commit_elapsed = t_serial_commit.elapsed();
+        let serial_commit_locks = store.audit_log_write_lock_count() - serial_commit_locks_before;
+
+        // Post-fix batched update_pipeline (32 replaced scripts -> 65 events).
+        let batched_update_locks_before = store.audit_log_write_lock_count();
+        let t_batched_update = std::time::Instant::now();
+        store
+            .update_pipeline(
+                &operator,
+                pipe.id,
+                UpdatePipelineRequest {
+                    name: None,
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
+                    policy_version: None,
+                    target_mode: None,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    post_job_scripts: Some(mk_post_job_script_inputs(
+                        "bench-replaced",
+                        MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
+                    )),
+                    tag_ids: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                },
+            )
+            .await
+            .expect("batched update_pipeline");
+        let batched_update_elapsed = t_batched_update.elapsed();
+        let batched_update_locks = store.audit_log_write_lock_count() - batched_update_locks_before;
+
+        // Post-fix batched commit_run (32 post-job results -> 33 events).
+        let batched_commit_locks_before = store.audit_log_write_lock_count();
+        let t_batched_commit = std::time::Instant::now();
+        store
+            .commit_run(
+                &operator,
+                run.id,
+                CommitRunRequest {
+                    commit_id: "bench-commit-32".to_owned(),
+                    leak_scan_passed: true,
+                    fuzzy_pages_measured: 0,
+                    post_job_results: mk_post_job_results(
+                        "bench-res",
+                        MAX_POST_JOB_SCRIPTS_PER_PIPELINE,
+                    ),
+                },
+            )
+            .await
+            .expect("batched commit_run");
+        let batched_commit_elapsed = t_batched_commit.elapsed();
+        let batched_commit_locks = store.audit_log_write_lock_count() - batched_commit_locks_before;
+
+        eprintln!(
+            "[batched-script-audit-bench] update_pipeline(65 events): serial={serial_update_elapsed:?} (audit_locks={serial_update_locks}) vs batched={batched_update_elapsed:?} (audit_locks={batched_update_locks}); commit_run(33 events): serial={serial_commit_elapsed:?} (audit_locks={serial_commit_locks}) vs batched={batched_commit_elapsed:?} (audit_locks={batched_commit_locks})"
+        );
+
+        assert_eq!(serial_update_locks, MAX_PIPELINE_MUTATION_AUDIT_EVENTS);
+        assert_eq!(serial_commit_locks, 1 + MAX_POST_JOB_SCRIPTS_PER_PIPELINE);
+        assert!(
+            batched_update_locks <= 2,
+            "expected batched update_pipeline audit_log write locks <= 2, got {batched_update_locks}"
+        );
+        assert!(
+            batched_commit_locks <= 2,
+            "expected batched commit_run audit_log write locks <= 2, got {batched_commit_locks}"
+        );
+        assert!(
+            batched_update_elapsed < serial_update_elapsed,
+            "expected batched update_pipeline ({batched_update_elapsed:?}) to be faster than serial ({serial_update_elapsed:?})"
+        );
+        assert!(
+            batched_commit_elapsed < serial_commit_elapsed,
+            "expected batched commit_run ({batched_commit_elapsed:?}) to be faster than serial ({serial_commit_elapsed:?})"
+        );
+
+        let verify = store.verify_audit_log().await.expect("verify_audit_log");
+        assert!(verify.chain_valid, "chain invalid: {:?}", verify.error);
+        assert!(
+            verify.pqc_signatures_valid,
+            "pqc signatures invalid: {:?}",
+            verify.error
         );
     }
 

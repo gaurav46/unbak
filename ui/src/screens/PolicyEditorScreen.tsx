@@ -2445,7 +2445,10 @@ function PolicyVersionEditor({
           };
         }),
       }));
-      setMessage(null);
+      setMessage({
+        tone: 'ok',
+        text: `Overrode inherited FK rule for ${targetTableKey}.${columnName}.`,
+      });
     },
     [updateDraftState, setMessage],
   );
@@ -2473,7 +2476,10 @@ function PolicyVersionEditor({
           };
         }),
       }));
-      setMessage(null);
+      setMessage({
+        tone: 'ok',
+        text: `Reverted ${targetTableKey}.${columnName} to inherited FK rule.`,
+      });
     },
     [updateDraftState, setMessage],
   );
@@ -5012,65 +5018,6 @@ interface CrossTableColumnRow extends ColumnRowView {
   drift: SchemaChange | undefined;
 }
 
-interface BulkPresetGuardrailsInput {
-  selectedCount: number;
-  environment: PolicyEnvironment;
-  editable: boolean;
-  bulkClassification: BulkClassificationValue;
-  bulkAction: BulkActionValue;
-  bulkPresetId: string;
-  bulkTargetClassifications: readonly (ClassificationLabel | null | undefined)[];
-  transformPresets: readonly TransformPresetRecord[];
-}
-
-function useBulkPresetGuardrails({
-  selectedCount,
-  environment,
-  editable,
-  bulkClassification,
-  bulkAction,
-  bulkPresetId,
-  bulkTargetClassifications,
-  transformPresets,
-}: BulkPresetGuardrailsInput) {
-  const bulkForbiddenActions = useMemo(
-    () => getUnionLowerEnvForbiddenActions(environment, bulkTargetClassifications),
-    [environment, bulkTargetClassifications],
-  );
-
-  const bulkBlockedPresetReasons = useMemo(() => {
-    const map = new Map<string, string>();
-    if (selectedCount === 0 || environment !== 'lower-env') return map;
-    for (const preset of transformPresets) {
-      const reason = getPresetLowerEnvBlockReason(environment, bulkTargetClassifications, preset);
-      if (reason) {
-        map.set(preset.id, reason);
-      }
-    }
-    return map;
-  }, [selectedCount, environment, transformPresets, bulkTargetClassifications]);
-
-  const bulkPresetBlockReason =
-    bulkPresetId !== UNCHANGED ? (bulkBlockedPresetReasons.get(bulkPresetId) ?? null) : null;
-
-  const isBulkActionForbidden =
-    (bulkAction !== UNCHANGED && bulkForbiddenActions.includes(bulkAction)) ||
-    Boolean(bulkPresetBlockReason);
-
-  const canApplyBulkAttributes =
-    editable &&
-    selectedCount > 0 &&
-    !isBulkActionForbidden &&
-    (bulkClassification !== UNCHANGED || bulkAction !== UNCHANGED || bulkPresetId !== UNCHANGED);
-
-  return {
-    bulkForbiddenActions,
-    bulkBlockedPresetReasons,
-    bulkPresetBlockReason,
-    canApplyBulkAttributes,
-  };
-}
-
 interface BulkPresetSelectProps {
   presetsQueryStatus?: PickerQueryStatus;
   disabled: boolean;
@@ -5119,45 +5066,250 @@ function BulkPresetSelect({
   );
 }
 
-function applyPresetToExistingColumn(
+interface BulkColumnMutationConfig {
+  bulkClassification: BulkClassificationValue;
+  bulkAction: BulkActionValue;
+  chosenPreset: TransformPresetRecord | null;
+  trimmedKey: string;
+  environment: PolicyEnvironment;
+}
+
+function applyBulkMutationToExistingColumn(
   col: PolicyColumnRule,
-  preset: TransformPresetRecord,
-  nextClassification: ClassificationLabel | null | undefined,
+  {
+    bulkClassification,
+    bulkAction,
+    chosenPreset,
+    trimmedKey,
+    environment,
+  }: BulkColumnMutationConfig,
 ): PolicyColumnRule {
-  const nextAction = preset.action;
-  const nextTransformParams = applyPresetTransformParams(
-    nextAction,
-    preset.transform_params,
-    col.transform_params,
-  );
-  const nextKeyName = preset.key_name
-    ? preset.key_name
-    : actionSupportsKeyName(nextAction, nextTransformParams)
-      ? (col.key_name ?? null)
-      : null;
+  const nextClassification =
+    bulkClassification !== UNCHANGED ? asLabel(bulkClassification) : col.classification;
+  if (chosenPreset) {
+    const nextAction = chosenPreset.action;
+    const nextTransformParams = applyPresetTransformParams(
+      nextAction,
+      chosenPreset.transform_params,
+      col.transform_params,
+    );
+    const nextKeyName = chosenPreset.key_name
+      ? chosenPreset.key_name
+      : actionSupportsKeyName(nextAction, nextTransformParams)
+        ? (col.key_name ?? null)
+        : null;
+    return {
+      ...col,
+      action: nextAction,
+      classification: nextClassification,
+      key_name: nextKeyName,
+      transform_params: nextTransformParams,
+      preset_id: chosenPreset.id,
+    };
+  }
+  if (bulkAction !== UNCHANGED) {
+    return {
+      ...col,
+      classification: nextClassification,
+      ...applyRuleActionChange(col, bulkAction, {
+        ...(trimmedKey ? { keyName: trimmedKey } : {}),
+        environment,
+        classification: nextClassification,
+      }),
+    };
+  }
+  return { ...col, classification: nextClassification };
+}
+
+function buildBulkAddedColumnRule(
+  columnName: string,
+  catalogLabel: string | null | undefined,
+  {
+    bulkClassification,
+    bulkAction,
+    chosenPreset,
+    trimmedKey,
+    environment,
+  }: BulkColumnMutationConfig,
+): PolicyColumnRule {
+  const nextClassification =
+    bulkClassification !== UNCHANGED ? asLabel(bulkClassification) : asLabel(catalogLabel);
+  if (chosenPreset) {
+    return {
+      column: columnName,
+      action: chosenPreset.action,
+      classification: nextClassification,
+      key_name: chosenPreset.key_name ?? null,
+      transform_params: applyPresetTransformParams(
+        chosenPreset.action,
+        chosenPreset.transform_params,
+        null,
+      ),
+      preset_id: chosenPreset.id,
+    };
+  }
+  const nextAction: ColumnAction =
+    bulkAction !== UNCHANGED ? bulkAction : defaultColumnAction(nextClassification, environment);
   return {
-    ...col,
-    action: nextAction,
+    column: columnName,
     classification: nextClassification,
-    key_name: nextKeyName,
-    transform_params: nextTransformParams,
-    preset_id: preset.id,
+    ...applyRuleActionChange(
+      { key_name: null, transform_params: null, classification: nextClassification },
+      nextAction,
+      {
+        keyName: trimmedKey || null,
+        environment,
+        classification: nextClassification,
+      },
+    ),
   };
 }
 
-function buildPresetColumnRule(
-  columnName: string,
-  preset: TransformPresetRecord,
-  nextClassification: ClassificationLabel | null,
-): PolicyColumnRule {
-  return {
-    column: columnName,
-    action: preset.action,
-    classification: nextClassification,
-    key_name: preset.key_name ?? null,
-    transform_params: applyPresetTransformParams(preset.action, preset.transform_params, null),
-    preset_id: preset.id,
+function useBulkColumnEditorState({
+  selectedCount,
+  environment,
+  editable,
+  selectedColumnClassifications,
+  transformPresets,
+  presetsById,
+}: {
+  selectedCount: number;
+  environment: PolicyEnvironment;
+  editable: boolean;
+  selectedColumnClassifications: readonly (ClassificationLabel | null | undefined)[];
+  transformPresets: readonly TransformPresetRecord[];
+  presetsById: ReadonlyMap<string, TransformPresetRecord>;
+}) {
+  const [bulkClassification, setBulkClassification] = useState<BulkClassificationValue>(UNCHANGED);
+  const [bulkAction, setBulkAction] = useState<BulkActionValue>(UNCHANGED);
+  const [bulkPresetId, setBulkPresetId] = useState<string>(UNCHANGED);
+  const [bulkKeyName, setBulkKeyName] = useState('');
+
+  const handleBulkActionChange = useCallback((next: BulkActionValue) => {
+    setBulkAction(next);
+    if (next !== UNCHANGED) setBulkPresetId(UNCHANGED);
+  }, []);
+
+  const handleBulkPresetIdChange = useCallback((next: string) => {
+    setBulkPresetId(next);
+    if (next !== UNCHANGED) setBulkAction(UNCHANGED);
+  }, []);
+
+  const bulkTargetClassifications = useMemo(() => {
+    if (selectedCount === 0) return [];
+    if (bulkClassification !== UNCHANGED) return [asLabel(bulkClassification)];
+    return selectedColumnClassifications;
+  }, [selectedCount, bulkClassification, selectedColumnClassifications]);
+
+  const bulkForbiddenActions = useMemo(
+    () => getUnionLowerEnvForbiddenActions(environment, bulkTargetClassifications),
+    [environment, bulkTargetClassifications],
+  );
+
+  const bulkBlockedPresetReasons = useMemo(() => {
+    const map = new Map<string, string>();
+    if (selectedCount === 0 || environment !== 'lower-env') return map;
+    for (const preset of transformPresets) {
+      const reason = getPresetLowerEnvBlockReason(environment, bulkTargetClassifications, preset);
+      if (reason) {
+        map.set(preset.id, reason);
+      }
+    }
+    return map;
+  }, [selectedCount, environment, transformPresets, bulkTargetClassifications]);
+
+  const bulkPresetBlockReason =
+    bulkPresetId !== UNCHANGED ? (bulkBlockedPresetReasons.get(bulkPresetId) ?? null) : null;
+
+  const isBulkActionForbidden =
+    (bulkAction !== UNCHANGED && bulkForbiddenActions.includes(bulkAction)) ||
+    Boolean(bulkPresetBlockReason);
+
+  const canApplyBulkAttributes =
+    editable &&
+    selectedCount > 0 &&
+    !isBulkActionForbidden &&
+    (bulkClassification !== UNCHANGED || bulkAction !== UNCHANGED || bulkPresetId !== UNCHANGED);
+
+  const chosenPreset = bulkPresetId !== UNCHANGED ? (presetsById.get(bulkPresetId) ?? null) : null;
+
+  const mutationConfig: BulkColumnMutationConfig = {
+    bulkClassification,
+    bulkAction,
+    chosenPreset,
+    trimmedKey: bulkKeyName.trim(),
+    environment,
   };
+
+  return {
+    editable,
+    selectedCount,
+    transformPresets,
+    bulkClassification,
+    setBulkClassification,
+    bulkAction,
+    handleBulkActionChange,
+    bulkPresetId,
+    handleBulkPresetIdChange,
+    bulkKeyName,
+    setBulkKeyName,
+    bulkTargetClassifications,
+    chosenPreset,
+    mutationConfig,
+    bulkForbiddenActions,
+    bulkBlockedPresetReasons,
+    bulkPresetBlockReason,
+    canApplyBulkAttributes,
+  };
+}
+
+type BulkColumnEditorState = ReturnType<typeof useBulkColumnEditorState>;
+
+function PolicyBulkActionBar({
+  bulkState,
+  presetsQueryStatus,
+  onBulkAllow,
+  onBulkDeny,
+  onBulkApply,
+  extraControls,
+}: {
+  bulkState: BulkColumnEditorState;
+  presetsQueryStatus?: PickerQueryStatus;
+  onBulkAllow: () => void;
+  onBulkDeny: () => void;
+  onBulkApply: () => void;
+  extraControls?: ReactNode;
+}) {
+  return (
+    <BulkColumnActionBar
+      editable={bulkState.editable}
+      selectedCount={bulkState.selectedCount}
+      bulkClassification={bulkState.bulkClassification}
+      onChangeBulkClassification={bulkState.setBulkClassification}
+      bulkAction={bulkState.bulkAction}
+      onChangeBulkAction={bulkState.handleBulkActionChange}
+      bulkKeyName={bulkState.bulkKeyName}
+      onChangeBulkKeyName={bulkState.setBulkKeyName}
+      canApplyBulkAttributes={bulkState.canApplyBulkAttributes}
+      forbiddenActions={bulkState.bulkForbiddenActions}
+      bulkAlertMessage={bulkState.bulkPresetBlockReason}
+      onBulkAllow={onBulkAllow}
+      onBulkDeny={onBulkDeny}
+      onBulkApply={onBulkApply}
+      beforeApplyControls={
+        <BulkPresetSelect
+          presetsQueryStatus={presetsQueryStatus}
+          disabled={!bulkState.editable || bulkState.selectedCount === 0}
+          value={bulkState.bulkPresetId}
+          onChange={bulkState.handleBulkPresetIdChange}
+          bulkPresetBlockReason={bulkState.bulkPresetBlockReason}
+          transformPresets={bulkState.transformPresets}
+          bulkBlockedPresetReasons={bulkState.bulkBlockedPresetReasons}
+        />
+      }
+      extraControls={extraControls}
+    />
+  );
 }
 
 interface BulkColumnActionBarProps {
@@ -5362,10 +5514,6 @@ function TableRuleEditor({
   const [hasCommentOnly, setHasCommentOnly] = useState(false);
 
   const [selectedColumns, setSelectedColumns] = useState<Set<string>>(() => new Set());
-  const [bulkClassification, setBulkClassification] = useState<BulkClassificationValue>(UNCHANGED);
-  const [bulkAction, setBulkAction] = useState<BulkActionValue>(UNCHANGED);
-  const [bulkPresetId, setBulkPresetId] = useState<string>(UNCHANGED);
-  const [bulkKeyName, setBulkKeyName] = useState('');
 
   const [ruleKind, setRuleKind] = useState<'exclude_when' | 'when'>('exclude_when');
   const [ruleExpr, setRuleExpr] = useState('');
@@ -5619,102 +5767,43 @@ function TableRuleEditor({
     );
   };
 
-  const bulkTargetClassifications = useMemo<
-    readonly (ClassificationLabel | null | undefined)[]
-  >(() => {
+  const selectedColumnClassifications = useMemo(() => {
     if (selectedCount === 0) return [];
-    if (bulkClassification !== UNCHANGED) {
-      return [asLabel(bulkClassification)];
-    }
     const existingByName = new Map(rule.columns.map((c) => [c.column, c]));
     return visibleSelectedNames.map(
       (name) => existingByName.get(name)?.classification ?? asLabel(catalogLabelByName.get(name)),
     );
-  }, [selectedCount, bulkClassification, rule.columns, visibleSelectedNames, catalogLabelByName]);
+  }, [selectedCount, rule.columns, visibleSelectedNames, catalogLabelByName]);
 
-  const {
-    bulkForbiddenActions,
-    bulkBlockedPresetReasons,
-    bulkPresetBlockReason,
-    canApplyBulkAttributes,
-  } = useBulkPresetGuardrails({
+  const bulkState = useBulkColumnEditorState({
     selectedCount,
     environment,
     editable: rulesEditable,
-    bulkClassification,
-    bulkAction,
-    bulkPresetId,
-    bulkTargetClassifications,
+    selectedColumnClassifications,
     transformPresets,
+    presetsById,
   });
 
   const applyBulkAttributes = () => {
-    if (!rulesEditable || !canApplyBulkAttributes) return;
-    const targetSet = new Set(visibleSelectedNames);
-    const trimmedKey = bulkKeyName.trim();
-    const chosenPreset =
-      bulkPresetId !== UNCHANGED ? (presetsById.get(bulkPresetId) ?? null) : null;
+    if (!rulesEditable || !bulkState.canApplyBulkAttributes) return;
+    const { chosenPreset, mutationConfig, bulkTargetClassifications } = bulkState;
     if (
       chosenPreset &&
       getPresetLowerEnvBlockReason(environment, bulkTargetClassifications, chosenPreset)
     ) {
       return;
     }
+    const targetSet = new Set(visibleSelectedNames);
     const existingByName = new Map(rule.columns.map((c) => [c.column, c]));
 
-    const updatedExisting = rule.columns.map((col) => {
-      if (!targetSet.has(col.column)) return col;
-      const nextClassification =
-        bulkClassification !== UNCHANGED ? asLabel(bulkClassification) : col.classification;
-      if (chosenPreset) {
-        return applyPresetToExistingColumn(col, chosenPreset, nextClassification);
-      }
-      if (bulkAction !== UNCHANGED) {
-        return {
-          ...col,
-          classification: nextClassification,
-          ...applyRuleActionChange(col, bulkAction, {
-            ...(trimmedKey ? { keyName: trimmedKey } : {}),
-            environment,
-            classification: nextClassification,
-          }),
-        };
-      }
-      return {
-        ...col,
-        classification: nextClassification,
-      };
-    });
+    const updatedExisting = rule.columns.map((col) =>
+      targetSet.has(col.column) ? applyBulkMutationToExistingColumn(col, mutationConfig) : col,
+    );
 
     const additions: PolicyColumnRule[] = [];
     for (const name of visibleSelectedNames) {
       if (existingByName.has(name)) continue;
-      const nextClassification =
-        bulkClassification !== UNCHANGED
-          ? asLabel(bulkClassification)
-          : asLabel(catalogLabelByName.get(name));
-      if (chosenPreset) {
-        additions.push(buildPresetColumnRule(name, chosenPreset, nextClassification));
-        continue;
-      }
-      const nextAction: ColumnAction =
-        bulkAction !== UNCHANGED
-          ? bulkAction
-          : defaultColumnAction(nextClassification, environment);
-      const added: PolicyColumnRule = {
-        column: name,
-        classification: nextClassification,
-        ...applyRuleActionChange(
-          { key_name: null, transform_params: null, classification: nextClassification },
-          nextAction,
-          {
-            keyName: trimmedKey || null,
-            environment,
-            classification: nextClassification,
-          },
-        ),
-      };
-      additions.push(added);
+      additions.push(buildBulkAddedColumnRule(name, catalogLabelByName.get(name), mutationConfig));
     }
 
     const nextColumns = [...updatedExisting, ...additions];
@@ -6114,7 +6203,7 @@ function TableRuleEditor({
                           const tableColKeys = rule.columns.map((c) => c.key_name);
                           const activeSecretId = resolveActiveSecretId(keysQuery.data, [
                             activeColKey,
-                            bulkKeyName,
+                            bulkState.bulkKeyName,
                             ...selectedColKeys,
                             ...tableColKeys,
                           ]);
@@ -6125,38 +6214,12 @@ function TableRuleEditor({
                 />
 
                 {/* Inline bulk action bar */}
-                <BulkColumnActionBar
-                  editable={rulesEditable}
-                  selectedCount={selectedCount}
-                  bulkClassification={bulkClassification}
-                  onChangeBulkClassification={setBulkClassification}
-                  bulkAction={bulkAction}
-                  onChangeBulkAction={(next) => {
-                    setBulkAction(next);
-                    if (next !== UNCHANGED) setBulkPresetId(UNCHANGED);
-                  }}
-                  bulkKeyName={bulkKeyName}
-                  onChangeBulkKeyName={setBulkKeyName}
-                  canApplyBulkAttributes={canApplyBulkAttributes}
-                  forbiddenActions={bulkForbiddenActions}
-                  bulkAlertMessage={bulkPresetBlockReason}
+                <PolicyBulkActionBar
+                  bulkState={bulkState}
+                  presetsQueryStatus={presetsQueryStatus}
                   onBulkAllow={applyBulkAllow}
                   onBulkDeny={applyBulkDeny}
                   onBulkApply={applyBulkAttributes}
-                  beforeApplyControls={
-                    <BulkPresetSelect
-                      presetsQueryStatus={presetsQueryStatus}
-                      disabled={!rulesEditable || selectedCount === 0}
-                      value={bulkPresetId}
-                      onChange={(next) => {
-                        setBulkPresetId(next);
-                        if (next !== UNCHANGED) setBulkAction(UNCHANGED);
-                      }}
-                      bulkPresetBlockReason={bulkPresetBlockReason}
-                      transformPresets={transformPresets}
-                      bulkBlockedPresetReasons={bulkBlockedPresetReasons}
-                    />
-                  }
                 />
                 {onChangeShowInheritedFks && (
                   <FkPropagationSummaryBanner
@@ -6227,6 +6290,7 @@ function TableRuleEditor({
                 onFilterSimilarColumns={onFilterSimilarColumns}
                 onOverrideFkInheritance={onOverrideFkInheritance}
                 onRevertFkInheritance={onRevertFkInheritance}
+                announceFkStatus={false}
               />
             </section>
 
@@ -6676,10 +6740,6 @@ function AllColumnsRuleEditor({
     }
     restoreFocusOrFallback(filterInputRef);
   }, [similarityPivotVersion, activeSimilarityFilter]);
-  const [bulkClassification, setBulkClassification] = useState<BulkClassificationValue>(UNCHANGED);
-  const [bulkAction, setBulkAction] = useState<BulkActionValue>(UNCHANGED);
-  const [bulkPresetId, setBulkPresetId] = useState<string>(UNCHANGED);
-  const [bulkKeyName, setBulkKeyName] = useState('');
   const [autoIncludeExcludedTables, setAutoIncludeExcludedTables] = useState(false);
 
   const catalogByTable = useMemo(() => {
@@ -7104,38 +7164,25 @@ function AllColumnsRuleEditor({
     [visibleSelectedRows, autoIncludeExcludedTables],
   );
 
-  const bulkTargetClassifications = useMemo<
-    readonly (ClassificationLabel | null | undefined)[]
-  >(() => {
+  const selectedColumnClassifications = useMemo(() => {
     if (selectedCount === 0) return [];
-    if (bulkClassification !== UNCHANGED) {
-      return [asLabel(bulkClassification)];
-    }
     const guardrailRows =
       eligibleSelectedRows.length > 0 ? eligibleSelectedRows : visibleSelectedRows;
     return guardrailRows.map((row) => row.rule?.classification ?? asLabel(row.catalogLabel));
-  }, [selectedCount, bulkClassification, eligibleSelectedRows, visibleSelectedRows]);
+  }, [selectedCount, eligibleSelectedRows, visibleSelectedRows]);
 
-  const {
-    bulkForbiddenActions,
-    bulkBlockedPresetReasons,
-    bulkPresetBlockReason,
-    canApplyBulkAttributes,
-  } = useBulkPresetGuardrails({
+  const bulkState = useBulkColumnEditorState({
     selectedCount,
     environment,
     editable,
-    bulkClassification,
-    bulkAction,
-    bulkPresetId,
-    bulkTargetClassifications,
+    selectedColumnClassifications,
     transformPresets,
+    presetsById,
   });
 
   const applyBulkAttributes = () => {
-    if (!canApplyBulkAttributes) return;
-    const chosenPreset =
-      bulkPresetId !== UNCHANGED ? (presetsById.get(bulkPresetId) ?? null) : null;
+    if (!bulkState.canApplyBulkAttributes) return;
+    const { bulkClassification, chosenPreset, mutationConfig } = bulkState;
     const bulkTargets = collectBulkTargets();
     if (!bulkTargets) return;
     const { eligible, skippedExcluded, skippedPreserved, targetsByTable } = bulkTargets;
@@ -7151,31 +7198,8 @@ function AllColumnsRuleEditor({
       return;
     }
 
-    const trimmedKey = bulkKeyName.trim();
-    const buildAddedColumnRule = (row: CrossTableColumnRow): PolicyColumnRule => {
-      const nextClassification =
-        bulkClassification !== UNCHANGED ? asLabel(bulkClassification) : asLabel(row.catalogLabel);
-      if (chosenPreset) {
-        return buildPresetColumnRule(row.name, chosenPreset, nextClassification);
-      }
-      const nextAction: ColumnAction =
-        bulkAction !== UNCHANGED
-          ? bulkAction
-          : defaultColumnAction(nextClassification, environment);
-      return {
-        column: row.name,
-        classification: nextClassification,
-        ...applyRuleActionChange(
-          { key_name: null, transform_params: null, classification: nextClassification },
-          nextAction,
-          {
-            keyName: trimmedKey || null,
-            environment,
-            classification: nextClassification,
-          },
-        ),
-      };
-    };
+    const buildAddedColumnRule = (row: CrossTableColumnRow): PolicyColumnRule =>
+      buildBulkAddedColumnRule(row.name, row.catalogLabel, mutationConfig);
 
     const mutateTables = (currentTables: PolicyTableRule[]): PolicyTableRule[] => {
       const existingByKey = new Map(currentTables.map((t) => [tableKey(t), t]));
@@ -7187,29 +7211,11 @@ function AllColumnsRuleEditor({
         const targetNames = new Set(targets.map((r) => r.name));
         const existingCols = new Map(t.columns.map((c) => [c.column, c]));
 
-        const updatedExisting = t.columns.map((col) => {
-          if (!targetNames.has(col.column)) return col;
-          const nextClassification =
-            bulkClassification !== UNCHANGED ? asLabel(bulkClassification) : col.classification;
-          if (chosenPreset) {
-            return applyPresetToExistingColumn(col, chosenPreset, nextClassification);
-          }
-          if (bulkAction !== UNCHANGED) {
-            return {
-              ...col,
-              classification: nextClassification,
-              ...applyRuleActionChange(col, bulkAction, {
-                ...(trimmedKey ? { keyName: trimmedKey } : {}),
-                environment,
-                classification: nextClassification,
-              }),
-            };
-          }
-          return {
-            ...col,
-            classification: nextClassification,
-          };
-        });
+        const updatedExisting = t.columns.map((col) =>
+          targetNames.has(col.column)
+            ? applyBulkMutationToExistingColumn(col, mutationConfig)
+            : col,
+        );
 
         const additions: PolicyColumnRule[] = [];
         for (const row of targets) {
@@ -7487,7 +7493,7 @@ function AllColumnsRuleEditor({
                   const allPolicyColKeys = tables.flatMap((t) => t.columns.map((c) => c.key_name));
                   const activeSecretId = resolveActiveSecretId(keysQuery.data, [
                     paramColKey,
-                    bulkKeyName,
+                    bulkState.bulkKeyName,
                     ...selectedColKeys,
                     ...allPolicyColKeys,
                   ]);
@@ -7498,38 +7504,12 @@ function AllColumnsRuleEditor({
         />
 
         {/* Shared bulk action bar with excluded-table opt-in */}
-        <BulkColumnActionBar
-          editable={editable}
-          selectedCount={selectedCount}
-          bulkClassification={bulkClassification}
-          onChangeBulkClassification={setBulkClassification}
-          bulkAction={bulkAction}
-          onChangeBulkAction={(next) => {
-            setBulkAction(next);
-            if (next !== UNCHANGED) setBulkPresetId(UNCHANGED);
-          }}
-          bulkKeyName={bulkKeyName}
-          onChangeBulkKeyName={setBulkKeyName}
-          canApplyBulkAttributes={canApplyBulkAttributes}
-          forbiddenActions={bulkForbiddenActions}
-          bulkAlertMessage={bulkPresetBlockReason}
+        <PolicyBulkActionBar
+          bulkState={bulkState}
+          presetsQueryStatus={presetsQueryStatus}
           onBulkAllow={applyBulkAllow}
           onBulkDeny={applyBulkDeny}
           onBulkApply={applyBulkAttributes}
-          beforeApplyControls={
-            <BulkPresetSelect
-              presetsQueryStatus={presetsQueryStatus}
-              disabled={!editable || selectedCount === 0}
-              value={bulkPresetId}
-              onChange={(next) => {
-                setBulkPresetId(next);
-                if (next !== UNCHANGED) setBulkAction(UNCHANGED);
-              }}
-              bulkPresetBlockReason={bulkPresetBlockReason}
-              transformPresets={transformPresets}
-              bulkBlockedPresetReasons={bulkBlockedPresetReasons}
-            />
-          }
           extraControls={
             <label className="inline-flex items-center gap-1.5 text-xs font-medium text-indigo-950 cursor-pointer whitespace-nowrap ml-auto">
               <Checkbox
@@ -7642,6 +7622,7 @@ function AllColumnsRuleEditor({
         onFilterSimilarColumns={onFilterSimilarColumns}
         onOverrideFkInheritance={onOverrideFkInheritance}
         onRevertFkInheritance={onRevertFkInheritance}
+        announceFkStatus={false}
       />
     </section>
   );

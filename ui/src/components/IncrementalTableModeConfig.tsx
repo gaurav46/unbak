@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useId, useMemo, useRef, useState } from 'react';
 import { TriangleExclamationPoint } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { usePipelines, usePipelineWatermarks, useResetPipelineTableWatermark } from '../api/hooks';
@@ -10,7 +10,7 @@ import type {
 } from '../api/types';
 import { useSession } from '../context/SessionContext';
 import { formatNumber } from '../lib/format';
-import { Select } from './FormControls';
+import { FieldError, Select } from './FormControls';
 import { InlineConfirmAction } from './InlineConfirmAction';
 import { LiveStatusRegion } from './LiveStatusRegion';
 
@@ -175,8 +175,29 @@ export function IncrementalTableModeConfig({
     }
   };
 
+  const idPrefix = useId();
+  const resetStatusRef = useRef<HTMLDivElement | null>(null);
   const watermarkSelectId = `incremental-watermark-col-${rule.schema_name}-${rule.table_name}`;
   const lookbackInputId = `incremental-lookback-${rule.schema_name}-${rule.table_name}`;
+  const watermarkHelperId = `${idPrefix}-watermark-helper`;
+  const noOrderableColumnsErrorId = `${idPrefix}-no-orderable-columns-error`;
+  const nullableWatermarkWarningId = `${idPrefix}-nullable-watermark-warning`;
+  const writeStrategyHelperId = `${idPrefix}-write-strategy-helper`;
+  const missingPrimaryKeyErrorId = `${idPrefix}-missing-pk-error`;
+
+  const hasNoOrderableColumns = orderableColumns.length === 0;
+  const isInvalidSelectedColumn = Boolean(
+    config.watermark_column && !orderableColumns.some((c) => c.name === config.watermark_column),
+  );
+  const isNullableWatermark = Boolean(selectedColumn?.nullable);
+  const isMissingPrimaryKeyForUpsert = config.write_strategy === 'upsert' && !hasPrimaryKey;
+  const watermarkDescribedBy = [
+    watermarkHelperId,
+    hasNoOrderableColumns ? noOrderableColumnsErrorId : null,
+    isNullableWatermark ? nullableWatermarkWarningId : null,
+  ]
+    .filter(Boolean)
+    .join(' ');
 
   return (
     <div data-testid="incremental-config-panel" className="space-y-4 pt-1">
@@ -189,52 +210,62 @@ export function IncrementalTableModeConfig({
           <Select
             id={watermarkSelectId}
             aria-label="Watermark column"
-            disabled={!editable || orderableColumns.length === 0}
+            disabled={!editable || hasNoOrderableColumns}
+            invalid={hasNoOrderableColumns || isInvalidSelectedColumn}
+            aria-describedby={watermarkDescribedBy}
             value={config.watermark_column}
             onChange={(e) => onChange({ ...config, watermark_column: e.target.value })}
             className="w-full rounded-lg px-2.5 py-1.5 font-mono text-xs"
           >
-            {orderableColumns.length === 0 && (
-              <option value="">No orderable columns available</option>
+            {hasNoOrderableColumns && <option value="">No orderable columns available</option>}
+            {isInvalidSelectedColumn && (
+              <option value={config.watermark_column}>
+                {config.watermark_column} (invalid type)
+              </option>
             )}
-            {config.watermark_column &&
-              !orderableColumns.some((c) => c.name === config.watermark_column) && (
-                <option value={config.watermark_column}>
-                  {config.watermark_column} (invalid type)
-                </option>
-              )}
             {orderableColumns.map((col) => (
               <option key={col.name} value={col.name}>
                 {col.name} ({col.native_type || col.logical_type})
               </option>
             ))}
           </Select>
-          <p className="text-[11px] text-slate-500">
+          <p id={watermarkHelperId} className="text-[11px] text-slate-500">
             Tracks source high-watermark in control plane
           </p>
-          {orderableColumns.length === 0 && (
-            <p className="inline-flex items-start gap-1 text-[11px] text-rose-700">
-              <TriangleExclamationPoint
-                className="h-3.5 w-3.5 shrink-0 mt-0.5"
-                aria-hidden="true"
-              />
-              <span>
-                No orderable integer, date, or timestamp columns were found in the catalog.
-              </span>
-            </p>
-          )}
-          {selectedColumn?.nullable && (
-            <p className="inline-flex items-start gap-1 text-[11px] text-amber-800">
-              <TriangleExclamationPoint
-                className="h-3.5 w-3.5 shrink-0 mt-0.5"
-                aria-hidden="true"
-              />
-              <span>
-                Selected watermark column is nullable; rows with NULL watermarks will be skipped on
-                delta runs.
-              </span>
-            </p>
-          )}
+          <FieldError
+            id={noOrderableColumnsErrorId}
+            live="alert"
+            error={
+              hasNoOrderableColumns
+                ? 'No orderable integer, date, or timestamp columns were found in the catalog.'
+                : null
+            }
+            className="mt-0 text-[11px] font-normal"
+          />
+          <div
+            id={nullableWatermarkWarningId}
+            role="status"
+            aria-live="polite"
+            aria-atomic="true"
+            className={
+              isNullableWatermark
+                ? 'inline-flex items-start gap-1 text-[11px] text-amber-800'
+                : 'sr-only'
+            }
+          >
+            {isNullableWatermark && (
+              <>
+                <TriangleExclamationPoint
+                  className="h-3.5 w-3.5 shrink-0 mt-0.5"
+                  aria-hidden="true"
+                />
+                <span>
+                  Selected watermark column is nullable; rows with NULL watermarks will be skipped
+                  on delta runs.
+                </span>
+              </>
+            )}
+          </div>
         </div>
 
         {/* Column 2: Write strategy */}
@@ -243,12 +274,16 @@ export function IncrementalTableModeConfig({
           <div
             role="group"
             aria-label="Write strategy"
+            aria-describedby={
+              isMissingPrimaryKeyForUpsert ? missingPrimaryKeyErrorId : writeStrategyHelperId
+            }
             className="grid grid-cols-2 gap-1 p-1 rounded-lg border border-slate-200 bg-slate-50"
           >
             <button
               type="button"
               disabled={!editable}
               aria-pressed={config.write_strategy === 'upsert'}
+              aria-describedby={isMissingPrimaryKeyForUpsert ? missingPrimaryKeyErrorId : undefined}
               onClick={() => handleStrategyChange('upsert')}
               className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
                 config.write_strategy === 'upsert'
@@ -274,20 +309,19 @@ export function IncrementalTableModeConfig({
           </div>
           {config.write_strategy === 'upsert' ? (
             hasPrimaryKey ? (
-              <p className="font-mono text-[11px] text-slate-600">Key: {primaryKey.join(', ')}</p>
-            ) : (
-              <p className="inline-flex items-start gap-1 text-[11px] text-rose-700">
-                <TriangleExclamationPoint
-                  className="h-3.5 w-3.5 shrink-0 mt-0.5"
-                  aria-hidden="true"
-                />
-                <span>
-                  Table has no primary key. Switch to Append only or declare a primary key.
-                </span>
+              <p id={writeStrategyHelperId} className="font-mono text-[11px] text-slate-600">
+                Key: {primaryKey.join(', ')}
               </p>
+            ) : (
+              <FieldError
+                id={missingPrimaryKeyErrorId}
+                live="alert"
+                error="Table has no primary key. Switch to Append only or declare a primary key."
+                className="mt-0 text-[11px] font-normal"
+              />
             )
           ) : (
-            <p className="text-[11px] text-slate-500">
+            <p id={writeStrategyHelperId} className="text-[11px] text-slate-500">
               Appends each delta batch as new rows without key deduplication
             </p>
           )}
@@ -324,7 +358,7 @@ export function IncrementalTableModeConfig({
       {/* Bottom committed watermark status strip */}
       <div
         data-testid="watermark-status-strip"
-        className="-mx-4 -mb-4 mt-3 px-4 py-3 bg-slate-50 border-t border-slate-200 rounded-b-xl space-y-2"
+        className="-mx-4 -mb-4 mt-3 px-4 py-3 bg-slate-50 border-t border-slate-200 rounded-b-xl"
       >
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div className="flex flex-wrap items-center gap-2 min-w-0">
@@ -362,17 +396,19 @@ export function IncrementalTableModeConfig({
               confirmGroupLabel={`Confirm watermark reset for ${rule.schema_name}.${rule.table_name}`}
               confirmSummary={`Clear committed watermark for ${rule.schema_name}.${rule.table_name} on ${activePipeline.name}? Next run will do a full reload.`}
               onConfirm={handleResetWatermark}
+              fallbackFocusRef={resetStatusRef}
             />
           )}
         </div>
 
-        {resetMessage && (
-          <LiveStatusRegion
-            message={resetMessage.text}
-            tone={resetMessage.tone === 'error' ? 'error' : 'success'}
-            variant="inline"
-          />
-        )}
+        <LiveStatusRegion
+          statusRef={resetStatusRef}
+          message={resetMessage?.text ?? null}
+          tone={resetMessage?.tone === 'error' ? 'error' : 'success'}
+          variant="inline"
+          testId="watermark-reset-status"
+          className={resetMessage ? 'mt-2' : undefined}
+        />
       </div>
     </div>
   );
