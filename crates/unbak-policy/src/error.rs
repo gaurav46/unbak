@@ -160,6 +160,46 @@ pub enum PolicyError {
         cycle: Vec<String>,
     },
 
+    /// An unflagged child foreign-key column has an explicit rule that conflicts with the
+    /// deterministic generator propagated from its referenced parent primary-key column.
+    #[error(
+        "foreign-key rule conflict on `{child_table}.{child_column}` via `{constraint_name}` referencing `{parent_table}.{parent_column}`: {reason} (set `fk_override: true` to explicitly detach from inheritance)"
+    )]
+    ForeignKeyRuleConflict {
+        /// Referenced parent table identifier (`schema.table`).
+        parent_table: Box<str>,
+        /// Referenced parent column name.
+        parent_column: Box<str>,
+        /// Referencing child table identifier (`schema.table`).
+        child_table: Box<str>,
+        /// Referencing child column name.
+        child_column: Box<str>,
+        /// Physical or virtual foreign-key constraint name.
+        constraint_name: Box<str>,
+        /// Value-free explanation of the rule mismatch.
+        reason: Box<str>,
+    },
+
+    /// Multiple foreign-key paths converge on the same child column with conflicting parent
+    /// primary-key generators (diamond FK conflict).
+    #[error(
+        "diamond foreign-key conflict on `{child_table}.{child_column}`: `{first_parent_table}.{first_parent_column}` and `{second_parent_table}.{second_parent_column}` propagate different generators (set `fk_override: true` on the child column to resolve)"
+    )]
+    DiamondForeignKeyConflict {
+        /// Referencing child table identifier (`schema.table`).
+        child_table: Box<str>,
+        /// Referencing child column name.
+        child_column: Box<str>,
+        /// First conflicting parent table identifier (`schema.table`).
+        first_parent_table: Box<str>,
+        /// First conflicting parent column name.
+        first_parent_column: Box<str>,
+        /// Second conflicting parent table identifier (`schema.table`).
+        second_parent_table: Box<str>,
+        /// Second conflicting parent column name.
+        second_parent_column: Box<str>,
+    },
+
     /// JSON or YAML policy import/export failed.
     #[error("policy {format} serialization error: {reason}")]
     Serialization {

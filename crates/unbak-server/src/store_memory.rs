@@ -114,8 +114,8 @@ use crate::models::{
     ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
     SchemaChangesSummary, SecretRef, SecretUsageRef, SeedSampleDatasetResponse,
     SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
-    SuggestionStatus, TableMode, TableSyncStatus, TargetMode, TransformParams,
-    TransformPresetExportBundle, TransformPresetOccurrence, TransformPresetRecord,
+    SuggestionStatus, TableMode, TableSyncStatus, TargetMode, TimeoutWatchdogOutcome,
+    TransformParams, TransformPresetExportBundle, TransformPresetOccurrence, TransformPresetRecord,
     TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
@@ -1144,6 +1144,93 @@ fn validate_retry_policy(
         )));
     }
     Ok(())
+}
+
+const MIN_MAX_CONCURRENT_PARTITIONS: u32 = 1;
+const MAX_MAX_CONCURRENT_PARTITIONS: u32 = 1000;
+const MIN_RUN_TIMEOUT_SECS: u32 = 60;
+const MAX_RUN_TIMEOUT_SECS: u32 = 604_800;
+const MIN_PARTITION_TIMEOUT_SECS: u32 = 30;
+const MAX_PARTITION_TIMEOUT_SECS: u32 = 86_400;
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ResolvedExecutionLimits {
+    max_concurrent_partitions: Option<u32>,
+    run_timeout_secs: Option<u32>,
+    partition_timeout_secs: Option<u32>,
+}
+
+fn resolve_execution_limits(
+    max_concurrent_partitions: Option<Option<u32>>,
+    run_timeout_secs: Option<Option<u32>>,
+    partition_timeout_secs: Option<Option<u32>>,
+    existing: Option<&Pipeline>,
+) -> Result<ResolvedExecutionLimits> {
+    let resolved = ResolvedExecutionLimits {
+        max_concurrent_partitions: match max_concurrent_partitions {
+            Some(v) => v,
+            None => existing.and_then(|p| p.max_concurrent_partitions),
+        },
+        run_timeout_secs: match run_timeout_secs {
+            Some(v) => v,
+            None => existing.and_then(|p| p.run_timeout_secs),
+        },
+        partition_timeout_secs: match partition_timeout_secs {
+            Some(v) => v,
+            None => existing.and_then(|p| p.partition_timeout_secs),
+        },
+    };
+    validate_execution_limits(
+        resolved.max_concurrent_partitions,
+        resolved.run_timeout_secs,
+        resolved.partition_timeout_secs,
+    )?;
+    Ok(resolved)
+}
+
+fn validate_execution_limits(
+    max_concurrent_partitions: Option<u32>,
+    run_timeout_secs: Option<u32>,
+    partition_timeout_secs: Option<u32>,
+) -> Result<()> {
+    if let Some(cap) = max_concurrent_partitions
+        && !(MIN_MAX_CONCURRENT_PARTITIONS..=MAX_MAX_CONCURRENT_PARTITIONS).contains(&cap)
+    {
+        return Err(ServerError::Validation(format!(
+            "max_concurrent_partitions must be between {MIN_MAX_CONCURRENT_PARTITIONS} and {MAX_MAX_CONCURRENT_PARTITIONS}"
+        )));
+    }
+    if let Some(run_timeout) = run_timeout_secs
+        && !(MIN_RUN_TIMEOUT_SECS..=MAX_RUN_TIMEOUT_SECS).contains(&run_timeout)
+    {
+        return Err(ServerError::Validation(format!(
+            "run_timeout_secs must be between {MIN_RUN_TIMEOUT_SECS} and {MAX_RUN_TIMEOUT_SECS}"
+        )));
+    }
+    if let Some(part_timeout) = partition_timeout_secs
+        && !(MIN_PARTITION_TIMEOUT_SECS..=MAX_PARTITION_TIMEOUT_SECS).contains(&part_timeout)
+    {
+        return Err(ServerError::Validation(format!(
+            "partition_timeout_secs must be between {MIN_PARTITION_TIMEOUT_SECS} and {MAX_PARTITION_TIMEOUT_SECS}"
+        )));
+    }
+    if let (Some(part_timeout), Some(run_timeout)) = (partition_timeout_secs, run_timeout_secs)
+        && part_timeout > run_timeout
+    {
+        return Err(ServerError::Validation(
+            "partition_timeout_secs must not exceed run_timeout_secs".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn current_attempt_started_at(part: &RunPartition) -> Option<Timestamp> {
+    part.attempt_history
+        .iter()
+        .rev()
+        .find(|entry| entry.outcome == PartitionAttemptOutcome::Running)
+        .map(|entry| entry.started_at)
+        .or(part.started_at)
 }
 
 fn sink_default_namespace(sink: &SinkRecord) -> &str {
@@ -5196,6 +5283,8 @@ impl StoreInner {
             write_manifest: None,
             error_kind: None,
             error_detail: None,
+            failure_origin: None,
+            error_category: None,
             started_at: None,
             finished_at: None,
             wave_index,
@@ -5446,6 +5535,9 @@ impl StoreInner {
             id: run_id,
             pipeline_id: Some(pipeline_id),
             pipeline_name: Some(pipeline.name.clone()),
+            connection_id: Some(pipeline.connection_id),
+            sink_id: Some(pipeline.sink_id),
+            policy_id: Some(pipeline.policy_id),
             snapshot_id,
             policy_version_id: pv.id,
             status: RunStatus::Planned,
@@ -5474,6 +5566,7 @@ impl StoreInner {
             selected_tables: selected_tables.clone(),
             policy_tables_total: Some(policy_tables_total),
             clear_only,
+            failure_reason: None,
             partitions: Vec::new(),
         };
         self.insert_run(run.clone());
@@ -5719,6 +5812,9 @@ impl StoreInner {
             id: run_id,
             pipeline_id: Some(pipeline_id),
             pipeline_name: Some(pipeline_snapshot.name.clone()),
+            connection_id: Some(pipeline_snapshot.connection_id),
+            sink_id: Some(pipeline_snapshot.sink_id),
+            policy_id: Some(pipeline_snapshot.policy_id),
             snapshot_id,
             policy_version_id: pv.id,
             status: RunStatus::Planned,
@@ -5747,6 +5843,7 @@ impl StoreInner {
             selected_tables: None,
             policy_tables_total: Some(policy_tables_total),
             clear_only: false,
+            failure_reason: None,
             partitions: planned.partitions,
         };
         self.insert_run(run.clone());
@@ -6289,6 +6386,51 @@ impl StoreInner {
         }))
     }
 
+    fn count_active_leases_for_pipeline(&self, pipeline_id: Uuid, now: Timestamp) -> usize {
+        let mut active = 0usize;
+        for status in [RunStatus::Planned, RunStatus::Running] {
+            if let Some(run_keys) = self.runs_by_pipeline_and_status.get(&(pipeline_id, status)) {
+                for &(_, run_id) in run_keys {
+                    if let Some(part_entries) = self.partitions_by_run.get(&run_id) {
+                        for &(_, part_row_id) in part_entries {
+                            if let Some(part) = self.partitions.get(&part_row_id)
+                                && part.status == PartitionStatus::Leased
+                                && part.lease_expires_at.is_some_and(|exp| exp > now)
+                            {
+                                active += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        active
+    }
+
+    fn is_run_under_pipeline_concurrency_cap(
+        &self,
+        run_id: Uuid,
+        now: Timestamp,
+        cache: &mut HashMap<Uuid, bool>,
+    ) -> bool {
+        let Some(pipeline_id) = self.runs.get(&run_id).and_then(|run| run.pipeline_id) else {
+            return true;
+        };
+        if let Some(&allowed) = cache.get(&pipeline_id) {
+            return allowed;
+        }
+        let allowed = match self
+            .pipelines
+            .get(&pipeline_id)
+            .and_then(|pipeline| pipeline.max_concurrent_partitions)
+        {
+            None => true,
+            Some(cap) => self.count_active_leases_for_pipeline(pipeline_id, now) < cap as usize,
+        };
+        cache.insert(pipeline_id, allowed);
+        allowed
+    }
+
     fn lease_next_partition_locked(
         &mut self,
         worker_id: &str,
@@ -6298,9 +6440,12 @@ impl StoreInner {
     ) -> Result<Option<RunPartition>> {
         let ttl_secs = clamp_lease_ttl(lease_ttl_secs);
 
-        // Pick deterministic earliest leaseable partition (pending OR expired lease) for active run.
+        // Pick deterministic earliest leaseable partition (pending OR expired lease) for active run,
+        // skipping pipelines whose unexpired active lease count meets or exceeds max_concurrent_partitions.
+        let mut cap_cache: HashMap<Uuid, bool> = HashMap::new();
         if let Some(rid) = run_id
-            && !self.is_run_active(rid)
+            && (!self.is_run_active(rid)
+                || !self.is_run_under_pipeline_concurrency_cap(rid, now, &mut cap_cache))
         {
             return Ok(None);
         }
@@ -6310,7 +6455,20 @@ impl StoreInner {
                 .pending_by_run
                 .get(&rid)
                 .and_then(|set| set.first().cloned()),
-            None => self.pending_partitions.first().cloned(),
+            None => self
+                .pending_partitions
+                .iter()
+                .find(|(_, part_row_id)| {
+                    self.partitions.get(part_row_id).is_some_and(|part| {
+                        self.is_run_active(part.run_id)
+                            && self.is_run_under_pipeline_concurrency_cap(
+                                part.run_id,
+                                now,
+                                &mut cap_cache,
+                            )
+                    })
+                })
+                .cloned(),
         };
 
         for &(_, part_row_id) in self.delayed_retries.range(..=(now, Uuid::max())) {
@@ -6324,6 +6482,7 @@ impl StoreInner {
                 || part.status != PartitionStatus::Pending
                 || !part.next_attempt_at.is_some_and(|next_at| next_at <= now)
                 || part.attempts >= part.max_attempts
+                || !self.is_run_under_pipeline_concurrency_cap(part.run_id, now, &mut cap_cache)
             {
                 continue;
             }
@@ -6346,6 +6505,7 @@ impl StoreInner {
                 || part.status != PartitionStatus::Leased
                 || !part.lease_expires_at.is_some_and(|exp| exp <= now)
                 || part.attempts >= part.max_attempts
+                || !self.is_run_under_pipeline_concurrency_cap(part.run_id, now, &mut cap_cache)
             {
                 continue;
             }
@@ -6449,9 +6609,12 @@ impl StoreInner {
     }
 
     fn has_leaseable_partition(&self, run_id: Option<Uuid>, now: Timestamp) -> bool {
+        let mut cap_cache: HashMap<Uuid, bool> = HashMap::new();
         match run_id {
             Some(rid) => {
-                if !self.is_run_active(rid) {
+                if !self.is_run_active(rid)
+                    || !self.is_run_under_pipeline_concurrency_cap(rid, now, &mut cap_cache)
+                {
                     return false;
                 }
                 if self
@@ -6500,15 +6663,60 @@ impl StoreInner {
                     })
             }
             None => {
-                !self.pending_partitions.is_empty()
-                    || self
+                if self.pending_partitions.iter().any(|(_, part_row_id)| {
+                    self.partitions.get(part_row_id).is_some_and(|part| {
+                        self.is_run_active(part.run_id)
+                            && self.is_run_under_pipeline_concurrency_cap(
+                                part.run_id,
+                                now,
+                                &mut cap_cache,
+                            )
+                    })
+                }) {
+                    return true;
+                }
+                if self
+                    .delayed_retries
+                    .first()
+                    .is_some_and(|&(next_at, _)| next_at <= now)
+                    && self
                         .delayed_retries
-                        .first()
-                        .is_some_and(|&(next_at, _)| next_at <= now)
-                    || self
+                        .range(..=(now, Uuid::max()))
+                        .any(|&(_, part_row_id)| {
+                            self.partitions.get(&part_row_id).is_some_and(|part| {
+                                self.is_run_active(part.run_id)
+                                    && part.status == PartitionStatus::Pending
+                                    && part.next_attempt_at.is_some_and(|t| t <= now)
+                                    && part.attempts < part.max_attempts
+                                    && self.is_run_under_pipeline_concurrency_cap(
+                                        part.run_id,
+                                        now,
+                                        &mut cap_cache,
+                                    )
+                            })
+                        })
+                {
+                    return true;
+                }
+                self.lease_expiries
+                    .first()
+                    .is_some_and(|&(exp, _)| exp <= now)
+                    && self
                         .lease_expiries
-                        .first()
-                        .is_some_and(|&(exp, _)| exp <= now)
+                        .range(..=(now, Uuid::max()))
+                        .any(|&(_, part_row_id)| {
+                            self.partitions.get(&part_row_id).is_some_and(|part| {
+                                self.is_run_active(part.run_id)
+                                    && part.status == PartitionStatus::Leased
+                                    && part.lease_expires_at.is_some_and(|exp| exp <= now)
+                                    && part.attempts < part.max_attempts
+                                    && self.is_run_under_pipeline_concurrency_cap(
+                                        part.run_id,
+                                        now,
+                                        &mut cap_cache,
+                                    )
+                            })
+                        })
             }
         }
     }
@@ -6833,6 +7041,7 @@ impl StoreInner {
                 .unwrap_or(PolicyDefinition {
                     tables: Vec::new(),
                     subsetting: None,
+                    virtual_foreign_keys: Vec::new(),
                 });
             return Ok((policy.latest_version, def));
         }
@@ -6841,6 +7050,7 @@ impl StoreInner {
             PolicyDefinition {
                 tables: Vec::new(),
                 subsetting: None,
+                virtual_foreign_keys: Vec::new(),
             },
         ))
     }
@@ -8497,9 +8707,11 @@ impl InMemoryStore {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         let mut target_policy_id = Uuid::nil();
@@ -8598,6 +8810,9 @@ impl InMemoryStore {
                 retry_initial_delay_secs: DEFAULT_RETRY_INITIAL_DELAY_SECS,
                 retry_max_delay_secs: DEFAULT_RETRY_MAX_DELAY_SECS,
                 retry_backoff_multiplier: DEFAULT_RETRY_BACKOFF_MULTIPLIER,
+                max_concurrent_partitions: None,
+                run_timeout_secs: None,
+                partition_timeout_secs: None,
                 destination_namespace_mode: DestinationNamespaceMode::DestinationDefined,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
@@ -8633,6 +8848,9 @@ impl InMemoryStore {
             id: run_id,
             pipeline_id: Some(target_pipeline_id),
             pipeline_name: Some(format!("scale-pipe-{}", num_pipelines - 1)),
+            connection_id: Some(target_conn_id),
+            sink_id: None,
+            policy_id: Some(target_policy_id),
             snapshot_id: None,
             policy_version_id: pv.id,
             status: RunStatus::Running,
@@ -8661,6 +8879,7 @@ impl InMemoryStore {
             selected_tables: None,
             policy_tables_total: None,
             clear_only: false,
+            failure_reason: None,
             partitions: Vec::new(),
         });
 
@@ -12738,6 +12957,595 @@ impl MetadataStore for InMemoryStore {
         Ok(guard.reap_expired_pending_discovery_jobs(now))
     }
 
+    async fn reap_timed_out_executions(
+        &self,
+        now: Timestamp,
+    ) -> Result<Vec<TimeoutWatchdogOutcome>> {
+        // Fast path under read lock: check if any active run or leased partition is past its timeout.
+        let has_work = {
+            let guard = self.read()?;
+            let run_timed_out = [RunStatus::Planned, RunStatus::Running]
+                .into_iter()
+                .filter_map(|status| guard.runs_by_status.get(&status))
+                .flatten()
+                .any(|&(_, run_id)| {
+                    guard.runs.get(&run_id).is_some_and(|run| {
+                        run.pipeline_id
+                            .and_then(|pid| guard.pipelines.get(&pid))
+                            .and_then(|p| p.run_timeout_secs)
+                            .is_some_and(|limit| {
+                                now >= run.started_at + SignedDuration::from_secs(i64::from(limit))
+                            })
+                    })
+                });
+            if run_timed_out {
+                true
+            } else {
+                [RunStatus::Planned, RunStatus::Running]
+                    .into_iter()
+                    .filter_map(|status| guard.runs_by_status.get(&status))
+                    .flatten()
+                    .any(|&(_, run_id)| {
+                        let Some(part_timeout) = guard
+                            .runs
+                            .get(&run_id)
+                            .and_then(|run| run.pipeline_id)
+                            .and_then(|pid| guard.pipelines.get(&pid))
+                            .and_then(|p| p.partition_timeout_secs)
+                        else {
+                            return false;
+                        };
+                        guard.partitions_by_run.get(&run_id).is_some_and(|entries| {
+                            entries.iter().any(|&(_, part_row_id)| {
+                                guard.partitions.get(&part_row_id).is_some_and(|part| {
+                                    part.status == PartitionStatus::Leased
+                                        && current_attempt_started_at(part).is_some_and(|started| {
+                                            now >= started
+                                                + SignedDuration::from_secs(i64::from(part_timeout))
+                                        })
+                                })
+                            })
+                        })
+                    })
+            }
+        };
+        if !has_work {
+            return Ok(Vec::new());
+        }
+
+        let (outcomes, audit_events) = {
+            let mut guard = self.write()?;
+            let mut outcomes = Vec::new();
+            let mut audit_events = Vec::new();
+
+            // 1. Collect active runs exceeding run_timeout_secs in deterministic order.
+            let mut expired_runs: Vec<(Timestamp, Uuid, u32)> =
+                [RunStatus::Planned, RunStatus::Running]
+                    .into_iter()
+                    .filter_map(|status| guard.runs_by_status.get(&status))
+                    .flatten()
+                    .filter_map(|&(_, run_id)| {
+                        let run = guard.runs.get(&run_id)?;
+                        let limit = run
+                            .pipeline_id
+                            .and_then(|pid| guard.pipelines.get(&pid))
+                            .and_then(|p| p.run_timeout_secs)?;
+                        if now >= run.started_at + SignedDuration::from_secs(i64::from(limit)) {
+                            Some((run.started_at, run_id, limit))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+            expired_runs.sort_by_key(|&(started_at, run_id, _)| (started_at, run_id));
+
+            for (_, run_id, timeout_secs) in expired_runs {
+                let reason =
+                    format!("Run timed out after exceeding {timeout_secs}s execution timeout");
+                let pipeline_id = {
+                    let Some(run) = guard.runs.get_mut(&run_id) else {
+                        continue;
+                    };
+                    if !matches!(run.status, RunStatus::Planned | RunStatus::Running) {
+                        continue;
+                    }
+                    run.finished_at = Some(now);
+                    run.failure_reason = Some(reason.clone());
+                    run.pipeline_id
+                };
+                guard.set_run_status(run_id, RunStatus::Failed);
+                guard.deactivate_run_indexes(run_id);
+
+                let part_ids: Vec<Uuid> = guard
+                    .partitions_by_run
+                    .get(&run_id)
+                    .map(|entries| entries.iter().map(|&(_, id)| id).collect())
+                    .unwrap_or_default();
+                for part_row_id in part_ids {
+                    let transition = guard.partitions.get_mut(&part_row_id).and_then(|part| {
+                        if part.status == PartitionStatus::Completed
+                            || part.status == PartitionStatus::Failed
+                        {
+                            return None;
+                        }
+                        let old_status = part.status;
+                        let old_exp = part.lease_expires_at;
+                        if old_status == PartitionStatus::Leased {
+                            close_active_attempt_interval(
+                                &mut part.attempt_history,
+                                now,
+                                PartitionAttemptOutcome::Failed,
+                                Some("timeout".to_owned()),
+                            );
+                        }
+                        part.status = PartitionStatus::Failed;
+                        part.lease_owner = None;
+                        part.lease_expires_at = None;
+                        part.next_attempt_at = None;
+                        part.error_kind = Some("timeout".to_owned());
+                        part.error_detail = Some(reason.clone());
+                        part.finished_at.get_or_insert(now);
+                        Some((old_status, old_exp))
+                    });
+                    if let Some((old_status, old_exp)) = transition {
+                        guard.record_partition_status_transition(
+                            run_id,
+                            Some(old_status),
+                            PartitionStatus::Failed,
+                        );
+                        if let Some(exp) = old_exp {
+                            guard.lease_expiries.remove(&(exp, part_row_id));
+                        }
+                    }
+                }
+
+                let pipeline_alert = pipeline_id.and_then(|pid| {
+                    guard
+                        .mutate_pipeline(pid, |pipeline| {
+                            let mut alert = None;
+                            if pipeline.consecutive_failures == 0
+                                || pipeline.first_failure_at.is_none()
+                            {
+                                pipeline.first_failure_at = Some(now);
+                            }
+                            pipeline.consecutive_failures =
+                                pipeline.consecutive_failures.saturating_add(1);
+
+                            if pipeline.schedule_cron.is_some()
+                                && pipeline.schedule_enabled
+                                && let Some(first_at) = pipeline.first_failure_at
+                            {
+                                let elapsed_secs =
+                                    now.as_second().saturating_sub(first_at.as_second());
+                                let mut auto_disabled = false;
+
+                                if let Some(disable_count) = pipeline.failure_auto_disable_count {
+                                    let required_secs =
+                                        i64::from(pipeline.failure_auto_disable_window_hours)
+                                            .saturating_mul(3600);
+                                    if pipeline.consecutive_failures >= disable_count
+                                        && elapsed_secs >= required_secs
+                                    {
+                                        for entry in &mut pipeline.schedules {
+                                            entry.enabled = false;
+                                            entry.next_run_at = None;
+                                        }
+                                        sync_pipeline_schedule_projections(pipeline);
+                                        pipeline.auto_disabled_at = Some(now);
+                                        pipeline.auto_disable_reason =
+                                            Some(format_auto_disable_reason(
+                                                pipeline.consecutive_failures,
+                                                pipeline.failure_auto_disable_window_hours,
+                                                "timeout",
+                                            ));
+                                        auto_disabled = true;
+                                        alert = Some(PipelineFailureAlert::AutoDisabled {
+                                            pipeline: pipeline.clone(),
+                                        });
+                                    }
+                                }
+
+                                if !auto_disabled
+                                    && pipeline.failure_warning_sent_at.is_none()
+                                    && let Some(warn_count) = pipeline.failure_warning_count
+                                {
+                                    let required_secs =
+                                        i64::from(pipeline.failure_warning_window_hours)
+                                            .saturating_mul(3600);
+                                    if pipeline.consecutive_failures >= warn_count
+                                        && elapsed_secs >= required_secs
+                                    {
+                                        pipeline.failure_warning_sent_at = Some(now);
+                                        alert = Some(PipelineFailureAlert::Warning {
+                                            pipeline: pipeline.clone(),
+                                        });
+                                    }
+                                }
+                            }
+                            alert
+                        })
+                        .flatten()
+                });
+
+                if let Some(PipelineFailureAlert::AutoDisabled { ref pipeline }) = pipeline_alert {
+                    audit_events.push(AuditEvent {
+                        actor_id: None,
+                        actor_role: "system:scheduler".to_owned(),
+                        action: "pipeline.schedule.auto_disabled".to_owned(),
+                        resource_kind: "pipeline".to_owned(),
+                        resource_id: pipeline.id.to_string(),
+                        metadata: json!({
+                            "pipeline_id": pipeline.id,
+                            "name": pipeline.name,
+                            "run_id": run_id,
+                            "consecutive_failures": pipeline.consecutive_failures,
+                            "window_hours": pipeline.failure_auto_disable_window_hours,
+                            "error_kind": "timeout",
+                            "reason": pipeline.auto_disable_reason,
+                        }),
+                    });
+                }
+
+                audit_events.push(AuditEvent {
+                    actor_id: None,
+                    actor_role: "system:scheduler".to_owned(),
+                    action: "run.timeout".to_owned(),
+                    resource_kind: "run".to_owned(),
+                    resource_id: run_id.to_string(),
+                    metadata: json!({
+                        "pipeline_id": pipeline_id,
+                        "timeout_secs": timeout_secs,
+                        "reason": reason,
+                    }),
+                });
+
+                if let Some(mut run_snapshot) = guard.runs.get(&run_id).cloned() {
+                    run_snapshot.partitions = guard.run_partitions_for(run_id);
+                    let pipeline_snapshot =
+                        pipeline_id.and_then(|pid| guard.pipelines.get(&pid).cloned());
+                    outcomes.push(TimeoutWatchdogOutcome::RunTimedOut {
+                        run: run_snapshot,
+                        pipeline: pipeline_snapshot,
+                        pipeline_alert,
+                        timeout_secs,
+                        reason,
+                    });
+                }
+            }
+
+            // 2. Collect leased partitions on remaining active runs exceeding partition_timeout_secs.
+            let mut expired_partitions: Vec<(Timestamp, Uuid, Uuid, u32)> =
+                [RunStatus::Planned, RunStatus::Running]
+                    .into_iter()
+                    .filter_map(|status| guard.runs_by_status.get(&status))
+                    .flatten()
+                    .flat_map(|&(_, run_id)| {
+                        let part_timeout = guard
+                            .runs
+                            .get(&run_id)
+                            .and_then(|run| run.pipeline_id)
+                            .and_then(|pid| guard.pipelines.get(&pid))
+                            .and_then(|p| p.partition_timeout_secs);
+                        let Some(timeout_secs) = part_timeout else {
+                            return Vec::new();
+                        };
+                        guard
+                            .partitions_by_run
+                            .get(&run_id)
+                            .map(|entries| {
+                                entries
+                                    .iter()
+                                    .filter_map(|&(_, part_row_id)| {
+                                        let part = guard.partitions.get(&part_row_id)?;
+                                        if part.status != PartitionStatus::Leased {
+                                            return None;
+                                        }
+                                        let started = current_attempt_started_at(part)?;
+                                        if now
+                                            >= started
+                                                + SignedDuration::from_secs(i64::from(timeout_secs))
+                                        {
+                                            Some((started, part_row_id, run_id, timeout_secs))
+                                        } else {
+                                            None
+                                        }
+                                    })
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default()
+                    })
+                    .collect();
+            expired_partitions.sort_by_key(|&(started, part_row_id, _, _)| (started, part_row_id));
+
+            for (_, part_row_id, run_id, timeout_secs) in expired_partitions {
+                if !guard.is_run_active(run_id) {
+                    continue;
+                }
+                let (
+                    retry_initial_delay_secs,
+                    retry_max_delay_secs,
+                    retry_backoff_multiplier,
+                    pipeline_id,
+                ) = {
+                    let pid = guard.runs.get(&run_id).and_then(|run| run.pipeline_id);
+                    let policy = pid.and_then(|id| guard.pipelines.get(&id)).map_or(
+                        (
+                            DEFAULT_RETRY_INITIAL_DELAY_SECS,
+                            DEFAULT_RETRY_MAX_DELAY_SECS,
+                            DEFAULT_RETRY_BACKOFF_MULTIPLIER,
+                        ),
+                        |p| {
+                            (
+                                p.retry_initial_delay_secs,
+                                p.retry_max_delay_secs,
+                                p.retry_backoff_multiplier,
+                            )
+                        },
+                    );
+                    (policy.0, policy.1, policy.2, pid)
+                };
+
+                let Some((old_exp, new_status, next_attempt_at, will_retry, reason, updated_part)) =
+                    guard.partitions.get_mut(&part_row_id).and_then(|part| {
+                        if part.status != PartitionStatus::Leased {
+                            return None;
+                        }
+                        let reason = format!(
+                            "Partition {} timed out after exceeding {timeout_secs}s limit",
+                            part.partition_id
+                        );
+                        let old_exp = part.lease_expires_at;
+                        let will_retry = part.attempts < part.max_attempts;
+                        let (new_status, scheduled_next_attempt) = if will_retry {
+                            let delay_secs = compute_retry_backoff_secs(
+                                part.attempts,
+                                retry_initial_delay_secs,
+                                retry_max_delay_secs,
+                                retry_backoff_multiplier,
+                                part_row_id,
+                                now,
+                            );
+                            (
+                                PartitionStatus::Pending,
+                                Some(now + SignedDuration::from_secs(delay_secs)),
+                            )
+                        } else {
+                            (PartitionStatus::Failed, None)
+                        };
+                        part.status = new_status;
+                        part.lease_owner = None;
+                        part.lease_expires_at = None;
+                        part.next_attempt_at = scheduled_next_attempt;
+                        close_active_attempt_interval(
+                            &mut part.attempt_history,
+                            now,
+                            PartitionAttemptOutcome::Failed,
+                            Some("timeout".to_owned()),
+                        );
+                        part.error_kind = Some("timeout".to_owned());
+                        part.error_detail = Some(reason.clone());
+                        if !will_retry {
+                            part.finished_at.get_or_insert(now);
+                        }
+                        Some((
+                            old_exp,
+                            new_status,
+                            scheduled_next_attempt,
+                            will_retry,
+                            reason,
+                            part.clone(),
+                        ))
+                    })
+                else {
+                    continue;
+                };
+
+                guard.record_partition_status_transition(
+                    run_id,
+                    Some(PartitionStatus::Leased),
+                    new_status,
+                );
+                if let Some(exp) = old_exp {
+                    guard.lease_expiries.remove(&(exp, part_row_id));
+                }
+
+                let mut pipeline_alert = None;
+                if will_retry {
+                    if let Some(next_at) = next_attempt_at {
+                        guard.delayed_retries.insert((next_at, part_row_id));
+                    }
+                } else {
+                    let transitioned_pid = if let Some(run) = guard.runs.get_mut(&run_id) {
+                        let already_failed = run.status == RunStatus::Failed;
+                        run.finished_at = Some(now);
+                        if run.failure_reason.is_none() {
+                            run.failure_reason = Some(reason.clone());
+                        }
+                        if already_failed {
+                            None
+                        } else {
+                            run.pipeline_id
+                        }
+                    } else {
+                        None
+                    };
+                    guard.set_run_status(run_id, RunStatus::Failed);
+                    guard.deactivate_run_indexes(run_id);
+
+                    let sibling_ids: Vec<Uuid> = guard
+                        .partitions_by_run
+                        .get(&run_id)
+                        .map(|entries| entries.iter().map(|&(_, id)| id).collect())
+                        .unwrap_or_default();
+                    for sibling_id in sibling_ids {
+                        if sibling_id == part_row_id {
+                            continue;
+                        }
+                        let sibling_exp = guard.partitions.get_mut(&sibling_id).and_then(|part| {
+                            if part.status != PartitionStatus::Leased {
+                                return None;
+                            }
+                            let exp = part.lease_expires_at;
+                            close_active_attempt_interval(
+                                &mut part.attempt_history,
+                                now,
+                                PartitionAttemptOutcome::Failed,
+                                Some("timeout".to_owned()),
+                            );
+                            part.status = PartitionStatus::Failed;
+                            part.lease_owner = None;
+                            part.lease_expires_at = None;
+                            part.next_attempt_at = None;
+                            part.error_kind = Some("timeout".to_owned());
+                            part.error_detail = Some(reason.clone());
+                            part.finished_at.get_or_insert(now);
+                            Some(exp)
+                        });
+                        if let Some(exp) = sibling_exp {
+                            guard.record_partition_status_transition(
+                                run_id,
+                                Some(PartitionStatus::Leased),
+                                PartitionStatus::Failed,
+                            );
+                            if let Some(exp_ts) = exp {
+                                guard.lease_expiries.remove(&(exp_ts, sibling_id));
+                            }
+                        }
+                    }
+
+                    if let Some(pid) = transitioned_pid {
+                        pipeline_alert = guard
+                            .mutate_pipeline(pid, |pipeline| {
+                                let mut alert = None;
+                                if pipeline.consecutive_failures == 0
+                                    || pipeline.first_failure_at.is_none()
+                                {
+                                    pipeline.first_failure_at = Some(now);
+                                }
+                                pipeline.consecutive_failures =
+                                    pipeline.consecutive_failures.saturating_add(1);
+
+                                if pipeline.schedule_cron.is_some()
+                                    && pipeline.schedule_enabled
+                                    && let Some(first_at) = pipeline.first_failure_at
+                                {
+                                    let elapsed_secs =
+                                        now.as_second().saturating_sub(first_at.as_second());
+                                    let mut auto_disabled = false;
+
+                                    if let Some(disable_count) = pipeline.failure_auto_disable_count
+                                    {
+                                        let required_secs =
+                                            i64::from(pipeline.failure_auto_disable_window_hours)
+                                                .saturating_mul(3600);
+                                        if pipeline.consecutive_failures >= disable_count
+                                            && elapsed_secs >= required_secs
+                                        {
+                                            for entry in &mut pipeline.schedules {
+                                                entry.enabled = false;
+                                                entry.next_run_at = None;
+                                            }
+                                            sync_pipeline_schedule_projections(pipeline);
+                                            pipeline.auto_disabled_at = Some(now);
+                                            pipeline.auto_disable_reason =
+                                                Some(format_auto_disable_reason(
+                                                    pipeline.consecutive_failures,
+                                                    pipeline.failure_auto_disable_window_hours,
+                                                    "timeout",
+                                                ));
+                                            auto_disabled = true;
+                                            alert = Some(PipelineFailureAlert::AutoDisabled {
+                                                pipeline: pipeline.clone(),
+                                            });
+                                        }
+                                    }
+
+                                    if !auto_disabled
+                                        && pipeline.failure_warning_sent_at.is_none()
+                                        && let Some(warn_count) = pipeline.failure_warning_count
+                                    {
+                                        let required_secs =
+                                            i64::from(pipeline.failure_warning_window_hours)
+                                                .saturating_mul(3600);
+                                        if pipeline.consecutive_failures >= warn_count
+                                            && elapsed_secs >= required_secs
+                                        {
+                                            pipeline.failure_warning_sent_at = Some(now);
+                                            alert = Some(PipelineFailureAlert::Warning {
+                                                pipeline: pipeline.clone(),
+                                            });
+                                        }
+                                    }
+                                }
+                                alert
+                            })
+                            .flatten();
+
+                        if let Some(PipelineFailureAlert::AutoDisabled { ref pipeline }) =
+                            pipeline_alert
+                        {
+                            audit_events.push(AuditEvent {
+                                actor_id: None,
+                                actor_role: "system:scheduler".to_owned(),
+                                action: "pipeline.schedule.auto_disabled".to_owned(),
+                                resource_kind: "pipeline".to_owned(),
+                                resource_id: pid.to_string(),
+                                metadata: json!({
+                                    "pipeline_id": pid,
+                                    "name": pipeline.name,
+                                    "run_id": run_id,
+                                    "consecutive_failures": pipeline.consecutive_failures,
+                                    "window_hours": pipeline.failure_auto_disable_window_hours,
+                                    "error_kind": "timeout",
+                                    "reason": pipeline.auto_disable_reason,
+                                }),
+                            });
+                        }
+                    }
+                }
+
+                audit_events.push(AuditEvent {
+                    actor_id: None,
+                    actor_role: "system:scheduler".to_owned(),
+                    action: "partition.timeout".to_owned(),
+                    resource_kind: "run_partition".to_owned(),
+                    resource_id: part_row_id.to_string(),
+                    metadata: json!({
+                        "run_id": run_id,
+                        "pipeline_id": pipeline_id,
+                        "partition_id": updated_part.partition_id,
+                        "timeout_secs": timeout_secs,
+                        "will_retry": will_retry,
+                        "reason": reason,
+                    }),
+                });
+
+                if let Some(mut run_snapshot) = guard.runs.get(&run_id).cloned() {
+                    run_snapshot.partitions = guard.run_partitions_for(run_id);
+                    let pipeline_snapshot =
+                        pipeline_id.and_then(|pid| guard.pipelines.get(&pid).cloned());
+                    outcomes.push(TimeoutWatchdogOutcome::PartitionTimedOut {
+                        partition: Box::new(updated_part),
+                        run: run_snapshot,
+                        pipeline: pipeline_snapshot,
+                        pipeline_alert,
+                        timeout_secs,
+                        will_retry,
+                        reason,
+                    });
+                }
+            }
+
+            (outcomes, audit_events)
+        };
+
+        for event in audit_events {
+            self.append_audit(event).await?;
+        }
+
+        Ok(outcomes)
+    }
+
     async fn record_worker_activity(
         &self,
         worker_id: &str,
@@ -13617,6 +14425,7 @@ impl MetadataStore for InMemoryStore {
                             transform_params: override_spec.transform_params.clone(),
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         }
                     } else {
                         let action = resolve_added_column_default_action(
@@ -13638,6 +14447,7 @@ impl MetadataStore for InMemoryStore {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         }
                     }
                 };
@@ -17005,6 +17815,12 @@ impl MetadataStore for InMemoryStore {
             req.retry_backoff_multiplier,
             None,
         )?;
+        let execution_limits = resolve_execution_limits(
+            Some(req.max_concurrent_partitions),
+            Some(req.run_timeout_secs),
+            Some(req.partition_timeout_secs),
+            None,
+        )?;
         let now = Timestamp::now();
         let schedules = if let Some(ref inputs) = req.schedules {
             validate_and_resolve_schedule_entries(inputs, &[], now)?
@@ -17131,6 +17947,9 @@ impl MetadataStore for InMemoryStore {
                     retry_initial_delay_secs: retry_policy.initial_delay_secs,
                     retry_max_delay_secs: retry_policy.max_delay_secs,
                     retry_backoff_multiplier: retry_policy.backoff_multiplier,
+                    max_concurrent_partitions: execution_limits.max_concurrent_partitions,
+                    run_timeout_secs: execution_limits.run_timeout_secs,
+                    partition_timeout_secs: execution_limits.partition_timeout_secs,
                     destination_namespace_mode: naming.namespace_mode,
                     destination_namespace_format: naming.namespace_format,
                     destination_table_prefix: naming.table_prefix,
@@ -17166,6 +17985,9 @@ impl MetadataStore for InMemoryStore {
                         "retry_initial_delay_secs": pipeline.retry_initial_delay_secs,
                         "retry_max_delay_secs": pipeline.retry_max_delay_secs,
                         "retry_backoff_multiplier": pipeline.retry_backoff_multiplier,
+                        "max_concurrent_partitions": pipeline.max_concurrent_partitions,
+                        "run_timeout_secs": pipeline.run_timeout_secs,
+                        "partition_timeout_secs": pipeline.partition_timeout_secs,
                         "destination_namespace_mode": pipeline.destination_namespace_mode.as_str(),
                         "destination_namespace_format": pipeline.destination_namespace_format,
                         "destination_table_prefix": pipeline.destination_table_prefix,
@@ -17414,6 +18236,9 @@ impl MetadataStore for InMemoryStore {
                 retry_initial_delay_secs: source.retry_initial_delay_secs,
                 retry_max_delay_secs: source.retry_max_delay_secs,
                 retry_backoff_multiplier: source.retry_backoff_multiplier,
+                max_concurrent_partitions: source.max_concurrent_partitions,
+                run_timeout_secs: source.run_timeout_secs,
+                partition_timeout_secs: source.partition_timeout_secs,
                 destination_namespace_mode: naming.namespace_mode,
                 destination_namespace_format: naming.namespace_format,
                 destination_table_prefix: naming.table_prefix,
@@ -17588,6 +18413,12 @@ impl MetadataStore for InMemoryStore {
                     req.retry_backoff_multiplier,
                     Some(&existing),
                 )?;
+                let execution_limits = resolve_execution_limits(
+                    req.max_concurrent_partitions,
+                    req.run_timeout_secs,
+                    req.partition_timeout_secs,
+                    Some(&existing),
+                )?;
                 let sink = guard
                     .sinks
                     .get(&next_sink_id)
@@ -17727,6 +18558,9 @@ impl MetadataStore for InMemoryStore {
                     retry_initial_delay_secs: retry_policy.initial_delay_secs,
                     retry_max_delay_secs: retry_policy.max_delay_secs,
                     retry_backoff_multiplier: retry_policy.backoff_multiplier,
+                    max_concurrent_partitions: execution_limits.max_concurrent_partitions,
+                    run_timeout_secs: execution_limits.run_timeout_secs,
+                    partition_timeout_secs: execution_limits.partition_timeout_secs,
                     destination_namespace_mode: naming.namespace_mode,
                     destination_namespace_format: naming.namespace_format,
                     destination_table_prefix: naming.table_prefix,
@@ -17766,6 +18600,9 @@ impl MetadataStore for InMemoryStore {
                         "retry_initial_delay_secs": updated.retry_initial_delay_secs,
                         "retry_max_delay_secs": updated.retry_max_delay_secs,
                         "retry_backoff_multiplier": updated.retry_backoff_multiplier,
+                        "max_concurrent_partitions": updated.max_concurrent_partitions,
+                        "run_timeout_secs": updated.run_timeout_secs,
+                        "partition_timeout_secs": updated.partition_timeout_secs,
                         "post_job_script_count": updated.post_job_scripts.len(),
                     }),
                 };
@@ -17856,6 +18693,9 @@ impl MetadataStore for InMemoryStore {
                 retry_initial_delay_secs: pipeline.retry_initial_delay_secs,
                 retry_max_delay_secs: pipeline.retry_max_delay_secs,
                 retry_backoff_multiplier: pipeline.retry_backoff_multiplier,
+                max_concurrent_partitions: pipeline.max_concurrent_partitions,
+                run_timeout_secs: pipeline.run_timeout_secs,
+                partition_timeout_secs: pipeline.partition_timeout_secs,
                 destination_namespace_mode: pipeline.destination_namespace_mode,
                 destination_namespace_format: pipeline.destination_namespace_format.clone(),
                 destination_table_prefix: pipeline.destination_table_prefix.clone(),
@@ -17956,6 +18796,12 @@ impl MetadataStore for InMemoryStore {
             Some(cfg.retry_initial_delay_secs),
             Some(cfg.retry_max_delay_secs),
             Some(cfg.retry_backoff_multiplier),
+            None,
+        )?;
+        let execution_limits = resolve_execution_limits(
+            Some(cfg.max_concurrent_partitions),
+            Some(cfg.run_timeout_secs),
+            Some(cfg.partition_timeout_secs),
             None,
         )?;
         let now = Timestamp::now();
@@ -18149,6 +18995,9 @@ impl MetadataStore for InMemoryStore {
                             retry_initial_delay_secs: retry_policy.initial_delay_secs,
                             retry_max_delay_secs: retry_policy.max_delay_secs,
                             retry_backoff_multiplier: retry_policy.backoff_multiplier,
+                            max_concurrent_partitions: execution_limits.max_concurrent_partitions,
+                            run_timeout_secs: execution_limits.run_timeout_secs,
+                            partition_timeout_secs: execution_limits.partition_timeout_secs,
                             destination_namespace_mode: naming.namespace_mode,
                             destination_namespace_format: naming.namespace_format,
                             destination_table_prefix: naming.table_prefix,
@@ -18203,6 +19052,9 @@ impl MetadataStore for InMemoryStore {
                             retry_initial_delay_secs: retry_policy.initial_delay_secs,
                             retry_max_delay_secs: retry_policy.max_delay_secs,
                             retry_backoff_multiplier: retry_policy.backoff_multiplier,
+                            max_concurrent_partitions: execution_limits.max_concurrent_partitions,
+                            run_timeout_secs: execution_limits.run_timeout_secs,
+                            partition_timeout_secs: execution_limits.partition_timeout_secs,
                             destination_namespace_mode: naming.namespace_mode,
                             destination_namespace_format: naming.namespace_format,
                             destination_table_prefix: naming.table_prefix,
@@ -18412,6 +19264,12 @@ impl MetadataStore for InMemoryStore {
                 req.retry_backoff_multiplier,
                 Some(pipeline),
             )?;
+            let execution_limits = resolve_execution_limits(
+                req.max_concurrent_partitions,
+                req.run_timeout_secs,
+                req.partition_timeout_secs,
+                Some(pipeline),
+            )?;
 
             let was_enabled = pipeline.schedule_enabled;
             let was_auto_disabled = pipeline.auto_disabled_at.is_some();
@@ -18480,6 +19338,9 @@ impl MetadataStore for InMemoryStore {
                     pipeline.retry_initial_delay_secs = retry_policy.initial_delay_secs;
                     pipeline.retry_max_delay_secs = retry_policy.max_delay_secs;
                     pipeline.retry_backoff_multiplier = retry_policy.backoff_multiplier;
+                    pipeline.max_concurrent_partitions = execution_limits.max_concurrent_partitions;
+                    pipeline.run_timeout_secs = execution_limits.run_timeout_secs;
+                    pipeline.partition_timeout_secs = execution_limits.partition_timeout_secs;
 
                     if pipeline.schedule_enabled && (!was_enabled || was_auto_disabled) {
                         pipeline.consecutive_failures = 0;
@@ -18516,6 +19377,9 @@ impl MetadataStore for InMemoryStore {
                     "retry_initial_delay_secs": updated.retry_initial_delay_secs,
                     "retry_max_delay_secs": updated.retry_max_delay_secs,
                     "retry_backoff_multiplier": updated.retry_backoff_multiplier,
+                    "max_concurrent_partitions": updated.max_concurrent_partitions,
+                    "run_timeout_secs": updated.run_timeout_secs,
+                    "partition_timeout_secs": updated.partition_timeout_secs,
                 }),
             };
             Ok((updated, audit_event))
@@ -20527,8 +21391,15 @@ impl MetadataStore for InMemoryStore {
                 (total, page)
             }
         };
-        if include_partitions {
-            for run in &mut page {
+        for run in &mut page {
+            if let Some(pid) = run.pipeline_id
+                && let Some(pipeline) = guard.pipelines.get(&pid)
+            {
+                run.connection_id.get_or_insert(pipeline.connection_id);
+                run.sink_id.get_or_insert(pipeline.sink_id);
+                run.policy_id.get_or_insert(pipeline.policy_id);
+            }
+            if include_partitions {
                 run.partitions = guard.run_partitions_for(run.id);
             }
         }
@@ -20554,6 +21425,13 @@ impl MetadataStore for InMemoryStore {
                 resource: "run",
                 id: run_id.to_string(),
             })?;
+        if let Some(pid) = run.pipeline_id
+            && let Some(pipeline) = guard.pipelines.get(&pid)
+        {
+            run.connection_id.get_or_insert(pipeline.connection_id);
+            run.sink_id.get_or_insert(pipeline.sink_id);
+            run.policy_id.get_or_insert(pipeline.policy_id);
+        }
         run.partitions = guard.run_partitions_for(run_id);
         Ok(run)
     }
@@ -21328,6 +22206,8 @@ impl MetadataStore for InMemoryStore {
                         part.next_attempt_at = None;
                         part.error_kind = None;
                         part.error_detail = None;
+                        part.failure_origin = None;
+                        part.error_category = None;
                         part.finished_at = None;
                         if was_failed {
                             part.max_attempts =
@@ -21412,6 +22292,7 @@ impl MetadataStore for InMemoryStore {
 
                 if let Some(run) = guard.runs.get_mut(&run_id) {
                     run.finished_at = None;
+                    run.failure_reason = None;
                 }
                 guard.set_run_status(run_id, RunStatus::Running);
 
@@ -21543,6 +22424,42 @@ impl MetadataStore for InMemoryStore {
     ) -> Result<RunPartition> {
         let ttl_secs = clamp_lease_ttl(req.lease_ttl_secs);
         let mut guard = self.write()?;
+        let (run_id_check, attempt_started_at) = {
+            let part = guard
+                .partitions
+                .get(&partition_row_id)
+                .ok_or(ServerError::NotFound {
+                    resource: "run_partition",
+                    id: partition_row_id.to_string(),
+                })?;
+            if part.status != PartitionStatus::Leased
+                || part.lease_owner.as_deref() != Some(req.worker_id.as_str())
+            {
+                return Err(ServerError::Conflict(
+                    "partition lease is no longer owned by this worker".to_owned(),
+                ));
+            }
+            (part.run_id, current_attempt_started_at(part))
+        };
+        if let Some(run) = guard.runs.get(&run_id_check)
+            && let Some(pipeline) = run.pipeline_id.and_then(|pid| guard.pipelines.get(&pid))
+        {
+            if let Some(run_timeout) = pipeline.run_timeout_secs
+                && now >= run.started_at + SignedDuration::from_secs(i64::from(run_timeout))
+            {
+                return Err(ServerError::Conflict(
+                    "partition lease revoked: run execution timeout exceeded".to_owned(),
+                ));
+            }
+            if let Some(part_timeout) = pipeline.partition_timeout_secs
+                && let Some(started) = attempt_started_at
+                && now >= started + SignedDuration::from_secs(i64::from(part_timeout))
+            {
+                return Err(ServerError::Conflict(
+                    "partition lease revoked: partition execution timeout exceeded".to_owned(),
+                ));
+            }
+        }
         let (run_id, old_exp, new_exp, can_reclaim, updated) = {
             let part =
                 guard
@@ -21552,13 +22469,6 @@ impl MetadataStore for InMemoryStore {
                         resource: "run_partition",
                         id: partition_row_id.to_string(),
                     })?;
-            if part.status != PartitionStatus::Leased
-                || part.lease_owner.as_deref() != Some(req.worker_id.as_str())
-            {
-                return Err(ServerError::Conflict(
-                    "partition lease is no longer owned by this worker".to_owned(),
-                ));
-            }
             let old_exp = part.lease_expires_at;
             let new_exp = now + SignedDuration::from_secs(ttl_secs);
             part.lease_expires_at = Some(new_exp);
@@ -21680,6 +22590,33 @@ impl MetadataStore for InMemoryStore {
                 );
                 part.error_kind = Some(req.error_kind);
                 part.error_detail = Some(crate::store::sanitize_error_detail(&req.error_detail));
+                part.failure_origin = req
+                    .failure_origin
+                    .as_deref()
+                    .map(crate::store::sanitize_error_detail)
+                    .filter(|value| {
+                        matches!(
+                            value.as_str(),
+                            "source" | "sink" | "policy" | "worker" | "control_plane"
+                        )
+                    });
+                part.error_category = req
+                    .error_category
+                    .as_deref()
+                    .map(crate::store::sanitize_error_detail)
+                    .filter(|value| {
+                        matches!(
+                            value.as_str(),
+                            "auth"
+                                | "config"
+                                | "rate_limit"
+                                | "transient"
+                                | "data"
+                                | "lease_lost"
+                                | "bug"
+                                | "timeout"
+                        )
+                    });
                 if !can_retry {
                     part.next_attempt_at = None;
                     part.finished_at.get_or_insert(now);
@@ -26217,6 +27154,7 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+                                    fk_override: false,
                                 },
                                 PolicyColumnRule {
                                     column: "status".to_owned(),
@@ -26227,10 +27165,12 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+                                    fk_override: false,
                                 },
                             ],
                             rows: vec![],
                         }],
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -26278,6 +27218,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -28197,9 +29140,11 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             }],
                             rows: vec![],
                         }],
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -28246,6 +29191,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -28325,6 +29273,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -28390,10 +29341,12 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: vec![],
                 })
                 .collect(),
+            virtual_foreign_keys: Vec::new(),
         }
     }
 
@@ -29434,6 +30387,7 @@ mod tests {
                     definition: PolicyDefinition {
                         tables,
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -29479,6 +30433,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -29499,6 +30456,7 @@ mod tests {
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             })
             .collect();
         let (op, pipeline) = setup_lineage_test_pipeline(
@@ -29691,6 +30649,7 @@ mod tests {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         },
                         PolicyColumnRule {
                             column: "raw_notes".to_owned(),
@@ -29701,6 +30660,7 @@ mod tests {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         },
                         PolicyColumnRule {
                             column: "id".to_owned(),
@@ -29711,6 +30671,7 @@ mod tests {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         },
                     ],
                     rows: vec![],
@@ -29730,6 +30691,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: vec![],
                 },
@@ -29915,6 +30877,7 @@ mod tests {
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             }],
             rows: vec![],
         }]
@@ -29993,6 +30956,8 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "retry".to_owned(),
                     retryable: true,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0,
@@ -30308,6 +31273,8 @@ mod tests {
                     error_kind: "io".to_owned(),
                     error_detail: "transient".to_owned(),
                     retryable: true,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0,
@@ -30347,6 +31314,8 @@ mod tests {
                     error_kind: "corrupt".to_owned(),
                     error_detail: "fatal".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
             )
@@ -30391,6 +31360,8 @@ mod tests {
                     error_kind: "io".to_owned(),
                     error_detail: "late retryable".to_owned(),
                     retryable: true,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
             )
@@ -30618,6 +31589,8 @@ mod tests {
                             write_manifest: None,
                             error_kind: None,
                             error_detail: None,
+                            failure_origin: None,
+                            error_category: None,
                             started_at: None,
                             finished_at: None,
                             wave_index: None,
@@ -30630,6 +31603,9 @@ mod tests {
                     id: hist_run_id,
                     pipeline_id: Some(pipeline.id),
                     pipeline_name: Some(pipeline.name.clone()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     snapshot_id: None,
                     policy_version_id: committed_sample.policy_version_id,
                     status: RunStatus::Committed,
@@ -30659,6 +31635,7 @@ mod tests {
                     selected_tables: None,
                     policy_tables_total: None,
                     clear_only: false,
+                    failure_reason: None,
                 });
             }
             assert!(guard.partitions.len() >= 10_244);
@@ -31073,9 +32050,11 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         }
     }
 
@@ -31608,6 +32587,9 @@ mod tests {
             id,
             pipeline_id: Some(pipeline.id),
             pipeline_name: Some(pipeline.name.clone()),
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
             snapshot_id: None,
             policy_version_id,
             status,
@@ -31637,6 +32619,7 @@ mod tests {
             selected_tables: None,
             policy_tables_total: None,
             clear_only: false,
+            failure_reason: None,
         };
 
         store
@@ -31970,6 +32953,8 @@ mod tests {
                     write_manifest: None,
                     error_kind: None,
                     error_detail: None,
+                    failure_origin: None,
+                    error_category: None,
                     started_at: None,
                     finished_at: None,
                     wave_index: None,
@@ -31987,6 +32972,9 @@ mod tests {
                     id: run_id,
                     pipeline_id: Some(pipe_id),
                     pipeline_name: Some(pipeline_a.name.clone()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     snapshot_id: None,
                     policy_version_id: committed.policy_version_id,
                     status,
@@ -32016,6 +33004,7 @@ mod tests {
                     selected_tables: None,
                     policy_tables_total: None,
                     clear_only: false,
+                    failure_reason: None,
                 });
             }
             assert!(
@@ -32174,6 +33163,8 @@ mod tests {
                         write_manifest: None,
                         error_kind: None,
                         error_detail: None,
+                        failure_origin: None,
+                        error_category: None,
                         started_at: None,
                         finished_at: None,
                         wave_index: None,
@@ -32189,6 +33180,9 @@ mod tests {
                     id: hist_run_id,
                     pipeline_id: Some(pipeline.id),
                     pipeline_name: Some(pipeline.name.clone()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     snapshot_id: None,
                     policy_version_id: live_run.policy_version_id,
                     status: RunStatus::Committed,
@@ -32218,6 +33212,7 @@ mod tests {
                     selected_tables: None,
                     policy_tables_total: None,
                     clear_only: false,
+                    failure_reason: None,
                 });
                 expected_newest_first.push(hist_run_id);
             }
@@ -32286,6 +33281,9 @@ mod tests {
                     id: run_id,
                     pipeline_id: Some(pipe_id),
                     pipeline_name: Some(pipeline.name.clone()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     snapshot_id: None,
                     policy_version_id: Uuid::new_v4(),
                     status: RunStatus::Committed,
@@ -32315,6 +33313,7 @@ mod tests {
                     selected_tables: None,
                     policy_tables_total: None,
                     clear_only: false,
+                    failure_reason: None,
                 });
                 expected_all_newest_first.push(run_id);
                 if pipe_id == pipeline.id {
@@ -32435,6 +33434,9 @@ mod tests {
                     id: run_id,
                     pipeline_id: Some(pipeline.id),
                     pipeline_name: Some(pipeline.name.clone()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     snapshot_id: None,
                     policy_version_id: Uuid::new_v4(),
                     status,
@@ -32464,6 +33466,7 @@ mod tests {
                     selected_tables: None,
                     policy_tables_total: None,
                     clear_only: false,
+                    failure_reason: None,
                 });
             }
         }
@@ -33898,6 +34901,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -34360,6 +35364,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             },
@@ -34921,6 +35926,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -35025,6 +36033,8 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "sink write timeout".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
             )
@@ -35243,6 +36253,8 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "timeout".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
             )
@@ -35315,6 +36327,8 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "timeout 2".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
             )
@@ -35434,6 +36448,8 @@ mod tests {
                         error_kind: "transient".to_owned(),
                         error_detail: "write timeout".to_owned(),
                         retryable: false,
+                        failure_origin: None,
+                        error_category: None,
                         log_entries: Vec::new(),
                     },
                 )
@@ -35709,6 +36725,8 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "retryable io error".to_owned(),
                     retryable: true,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(65),
@@ -35726,6 +36744,8 @@ mod tests {
                     error_kind: "fatal".to_owned(),
                     error_detail: "terminal p1 error".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(70),
@@ -35742,6 +36762,8 @@ mod tests {
                     error_kind: "fatal".to_owned(),
                     error_detail: "terminal p2 error".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(71),
@@ -35923,6 +36945,8 @@ mod tests {
                         error_kind: "transient".to_owned(),
                         error_detail: "io timeout".to_owned(),
                         retryable: false,
+                        failure_origin: None,
+                        error_category: None,
                         log_entries: Vec::new(),
                     },
                 )
@@ -36111,6 +37135,8 @@ mod tests {
                         error_kind: "transient".to_owned(),
                         error_detail: "synthetic failure".to_owned(),
                         retryable: false,
+                        failure_origin: None,
+                        error_category: None,
                         log_entries: Vec::new(),
                     },
                 )
@@ -36145,6 +37171,8 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "synthetic failure".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
             )
@@ -36638,6 +37666,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "email".to_owned(),
@@ -36648,10 +37677,12 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let v1 = store
             .create_policy_version(
@@ -37338,10 +38369,12 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             }],
                             rows: vec![],
                         }],
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -37387,6 +38420,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -38616,6 +39652,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -39402,10 +40441,12 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: vec![],
                 }],
                 subsetting: None,
+                virtual_foreign_keys: Vec::new(),
             },
             definition_hash: "hash".to_owned(),
             created_at: Timestamp::now(),
@@ -39494,6 +40535,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
@@ -39830,6 +40872,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "mrn".to_owned(),
@@ -39840,10 +40883,12 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         store
             .create_policy_version(
@@ -40133,6 +41178,7 @@ mod tests {
                                         transform_params: None,
                                         preset_id: None,
                                         comment: None,
+                                        fk_override: false,
                                     }
                                 })
                                 .collect();
@@ -40158,6 +41204,7 @@ mod tests {
                         definition: PolicyDefinition {
                             subsetting: None,
                             tables,
+                            virtual_foreign_keys: Vec::new(),
                         },
                         definition_hash: format!("hash-{p_idx}-{version}"),
                         created_at: Timestamp::now(),
@@ -40309,10 +41356,12 @@ mod tests {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         })
                         .collect(),
                     rows: Vec::new(),
                 }],
+                virtual_foreign_keys: Vec::new(),
             },
             definition_hash: format!("hash-{policy_id}-{version}"),
             created_at: Timestamp::now(),
@@ -40646,6 +41695,7 @@ mod tests {
                                 }),
                                 preset_id: Some(preset_a.id),
                                 comment: None,
+                                fk_override: false,
                             }],
                             rows: vec![PolicyRowRule {
                                 exclude_when: None,
@@ -40653,6 +41703,7 @@ mod tests {
                                 column_overrides: row_overrides,
                             }],
                         }],
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -40701,9 +41752,11 @@ mod tests {
                                 }),
                                 preset_id: Some(preset_a.id),
                                 comment: None,
+                                fk_override: false,
                             }],
                             rows: Vec::new(),
                         }],
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -40890,9 +41943,11 @@ mod tests {
                                 transform_params: None,
                                 preset_id: Some(preset_b.id),
                                 comment: None,
+                                fk_override: false,
                             }],
                             rows: Vec::new(),
                         }],
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -41062,6 +42117,7 @@ mod tests {
                                         transform_params: None,
                                         preset_id: None,
                                         comment: None,
+                                        fk_override: false,
                                     }
                                 })
                                 .collect();
@@ -41087,6 +42143,7 @@ mod tests {
                         definition: PolicyDefinition {
                             subsetting: None,
                             tables,
+                            virtual_foreign_keys: Vec::new(),
                         },
                         definition_hash: format!("bench-hash-{p_idx}-{version}"),
                         created_at: Timestamp::now(),
@@ -41266,6 +42323,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
@@ -41443,6 +42501,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
@@ -43282,6 +44341,9 @@ mod tests {
             id: run_id,
             pipeline_id,
             pipeline_name: Some("pipe-synth".to_owned()),
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
             snapshot_id: None,
             policy_version_id,
             status,
@@ -43311,6 +44373,7 @@ mod tests {
             selected_tables: None,
             policy_tables_total: None,
             clear_only: false,
+            failure_reason: None,
         };
 
         // Insert active Planned run on (pipe_a, pv_a, t1).
@@ -43532,6 +44595,8 @@ mod tests {
                     error_kind: "synthetic_error".to_owned(),
                     error_detail: "synthetic failure".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(1),
@@ -43598,6 +44663,8 @@ mod tests {
                     error_kind: "synthetic_error".to_owned(),
                     error_detail: "synthetic failure".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(1),
@@ -43660,6 +44727,8 @@ mod tests {
                     error_kind: "synthetic_error".to_owned(),
                     error_detail: "synthetic failure".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(11),
@@ -43779,6 +44848,9 @@ mod tests {
             id,
             pipeline_id: None,
             pipeline_name: Some("deleted-pipe".to_owned()),
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
             snapshot_id: None,
             policy_version_id: pvid,
             status,
@@ -43808,6 +44880,7 @@ mod tests {
             selected_tables: None,
             policy_tables_total: None,
             clear_only: false,
+            failure_reason: None,
         };
 
         // Seed terminal runs with even smaller UUIDs to confirm they are ignored.
@@ -44115,6 +45188,8 @@ mod tests {
                 FailPartitionRequest {
                     worker_id: "w-2".to_owned(),
                     retryable: true,
+                    failure_origin: None,
+                    error_category: None,
                     error_kind: "transient".to_owned(),
                     error_detail: "temporary io timeout".to_owned(),
                     log_entries: vec![],
@@ -44150,6 +45225,8 @@ mod tests {
                 FailPartitionRequest {
                     worker_id: "w-2".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     error_kind: "data".to_owned(),
                     error_detail: "sink write timeout".to_owned(),
                     log_entries: vec![],
@@ -44364,6 +45441,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -44405,6 +45485,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -44496,6 +45579,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await;
@@ -44711,6 +45797,9 @@ mod tests {
                             on_failure: PostJobFailurePolicy::FailRun,
                         }],
                         tag_ids: Vec::new(),
+                        max_concurrent_partitions: None,
+                        run_timeout_secs: None,
+                        partition_timeout_secs: None,
                     },
                 )
                 .await
@@ -44751,6 +45840,9 @@ mod tests {
                     destination_table_prefix: None,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -44877,6 +45969,9 @@ mod tests {
                     retry_initial_delay_secs: Some(10),
                     retry_max_delay_secs: Some(30),
                     retry_backoff_multiplier: Some(2.0),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -44923,6 +46018,8 @@ mod tests {
                         worker_id: format!("worker-{attempt}"),
                         error_kind: "transient".to_owned(),
                         error_detail: format!("rate limit #{attempt}"),
+                        failure_origin: None,
+                        error_category: None,
                         retryable: true,
                         log_entries: Vec::new(),
                     },
@@ -44987,6 +46084,8 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "still failing".to_owned(),
                     retryable: true,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 now,
@@ -45046,6 +46145,9 @@ mod tests {
                         retry_initial_delay_secs: init_d,
                         retry_max_delay_secs: max_d,
                         retry_backoff_multiplier: mult,
+                        max_concurrent_partitions: None,
+                        run_timeout_secs: None,
+                        partition_timeout_secs: None,
                     },
                 )
                 .await
@@ -45087,6 +46189,8 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "s3 503".to_owned(),
                     retryable: true,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0,
@@ -45191,6 +46295,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     })
                     .collect(),
                 rows: Vec::new(),
@@ -45198,6 +46303,7 @@ mod tests {
             .collect();
         PolicyDefinition {
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
             tables,
         }
     }
@@ -45288,6 +46394,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -45307,6 +46414,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     }],
                     rows: Vec::new(),
                 },
@@ -45321,6 +46429,7 @@ mod tests {
                     rows: Vec::new(),
                 },
             ],
+            virtual_foreign_keys: Vec::new(),
         };
         let index = PolicyTargetIndex::from_definition(&def);
 
@@ -45670,6 +46779,9 @@ mod tests {
                         destination_namespace_format: None,
                         destination_table_prefix: None,
                         tag_ids: Vec::new(),
+                        max_concurrent_partitions: None,
+                        run_timeout_secs: None,
+                        partition_timeout_secs: None,
                     },
                 )
                 .await
@@ -45795,6 +46907,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -46059,6 +47174,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -46088,6 +47206,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -46428,6 +47549,7 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+                                    fk_override: false,
                                 })
                                 .collect(),
                             rows: Vec::new(),
@@ -46452,6 +47574,7 @@ mod tests {
                         definition: PolicyDefinition {
                             subsetting: None,
                             tables,
+                            virtual_foreign_keys: Vec::new(),
                         },
                         definition_hash: format!("hash-{p_idx}-{version}"),
                         created_at: Timestamp::now(),
@@ -46616,6 +47739,9 @@ mod tests {
                     id: run_id,
                     pipeline_id: None,
                     pipeline_name: None,
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     policy_version_id: target_v9_id,
                     snapshot_id: None,
                     status: RunStatus::Running,
@@ -46651,6 +47777,8 @@ mod tests {
                         write_manifest: None,
                         error_kind: None,
                         error_detail: None,
+                        failure_origin: None,
+                        error_category: None,
                         started_at: Some(Timestamp::now()),
                         finished_at: Some(Timestamp::now()),
                         wave_index: None,
@@ -46666,6 +47794,7 @@ mod tests {
                     clear_only: false,
                     key_versions: BTreeMap::new(),
                     read_mode: PlannedReadMode::Streaming,
+                    failure_reason: None,
                 })
                 .expect("seed commit run");
             let t0 = Instant::now();
@@ -46696,6 +47825,9 @@ mod tests {
                     id: run_id,
                     pipeline_id: None,
                     pipeline_name: None,
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     policy_version_id: target_v9_id,
                     snapshot_id: None,
                     status: RunStatus::Failed,
@@ -46731,6 +47863,8 @@ mod tests {
                         write_manifest: None,
                         error_kind: Some("transient".to_owned()),
                         error_detail: Some("synthetic failure".to_owned()),
+                        failure_origin: None,
+                        error_category: None,
                         started_at: Some(Timestamp::now()),
                         finished_at: Some(Timestamp::now()),
                         wave_index: None,
@@ -46746,6 +47880,7 @@ mod tests {
                     clear_only: false,
                     key_versions: BTreeMap::new(),
                     read_mode: PlannedReadMode::Streaming,
+                    failure_reason: None,
                 })
                 .expect("seed retry run");
             let t0 = Instant::now();
@@ -46824,6 +47959,7 @@ mod tests {
             definition: PolicyDefinition {
                 subsetting: None,
                 tables: Vec::new(),
+                virtual_foreign_keys: Vec::new(),
             },
             definition_hash: hash.to_owned(),
             created_at: Timestamp::now(),
@@ -46917,9 +48053,11 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: Vec::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
 
         {
@@ -47160,6 +48298,7 @@ mod tests {
                     definition: PolicyDefinition {
                         subsetting: None,
                         tables: Vec::new(),
+                        virtual_foreign_keys: Vec::new(),
                     },
                     definition_hash: format!("hash-{policy_id}-{version}"),
                     created_at: Timestamp::now(),
@@ -47369,6 +48508,7 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             },
                             PolicyColumnRule {
                                 column: "raw_note".to_owned(),
@@ -47379,10 +48519,12 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             },
                         ],
                         rows: Vec::new(),
                     }],
+                    virtual_foreign_keys: Vec::new(),
                 },
                 definition_hash: "indexed-def-hash".to_owned(),
                 created_at: Timestamp::now(),
@@ -47395,6 +48537,9 @@ mod tests {
             id: run_id,
             pipeline_id: None,
             pipeline_name: None,
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
             policy_version_id: pv_id,
             snapshot_id: None,
             status: run_status,
@@ -47431,6 +48576,8 @@ mod tests {
                 error_kind: (part_status == PartitionStatus::Failed)
                     .then(|| "transient".to_owned()),
                 error_detail: (part_status == PartitionStatus::Failed).then(|| "failed".to_owned()),
+                failure_origin: None,
+                error_category: None,
                 started_at: Some(Timestamp::now()),
                 finished_at: Some(Timestamp::now()),
                 wave_index: None,
@@ -47446,6 +48593,7 @@ mod tests {
             clear_only: false,
             key_versions: BTreeMap::new(),
             read_mode: PlannedReadMode::Streaming,
+            failure_reason: None,
         };
 
         // 1. commit_run succeeds via indexed lookup without cloning PolicyVersion.
@@ -47674,6 +48822,9 @@ mod tests {
             id: run_id,
             pipeline_id: None,
             pipeline_name: Some("pipe-calib".to_owned()),
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
             snapshot_id: None,
             policy_version_id,
             status,
@@ -47703,6 +48854,7 @@ mod tests {
             policy_tables_total: None,
             clear_only: false,
             partitions: Vec::new(),
+            failure_reason: None,
         };
 
         // Non-eligible run is not indexed.
@@ -47963,6 +49115,9 @@ mod tests {
                 id: run_id,
                 pipeline_id: None,
                 pipeline_name: Some("seeded".to_owned()),
+                connection_id: None,
+                sink_id: None,
+                policy_id: None,
                 snapshot_id,
                 policy_version_id: pv_id,
                 status,
@@ -47992,6 +49147,7 @@ mod tests {
                 policy_tables_total: None,
                 clear_only: false,
                 partitions: Vec::new(),
+                failure_reason: None,
             });
             guard.partitions.insert(
                 part_id,
@@ -48018,6 +49174,8 @@ mod tests {
                     }),
                     error_kind: None,
                     error_detail: None,
+                    failure_origin: None,
+                    error_category: None,
                     started_at: Some(started_at),
                     finished_at: Some(started_at),
                     wave_index: None,
@@ -48131,6 +49289,9 @@ mod tests {
                         on_failure: PostJobFailurePolicy::FailRun,
                     }],
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -48472,6 +49633,9 @@ mod tests {
                     destination_table_prefix: None,
                     post_job_scripts: Vec::new(),
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -48642,6 +49806,9 @@ mod tests {
                 id: target_run_id,
                 pipeline_id: None,
                 pipeline_name: Some("target-pipe".to_owned()),
+                connection_id: None,
+                sink_id: None,
+                policy_id: None,
                 snapshot_id: Some(snap.id),
                 policy_version_id: target_pv2.id,
                 status: RunStatus::Committed,
@@ -48671,6 +49838,7 @@ mod tests {
                 policy_tables_total: None,
                 clear_only: false,
                 partitions: Vec::new(),
+                failure_reason: None,
             });
             guard.partitions.insert(
                 target_part_id,
@@ -48697,6 +49865,8 @@ mod tests {
                     }),
                     error_kind: None,
                     error_detail: None,
+                    failure_origin: None,
+                    error_category: None,
                     started_at: Some(base_ts),
                     finished_at: Some(base_ts),
                     wave_index: None,
@@ -48716,6 +49886,9 @@ mod tests {
                     id: run_id,
                     pipeline_id: None,
                     pipeline_name: Some("other-pipe".to_owned()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     snapshot_id: Some(snap.id),
                     policy_version_id: other_pv.id,
                     status: RunStatus::Committed,
@@ -48745,6 +49918,7 @@ mod tests {
                     policy_tables_total: None,
                     clear_only: false,
                     partitions: Vec::new(),
+                    failure_reason: None,
                 });
             }
         }
@@ -49312,6 +50486,9 @@ mod tests {
             id,
             pipeline_id,
             pipeline_name: Some("pipe-synth".to_owned()),
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
             snapshot_id: None,
             policy_version_id,
             status,
@@ -49341,6 +50518,7 @@ mod tests {
             selected_tables: None,
             policy_tables_total: None,
             clear_only: false,
+            failure_reason: None,
         }
     }
 
@@ -49877,6 +51055,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -49939,6 +51120,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -50108,6 +51292,8 @@ mod tests {
                     error_kind: "corrupt".to_owned(),
                     error_detail: "fatal test failure".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
             )
@@ -50351,6 +51537,9 @@ mod tests {
             destination_namespace_format: None,
             destination_table_prefix: None,
             tag_ids: Vec::new(),
+            max_concurrent_partitions: None,
+            run_timeout_secs: None,
+            partition_timeout_secs: None,
         };
 
         let first = store
@@ -50657,6 +51846,8 @@ mod tests {
             },
             error_kind: error_kind.map(str::to_owned),
             error_detail: error_kind.map(|k| format!("synthetic {k} error")),
+            failure_origin: None,
+            error_category: None,
             started_at: Some(t0),
             finished_at,
             wave_index: None,
@@ -50673,6 +51864,9 @@ mod tests {
             id,
             pipeline_id: Some(pipeline.id),
             pipeline_name: Some(pipeline.name.clone()),
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
             snapshot_id: None,
             policy_version_id: Uuid::new_v4(),
             status,
@@ -50706,6 +51900,7 @@ mod tests {
             selected_tables: None,
             policy_tables_total: None,
             clear_only: false,
+            failure_reason: None,
         };
 
         {
@@ -51077,6 +52272,8 @@ mod tests {
                                 } else {
                                     None
                                 },
+                                failure_origin: None,
+                                error_category: None,
                                 started_at: Some(started_at),
                                 finished_at: Some(finished_at),
                                 wave_index: None,
@@ -51092,6 +52289,9 @@ mod tests {
                     id: run_id,
                     pipeline_id: Some(pipeline.id),
                     pipeline_name: Some(pipeline.name.clone()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     snapshot_id: None,
                     policy_version_id: Uuid::new_v4(),
                     status: if is_last {
@@ -51134,6 +52334,7 @@ mod tests {
                     selected_tables: None,
                     policy_tables_total: None,
                     clear_only: false,
+                    failure_reason: None,
                 });
             }
         }
@@ -51225,6 +52426,8 @@ mod tests {
                     write_manifest: None,
                     error_kind: None,
                     error_detail: None,
+                    failure_origin: None,
+                    error_category: None,
                     started_at: Some(now),
                     finished_at: Some(now),
                     wave_index: None,
@@ -51250,6 +52453,8 @@ mod tests {
                     write_manifest: None,
                     error_kind: None,
                     error_detail: None,
+                    failure_origin: None,
+                    error_category: None,
                     started_at: None,
                     finished_at: None,
                     wave_index: None,
@@ -51271,6 +52476,9 @@ mod tests {
                     id: rid,
                     pipeline_id: Some(pipeline.id),
                     pipeline_name: Some(pipeline.name.clone()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     snapshot_id: None,
                     policy_version_id: Uuid::new_v4(),
                     status: RunStatus::Running,
@@ -51300,6 +52508,7 @@ mod tests {
                     selected_tables: None,
                     policy_tables_total: None,
                     clear_only: false,
+                    failure_reason: None,
                 });
             }
 
@@ -51819,6 +53028,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "ssn".to_owned(),
@@ -51829,6 +53039,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: Vec::new(),
@@ -52436,6 +53647,7 @@ mod tests {
                                     transform_params: None,
                                     preset_id: None,
                                     comment: None,
+                                    fk_override: false,
                                 }],
                                 rows: Vec::new(),
                                 mode: TableMode::DeIdentify,
@@ -52455,6 +53667,7 @@ mod tests {
                                         transform_params: None,
                                         preset_id: None,
                                         comment: None,
+                                        fk_override: false,
                                     },
                                     PolicyColumnRule {
                                         column: "customer_id".to_owned(),
@@ -52465,6 +53678,7 @@ mod tests {
                                         transform_params: None,
                                         preset_id: None,
                                         comment: None,
+                                        fk_override: false,
                                     },
                                 ],
                                 rows: Vec::new(),
@@ -52484,6 +53698,7 @@ mod tests {
                             cycle_break_edges: Vec::new(),
                             virtual_foreign_keys: Vec::new(),
                         }),
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -52531,6 +53746,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -52597,6 +53815,8 @@ mod tests {
                     error_kind: "transient".to_owned(),
                     error_detail: "connection reset".to_owned(),
                     retryable: true,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t1,
@@ -53037,6 +54257,7 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             },
                             PolicyColumnRule {
                                 column: "ssn".to_owned(),
@@ -53047,6 +54268,7 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             },
                             PolicyColumnRule {
                                 column: "ssn_alt".to_owned(),
@@ -53057,6 +54279,7 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             },
                             PolicyColumnRule {
                                 column: "ext_id".to_owned(),
@@ -53067,6 +54290,7 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             },
                         ],
                         rows: vec![],
@@ -53086,11 +54310,13 @@ mod tests {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         }],
                         rows: vec![],
                     },
                 ],
                 subsetting: None,
+                virtual_foreign_keys: Vec::new(),
             },
             definition_hash: "synthetic-hash".to_owned(),
             author_id: admin.id(),
@@ -53205,6 +54431,7 @@ mod tests {
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             });
             for c in 0..COLS_PER_TABLE {
                 let key_name = if t == 0 && c == 0 {
@@ -53221,6 +54448,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 });
             }
             tables.push(PolicyTableRule {
@@ -53242,6 +54470,7 @@ mod tests {
                     definition: PolicyDefinition {
                         tables,
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -53287,6 +54516,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -53699,6 +54931,9 @@ mod tests {
             id,
             pipeline_id: Some(pipeline.id),
             pipeline_name: Some(pipeline.name.clone()),
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
             snapshot_id: None,
             policy_version_id,
             status,
@@ -53728,6 +54963,7 @@ mod tests {
             selected_tables: None,
             policy_tables_total: None,
             clear_only: false,
+            failure_reason: None,
         };
 
         let make_part = |run_id: Uuid,
@@ -53751,6 +54987,8 @@ mod tests {
             write_manifest: None,
             error_kind: error_kind.map(str::to_owned),
             error_detail: error_kind.map(|k| format!("synthetic {k}")),
+            failure_origin: None,
+            error_category: None,
             started_at: Some(base_ts),
             finished_at: Some(ts(5)),
             wave_index: None,
@@ -54223,6 +55461,8 @@ mod tests {
                         write_manifest: None,
                         error_kind: None,
                         error_detail: None,
+                        failure_origin: None,
+                        error_category: None,
                         started_at: Some(started_at),
                         finished_at: Some(finished_at),
                         wave_index: None,
@@ -54236,6 +55476,9 @@ mod tests {
                     id: run_id,
                     pipeline_id: Some(pipeline.id),
                     pipeline_name: Some(pipeline.name.clone()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
                     snapshot_id: None,
                     policy_version_id,
                     status: RunStatus::Committed,
@@ -54265,6 +55508,7 @@ mod tests {
                     selected_tables: None,
                     policy_tables_total: None,
                     clear_only: false,
+                    failure_reason: None,
                 });
             }
         }
@@ -54418,6 +55662,9 @@ mod tests {
                 destination_namespace_format: None,
                 destination_table_prefix: None,
                 tag_ids: Vec::new(),
+                max_concurrent_partitions: None,
+                run_timeout_secs: None,
+                partition_timeout_secs: None,
             }
         };
 
@@ -54568,6 +55815,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -55269,6 +56519,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
@@ -55386,6 +56637,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
@@ -55754,6 +57006,7 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "ssn".to_owned(),
@@ -55764,11 +57017,13 @@ mod tests {
                         transform_params: None,
                         preset_id,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: vec![],
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         // Policy 1 (LowerEnv, approved v1): propagation should create a new v2 draft.
@@ -55890,6 +57145,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -56277,6 +57535,7 @@ mod tests {
                         transform_params: None,
                         preset_id: Some(preset_id),
                         comment: None,
+                        fk_override: false,
                     },
                     PolicyColumnRule {
                         column: "col_b".to_owned(),
@@ -56287,11 +57546,13 @@ mod tests {
                         transform_params: None,
                         preset_id: None,
                         comment: None,
+                        fk_override: false,
                     },
                 ],
                 rows: vec![],
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         let policy_a = store
@@ -56572,6 +57833,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -57485,6 +58749,7 @@ mod tests {
                     definition: PolicyDefinition {
                         tables: simple_public_table_rules(),
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -57532,6 +58797,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await
@@ -57627,6 +58895,7 @@ mod tests {
                     definition: PolicyDefinition {
                         tables: simple_public_table_rules(),
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -57681,6 +58950,9 @@ mod tests {
                     retry_initial_delay_secs: None,
                     retry_max_delay_secs: None,
                     retry_backoff_multiplier: None,
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                     destination_namespace_mode: None,
                     destination_namespace_format: None,
                     destination_table_prefix: None,
@@ -57723,6 +58995,8 @@ mod tests {
                     error_kind: "synthetic_error".to_owned(),
                     error_detail: "synthetic failure".to_owned(),
                     retryable: false,
+                    failure_origin: None,
+                    error_category: None,
                     log_entries: Vec::new(),
                 },
                 t0 + SignedDuration::from_secs(1),
@@ -57923,6 +59197,7 @@ mod tests {
                 transform_params: None,
                 preset_id: None,
                 comment: None,
+                fk_override: false,
             }],
             rows: vec![],
         }];
@@ -57949,6 +59224,7 @@ mod tests {
                     definition: PolicyDefinition {
                         tables: policy_tables.clone(),
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -57992,6 +59268,7 @@ mod tests {
                     definition: PolicyDefinition {
                         tables: policy_tables,
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -58037,6 +59314,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 }
             };
 
@@ -58324,10 +59604,12 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             }],
                             rows: vec![],
                         }],
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -58377,6 +59659,9 @@ mod tests {
                         destination_namespace_format: None,
                         destination_table_prefix: None,
                         tag_ids: Vec::new(),
+                        max_concurrent_partitions: None,
+                        run_timeout_secs: None,
+                        partition_timeout_secs: None,
                     },
                 )
                 .await
@@ -58577,10 +59862,12 @@ mod tests {
                                 transform_params: None,
                                 preset_id: None,
                                 comment: None,
+                                fk_override: false,
                             }],
                             rows: vec![],
                         }],
                         subsetting: None,
+                        virtual_foreign_keys: Vec::new(),
                     },
                 },
             )
@@ -58631,6 +59918,9 @@ mod tests {
                     destination_namespace_format: None,
                     destination_table_prefix: None,
                     tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
                 },
             )
             .await

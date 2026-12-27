@@ -9,6 +9,7 @@ import {
   type RefObject,
 } from 'react';
 import type {
+  CategoricalPartitionPreviewSummary,
   ColumnAction,
   CustomCategoryValue,
   FakeKind,
@@ -28,7 +29,53 @@ import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFo
 import { Checkbox, FieldError, FormField, Select, TextInput } from './FormControls';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 
-type GeneralizeModeKey = '' | 'zip3_safe_harbor' | 'year_only' | 'bucket';
+type TemporalGeneralizeModeKey =
+  'year_only' | 'month_only' | 'day_only' | 'hour_only' | 'minute_only' | 'second_only';
+
+type GeneralizeModeKey = '' | 'zip3_safe_harbor' | TemporalGeneralizeModeKey | 'bucket';
+
+interface TemporalGeneralizeExample {
+  before: string;
+  after: string;
+  description: string;
+}
+
+const TEMPORAL_GENERALIZE_EXAMPLES: Record<TemporalGeneralizeModeKey, TemporalGeneralizeExample> = {
+  year_only: {
+    before: '2026-08-19 14:37:22',
+    after: '2026-01-01 00:00:00',
+    description: 'Preserves annual cohorts while clearing month, day, and time',
+  },
+  month_only: {
+    before: '2026-08-19 14:37:22',
+    after: '2026-08-01 00:00:00',
+    description: 'Preserves monthly cohorts while clearing day and time',
+  },
+  day_only: {
+    before: '2026-08-19 14:37:22',
+    after: '2026-08-19 00:00:00',
+    description: 'Preserves calendar date while clearing time of day',
+  },
+  hour_only: {
+    before: '2026-08-19 14:37:22',
+    after: '2026-08-19 14:00:00',
+    description: 'Preserves date and hour while clearing minutes and seconds',
+  },
+  minute_only: {
+    before: '2026-08-19 14:37:22',
+    after: '2026-08-19 14:37:00',
+    description: 'Preserves date, hour, and minute while clearing seconds',
+  },
+  second_only: {
+    before: '2026-08-19 14:37:22.456',
+    after: '2026-08-19 14:37:22.000',
+    description: 'Preserves whole seconds while clearing sub-second precision',
+  },
+};
+
+function isTemporalGeneralizeModeKey(key: GeneralizeModeKey): key is TemporalGeneralizeModeKey {
+  return key in TEMPORAL_GENERALIZE_EXAMPLES;
+}
 
 type CastTypeKey = '' | (typeof SIMPLE_CAST_TYPES)[number] | 'decimal' | 'fixed_size_binary';
 
@@ -187,6 +234,8 @@ export function KeyReferenceField({
 export interface TableColumnOption {
   name: string;
   dataType?: string;
+  /** Configured policy action when present in table rules; omitted for hidden catalog columns. */
+  action?: ColumnAction;
 }
 
 export interface LeafTransformParamsEditorProps {
@@ -202,10 +251,12 @@ export interface LeafTransformParamsEditorProps {
   extraFakeContent?: ReactNode;
   /** Optional ref populated with a flush callback that resolves & clears pending numeric drafts. */
   flushRef?: RefObject<(() => TransformParams | null) | null>;
-  /** All columns in the current table (including hidden/catalog columns) for `consistent_with` selection. */
+  /** All columns in the current table (including hidden/catalog columns) for `consistent_with` and `partition_by` selection. */
   tableColumns?: readonly TableColumnOption[];
   /** Current column name being edited (excluded from cross-column reference options). */
   currentColumnName?: string;
+  /** Live scrubbed partition cardinality summary from preview response when `categorical` has `partition_by`. */
+  partitionSummary?: CategoricalPartitionPreviewSummary | null;
 }
 
 const MAX_SHIFT_DAYS = 3650;
@@ -479,8 +530,9 @@ export function LeafTransformParamsEditor({
   onChange,
   extraFakeContent,
   flushRef,
-  tableColumns,
+  tableColumns = [],
   currentColumnName,
+  partitionSummary = null,
 }: LeafTransformParamsEditorProps) {
   const [keepLastDraft, setKeepLastDraft] = useState<NumericDraft | null>(null);
   const [maxDaysDraft, setMaxDaysDraft] = useState<NumericDraft | null>(null);
@@ -492,6 +544,7 @@ export function LeafTransformParamsEditor({
   const [noiseMinDraft, setNoiseMinDraft] = useState<NumericDraft | null>(null);
   const [noiseMaxDraft, setNoiseMaxDraft] = useState<NumericDraft | null>(null);
   const [maxCategoriesDraft, setMaxCategoriesDraft] = useState<NumericDraft | null>(null);
+  const [maxPartitionsDraft, setMaxPartitionsDraft] = useState<NumericDraft | null>(null);
   const [categoryWeightDrafts, setCategoryWeightDrafts] = useState<IndexedDraftMap | null>(null);
   const editorIdPrefix = useId();
   const noiseModeLabelId = useId();
@@ -584,6 +637,12 @@ export function LeafTransformParamsEditor({
       ? maxCategoriesDraft.value
       : params?.max_categories !== undefined && params?.max_categories !== null
         ? String(params.max_categories)
+        : '';
+  const displayedMaxPartitions =
+    maxPartitionsDraft && maxPartitionsDraft.source === fullDraftSourceKey
+      ? maxPartitionsDraft.value
+      : params?.max_partitions !== undefined && params?.max_partitions !== null
+        ? String(params.max_partitions)
         : '';
   const activeCategoryWeightDrafts =
     categoryWeightDrafts && categoryWeightDrafts.source === fullDraftSourceKey
@@ -739,6 +798,24 @@ export function LeafTransformParamsEditor({
         }
       }
 
+      if (
+        action === 'categorical' &&
+        maxPartitionsDraft &&
+        maxPartitionsDraft.source === fullDraftSourceKey
+      ) {
+        const trimmed = maxPartitionsDraft.value.trim();
+        if (!trimmed) {
+          const copy: TransformParams = { ...nextParams };
+          delete copy.max_partitions;
+          nextParams = Object.keys(copy).length > 0 ? copy : null;
+        } else {
+          const parsed = parseIntegerDraft(trimmed);
+          if (parsed !== null && parsed >= 1 && parsed <= 10000) {
+            nextParams = { ...nextParams, max_partitions: parsed };
+          }
+        }
+      }
+
       setKeepLastDraft(null);
       setMaxDaysDraft(null);
       setBucketWidthDraft(null);
@@ -749,6 +826,7 @@ export function LeafTransformParamsEditor({
       setNoiseMinDraft(null);
       setNoiseMaxDraft(null);
       setMaxCategoriesDraft(null);
+      setMaxPartitionsDraft(null);
       setCategoryWeightDrafts(null);
 
       return nextParams;
@@ -778,6 +856,7 @@ export function LeafTransformParamsEditor({
     noiseMinDraft,
     noiseMaxDraft,
     maxCategoriesDraft,
+    maxPartitionsDraft,
   ]);
 
   const inputClass = compact
@@ -1080,6 +1159,10 @@ export function LeafTransformParamsEditor({
       />
     );
 
+    const temporalExample = isTemporalGeneralizeModeKey(gModeKey)
+      ? TEMPORAL_GENERALIZE_EXAMPLES[gModeKey]
+      : null;
+
     return (
       <div className={compact ? 'grid grid-cols-1 gap-2 sm:grid-cols-2' : 'space-y-3'}>
         <div className={compact ? undefined : 'space-y-1.5'}>
@@ -1103,10 +1186,33 @@ export function LeafTransformParamsEditor({
               <option value="">{compact ? 'Auto' : 'Auto (infer from column)'}</option>
               <option value="zip3_safe_harbor">ZIP3 Safe Harbor</option>
               <option value="year_only">Year only</option>
+              <option value="month_only">Month (YYYY-MM-01)</option>
+              <option value="day_only">Day (YYYY-MM-DD)</option>
+              <option value="hour_only">Hour (YYYY-MM-DD HH:00)</option>
+              <option value="minute_only">Minute (YYYY-MM-DD HH:MM)</option>
+              <option value="second_only">Second (YYYY-MM-DD HH:MM:SS)</option>
               <option value="bucket">Numeric bucket</option>
             </Select>
           </label>
         </div>
+        {temporalExample && (
+          <div
+            data-testid="temporal-generalize-example"
+            className={`rounded-lg border border-outline-variant bg-surface-container-low p-3.5 ${
+              compact ? 'sm:col-span-2' : ''
+            }`}
+          >
+            <div className="mb-1.5 text-xs font-medium text-on-surface-variant">Example output</div>
+            <div className="flex flex-wrap items-center gap-2 font-mono text-xs tabular-nums text-on-surface">
+              <span>{temporalExample.before}</span>
+              <span className="text-on-surface-variant" aria-hidden="true">
+                →
+              </span>
+              <span className="font-medium text-primary">{temporalExample.after}</span>
+            </div>
+            <p className="mt-1.5 text-xs text-on-surface-variant">{temporalExample.description}</p>
+          </div>
+        )}
         {gModeKey === 'bucket' &&
           (compact ? (
             <label className={labelClass}>
@@ -1687,6 +1793,56 @@ export function LeafTransformParamsEditor({
         ? 'Max distinct categories must be a whole number between 1 and 100000.'
         : null;
     const maxCategoriesErrorId = `${editorIdPrefix}-max-categories-error`;
+
+    const trimmedMaxPartitions = displayedMaxPartitions.trim();
+    const parsedMaxPartitions = parseIntegerDraft(displayedMaxPartitions);
+    const maxPartitionsError =
+      trimmedMaxPartitions !== '' &&
+      (parsedMaxPartitions === null || parsedMaxPartitions < 1 || parsedMaxPartitions > 10000)
+        ? 'Max partitions must be a whole number between 1 and 10000.'
+        : null;
+    const maxPartitionsErrorId = `${editorIdPrefix}-max-partitions-error`;
+    const partitionSelectId = `${editorIdPrefix}-partition-by-add`;
+
+    const selectedPartitionBy = Array.isArray(params?.partition_by)
+      ? params.partition_by.map((col) => col.trim()).filter((col) => col.length > 0)
+      : [];
+    const selectedPartitionSet = new Set(selectedPartitionBy);
+    const eligiblePartitionColumns = tableColumns.filter(
+      (col) =>
+        col.name !== currentColumnName &&
+        !selectedPartitionSet.has(col.name) &&
+        (col.action === undefined || col.action === 'keep' || col.action === 'categorical'),
+    );
+
+    const handleAddPartitionColumn = (colName: string) => {
+      const trimmed = colName.trim();
+      if (!trimmed || selectedPartitionSet.has(trimmed)) return;
+      onChange({
+        ...params,
+        partition_by: [...selectedPartitionBy, trimmed],
+      });
+    };
+
+    const handleRemovePartitionColumn = (colName: string) => {
+      const remaining = selectedPartitionBy.filter((c) => c !== colName);
+      const next: TransformParams = { ...params };
+      if (remaining.length > 0) {
+        next.partition_by = remaining;
+      } else {
+        delete next.partition_by;
+      }
+      onChange(Object.keys(next).length > 0 ? next : null);
+    };
+
+    const showPartitionControls = tableColumns.length > 0 || selectedPartitionBy.length > 0;
+    const partitionRatio =
+      partitionSummary && partitionSummary.max_partitions > 0
+        ? partitionSummary.observed_partitions / partitionSummary.max_partitions
+        : 0;
+    const isNearPartitionCap = partitionSummary !== null && partitionRatio >= 0.8;
+    const partitionPercent = Math.min(100, Math.round(partitionRatio * 100));
+
     return (
       <div className={compact ? 'space-y-2' : 'space-y-3'}>
         <ConsistentControlSection
@@ -1700,66 +1856,255 @@ export function LeafTransformParamsEditor({
           editable={editable}
           onChange={onChange}
         />
-        <div>
-          <label className={labelClass}>
-            Max distinct categories
-            <TextInput
-              disabled={!editable}
-              invalid={Boolean(maxCategoriesError)}
-              aria-describedby={maxCategoriesError ? maxCategoriesErrorId : undefined}
-              type="number"
-              min={1}
-              max={100000}
-              placeholder="10000"
-              value={displayedMaxCategories}
+
+        {showPartitionControls && (
+          <div className="space-y-1.5">
+            <div className="flex items-center justify-between gap-2">
+              <label htmlFor={partitionSelectId} className={labelClass}>
+                Partition by
+              </label>
+              <span className="text-[10px] font-medium text-slate-500">Optional</span>
+            </div>
+
+            {selectedPartitionBy.length > 0 && (
+              <div
+                className="flex flex-wrap items-center gap-1.5"
+                role="list"
+                aria-label="Selected partition columns"
+              >
+                {selectedPartitionBy.map((colName) => (
+                  <span
+                    key={colName}
+                    role="listitem"
+                    className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-800"
+                  >
+                    <span className="font-mono text-[11px]">{colName}</span>
+                    {editable && (
+                      <button
+                        type="button"
+                        onClick={() => handleRemovePartitionColumn(colName)}
+                        aria-label={`Remove partition column ${colName}`}
+                        className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-indigo-600 hover:bg-indigo-100 hover:text-indigo-900 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-indigo-500"
+                      >
+                        ×
+                      </button>
+                    )}
+                  </span>
+                ))}
+              </div>
+            )}
+
+            <Select
+              id={partitionSelectId}
+              disabled={!editable || eligiblePartitionColumns.length === 0}
+              value=""
+              aria-label="Add partition column"
               onChange={(e) => {
-                const raw = e.target.value;
-                setMaxCategoriesDraft({ source: fullDraftSourceKey, value: raw });
-                const trimmed = raw.trim();
-                if (!trimmed) {
-                  const next: TransformParams = { ...params };
-                  delete next.max_categories;
-                  onChange(Object.keys(next).length > 0 ? next : null);
-                  return;
-                }
-                const parsed = parseIntegerDraft(trimmed);
-                if (parsed !== null && parsed >= 1 && parsed <= 100000) {
-                  onChange({
-                    ...params,
-                    max_categories: parsed,
-                  });
+                if (e.target.value) {
+                  handleAddPartitionColumn(e.target.value);
                 }
               }}
-              onBlur={() => {
-                const trimmed = displayedMaxCategories.trim();
-                if (!trimmed) {
-                  setMaxCategoriesDraft(null);
-                  return;
-                }
-                const parsed = parseIntegerDraft(trimmed);
-                if (parsed !== null && parsed >= 1 && parsed <= 100000) {
-                  setMaxCategoriesDraft(null);
-                  if (parsed !== params?.max_categories) {
+              className={selectClass}
+            >
+              <option value="">
+                {eligiblePartitionColumns.length > 0
+                  ? '+ Add column…'
+                  : 'No additional eligible columns'}
+              </option>
+              {eligiblePartitionColumns.map((col) => (
+                <option key={col.name} value={col.name}>
+                  {col.name}
+                  {col.action === undefined ? ' (hidden)' : ` (${col.action})`}
+                  {col.dataType ? ` · ${col.dataType}` : ''}
+                </option>
+              ))}
+            </Select>
+            <p className="text-[11px] text-slate-500 leading-snug">
+              Resamples within each unique tuple of sibling Keep, Categorical, or hidden columns.
+            </p>
+          </div>
+        )}
+
+        <div className={compact ? 'space-y-2' : 'grid grid-cols-1 gap-3 sm:grid-cols-2'}>
+          <div>
+            <label className={labelClass}>
+              Max distinct categories
+              <TextInput
+                disabled={!editable}
+                invalid={Boolean(maxCategoriesError)}
+                aria-describedby={maxCategoriesError ? maxCategoriesErrorId : undefined}
+                type="number"
+                min={1}
+                max={100000}
+                placeholder="10000"
+                value={displayedMaxCategories}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setMaxCategoriesDraft({ source: fullDraftSourceKey, value: raw });
+                  const trimmed = raw.trim();
+                  if (!trimmed) {
+                    const next: TransformParams = { ...params };
+                    delete next.max_categories;
+                    onChange(Object.keys(next).length > 0 ? next : null);
+                    return;
+                  }
+                  const parsed = parseIntegerDraft(trimmed);
+                  if (parsed !== null && parsed >= 1 && parsed <= 100000) {
                     onChange({
                       ...params,
                       max_categories: parsed,
                     });
                   }
-                }
-              }}
-              className={inputClass}
-            />
-          </label>
-          {maxCategoriesError && (
-            <p
-              id={maxCategoriesErrorId}
-              role="alert"
-              className="mt-1 text-[11px] font-medium text-rose-700"
-            >
-              {maxCategoriesError}
-            </p>
-          )}
+                }}
+                onBlur={() => {
+                  const trimmed = displayedMaxCategories.trim();
+                  if (!trimmed) {
+                    setMaxCategoriesDraft(null);
+                    return;
+                  }
+                  const parsed = parseIntegerDraft(trimmed);
+                  if (parsed !== null && parsed >= 1 && parsed <= 100000) {
+                    setMaxCategoriesDraft(null);
+                    if (parsed !== params?.max_categories) {
+                      onChange({
+                        ...params,
+                        max_categories: parsed,
+                      });
+                    }
+                  }
+                }}
+                className={inputClass}
+              />
+            </label>
+            {maxCategoriesError && (
+              <p
+                id={maxCategoriesErrorId}
+                role="alert"
+                className="mt-1 text-[11px] font-medium text-rose-700"
+              >
+                {maxCategoriesError}
+              </p>
+            )}
+          </div>
+
+          <div>
+            <label className={labelClass}>
+              Max partitions
+              <TextInput
+                disabled={!editable}
+                invalid={Boolean(maxPartitionsError)}
+                aria-describedby={maxPartitionsError ? maxPartitionsErrorId : undefined}
+                type="number"
+                min={1}
+                max={10000}
+                placeholder="1024"
+                value={displayedMaxPartitions}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setMaxPartitionsDraft({ source: fullDraftSourceKey, value: raw });
+                  const trimmed = raw.trim();
+                  if (!trimmed) {
+                    const next: TransformParams = { ...params };
+                    delete next.max_partitions;
+                    onChange(Object.keys(next).length > 0 ? next : null);
+                    return;
+                  }
+                  const parsed = parseIntegerDraft(trimmed);
+                  if (parsed !== null && parsed >= 1 && parsed <= 10000) {
+                    onChange({
+                      ...params,
+                      max_partitions: parsed,
+                    });
+                  }
+                }}
+                onBlur={() => {
+                  const trimmed = displayedMaxPartitions.trim();
+                  if (!trimmed) {
+                    setMaxPartitionsDraft(null);
+                    return;
+                  }
+                  const parsed = parseIntegerDraft(trimmed);
+                  if (parsed !== null && parsed >= 1 && parsed <= 10000) {
+                    setMaxPartitionsDraft(null);
+                    if (parsed !== params?.max_partitions) {
+                      onChange({
+                        ...params,
+                        max_partitions: parsed,
+                      });
+                    }
+                  }
+                }}
+                className={inputClass}
+              />
+            </label>
+            {maxPartitionsError && (
+              <p
+                id={maxPartitionsErrorId}
+                role="alert"
+                className="mt-1 text-[11px] font-medium text-rose-700"
+              >
+                {maxPartitionsError}
+              </p>
+            )}
+          </div>
         </div>
+
+        {selectedPartitionBy.length > 0 && partitionSummary && (
+          <div
+            data-testid="partition-cardinality-preview"
+            className={`rounded-md border p-2.5 text-xs ${
+              isNearPartitionCap
+                ? 'border-amber-300 bg-amber-50/80 text-amber-950'
+                : 'border-slate-200 bg-slate-50 text-slate-800'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-[11px] tracking-tight">
+                Partition cardinality preview
+              </span>
+              <span
+                className={`rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
+                  isNearPartitionCap
+                    ? 'bg-amber-100 text-amber-900'
+                    : 'bg-slate-200/70 text-slate-700'
+                }`}
+              >
+                {partitionSummary.observed_partitions} / {partitionSummary.max_partitions}
+              </span>
+            </div>
+            <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+              <div
+                className={`h-full rounded-full transition-all ${
+                  isNearPartitionCap ? 'bg-amber-500' : 'bg-indigo-500'
+                }`}
+                style={{ width: `${partitionPercent}%` }}
+              />
+            </div>
+            <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]">
+              <div className="flex items-center justify-between gap-1">
+                <dt className="text-slate-500">Largest group</dt>
+                <dd className="font-mono font-medium tabular-nums">
+                  {partitionSummary.largest_group_size}{' '}
+                  {partitionSummary.largest_group_size === 1 ? 'row' : 'rows'}
+                </dd>
+              </div>
+              <div className="flex items-center justify-between gap-1">
+                <dt className="text-slate-500">Smallest group</dt>
+                <dd className="font-mono font-medium tabular-nums">
+                  {partitionSummary.smallest_group_size}{' '}
+                  {partitionSummary.smallest_group_size === 1 ? 'row' : 'rows'}
+                </dd>
+              </div>
+            </dl>
+            {isNearPartitionCap && (
+              <p className="mt-1.5 text-[11px] font-medium text-amber-900">
+                Approaching max_partitions cap — consider reducing partition columns or raising the
+                cap.
+              </p>
+            )}
+          </div>
+        )}
+
         <p className="text-[11px] text-slate-500 leading-snug">
           Preserves observed column frequencies and NULL rates via two-pass profiling.
         </p>

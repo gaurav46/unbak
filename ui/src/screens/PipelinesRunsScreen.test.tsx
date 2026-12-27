@@ -12876,4 +12876,394 @@ describe('PipelinesRunsScreen', () => {
     expect(versionSelect).not.toHaveAttribute('aria-describedby');
     expect(saveBtn).toBeDisabled();
   });
+
+  it('renders rose remediation banner, filters partitions by origin and category in By table and All partitions views, and navigates to source connection', async () => {
+    const user = userEvent.setup();
+    const runId = '00000000-0000-4000-800c-000000000881';
+    const connId = '00000000-0000-4000-8002-000000000001';
+    const sinkId = '00000000-0000-4000-8003-000000000001';
+    const policyId = '00000000-0000-4000-8008-000000000001';
+    const retryAt = new Date(Date.now() + 25_000).toISOString();
+
+    const syntheticRun = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      connection_id: connId,
+      sink_id: sinkId,
+      policy_id: policyId,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'running',
+      read_mode: 'selective',
+      partitions_total: 4,
+      partitions_completed: 1,
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000801',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'failed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          failure_origin: 'source',
+          error_category: 'auth',
+          error_kind: 'auth',
+          error_detail: 'FATAL: password authentication failed for user unbak_ro',
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000802',
+          run_id: runId,
+          partition_id: 'dbo.Patients#1',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'failed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          failure_origin: 'source',
+          error_category: 'auth',
+          error_kind: 'auth',
+          error_detail: 'FATAL: password authentication failed for user unbak_ro',
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000803',
+          run_id: runId,
+          partition_id: 'dbo.Encounters#0',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'pending',
+          attempts: 1,
+          max_attempts: 5,
+          lease_owner: 'worker-02',
+          lease_expires_at: null,
+          next_attempt_at: retryAt,
+          checkpoint: null,
+          failure_origin: 'sink',
+          error_category: 'transient',
+          error_kind: 'transient',
+          error_detail: 'ClickHouse connection reset while flushing batch',
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000804',
+          run_id: runId,
+          partition_id: 'dbo.Encounters#1',
+          table_schema: 'dbo',
+          table_name: 'Encounters',
+          spec: {},
+          status: 'completed',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-02',
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          failure_origin: null,
+          error_category: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: {
+            partition_id: 'dbo.Encounters#1',
+            rows_in: 1200,
+            rows_out: 1200,
+            bytes_written: 65536,
+            artifact_ids: ['part-1'],
+          },
+        },
+      ],
+      rows_in: 1200,
+      rows_out: 1200,
+      bytes_written: 65536,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-26T00:00:00Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage-881',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json({
+          runs: [syntheticRun],
+          total: 1,
+          limit: 50,
+          offset: 0,
+          has_more: false,
+        }),
+      ),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(syntheticRun)),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+
+    // Rose banner for dominant Source Auth failure + secondary Sink retry note
+    const banner = within(detail).getByTestId('run-remediation-banner');
+    expect(banner).toHaveAttribute('data-tone', 'rose');
+    expect(banner).toHaveTextContent('Source Authentication Failed — 2 partitions failed');
+    expect(banner).toHaveTextContent('+ 1 transient Sink retry in progress');
+    expect(
+      within(banner).getByRole('button', { name: /open source connection/i }),
+    ).toBeInTheDocument();
+
+    // Non-virtualized By table view shows origin badge, category label, and inline remediation link
+    expect(within(detail).getAllByText('failed · Auth')).toHaveLength(2);
+    expect(
+      within(detail).getAllByRole('button', { name: /test |open source connection/i }).length,
+    ).toBeGreaterThanOrEqual(2);
+
+    // Filter by Sink origin in By table view
+    const originGroup = within(detail).getByRole('group', {
+      name: /filter partitions by failure origin/i,
+    });
+    await user.click(within(originGroup).getByRole('button', { name: /sink \(1\)/i }));
+    expect(within(detail).queryByText('failed · Auth')).not.toBeInTheDocument();
+    expect(
+      within(detail).getByText('ClickHouse connection reset while flushing batch'),
+    ).toBeInTheDocument();
+
+    // Switch to All partitions (virtualized) view and verify filter persists & shows inline link
+    await user.click(within(detail).getByRole('button', { name: /all partitions \(1\)/i }));
+    const flatTable = within(detail).getByRole('table', { name: 'Run partitions' });
+    expect(within(flatTable).getByText('dbo.Encounters#0')).toBeInTheDocument();
+    expect(
+      within(flatTable).getByText('ClickHouse connection reset while flushing batch'),
+    ).toBeInTheDocument();
+
+    // Filter by Category dropdown -> Policy / Config yields empty state with Reset filters
+    await user.selectOptions(within(detail).getByLabelText('Error Category'), 'config');
+    expect(
+      within(detail).getByText(
+        /no partitions match the current failure origin or category filters/i,
+      ),
+    ).toBeInTheDocument();
+    await user.click(within(detail).getAllByRole('button', { name: /reset filters/i })[0]!);
+    expect(
+      within(detail).getByRole('button', { name: /all partitions \(4\)/i }),
+    ).toBeInTheDocument();
+
+    // Clicking Open Source Connection navigates to /connections?connectionId=...
+    await user.click(within(banner).getByRole('button', { name: /open source connection/i }));
+    await waitFor(() => {
+      expect(window.location.pathname).toBe('/connections');
+      expect(window.location.search).toContain(`connectionId=${connId}`);
+    });
+  });
+
+  it('renders sky rate-limit remediation banner with countdown and navigates to target sink', async () => {
+    const user = userEvent.setup();
+    const runId = '00000000-0000-4000-800c-000000000882';
+    const sinkId = '00000000-0000-4000-8003-000000000001';
+    const retryAt = new Date(Date.now() + 45_000).toISOString();
+
+    const rateLimitedRun = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      pipeline_name: 'clinical-lowerenv-to-clickhouse',
+      connection_id: '00000000-0000-4000-8002-000000000001',
+      sink_id: sinkId,
+      policy_id: '00000000-0000-4000-8008-000000000001',
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'running',
+      read_mode: 'selective',
+      partitions_total: 1,
+      partitions_completed: 0,
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000811',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'pending',
+          attempts: 1,
+          max_attempts: 5,
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          next_attempt_at: retryAt,
+          checkpoint: null,
+          failure_origin: 'sink',
+          error_category: 'rate_limit',
+          error_kind: 'rate_limit',
+          error_detail: 'HTTP 429 Too Many Requests from ClickHouse Cloud',
+          write_manifest: null,
+        },
+      ],
+      rows_in: 0,
+      rows_out: 0,
+      bytes_written: 0,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-26T00:00:00Z',
+      finished_at: null,
+      commit_id: null,
+      stage_id: 'stage-882',
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json({
+          runs: [rateLimitedRun],
+          total: 1,
+          limit: 50,
+          offset: 0,
+          has_more: false,
+        }),
+      ),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(rateLimitedRun)),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    const detail = await screen.findByRole('article', { name: `Run ${runId}` });
+
+    const banner = within(detail).getByTestId('run-remediation-banner');
+    expect(banner).toHaveAttribute('data-tone', 'sky');
+    expect(banner).toHaveTextContent('Sink Rate Limit Reached — 1 partition retrying');
+    expect(banner).toHaveTextContent(/retrying · /i);
+
+    await user.click(within(banner).getByRole('button', { name: /open target sink/i }));
+    await waitFor(() => {
+      expect(window.location.pathname).toBe('/connections');
+      expect(window.location.search).toContain(`sinkId=${sinkId}`);
+    });
+  });
+
+  it('edits, validates, saves, and clears Execution Limits in InlineScheduleEditor and renders run timeout reasons', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    // First mock pipeline (clinical-lowerenv-to-clickhouse) starts with Cap: 4, 3600s run, 600s partition.
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    const limitBadges = screen.getAllByText('Cap: 4 · Timeout: 60m');
+    expect(limitBadges).toHaveLength(1);
+
+    // Open InlineScheduleEditor for clinical-lowerenv-to-clickhouse.
+    await user.click(
+      screen.getByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const form = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    const maxConcurrentInput = within(form).getByLabelText(/max concurrent partitions/i);
+    const runTimeoutInput = within(form).getByLabelText(/run timeout \(min\)/i);
+    const partitionTimeoutInput = within(form).getByLabelText(/partition timeout \(sec\)/i);
+
+    expect(maxConcurrentInput).toHaveValue(4);
+    expect(runTimeoutInput).toHaveValue(60);
+    expect(partitionTimeoutInput).toHaveValue(600);
+    expect(within(form).getByText('Up to 4 workers · 60m run / 10m partition')).toBeInTheDocument();
+
+    // Cross-field validation: partition timeout > run timeout disables save and shows error.
+    await user.clear(runTimeoutInput);
+    await user.type(runTimeoutInput, '5'); // 300s
+    await user.clear(partitionTimeoutInput);
+    await user.type(partitionTimeoutInput, '600');
+    expect(
+      within(form).getByText(/partition timeout must not exceed run timeout/i),
+    ).toBeInTheDocument();
+    expect(within(form).getByRole('button', { name: /save schedule/i })).toBeDisabled();
+
+    // Fix to valid values: 8 workers, 90 min (5400s) run, 300s partition.
+    await user.clear(maxConcurrentInput);
+    await user.type(maxConcurrentInput, '8');
+    await user.clear(runTimeoutInput);
+    await user.type(runTimeoutInput, '90');
+    await user.clear(partitionTimeoutInput);
+    await user.type(partitionTimeoutInput, '300');
+    expect(within(form).getByText('Up to 8 workers · 90m run / 5m partition')).toBeInTheDocument();
+
+    await user.click(within(form).getByRole('button', { name: /save schedule/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Cap: 8 · Timeout: 90m')).toBeInTheDocument();
+    });
+
+    // Clearing all three fields saves null (unlimited) and hides the compact badge.
+    await user.click(
+      screen.getByRole('button', { name: /edit schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const form2 = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.clear(within(form2).getByLabelText(/max concurrent partitions/i));
+    await user.clear(within(form2).getByLabelText(/run timeout \(min\)/i));
+    await user.clear(within(form2).getByLabelText(/partition timeout \(sec\)/i));
+    expect(within(form2).getByText('Unlimited workers · no timeout')).toBeInTheDocument();
+    await user.click(within(form2).getByRole('button', { name: /save schedule/i }));
+    await waitFor(() => {
+      expect(screen.queryByText('Cap: 8 · Timeout: 90m')).not.toBeInTheDocument();
+    });
+  });
+
+  it('displays explicit timeout failure_reason on failed run rows and in RunDetail', async () => {
+    const user = userEvent.setup();
+    const timedOutRunId = '00000000-0000-4000-8099-000000009999';
+    const timedOutRun = {
+      id: timedOutRunId,
+      pipeline_id: '00000000-0000-4000-8000-000000000061',
+      pipeline_name: 'clinical-staging-daily',
+      snapshot_id: null,
+      policy_version_id: '00000000-0000-4000-8000-000000000051',
+      status: 'failed' as const,
+      read_mode: 'snapshot' as const,
+      stage_id: null,
+      commit_id: null,
+      key_versions: {},
+      rows_in: 1000,
+      rows_out: 400,
+      bytes_written: 4096,
+      triggered_by: '00000000-0000-4000-8001-000000000002',
+      started_at: '2026-12-26T09:00:00Z',
+      finished_at: '2026-12-26T10:00:05Z',
+      commit_started_at: null,
+      commit_finished_at: null,
+      post_job_started_at: null,
+      wave_order: [],
+      partitions_total: 4,
+      partitions_completed: 2,
+      data_committed: false,
+      post_job_results: [],
+      destination_namespace_mode: null,
+      destination_namespace_format: null,
+      destination_table_prefix: null,
+      destination_targets: [],
+      selected_tables: null,
+      policy_tables_total: null,
+      clear_only: false,
+      failure_reason: 'Run timed out after exceeding 3600s execution timeout',
+      partitions: [],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json({ runs: [timedOutRun], total: 1, limit: 25, offset: 0 }),
+      ),
+      http.get(`${API_BASE}/runs/${timedOutRunId}`, () => HttpResponse.json(timedOutRun)),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    const rowReason = await screen.findByTestId(`run-failure-reason-${timedOutRunId}`);
+    expect(rowReason).toHaveTextContent('Run timed out after exceeding 3600s execution timeout');
+
+    await user.click(rowReason);
+    const detailReason = await screen.findByTestId('run-detail-failure-reason');
+    expect(detailReason).toHaveTextContent('Run timed out after exceeding 3600s execution timeout');
+  });
 });
