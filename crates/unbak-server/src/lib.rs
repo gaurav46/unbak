@@ -37,7 +37,6 @@ pub use api::{
 pub use audit::{
     AuditEvent, GENESIS_PREV_HASH, build_entry, build_signed_entry, compute_entry_hash,
     verify_chain, verify_chain_from, verify_chain_segment_with_pqc_decoded,
-    verify_chain_with_pqc_decoded,
 };
 pub use auth::{
     Argon2Limiter, AuthUser, AuthenticatedToken, DEFAULT_ARGON2_MAX_CONCURRENCY, PQC_TOKEN_PREFIX,
@@ -88,9 +87,8 @@ pub use store::{
     parse_ssh_tunnel_config, reject_credential_keys_in_config, render_duckdb_views_sql,
     resolve_azure_account_name, sanitize_error_detail, target_endpoint_changed,
     validate_connection_config, validate_object_store_url, validate_password_strength,
-    validate_pem_ca_certificate, validate_policy_definition,
-    validate_policy_definition_with_catalog, validate_role_slug, validate_sql_ident,
-    validate_username,
+    validate_pem_ca_certificate, validate_policy_definition, validate_role_slug,
+    validate_sql_ident, validate_username,
 };
 pub use store_memory::InMemoryStore;
 #[cfg(any(test, feature = "test-support"))]

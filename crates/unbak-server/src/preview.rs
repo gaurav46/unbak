@@ -1780,7 +1780,7 @@ fn resolve_preview_column<'a>(
 
     let catalog_label = ctx.catalog_classifications.get(&col_rule.column).copied();
     // In `lower-env`, reviewed catalog classifications are authoritative (matching
-    // `validate_policy_definition_with_catalog` in `store.rs`) so overriding `phi.direct` to
+    // `validate_policy_definition_with_lookup` in `store.rs`) so overriding `phi.direct` to
     // `public` cannot suppress `PolicyCompiler` forbidden-action warnings.
     let effective_classification = if ctx.environment == PolicyEnvironment::LowerEnv {
         catalog_label.or(col_rule.classification)
