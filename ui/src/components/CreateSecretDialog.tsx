@@ -6,6 +6,7 @@ import type { PqcEncryptedEnvelope, SecretRef } from '../api/types';
 import { hasPemCertificateBlock } from '../lib/pemValidation';
 import { acquirePqcChallengeContext } from '../lib/pqcChallenge';
 import { sealSecretForUpload } from '../lib/secretEnvelope';
+import { CREATABLE_SECRET_PURPOSES, type SecretPurposeValue } from '../lib/secretMetadata';
 import {
   ActionButton,
   FormErrorSummary,
@@ -42,56 +43,6 @@ import {
   type TlsClientCertValue,
 } from './TlsClientCertFields';
 
-const SECRET_PURPOSES = [
-  {
-    value: 'tokenization',
-    label: 'Tokenization key (server-generated 256-bit)',
-    serverGenerated: true,
-  },
-  {
-    value: 'date_shift',
-    label: 'Date-shift key (server-generated 256-bit)',
-    serverGenerated: true,
-  },
-  {
-    value: 'fake_seed',
-    label: 'Fake-data seed key (server-generated 256-bit)',
-    serverGenerated: true,
-  },
-  {
-    value: 'connection_credential',
-    label: 'Connection credential (envelope-encrypted)',
-    serverGenerated: false,
-  },
-  {
-    value: 'backup_cert',
-    label: 'Backup / TDE certificate (envelope-encrypted)',
-    serverGenerated: false,
-  },
-  {
-    value: 'webhook_signing',
-    label: 'Webhook signing secret (envelope-encrypted)',
-    serverGenerated: false,
-  },
-  {
-    value: 'smtp_credential',
-    label: 'SMTP relay credential (envelope-encrypted)',
-    serverGenerated: false,
-  },
-  {
-    value: 'ssh_tunnel_credential',
-    label: 'SSH tunnel credential (private key or password)',
-    serverGenerated: false,
-  },
-  {
-    value: 'tls_client_cert',
-    label: 'TLS client certificate (mTLS, envelope-encrypted)',
-    serverGenerated: false,
-  },
-] as const;
-
-export type SecretPurposeValue = (typeof SECRET_PURPOSES)[number]['value'];
-
 export interface CreateSecretDialogProps {
   open: boolean;
   defaultPurpose?: SecretPurposeValue;
@@ -120,8 +71,8 @@ export function CreateSecretDialog({
 }: CreateSecretDialogProps) {
   const availablePurposes =
     allowedPurposes && allowedPurposes.length > 0
-      ? SECRET_PURPOSES.filter((p) => allowedPurposes.includes(p.value))
-      : SECRET_PURPOSES;
+      ? CREATABLE_SECRET_PURPOSES.filter((p) => allowedPurposes.includes(p.value))
+      : CREATABLE_SECRET_PURPOSES;
   const effectiveDefaultPurpose = availablePurposes.some((p) => p.value === defaultPurpose)
     ? defaultPurpose
     : (availablePurposes[0]?.value ?? defaultPurpose);
@@ -424,7 +375,7 @@ export function CreateSecretDialog({
         >
           {availablePurposes.map((p) => (
             <option key={p.value} value={p.value}>
-              {p.label}
+              {p.createLabel}
             </option>
           ))}
         </Select>

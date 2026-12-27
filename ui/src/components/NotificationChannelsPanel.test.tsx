@@ -133,7 +133,9 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     const editSecretSelect = within(editForm).getByLabelText(/signing secret/i);
     expect(editSecretSelect).toHaveValue(legacySecretId);
     expect(
-      within(editSecretSelect).getByRole('option', { name: /patient-token-key \(tokenization\)/i }),
+      within(editSecretSelect).getByRole('option', {
+        name: /patient-token-key \(tokenization key\)/i,
+      }),
     ).toBeInTheDocument();
   });
 
