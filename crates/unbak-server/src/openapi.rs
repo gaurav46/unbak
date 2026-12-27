@@ -6879,6 +6879,8 @@ fn build_schemas() -> Value {
                 "discovery_job_updated",
                 "probe_job_updated",
                 "schema_drift_detected",
+                "schema_drift_breaking",
+                "schema_drift_non_breaking",
                 "catalog_doc_updated",
                 "classification_reviewed",
                 "classification_rule_pack_created",

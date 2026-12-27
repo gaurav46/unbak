@@ -3499,6 +3499,34 @@ impl StoreInner {
         self.pipelines.insert(pipeline_id, updated);
     }
 
+    fn remove_pipeline_and_detach_runs(&mut self, pipeline_id: Uuid) -> Option<Pipeline> {
+        let existing = self.pipelines.remove(&pipeline_id)?;
+        self.pipeline_tag_assignments.remove(&pipeline_id);
+        self.unindex_pipeline(&existing);
+        // Mirror SQL `ON DELETE SET NULL`: clear `pipeline_id` on historical runs and
+        // drop the pipeline's secondary-index buckets while preserving the snapshotted
+        // `pipeline_name`, compliance reports, and lineage.
+        self.active_runs_by_pipeline.remove(&pipeline_id);
+        if let Some(run_keys) = self.runs_by_pipeline.remove(&pipeline_id) {
+            for (_, run_id) in run_keys {
+                let status = if let Some(run) = self.runs.get_mut(&run_id) {
+                    if run.pipeline_name.is_none() {
+                        run.pipeline_name = Some(existing.name.clone());
+                    }
+                    run.pipeline_id = None;
+                    Some(run.status)
+                } else {
+                    None
+                };
+                if let Some(status) = status {
+                    self.runs_by_pipeline_and_status
+                        .remove(&(pipeline_id, status));
+                }
+            }
+        }
+        Some(existing)
+    }
+
     fn actor_effective_state(
         &self,
         actor: &AuthUser,
@@ -11646,28 +11674,7 @@ impl MetadataStore for InMemoryStore {
 
                 // Delete in foreign-key order: pipelines -> approvals -> policy_versions -> policies.
                 for &pipeline_id in &dependent_pipeline_ids {
-                    if let Some(existing) = guard.pipelines.remove(&pipeline_id) {
-                        guard.unindex_pipeline(&existing);
-                        guard.active_runs_by_pipeline.remove(&pipeline_id);
-                        if let Some(run_keys) = guard.runs_by_pipeline.remove(&pipeline_id) {
-                            for (_, run_id) in run_keys {
-                                let status = if let Some(run) = guard.runs.get_mut(&run_id) {
-                                    if run.pipeline_name.is_none() {
-                                        run.pipeline_name = Some(existing.name.clone());
-                                    }
-                                    run.pipeline_id = None;
-                                    Some(run.status)
-                                } else {
-                                    None
-                                };
-                                if let Some(status) = status {
-                                    guard
-                                        .runs_by_pipeline_and_status
-                                        .remove(&(pipeline_id, status));
-                                }
-                            }
-                        }
-                    }
+                    guard.remove_pipeline_and_detach_runs(pipeline_id);
                 }
 
                 for &policy_id in &dependent_policy_ids {
@@ -18199,31 +18206,7 @@ impl MetadataStore for InMemoryStore {
                 )));
             }
 
-            guard.pipelines.remove(&pipeline_id);
-            guard.pipeline_tag_assignments.remove(&pipeline_id);
-            guard.unindex_pipeline(&existing);
-            // Mirror SQL `ON DELETE SET NULL`: clear `pipeline_id` on historical runs and
-            // drop the pipeline's secondary-index bucket while preserving the snapshotted
-            // `pipeline_name`, compliance reports, and lineage.
-            guard.active_runs_by_pipeline.remove(&pipeline_id);
-            if let Some(run_keys) = guard.runs_by_pipeline.remove(&pipeline_id) {
-                for (_, run_id) in run_keys {
-                    let status = if let Some(run) = guard.runs.get_mut(&run_id) {
-                        if run.pipeline_name.is_none() {
-                            run.pipeline_name = Some(existing.name.clone());
-                        }
-                        run.pipeline_id = None;
-                        Some(run.status)
-                    } else {
-                        None
-                    };
-                    if let Some(status) = status {
-                        guard
-                            .runs_by_pipeline_and_status
-                            .remove(&(pipeline_id, status));
-                    }
-                }
-            }
+            guard.remove_pipeline_and_detach_runs(pipeline_id);
 
             let pruned_channels = Self::prune_deleted_pipelines_from_notification_channels(
                 &mut guard.notification_channels,
@@ -18484,6 +18467,57 @@ impl MetadataStore for InMemoryStore {
         }
 
         let now = Timestamp::now();
+        let precomputed_next_runs: HashMap<
+            (String, Option<String>),
+            std::result::Result<Timestamp, crate::cron::CronError>,
+        > = if req.schedule_enabled {
+            let candidate_pairs: HashSet<(String, Option<String>)> = {
+                let guard = self.read()?;
+                let mut pairs = HashSet::new();
+                for &pipeline_id in &unique_ids {
+                    let Some(pipeline) = guard.pipelines.get(&pipeline_id) else {
+                        continue;
+                    };
+                    let has_schedule =
+                        !pipeline.schedules.is_empty() || pipeline.schedule_cron.is_some();
+                    if !has_schedule {
+                        continue;
+                    }
+                    let all_enabled = if pipeline.schedules.is_empty() {
+                        pipeline.schedule_enabled
+                    } else {
+                        pipeline.schedules.iter().all(|s| s.enabled)
+                    };
+                    if all_enabled {
+                        continue;
+                    }
+                    if let Some(policy) = guard.policies.get(&pipeline.policy_id)
+                        && policy.archived_at.is_some()
+                    {
+                        continue;
+                    }
+                    if !pipeline.schedules.is_empty() {
+                        for entry in &pipeline.schedules {
+                            pairs.insert((entry.cron.clone(), entry.timezone.clone()));
+                        }
+                    } else if let Some(cron) = &pipeline.schedule_cron {
+                        pairs.insert((cron.clone(), pipeline.schedule_timezone.clone()));
+                    }
+                }
+                pairs
+            };
+
+            candidate_pairs
+                .into_iter()
+                .map(|(cron, timezone)| {
+                    let computed = compute_next_run_in_tz(&cron, timezone.as_deref(), now);
+                    ((cron, timezone), computed)
+                })
+                .collect()
+        } else {
+            HashMap::new()
+        };
+
         self.audited_write_optional(|guard| {
             let mut updated = Vec::new();
             let mut skipped = Vec::new();
@@ -18558,29 +18592,7 @@ impl MetadataStore for InMemoryStore {
                             continue;
                         };
                         let base_entries = effective_schedule_entries(pipeline);
-                        let mut resolved = Vec::with_capacity(base_entries.len());
-                        let mut err_opt = None;
-                        for mut entry in base_entries {
-                            match compute_next_run_in_tz(
-                                &entry.cron,
-                                entry.timezone.as_deref(),
-                                now,
-                            ) {
-                                Ok(next_run_at) => {
-                                    entry.enabled = true;
-                                    entry.next_run_at = Some(next_run_at);
-                                    resolved.push(entry);
-                                }
-                                Err(err) => {
-                                    err_opt = Some(err);
-                                    break;
-                                }
-                            }
-                        }
-                        match err_opt {
-                            Some(err) => Err(err),
-                            None => Ok(resolved),
-                        }
+                        resolve_enabled_schedule_entries(base_entries, &precomputed_next_runs, now)
                     };
                     match next_entries_result {
                         Ok(resolved_entries) => {
@@ -25402,6 +25414,28 @@ fn compute_next_run_in_tz(
     };
     let parsed = CronSchedule::parse(cron_expr)?;
     parsed.next_run_after_in_tz(now, &tz)
+}
+
+fn resolve_enabled_schedule_entries(
+    base_entries: Vec<PipelineScheduleEntry>,
+    precomputed_next_runs: &HashMap<
+        (String, Option<String>),
+        std::result::Result<Timestamp, crate::cron::CronError>,
+    >,
+    now: Timestamp,
+) -> std::result::Result<Vec<PipelineScheduleEntry>, crate::cron::CronError> {
+    let mut resolved = Vec::with_capacity(base_entries.len());
+    for mut entry in base_entries {
+        let next_run_at =
+            match precomputed_next_runs.get(&(entry.cron.clone(), entry.timezone.clone())) {
+                Some(result) => result.clone()?,
+                None => compute_next_run_in_tz(&entry.cron, entry.timezone.as_deref(), now)?,
+            };
+        entry.enabled = true;
+        entry.next_run_at = Some(next_run_at);
+        resolved.push(entry);
+    }
+    Ok(resolved)
 }
 
 fn normalized_schedule_pair_key(cron: &str, timezone: Option<&str>) -> (String, String) {
@@ -54924,6 +54958,217 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bulk_schedule_resumes_500_multi_schedule_pipelines_with_index_parity() {
+        const BATCH_SIZE: usize = 500;
+        const SCHEDULES_PER_PIPELINE: usize = 10;
+
+        let store = InMemoryStore::new();
+        let (op, seed_pipeline) =
+            setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let timezones = [
+            Some("UTC"),
+            Some("America/New_York"),
+            Some("Europe/London"),
+            Some("Asia/Tokyo"),
+            None,
+        ];
+        let mut pipeline_ids = Vec::with_capacity(BATCH_SIZE);
+        {
+            let mut guard = store.write().expect("write");
+            for idx in 0..BATCH_SIZE {
+                let mut pipeline = seed_pipeline.clone();
+                pipeline.id = if idx == 0 {
+                    seed_pipeline.id
+                } else {
+                    Uuid::new_v4()
+                };
+                pipeline.name = format!("bulk-sched-pipe-{idx:03}");
+                pipeline.schedules = (0..SCHEDULES_PER_PIPELINE)
+                    .map(|slot| {
+                        let minute = (idx + slot * 5) % 60;
+                        let hour = (idx / 25 + slot) % 24;
+                        PipelineScheduleEntry {
+                            id: Uuid::new_v4(),
+                            label: Some(format!("Slot {slot}")),
+                            cron: format!("{minute} {hour} * * *"),
+                            timezone: timezones[(idx + slot) % timezones.len()].map(str::to_owned),
+                            enabled: false,
+                            next_run_at: None,
+                            last_scheduled_at: None,
+                        }
+                    })
+                    .collect();
+                sync_pipeline_schedule_projections(&mut pipeline);
+                pipeline_ids.push(pipeline.id);
+                guard.replace_pipeline(pipeline);
+            }
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+        }
+
+        let resumed = store
+            .bulk_update_pipeline_schedule(
+                &op,
+                BulkPipelineScheduleRequest {
+                    pipeline_ids: pipeline_ids.clone(),
+                    schedule_enabled: true,
+                },
+            )
+            .await
+            .expect("bulk resume 500 pipelines");
+
+        assert_eq!(resumed.updated.len(), BATCH_SIZE);
+        assert!(resumed.skipped.is_empty());
+        assert!(resumed.errors.is_empty());
+        for (expected_id, pipeline) in pipeline_ids.iter().zip(&resumed.updated) {
+            assert_eq!(pipeline.id, *expected_id);
+            assert!(pipeline.schedule_enabled);
+            assert_eq!(pipeline.schedules.len(), SCHEDULES_PER_PIPELINE);
+            assert!(
+                pipeline
+                    .schedules
+                    .iter()
+                    .all(|s| s.enabled && s.next_run_at.is_some())
+            );
+            let earliest = pipeline
+                .schedules
+                .iter()
+                .filter_map(|s| s.next_run_at)
+                .min();
+            assert_eq!(pipeline.next_run_at, earliest);
+        }
+
+        {
+            let guard = store.read().expect("read");
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+        }
+    }
+
+    #[tokio::test]
+    async fn bulk_schedule_precompute_handles_invalid_cron_and_cache_miss_fallback() {
+        let store = InMemoryStore::new();
+        let (op, valid_pipeline) =
+            setup_lineage_test_pipeline(&store, simple_public_table_rules()).await;
+
+        let invalid_pipeline_id = Uuid::new_v4();
+        let legacy_pipeline_id = Uuid::new_v4();
+        {
+            let mut guard = store.write().expect("write");
+
+            let mut valid = valid_pipeline.clone();
+            valid.schedules = vec![PipelineScheduleEntry {
+                id: Uuid::new_v4(),
+                label: Some("Daily".to_owned()),
+                cron: "15 3 * * *".to_owned(),
+                timezone: Some("UTC".to_owned()),
+                enabled: false,
+                next_run_at: None,
+                last_scheduled_at: None,
+            }];
+            sync_pipeline_schedule_projections(&mut valid);
+            guard.replace_pipeline(valid);
+
+            let mut invalid = valid_pipeline.clone();
+            invalid.id = invalid_pipeline_id;
+            invalid.name = "invalid-cron-pipe".to_owned();
+            invalid.schedules = vec![PipelineScheduleEntry {
+                id: Uuid::new_v4(),
+                label: Some("Broken".to_owned()),
+                cron: "not a cron".to_owned(),
+                timezone: Some("UTC".to_owned()),
+                enabled: false,
+                next_run_at: None,
+                last_scheduled_at: None,
+            }];
+            sync_pipeline_schedule_projections(&mut invalid);
+            guard.replace_pipeline(invalid);
+
+            // Legacy scalar-only pipeline (empty schedules vec, schedule_cron set).
+            let mut legacy = valid_pipeline.clone();
+            legacy.id = legacy_pipeline_id;
+            legacy.name = "legacy-cron-pipe".to_owned();
+            legacy.schedules.clear();
+            legacy.schedule_cron = Some("30 4 * * *".to_owned());
+            legacy.schedule_timezone = Some("America/New_York".to_owned());
+            legacy.schedule_enabled = false;
+            legacy.next_run_at = None;
+            guard.replace_pipeline(legacy);
+        }
+
+        let res = store
+            .bulk_update_pipeline_schedule(
+                &op,
+                BulkPipelineScheduleRequest {
+                    pipeline_ids: vec![valid_pipeline.id, invalid_pipeline_id, legacy_pipeline_id],
+                    schedule_enabled: true,
+                },
+            )
+            .await
+            .expect("bulk resume mixed batch");
+
+        assert_eq!(res.updated.len(), 2);
+        assert_eq!(res.updated[0].id, valid_pipeline.id);
+        assert_eq!(res.updated[1].id, legacy_pipeline_id);
+        assert!(res.updated[1].schedule_enabled);
+        assert!(res.updated[1].next_run_at.is_some());
+        assert!(res.skipped.is_empty());
+        assert_eq!(res.errors.len(), 1);
+        assert_eq!(res.errors[0].pipeline_id, invalid_pipeline_id);
+        assert_eq!(res.errors[0].code, "bad_request");
+
+        // Verify cache-miss fallback when a pipeline schedule mutates between snapshot and write.
+        let now = Timestamp::now();
+        let mut precomputed = HashMap::new();
+        let cached_cron = "15 3 * * *".to_owned();
+        let cached_tz = Some("UTC".to_owned());
+        let cached_next =
+            compute_next_run_in_tz(&cached_cron, cached_tz.as_deref(), now).expect("cached next");
+        precomputed.insert((cached_cron.clone(), cached_tz.clone()), Ok(cached_next));
+
+        let mutated_cron = "0 6 * * 1-5".to_owned();
+        let mutated_tz = Some("Europe/London".to_owned());
+        let expected_mutated_next =
+            compute_next_run_in_tz(&mutated_cron, mutated_tz.as_deref(), now)
+                .expect("expected mutated next");
+
+        let resolved = resolve_enabled_schedule_entries(
+            vec![
+                PipelineScheduleEntry {
+                    id: Uuid::new_v4(),
+                    label: Some("Cached".to_owned()),
+                    cron: cached_cron,
+                    timezone: cached_tz,
+                    enabled: false,
+                    next_run_at: None,
+                    last_scheduled_at: None,
+                },
+                PipelineScheduleEntry {
+                    id: Uuid::new_v4(),
+                    label: Some("Mutated".to_owned()),
+                    cron: mutated_cron,
+                    timezone: mutated_tz,
+                    enabled: false,
+                    next_run_at: None,
+                    last_scheduled_at: None,
+                },
+            ],
+            &precomputed,
+            now,
+        )
+        .expect("resolve with fallback");
+
+        assert_eq!(resolved.len(), 2);
+        assert!(resolved.iter().all(|e| e.enabled));
+        assert_eq!(resolved[0].next_run_at, Some(cached_next));
+        assert_eq!(resolved[1].next_run_at, Some(expected_mutated_next));
+
+        {
+            let guard = store.read().expect("read");
+            assert_pipeline_schedule_and_freshness_index_parity(&guard);
+        }
+    }
+
+    #[tokio::test]
     async fn webhook_secret_binding_blocks_exfiltration_without_keys_manage() {
         let store = InMemoryStore::new();
         let admin = mk_fast_user(&store, "wh_sec_admin", vec![Role::Admin]).await;
@@ -57435,6 +57680,188 @@ mod tests {
         assert_eq!(
             entry.metadata["auto_paused_notification_channel_ids"],
             json!([channel.id])
+        );
+    }
+
+    #[tokio::test]
+    async fn delete_sample_dataset_cascade_clears_pipeline_tag_assignments_and_detaches_runs() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "sample-tag-cleanup-admin", vec![Role::Admin]).await;
+        let seeded = store
+            .seed_sample_dataset(Some(&admin))
+            .await
+            .expect("seed sample dataset");
+
+        let policy = store
+            .create_policy(
+                &admin,
+                CreatePolicyRequest {
+                    name: "sample-tag-policy".to_owned(),
+                    description: "sample tag policy".to_owned(),
+                    connection_id: seeded.connection.id,
+                    sink_id: seeded.sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create sample policy");
+        let pv = store
+            .create_policy_version(
+                &admin,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        tables: simple_public_table_rules(),
+                        subsetting: None,
+                    },
+                },
+            )
+            .await
+            .expect("create policy version");
+        store
+            .submit_policy_version(&admin, policy.id, pv.version)
+            .await
+            .expect("submit policy version");
+        let approver = mk_fast_user(&store, "sample-tag-approver", vec![Role::Admin]).await;
+        store
+            .approve_policy_version(
+                &approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved".to_owned(),
+                },
+            )
+            .await
+            .expect("approve policy version");
+
+        let tag = store
+            .create_pipeline_tag(
+                &admin,
+                CreatePipelineTagRequest {
+                    name: "sample-cascade-tag".to_owned(),
+                    color: crate::models::PipelineTagColor::Blue,
+                },
+            )
+            .await
+            .expect("create pipeline tag");
+
+        let pipeline = store
+            .create_pipeline(
+                &admin,
+                CreatePipelineRequest {
+                    name: "sample-tagged-pipeline".to_owned(),
+                    connection_id: seeded.connection.id,
+                    sink_id: seeded.sink.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    target_mode: TargetMode::Lake,
+                    drift_policy: None,
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    tag_ids: vec![tag.id],
+                },
+            )
+            .await
+            .expect("create tagged sample pipeline");
+
+        let run = store
+            .start_run(
+                &admin,
+                pipeline.id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(1),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("start historical run");
+        let t0 = Timestamp::now();
+        let leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "worker-sample-tag-0".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                t0,
+            )
+            .await
+            .expect("lease partition")
+            .expect("leased partition");
+        store
+            .fail_partition_at(
+                leased.id,
+                FailPartitionRequest {
+                    worker_id: "worker-sample-tag-0".to_owned(),
+                    error_kind: "synthetic_error".to_owned(),
+                    error_detail: "synthetic failure".to_owned(),
+                    retryable: false,
+                    log_entries: Vec::new(),
+                },
+                t0 + SignedDuration::from_secs(1),
+            )
+            .await
+            .expect("fail partition to make run historical");
+
+        // Verify tag assignments and secondary run indexes are populated before cascade delete,
+        // and clear `pipeline_name` on the historical run to exercise the snapshot fallback.
+        {
+            let mut guard = store.write().expect("write");
+            assert!(
+                guard
+                    .pipeline_tag_assignments
+                    .get(&pipeline.id)
+                    .is_some_and(|tags| tags.contains(&tag.id))
+            );
+            assert!(guard.runs_by_pipeline.contains_key(&pipeline.id));
+            assert!(
+                guard
+                    .runs_by_pipeline_and_status
+                    .contains_key(&(pipeline.id, RunStatus::Failed))
+            );
+            guard
+                .runs
+                .get_mut(&run.id)
+                .expect("historical run")
+                .pipeline_name = None;
+        }
+
+        let deleted = store
+            .delete_sample_dataset(&admin, true)
+            .await
+            .expect("cascade delete sample dataset");
+        assert!(deleted.deleted);
+        assert_eq!(deleted.pipelines_deleted, 1);
+
+        let guard = store.read().expect("read");
+        assert!(!guard.pipelines.contains_key(&pipeline.id));
+        assert!(!guard.pipeline_tag_assignments.contains_key(&pipeline.id));
+        assert!(!guard.active_runs_by_pipeline.contains_key(&pipeline.id));
+        assert!(!guard.runs_by_pipeline.contains_key(&pipeline.id));
+        assert!(
+            !guard
+                .runs_by_pipeline_and_status
+                .contains_key(&(pipeline.id, RunStatus::Failed))
+        );
+        let detached = guard.runs.get(&run.id).expect("historical run preserved");
+        assert_eq!(detached.pipeline_id, None);
+        assert_eq!(
+            detached.pipeline_name.as_deref(),
+            Some("sample-tagged-pipeline")
         );
     }
 

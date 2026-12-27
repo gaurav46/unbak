@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useRef, useState, type RefObject } from 'react';
-import { AlertTriangle, Info, Lock } from 'lucide-react';
+import { Info, Lock, TriangleExclamationPoint } from 'lucide-react';
 import { useDismissFocusRestore, useListRemovalFocus } from '../../lib/useDismissFocusRestore';
 import type {
   Permission,
@@ -380,7 +380,10 @@ export function PendingOverridePrompt({
       className="rounded-xl border border-amber-300 bg-amber-50 p-3 space-y-2.5 text-xs text-amber-950"
     >
       <div className="flex items-start gap-2">
-        <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+        <TriangleExclamationPoint
+          className="h-4 w-4 text-amber-700 shrink-0 mt-0.5"
+          aria-hidden="true"
+        />
         <div className="space-y-0.5">
           <div className="font-semibold">Uncommitted permission override</div>
           <p>
@@ -457,7 +460,7 @@ export function HighRiskConfirmationBanner({
       }`}
     >
       <div className="flex items-center gap-2 font-semibold">
-        <AlertTriangle className="h-4 w-4 text-amber-700 shrink-0" aria-hidden="true" />
+        <TriangleExclamationPoint className="h-4 w-4 text-amber-700 shrink-0" aria-hidden="true" />
         {headingPrefix}: {permissions.join(', ')}
       </div>
       <label

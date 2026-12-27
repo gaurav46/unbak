@@ -19,34 +19,15 @@ use crate::profilers::{
 use crate::types::SensitivityLabel;
 
 /// Produces safe masked previews of sampled column values for steward review.
-#[derive(Debug, Clone)]
-pub struct SampleMasker {
-    /// Whether to recognize synthetic `900-xx-xxxx` SSNs when applying `***-**-1234` formatting.
-    detect_synthetic_ssns: bool,
-}
-
-impl Default for SampleMasker {
-    fn default() -> Self {
-        Self::new()
-    }
-}
+#[derive(Debug, Clone, Default)]
+pub struct SampleMasker;
 
 impl SampleMasker {
     /// Construct a [`SampleMasker`] with default settings (recognizing synthetic `900-xx-xxxx`
     /// SSNs for format-preserving masking).
     #[must_use]
     pub const fn new() -> Self {
-        Self {
-            detect_synthetic_ssns: true,
-        }
-    }
-
-    /// Configure whether synthetic `900-xx-xxxx` SSNs use `***-**-1234` masking instead of
-    /// `<redacted:N chars>`.
-    #[must_use]
-    pub const fn with_synthetic_ssns(mut self, detect_synthetic_ssns: bool) -> Self {
-        self.detect_synthetic_ssns = detect_synthetic_ssns;
-        self
+        Self
     }
 
     /// Mask a single sensitive string value according to its [`SensitivityLabel`] and detected
@@ -70,7 +51,7 @@ impl SampleMasker {
             | SensitivityLabel::Public => format!("<redacted:{char_len} chars>"),
 
             SensitivityLabel::PhiDirect | SensitivityLabel::Pii => {
-                if is_valid_ssn(trimmed, self.detect_synthetic_ssns) {
+                if is_valid_ssn(trimmed, true) {
                     return mask_last4_digits(trimmed, "***-**-")
                         .unwrap_or_else(|| format!("<redacted:{char_len} chars>"));
                 }
@@ -381,8 +362,8 @@ mod tests {
     }
 
     #[test]
-    fn sample_masker_default_matches_new_and_masks_low_pop_zip3_to_000() {
-        let masker = SampleMasker::default();
+    fn sample_masker_masks_low_pop_zip3_to_000() {
+        let masker = SampleMasker::new();
         assert_eq!(
             masker.mask_value(&Sensitive::new("900-16-1234"), SensitivityLabel::PhiDirect),
             "***-**-1234"

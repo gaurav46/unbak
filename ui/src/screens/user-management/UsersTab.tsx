@@ -10,14 +10,14 @@ import {
   type SubmitEvent,
 } from 'react';
 import {
-  AlertCircle,
-  AlertTriangle,
   ChevronUp,
+  CircleExclamationPoint,
+  EllipsisVertical,
   KeyRound,
   Mail,
-  MoreVertical,
   Pin,
   Search,
+  TriangleExclamationPoint,
   UserPlus,
   Users,
 } from 'lucide-react';
@@ -149,6 +149,7 @@ export interface UsersTabProps {
   callerPermissions: readonly Permission[];
   permissions: readonly PermissionInfo[];
   selectedUserId?: string | null;
+  onSelectUser?: (userId: string | null) => void;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onRequestNavigation?: RequestNavigation;
 }
@@ -158,6 +159,7 @@ export function UsersTab({
   callerPermissions,
   permissions,
   selectedUserId = null,
+  onSelectUser,
   onRegisterDirtyGuard,
   onRequestNavigation,
 }: UsersTabProps) {
@@ -205,6 +207,7 @@ export function UsersTab({
   const feedbackRef = useRef<HTMLDivElement | null>(null);
   const shouldFocusFeedbackRef = useRef(false);
   const moreTriggerRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
+  const selectButtonRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
   const restoreMoreFocusUserIdRef = useRef<string | null>(null);
   const announcedPinnedRef = useRef(false);
 
@@ -525,6 +528,9 @@ export function UsersTab({
         setIsEditingDirty(false);
         setLastEditingUser(null);
       }
+      if (selectedUserId === target.id) {
+        onSelectUser?.(null);
+      }
       if (resetUserId === target.id) setResetUserId(null);
       shouldFocusFeedbackRef.current = true;
       setFeedback({ kind: 'ok', text: `Deleted user ${target.username}.` });
@@ -680,7 +686,7 @@ export function UsersTab({
                             data-testid="role-filter-error-controls"
                             className="inline-flex flex-wrap items-center gap-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-1.5 text-xs text-rose-900"
                           >
-                            <AlertCircle
+                            <CircleExclamationPoint
                               className="h-3.5 w-3.5 text-rose-700 shrink-0"
                               aria-hidden="true"
                             />
@@ -873,6 +879,7 @@ export function UsersTab({
                     setEditingUserId(next ? u.id : null);
                     setIsEditingDirty(false);
                     if (next) {
+                      onSelectUser?.(u.id);
                       setResetUserId(null);
                       setPendingAction(null);
                     }
@@ -918,9 +925,35 @@ export function UsersTab({
                         <div className="min-w-0 space-y-1">
                           <div className="flex flex-wrap items-center gap-2">
                             <h3 className="text-base font-semibold text-slate-900">
-                              {u.display_name}
+                              {onSelectUser ? (
+                                <button
+                                  ref={(el) => {
+                                    selectButtonRefs.current.set(u.id, el);
+                                  }}
+                                  type="button"
+                                  aria-pressed={isSelected}
+                                  onClick={() => onSelectUser(isSelected ? null : u.id)}
+                                  className="text-left hover:text-indigo-700 focus-ring-visible rounded-sm transition-colors cursor-pointer"
+                                >
+                                  {u.display_name}
+                                </button>
+                              ) : (
+                                u.display_name
+                              )}
                             </h3>
                             <span className="font-mono text-xs text-slate-600">@{u.username}</span>
+                            {isSelected && onSelectUser && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  onSelectUser(null);
+                                  selectButtonRefs.current.get(u.id)?.focus();
+                                }}
+                                className="text-xs font-medium text-indigo-700 hover:text-indigo-900 hover:underline focus-ring-visible rounded-sm cursor-pointer"
+                              >
+                                Clear selection
+                              </button>
+                            )}
                             {u.email && (
                               <span className="text-xs text-slate-600 wrap-break-word">
                                 {u.email}
@@ -1239,7 +1272,7 @@ function UserRowActionMenu({
         onKeyDown={handleTriggerKeyDown}
         className={`${open ? 'bg-slate-100!' : ''}`}
       >
-        <MoreVertical className="h-3.5 w-3.5" aria-hidden="true" />
+        <EllipsisVertical className="h-3.5 w-3.5" aria-hidden="true" />
         More
       </OutlinedButton>
 
@@ -1457,10 +1490,13 @@ function CreateUserForm({
     highRisk?: string;
   }>({});
   const [error, setError] = useState<string | null>(null);
+  const [sealing, setSealing] = useState(false);
+  const submittingRef = useRef(false);
   const rolesFieldsetRef = useRef<HTMLFieldSetElement | null>(null);
   const submitButtonRef = useRef<HTMLButtonElement | null>(null);
   const webCryptoAvailable = isWebCryptoAvailable();
   const rolesUnavailable = Boolean(rolesError || rolesLoading);
+  const isPending = pending || sealing;
 
   const clearRoleError = useCallback(() => {
     setFieldErrors((prev) => (prev.roles ? { ...prev, roles: undefined } : prev));
@@ -1480,6 +1516,7 @@ function CreateUserForm({
   });
 
   const submitCreateUser = async (effectiveOverrides: PermissionOverride[]) => {
+    if (pending || submittingRef.current) return;
     setError(null);
     if (!webCryptoAvailable || rolesUnavailable) return;
     const nextGrantedHighRisk = rbac.evaluateHighRiskForOverrides(effectiveOverrides);
@@ -1530,6 +1567,8 @@ function CreateUserForm({
       );
       return;
     }
+    submittingRef.current = true;
+    setSealing(true);
     try {
       const trimmedUser = username.trim();
       const envelope = await sealChallengedPassword(
@@ -1549,11 +1588,15 @@ function CreateUserForm({
       });
     } catch (err) {
       setError(errorMessage(err, 'Failed to create user.'));
+    } finally {
+      submittingRef.current = false;
+      setSealing(false);
     }
   };
 
   const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (pending || submittingRef.current) return;
     setError(null);
     rbac.guardSubmitWithPendingOverride(submitCreateUser);
   };
@@ -1762,7 +1805,7 @@ function CreateUserForm({
         <PendingOverridePrompt
           draft={rbac.overrideDraft}
           canApply={rbac.canApplyDraft}
-          pending={pending}
+          pending={isPending}
           onApplyAndSave={() => void rbac.applyPendingOverrideAndSubmit(submitCreateUser)}
           onClearDraft={rbac.clearPendingOverride}
           restoreFocusTo={submitButtonRef}
@@ -1787,7 +1830,7 @@ function CreateUserForm({
           ref={submitButtonRef}
           type="submit"
           tone="primary"
-          pending={pending}
+          pending={isPending}
           pendingLabel="Creating user…"
           disabled={!webCryptoAvailable || rolesUnavailable}
           icon={<UserPlus className="h-4 w-4" aria-hidden="true" />}
@@ -2115,7 +2158,7 @@ function EditUserAccessPanel({
           className="rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-950"
         >
           <div className="flex items-start sm:items-center gap-2.5 min-w-0 flex-1">
-            <AlertTriangle
+            <TriangleExclamationPoint
               className="h-4 w-4 text-amber-700 shrink-0 mt-0.5 sm:mt-0"
               aria-hidden="true"
             />
@@ -2437,8 +2480,11 @@ function ResetPasswordPanel({
   const [newPassword, setNewPassword] = useState('');
   const [passwordError, setPasswordError] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [submitting, setSubmitting] = useState(false);
+  const submittingRef = useRef(false);
   const inputRef: RefObject<HTMLInputElement | null> = useRef(null);
   const webCryptoAvailable = isWebCryptoAvailable();
+  const isPending = pending || submitting;
 
   useEffect(() => {
     inputRef.current?.focus();
@@ -2446,6 +2492,7 @@ function ResetPasswordPanel({
 
   const handleSubmit = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (pending || submittingRef.current) return;
     setError(null);
     if (!webCryptoAvailable) return;
     if (newPassword.length < 8) {
@@ -2454,10 +2501,15 @@ function ResetPasswordPanel({
       return;
     }
     setPasswordError(null);
+    submittingRef.current = true;
+    setSubmitting(true);
     try {
       await onSubmit(newPassword);
     } catch (err) {
       setError(errorMessage(err, 'Password reset failed.'));
+    } finally {
+      submittingRef.current = false;
+      setSubmitting(false);
     }
   };
 
@@ -2527,7 +2579,7 @@ function ResetPasswordPanel({
         <ActionButton
           type="submit"
           tone="primary"
-          pending={pending}
+          pending={isPending}
           pendingLabel="Setting password…"
           disabled={!webCryptoAvailable || !pqcKeys}
         >

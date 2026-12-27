@@ -9,7 +9,8 @@
 //!   enforcing projection pushdown and AST-validated predicate pushdown.
 //! - [`PostgresSource`]: implements [`unbak_core::Source`] (`kind() == "postgres"`) with
 //!   deterministic key-range partitioning (`PartitionSpec::Range`) over a pluggable
-//!   [`PostgresBackend`] trait (plus [`InMemoryPostgresBackend`] for deterministic offline tests).
+//!   [`PostgresBackend`] trait (plus `InMemoryPostgresBackend` under the `test-support` feature
+//!   for deterministic offline tests).
 
 #![forbid(unsafe_code)]
 #![warn(clippy::pedantic)]
@@ -24,18 +25,21 @@ pub use copy_binary::{
     CopyBinaryConfig, DEFAULT_TARGET_BATCH_BYTES, MAX_FIELD_BYTES, MAX_HEADER_EXTENSION_BYTES,
     MAX_NUMERIC_DIGITS, MAX_PG_TIME_MICROS, MAX_ROWS_PER_STREAM, PG_EPOCH_UNIX_DAYS,
     PG_EPOCH_UNIX_MICROS, PGCOPY_HEADER_LEN, PGCOPY_SIGNATURE, PgCopyStreamDecoder,
-    decode_copy_binary, decode_pg_numeric, encode_copy_binary, encode_copy_binary_batch,
-    encode_pg_numeric,
+    decode_copy_binary, decode_pg_numeric,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use copy_binary::{encode_copy_binary, encode_copy_binary_batch, encode_pg_numeric};
 pub use error::{PgResult, PgSourceError};
 pub use query::{
     BoundParsedPredicate, CopyQuery, CtidFilter, KeyRangeFilter, ParsedPredicate, build_copy_query,
     build_copy_query_with_ctid, quote_ident, quote_literal,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use source::InMemoryPostgresBackend;
 pub use source::{
     CopyRequest, DEFAULT_CATALOG_CACHE_TTL, DEFAULT_COPY_CHUNK_BYTES,
-    DEFAULT_STREAM_CHANNEL_CAPACITY, DEFAULT_TARGET_PARTITIONS, InMemoryPostgresBackend, KeyBounds,
-    PgCopyByteStream, PostgresBackend, PostgresConfig, PostgresSource,
+    DEFAULT_STREAM_CHANNEL_CAPACITY, DEFAULT_TARGET_PARTITIONS, KeyBounds, PgCopyByteStream,
+    PostgresBackend, PostgresConfig, PostgresSource,
 };
 pub use type_mapper::{
     DEFAULT_NUMERIC_PRECISION, DEFAULT_NUMERIC_SCALE, MAX_PG_TEMPORAL_SCALE, PostgresTypeMapper,

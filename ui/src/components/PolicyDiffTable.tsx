@@ -1,6 +1,6 @@
 import { memo, useMemo, useRef, type ReactNode } from 'react';
 import { useVirtualizer } from '@tanstack/react-virtual';
-import { MinusCircle, PlusCircle, RefreshCw } from 'lucide-react';
+import { CircleMinus, CirclePlus, RefreshCw } from 'lucide-react';
 import type { ChangeType, PolicyDiffEntry } from '../lib/policyDiff';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -25,7 +25,7 @@ function DiffBadge({ changeType }: { changeType: ChangeType }) {
   if (changeType === 'added') {
     return (
       <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
-        <PlusCircle className="h-3 w-3" aria-hidden="true" />
+        <CirclePlus className="h-3 w-3" aria-hidden="true" />
         Added
       </span>
     );
@@ -33,7 +33,7 @@ function DiffBadge({ changeType }: { changeType: ChangeType }) {
   if (changeType === 'removed') {
     return (
       <span className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800">
-        <MinusCircle className="h-3 w-3" aria-hidden="true" />
+        <CircleMinus className="h-3 w-3" aria-hidden="true" />
         Removed
       </span>
     );

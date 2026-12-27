@@ -27,11 +27,19 @@ const NO_LABEL_ARIA_LABEL_RULE = {
     'Do not set aria-label on TextInput, Select, TextArea, or Checkbox inside <label>; let the visible <label> text compute the accessible name and use FormField/aria-describedby for extra context (WCAG 2.2 SC 2.5.3).',
 };
 
+const CLASS_NAME_ATTR_SELECTOR =
+  'JSXAttribute[name.name=/^(?:className|[a-z][A-Za-z0-9]*ClassName)$/]';
+
 const UNMAPPED_TAILWIND_PALETTE_REGEX =
   '\\b(?:bg|text|border(?:-[trblxyse])?|ring(?:-offset)?|outline|fill|stroke|from|via|to|divide|accent|caret|decoration|placeholder|shadow|inset-(?:ring|shadow))-(?:red|orange|yellow|lime|green|teal|cyan|blue|purple|fuchsia|pink|gray|zinc|neutral|stone)-(?:50|100|200|300|400|500|600|700|800|900|950)\\b';
 
 const UNMAPPED_TAILWIND_PALETTE_MESSAGE =
   'Use a dark-mode-mapped Tailwind palette (slate, indigo, emerald, amber, rose, sky, violet) or a semantic --md-* token from src/index.css instead of an unmapped Tailwind color utility.';
+
+const UNMAPPED_BG_BLACK_REGEX = '(?:^|[\\s:])bg-black(?:[/]\\S+)?(?=$|\\s)';
+
+const UNMAPPED_BG_BLACK_MESSAGE =
+  'Do not use unmapped bg-black or bg-black/* utilities; src/index.css does not remap black for dark mode. Use dark-safe bg-slate-900/* for subtle hover tints or bg-scrim/* for modal/drawer backdrops.';
 
 const NO_UNMAPPED_TAILWIND_PALETTE_RULES = [
   {
@@ -41,6 +49,14 @@ const NO_UNMAPPED_TAILWIND_PALETTE_RULES = [
   {
     selector: `JSXAttribute[name.name="className"] TemplateElement[value.raw=/${UNMAPPED_TAILWIND_PALETTE_REGEX}/]`,
     message: UNMAPPED_TAILWIND_PALETTE_MESSAGE,
+  },
+  {
+    selector: `${CLASS_NAME_ATTR_SELECTOR} Literal[value=/${UNMAPPED_BG_BLACK_REGEX}/]`,
+    message: UNMAPPED_BG_BLACK_MESSAGE,
+  },
+  {
+    selector: `${CLASS_NAME_ATTR_SELECTOR} TemplateElement[value.raw=/${UNMAPPED_BG_BLACK_REGEX}/]`,
+    message: UNMAPPED_BG_BLACK_MESSAGE,
   },
 ];
 
@@ -60,9 +76,6 @@ const NO_DARK_REMAPPED_PALETTE_RULES = [
     message: DARK_REMAPPED_PALETTE_MESSAGE,
   },
 ];
-
-const CLASS_NAME_ATTR_SELECTOR =
-  'JSXAttribute[name.name=/^(?:className|[a-z][A-Za-z0-9]*ClassName)$/]';
 
 // Join legacy utility tokens at runtime so Tailwind CSS v4's static content
 // scanner does not emit deprecated utility rules from this ESLint config.
@@ -184,6 +197,87 @@ const NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES = BUTTON_PRIMITIVE_FORBIDDEN_CLAS
   ],
 );
 
+const LEGACY_LUCIDE_ICON_ALIASES = [
+  ['AlertCircle', 'CircleExclamationPoint'],
+  ['AlertTriangle', 'TriangleExclamationPoint'],
+  ['ArchiveRestore', 'ArchiveArrowUp'],
+  ['BarChart3', 'ChartColumn'],
+  ['CheckCircle2', 'CircleCheck'],
+  ['CheckSquare', 'SquareCheckBig'],
+  ['Code2', 'CodeXml'],
+  ['Edit3', 'PenLine'],
+  ['FileCheck2', 'FileCheckCorner'],
+  ['FileJson', 'FileBraces'],
+  ['FilePlus2', 'FilePlusCorner'],
+  ['FileWarning', 'FileExclamationPoint'],
+  ['Filter', 'Funnel'],
+  ['FilterX', 'FunnelX'],
+  ['History', 'RotateCcwClock'],
+  ['Link2', 'LinkHorizontal'],
+  ['Loader2', 'LoaderCircle'],
+  ['MinusCircle', 'CircleMinus'],
+  ['MoreVertical', 'EllipsisVertical'],
+  ['PauseCircle', 'CirclePause'],
+  ['PlayCircle', 'CirclePlay'],
+  ['PlusCircle', 'CirclePlus'],
+  ['ShieldAlert', 'ShieldExclamationPoint'],
+  ['Trash2', 'Trash'],
+  ['XCircle', 'CircleX'],
+];
+
+const NO_LEGACY_LUCIDE_ICON_ALIAS_PATHS = LEGACY_LUCIDE_ICON_ALIASES.map(([alias, canonical]) => ({
+  name: 'lucide-react',
+  importNames: [alias],
+  message: `Use canonical \`${canonical}\` from \`lucide-react\` instead of deprecated alias \`${alias}\`.`,
+}));
+
+const ACTION_BUTTON_PENDING_IDENTIFIERS = [
+  'pending',
+  'isPending',
+  'saving',
+  'isSaving',
+  'submitting',
+  'isSubmitting',
+  'loading',
+  'isLoading',
+  'deleting',
+  'isDeleting',
+  'retrying',
+  'isRetrying',
+  'isRetryPending',
+  'isRetryFailedPending',
+  'busy',
+  'isBusy',
+];
+
+const ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_MESSAGE =
+  'Do not pass the same pending/busy identifier to both `disabled` and `pending` on ActionButton; `pending` already soft-disables the button while preserving keyboard focus (WCAG 2.2 SC 2.4.3). Pass only non-pending preconditions or sibling-exclusion guards to `disabled`.';
+
+const NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES = ACTION_BUTTON_PENDING_IDENTIFIERS.map(
+  (id) => ({
+    selector: `JSXOpeningElement[name.name="ActionButton"]:has(JSXAttribute[name.name="pending"] Identifier[name="${id}"]):has(JSXAttribute[name.name="disabled"]:matches([value.expression.type="Identifier"][value.expression.name="${id}"], :has(LogicalExpression[operator="||"]:matches([left.type="Identifier"][left.name="${id}"], [right.type="Identifier"][right.name="${id}"]))))`,
+    message: ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_MESSAGE,
+  }),
+);
+
+const RAW_PRIMARY_BUTTON_CLASSNAME_SELECTOR =
+  'JSXOpeningElement[name.name="button"]:not(:has(JSXAttribute[name.name=/^(aria-pressed|aria-current)$/])):not(:has(JSXAttribute[name.name="role"][value.value=/^(tab|switch|option|menuitem|radio)$/])) > JSXAttribute[name.name="className"]';
+
+const RAW_PRIMARY_BUTTON_BG_REGEX = '(?:^|[\\s:])bg-(?:primary|indigo-600)(?=$|\\s)';
+
+const RAW_PRIMARY_BUTTON_MESSAGE =
+  'Use ActionButton (tone="primary") from src/components/FormControls.tsx instead of styling a raw <button> with bg-primary or bg-indigo-600.';
+
+const NO_RAW_PRIMARY_BUTTON_RULES = [
+  {
+    selector: `${RAW_PRIMARY_BUTTON_CLASSNAME_SELECTOR} Literal[value=/${RAW_PRIMARY_BUTTON_BG_REGEX}/]`,
+    message: RAW_PRIMARY_BUTTON_MESSAGE,
+  },
+  {
+    selector: `${RAW_PRIMARY_BUTTON_CLASSNAME_SELECTOR} TemplateElement[value.raw=/${RAW_PRIMARY_BUTTON_BG_REGEX}/]`,
+    message: RAW_PRIMARY_BUTTON_MESSAGE,
+  },
+];
 export default defineConfig(
   globalIgnores([
     'dist',
@@ -224,11 +318,18 @@ export default defineConfig(
         'error',
         { controlComponents: ['TextInput', 'Select', 'TextArea', 'Checkbox'] },
       ],
+      'no-restricted-imports': [
+        'error',
+        {
+          paths: NO_LEGACY_LUCIDE_ICON_ALIAS_PATHS,
+        },
+      ],
     },
   },
   {
     files: ['**/*.{ts,tsx}'],
     ignores: [
+      'src/components/FormControls.tsx',
       'src/components/ScrollableRegion.tsx',
       'src/components/RecommendedRulesDrawer.tsx',
       'src/components/Tabs.tsx',
@@ -241,6 +342,26 @@ export default defineConfig(
         ...NO_DARK_REMAPPED_PALETTE_RULES,
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
+        ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        ...NO_RAW_PRIMARY_BUTTON_RULES,
+        NO_LABEL_ARIA_LABEL_RULE,
+        NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
+        NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
+        NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,
+      ],
+    },
+  },
+  {
+    files: ['src/components/FormControls.tsx'],
+    rules: {
+      'no-restricted-syntax': [
+        'error',
+        ...NO_RAW_OVERFLOW_X_AUTO_RULES,
+        ...NO_UNMAPPED_TAILWIND_PALETTE_RULES,
+        ...NO_DARK_REMAPPED_PALETTE_RULES,
+        ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
+        ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
+        ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
@@ -257,6 +378,8 @@ export default defineConfig(
         ...NO_DARK_REMAPPED_PALETTE_RULES,
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
+        ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        ...NO_RAW_PRIMARY_BUTTON_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_UNCONDITIONAL_ARIA_CONTROLS_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
@@ -274,6 +397,8 @@ export default defineConfig(
         ...NO_DARK_REMAPPED_PALETTE_RULES,
         ...NO_LEGACY_TAILWIND_V3_UTILITY_RULES,
         ...NO_BUTTON_PRIMITIVE_STYLE_OVERRIDE_RULES,
+        ...NO_ACTION_BUTTON_REDUNDANT_DISABLED_PENDING_RULES,
+        ...NO_RAW_PRIMARY_BUTTON_RULES,
         NO_LABEL_ARIA_LABEL_RULE,
         NO_BARE_FOCUS_OUTLINE_NONE_ON_PROGRAMMATIC_TARGET_RULE,
         NO_LEGACY_LAST_ELEMENT_INDEXING_RULE,

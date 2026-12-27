@@ -1,5 +1,5 @@
 import { useRef, useState, type SubmitEvent } from 'react';
-import { AlertTriangle, Info, Lock, X } from 'lucide-react';
+import { Info, Lock, TriangleExclamationPoint, X } from 'lucide-react';
 import { apiCall, errorMessage } from '../api/client';
 import { useUpdateKey } from '../api/hooks';
 import type { PqcEncryptedEnvelope, SecretRef, SecretUsageRef } from '../api/types';
@@ -437,7 +437,10 @@ export function EditSecretDialog({
           role="alert"
           className="flex items-start gap-2.5 rounded-lg border border-rose-300 bg-rose-50 p-3 text-xs text-rose-900"
         >
-          <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+          <TriangleExclamationPoint
+            className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
+            aria-hidden="true"
+          />
           <div className="space-y-1">
             <p className="font-semibold">This secret was removed</p>
             <p>
