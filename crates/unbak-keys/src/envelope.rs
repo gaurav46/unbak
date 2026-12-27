@@ -1,5 +1,6 @@
 //! AES-256-GCM envelope encryption, decryption, and KEK rotation (ADR 0008).
 
+#[cfg(feature = "test-support")]
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::sync::Arc;
@@ -8,6 +9,7 @@ use aes_gcm::aead::{Aead, KeyInit, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use base64::engine::general_purpose::STANDARD;
 use futures::future::try_join;
+#[cfg(feature = "test-support")]
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use unbak_core::SecretBytes;
@@ -31,6 +33,7 @@ pub const NONCE_LEN: usize = 12;
 const DATA_AAD_DOMAIN: &[u8] = b"unbak:secret:v1\0";
 const DEK_WRAP_AAD_DOMAIN: &[u8] = b"unbak:dek-wrap:v1\0";
 const DEK_WRAP_TAG: &[u8] = b"dek-wrap";
+#[cfg(feature = "test-support")]
 const DEFAULT_KEK_FETCH_CONCURRENCY: usize = 16;
 
 /// Envelope-encrypted secret stored in the metadata database (ADR 0008).
@@ -210,6 +213,7 @@ impl EnvelopeCipher {
     /// # Errors
     /// Returns [`KeyError`] if any envelope header is invalid, any KEK lookup fails, or any DEK
     /// fails authentication or re-wrapping.
+    #[cfg(feature = "test-support")]
     pub async fn rewrap_deks(
         &self,
         envelopes: &[WrappedSecret],
@@ -294,6 +298,7 @@ impl EnvelopeCipher {
         }
     }
 
+    #[cfg(feature = "test-support")]
     async fn fetch_keks_bounded(
         &self,
         kek_ids: &BTreeSet<&str>,

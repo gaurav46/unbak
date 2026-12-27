@@ -39,7 +39,7 @@ cargo install --locked cargo-deny
 ```
 
 ```bash
-rustup toolchain install nightly-2026-12-24 && cargo install cargo-fuzz   # optional, for fuzzing (keep in sync with ci.yml/nightly.yml)
+rustup toolchain install nightly-2026-12-24 && cargo install cargo-fuzz   # optional, for fuzzing (keep in sync with .github/actions/run-fuzz-target/action.yml)
 ```
 
 ## 2. Check out
@@ -75,7 +75,7 @@ rustc --version   # rustc 1.100.1
 | `crates/unbak-cli` | The `unbak` CLI |
 | `crates/unbak-testkit` | Factory cache, oracle diffing, canary scanner |
 | `ui/` | React + TypeScript + Vite console ([ui/README.md](../ui/README.md)) |
-| `migrations/` | Reversible Postgres schema (`0001_initial_schema` core governance, `0002_rbac_permissions_pqc` granular RBAC & PQC keys/audit, `0003_pipeline_policy_bindings` policy-pipeline bindings, `0004_lineage_edges_unique_index` lineage uniqueness, `0005_discovery_jobs` async snapshot discovery queue, `0006_audit_log_filter_indexes` B-tree filter indexes on `audit_log`, `0007_runs_list_indexes` runs list indexes, `0008_pipeline_delete_run_history` nullable `runs.pipeline_id` for preserved history, `0009_pipeline_schedule_state` UTC cron schedule state, `0010_schema_changes` schema drift change records, `0011_custom_rule_packs` custom classification rule packs, `0012_policy_archive` soft-archive metadata on `policies`, `0013_pipeline_failure_thresholds` failure streak tracking and auto-pause thresholds, `0014_pipeline_schedule_timezone` optional IANA schedule timezone, `0015_run_logs` bounded per-run structured logs, `0016_transform_presets` workspace custom transform presets, `0017_discovery_jobs_cancelled_status` `cancelled` terminal status on `discovery_jobs`, `0018_api_token_scopes_and_last_used` permission-subset `scopes` and `last_used_at` on `api_tokens`, `0019_run_partition_timing` nullable `started_at` and `finished_at` timestamps on `run_partitions`, `0020_pipeline_post_job_scripts` post-commit SQL scripts, `post_job` run status, `data_committed`, and `run_post_job_executions`, `0021_partition_retry_backoff` per-pipeline retry policy and `run_partitions.next_attempt_at`, `0022_pipeline_pre_run_freshness` pre-run schema freshness gate settings, deferred discovery tracking, and `discovery_jobs.trigger_source`, `0023_pipeline_destination_naming` per-pipeline destination namespace mode, format, table prefix, and run destination target snapshots, `0024_pipeline_tags` workspace-managed color-coded pipeline tags and pipeline-tag associations, `0025_run_stage_timeline` stage timeline timestamps, topological wave order, and bounded per-attempt history on `runs` and `run_partitions`) |
+| `migrations/` | Reversible Postgres schema (`0001_initial_schema` core governance, `0002_rbac_permissions_pqc` granular RBAC & PQC keys/audit, `0003_pipeline_policy_bindings` policy-pipeline bindings, `0004_lineage_edges_unique_index` lineage uniqueness, `0005_discovery_jobs` async snapshot discovery queue, `0006_audit_log_filter_indexes` B-tree filter indexes on `audit_log`, `0007_runs_list_indexes` runs list indexes, `0008_pipeline_delete_run_history` nullable `runs.pipeline_id` for preserved history, `0009_pipeline_schedule_state` UTC cron schedule state, `0010_schema_changes` schema drift change records, `0011_custom_rule_packs` custom classification rule packs, `0012_policy_archive` soft-archive metadata on `policies`, `0013_pipeline_failure_thresholds` failure streak tracking and auto-pause thresholds, `0014_pipeline_schedule_timezone` optional IANA schedule timezone, `0015_run_logs` bounded per-run structured logs, `0016_transform_presets` workspace custom transform presets, `0017_discovery_jobs_cancelled_status` `cancelled` terminal status on `discovery_jobs`, `0018_api_token_scopes_and_last_used` permission-subset `scopes` and `last_used_at` on `api_tokens`, `0019_run_partition_timing` nullable `started_at` and `finished_at` timestamps on `run_partitions`, `0020_pipeline_post_job_scripts` post-commit SQL scripts, `post_job` run status, `data_committed`, and `run_post_job_executions`, `0021_partition_retry_backoff` per-pipeline retry policy and `run_partitions.next_attempt_at`, `0022_pipeline_pre_run_freshness` pre-run schema freshness gate settings, deferred discovery tracking, and `discovery_jobs.trigger_source`, `0023_pipeline_destination_naming` per-pipeline destination namespace mode, format, table prefix, and run destination target snapshots, `0024_pipeline_tags` workspace-managed color-coded pipeline tags and pipeline-tag associations, `0025_run_stage_timeline` stage timeline timestamps, topological wave order, and bounded per-attempt history on `runs` and `run_partitions`, `0026_pipeline_execution_limits` per-pipeline concurrency cap, run/partition timeouts, `runs.failure_reason`, and `run_partitions.leased_at`) |
 | `deploy/` | Docker Compose dev stack and Helm chart ([deploy/README.md](../deploy/README.md)) |
 | `testdata/factory/` | Synthetic SQL Server backup factory and committed oracles ([testdata/README.md](../testdata/README.md)) |
 | `fuzz/` | `cargo-fuzz` targets (a separate workspace) |
@@ -462,12 +462,14 @@ cargo test --workspace --all-features --locked -- --ignored   # everything, like
 ### 6.4 Fuzzing (optional)
 
 `fuzz/` is its own workspace and runs on a shared dated nightly toolchain (`nightly-2026-12-24`)
-pinned in `.github/workflows/ci.yml` and `.github/workflows/nightly.yml` (enforced by
-`python3 .github/scripts/check_toolchain_sync.py`). Pass `+nightly-2026-12-24` explicitly because
-the root `rust-toolchain.toml` pins stable `1.100.1` (and we intentionally do not add a
-`fuzz/rust-toolchain.toml` so `fmt` and `clippy` on `fuzz/` continue to run on `1.100.1`). When
-bumping the fuzz nightly date in a PR, update both workflows together; `cache-prune.yml` bounds
-`v0-rust-fuzz-*` caches on `refs/heads/main` to the newest two entries after merge:
+pinned in `.github/actions/run-fuzz-target/action.yml` for both `.github/workflows/ci.yml` and
+`.github/workflows/nightly.yml` (enforced by `python3 .github/scripts/check_toolchain_sync.py`).
+Pass `+nightly-2026-12-24` explicitly because the root `rust-toolchain.toml` pins stable `1.100.1`
+(and we intentionally do not add a `fuzz/rust-toolchain.toml` so `fmt` and `clippy` on `fuzz/`
+continue to run on `1.100.1`). When bumping the fuzz nightly date in a PR, update
+`.github/actions/run-fuzz-target/action.yml` (both the `toolchain:` pin and the
+`cargo +nightly-YYYY-MM-DD` invocation); `cache-prune.yml` bounds `v0-rust-fuzz-*` caches on
+`refs/heads/main` to the newest two entries after merge:
 
 ```bash
 cd fuzz && cargo +nightly-2026-12-24 fuzz list
@@ -505,6 +507,7 @@ cargo bench -p unbak-deid --bench deid_throughput_50k
 cargo bench -p unbak-policy --bench predicate_throughput
 cargo bench -p unbak-server --bench active_runs_latency
 cargo bench -p unbak-server --bench apply_schema_changes_latency
+cargo bench -p unbak-server --bench audit_verify_contention
 cargo bench -p unbak-server --bench list_runs_latency
 cargo bench -p unbak-server --bench lease_partition_contention
 cargo bench -p unbak-server --bench notification_routing_contention

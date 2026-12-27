@@ -36,7 +36,7 @@ use crate::client::{DiscoveryLeaseClient, PartitionLeaseClient, ProbeLeaseClient
 use crate::discovery::{
     DiscoveryOptions, execute_leased_discovery, poll_discovery_once_with_options,
 };
-use crate::error::{Result, WorkerError};
+use crate::error::{FailureOrigin, Result, WorkerError};
 use crate::lineage::{PartitionExecutionReport, PartitionStats};
 use crate::probes::{
     DEFAULT_MAX_CONCURRENT_PROBES, WorkerProbeRuntime, execute_leased_probe, poll_probe_once,
@@ -232,7 +232,7 @@ fn run_blocking_transform_worker(
                         Error::data("worker_transform", err.to_string()),
                         parent_cancel,
                     ));
-                    return Err(WorkerError::Core(err));
+                    return Err(WorkerError::stage(FailureOrigin::Policy, err));
                 }
             };
         }
@@ -356,7 +356,7 @@ fn spawn_transformed_producer(
                 Ok(b) => b,
                 Err(err) => {
                     drop(slot);
-                    reader_err = Some(WorkerError::Core(err));
+                    reader_err = Some(WorkerError::stage(FailureOrigin::Source, err));
                     break;
                 }
             };
@@ -397,7 +397,10 @@ fn spawn_transformed_producer(
                 WorkerError::Core(Error::Cancelled) => {
                     let _ = tx.try_send(Err(Error::Cancelled));
                 }
-                WorkerError::Core(core_err) => {
+                WorkerError::Core(core_err)
+                | WorkerError::Stage {
+                    source: core_err, ..
+                } => {
                     send_error_cancellable(
                         &tx,
                         Error::transient("worker_read", core_err.to_string()),
@@ -577,7 +580,10 @@ impl WorkerRunner {
             .clone()
             .with_checkpoint_tracker(Arc::clone(&active_tracker));
 
-        let mut source_stream = source.read(&exec_ctx, partition).await?;
+        let mut source_stream = source
+            .read(&exec_ctx, partition)
+            .await
+            .map_err(|err| WorkerError::stage(FailureOrigin::Source, err))?;
         let (tx, rx) =
             mpsc::channel::<unbak_core::Result<BudgetedBatch>>(self.config.channel_capacity);
 
@@ -614,7 +620,7 @@ impl WorkerRunner {
                             let _ = tx
                                 .send(Err(Error::transient("worker_read", err.to_string())))
                                 .await;
-                            return Err(WorkerError::Core(err));
+                            return Err(WorkerError::stage(FailureOrigin::Source, err));
                         }
                     };
 
@@ -672,9 +678,22 @@ impl WorkerRunner {
             );
             tokio::join!(producer_handle, sink_fut)
         };
-        let mut stats =
-            producer_join_res.map_err(|join_err| WorkerError::TaskJoin(join_err.to_string()))??;
-        let write = sink_res?;
+        let producer_res =
+            producer_join_res.map_err(|join_err| WorkerError::TaskJoin(join_err.to_string()))?;
+        let (mut stats, write) = match (producer_res, sink_res) {
+            (Ok(stats), Ok(write)) => (stats, write),
+            (
+                Err(WorkerError::Core(Error::Transient {
+                    context: "worker_pipeline",
+                    ..
+                })),
+                Err(sink_err),
+            ) => return Err(WorkerError::stage(FailureOrigin::Sink, sink_err)),
+            (Err(producer_err), _) => return Err(producer_err),
+            (Ok(_), Err(sink_err)) => {
+                return Err(WorkerError::stage(FailureOrigin::Sink, sink_err));
+            }
+        };
         stats.bytes_written = write.bytes_written;
 
         let rule_chain = if transforms.is_empty() {
@@ -1417,12 +1436,14 @@ impl WorkerRunner {
                 let log_entries = log_shipper.take_batch();
 
                 if let Err(fail_err) = client
-                    .fail_with_logs(
+                    .fail_with_classification(
                         row_id,
                         &self.config.worker_id,
                         err.kind_label(),
                         &err.to_string(),
                         err.is_retryable(),
+                        Some(err.failure_origin().as_str()),
+                        Some(err.error_category()),
                         log_entries,
                     )
                     .await
@@ -2327,6 +2348,8 @@ mod tests {
             write_manifest: None,
             error_kind: None,
             error_detail: None,
+            failure_origin: None,
+            error_category: None,
             started_at: None,
             finished_at: None,
             wave_index: None,

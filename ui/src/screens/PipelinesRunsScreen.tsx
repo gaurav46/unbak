@@ -19,11 +19,13 @@ import {
   ChevronDown,
   ChevronRight,
   ChevronUp,
+  CircleExclamationPoint,
   CirclePlay,
   Clock,
   Copy,
   Download,
   Eraser,
+  ExternalLink,
   FileCheck,
   Info,
   KeyRound,
@@ -108,6 +110,7 @@ import type {
   BulkPipelineScheduleResponse,
   ClearPipelineRequest,
   ComplianceReport,
+  Connection,
   DriftPolicy,
   DryRunResponse,
   LineageEdge,
@@ -115,6 +118,7 @@ import type {
   PipelineHealthStatus,
   PipelineScheduleEntryInput,
   PipelineScheduleStatus,
+  Policy,
   Run,
   RunDestinationTarget,
   RunLogEntry,
@@ -1606,7 +1610,7 @@ export function PipelinesRunsScreen({
                       }) => (
                         <div
                           className={`rounded-xl border bg-white p-4 sm:p-5 shadow-xs space-y-3 ${
-                            isStatusExpanded ? 'lg:col-span-2' : ''
+                            isStatusExpanded || isScheduleOpen ? 'lg:col-span-2' : ''
                           } ${
                             isSelected
                               ? 'border-indigo-500 ring-1 ring-indigo-500/30'
@@ -1772,6 +1776,18 @@ export function PipelinesRunsScreen({
                                       Manual only
                                     </span>
                                   )}
+                                  {(() => {
+                                    const limitsLabel = formatPipelineExecutionLimitsBadge(pipe);
+                                    if (!limitsLabel) return null;
+                                    return (
+                                      <span
+                                        data-testid={`pipeline-execution-limits-meta-${pipe.id}`}
+                                        className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50/70 px-1.5 py-0.5 font-mono text-[11px] font-medium text-emerald-800"
+                                      >
+                                        {limitsLabel}
+                                      </span>
+                                    );
+                                  })()}
                                 </div>
                                 <div
                                   data-testid={`pipeline-tags-row-${pipe.id}`}
@@ -2457,7 +2473,18 @@ export function PipelinesRunsScreen({
                             </div>
                           </td>
                           <td className="px-4 py-2.5 whitespace-nowrap">
-                            <RunStatusBadge status={run.status} />
+                            <div className="flex flex-col items-start gap-0.5">
+                              <RunStatusBadge status={run.status} />
+                              {run.status === 'failed' && run.failure_reason && (
+                                <span
+                                  data-testid={`run-failure-reason-${run.id}`}
+                                  title={run.failure_reason}
+                                  className="max-w-[240px] truncate text-[11px] text-rose-700"
+                                >
+                                  {run.failure_reason}
+                                </span>
+                              )}
+                            </div>
                           </td>
                           <td className="px-4 py-2.5 tabular-nums text-slate-700 whitespace-nowrap">
                             {completedParts} / {totalParts}
@@ -2516,7 +2543,12 @@ export function PipelinesRunsScreen({
               key={activeRunId}
               runId={activeRunId}
               pipelines={pipelines}
+              connections={connections}
+              sinks={sinks}
+              policies={policies}
               canExecute={canStart}
+              canReadCatalog={canReadCatalog}
+              onNavigate={onNavigate}
               onRunStarted={selectNewRun}
               onOpenRunOptions={(pipeline, options) => {
                 setRunOptionsTarget({
@@ -4970,6 +5002,54 @@ function formatBackoffDuration(secs: number): string {
   return remMins === 0 ? `${hours}h` : `${hours}h ${remMins}m`;
 }
 
+function formatExecutionTimeoutCompact(secs: number): string {
+  if (secs < 60 || secs % 60 !== 0) {
+    return `${secs}s`;
+  }
+  if (secs <= 7200) {
+    return `${secs / 60}m`;
+  }
+  if (secs % 3600 === 0) {
+    return `${secs / 3600}h`;
+  }
+  return `${secs / 60}m`;
+}
+
+function formatPipelineExecutionLimitsBadge(pipe: Pipeline): string | null {
+  const parts: string[] = [];
+  if (pipe.max_concurrent_partitions != null) {
+    parts.push(`Cap: ${pipe.max_concurrent_partitions}`);
+  }
+  if (pipe.run_timeout_secs != null) {
+    parts.push(`Timeout: ${formatExecutionTimeoutCompact(pipe.run_timeout_secs)}`);
+  } else if (pipe.partition_timeout_secs != null) {
+    parts.push(`Part timeout: ${formatExecutionTimeoutCompact(pipe.partition_timeout_secs)}`);
+  }
+  return parts.length > 0 ? parts.join(' · ') : null;
+}
+
+function formatExecutionLimitsPreview(
+  maxConcurrent: number | null,
+  runTimeoutSecs: number | null,
+  partitionTimeoutSecs: number | null,
+): string {
+  const workerPart =
+    maxConcurrent !== null
+      ? maxConcurrent === 1
+        ? 'Up to 1 worker'
+        : `Up to ${maxConcurrent} workers`
+      : 'Unlimited workers';
+  let timeoutPart = 'no timeout';
+  if (runTimeoutSecs !== null && partitionTimeoutSecs !== null) {
+    timeoutPart = `${formatExecutionTimeoutCompact(runTimeoutSecs)} run / ${formatExecutionTimeoutCompact(partitionTimeoutSecs)} partition`;
+  } else if (runTimeoutSecs !== null) {
+    timeoutPart = `${formatExecutionTimeoutCompact(runTimeoutSecs)} run timeout`;
+  } else if (partitionTimeoutSecs !== null) {
+    timeoutPart = `${formatExecutionTimeoutCompact(partitionTimeoutSecs)} partition timeout`;
+  }
+  return `${workerPart} · ${timeoutPart}`;
+}
+
 function formatBackoffSchedulePreview(
   maxAttempts: number,
   initialDelaySecs: number,
@@ -5817,6 +5897,15 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const [retryMaxDelayInput, setRetryMaxDelayInput] = useState(
     String(pipeline.retry_max_delay_secs ?? 300),
   );
+  const [maxConcurrentInput, setMaxConcurrentInput] = useState(
+    pipeline.max_concurrent_partitions != null ? String(pipeline.max_concurrent_partitions) : '',
+  );
+  const [runTimeoutMinsInput, setRunTimeoutMinsInput] = useState(
+    pipeline.run_timeout_secs != null ? String(Math.round(pipeline.run_timeout_secs / 60)) : '',
+  );
+  const [partitionTimeoutSecsInput, setPartitionTimeoutSecsInput] = useState(
+    pipeline.partition_timeout_secs != null ? String(pipeline.partition_timeout_secs) : '',
+  );
 
   const parsedWarnCount = Number.parseInt(warnCountInput, 10);
   const parsedWarnDays = Number.parseInt(warnDaysInput, 10);
@@ -5827,6 +5916,34 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const parsedRetryMaxDelay = Number.parseInt(retryMaxDelayInput, 10);
   const parsedRetryMultiplier = Number.parseFloat(retryMultiplierInput);
 
+  const trimmedMaxConcurrent = maxConcurrentInput.trim();
+  const parsedMaxConcurrent =
+    trimmedMaxConcurrent === ''
+      ? null
+      : /^\d+$/.test(trimmedMaxConcurrent)
+        ? Number.parseInt(trimmedMaxConcurrent, 10)
+        : Number.NaN;
+  const trimmedRunTimeoutMins = runTimeoutMinsInput.trim();
+  const parsedRunTimeoutMins =
+    trimmedRunTimeoutMins === ''
+      ? null
+      : /^\d+$/.test(trimmedRunTimeoutMins)
+        ? Number.parseInt(trimmedRunTimeoutMins, 10)
+        : Number.NaN;
+  const parsedRunTimeoutSecs =
+    parsedRunTimeoutMins === null
+      ? null
+      : Number.isInteger(parsedRunTimeoutMins)
+        ? parsedRunTimeoutMins * 60
+        : Number.NaN;
+  const trimmedPartitionTimeoutSecs = partitionTimeoutSecsInput.trim();
+  const parsedPartitionTimeoutSecs =
+    trimmedPartitionTimeoutSecs === ''
+      ? null
+      : /^\d+$/.test(trimmedPartitionTimeoutSecs)
+        ? Number.parseInt(trimmedPartitionTimeoutSecs, 10)
+        : Number.NaN;
+
   const formErrorSummaryId = `inline-schedule-error-summary-${pipeline.id}`;
   const warnCountId = `inline-schedule-warn-count-${pipeline.id}`;
   const warnDaysId = `inline-schedule-warn-days-${pipeline.id}`;
@@ -5836,6 +5953,9 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const retryInitialDelayId = `inline-schedule-retry-initial-delay-${pipeline.id}`;
   const retryMultiplierId = `inline-schedule-retry-multiplier-${pipeline.id}`;
   const retryMaxDelayId = `inline-schedule-retry-max-delay-${pipeline.id}`;
+  const maxConcurrentId = `inline-schedule-max-concurrent-${pipeline.id}`;
+  const runTimeoutMinsId = `inline-schedule-run-timeout-mins-${pipeline.id}`;
+  const partitionTimeoutSecsId = `inline-schedule-partition-timeout-secs-${pipeline.id}`;
 
   const warnCountInvalidBase = !Number.isInteger(parsedWarnCount) || parsedWarnCount < 1;
   const warnDaysInvalid = !Number.isInteger(parsedWarnDays) || parsedWarnDays < 1;
@@ -5898,6 +6018,41 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     retryPolicyError = 'Max backoff must be at least the initial delay and at most 86400 seconds.';
   }
 
+  const maxConcurrentInvalid =
+    parsedMaxConcurrent !== null &&
+    (!Number.isInteger(parsedMaxConcurrent) ||
+      parsedMaxConcurrent < 1 ||
+      parsedMaxConcurrent > 1000);
+  const runTimeoutInvalidBase =
+    parsedRunTimeoutMins !== null &&
+    (!Number.isInteger(parsedRunTimeoutMins) ||
+      parsedRunTimeoutMins < 1 ||
+      parsedRunTimeoutMins > 10080);
+  const partitionTimeoutInvalidBase =
+    parsedPartitionTimeoutSecs !== null &&
+    (!Number.isInteger(parsedPartitionTimeoutSecs) ||
+      parsedPartitionTimeoutSecs < 30 ||
+      parsedPartitionTimeoutSecs > 86400);
+  const executionTimeoutOrderInvalid =
+    !runTimeoutInvalidBase &&
+    !partitionTimeoutInvalidBase &&
+    parsedRunTimeoutSecs !== null &&
+    parsedPartitionTimeoutSecs !== null &&
+    parsedPartitionTimeoutSecs > parsedRunTimeoutSecs;
+  const runTimeoutInvalid = runTimeoutInvalidBase || executionTimeoutOrderInvalid;
+  const partitionTimeoutInvalid = partitionTimeoutInvalidBase || executionTimeoutOrderInvalid;
+
+  let executionLimitsError: string | null = null;
+  if (maxConcurrentInvalid) {
+    executionLimitsError = 'Max concurrent partitions must be an integer between 1 and 1000.';
+  } else if (runTimeoutInvalidBase) {
+    executionLimitsError = 'Run timeout must be between 1 and 10080 minutes (7 days).';
+  } else if (partitionTimeoutInvalidBase) {
+    executionLimitsError = 'Partition timeout must be between 30 and 86400 seconds (24 hours).';
+  } else if (executionTimeoutOrderInvalid) {
+    executionLimitsError = 'Partition timeout must not exceed run timeout.';
+  }
+
   const firstInvalidNumericFieldId = warnCountInvalidBase
     ? warnCountId
     : warnDaysInvalid
@@ -5916,7 +6071,13 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
                   ? retryMultiplierId
                   : retryMaxDelayInvalid
                     ? retryMaxDelayId
-                    : null;
+                    : maxConcurrentInvalid
+                      ? maxConcurrentId
+                      : runTimeoutInvalidBase
+                        ? runTimeoutMinsId
+                        : partitionTimeoutInvalid
+                          ? partitionTimeoutSecsId
+                          : null;
 
   const backoffPreview = formatBackoffSchedulePreview(
     parsedRetryMaxAttempts,
@@ -5925,7 +6086,14 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     parsedRetryMultiplier,
   );
 
-  const validationError = scheduleListError ?? guardrailError ?? retryPolicyError;
+  const executionLimitsPreview = formatExecutionLimitsPreview(
+    !maxConcurrentInvalid ? parsedMaxConcurrent : null,
+    !runTimeoutInvalidBase ? parsedRunTimeoutSecs : null,
+    !partitionTimeoutInvalidBase ? parsedPartitionTimeoutSecs : null,
+  );
+
+  const validationError =
+    scheduleListError ?? guardrailError ?? retryPolicyError ?? executionLimitsError;
   const canSave =
     !hasInvalidCron &&
     validationError === null &&
@@ -5981,6 +6149,9 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
           retry_initial_delay_secs: parsedRetryInitialDelay,
           retry_max_delay_secs: parsedRetryMaxDelay,
           retry_backoff_multiplier: parsedRetryMultiplier,
+          max_concurrent_partitions: parsedMaxConcurrent,
+          run_timeout_secs: parsedRunTimeoutSecs,
+          partition_timeout_secs: parsedPartitionTimeoutSecs,
         },
       },
       {
@@ -6028,7 +6199,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         />
       )}
 
-      <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 pt-2 border-t border-slate-200">
+      <div className="grid grid-cols-1 lg:grid-cols-3 gap-3 pt-2 border-t border-slate-200">
         <div className="rounded-md border border-slate-200 bg-white p-3 space-y-2.5">
           <div className="flex items-center justify-between gap-2">
             <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-600">
@@ -6203,6 +6374,87 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
               {backoffPreview}
             </p>
           )}
+        </div>
+
+        <div
+          data-testid={`inline-schedule-execution-limits-${pipeline.id}`}
+          className="rounded-md border border-emerald-200 bg-white p-3 space-y-2.5 flex flex-col justify-between"
+        >
+          <div className="space-y-2.5">
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-700">
+                Execution Limits
+              </span>
+              <span className="text-[11px] text-emerald-700 font-medium">
+                Worker cap &amp; timeouts
+              </span>
+            </div>
+
+            <label className="flex flex-col justify-between gap-1">
+              <span className="text-slate-600 font-medium">Max concurrent partitions</span>
+              <TextInput
+                id={maxConcurrentId}
+                type="number"
+                min={1}
+                max={1000}
+                placeholder="Leave blank for unlimited"
+                invalid={maxConcurrentInvalid}
+                aria-describedby={maxConcurrentInvalid ? formErrorSummaryId : undefined}
+                value={maxConcurrentInput}
+                onChange={(e) => {
+                  setMaxConcurrentInput(e.target.value);
+                  setError(null);
+                }}
+                className="w-full rounded-md px-2.5 py-1.5 text-xs"
+              />
+            </label>
+
+            <div className="grid grid-cols-2 gap-2.5">
+              <label className="flex flex-col justify-between gap-1">
+                <span className="text-slate-600 font-medium">Run timeout (min)</span>
+                <TextInput
+                  id={runTimeoutMinsId}
+                  type="number"
+                  min={1}
+                  max={10080}
+                  placeholder="Unlimited"
+                  invalid={runTimeoutInvalid}
+                  aria-describedby={runTimeoutInvalid ? formErrorSummaryId : undefined}
+                  value={runTimeoutMinsInput}
+                  onChange={(e) => {
+                    setRunTimeoutMinsInput(e.target.value);
+                    setError(null);
+                  }}
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs"
+                />
+              </label>
+              <label className="flex flex-col justify-between gap-1">
+                <span className="text-slate-600 font-medium">Partition timeout (sec)</span>
+                <TextInput
+                  id={partitionTimeoutSecsId}
+                  type="number"
+                  min={30}
+                  max={86400}
+                  placeholder="Unlimited"
+                  invalid={partitionTimeoutInvalid}
+                  aria-describedby={partitionTimeoutInvalid ? formErrorSummaryId : undefined}
+                  value={partitionTimeoutSecsInput}
+                  onChange={(e) => {
+                    setPartitionTimeoutSecsInput(e.target.value);
+                    setError(null);
+                  }}
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs"
+                />
+              </label>
+            </div>
+          </div>
+
+          <p
+            data-testid={`inline-schedule-execution-limits-preview-${pipeline.id}`}
+            className="text-[11px] font-mono text-emerald-800 bg-emerald-50/70 rounded px-2 py-1 border border-emerald-100"
+          >
+            {executionLimitsPreview}
+          </p>
         </div>
       </div>
 
@@ -6990,6 +7242,286 @@ function PartitionResetStateControl({
   );
 }
 
+type FailureOrigin = 'source' | 'sink' | 'policy' | 'worker' | 'control_plane';
+type PartitionOriginFilter = 'all' | 'failed' | FailureOrigin;
+
+interface PartitionRemediationLink {
+  route: AppRoute;
+  bannerButtonLabel: string;
+  inlineLinkLabel: string;
+  resourceName: string | null;
+}
+
+const FAILURE_ORIGIN_LABELS: Record<FailureOrigin, string> = {
+  source: 'Source',
+  sink: 'Sink',
+  policy: 'Policy',
+  worker: 'Worker',
+  control_plane: 'Control plane',
+};
+
+const FAILURE_ORIGIN_BADGE_CLASSES: Record<FailureOrigin, string> = {
+  source:
+    'inline-flex items-center rounded-md border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[11px] font-semibold text-rose-800',
+  sink: 'inline-flex items-center rounded-md border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[11px] font-semibold text-amber-900',
+  policy:
+    'inline-flex items-center rounded-md border border-violet-200 bg-violet-50 px-1.5 py-0.5 text-[11px] font-semibold text-violet-800',
+  worker:
+    'inline-flex items-center rounded-md border border-slate-300 bg-slate-100 px-1.5 py-0.5 text-[11px] font-semibold text-slate-800',
+  control_plane:
+    'inline-flex items-center rounded-md border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[11px] font-semibold text-indigo-800',
+};
+
+const ERROR_CATEGORY_LABELS: Record<string, string> = {
+  auth: 'Auth',
+  config: 'Config',
+  rate_limit: 'Rate limit',
+  transient: 'Transient',
+  data: 'Data',
+  bug: 'Internal bug',
+  lease_lost: 'Lease lost',
+};
+
+const ERROR_CATEGORY_FILTER_OPTIONS: readonly { value: string; label: string }[] = [
+  { value: 'all', label: 'Category: All' },
+  { value: 'auth', label: 'Auth' },
+  { value: 'config', label: 'Config' },
+  { value: 'rate_limit', label: 'Rate limit' },
+  { value: 'transient', label: 'Transient' },
+  { value: 'data', label: 'Data' },
+  { value: 'bug', label: 'Internal bug' },
+  { value: 'lease_lost', label: 'Lease lost' },
+];
+
+const FAILURE_ORIGIN_PRIORITY: Record<FailureOrigin, number> = {
+  source: 0,
+  sink: 1,
+  policy: 2,
+  worker: 3,
+  control_plane: 4,
+};
+
+function normalizeFailureOrigin(value: string | null | undefined): FailureOrigin | null {
+  switch (value) {
+    case 'source':
+    case 'sink':
+    case 'policy':
+    case 'worker':
+    case 'control_plane':
+      return value;
+    default:
+      return null;
+  }
+}
+
+function getEffectiveErrorCategory(
+  partition: Pick<RunPartition, 'error_category' | 'error_kind'>,
+): string | null {
+  const raw = partition.error_category ?? partition.error_kind;
+  return raw && raw.trim().length > 0 ? raw.trim() : null;
+}
+
+function formatErrorCategoryLabel(category: string): string {
+  return Object.hasOwn(ERROR_CATEGORY_LABELS, category)
+    ? ERROR_CATEGORY_LABELS[category]!
+    : category;
+}
+
+function isPartitionFailingOrRetrying(
+  partition: Pick<RunPartition, 'status' | 'next_attempt_at'>,
+): boolean {
+  return (
+    partition.status === 'failed' ||
+    (partition.status === 'pending' && Boolean(partition.next_attempt_at))
+  );
+}
+
+interface RunRemediationSummary {
+  tone: 'rose' | 'sky' | 'amber';
+  origin: FailureOrigin | null;
+  category: string | null;
+  headline: string;
+  description: string;
+  rateLimitNextAttemptAt: string | null;
+  secondaryNote: string | null;
+  remediationLink: PartitionRemediationLink | null;
+}
+
+function remediationHeadline(
+  origin: FailureOrigin | null,
+  category: string | null,
+  count: number,
+  isRetryingOnly: boolean,
+): string {
+  const originPrefix = origin ? `${FAILURE_ORIGIN_LABELS[origin]} ` : '';
+  const verb = isRetryingOnly ? 'retrying' : 'failed';
+  const countLabel = `${count} ${count === 1 ? 'partition' : 'partitions'} ${verb}`;
+  switch (category) {
+    case 'auth':
+      return `${originPrefix}Authentication Failed — ${countLabel}`;
+    case 'config':
+      return `${originPrefix}Configuration Error — ${countLabel}`;
+    case 'rate_limit':
+      return `${originPrefix}Rate Limit Reached — ${countLabel}`;
+    case 'transient':
+      return `${originPrefix}Transient Failure — ${countLabel}`;
+    case 'data':
+      return `${originPrefix}Data Processing Error — ${countLabel}`;
+    case 'bug':
+      return `${originPrefix}Internal Error — ${countLabel}`;
+    case 'lease_lost':
+      return `${originPrefix}Worker Lease Lost — ${countLabel}`;
+    default:
+      return `${originPrefix}Partition Failure — ${countLabel}`;
+  }
+}
+
+function remediationGuidance(
+  origin: FailureOrigin | null,
+  category: string | null,
+  isRetryingOnly: boolean,
+): string {
+  if (category === 'auth') {
+    if (origin === 'source') {
+      return 'Source credentials or permissions were rejected. Retries will not succeed until the source connection is updated and re-tested.';
+    }
+    if (origin === 'sink') {
+      return 'Target sink credentials or permissions were rejected. Update and test the sink configuration before retrying.';
+    }
+    return 'Authentication failed while executing partitions. Verify credentials and permissions before retrying.';
+  }
+  if (category === 'config') {
+    if (origin === 'source') {
+      return 'Source connection configuration is invalid or unreachable. Review connection settings before retrying.';
+    }
+    if (origin === 'sink') {
+      return 'Target sink configuration is invalid or unreachable. Review sink settings before retrying.';
+    }
+    if (origin === 'policy') {
+      return 'Policy configuration or transform parameters are invalid for this dataset. Review the policy rules before retrying.';
+    }
+    return 'Configuration error prevented partition execution. Fix the configuration before retrying.';
+  }
+  if (category === 'rate_limit') {
+    return isRetryingOnly
+      ? 'Upstream rate limiting detected. Partitions are backing off automatically before retrying.'
+      : 'Upstream rate limits exhausted retry attempts. Wait for quota recovery or adjust concurrency before retrying.';
+  }
+  if (category === 'transient') {
+    return isRetryingOnly
+      ? 'Temporary infrastructure or network error detected. Partitions are retrying automatically.'
+      : 'Transient errors exhausted retry attempts. Check downstream health and retry failed partitions.';
+  }
+  if (origin === 'policy') {
+    return 'A policy transformation rule failed while processing rows. Inspect the policy definition and error detail below.';
+  }
+  if (origin === 'worker' || category === 'lease_lost') {
+    return 'A worker lost its lease or encountered an execution error. Check worker health and retry failed partitions.';
+  }
+  return 'One or more partitions failed during execution. Review the classified errors below before retrying.';
+}
+
+function buildRunRemediationSummary(
+  partitions: readonly RunPartition[] | undefined,
+  runActive: boolean,
+  resolveLink: (origin: FailureOrigin | null) => PartitionRemediationLink | null,
+): RunRemediationSummary | null {
+  if (!partitions || partitions.length === 0) return null;
+
+  const affected = partitions.filter(
+    (p) =>
+      p.status === 'failed' || (runActive && p.status === 'pending' && Boolean(p.next_attempt_at)),
+  );
+  if (affected.length === 0) return null;
+
+  interface FailureGroup {
+    key: string;
+    origin: FailureOrigin | null;
+    category: string | null;
+    partitions: RunPartition[];
+    tier: number;
+  }
+
+  const groups = new Map<string, FailureGroup>();
+  for (const p of affected) {
+    const origin = normalizeFailureOrigin(p.failure_origin);
+    const category = getEffectiveErrorCategory(p);
+    const key = `${origin ?? 'unknown'}::${category ?? 'unknown'}`;
+    const tier =
+      category === 'auth' || category === 'config' ? 0 : category === 'rate_limit' ? 1 : 2;
+    const existing = groups.get(key);
+    if (existing) {
+      existing.partitions.push(p);
+    } else {
+      groups.set(key, { key, origin, category, partitions: [p], tier });
+    }
+  }
+
+  const sorted = [...groups.values()].sort((a, b) => {
+    if (a.tier !== b.tier) return a.tier - b.tier;
+    if (a.partitions.length !== b.partitions.length) {
+      return b.partitions.length - a.partitions.length;
+    }
+    const aPri = a.origin ? FAILURE_ORIGIN_PRIORITY[a.origin] : 99;
+    const bPri = b.origin ? FAILURE_ORIGIN_PRIORITY[b.origin] : 99;
+    return aPri - bPri;
+  });
+
+  const primary = sorted[0];
+  if (!primary) return null;
+
+  const tone: 'rose' | 'sky' | 'amber' =
+    primary.tier === 0 ? 'rose' : primary.tier === 1 ? 'sky' : 'amber';
+  const isRetryingOnly = primary.partitions.every((p) => p.status !== 'failed');
+
+  let rateLimitNextAttemptAt: string | null = null;
+  if (tone === 'sky' && runActive) {
+    let earliestMs = Number.POSITIVE_INFINITY;
+    for (const p of primary.partitions) {
+      if (p.status === 'pending' && p.next_attempt_at) {
+        const ms = Date.parse(p.next_attempt_at);
+        if (Number.isFinite(ms) && ms < earliestMs) {
+          earliestMs = ms;
+          rateLimitNextAttemptAt = p.next_attempt_at;
+        }
+      }
+    }
+  }
+
+  const otherGroups = sorted.slice(1);
+  let secondaryNote: string | null = null;
+  if (otherGroups.length === 1) {
+    const other = otherGroups[0]!;
+    const otherRetrying = other.partitions.every((p) => p.status !== 'failed');
+    const originPart = other.origin ? `${FAILURE_ORIGIN_LABELS[other.origin]} ` : '';
+    const catPart = other.category
+      ? `${formatErrorCategoryLabel(other.category).toLowerCase()} `
+      : '';
+    secondaryNote = otherRetrying
+      ? `+ ${other.partitions.length} ${catPart}${originPart}${other.partitions.length === 1 ? 'retry' : 'retries'} in progress`
+      : `+ ${other.partitions.length} other ${catPart}${originPart}${other.partitions.length === 1 ? 'failure' : 'failures'}`;
+  } else if (otherGroups.length > 1) {
+    const otherTotal = otherGroups.reduce((sum, g) => sum + g.partitions.length, 0);
+    secondaryNote = `+ ${otherTotal} additional partition ${otherTotal === 1 ? 'issue' : 'issues'} across ${otherGroups.length} other categories`;
+  }
+
+  return {
+    tone,
+    origin: primary.origin,
+    category: primary.category,
+    headline: remediationHeadline(
+      primary.origin,
+      primary.category,
+      primary.partitions.length,
+      isRetryingOnly,
+    ),
+    description: remediationGuidance(primary.origin, primary.category, isRetryingOnly),
+    rateLimitNextAttemptAt,
+    secondaryNote,
+    remediationLink: resolveLink(primary.origin),
+  };
+}
+
 interface RunPartitionRowProps {
   partition: RunPartition;
   rowIndex: number;
@@ -7010,6 +7542,8 @@ interface RunPartitionRowProps {
   onStartResetConfirm: (partitionRowId: string) => void;
   onCancelResetConfirm: () => void;
   onConfirmResetCheckpoint: (partitionRowId: string, partitionId: string) => void;
+  resolveRemediationLink?: (origin: FailureOrigin | null) => PartitionRemediationLink | null;
+  onNavigate?: (route: AppRoute) => boolean;
   measureRef: (node: HTMLDivElement | null) => void;
 }
 
@@ -7025,7 +7559,10 @@ interface PartitionDisplayState {
 }
 
 function getPartitionDisplayState(
-  partition: Pick<RunPartition, 'partition_id' | 'status' | 'next_attempt_at'>,
+  partition: Pick<
+    RunPartition,
+    'partition_id' | 'status' | 'next_attempt_at' | 'error_category' | 'error_kind'
+  >,
   runActive: boolean,
   canRetryStatus: boolean,
 ): PartitionDisplayState {
@@ -7034,20 +7571,30 @@ function getPartitionDisplayState(
   const isActiveRetrying = runActive && hasBackoff;
   const isStoppedLeased = !runActive && partition.status === 'leased';
   const canRetryRow = (isFailed || hasBackoff) && canRetryStatus;
+  const category = getEffectiveErrorCategory(partition);
+  const isRateLimitRetrying = isActiveRetrying && category === 'rate_limit';
 
   const badgeClassName = isFailed
     ? 'inline-flex items-center rounded-lg bg-rose-100 px-2 py-0.5 font-semibold text-rose-900'
-    : isActiveRetrying
-      ? 'inline-flex items-center rounded-lg bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 tabular-nums'
-      : partition.status === 'completed'
-        ? 'inline-flex items-center rounded-lg bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-900'
-        : isStoppedLeased
-          ? 'inline-flex items-center rounded-lg border border-amber-300/80 bg-amber-50/70 px-2 py-0.5 font-semibold text-slate-800'
-          : partition.status === 'leased'
-            ? 'inline-flex items-center rounded-lg bg-indigo-100 px-2 py-0.5 font-semibold text-indigo-900'
-            : undefined;
+    : isRateLimitRetrying
+      ? 'inline-flex items-center rounded-lg bg-sky-100 px-2 py-0.5 font-semibold text-sky-900 tabular-nums'
+      : isActiveRetrying
+        ? 'inline-flex items-center rounded-lg bg-amber-100 px-2 py-0.5 font-semibold text-amber-900 tabular-nums'
+        : partition.status === 'completed'
+          ? 'inline-flex items-center rounded-lg bg-emerald-100 px-2 py-0.5 font-semibold text-emerald-900'
+          : isStoppedLeased
+            ? 'inline-flex items-center rounded-lg border border-amber-300/80 bg-amber-50/70 px-2 py-0.5 font-semibold text-slate-800'
+            : partition.status === 'leased'
+              ? 'inline-flex items-center rounded-lg bg-indigo-100 px-2 py-0.5 font-semibold text-indigo-900'
+              : undefined;
 
-  const rowClassName = isFailed ? 'bg-rose-50/70' : isActiveRetrying ? 'bg-amber-50/60' : undefined;
+  const rowClassName = isFailed
+    ? 'bg-rose-50/70'
+    : isRateLimitRetrying
+      ? 'bg-sky-50/60'
+      : isActiveRetrying
+        ? 'bg-amber-50/60'
+        : undefined;
 
   return {
     isActiveRetrying,
@@ -7055,7 +7602,11 @@ function getPartitionDisplayState(
     label: isStoppedLeased ? 'stopped' : partition.status,
     badgeClassName,
     rowClassName,
-    errorDetailColorClass: isActiveRetrying ? 'text-amber-900' : 'text-rose-800',
+    errorDetailColorClass: isRateLimitRetrying
+      ? 'text-sky-900'
+      : isActiveRetrying
+        ? 'text-amber-900'
+        : 'text-rose-800',
     retryButtonLabel: isActiveRetrying ? 'Retry Now' : 'Retry',
     retryAriaLabel: isActiveRetrying
       ? `Retry Now for partition ${partition.partition_id}`
@@ -7070,32 +7621,49 @@ function PartitionStatusBadge({
 }: {
   partition: Pick<
     RunPartition,
-    'status' | 'next_attempt_at' | 'error_kind' | 'attempts' | 'checkpoint'
+    | 'status'
+    | 'next_attempt_at'
+    | 'error_kind'
+    | 'error_category'
+    | 'failure_origin'
+    | 'attempts'
+    | 'checkpoint'
   >;
   runActive: boolean;
   display: Pick<PartitionDisplayState, 'isActiveRetrying' | 'badgeClassName' | 'label'>;
 }) {
+  const origin = normalizeFailureOrigin(partition.failure_origin);
+  const categorySuffix = partition.error_category
+    ? ` · ${formatErrorCategoryLabel(partition.error_category)}`
+    : partition.error_kind
+      ? ` (${partition.error_kind})`
+      : '';
   const showResumed =
     partition.status !== 'completed' &&
     partition.attempts > 1 &&
     parsePartitionCheckpoint(partition.checkpoint) !== null;
 
   return (
-    <span className="inline-flex flex-wrap items-center gap-1.5">
+    <div className="inline-flex flex-wrap items-center gap-1.5">
+      {origin && (
+        <span className={FAILURE_ORIGIN_BADGE_CLASSES[origin]}>
+          {FAILURE_ORIGIN_LABELS[origin]}
+        </span>
+      )}
       <span className={display.badgeClassName}>
         {display.isActiveRetrying && partition.next_attempt_at ? (
           <RetryCountdownLabel nextAttemptAt={partition.next_attempt_at} active={runActive} />
         ) : (
           display.label
         )}
-        {partition.error_kind ? ` (${partition.error_kind})` : ''}
+        {categorySuffix}
       </span>
       {showResumed && (
         <span className="inline-flex items-center rounded-lg border border-emerald-300 bg-emerald-50/80 px-2 py-0.5 text-[11px] font-semibold text-emerald-800">
           Resumed
         </span>
       )}
-    </span>
+    </div>
   );
 }
 
@@ -7119,6 +7687,8 @@ const RunPartitionRow = memo(function RunPartitionRow({
   onStartResetConfirm,
   onCancelResetConfirm,
   onConfirmResetCheckpoint,
+  resolveRemediationLink,
+  onNavigate,
   measureRef,
 }: RunPartitionRowProps) {
   const display = getPartitionDisplayState(p, runActive, canRetryStatus);
@@ -7127,6 +7697,11 @@ const RunPartitionRow = memo(function RunPartitionRow({
     parsedCheckpoint !== null &&
     canRetryStatus &&
     (p.status === 'failed' || p.status === 'pending');
+  const origin = normalizeFailureOrigin(p.failure_origin);
+  const remediationLink =
+    isPartitionFailingOrRetrying(p) && resolveRemediationLink
+      ? resolveRemediationLink(origin)
+      : null;
 
   return (
     <div
@@ -7176,11 +7751,21 @@ const RunPartitionRow = memo(function RunPartitionRow({
         aria-colindex={7}
         className={
           p.error_detail
-            ? `px-3 py-2 font-mono ${display.errorDetailColorClass} wrap-break-word`
+            ? `px-3 py-2 ${display.errorDetailColorClass} wrap-break-word`
             : 'px-3 py-2 text-slate-500'
         }
       >
-        {p.error_detail ?? '—'}
+        {p.error_detail ? <div className="font-mono">{p.error_detail}</div> : '—'}
+        {remediationLink && onNavigate && (
+          <button
+            type="button"
+            onClick={() => onNavigate(remediationLink.route)}
+            className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:text-indigo-900 underline underline-offset-2 focus-ring-visible rounded"
+          >
+            <span>{remediationLink.inlineLinkLabel}</span>
+            <ExternalLink className="h-3 w-3 shrink-0" aria-hidden="true" />
+          </button>
+        )}
       </div>
       <div role="cell" aria-colindex={8} className="px-3 py-2 text-right tabular-nums">
         {p.write_manifest
@@ -7247,6 +7832,8 @@ interface RunPartitionsTableProps {
   onStartResetConfirm: (partitionRowId: string) => void;
   onCancelResetConfirm: () => void;
   onConfirmResetCheckpoint: (partitionRowId: string, partitionId: string) => void;
+  resolveRemediationLink?: (origin: FailureOrigin | null) => PartitionRemediationLink | null;
+  onNavigate?: (route: AppRoute) => boolean;
 }
 
 const RunPartitionsTable = memo(function RunPartitionsTable({
@@ -7267,6 +7854,8 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
   onStartResetConfirm,
   onCancelResetConfirm,
   onConfirmResetCheckpoint,
+  resolveRemediationLink,
+  onNavigate,
 }: RunPartitionsTableProps) {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const canRetryStatus = runStatus === 'failed' || runStatus === 'running';
@@ -7365,6 +7954,8 @@ const RunPartitionsTable = memo(function RunPartitionsTable({
                 onStartResetConfirm={onStartResetConfirm}
                 onCancelResetConfirm={onCancelResetConfirm}
                 onConfirmResetCheckpoint={onConfirmResetCheckpoint}
+                resolveRemediationLink={resolveRemediationLink}
+                onNavigate={onNavigate}
                 measureRef={rowVirtualizer.measureElement}
               />
             );
@@ -7780,7 +8371,12 @@ const RetryCountdownLabel = memo(function RetryCountdownLabel({
 interface RunDetailProps {
   runId: string;
   pipelines: readonly Pipeline[];
+  connections?: readonly Connection[];
+  sinks?: readonly SinkRecord[];
+  policies?: readonly Policy[];
   canExecute: boolean;
+  canReadCatalog?: boolean;
+  onNavigate?: (route: AppRoute) => boolean;
   onRunStarted: (runId: string) => void;
   onOpenRunOptions: (
     pipeline: Pipeline,
@@ -7803,7 +8399,12 @@ interface RunDetailProps {
 function RunDetail({
   runId,
   pipelines,
+  connections = [],
+  sinks = [],
+  policies = [],
   canExecute,
+  canReadCatalog = false,
+  onNavigate,
   onRunStarted,
   onOpenRunOptions,
   onOpenClearDestination,
@@ -7839,11 +8440,131 @@ function RunDetail({
   const [partitionsViewOverride, setPartitionsViewOverride] = useState<'tables' | 'flat' | null>(
     null,
   );
+  const [originFilter, setOriginFilter] = useState<PartitionOriginFilter>('all');
+  const [categoryFilter, setCategoryFilter] = useState<string>('all');
   const [isPrinting, setIsPrinting] = useState(false);
   const runActive = run ? isRunActive(run) : false;
   const runPartitions = run?.partitions;
   const runStatus = run?.status;
   const runFinishedAt = run?.finished_at;
+
+  const resolvedParentPipeline = useMemo(
+    () => (run?.pipeline_id ? pipelines.find((p) => p.id === run.pipeline_id) : undefined),
+    [pipelines, run],
+  );
+
+  const resolvedConnectionId = run?.connection_id ?? resolvedParentPipeline?.connection_id ?? null;
+  const resolvedSinkId = run?.sink_id ?? resolvedParentPipeline?.sink_id ?? null;
+  const resolvedPolicyId = run?.policy_id ?? resolvedParentPipeline?.policy_id ?? null;
+
+  const resolvedConnectionName = useMemo(
+    () =>
+      resolvedConnectionId
+        ? (connections.find((c) => c.id === resolvedConnectionId)?.name ?? null)
+        : null,
+    [connections, resolvedConnectionId],
+  );
+  const resolvedSinkName = useMemo(
+    () => (resolvedSinkId ? (sinks.find((s) => s.id === resolvedSinkId)?.name ?? null) : null),
+    [sinks, resolvedSinkId],
+  );
+  const resolvedPolicyName = useMemo(
+    () =>
+      resolvedPolicyId ? (policies.find((p) => p.id === resolvedPolicyId)?.name ?? null) : null,
+    [policies, resolvedPolicyId],
+  );
+
+  const resolveRemediationLink = useCallback(
+    (origin: FailureOrigin | null): PartitionRemediationLink | null => {
+      if (!canReadCatalog || !onNavigate || !origin) return null;
+      if (origin === 'source' && resolvedConnectionId) {
+        return {
+          route: { screen: 'connections', params: { connectionId: resolvedConnectionId } },
+          bannerButtonLabel: 'Open Source Connection',
+          inlineLinkLabel: resolvedConnectionName
+            ? `Test ${resolvedConnectionName}`
+            : 'Open Source Connection',
+          resourceName: resolvedConnectionName,
+        };
+      }
+      if (origin === 'sink' && resolvedSinkId) {
+        return {
+          route: { screen: 'connections', params: { sinkId: resolvedSinkId } },
+          bannerButtonLabel: 'Open Target Sink',
+          inlineLinkLabel: resolvedSinkName ? `Test ${resolvedSinkName}` : 'Open Target Sink',
+          resourceName: resolvedSinkName,
+        };
+      }
+      if (origin === 'policy' && resolvedPolicyId) {
+        return {
+          route: { screen: 'policies', params: { policyId: resolvedPolicyId } },
+          bannerButtonLabel: 'Open Policy',
+          inlineLinkLabel: resolvedPolicyName ? `Open ${resolvedPolicyName}` : 'Open Policy',
+          resourceName: resolvedPolicyName,
+        };
+      }
+      return null;
+    },
+    [
+      canReadCatalog,
+      onNavigate,
+      resolvedConnectionId,
+      resolvedConnectionName,
+      resolvedSinkId,
+      resolvedSinkName,
+      resolvedPolicyId,
+      resolvedPolicyName,
+    ],
+  );
+
+  const remediationSummary = useMemo(
+    () =>
+      committed
+        ? null
+        : buildRunRemediationSummary(runPartitions, runActive, resolveRemediationLink),
+    [committed, runPartitions, runActive, resolveRemediationLink],
+  );
+
+  const partitionOriginCounts = useMemo(() => {
+    const counts = {
+      all: runPartitions?.length ?? 0,
+      failed: 0,
+      source: 0,
+      sink: 0,
+      policy: 0,
+      worker: 0,
+      control_plane: 0,
+    };
+    if (!runPartitions) return counts;
+    for (const p of runPartitions) {
+      if (isPartitionFailingOrRetrying(p)) {
+        counts.failed += 1;
+      }
+      const origin = normalizeFailureOrigin(p.failure_origin);
+      if (origin) {
+        counts[origin] += 1;
+      }
+    }
+    return counts;
+  }, [runPartitions]);
+
+  const hasPartitionFilters = originFilter !== 'all' || categoryFilter !== 'all';
+
+  const filteredPartitions = useMemo(() => {
+    if (!runPartitions) return [];
+    if (!hasPartitionFilters) return runPartitions;
+    return runPartitions.filter((p) => {
+      if (originFilter === 'failed') {
+        if (!isPartitionFailingOrRetrying(p)) return false;
+      } else if (originFilter !== 'all') {
+        if (normalizeFailureOrigin(p.failure_origin) !== originFilter) return false;
+      }
+      if (categoryFilter !== 'all') {
+        if (getEffectiveErrorCategory(p) !== categoryFilter) return false;
+      }
+      return true;
+    });
+  }, [runPartitions, hasPartitionFilters, originFilter, categoryFilter]);
 
   const partitionSummary = useMemo(() => summarizeRunPartitions(runPartitions), [runPartitions]);
 
@@ -7853,6 +8574,14 @@ function RunDetail({
         ? buildStaticTableRollups(runPartitions, { runStatus, runFinishedAt })
         : EMPTY_STATIC_TABLE_ROLLUPS,
     [runPartitions, runStatus, runFinishedAt],
+  );
+
+  const filteredTableRollups = useMemo(
+    () =>
+      hasPartitionFilters
+        ? buildStaticTableRollups(filteredPartitions, { runStatus, runFinishedAt })
+        : tableRollups,
+    [hasPartitionFilters, filteredPartitions, runStatus, runFinishedAt, tableRollups],
   );
 
   useEffect(() => {
@@ -8335,6 +9064,23 @@ function RunDetail({
           </div>
         </div>
 
+        {run.status === 'failed' && run.failure_reason && (
+          <div
+            role="status"
+            data-testid="run-detail-failure-reason"
+            className="flex items-start gap-2.5 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-950"
+          >
+            <TriangleExclamationPoint
+              className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
+              aria-hidden="true"
+            />
+            <div>
+              <p className="font-semibold">Run failed</p>
+              <p className="mt-0.5 text-rose-900">{run.failure_reason}</p>
+            </div>
+          </div>
+        )}
+
         {run.data_committed && run.status === 'failed' && (
           <div
             role="status"
@@ -8439,6 +9185,76 @@ function RunDetail({
           </div>
         )}
 
+        {remediationSummary && (
+          <section
+            aria-label="Failure remediation guidance"
+            data-testid="run-remediation-banner"
+            data-tone={remediationSummary.tone}
+            className={`rounded-xl border px-4 py-3 text-xs ${
+              remediationSummary.tone === 'rose'
+                ? 'border-rose-200 bg-rose-50/90 text-rose-950'
+                : remediationSummary.tone === 'sky'
+                  ? 'border-sky-200 bg-sky-50/90 text-sky-950'
+                  : 'border-amber-200 bg-amber-50/90 text-amber-950'
+            }`}
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex min-w-0 flex-1 items-start gap-2.5">
+                {remediationSummary.tone === 'rose' ? (
+                  <CircleExclamationPoint
+                    className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
+                    aria-hidden="true"
+                  />
+                ) : remediationSummary.tone === 'sky' ? (
+                  <Clock className="mt-0.5 h-4 w-4 shrink-0 text-sky-600" aria-hidden="true" />
+                ) : (
+                  <TriangleExclamationPoint
+                    className="mt-0.5 h-4 w-4 shrink-0 text-amber-600"
+                    aria-hidden="true"
+                  />
+                )}
+                <div className="min-w-0 space-y-1">
+                  <div className="font-semibold text-sm leading-snug">
+                    {remediationSummary.headline}
+                  </div>
+                  <p className="leading-relaxed opacity-90">
+                    {remediationSummary.description}
+                    {remediationSummary.rateLimitNextAttemptAt && (
+                      <span className="ml-1.5 inline-flex items-center rounded-md bg-sky-100 px-1.5 py-0.5 font-semibold text-sky-900 tabular-nums">
+                        <RetryCountdownLabel
+                          nextAttemptAt={remediationSummary.rateLimitNextAttemptAt}
+                          active={runActive}
+                        />
+                      </span>
+                    )}
+                  </p>
+                  {remediationSummary.secondaryNote && (
+                    <div className="text-[11px] font-medium opacity-80">
+                      {remediationSummary.secondaryNote}
+                    </div>
+                  )}
+                </div>
+              </div>
+              {remediationSummary.remediationLink && onNavigate && (
+                <button
+                  type="button"
+                  onClick={() => onNavigate(remediationSummary.remediationLink!.route)}
+                  className={`inline-flex shrink-0 items-center gap-1.5 rounded-lg border px-3 py-1.5 text-xs font-semibold transition-colors focus-ring-visible ${
+                    remediationSummary.tone === 'rose'
+                      ? 'border-rose-300 bg-white text-rose-900 hover:bg-rose-100/60'
+                      : remediationSummary.tone === 'sky'
+                        ? 'border-sky-300 bg-white text-sky-900 hover:bg-sky-100/60'
+                        : 'border-amber-300 bg-white text-amber-900 hover:bg-amber-100/60'
+                  }`}
+                >
+                  <span>{remediationSummary.remediationLink.bannerButtonLabel}</span>
+                  <ExternalLink className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+                </button>
+              )}
+            </div>
+          </section>
+        )}
+
         <div>
           <div className="flex flex-wrap justify-between gap-2 text-xs text-slate-600 mb-1">
             <span className="font-semibold text-slate-800 tabular-nums">
@@ -8480,7 +9296,96 @@ function RunDetail({
             tabId === 'partitions' ? (
               <div className="space-y-2.5">
                 {total > 0 && (
-                  <div className="flex items-center justify-end gap-1.5 text-xs">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <div
+                        role="group"
+                        aria-label="Filter partitions by failure origin"
+                        className="flex flex-wrap items-center gap-1"
+                      >
+                        {(
+                          [
+                            { value: 'all', label: 'All', count: partitionOriginCounts.all },
+                            {
+                              value: 'failed',
+                              label: 'Failed',
+                              count: partitionOriginCounts.failed,
+                            },
+                            {
+                              value: 'source',
+                              label: 'Source',
+                              count: partitionOriginCounts.source,
+                            },
+                            { value: 'sink', label: 'Sink', count: partitionOriginCounts.sink },
+                            {
+                              value: 'policy',
+                              label: 'Policy',
+                              count: partitionOriginCounts.policy,
+                            },
+                            {
+                              value: 'worker',
+                              label: 'Worker',
+                              count: partitionOriginCounts.worker,
+                            },
+                            ...(partitionOriginCounts.control_plane > 0
+                              ? [
+                                  {
+                                    value: 'control_plane' as const,
+                                    label: 'Control plane',
+                                    count: partitionOriginCounts.control_plane,
+                                  },
+                                ]
+                              : []),
+                          ] as const
+                        ).map((chip) => {
+                          const active = originFilter === chip.value;
+                          return (
+                            <button
+                              key={chip.value}
+                              type="button"
+                              aria-pressed={active}
+                              onClick={() => setOriginFilter(chip.value)}
+                              className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-[11px] font-semibold transition-colors focus-ring-visible ${
+                                active
+                                  ? 'border-indigo-300 bg-indigo-50 text-indigo-900'
+                                  : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
+                              }`}
+                            >
+                              <span>{chip.label}</span>{' '}
+                              <span className="tabular-nums opacity-75">({chip.count})</span>
+                            </button>
+                          );
+                        })}
+                      </div>
+                      <label htmlFor={`partition-category-filter-${run.id}`} className="sr-only">
+                        Error Category
+                      </label>
+                      <select
+                        id={`partition-category-filter-${run.id}`}
+                        aria-label="Error Category"
+                        value={categoryFilter}
+                        onChange={(e) => setCategoryFilter(e.target.value)}
+                        className="rounded-lg border border-outline bg-white px-2.5 py-1 text-[11px] font-medium text-slate-700 hover:border-outline focus-ring-visible"
+                      >
+                        {ERROR_CATEGORY_FILTER_OPTIONS.map((opt) => (
+                          <option key={opt.value} value={opt.value}>
+                            {opt.label}
+                          </option>
+                        ))}
+                      </select>
+                      {hasPartitionFilters && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setOriginFilter('all');
+                            setCategoryFilter('all');
+                          }}
+                          className="rounded-md px-2 py-1 text-[11px] font-medium text-slate-600 hover:text-slate-900 underline underline-offset-2 focus-ring-visible"
+                        >
+                          Reset filters
+                        </button>
+                      )}
+                    </div>
                     <div
                       role="group"
                       aria-label="Partitions view mode"
@@ -8496,7 +9401,7 @@ function RunDetail({
                             : 'text-on-surface-variant hover:text-on-surface'
                         }`}
                       >
-                        By table ({tableRollups.length})
+                        By table ({filteredTableRollups.length})
                       </button>
                       <button
                         type="button"
@@ -8508,15 +9413,29 @@ function RunDetail({
                             : 'text-on-surface-variant hover:text-on-surface'
                         }`}
                       >
-                        All partitions ({total})
+                        All partitions ({filteredPartitions.length})
                       </button>
                     </div>
                   </div>
                 )}
-                {partitionsViewMode === 'flat' ? (
+                {hasPartitionFilters && filteredPartitions.length === 0 ? (
+                  <div className="rounded-lg border border-slate-200 bg-slate-50/70 px-4 py-6 text-center text-xs text-slate-600">
+                    <p>No partitions match the current failure origin or category filters.</p>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setOriginFilter('all');
+                        setCategoryFilter('all');
+                      }}
+                      className="mt-2 inline-flex items-center rounded-lg border border-slate-300 bg-white px-3 py-1 font-semibold text-slate-800 hover:bg-slate-50 focus-ring-visible"
+                    >
+                      Reset filters
+                    </button>
+                  </div>
+                ) : partitionsViewMode === 'flat' ? (
                   <RunPartitionsTable
                     key={run.id}
-                    partitions={run.partitions}
+                    partitions={filteredPartitions}
                     runStatus={run.status}
                     runActive={runActive}
                     runFinishedAt={run.finished_at}
@@ -8533,6 +9452,8 @@ function RunDetail({
                     onStartResetConfirm={handleStartResetConfirm}
                     onCancelResetConfirm={handleCancelResetConfirm}
                     onConfirmResetCheckpoint={handleConfirmResetCheckpoint}
+                    resolveRemediationLink={resolveRemediationLink}
+                    onNavigate={onNavigate}
                   />
                 ) : (
                   <ScrollableRegion
@@ -8566,14 +9487,14 @@ function RunDetail({
                         </tr>
                       </thead>
                       <tbody className="divide-y divide-slate-200/80">
-                        {tableRollups.length === 0 ? (
+                        {filteredTableRollups.length === 0 ? (
                           <tr>
                             <td colSpan={7} className="px-3 py-4 text-center text-slate-500">
                               No partitions recorded for this run.
                             </td>
                           </tr>
                         ) : (
-                          tableRollups.map((table) => {
+                          filteredTableRollups.map((table) => {
                             const isExpanded =
                               toggledTables[table.tableKey] ??
                               (table.failedPartitions > 0 ||
@@ -8839,11 +9760,45 @@ function RunDetail({
                                                     <td
                                                       className={
                                                         p.error_detail
-                                                          ? `px-3 py-2 font-mono ${display.errorDetailColorClass} wrap-break-word max-w-md`
+                                                          ? `px-3 py-2 ${display.errorDetailColorClass} wrap-break-word max-w-md`
                                                           : 'px-3 py-2 text-slate-500'
                                                       }
                                                     >
-                                                      {p.error_detail ?? '—'}
+                                                      {p.error_detail ? (
+                                                        <div className="font-mono">
+                                                          {p.error_detail}
+                                                        </div>
+                                                      ) : (
+                                                        '—'
+                                                      )}
+                                                      {(() => {
+                                                        const inlineLink =
+                                                          isPartitionFailingOrRetrying(p)
+                                                            ? resolveRemediationLink(
+                                                                normalizeFailureOrigin(
+                                                                  p.failure_origin,
+                                                                ),
+                                                              )
+                                                            : null;
+                                                        if (!inlineLink || !onNavigate) return null;
+                                                        return (
+                                                          <button
+                                                            type="button"
+                                                            onClick={() =>
+                                                              onNavigate(inlineLink.route)
+                                                            }
+                                                            className="mt-1 inline-flex items-center gap-1 text-[11px] font-medium text-indigo-700 hover:text-indigo-900 underline underline-offset-2 focus-ring-visible rounded"
+                                                          >
+                                                            <span>
+                                                              {inlineLink.inlineLinkLabel}
+                                                            </span>
+                                                            <ExternalLink
+                                                              className="h-3 w-3 shrink-0"
+                                                              aria-hidden="true"
+                                                            />
+                                                          </button>
+                                                        );
+                                                      })()}
                                                     </td>
                                                     <td className="px-3 py-2 text-right tabular-nums">
                                                       {p.write_manifest

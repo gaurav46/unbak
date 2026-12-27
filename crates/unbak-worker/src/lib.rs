@@ -29,7 +29,7 @@ pub use discovery::{
     discover_and_classify_source_with_concurrency, poll_discovery_once_with,
     poll_discovery_once_with_options, sanitize_discovery_error,
 };
-pub use error::{Result, WorkerError};
+pub use error::{FailureOrigin, Result, WorkerError};
 pub use lineage::{PartitionExecutionReport, PartitionStats};
 pub use post_job::{
     PostJobExecutionSummary, PostJobFailurePolicy, PostJobScriptOutcome, PostJobScriptSpec,

@@ -10,6 +10,10 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+test-support = []
+
 [dependencies]
 aes-gcm.workspace = true
 async-trait.workspace = true
@@ -31,3 +35,4 @@ zeroize.workspace = true
 [dev-dependencies]
 proptest.workspace = true
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+unbak-keys = { path = ".", features = ["test-support"] }

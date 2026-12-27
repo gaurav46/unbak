@@ -977,9 +977,12 @@ async fn transform_error_maps_to_core_error_without_hanging_sink_or_leaking_budg
     assert!(
         matches!(
             res,
-            Err(WorkerError::Core(ref err)) if err.kind() == unbak_core::ErrorKind::Data
+            Err(WorkerError::Stage {
+                origin: unbak_worker::FailureOrigin::Policy,
+                ref source,
+            }) if source.kind() == unbak_core::ErrorKind::Data
         ),
-        "expected WorkerError::Core with ErrorKind::Data, got {res:?}"
+        "expected WorkerError::Stage(Policy) with ErrorKind::Data, got {res:?}"
     );
     assert_eq!(
         budget.stats().in_use,

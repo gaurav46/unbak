@@ -2602,6 +2602,12 @@ export interface components {
             schema_name: string;
             table_name: string;
         };
+        CategoricalPartitionPreviewSummary: {
+            largest_group_size: number;
+            max_partitions: number;
+            observed_partitions: number;
+            smallest_group_size: number;
+        };
         ChangePasswordRequest: {
             /** Format: password */
             current_password?: string | null;
@@ -2724,6 +2730,19 @@ export interface components {
         };
         /** @enum {string} */
         ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask" | "noise" | "constant" | "categorical" | "custom_categorical";
+        ColumnFkInheritanceDto: {
+            conflict_reason?: string | null;
+            constraint_name: string;
+            inherited_action: components["schemas"]["ColumnAction"];
+            inherited_key_name?: string | null;
+            inherited_transform_params?: components["schemas"]["TransformParams"] | null;
+            is_virtual: boolean;
+            source_column: string;
+            source_schema: string;
+            source_table: string;
+            source_table_ref: string;
+            status: components["schemas"]["FkInheritanceStatus"];
+        };
         ColumnPreviewResult: {
             action: components["schemas"]["ColumnAction"];
             classification: components["schemas"]["ClassificationLabel"] | null;
@@ -2731,6 +2750,7 @@ export interface components {
             dropped: boolean;
             key_name: string | null;
             logical_type: string;
+            partition_summary?: components["schemas"]["CategoricalPartitionPreviewSummary"] | null;
             sample_source: components["schemas"]["PreviewSampleSource"];
             samples: components["schemas"]["PreviewSamplePair"][];
             warnings: string[];
@@ -2740,6 +2760,7 @@ export interface components {
             confidence_score: number | null;
             current_action: components["schemas"]["ColumnAction"] | null;
             detector: string | null;
+            fk_inheritance?: components["schemas"]["ColumnFkInheritanceDto"] | null;
             label: components["schemas"]["ClassificationLabel"] | null;
             /** @enum {string} */
             label_source: "approved" | "suggested" | "policy" | "none";
@@ -2929,7 +2950,9 @@ export interface components {
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
             destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
+            max_concurrent_partitions?: number | null;
             name: string;
+            partition_timeout_secs?: number | null;
             /** Format: uuid */
             policy_id: string;
             policy_version: number;
@@ -2940,6 +2963,7 @@ export interface components {
             retry_initial_delay_secs?: number;
             retry_max_attempts?: number;
             retry_max_delay_secs?: number;
+            run_timeout_secs?: number | null;
             schedule_cron?: string | null;
             schedule_timezone?: string | null;
             schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
@@ -3179,8 +3203,10 @@ export interface components {
             worker_id: string;
         };
         FailPartitionRequest: {
+            error_category?: string | null;
             error_detail: string;
             error_kind: string;
+            failure_origin?: string | null;
             log_entries?: components["schemas"]["PushPartitionLogItem"][];
             retryable: boolean;
             worker_id: string;
@@ -3193,7 +3219,9 @@ export interface components {
         };
         /** @enum {string} */
         FakeKind: "first_name" | "last_name" | "full_name" | "email" | "phone" | "address" | "mrn" | "city" | "company" | "ssn" | "credit_card" | "ip_address" | "uuid" | "state" | "zip" | "country";
-        GeneralizeMode: ("zip3_safe_harbor" | "year_only") | {
+        /** @enum {string} */
+        FkInheritanceStatus: "inherited" | "overridden" | "conflict";
+        GeneralizeMode: ("zip3_safe_harbor" | "year_only" | "month_only" | "day_only" | "hour_only" | "minute_only" | "second_only") | {
             /** Format: int64 */
             bucket: number;
         };
@@ -3510,9 +3538,11 @@ export interface components {
             id: string;
             /** Format: date-time */
             last_scheduled_at?: string | null;
+            max_concurrent_partitions?: number | null;
             name: string;
             /** Format: date-time */
             next_run_at?: string | null;
+            partition_timeout_secs?: number | null;
             /** Format: uuid */
             pending_freshness_discovery_job_id?: string | null;
             /** Format: date-time */
@@ -3529,6 +3559,7 @@ export interface components {
             retry_initial_delay_secs: number;
             retry_max_attempts: number;
             retry_max_delay_secs: number;
+            run_timeout_secs?: number | null;
             schedule_cron?: string | null;
             schedule_enabled: boolean;
             schedule_timezone?: string | null;
@@ -3555,7 +3586,9 @@ export interface components {
             failure_auto_disable_window_hours?: number;
             failure_warning_count?: number | null;
             failure_warning_window_hours?: number;
+            max_concurrent_partitions?: number | null;
             name: string;
+            partition_timeout_secs?: number | null;
             /** Format: uuid */
             policy_id: string;
             policy_version: number;
@@ -3566,6 +3599,7 @@ export interface components {
             retry_initial_delay_secs?: number;
             retry_max_attempts?: number;
             retry_max_delay_secs?: number;
+            run_timeout_secs?: number | null;
             schedule_cron?: string | null;
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;
@@ -3746,6 +3780,7 @@ export interface components {
             column: string;
             comment?: string | null;
             entity_type?: string | null;
+            fk_override?: boolean;
             key_name?: string | null;
             /** Format: uuid */
             preset_id?: string | null;
@@ -3763,6 +3798,7 @@ export interface components {
         PolicyDefinition: {
             subsetting?: components["schemas"]["PolicySubsettingConfig"] | null;
             tables: components["schemas"]["PolicyTableRule"][];
+            virtual_foreign_keys?: components["schemas"]["PolicyVirtualForeignKey"][];
         };
         /** @enum {string} */
         PolicyEnvironment: "prod-analytics" | "lower-env";
@@ -4340,11 +4376,14 @@ export interface components {
             commit_id?: string | null;
             /** Format: date-time */
             commit_started_at?: string | null;
+            /** Format: uuid */
+            connection_id?: string | null;
             data_committed: boolean;
             destination_namespace_format?: string | null;
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"] | null;
             destination_table_prefix?: string | null;
             destination_targets: components["schemas"]["RunDestinationTarget"][];
+            failure_reason?: string | null;
             /** Format: date-time */
             finished_at?: string | null;
             /** Format: uuid */
@@ -4358,6 +4397,8 @@ export interface components {
             /** Format: uuid */
             pipeline_id?: string | null;
             pipeline_name?: string | null;
+            /** Format: uuid */
+            policy_id?: string | null;
             policy_tables_total?: number | null;
             /** Format: uuid */
             policy_version_id: string;
@@ -4368,6 +4409,8 @@ export interface components {
             rows_in: number;
             rows_out: number;
             selected_tables?: string[] | null;
+            /** Format: uuid */
+            sink_id?: string | null;
             /** Format: uuid */
             snapshot_id?: string | null;
             stage_id?: string | null;
@@ -4428,8 +4471,10 @@ export interface components {
             attempt_history?: components["schemas"]["PartitionAttemptInterval"][];
             attempts: number;
             checkpoint?: unknown;
+            error_category?: string | null;
             error_detail?: string | null;
             error_kind?: string | null;
+            failure_origin?: string | null;
             /** Format: date-time */
             finished_at?: string | null;
             /** Format: uuid */
@@ -4738,11 +4783,13 @@ export interface components {
             max?: number | null;
             max_categories?: number | null;
             max_days?: number | null;
+            max_partitions?: number | null;
             min?: number | null;
             mode?: components["schemas"]["GeneralizeMode"] | null;
             noise_mode?: components["schemas"]["NoiseMode"] | null;
             on_no_match?: components["schemas"]["NoMatchFallback"] | null;
             on_parse_error?: components["schemas"]["ParseErrorFallback"] | null;
+            partition_by?: string[] | null;
             path_rules?: components["schemas"]["PathRuleParam"][] | null;
             preserve_case?: boolean | null;
             preserve_nulls?: boolean | null;
@@ -4851,7 +4898,9 @@ export interface components {
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"];
             destination_table_prefix?: string | null;
             drift_policy?: components["schemas"]["DriftPolicy"];
+            max_concurrent_partitions?: number | null;
             name?: string;
+            partition_timeout_secs?: number | null;
             /** Format: uuid */
             policy_id?: string;
             policy_version?: number;
@@ -4862,6 +4911,7 @@ export interface components {
             retry_initial_delay_secs?: number;
             retry_max_attempts?: number;
             retry_max_delay_secs?: number;
+            run_timeout_secs?: number | null;
             schedule_cron?: string | null;
             schedule_timezone?: string | null;
             schedules?: components["schemas"]["PipelineScheduleEntryInput"][];
@@ -4875,10 +4925,13 @@ export interface components {
             failure_auto_disable_window_hours?: number;
             failure_warning_count?: number | null;
             failure_warning_window_hours?: number;
+            max_concurrent_partitions?: number | null;
+            partition_timeout_secs?: number | null;
             retry_backoff_multiplier?: number;
             retry_initial_delay_secs?: number;
             retry_max_attempts?: number;
             retry_max_delay_secs?: number;
+            run_timeout_secs?: number | null;
             schedule_cron?: string | null;
             schedule_enabled?: boolean;
             schedule_timezone?: string | null;
