@@ -4410,11 +4410,14 @@ function ClonePipelineModal({
     newRowEnabled: (serialized) => serialized.some((entry) => entry.enabled),
     onMutate: () => setError(null),
   });
-  const [namingDraft, setNamingDraft] = useState<DestinationNamingDraft>(() => ({
-    mode: source?.destination_namespace_mode ?? 'destination_defined',
-    format: source?.destination_namespace_format ?? '',
-    tablePrefix: source?.destination_table_prefix ?? '',
-  }));
+  const [namingModeOverride, setNamingModeOverride] = useState<
+    DestinationNamingDraft['mode'] | null
+  >(() => source?.destination_namespace_mode ?? null);
+  const [hasExplicitNamingMode, setHasExplicitNamingMode] = useState(false);
+  const [namingFormat, setNamingFormat] = useState(
+    () => source?.destination_namespace_format ?? '',
+  );
+  const [tablePrefix, setTablePrefix] = useState(() => source?.destination_table_prefix ?? '');
   const { tagIds, setTagIds, removedDeletedTagCount, dismissRemovedDeletedTagNotice } =
     useReconciledPipelineTagIds({
       initialTagIds: (source?.tags ?? []).map((t) => t.id),
@@ -4435,6 +4438,16 @@ function ClonePipelineModal({
         (source && policyId === source.policy_id ? source.policy_version : null));
   const effectiveSinkId = selectedPolicy?.sink_id ?? source?.sink_id ?? null;
   const selectedSink = sinks.find((s) => s.id === effectiveSinkId) ?? null;
+  const selectedSinkKind = sinkKindFromRecord(selectedSink);
+  const effectiveNamingMode = namingModeOverride ?? defaultNamespaceModeForSink(selectedSink);
+  const namingDraft: DestinationNamingDraft = useMemo(
+    () => ({
+      mode: effectiveNamingMode,
+      format: namingFormat,
+      tablePrefix,
+    }),
+    [effectiveNamingMode, namingFormat, tablePrefix],
+  );
   const {
     policyVersionQuery,
     siblingPolicyTables,
@@ -4518,9 +4531,9 @@ function ClonePipelineModal({
           pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
           ...(shouldSendSchedules ? { schedules: currentSerializedSchedules } : {}),
           schedule_enabled: hasAnyEnabledSchedule,
-          destination_namespace_mode: namingDraft.mode ?? undefined,
+          destination_namespace_mode: effectiveNamingMode ?? undefined,
           destination_namespace_format:
-            namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
+            effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
           destination_table_prefix: namingDraft.tablePrefix.trim() || null,
           tag_ids: tagIds,
         },
@@ -4646,6 +4659,18 @@ function ClonePipelineModal({
             }
             onChange={(e) => {
               const nextId = e.target.value;
+              const nextPolicy = availablePolicies.find((p) => p.id === nextId) ?? null;
+              const nextSinkId = nextPolicy?.sink_id ?? source.sink_id ?? null;
+              const nextSink = sinks.find((s) => s.id === nextSinkId) ?? null;
+              const nextSinkKind = sinkKindFromRecord(nextSink);
+              if (
+                nextSinkKind !== null &&
+                selectedSinkKind !== nextSinkKind &&
+                !hasExplicitNamingMode &&
+                namingModeOverride !== 'custom'
+              ) {
+                setNamingModeOverride(null);
+              }
               setPolicyId(nextId);
               setSelectedVersion(null);
               setError(null);
@@ -4761,7 +4786,12 @@ function ClonePipelineModal({
               tables={policyTables}
               draft={namingDraft}
               onChange={(next) => {
-                setNamingDraft(next);
+                if (next.mode !== effectiveNamingMode) {
+                  setNamingModeOverride(next.mode);
+                  setHasExplicitNamingMode(true);
+                }
+                setNamingFormat(next.format);
+                setTablePrefix(next.tablePrefix);
                 setError(null);
               }}
               otherPipelines={allPipelines}
