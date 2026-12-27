@@ -1,5 +1,5 @@
 import { useRef, useState } from 'react';
-import { render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import { InlineConfirmAction } from './InlineConfirmAction';
@@ -225,8 +225,14 @@ describe('InlineConfirmAction', () => {
     const confirmBtn = screen.getByRole('button', { name: /confirm delete/i });
     await user.click(confirmBtn);
 
-    expect(confirmBtn).toBeDisabled();
+    expect(confirmBtn).not.toBeDisabled();
+    expect(confirmBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(confirmBtn).toHaveAttribute('aria-busy', 'true');
+    expect(confirmBtn).toHaveFocus();
+    expect(confirmBtn.className).toContain('aria-disabled:cursor-not-allowed');
+    expect(confirmBtn.className).toContain('aria-disabled:opacity-50');
     await user.click(confirmBtn);
+    await user.keyboard('{Enter}');
     expect(onConfirm).toHaveBeenCalledTimes(1);
 
     resolveConfirm!();
@@ -267,12 +273,167 @@ describe('InlineConfirmAction', () => {
 
     await user.click(screen.getByRole('button', { name: /confirm reject/i }));
     const busyBtn = screen.getByRole('button', { name: /rejecting…/i });
-    expect(busyBtn).toBeDisabled();
+    expect(busyBtn).not.toBeDisabled();
+    expect(busyBtn).toHaveAttribute('aria-disabled', 'true');
     expect(busyBtn).toHaveAttribute('aria-busy', 'true');
+    expect(busyBtn).toHaveFocus();
 
     resolveConfirm!();
     await waitFor(() => {
       expect(screen.getByRole('button', { name: /reject policy/i })).toBeInTheDocument();
     });
+  });
+
+  it('keeps keyboard focus on confirm button, blocks mid-flight Escape and parent handlers, and preserves unmount focus handoff', async () => {
+    const user = userEvent.setup();
+    let resolveDelete: (() => void) | null = null;
+    const onParentKeyDown = vi.fn();
+    const onDocumentEscape = vi.fn((event: KeyboardEvent) => {
+      if (event.key === 'Escape' && !event.defaultPrevented) {
+        onParentKeyDown('document-escape');
+      }
+    });
+    document.addEventListener('keydown', onDocumentEscape);
+
+    function AsyncDeleteRowHarness() {
+      const [mounted, setMounted] = useState(true);
+      const headingRef = useRef<HTMLHeadingElement | null>(null);
+
+      return (
+        <div
+          role="presentation"
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') {
+              onParentKeyDown('react-escape');
+            }
+          }}
+        >
+          <h2 ref={headingRef} tabIndex={-1}>
+            Items
+          </h2>
+          {mounted && (
+            <InlineConfirmAction
+              triggerLabel="Delete alpha"
+              confirmLabel="Confirm delete"
+              confirmPendingLabel="Deleting…"
+              onConfirm={() =>
+                new Promise<void>((resolve) => {
+                  resolveDelete = () => {
+                    setMounted(false);
+                    resolve();
+                  };
+                })
+              }
+              fallbackFocusRef={headingRef}
+            />
+          )}
+        </div>
+      );
+    }
+
+    try {
+      render(<AsyncDeleteRowHarness />);
+
+      await user.click(screen.getByRole('button', { name: /delete alpha/i }));
+      const confirmBtn = screen.getByRole('button', { name: /confirm delete/i });
+      confirmBtn.focus();
+      await user.keyboard('{Enter}');
+
+      const pendingBtn = screen.getByRole('button', { name: /deleting…/i });
+      expect(pendingBtn).toHaveFocus();
+      expect(pendingBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(pendingBtn).toHaveAttribute('aria-busy', 'true');
+
+      // Pressing Escape mid-flight keeps the confirmation strip open and blocks parent handlers.
+      await user.keyboard('{Escape}');
+      expect(screen.getByRole('button', { name: /deleting…/i })).toBeInTheDocument();
+      expect(screen.getByRole('button', { name: /deleting…/i })).toHaveFocus();
+      expect(onParentKeyDown).not.toHaveBeenCalled();
+
+      // Programmatic Cancel click while busy cannot dismiss or clear unmount focus recovery.
+      fireEvent.click(screen.getByRole('button', { name: /^cancel$/i }));
+      expect(screen.getByRole('button', { name: /deleting…/i })).toBeInTheDocument();
+
+      // Resolving and unmounting the row still hands focus to fallbackFocusRef.
+      act(() => {
+        resolveDelete!();
+      });
+      await waitFor(() => {
+        expect(screen.queryByRole('button', { name: /deleting…/i })).not.toBeInTheDocument();
+      });
+      expect(screen.getByRole('heading', { name: /items/i })).toHaveFocus();
+    } finally {
+      document.removeEventListener('keydown', onDocumentEscape);
+    }
+  });
+
+  it('blocks Escape dismissal while controlled pending is true', async () => {
+    const user = userEvent.setup();
+    const onConfirmingChange = vi.fn();
+    const onParentEscape = vi.fn();
+
+    render(
+      <div
+        role="presentation"
+        onKeyDown={(event) => {
+          if (event.key === 'Escape') {
+            onParentEscape();
+          }
+        }}
+      >
+        <InlineConfirmAction
+          confirming
+          onConfirmingChange={onConfirmingChange}
+          pending
+          triggerLabel="Delete preset"
+          confirmLabel="Confirm delete"
+          confirmPendingLabel="Deleting…"
+          onConfirm={vi.fn()}
+        />
+      </div>,
+    );
+
+    const pendingBtn = screen.getByRole('button', { name: /deleting…/i });
+    pendingBtn.focus();
+    expect(pendingBtn).toHaveFocus();
+    expect(pendingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(pendingBtn).toHaveAttribute('aria-busy', 'true');
+
+    await user.keyboard('{Escape}');
+    expect(onConfirmingChange).not.toHaveBeenCalled();
+    expect(onParentEscape).not.toHaveBeenCalled();
+    expect(screen.getByRole('button', { name: /deleting…/i })).toBeInTheDocument();
+  });
+
+  it('clears busy state and preserves focus on async rejection so the operator can retry or Escape back to trigger', async () => {
+    const user = userEvent.setup();
+    let rejectConfirm: ((reason?: unknown) => void) | null = null;
+    const onConfirm = vi.fn(
+      () =>
+        new Promise<void>((_resolve, reject) => {
+          rejectConfirm = reject;
+        }),
+    );
+
+    render(<NonUnmountingUncontrolledHarness onConfirm={onConfirm} />);
+
+    await user.click(screen.getByRole('button', { name: /reset item/i }));
+    const confirmBtn = screen.getByRole('button', { name: /confirm delete/i });
+    await user.click(confirmBtn);
+    expect(confirmBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(confirmBtn).toHaveAttribute('aria-busy', 'true');
+    expect(confirmBtn).toHaveFocus();
+
+    rejectConfirm!(new Error('network failure'));
+    await waitFor(() => {
+      expect(confirmBtn).not.toHaveAttribute('aria-disabled');
+      expect(confirmBtn).not.toHaveAttribute('aria-busy');
+    });
+    expect(confirmBtn).toHaveFocus();
+    expect(screen.getByRole('button', { name: /^cancel$/i })).not.toBeDisabled();
+
+    // Pressing Escape after rejection restores focus to the trigger button.
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('button', { name: /reset item/i })).toHaveFocus();
   });
 });

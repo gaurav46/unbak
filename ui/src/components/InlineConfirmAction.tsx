@@ -7,6 +7,7 @@ import {
   type ReactNode,
   type RefObject,
 } from 'react';
+import { SoftDisabledButton } from './FormControls';
 
 export interface InlineConfirmActionProps {
   /** Controlled confirmation state. When omitted, the component manages its own open state. */
@@ -179,6 +180,9 @@ export function InlineConfirmAction({
     if (event.key === 'Escape' && !event.defaultPrevented) {
       event.preventDefault();
       event.stopPropagation();
+      if (pending || isSubmittingRef.current) {
+        return;
+      }
       dismissedByEscapeRef.current = true;
       confirmedRef.current = false;
       setConfirming(false);
@@ -243,20 +247,22 @@ export function InlineConfirmAction({
   const isBusy = pending || isSubmitting;
   const actionButtons = (
     <>
-      <button
+      <SoftDisabledButton
         type="button"
-        disabled={isBusy}
-        aria-busy={isBusy || undefined}
+        pending={isBusy}
         onClick={handleConfirmClick}
         className={confirmClassName}
       >
         {isBusy && confirmPendingLabel ? confirmPendingLabel : confirmLabel}
-      </button>
+      </SoftDisabledButton>
       <button
         ref={cancelRef}
         type="button"
         disabled={isBusy}
         onClick={() => {
+          if (pending || isSubmittingRef.current) {
+            return;
+          }
           confirmedRef.current = false;
           setConfirming(false);
         }}

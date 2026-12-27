@@ -2560,7 +2560,11 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     // Marcus row remains independently interactive while Elena is resending.
     await user.click(within(marcusRow).getByRole('button', { name: /^revoke$/i }));
     await user.click(within(marcusRow).getByRole('button', { name: /confirm revoke/i }));
-    expect(within(marcusRow).getByRole('button', { name: /revoking/i })).toBeDisabled();
+    const marcusRevokingBtn = within(marcusRow).getByRole('button', { name: /revoking/i });
+    expect(marcusRevokingBtn).not.toBeDisabled();
+    expect(marcusRevokingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(marcusRevokingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(marcusRevokingBtn).toHaveFocus();
 
     // Complete Marcus's revoke first; Elena's resend lock must remain active.
     resolveRevokeMarcus();
