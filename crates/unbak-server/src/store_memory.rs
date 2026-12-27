@@ -3510,9 +3510,15 @@ enum StartRunCommitOutcome {
     Retry,
 }
 
-enum DeferredCommitStep {
+enum ScheduledCommitStep {
     Outcome(Option<Box<(ScheduledTickOutcome, oneshot::Receiver<Result<AuditEntry>>)>>),
     NeedsReplan,
+}
+
+#[derive(Clone, Copy)]
+enum ScheduledBatchMode {
+    Deferred,
+    Due,
 }
 
 const fn is_blocking_active_status(status: RunStatus) -> bool {
@@ -6156,18 +6162,117 @@ impl StoreInner {
             .cloned()
     }
 
+    fn capture_deferred_planning_candidate(
+        &self,
+        pipeline_id: Uuid,
+        now: Timestamp,
+    ) -> Option<(Uuid, RunPlanningInput, RunPlanFingerprint)> {
+        let pipeline = self.pipelines.get(&pipeline_id)?;
+        let job_id = pipeline.pending_freshness_discovery_job_id?;
+        if !pipeline.schedule_enabled {
+            return None;
+        }
+        let job = self.discovery_jobs.get(&job_id)?;
+        if job.status != DiscoveryJobStatus::Completed {
+            return None;
+        }
+        let scheduled_for = pipeline
+            .pending_freshness_scheduled_for
+            .or(pipeline.next_run_at)
+            .unwrap_or(now);
+        let due_cutoff = std::cmp::max(now, scheduled_for);
+        let Ok(Some(advanced)) = advance_due_schedule_entries(pipeline, due_cutoff) else {
+            return None;
+        };
+        if advanced.due_indices.is_empty() {
+            return None;
+        }
+        let pv = self.resolve_approved_policy_version(pipeline)?;
+        if self.find_blocking_active_run(pipeline_id).is_some() {
+            return None;
+        }
+        if !self.blocking_schema_change_ids(pipeline, &pv).is_empty() {
+            return None;
+        }
+        let conn = self.connections.get(&pipeline.connection_id)?;
+        let effective_snapshot_id = job
+            .snapshot_id
+            .or_else(|| self.latest_snapshot_id_for_connection(pipeline.connection_id));
+        let (input, fingerprint) = capture_run_planning_inputs(
+            self,
+            pipeline.connection_id,
+            &conn.kind,
+            pv,
+            effective_snapshot_id,
+            4,
+            None,
+        );
+        Some((pipeline_id, input, fingerprint))
+    }
+
+    fn capture_due_planning_candidate(
+        &self,
+        pipeline_id: Uuid,
+        now: Timestamp,
+    ) -> Option<(Uuid, RunPlanningInput, RunPlanFingerprint)> {
+        let pipeline = self.pipelines.get(&pipeline_id)?;
+        if !pipeline.schedule_enabled || pipeline.pending_freshness_discovery_job_id.is_some() {
+            return None;
+        }
+        let scheduled_for = pipeline.next_run_at?;
+        if scheduled_for > now {
+            return None;
+        }
+        let Ok(Some(advanced)) = advance_due_schedule_entries(pipeline, now) else {
+            return None;
+        };
+        if advanced.due_indices.is_empty() {
+            return None;
+        }
+        let pv = self.resolve_approved_policy_version(pipeline)?;
+        if self.find_blocking_active_run(pipeline_id).is_some() {
+            return None;
+        }
+        let latest_snapshot = self
+            .latest_snapshot_id_for_connection(pipeline.connection_id)
+            .and_then(|sid| self.snapshots.get(&sid));
+        let needs_freshness_discovery = pipeline.pre_run_freshness_check_enabled
+            && !latest_snapshot.is_some_and(|snap| {
+                now.duration_since(snap.discovered_at)
+                    <= SignedDuration::from_secs(i64::from(pipeline.pre_run_freshness_limit_secs))
+            });
+        if needs_freshness_discovery {
+            return None;
+        }
+        if !self.blocking_schema_change_ids(pipeline, &pv).is_empty() {
+            return None;
+        }
+        let conn = self.connections.get(&pipeline.connection_id)?;
+        let effective_snapshot_id = latest_snapshot.map(|s| s.id);
+        let (input, fingerprint) = capture_run_planning_inputs(
+            self,
+            pipeline.connection_id,
+            &conn.kind,
+            pv,
+            effective_snapshot_id,
+            4,
+            None,
+        );
+        Some((pipeline_id, input, fingerprint))
+    }
+
     fn resolve_deferred_pipeline_locked(
         &mut self,
         pipeline_id: Uuid,
         now: Timestamp,
         precomputed_plan: Option<(RunPlanFingerprint, Result<PrecomputedRunPlan>)>,
         audit_permit: ReservedAuditSlot<'_>,
-    ) -> Result<DeferredCommitStep> {
+    ) -> Result<ScheduledCommitStep> {
         let Some(pipeline_snapshot) = self.pipelines.get(&pipeline_id).cloned() else {
-            return Ok(DeferredCommitStep::Outcome(None));
+            return Ok(ScheduledCommitStep::Outcome(None));
         };
         let Some(job_id) = pipeline_snapshot.pending_freshness_discovery_job_id else {
-            return Ok(DeferredCommitStep::Outcome(None));
+            return Ok(ScheduledCommitStep::Outcome(None));
         };
         if !pipeline_snapshot.schedule_enabled {
             self.mutate_pipeline(pipeline_id, |p| {
@@ -6175,7 +6280,7 @@ impl StoreInner {
                 p.pending_freshness_scheduled_for = None;
                 p.pending_freshness_snapshot_at = None;
             });
-            return Ok(DeferredCommitStep::Outcome(None));
+            return Ok(ScheduledCommitStep::Outcome(None));
         }
 
         let job = self.discovery_jobs.get(&job_id).cloned();
@@ -6185,7 +6290,7 @@ impl StoreInner {
                 DiscoveryJobStatus::Pending | DiscoveryJobStatus::Leased
             )
         {
-            return Ok(DeferredCommitStep::Outcome(None));
+            return Ok(ScheduledCommitStep::Outcome(None));
         }
 
         let scheduled_for = pipeline_snapshot
@@ -6199,7 +6304,7 @@ impl StoreInner {
                 p.pending_freshness_scheduled_for = None;
                 p.pending_freshness_snapshot_at = None;
             });
-            return Ok(DeferredCommitStep::Outcome(None));
+            return Ok(ScheduledCommitStep::Outcome(None));
         };
         if advanced.due_indices.is_empty() {
             // All due entries were unparseable and disabled.
@@ -6210,7 +6315,7 @@ impl StoreInner {
                 p.pending_freshness_scheduled_for = None;
                 p.pending_freshness_snapshot_at = None;
             });
-            return Ok(DeferredCommitStep::Outcome(None));
+            return Ok(ScheduledCommitStep::Outcome(None));
         }
         let updated_schedules = advanced.updated_schedules;
         let due_indices = advanced.due_indices;
@@ -6219,7 +6324,7 @@ impl StoreInner {
         match job {
             Some(j) if j.status == DiscoveryJobStatus::Completed => {
                 let Some(pv) = self.resolve_approved_policy_version(&pipeline_snapshot) else {
-                    return Ok(DeferredCommitStep::Outcome(
+                    return Ok(ScheduledCommitStep::Outcome(
                         self.skip_scheduled_pipeline(
                             pipeline_id,
                             scheduled_for,
@@ -6234,7 +6339,7 @@ impl StoreInner {
                 if let Some(active_id) =
                     self.find_blocking_active_run(pipeline_id).map(|run| run.id)
                 {
-                    return Ok(DeferredCommitStep::Outcome(
+                    return Ok(ScheduledCommitStep::Outcome(
                         self.skip_scheduled_pipeline(
                             pipeline_id,
                             scheduled_for,
@@ -6250,7 +6355,7 @@ impl StoreInner {
                 }
                 let blocking_drift_ids = self.blocking_schema_change_ids(&pipeline_snapshot, &pv);
                 if !blocking_drift_ids.is_empty() {
-                    return Ok(DeferredCommitStep::Outcome(
+                    return Ok(ScheduledCommitStep::Outcome(
                         self.skip_scheduled_pipeline(
                             pipeline_id,
                             scheduled_for,
@@ -6270,13 +6375,13 @@ impl StoreInner {
                     .get(&pipeline_snapshot.connection_id)
                     .map(|conn| conn.kind.clone())
                 else {
-                    return Ok(DeferredCommitStep::Outcome(None));
+                    return Ok(ScheduledCommitStep::Outcome(None));
                 };
                 let effective_snapshot_id = j.snapshot_id.or_else(|| {
                     self.latest_snapshot_id_for_connection(pipeline_snapshot.connection_id)
                 });
                 let Some((fingerprint, plan_res)) = precomputed_plan else {
-                    return Ok(DeferredCommitStep::NeedsReplan);
+                    return Ok(ScheduledCommitStep::NeedsReplan);
                 };
                 if !fingerprint.matches(
                     self,
@@ -6285,7 +6390,7 @@ impl StoreInner {
                     &pv,
                     effective_snapshot_id,
                 ) {
-                    return Ok(DeferredCommitStep::NeedsReplan);
+                    return Ok(ScheduledCommitStep::NeedsReplan);
                 }
                 let precomputed = plan_res?;
                 self.start_scheduled_run_for_pipeline(
@@ -6301,10 +6406,10 @@ impl StoreInner {
                     precomputed,
                     audit_permit,
                 )
-                .map(|opt| DeferredCommitStep::Outcome(opt.map(Box::new)))
+                .map(|opt| ScheduledCommitStep::Outcome(opt.map(Box::new)))
             }
             Some(j) if j.status == DiscoveryJobStatus::Cancelled => {
-                Ok(DeferredCommitStep::Outcome(
+                Ok(ScheduledCommitStep::Outcome(
                     self.skip_scheduled_pipeline(
                         pipeline_id,
                         scheduled_for,
@@ -6332,7 +6437,7 @@ impl StoreInner {
                         discovery_job_id: job_id,
                     }
                 };
-                Ok(DeferredCommitStep::Outcome(
+                Ok(ScheduledCommitStep::Outcome(
                     self.skip_scheduled_pipeline(
                         pipeline_id,
                         scheduled_for,
@@ -6344,7 +6449,7 @@ impl StoreInner {
                     .map(Box::new),
                 ))
             }
-            None => Ok(DeferredCommitStep::Outcome(
+            None => Ok(ScheduledCommitStep::Outcome(
                 self.skip_scheduled_pipeline(
                     pipeline_id,
                     scheduled_for,
@@ -6358,6 +6463,221 @@ impl StoreInner {
                 .map(Box::new),
             )),
         }
+    }
+
+    fn evaluate_due_pipeline_locked(
+        &mut self,
+        pipeline_id: Uuid,
+        now: Timestamp,
+        precomputed_plan: Option<(RunPlanFingerprint, Result<PrecomputedRunPlan>)>,
+        audit_permit: ReservedAuditSlot<'_>,
+    ) -> Result<ScheduledCommitStep> {
+        let Some(pipeline_snapshot) = self.pipelines.get(&pipeline_id).cloned() else {
+            return Ok(ScheduledCommitStep::Outcome(None));
+        };
+        if !pipeline_snapshot.schedule_enabled
+            || pipeline_snapshot
+                .pending_freshness_discovery_job_id
+                .is_some()
+        {
+            return Ok(ScheduledCommitStep::Outcome(None));
+        }
+        let Some(scheduled_for) = pipeline_snapshot.next_run_at else {
+            return Ok(ScheduledCommitStep::Outcome(None));
+        };
+        if scheduled_for > now {
+            return Ok(ScheduledCommitStep::Outcome(None));
+        }
+        let Some(advanced) = advance_due_schedule_entries(&pipeline_snapshot, now)? else {
+            return Ok(ScheduledCommitStep::Outcome(None));
+        };
+        if advanced.due_indices.is_empty() {
+            // All due entries were unparseable and disabled.
+            self.mutate_pipeline(pipeline_id, |p| {
+                p.schedules = advanced.updated_schedules;
+                sync_pipeline_schedule_projections(p);
+            });
+            return Ok(ScheduledCommitStep::Outcome(None));
+        }
+        let scheduled_for = advanced.earliest_due;
+        let updated_schedules = advanced.updated_schedules;
+        let due_indices = advanced.due_indices;
+        let next_slot = advanced.next_pipeline_slot;
+
+        // Governance check: bound policy must be active (not archived) and version Approved.
+        let Some(pv) = self.resolve_approved_policy_version(&pipeline_snapshot) else {
+            return Ok(ScheduledCommitStep::Outcome(
+                self.skip_scheduled_pipeline(
+                    pipeline_id,
+                    scheduled_for,
+                    updated_schedules,
+                    next_slot,
+                    ScheduledSkipReason::PolicyNotApproved,
+                    audit_permit,
+                )
+                .map(Box::new),
+            ));
+        };
+
+        // Overlap protection: skip if any run for this pipeline is planned/running/committing.
+        if let Some(active_id) = self.find_blocking_active_run(pipeline_id).map(|run| run.id) {
+            return Ok(ScheduledCommitStep::Outcome(
+                self.skip_scheduled_pipeline(
+                    pipeline_id,
+                    scheduled_for,
+                    updated_schedules,
+                    next_slot,
+                    ScheduledSkipReason::ActiveRunOverlap {
+                        active_run_id: active_id,
+                    },
+                    audit_permit,
+                )
+                .map(Box::new),
+            ));
+        }
+
+        let latest_snapshot = self
+            .latest_snapshot_id_for_connection(pipeline_snapshot.connection_id)
+            .and_then(|sid| self.snapshots.get(&sid))
+            .cloned();
+
+        let needs_freshness_discovery = pipeline_snapshot.pre_run_freshness_check_enabled
+            && !latest_snapshot.as_ref().is_some_and(|snap| {
+                now.duration_since(snap.discovered_at)
+                    <= SignedDuration::from_secs(i64::from(
+                        pipeline_snapshot.pre_run_freshness_limit_secs,
+                    ))
+            });
+
+        if needs_freshness_discovery {
+            let _ = self.reap_expired_pending_discovery_jobs(now);
+            let existing_active_job = self
+                .active_discovery_by_connection
+                .get(&pipeline_snapshot.connection_id)
+                .copied()
+                .and_then(|jid| self.discovery_jobs.get(&jid).cloned());
+
+            let outcome = if let Some(existing_job) = existing_active_job {
+                self.defer_scheduled_pipeline_for_discovery(
+                    &pipeline_snapshot,
+                    existing_job,
+                    scheduled_for,
+                    latest_snapshot.as_ref().map(|s| s.discovered_at),
+                    false,
+                    audit_permit,
+                )
+            } else if self.active_discovery_by_connection.len() >= MAX_ACTIVE_DISCOVERY_JOBS {
+                self.skip_scheduled_pipeline(
+                    pipeline_id,
+                    scheduled_for,
+                    updated_schedules,
+                    next_slot,
+                    ScheduledSkipReason::DiscoveryQueueFull,
+                    audit_permit,
+                )
+            } else {
+                let mut capacity_ok = true;
+                while self.discovery_jobs.len() >= MAX_DISCOVERY_JOBS {
+                    if !self.evict_oldest_terminal_discovery_job() {
+                        capacity_ok = false;
+                        break;
+                    }
+                }
+                if !capacity_ok {
+                    self.skip_scheduled_pipeline(
+                        pipeline_id,
+                        scheduled_for,
+                        updated_schedules,
+                        next_slot,
+                        ScheduledSkipReason::DiscoveryQueueFull,
+                        audit_permit,
+                    )
+                } else {
+                    let job = DiscoveryJob {
+                        id: Uuid::new_v4(),
+                        connection_id: pipeline_snapshot.connection_id,
+                        status: DiscoveryJobStatus::Pending,
+                        trigger_source: DiscoveryJobTrigger::Scheduler,
+                        requested_by: None,
+                        lease_owner: None,
+                        lease_expires_at: None,
+                        snapshot_id: None,
+                        tables_discovered: 0,
+                        suggestions_registered: 0,
+                        error_detail: None,
+                        created_at: now,
+                        started_at: None,
+                        finished_at: None,
+                    };
+                    self.insert_pending_discovery_job(job.clone());
+                    self.defer_scheduled_pipeline_for_discovery(
+                        &pipeline_snapshot,
+                        job,
+                        scheduled_for,
+                        latest_snapshot.as_ref().map(|s| s.discovered_at),
+                        true,
+                        audit_permit,
+                    )
+                }
+            };
+            return Ok(ScheduledCommitStep::Outcome(outcome.map(Box::new)));
+        }
+
+        let blocking_drift_ids = self.blocking_schema_change_ids(&pipeline_snapshot, &pv);
+        if !blocking_drift_ids.is_empty() {
+            return Ok(ScheduledCommitStep::Outcome(
+                self.skip_scheduled_pipeline(
+                    pipeline_id,
+                    scheduled_for,
+                    updated_schedules,
+                    next_slot,
+                    ScheduledSkipReason::SchemaDriftBlocked {
+                        drift_policy: pipeline_snapshot.drift_policy,
+                        blocking_schema_change_ids: blocking_drift_ids,
+                    },
+                    audit_permit,
+                )
+                .map(Box::new),
+            ));
+        }
+
+        let Some(conn_kind) = self
+            .connections
+            .get(&pipeline_snapshot.connection_id)
+            .map(|conn| conn.kind.clone())
+        else {
+            return Ok(ScheduledCommitStep::Outcome(None));
+        };
+        let snapshot_id = latest_snapshot.map(|s| s.id);
+        let effective_snapshot_id = snapshot_id
+            .or_else(|| self.latest_snapshot_id_for_connection(pipeline_snapshot.connection_id));
+        let Some((fingerprint, plan_res)) = precomputed_plan else {
+            return Ok(ScheduledCommitStep::NeedsReplan);
+        };
+        if !fingerprint.matches(
+            self,
+            pipeline_snapshot.connection_id,
+            &conn_kind,
+            &pv,
+            effective_snapshot_id,
+        ) {
+            return Ok(ScheduledCommitStep::NeedsReplan);
+        }
+        let precomputed = plan_res?;
+        self.start_scheduled_run_for_pipeline(
+            pipeline_id,
+            &pipeline_snapshot,
+            &pv,
+            scheduled_for,
+            updated_schedules,
+            &due_indices,
+            next_slot,
+            now,
+            snapshot_id,
+            precomputed,
+            audit_permit,
+        )
+        .map(|opt| ScheduledCommitStep::Outcome(opt.map(Box::new)))
     }
 
     fn record_partition_status_transition(
@@ -10217,12 +10537,16 @@ impl InMemoryStore {
         .map_err(|err| ServerError::Internal(format!("scheduled run planning task failed: {err}")))
     }
 
-    async fn resolve_deferred_pipeline_ids(
+    async fn process_scheduled_pipeline_batch(
         &self,
         pipeline_ids: &[Uuid],
         now: Timestamp,
+        mode: ScheduledBatchMode,
         outcomes: &mut Vec<ScheduledTickOutcome>,
     ) -> Result<()> {
+        // Kept outside `audited_write*`: plans scheduled pipelines off-lock per bounded chunk,
+        // commits validated runs under one store write lock per chunk with pre-reserved audit
+        // permits, and awaits the batch of signed audit entries after releasing the write lock.
         for chunk in pipeline_ids.chunks(SCHEDULED_COMMIT_BATCH_SIZE) {
             let mut offset = 0usize;
             let mut retry_attempt = 0usize;
@@ -10234,58 +10558,17 @@ impl InMemoryStore {
                     let guard = self.read()?;
                     let mut collected = Vec::new();
                     for &pipeline_id in remaining {
-                        let Some(pipeline) = guard.pipelines.get(&pipeline_id) else {
-                            continue;
+                        let candidate = match mode {
+                            ScheduledBatchMode::Deferred => {
+                                guard.capture_deferred_planning_candidate(pipeline_id, now)
+                            }
+                            ScheduledBatchMode::Due => {
+                                guard.capture_due_planning_candidate(pipeline_id, now)
+                            }
                         };
-                        let Some(job_id) = pipeline.pending_freshness_discovery_job_id else {
-                            continue;
-                        };
-                        if !pipeline.schedule_enabled {
-                            continue;
+                        if let Some(item) = candidate {
+                            collected.push(item);
                         }
-                        let Some(job) = guard.discovery_jobs.get(&job_id) else {
-                            continue;
-                        };
-                        if job.status != DiscoveryJobStatus::Completed {
-                            continue;
-                        }
-                        let scheduled_for = pipeline
-                            .pending_freshness_scheduled_for
-                            .or(pipeline.next_run_at)
-                            .unwrap_or(now);
-                        let due_cutoff = std::cmp::max(now, scheduled_for);
-                        let Ok(Some(advanced)) = advance_due_schedule_entries(pipeline, due_cutoff)
-                        else {
-                            continue;
-                        };
-                        if advanced.due_indices.is_empty() {
-                            continue;
-                        }
-                        let Some(pv) = guard.resolve_approved_policy_version(pipeline) else {
-                            continue;
-                        };
-                        if guard.find_blocking_active_run(pipeline_id).is_some() {
-                            continue;
-                        }
-                        if !guard.blocking_schema_change_ids(pipeline, &pv).is_empty() {
-                            continue;
-                        }
-                        let Some(conn) = guard.connections.get(&pipeline.connection_id) else {
-                            continue;
-                        };
-                        let effective_snapshot_id = job.snapshot_id.or_else(|| {
-                            guard.latest_snapshot_id_for_connection(pipeline.connection_id)
-                        });
-                        let (input, fingerprint) = capture_run_planning_inputs(
-                            &guard,
-                            pipeline.connection_id,
-                            &conn.kind,
-                            pv,
-                            effective_snapshot_id,
-                            4,
-                            None,
-                        );
-                        collected.push((pipeline_id, input, fingerprint));
                     }
                     collected
                 };
@@ -10294,7 +10577,8 @@ impl InMemoryStore {
                 let mut precomputed_plans =
                     self.plan_scheduled_candidates_off_lock(candidates).await?;
 
-                // Phase 3: Re-validate and commit under a brief write lock with pre-reserved audit slots.
+                // Phase 3: Re-validate preconditions and commit under a brief write lock with
+                // pre-reserved audit slots.
                 let mut audit_permits = self.reserve_audit_slots(remaining.len()).await?;
                 let (pending_chunk, chunk_err, resume_from) = {
                     let mut guard = self.write()?;
@@ -10310,15 +10594,24 @@ impl InMemoryStore {
                             }
                         };
                         let precomputed_plan = precomputed_plans.remove(&pipeline_id);
-                        match guard.resolve_deferred_pipeline_locked(
-                            pipeline_id,
-                            now,
-                            precomputed_plan,
-                            audit_permit,
-                        ) {
-                            Ok(DeferredCommitStep::Outcome(Some(item))) => pending.push(*item),
-                            Ok(DeferredCommitStep::Outcome(None)) => {}
-                            Ok(DeferredCommitStep::NeedsReplan) => {
+                        let step = match mode {
+                            ScheduledBatchMode::Deferred => guard.resolve_deferred_pipeline_locked(
+                                pipeline_id,
+                                now,
+                                precomputed_plan,
+                                audit_permit,
+                            ),
+                            ScheduledBatchMode::Due => guard.evaluate_due_pipeline_locked(
+                                pipeline_id,
+                                now,
+                                precomputed_plan,
+                                audit_permit,
+                            ),
+                        };
+                        match step {
+                            Ok(ScheduledCommitStep::Outcome(Some(item))) => pending.push(*item),
+                            Ok(ScheduledCommitStep::Outcome(None)) => {}
+                            Ok(ScheduledCommitStep::NeedsReplan) => {
                                 resume_idx = Some(rel_idx);
                                 break;
                             }
@@ -10353,6 +10646,21 @@ impl InMemoryStore {
             }
         }
         Ok(())
+    }
+
+    async fn resolve_deferred_pipeline_ids(
+        &self,
+        pipeline_ids: &[Uuid],
+        now: Timestamp,
+        outcomes: &mut Vec<ScheduledTickOutcome>,
+    ) -> Result<()> {
+        self.process_scheduled_pipeline_batch(
+            pipeline_ids,
+            now,
+            ScheduledBatchMode::Deferred,
+            outcomes,
+        )
+        .await
     }
 
     /// Enqueue an audit event onto the bounded FIFO signing worker and await its committed entry.
@@ -23229,367 +23537,13 @@ impl MetadataStore for InMemoryStore {
         self.resolve_deferred_pipeline_ids(&deferred_ready_ids, now, &mut outcomes)
             .await?;
 
-        // Kept outside `audited_write*`: plans due pipelines off-lock per bounded chunk,
-        // commits validated runs under one store write lock per chunk with pre-reserved audit
-        // permits, and awaits the batch of signed audit entries after releasing the write lock.
-        for chunk in due_ids.chunks(SCHEDULED_COMMIT_BATCH_SIZE) {
-            let mut offset = 0usize;
-            let mut retry_attempt = 0usize;
-            while offset < chunk.len() {
-                let remaining = &chunk[offset..];
-
-                // Phase 1: Capture immutable planning inputs under a brief read lock.
-                let candidates: Vec<(Uuid, RunPlanningInput, RunPlanFingerprint)> = {
-                    let guard = self.read()?;
-                    let mut collected = Vec::new();
-                    for &pipeline_id in remaining {
-                        let Some(pipeline) = guard.pipelines.get(&pipeline_id) else {
-                            continue;
-                        };
-                        if !pipeline.schedule_enabled
-                            || pipeline.pending_freshness_discovery_job_id.is_some()
-                        {
-                            continue;
-                        }
-                        let Some(scheduled_for) = pipeline.next_run_at else {
-                            continue;
-                        };
-                        if scheduled_for > now {
-                            continue;
-                        }
-                        let Ok(Some(advanced)) = advance_due_schedule_entries(pipeline, now) else {
-                            continue;
-                        };
-                        if advanced.due_indices.is_empty() {
-                            continue;
-                        }
-                        let Some(pv) = guard.resolve_approved_policy_version(pipeline) else {
-                            continue;
-                        };
-                        if guard.find_blocking_active_run(pipeline_id).is_some() {
-                            continue;
-                        }
-                        let latest_snapshot = guard
-                            .latest_snapshot_id_for_connection(pipeline.connection_id)
-                            .and_then(|sid| guard.snapshots.get(&sid));
-                        let needs_freshness_discovery = pipeline.pre_run_freshness_check_enabled
-                            && !latest_snapshot.is_some_and(|snap| {
-                                now.duration_since(snap.discovered_at)
-                                    <= SignedDuration::from_secs(i64::from(
-                                        pipeline.pre_run_freshness_limit_secs,
-                                    ))
-                            });
-                        if needs_freshness_discovery {
-                            continue;
-                        }
-                        if !guard.blocking_schema_change_ids(pipeline, &pv).is_empty() {
-                            continue;
-                        }
-                        let Some(conn) = guard.connections.get(&pipeline.connection_id) else {
-                            continue;
-                        };
-                        let effective_snapshot_id = latest_snapshot.map(|s| s.id);
-                        let (input, fingerprint) = capture_run_planning_inputs(
-                            &guard,
-                            pipeline.connection_id,
-                            &conn.kind,
-                            pv,
-                            effective_snapshot_id,
-                            4,
-                            None,
-                        );
-                        collected.push((pipeline_id, input, fingerprint));
-                    }
-                    collected
-                };
-
-                // Phase 2: Plan partitions and compile wave order off-lock.
-                let mut precomputed_plans =
-                    self.plan_scheduled_candidates_off_lock(candidates).await?;
-
-                // Phase 3: Re-validate preconditions and commit under a brief write lock.
-                let mut audit_permits = self.reserve_audit_slots(remaining.len()).await?;
-                let (pending_chunk, chunk_err, resume_from) = {
-                    let mut guard = self.write()?;
-                    let mut pending = Vec::with_capacity(remaining.len());
-                    let mut err_opt = None;
-                    let mut resume_idx = None;
-
-                    // Kept outside `audited_write*`: commits due pipelines in bounded chunks with
-                    // pre-reserved permits and delegates skip/deferral event enqueuing to
-                    // `StoreInner::skip_scheduled_pipeline` and `StoreInner::defer_scheduled_pipeline_for_discovery`.
-                    for (rel_idx, &pipeline_id) in remaining.iter().enumerate() {
-                        let audit_permit = match audit_permits.take_slot() {
-                            Ok(slot) => slot,
-                            Err(err) => {
-                                err_opt = Some(err);
-                                break;
-                            }
-                        };
-                        let Some(pipeline_snapshot) = guard.pipelines.get(&pipeline_id).cloned()
-                        else {
-                            continue;
-                        };
-                        if !pipeline_snapshot.schedule_enabled
-                            || pipeline_snapshot
-                                .pending_freshness_discovery_job_id
-                                .is_some()
-                        {
-                            continue;
-                        }
-                        let Some(scheduled_for) = pipeline_snapshot.next_run_at else {
-                            continue;
-                        };
-                        if scheduled_for > now {
-                            continue;
-                        }
-                        let advanced = match advance_due_schedule_entries(&pipeline_snapshot, now) {
-                            Ok(Some(advanced)) => advanced,
-                            Ok(None) => continue,
-                            Err(err) => {
-                                err_opt = Some(err);
-                                break;
-                            }
-                        };
-                        if advanced.due_indices.is_empty() {
-                            // All due entries were unparseable and disabled.
-                            guard.mutate_pipeline(pipeline_id, |p| {
-                                p.schedules = advanced.updated_schedules;
-                                sync_pipeline_schedule_projections(p);
-                            });
-                            continue;
-                        }
-                        let scheduled_for = advanced.earliest_due;
-                        let updated_schedules = advanced.updated_schedules;
-                        let due_indices = advanced.due_indices;
-                        let next_slot = advanced.next_pipeline_slot;
-
-                        // Governance check: bound policy must be active (not archived) and version Approved.
-                        let policy_approved =
-                            guard.resolve_approved_policy_version(&pipeline_snapshot);
-
-                        let maybe_outcome = if let Some(pv) = policy_approved {
-                            // Overlap protection: skip if any run for this pipeline is planned/running/committing.
-                            let active_run_id = guard
-                                .find_blocking_active_run(pipeline_id)
-                                .map(|run| run.id);
-
-                            if let Some(active_id) = active_run_id {
-                                guard.skip_scheduled_pipeline(
-                                    pipeline_id,
-                                    scheduled_for,
-                                    updated_schedules,
-                                    next_slot,
-                                    ScheduledSkipReason::ActiveRunOverlap {
-                                        active_run_id: active_id,
-                                    },
-                                    audit_permit,
-                                )
-                            } else {
-                                let latest_snapshot = guard
-                                    .latest_snapshot_id_for_connection(
-                                        pipeline_snapshot.connection_id,
-                                    )
-                                    .and_then(|sid| guard.snapshots.get(&sid))
-                                    .cloned();
-
-                                let needs_freshness_discovery = pipeline_snapshot
-                                    .pre_run_freshness_check_enabled
-                                    && !latest_snapshot.as_ref().is_some_and(|snap| {
-                                        now.duration_since(snap.discovered_at)
-                                            <= SignedDuration::from_secs(i64::from(
-                                                pipeline_snapshot.pre_run_freshness_limit_secs,
-                                            ))
-                                    });
-
-                                if needs_freshness_discovery {
-                                    let _ = guard.reap_expired_pending_discovery_jobs(now);
-                                    let existing_active_job = guard
-                                        .active_discovery_by_connection
-                                        .get(&pipeline_snapshot.connection_id)
-                                        .copied()
-                                        .and_then(|jid| guard.discovery_jobs.get(&jid).cloned());
-
-                                    if let Some(existing_job) = existing_active_job {
-                                        guard.defer_scheduled_pipeline_for_discovery(
-                                            &pipeline_snapshot,
-                                            existing_job,
-                                            scheduled_for,
-                                            latest_snapshot.as_ref().map(|s| s.discovered_at),
-                                            false,
-                                            audit_permit,
-                                        )
-                                    } else if guard.active_discovery_by_connection.len()
-                                        >= MAX_ACTIVE_DISCOVERY_JOBS
-                                    {
-                                        guard.skip_scheduled_pipeline(
-                                            pipeline_id,
-                                            scheduled_for,
-                                            updated_schedules,
-                                            next_slot,
-                                            ScheduledSkipReason::DiscoveryQueueFull,
-                                            audit_permit,
-                                        )
-                                    } else {
-                                        let mut capacity_ok = true;
-                                        while guard.discovery_jobs.len() >= MAX_DISCOVERY_JOBS {
-                                            if !guard.evict_oldest_terminal_discovery_job() {
-                                                capacity_ok = false;
-                                                break;
-                                            }
-                                        }
-                                        if !capacity_ok {
-                                            guard.skip_scheduled_pipeline(
-                                                pipeline_id,
-                                                scheduled_for,
-                                                updated_schedules,
-                                                next_slot,
-                                                ScheduledSkipReason::DiscoveryQueueFull,
-                                                audit_permit,
-                                            )
-                                        } else {
-                                            let job = DiscoveryJob {
-                                                id: Uuid::new_v4(),
-                                                connection_id: pipeline_snapshot.connection_id,
-                                                status: DiscoveryJobStatus::Pending,
-                                                trigger_source: DiscoveryJobTrigger::Scheduler,
-                                                requested_by: None,
-                                                lease_owner: None,
-                                                lease_expires_at: None,
-                                                snapshot_id: None,
-                                                tables_discovered: 0,
-                                                suggestions_registered: 0,
-                                                error_detail: None,
-                                                created_at: now,
-                                                started_at: None,
-                                                finished_at: None,
-                                            };
-                                            guard.insert_pending_discovery_job(job.clone());
-                                            guard.defer_scheduled_pipeline_for_discovery(
-                                                &pipeline_snapshot,
-                                                job,
-                                                scheduled_for,
-                                                latest_snapshot.as_ref().map(|s| s.discovered_at),
-                                                true,
-                                                audit_permit,
-                                            )
-                                        }
-                                    }
-                                } else {
-                                    let blocking_drift_ids =
-                                        guard.blocking_schema_change_ids(&pipeline_snapshot, &pv);
-                                    if !blocking_drift_ids.is_empty() {
-                                        guard.skip_scheduled_pipeline(
-                                            pipeline_id,
-                                            scheduled_for,
-                                            updated_schedules,
-                                            next_slot,
-                                            ScheduledSkipReason::SchemaDriftBlocked {
-                                                drift_policy: pipeline_snapshot.drift_policy,
-                                                blocking_schema_change_ids: blocking_drift_ids,
-                                            },
-                                            audit_permit,
-                                        )
-                                    } else {
-                                        let Some(conn_kind) = guard
-                                            .connections
-                                            .get(&pipeline_snapshot.connection_id)
-                                            .map(|conn| conn.kind.clone())
-                                        else {
-                                            continue;
-                                        };
-                                        let snapshot_id = latest_snapshot.map(|s| s.id);
-                                        let effective_snapshot_id = snapshot_id.or_else(|| {
-                                            guard.latest_snapshot_id_for_connection(
-                                                pipeline_snapshot.connection_id,
-                                            )
-                                        });
-                                        let Some((fingerprint, plan_res)) =
-                                            precomputed_plans.remove(&pipeline_id)
-                                        else {
-                                            resume_idx = Some(rel_idx);
-                                            break;
-                                        };
-                                        if !fingerprint.matches(
-                                            &guard,
-                                            pipeline_snapshot.connection_id,
-                                            &conn_kind,
-                                            &pv,
-                                            effective_snapshot_id,
-                                        ) {
-                                            resume_idx = Some(rel_idx);
-                                            break;
-                                        }
-                                        let precomputed = match plan_res {
-                                            Ok(plan) => plan,
-                                            Err(err) => {
-                                                err_opt = Some(err);
-                                                break;
-                                            }
-                                        };
-                                        match guard.start_scheduled_run_for_pipeline(
-                                            pipeline_id,
-                                            &pipeline_snapshot,
-                                            &pv,
-                                            scheduled_for,
-                                            updated_schedules,
-                                            &due_indices,
-                                            next_slot,
-                                            now,
-                                            snapshot_id,
-                                            precomputed,
-                                            audit_permit,
-                                        ) {
-                                            Ok(outcome) => outcome,
-                                            Err(err) => {
-                                                err_opt = Some(err);
-                                                break;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } else {
-                            guard.skip_scheduled_pipeline(
-                                pipeline_id,
-                                scheduled_for,
-                                updated_schedules,
-                                next_slot,
-                                ScheduledSkipReason::PolicyNotApproved,
-                                audit_permit,
-                            )
-                        };
-
-                        if let Some(item) = maybe_outcome {
-                            pending.push(item);
-                        }
-                    }
-
-                    (pending, err_opt, resume_idx)
-                };
-
-                drop(audit_permits);
-                await_audit_batch(pending_chunk, &mut outcomes).await?;
-                if let Some(err) = chunk_err {
-                    return Err(err);
-                }
-                if let Some(rel_idx) = resume_from {
-                    if rel_idx > 0 {
-                        offset += rel_idx;
-                        retry_attempt = 0;
-                    } else if retry_attempt < MAX_RUN_PLANNING_RETRIES {
-                        retry_attempt += 1;
-                    } else {
-                        // Retries exhausted for this pipeline due to continuous concurrent mutations;
-                        // skip cleanly without advancing its schedule so the next tick retries it.
-                        offset += 1;
-                        retry_attempt = 0;
-                    }
-                } else {
-                    break;
-                }
-            }
-        }
+        self.process_scheduled_pipeline_batch(
+            &due_ids,
+            now,
+            ScheduledBatchMode::Due,
+            &mut outcomes,
+        )
+        .await?;
 
         Ok(outcomes)
     }

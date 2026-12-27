@@ -50,9 +50,9 @@ pub mod values;
 pub mod xpress;
 pub mod zstd_codec;
 
-pub use catalog::{
-    CatalogAccumulator, DiscoveredBackup, PhysicalColumn, TablePhysicalLayout, discover_catalog,
-};
+#[cfg(any(test, feature = "test-support"))]
+pub use catalog::discover_catalog;
+pub use catalog::{CatalogAccumulator, DiscoveredBackup, PhysicalColumn, TablePhysicalLayout};
 pub use columnstore::{
     ColumnstoreColumnData, ColumnstoreDictionary, ColumnstoreEncoding, ColumnstoreRowgroup,
     ColumnstoreSegment, ColumnstoreSegmentHeader, MAX_DICTIONARY_BYTES, MAX_DICTIONARY_ENTRIES,
@@ -73,10 +73,9 @@ pub use lob::{
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use lob::{LobPageStore, ReassembledLob};
-pub use mtf::{
-    MTF_CARRY_BUFFER_BYTES, MtfBlockHeader, MtfStreamHeader, MtfStreamParser, extract_mqda_pages,
-    iter_mqda_pages,
-};
+pub use mtf::{MTF_CARRY_BUFFER_BYTES, MtfBlockHeader, MtfStreamHeader, MtfStreamParser};
+#[cfg(any(test, feature = "test-support"))]
+pub use mtf::{extract_mqda_pages, iter_mqda_pages};
 pub use page::{
     PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageHeader, PageLsn, PageType, parse_page_header,
 };
@@ -86,22 +85,22 @@ pub use page_compression::{
     PAGE_SYM_COMPACT_DICT_BIT, PAGE_SYM_DICT_LITERAL, PAGE_SYM_DICT_PREFIX, PageCompressionInfoRef,
     PageDictionary, ResolvedPageColumn, is_page_compressed, resolve_page_cd_column_ref,
 };
-pub use reader::{
-    BakReadAt, BakReader, CoalescedSpan, ReadRange, SliceReader, coalesce_read_ranges,
-};
+#[cfg(any(test, feature = "test-support"))]
+pub use reader::coalesce_read_ranges;
+pub use reader::{BakReadAt, BakReader, CoalescedSpan, ReadRange, SliceReader};
 pub use record::{ParsedRecord, RecordType, VarColumnSlice, parse_record};
 pub use record_cd::{
     CD_FLAG_FORWARDED, CD_FLAG_GHOST, CD_FLAG_HAS_LONG_DATA, CD_FLAG_VERSIONING, CD_TAG_PRIMARY,
     CdColumnValue, CdDescriptor, CdRecordScratch, ParsedCdRecordRef, is_cd_record,
     parse_cd_record_into, parse_cd_record_page_into,
 };
-#[cfg(any(test, feature = "test-support"))]
-pub use selective::PageSet;
 pub use selective::{
     AllocationIndex, AllocationIndexBuilder, DecompressedChunkRun, ExtentRange, IamPage, PageId,
-    PfsMap, PfsPage, SelectiveReadStats, chunk_range_overlapping_page, chunks_overlapping_page,
-    locate_chunk_via_seek_index, slice_page_from_runs,
+    PfsMap, PfsPage, SelectiveReadStats, chunk_range_overlapping_page, locate_chunk_via_seek_index,
+    slice_page_from_runs,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use selective::{PageSet, chunks_overlapping_page};
 pub use source::{DEFAULT_STREAM_CHANNEL_CAPACITY, MssqlBakConfig, MssqlBakSource};
 pub use xpress::{MAX_XPRESS_CHUNK_OUTPUT, XpressHuffmanDecoder};
 pub use zstd_codec::{MAX_ZSTD_CHUNK_OUTPUT, ZSTD_FRAME_MAGIC, ZstdChunkDecoder};

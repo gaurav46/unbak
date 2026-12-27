@@ -997,7 +997,7 @@ test.describe('Dark-aware violet palette and Copy ID focus ring contrast in Ligh
 
       const webhookBadge = page
         .locator('table')
-        .getByText('webhook_signing', { exact: true })
+        .getByText('Webhook signing secret', { exact: true })
         .first();
       await expect(webhookBadge).toBeVisible();
       await expect(webhookBadge).toHaveCSS(

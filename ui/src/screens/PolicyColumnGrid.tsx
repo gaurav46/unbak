@@ -65,7 +65,7 @@ import {
   POLICY_CLASSIFICATION_LABELS,
   POLICY_COLUMN_ACTIONS,
 } from '../lib/policyJson';
-import { formatClassificationLabel } from '../lib/presentation';
+import { formatClassificationLabel, formatColumnAction } from '../lib/presentation';
 import {
   actionSupportsKeyName,
   applyRuleActionChange,
@@ -129,6 +129,34 @@ function useSelectFocusRefRegistry(
     },
     [register],
   );
+}
+
+export function computePolicyColumnRowHeight(
+  estimateRowHeight: number,
+  environment: PolicyEnvironment,
+  col: PolicyColumnRule | undefined,
+  fkInheritance: ColumnFkInheritanceDto | undefined,
+): number {
+  if (!col) return estimateRowHeight;
+  const fkStatus = fkInheritance?.status;
+  const hasFkBadge =
+    fkStatus === 'inherited' || fkStatus === 'overridden' || fkStatus === 'conflict';
+  const hasLowerEnvGuardrail =
+    environment === 'lower-env' &&
+    getLowerEnvForbiddenActions(environment, col.classification).length > 0;
+  const effectiveAction =
+    fkStatus === 'inherited' && fkInheritance ? fkInheritance.inherited_action : col.action;
+  const isForbidden =
+    hasLowerEnvGuardrail &&
+    isLowerEnvActionForbidden(environment, col.classification, effectiveAction);
+
+  if (hasFkBadge) {
+    if (isForbidden) return Math.max(estimateRowHeight, 96);
+    if (hasLowerEnvGuardrail) return Math.max(estimateRowHeight, 80);
+    return Math.max(estimateRowHeight, 72);
+  }
+  if (!hasLowerEnvGuardrail) return estimateRowHeight;
+  return isForbidden ? Math.max(estimateRowHeight, 84) : Math.max(estimateRowHeight, 68);
 }
 
 export function defaultColumnAction(
@@ -292,6 +320,7 @@ interface PolicyColumnGridProps {
   getRow: (index: number) => PolicyColumnGridRow | undefined;
   rowHeightDataKey?: unknown;
   getRowRule?: (index: number) => PolicyColumnRule | undefined;
+  getRowFkInheritance?: (index: number) => ColumnFkInheritanceDto | undefined;
   allVisibleSelected: boolean;
   someVisibleSelected: boolean;
   onToggleSelectAllVisible: () => void;
@@ -580,6 +609,7 @@ export function PolicyColumnGrid({
   getRow,
   rowHeightDataKey,
   getRowRule,
+  getRowFkInheritance,
   allVisibleSelected,
   someVisibleSelected,
   onToggleSelectAllVisible,
@@ -641,37 +671,38 @@ export function PolicyColumnGrid({
 
   const getRowHeight = useCallback(
     (index: number): number => {
-      if (environment !== 'lower-env') return estimateRowHeight;
-      const col = getRowRule ? getRowRule(index) : getRow(index)?.rule;
-      if (!col) return estimateRowHeight;
-      if (getLowerEnvForbiddenActions(environment, col.classification).length === 0) {
-        return estimateRowHeight;
-      }
-      return isLowerEnvActionForbidden(environment, col.classification, col.action)
-        ? Math.max(estimateRowHeight, 84)
-        : Math.max(estimateRowHeight, 68);
+      const row = getRowRule ? undefined : getRow(index);
+      const col = getRowRule ? getRowRule(index) : row?.rule;
+      const fkInheritance = getRowFkInheritance ? getRowFkInheritance(index) : row?.fkInheritance;
+      return computePolicyColumnRowHeight(estimateRowHeight, environment, col, fkInheritance);
     },
-    [environment, estimateRowHeight, getRow, getRowRule],
+    [environment, estimateRowHeight, getRow, getRowFkInheritance, getRowRule],
   );
 
   const rowHeightDependency =
     rowHeightDataKey !== undefined ? rowHeightDataKey : (getRowRule ?? getRow);
   const rowHeightSignature = useMemo(() => {
-    const baseSignature = `${environment}:${rowCount}`;
-    if (environment !== 'lower-env') return baseSignature;
+    const baseSignature = `${environment}:${estimateRowHeight}:${rowCount}`;
     const parts: string[] = [];
     for (let i = 0; i < rowCount; i += 1) {
-      const col = getRowRule ? getRowRule(i) : getRow(i)?.rule;
+      const row = getRowRule ? undefined : getRow(i);
+      const col = getRowRule ? getRowRule(i) : row?.rule;
       if (!col) continue;
-      if (getLowerEnvForbiddenActions(environment, col.classification).length > 0) {
-        parts.push(
-          `${i}:${isLowerEnvActionForbidden(environment, col.classification, col.action) ? '1' : '0'}`,
-        );
+      const fkInheritance = getRowFkInheritance ? getRowFkInheritance(i) : row?.fkInheritance;
+      const fkStatus = fkInheritance?.status;
+      const height = computePolicyColumnRowHeight(
+        estimateRowHeight,
+        environment,
+        col,
+        fkInheritance,
+      );
+      if (fkStatus || height !== estimateRowHeight) {
+        parts.push(`${i}:${fkStatus ?? ''}:${height}`);
       }
     }
     return `${baseSignature}:${parts.join(',')}`;
     // eslint-disable-next-line react-hooks/exhaustive-deps -- intentionally keyed on rowHeightDataKey when provided so unrelated parent renders with fresh inline getRow/getRowRule closures do not rescan all rows.
-  }, [environment, rowCount, rowHeightDependency]);
+  }, [environment, estimateRowHeight, rowCount, rowHeightDependency]);
 
   // eslint-disable-next-line react-hooks/incompatible-library -- TanStack Virtual returns imperative accessors; React Compiler is not enabled.
   const rowVirtualizer = useVirtualizer({
@@ -1015,7 +1046,7 @@ export function PolicyColumnGrid({
                         <div className="min-w-0 flex items-center">
                           <span
                             data-testid={`fk-inherited-badge-${tKey}-${name}`}
-                            title={`Inherits ${fkInheritance.inherited_action} from ${fkInheritance.source_table_ref}.${fkInheritance.source_column} via ${fkInheritance.is_virtual ? 'virtual FK' : 'FK'} ${fkInheritance.constraint_name}`}
+                            title={`Inherits ${formatColumnAction(fkInheritance.inherited_action)} from ${fkInheritance.source_table_ref}.${fkInheritance.source_column} via ${fkInheritance.is_virtual ? 'virtual FK' : 'FK'} ${fkInheritance.constraint_name}`}
                             className="inline-flex max-w-full items-center gap-1 truncate rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium leading-none text-emerald-800"
                           >
                             <LinkHorizontal className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
@@ -1030,7 +1061,7 @@ export function PolicyColumnGrid({
                         <div className="min-w-0 flex items-center">
                           <span
                             data-testid={`fk-overridden-badge-${tKey}-${name}`}
-                            title={`Custom override — breaks inheritance from ${fkInheritance.source_table_ref}.${fkInheritance.source_column} (${fkInheritance.inherited_action})`}
+                            title={`Custom override — breaks inheritance from ${fkInheritance.source_table_ref}.${fkInheritance.source_column} (${formatColumnAction(fkInheritance.inherited_action)})`}
                             className="inline-flex max-w-full items-center gap-1 truncate rounded-full border border-amber-200 bg-amber-50 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-900"
                           >
                             <SlidersHorizontal
@@ -1156,14 +1187,16 @@ export function PolicyColumnGrid({
                         isFkInherited && fkInheritance ? (
                           <div className="flex items-center gap-1.5 min-w-0">
                             <span
-                              title={`Synced with ${fkInheritance.source_table_ref}.${fkInheritance.source_column}`}
-                              className="inline-flex min-w-0 items-center gap-1 truncate rounded-md border border-emerald-200 bg-emerald-50/80 px-2 py-1 font-mono text-xs font-medium text-emerald-900"
+                              title={`${formatColumnAction(fkInheritance.inherited_action)} — synced with ${fkInheritance.source_table_ref}.${fkInheritance.source_column}`}
+                              className="inline-flex min-w-0 items-center gap-1 truncate rounded-md border border-emerald-200 bg-emerald-50/80 px-2 py-1 text-xs font-medium text-emerald-900"
                             >
                               <LinkHorizontal
                                 className="h-3 w-3 shrink-0 text-emerald-700"
                                 aria-hidden="true"
                               />
-                              <span className="truncate">{fkInheritance.inherited_action}</span>
+                              <span className="truncate">
+                                {formatColumnAction(fkInheritance.inherited_action)}
+                              </span>
                             </span>
                             {rowEditable && onOverrideFkInheritance && (
                               <button

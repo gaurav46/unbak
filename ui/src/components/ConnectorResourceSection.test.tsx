@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { act, render, screen, within } from '@testing-library/react';
+import { act, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Database } from 'lucide-react';
 import { describe, expect, it, vi } from 'vitest';
@@ -789,5 +789,44 @@ describe('ConnectorResourceSection', () => {
     expect(testRowA).not.toHaveAttribute('aria-busy');
     expect(screen.getByText(/Prod ok/)).toBeInTheDocument();
     expect(screen.getByText(/Staging ok/)).toBeInTheDocument();
+  });
+
+  it('announces filtered connector counts, zero-match empty state, and clear actions without announcing on mount', async () => {
+    const user = userEvent.setup();
+    const mssqlConnection: Connection = {
+      ...PG_CONNECTION,
+      id: '22222222-2222-4222-8222-222222222222',
+      name: 'prod-billing-bak',
+      kind: 'mssql_bak',
+      config: { path: '/backups/billing.bak' },
+    };
+
+    render(
+      <SectionHarness
+        canManageKeys={true}
+        items={[PG_CONNECTION, mssqlConnection]}
+        onUpdate={vi.fn()}
+      />,
+    );
+
+    const announcer = screen.getByTestId('live-announcer');
+    expect(announcer).toHaveTextContent('');
+
+    // Clicking a kind chip announces immediately.
+    await user.click(screen.getByRole('button', { name: 'mssql_bak' }));
+    expect(announcer).toHaveTextContent('Showing 1 of 2 source connections.');
+
+    // Typing a zero-match query announces the empty state after debounce without moving focus.
+    const searchInput = screen.getByRole('searchbox', { name: 'Search source connections' });
+    await user.type(searchInput, 'no-such-connector');
+    expect(searchInput).toHaveFocus();
+    await waitFor(() => {
+      expect(announcer).toHaveTextContent('No source connections match the current filter.');
+    });
+
+    // Clicking Clear filters immediately announces restored count and returns focus to search.
+    await user.click(screen.getByRole('button', { name: 'Clear filters' }));
+    expect(announcer).toHaveTextContent('Showing 2 of 2 source connections.');
+    expect(searchInput).toHaveFocus();
   });
 });

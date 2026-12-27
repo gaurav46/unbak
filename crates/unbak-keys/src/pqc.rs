@@ -17,10 +17,9 @@ use ml_dsa::{
     EncodedSignature, EncodedVerifyingKey, Keypair as _, MlDsa65, Signature, SigningKey,
     VerifyingKey,
 };
-use ml_kem::{
-    B32, Ciphertext, Decapsulate, DecapsulationKey, EncapsulationKey, KeyExport, MlKem768,
-    Seed as KemSeed, TryKeyInit,
-};
+#[cfg(any(test, feature = "test-support"))]
+use ml_kem::{B32, EncapsulationKey, TryKeyInit};
+use ml_kem::{Ciphertext, Decapsulate, DecapsulationKey, KeyExport, MlKem768, Seed as KemSeed};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unbak_core::SecretBytes;
@@ -62,7 +61,7 @@ pub const ML_DSA_65_VK_LEN: usize = 1952;
 /// Byte length of an ML-DSA-65 signature.
 pub const ML_DSA_65_SIG_LEN: usize = 3309;
 
-/// Post-quantum encrypted payload produced by [`encapsulate_seal`] or the browser UI's
+/// Post-quantum encrypted payload produced by `encapsulate_seal` or the browser UI's
 /// `@noble/post-quantum` `ml_kem768` + `WebCrypto` AES-256-GCM helper.
 ///
 /// Custom [`fmt::Debug`] never logs plaintext and only records structural sizes.
@@ -190,6 +189,7 @@ impl MlKem768Keypair {
 ///
 /// # Errors
 /// Returns [`KeyError`] if the public key is malformed, OS RNG fails, or encryption fails.
+#[cfg(any(test, feature = "test-support"))]
 pub fn encapsulate_seal(
     encapsulation_key_bytes: &[u8],
     key_id: impl Into<String>,
@@ -208,6 +208,7 @@ pub fn encapsulate_seal(
 ///
 /// # Errors
 /// Returns [`KeyError`] if `encapsulation_key_bytes` fails FIPS 203 validation or encryption fails.
+#[cfg(any(test, feature = "test-support"))]
 pub fn encapsulate_seal_deterministic(
     encapsulation_key_bytes: &[u8],
     key_id: impl Into<String>,

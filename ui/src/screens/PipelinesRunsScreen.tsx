@@ -10747,6 +10747,10 @@ const JobLogList = memo(function JobLogList({
   );
 });
 
+function isAbortError(error: unknown): boolean {
+  return (error instanceof DOMException || error instanceof Error) && error.name === 'AbortError';
+}
+
 interface JobLogPanelProps {
   run: Run;
 }
@@ -10765,7 +10769,7 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
     entries: RunLogEntry[];
     nextCursor: number | null;
   } | null>(null);
-  const [loadingMore, setLoadingMore] = useState(false);
+  const [loadingMoreFilterKey, setLoadingMoreFilterKey] = useState<string | null>(null);
   const [loadMoreError, setLoadMoreError] = useState<{
     filterKey: string;
     message: string;
@@ -10774,6 +10778,8 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
     filterKey: string;
     message: string;
   } | null>(null);
+  const loadMoreAbortRef = useRef<AbortController | null>(null);
+  const loadMoreRequestIdRef = useRef(0);
 
   useJobLogRenderObserver('JobLogPanel');
 
@@ -10804,12 +10810,28 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
     loadMoreError && loadMoreError.filterKey === activeFilterKey ? loadMoreError.message : null;
   const activeTailStatus =
     tailStatus && tailStatus.filterKey === activeFilterKey ? tailStatus.message : null;
+  const isLoadingMore = loadingMoreFilterKey === activeFilterKey;
 
-  const resetPagination = () => {
+  const cancelPendingLoadMore = useCallback(() => {
+    loadMoreRequestIdRef.current += 1;
+    loadMoreAbortRef.current?.abort();
+    loadMoreAbortRef.current = null;
+  }, []);
+
+  const resetPagination = useCallback(() => {
+    cancelPendingLoadMore();
+    setLoadingMoreFilterKey(null);
     setAppendedPages(null);
     setLoadMoreError(null);
     setTailStatus(null);
-  };
+  }, [cancelPendingLoadMore]);
+
+  useEffect(() => {
+    return () => {
+      cancelPendingLoadMore();
+      setLoadingMoreFilterKey(null);
+    };
+  }, [activeFilterKey, cancelPendingLoadMore]);
 
   const availablePartitions = data?.available_partitions;
   const availableAttempts = data?.available_attempts;
@@ -10876,10 +10898,15 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
   });
 
   const handleLoadMore = async () => {
-    if (effectiveCursor === null || loadingMore) return;
+    if (effectiveCursor === null || isLoadingMore) return;
     armLoadMoreFocusRestore();
+    loadMoreAbortRef.current?.abort();
+    const controller = new AbortController();
+    loadMoreAbortRef.current = controller;
+    const requestId = loadMoreRequestIdRef.current + 1;
+    loadMoreRequestIdRef.current = requestId;
     const requestFilterKey = activeFilterKey;
-    setLoadingMore(true);
+    setLoadingMoreFilterKey(requestFilterKey);
     setLoadMoreError(null);
     setTailStatus(null);
     try {
@@ -10893,7 +10920,11 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
           cursor: effectiveCursor,
           limit: activeFilters.limit,
         },
+        signal: controller.signal,
       });
+      if (controller.signal.aborted || loadMoreRequestIdRef.current !== requestId) {
+        return;
+      }
       if (page.entries.length === 0) {
         setAppendedPages((prev) =>
           prev && prev.filterKey === requestFilterKey
@@ -10918,9 +10949,19 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
         }));
       }
     } catch (err) {
+      if (
+        controller.signal.aborted ||
+        loadMoreRequestIdRef.current !== requestId ||
+        isAbortError(err)
+      ) {
+        return;
+      }
       setLoadMoreError({ filterKey: requestFilterKey, message: errorMessage(err) });
     } finally {
-      setLoadingMore(false);
+      if (loadMoreRequestIdRef.current === requestId) {
+        loadMoreAbortRef.current = null;
+        setLoadingMoreFilterKey(null);
+      }
     }
   };
 
@@ -10986,12 +11027,11 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
               aria-label="Search job logs"
               value={searchInput}
               onChange={(e) => {
-                setSearchInput(e.target.value);
-                if (appendedPages && appendedPages.filterKey !== activeFilterKey) {
-                  setAppendedPages(null);
+                const nextValue = e.target.value;
+                setSearchInput(nextValue);
+                if (nextValue.trim() !== trimmedSearchInput) {
+                  resetPagination();
                 }
-                setLoadMoreError(null);
-                setTailStatus(null);
               }}
               placeholder="Search logs…"
               className="w-52 pl-8 pr-2.5 py-1.5 text-xs"
@@ -11054,8 +11094,8 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
 
           <div className="flex flex-col items-center justify-center gap-1.5 pt-1">
             {showPaginationFooter && (
-              <OutlinedButton pending={loadingMore} onClick={() => void handleLoadMore()}>
-                {loadingMore
+              <OutlinedButton pending={isLoadingMore} onClick={() => void handleLoadMore()}>
+                {isLoadingMore
                   ? hasKnownMoreLogs
                     ? 'Loading more…'
                     : 'Checking for newer logs…'

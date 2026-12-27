@@ -51,6 +51,7 @@ import {
 } from '../lib/subsetGraph';
 import { filterDagNodes, layoutSubsetGraph } from '../lib/subsetGraphLayout';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
+import { useFilteredResultAnnouncement } from '../lib/useFilteredResultAnnouncement';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 import { ActionButton, ClearableTextInput, FieldError, Select, TextInput } from './FormControls';
 import { LiveStatusRegion, LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
@@ -878,6 +879,34 @@ function CascadePreviewBody({
       .filter((wave) => wave.steps.length > 0);
   }, [activeViewMode, preview.waves, activeRoleFilter, normalizedSearch]);
 
+  const filteredTableCount = useMemo(() => {
+    if (activeRoleFilter === null && normalizedLiveSearch.length === 0) {
+      return totalTableCount;
+    }
+    let count = 0;
+    for (const wave of preview.waves) {
+      for (const step of wave.steps) {
+        if (activeRoleFilter !== null && step.role !== activeRoleFilter) continue;
+        if (
+          normalizedLiveSearch.length > 0 &&
+          !step.table.toLowerCase().includes(normalizedLiveSearch)
+        ) {
+          continue;
+        }
+        count += 1;
+      }
+    }
+    return count;
+  }, [preview.waves, activeRoleFilter, normalizedLiveSearch, totalTableCount]);
+
+  const { notifyFilterChange } = useFilteredResultAnnouncement({
+    filteredCount: filteredTableCount,
+    totalCount: totalTableCount,
+    singularLabel: 'table',
+    pluralLabel: 'tables',
+    emptyMessage: 'No tables match the active filter.',
+  });
+
   const armEmptyClearFocus = useDismissFocusRestore({
     isVisible: hasActiveFilter,
     returnFocusRef: searchInputRef,
@@ -887,7 +916,8 @@ function CascadePreviewBody({
     armEmptyClearFocus();
     setActiveRoleFilter(null);
     setSearchQuery('');
-  }, [armEmptyClearFocus]);
+    notifyFilterChange('immediate');
+  }, [armEmptyClearFocus, notifyFilterChange]);
 
   const flattenedWaveItems = useMemo<FlattenedWaveItem[]>(() => {
     if (activeViewMode !== 'waves') {
@@ -1267,7 +1297,12 @@ function CascadePreviewBody({
                 <button
                   type="button"
                   aria-pressed={activeRoleFilter === null}
-                  onClick={() => setActiveRoleFilter(null)}
+                  onClick={() => {
+                    if (activeRoleFilter !== null) {
+                      setActiveRoleFilter(null);
+                      notifyFilterChange('immediate');
+                    }
+                  }}
                   className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
                     activeRoleFilter === null
                       ? 'border-indigo-600 bg-indigo-50 text-indigo-900 font-semibold'
@@ -1286,7 +1321,10 @@ function CascadePreviewBody({
                       type="button"
                       aria-pressed={isActive}
                       disabled={isDisabled}
-                      onClick={() => setActiveRoleFilter((prev) => (prev === role ? null : role))}
+                      onClick={() => {
+                        setActiveRoleFilter((prev) => (prev === role ? null : role));
+                        notifyFilterChange('immediate');
+                      }}
                       className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium transition-colors ${
                         isActive
                           ? 'border-indigo-600 bg-indigo-50 text-indigo-900 font-semibold'
@@ -1307,9 +1345,15 @@ function CascadePreviewBody({
                   type="search"
                   aria-label="Find table"
                   value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
+                  onChange={(e) => {
+                    setSearchQuery(e.target.value);
+                    notifyFilterChange('debounced');
+                  }}
                   onKeyDown={handleSearchKeyDown}
-                  onClear={() => setSearchQuery('')}
+                  onClear={() => {
+                    setSearchQuery('');
+                    notifyFilterChange('immediate');
+                  }}
                   clearLabel="Clear table search"
                   leadingIcon={<Search className="h-3.5 w-3.5" />}
                   placeholder="Find table..."

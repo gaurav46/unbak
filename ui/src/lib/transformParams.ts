@@ -1118,7 +1118,7 @@ export function stripConsistentWithFromParams(
   params: TransformParams | null | undefined,
 ): TransformParams | null {
   if (!params) return null;
-  const cloned = JSON.parse(JSON.stringify(params)) as TransformParams;
+  const cloned = structuredClone(params);
   delete cloned.consistent_with;
   delete cloned.partition_by;
   if (Array.isArray(cloned.path_rules)) {

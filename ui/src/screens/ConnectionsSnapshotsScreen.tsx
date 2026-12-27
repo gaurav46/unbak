@@ -73,6 +73,7 @@ import {
 } from '../components/DiscoveryStatusStrip';
 import { RemoveSampleDatasetDialog } from '../components/RemoveSampleDatasetDialog';
 import { EmptyState } from '../components/EmptyState';
+import { LiveStatusRegion } from '../components/LiveStatusRegion';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { ActionButton, OutlinedButton, Heading } from '../components/FormControls';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
@@ -86,6 +87,7 @@ import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { formatShortHash } from '../lib/format';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
 import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
+import { useFocusHandoff } from '../lib/useFocusHandoff';
 import {
   computeNextSetupStep,
   dismissOnboarding,
@@ -1904,6 +1906,12 @@ const ConnectionDiscoveryStatusStrip = memo(function ConnectionDiscoveryStatusSt
   );
 });
 
+const SNAPSHOT_HEADING_FOCUS_KEY = 'connection-heading';
+
+function snapshotInspectFocusKey(snapshotId: string): string {
+  return `snapshot-inspect:${snapshotId}`;
+}
+
 function ConnectionSnapshots({
   connection,
   overviewTotalSnapshotCount,
@@ -1929,6 +1937,16 @@ function ConnectionSnapshots({
   const [loadingAllSnapshots, setLoadingAllSnapshots] = useState(false);
   const [fullHistoryLoaded, setFullHistoryLoaded] = useState(false);
   const [loadAllError, setLoadAllError] = useState<unknown>(null);
+  const [snapshotExpandStatus, setSnapshotExpandStatus] = useState<string | null>(null);
+  const isMountedRef = useRef(true);
+  const showAllButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+    };
+  }, []);
 
   const snapshots = useMemo(
     () =>
@@ -1937,6 +1955,7 @@ function ConnectionSnapshots({
       ),
     [snapshotsQuery.data],
   );
+  const focusHandoff = useFocusHandoff([snapshots, fullHistoryLoaded]);
   const totalSnapshotCount = fullHistoryLoaded
     ? snapshots.length
     : Math.max(snapshots.length, overviewTotalSnapshotCount ?? snapshots.length);
@@ -1946,17 +1965,48 @@ function ConnectionSnapshots({
     totalSnapshotCount > snapshots.length;
 
   const handleShowAllSnapshots = async () => {
+    const previousSnapshotIds = new Set(snapshots.map((snap) => snap.id));
     setLoadingAllSnapshots(true);
     setLoadAllError(null);
+    setSnapshotExpandStatus(null);
     try {
       const result = await snapshotsQuery.refetch();
+      if (!isMountedRef.current) return;
       if (result.error) {
         setLoadAllError(result.error);
       } else {
+        const sortedLoadedSnapshots = [...(result.data ?? [])].sort((a, b) =>
+          b.discovered_at.localeCompare(a.discovered_at),
+        );
+        const firstNewSnapshot = sortedLoadedSnapshots.find(
+          (snap) => !previousSnapshotIds.has(snap.id),
+        );
+        const activeEl = document.activeElement;
+        const shouldRestoreFocus =
+          activeEl === null ||
+          activeEl === document.body ||
+          (showAllButtonRef.current !== null &&
+            activeEl instanceof Node &&
+            showAllButtonRef.current.contains(activeEl));
+
+        if (shouldRestoreFocus) {
+          focusHandoff.requestFocus(
+            firstNewSnapshot
+              ? [snapshotInspectFocusKey(firstNewSnapshot.id), SNAPSHOT_HEADING_FOCUS_KEY]
+              : [SNAPSHOT_HEADING_FOCUS_KEY],
+          );
+        }
+
+        const loadedCount = sortedLoadedSnapshots.length;
+        setSnapshotExpandStatus(
+          `Showing all ${loadedCount} ${loadedCount === 1 ? 'snapshot' : 'snapshots'} for ${connection.name}.`,
+        );
         setFullHistoryLoaded(true);
       }
     } finally {
-      setLoadingAllSnapshots(false);
+      if (isMountedRef.current) {
+        setLoadingAllSnapshots(false);
+      }
     }
   };
   const latestJob = discoveryJobsQuery.data?.[0];
@@ -2005,6 +2055,13 @@ function ConnectionSnapshots({
   }, [latestJobId, mutateCancelDiscovery]);
 
   const headingRef = useRef<HTMLHeadingElement | null>(null);
+  const setHeadingRef = useCallback(
+    (node: HTMLHeadingElement | null) => {
+      headingRef.current = node;
+      focusHandoff.register(SNAPSHOT_HEADING_FOCUS_KEY)(node);
+    },
+    [focusHandoff],
+  );
   const scanTriggerRef = useRef<HTMLButtonElement | null>(null);
   const statusStripRef = useRef<HTMLDivElement | null>(null);
 
@@ -2013,7 +2070,11 @@ function ConnectionSnapshots({
       <div className="flex flex-wrap items-center justify-between gap-3 mb-3">
         <div className="flex flex-wrap items-center gap-2 min-w-0">
           <Database className="h-4 w-4 text-indigo-600 shrink-0" aria-hidden="true" />
-          <h3 ref={headingRef} tabIndex={-1} className="text-sm font-semibold text-slate-900">
+          <h3
+            ref={setHeadingRef}
+            tabIndex={-1}
+            className="text-sm font-semibold text-slate-900 focus-ring-visible rounded-sm"
+          >
             {connection.name}
           </h3>
           {connection.is_sample && <SampleBadge />}
@@ -2071,7 +2132,11 @@ function ConnectionSnapshots({
       )}
       <AsyncSection
         isLoading={snapshotsQuery.isLoading}
-        error={snapshotsQuery.error}
+        error={
+          (loadingAllSnapshots || loadAllError != null) && snapshots.length > 0
+            ? null
+            : snapshotsQuery.error
+        }
         isEmpty={snapshots.length === 0}
         onRetry={() => void snapshotsQuery.refetch()}
         isRetrying={snapshotsQuery.isFetching}
@@ -2132,6 +2197,7 @@ function ConnectionSnapshots({
               </div>
               <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                 <OutlinedButton
+                  ref={focusHandoff.register(snapshotInspectFocusKey(snap.id))}
                   onClick={() => onInspect({ connectionId: connection.id, snapshotId: snap.id })}
                   aria-label={`Inspect catalog of ${snap.snapshot_key}`}
                   className="whitespace-nowrap max-w-full"
@@ -2162,6 +2228,7 @@ function ConnectionSnapshots({
               Showing {snapshots.length} most recent of {totalSnapshotCount} snapshots.
             </span>
             <ActionButton
+              ref={showAllButtonRef}
               tone="outlined"
               pending={loadingAllSnapshots}
               pendingLabel="Loading all snapshots…"
@@ -2180,6 +2247,7 @@ function ConnectionSnapshots({
           </div>
         )}
       </AsyncSection>
+      <LiveStatusRegion message={snapshotExpandStatus} variant="inline" className="sr-only" />
     </div>
   );
 }

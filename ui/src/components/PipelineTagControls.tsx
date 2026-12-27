@@ -25,7 +25,13 @@ import type { Pipeline, PipelineTag, PipelineTagColor } from '../api/types';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
 import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
-import { ActionButton, FormErrorSummary, OutlinedButton, TextInput } from './FormControls';
+import {
+  ActionButton,
+  FieldError,
+  FormErrorSummary,
+  OutlinedButton,
+  TextInput,
+} from './FormControls';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 
@@ -547,8 +553,13 @@ export function ManagePipelineTagsModal({
   const [editColor, setEditColor] = useState<PipelineTagColor>('blue');
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [deletingTagId, setDeletingTagId] = useState<string | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [editError, setEditError] = useState<string | null>(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const [statusMessage, setStatusMessage] = useState<string | null>(null);
   const titleId = useId();
+  const createErrorId = useId();
+  const editErrorId = useId();
   const newNameRef = useRef<HTMLInputElement | null>(null);
   const focusHandoff = useFocusHandoff([editingId, confirmDeleteId, tags.length]);
   const { armRemovalFocus, getItemRef } = useListRemovalFocus({
@@ -562,7 +573,10 @@ export function ManagePipelineTagsModal({
     setEditingId(null);
     setConfirmDeleteId(null);
     setDeletingTagId(null);
-    setError(null);
+    setCreateError(null);
+    setEditError(null);
+    setDeleteError(null);
+    setStatusMessage(null);
     onClose();
   };
 
@@ -570,30 +584,40 @@ export function ManagePipelineTagsModal({
     e.preventDefault();
     const trimmed = newName.trim();
     if (!trimmed) {
-      setError('Tag name is required.');
+      setCreateError('Tag name is required.');
+      setStatusMessage(null);
       newNameRef.current?.focus();
       return;
     }
     if (trimmed.length > MAX_PIPELINE_TAG_NAME_LEN) {
-      setError(`Tag name must be at most ${MAX_PIPELINE_TAG_NAME_LEN} characters.`);
+      setCreateError(`Tag name must be at most ${MAX_PIPELINE_TAG_NAME_LEN} characters.`);
+      setStatusMessage(null);
+      newNameRef.current?.focus();
       return;
     }
-    setError(null);
+    setCreateError(null);
+    setStatusMessage(null);
     createTag.mutate(
       { name: trimmed, color: newColor },
       {
         onSuccess: () => {
           setNewName('');
           setNewColor('blue');
+          setStatusMessage(`Tag "${trimmed}" created.`);
           newNameRef.current?.focus();
         },
-        onError: (err) => setError(errorMessage(err)),
+        onError: (err) => {
+          setCreateError(errorMessage(err));
+          setStatusMessage(null);
+          newNameRef.current?.focus();
+        },
       },
     );
   };
 
   const handleStartEdit = (tag: PipelineTag) => {
-    setError(null);
+    setEditError(null);
+    setDeleteError(null);
     setConfirmDeleteId(null);
     setEditingId(tag.id);
     setEditName(tag.name);
@@ -604,38 +628,58 @@ export function ManagePipelineTagsModal({
   const handleSaveEdit = (tagId: string) => {
     const trimmed = editName.trim();
     if (!trimmed) {
-      setError('Tag name is required.');
+      setEditError('Tag name is required.');
+      setStatusMessage(null);
+      focusHandoff.requestFocus([`edit-input:${tagId}`]);
       return;
     }
     if (trimmed.length > MAX_PIPELINE_TAG_NAME_LEN) {
-      setError(`Tag name must be at most ${MAX_PIPELINE_TAG_NAME_LEN} characters.`);
+      setEditError(`Tag name must be at most ${MAX_PIPELINE_TAG_NAME_LEN} characters.`);
+      setStatusMessage(null);
+      focusHandoff.requestFocus([`edit-input:${tagId}`]);
       return;
     }
-    setError(null);
+    setEditError(null);
+    setStatusMessage(null);
     updateTag.mutate(
       { tagId, body: { name: trimmed, color: editColor } },
       {
         onSuccess: () => {
           setEditingId(null);
+          setEditError(null);
+          setStatusMessage(`Tag "${trimmed}" updated.`);
           focusHandoff.requestFocus([`edit-btn:${tagId}`]);
         },
-        onError: (err) => setError(errorMessage(err)),
+        onError: (err) => {
+          setEditError(errorMessage(err));
+          setStatusMessage(null);
+          focusHandoff.requestFocus([`edit-input:${tagId}`]);
+        },
       },
     );
   };
 
-  const handleConfirmDelete = (tagId: string, index: number) => {
+  const handleConfirmDelete = (tag: PipelineTag, index: number) => {
+    const { id: tagId, name: tagName } = tag;
     if (deletingTagId === tagId) return;
-    setError(null);
+    setDeleteError(null);
+    setStatusMessage(null);
     armRemovalFocus(index);
     setDeletingTagId(tagId);
     deleteTag.mutate(tagId, {
       onSuccess: () => {
-        if (editingId === tagId) setEditingId(null);
+        setDeletingTagId((prev) => (prev === tagId ? null : prev));
+        setConfirmDeleteId((prev) => (prev === tagId ? null : prev));
+        if (editingId === tagId) {
+          setEditingId(null);
+          setEditError(null);
+        }
+        setStatusMessage(`Tag "${tagName}" deleted.`);
       },
       onError: (err) => {
         setDeletingTagId(null);
-        setError(errorMessage(err));
+        setDeleteError(errorMessage(err));
+        setStatusMessage(null);
       },
     });
   };
@@ -680,28 +724,33 @@ export function ManagePipelineTagsModal({
         className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2.5"
       >
         <p className="text-xs font-semibold text-slate-800">Create new tag</p>
-        <div className="flex flex-wrap items-center gap-2">
-          <TextInput
-            ref={newNameRef}
-            value={newName}
-            maxLength={MAX_PIPELINE_TAG_NAME_LEN}
-            onChange={(e) => {
-              setNewName(e.target.value);
-              setError(null);
-            }}
-            placeholder="e.g. clinical, production, lower-env"
-            aria-label="New tag name"
-            className="min-w-44 flex-1 rounded-md px-2.5 py-1.5 text-xs"
-          />
-          <ActionButton
-            type="submit"
-            pending={createTag.isPending}
-            pendingLabel="Creating…"
-            disabled={!newName.trim()}
-            icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-          >
-            Create Tag
-          </ActionButton>
+        <div>
+          <div className="flex flex-wrap items-center gap-2">
+            <TextInput
+              ref={newNameRef}
+              value={newName}
+              maxLength={MAX_PIPELINE_TAG_NAME_LEN}
+              invalid={Boolean(createError)}
+              aria-describedby={createError ? createErrorId : undefined}
+              onChange={(e) => {
+                setNewName(e.target.value);
+                setCreateError(null);
+              }}
+              placeholder="e.g. clinical, production, lower-env"
+              aria-label="New tag name"
+              className="min-w-44 flex-1 rounded-md px-2.5 py-1.5 text-xs"
+            />
+            <ActionButton
+              type="submit"
+              pending={createTag.isPending}
+              pendingLabel="Creating…"
+              disabled={!newName.trim()}
+              icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+            >
+              Create Tag
+            </ActionButton>
+          </div>
+          <FieldError id={createErrorId} error={createError} />
         </div>
         <div className="flex items-center justify-between gap-2">
           <span className="text-[11px] font-medium text-slate-600">Tag color</span>
@@ -714,7 +763,14 @@ export function ManagePipelineTagsModal({
         </div>
       </form>
 
-      <FormErrorSummary error={error} />
+      <LiveStatusRegion
+        tone="success"
+        variant="compact"
+        message={statusMessage}
+        testId="manage-pipeline-tags-status"
+      />
+
+      <FormErrorSummary error={deleteError} />
 
       <div className="space-y-2">
         <div className="flex items-center justify-between text-xs">
@@ -741,30 +797,36 @@ export function ManagePipelineTagsModal({
                 <li key={tag.id} className="p-3 space-y-2">
                   {isEditing ? (
                     <div className="space-y-2.5">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <TextInput
-                          ref={focusHandoff.register(`edit-input:${tag.id}`)}
-                          value={editName}
-                          maxLength={MAX_PIPELINE_TAG_NAME_LEN}
-                          onChange={(e) => {
-                            setEditName(e.target.value);
-                            setError(null);
-                          }}
-                          aria-label={`Edit name for tag ${tag.name}`}
-                          className="min-w-40 flex-1 rounded-md px-2.5 py-1 text-xs"
-                        />
-                        <ColorSwatchPicker
-                          value={editColor}
-                          onChange={setEditColor}
-                          groupLabel={`Edit color for tag ${tag.name}`}
-                          disabled={updateTag.isPending}
-                        />
+                      <div>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <TextInput
+                            ref={focusHandoff.register(`edit-input:${tag.id}`)}
+                            value={editName}
+                            maxLength={MAX_PIPELINE_TAG_NAME_LEN}
+                            invalid={Boolean(editError)}
+                            aria-describedby={editError ? editErrorId : undefined}
+                            onChange={(e) => {
+                              setEditName(e.target.value);
+                              setEditError(null);
+                            }}
+                            aria-label={`Edit name for tag ${tag.name}`}
+                            className="min-w-40 flex-1 rounded-md px-2.5 py-1 text-xs"
+                          />
+                          <ColorSwatchPicker
+                            value={editColor}
+                            onChange={setEditColor}
+                            groupLabel={`Edit color for tag ${tag.name}`}
+                            disabled={updateTag.isPending}
+                          />
+                        </div>
+                        <FieldError id={editErrorId} error={editError} />
                       </div>
                       <div className="flex items-center justify-end gap-2">
                         <OutlinedButton
                           disabled={updateTag.isPending}
                           onClick={() => {
                             setEditingId(null);
+                            setEditError(null);
                             focusHandoff.requestFocus([`edit-btn:${tag.id}`]);
                           }}
                           size="sm"
@@ -807,6 +869,7 @@ export function ManagePipelineTagsModal({
                             disabled={isDeletingTag}
                             onClick={() => {
                               setConfirmDeleteId(null);
+                              setDeleteError(null);
                               focusHandoff.requestFocus([`delete-btn:${tag.id}`]);
                             }}
                             size="sm"
@@ -818,7 +881,7 @@ export function ManagePipelineTagsModal({
                             tone="danger"
                             pending={isDeletingTag}
                             pendingLabel="Deleting…"
-                            onClick={() => handleConfirmDelete(tag.id, index)}
+                            onClick={() => handleConfirmDelete(tag, index)}
                             size="sm"
                           >
                             Delete
@@ -844,6 +907,8 @@ export function ManagePipelineTagsModal({
                             aria-label={`Delete tag ${tag.name}`}
                             onClick={() => {
                               setEditingId(null);
+                              setEditError(null);
+                              setDeleteError(null);
                               setConfirmDeleteId(tag.id);
                               focusHandoff.requestFocus([`delete-cancel:${tag.id}`]);
                             }}

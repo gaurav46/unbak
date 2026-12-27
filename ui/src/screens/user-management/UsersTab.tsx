@@ -66,6 +66,7 @@ import { SecureContextBanner } from '../../components/SecureContextBanner';
 import { useLiveAnnounce } from '../../context/LiveAnnouncerContext';
 import { formatRoleLabel } from '../../context/SessionContext';
 import { useDismissFocusRestore } from '../../lib/useDismissFocusRestore';
+import { useFilteredResultAnnouncement } from '../../lib/useFilteredResultAnnouncement';
 import { sealChallengedPassword } from '../../lib/pqcChallenge';
 import { useMenuButton } from '../../lib/useMenuButton';
 import { isWebCryptoAvailable } from '../../lib/pqcCommon';
@@ -76,6 +77,7 @@ import {
 } from '../../lib/dirtyGuard';
 import { formatTimestamp } from '../../lib/format';
 import { InviteUserForm, PendingInvitationsCard, type FreshInviteLink } from './InvitationsSection';
+import { validateEmailAddress, validateUsername } from './rbacValidation';
 import {
   ConcurrentUpdateBanner,
   HighRiskConfirmationBanner,
@@ -317,6 +319,24 @@ export function UsersTab({
     return filteredUsers;
   }, [isEditingHiddenByFilter, isEditingUserDeletedByOtherAdmin, editingUser, filteredUsers]);
 
+  const { notifyFilterChange } = useFilteredResultAnnouncement({
+    filteredCount: filteredUsers.length,
+    totalCount: users.length,
+    isLoading: usersQuery.isLoading,
+    isError: usersQuery.isError,
+    formatMessage: ({ filteredCount, totalCount = users.length }) => {
+      const baseMessage =
+        filteredCount === 0
+          ? 'No user accounts match the current filters.'
+          : `Showing ${filteredCount} of ${totalCount} ${totalCount === 1 ? 'user' : 'users'}.`;
+      if (isEditingHiddenByFilter && editingUser && !announcedPinnedRef.current) {
+        announcedPinnedRef.current = true;
+        return `${baseMessage} ${editingUser.display_name} pinned while editing because it is hidden by the current filter.`;
+      }
+      return baseMessage;
+    },
+  });
+
   useEffect(() => {
     if (cleanDeletedAnnouncement) {
       announce(cleanDeletedAnnouncement);
@@ -351,16 +371,19 @@ export function UsersTab({
   const handleSearchChange = (nextSearch: string) => {
     closeCleanEditorIfFilteredOut(nextSearch, statusFilter, effectiveRoleFilter);
     setSearch(nextSearch);
+    notifyFilterChange('debounced');
   };
 
   const handleStatusFilterChange = (nextStatus: 'all' | 'active' | 'inactive') => {
     closeCleanEditorIfFilteredOut(search, nextStatus, effectiveRoleFilter);
     setStatusFilter(nextStatus);
+    notifyFilterChange('immediate');
   };
 
   const handleRoleFilterChange = (nextRole: string) => {
     closeCleanEditorIfFilteredOut(search, statusFilter, nextRole);
     setRoleFilter(nextRole);
+    notifyFilterChange('immediate');
   };
 
   const hasActiveFilters = Boolean(
@@ -393,11 +416,13 @@ export function UsersTab({
     setSearch('');
     setStatusFilter('all');
     setRoleFilter('all');
+    notifyFilterChange('immediate');
   };
 
   const handleClearPausedRoleFilter = () => {
     armPausedRoleFilterFocus();
     setRoleFilter('all');
+    notifyFilterChange('immediate');
   };
 
   const handleRetryRoleFilter = () => {
@@ -1485,6 +1510,7 @@ function CreateUserForm({
   const [fieldErrors, setFieldErrors] = useState<{
     username?: string;
     displayName?: string;
+    email?: string;
     password?: string;
     roles?: string;
     highRisk?: string;
@@ -1523,15 +1549,21 @@ function CreateUserForm({
     const nextFieldErrors: {
       username?: string;
       displayName?: string;
+      email?: string;
       password?: string;
       roles?: string;
       highRisk?: string;
     } = {};
-    if (!username.trim()) {
-      nextFieldErrors.username = 'Username is required.';
+    const usernameError = validateUsername(username);
+    if (usernameError) {
+      nextFieldErrors.username = usernameError;
     }
     if (!displayName.trim()) {
       nextFieldErrors.displayName = 'Display name is required.';
+    }
+    const emailError = validateEmailAddress(email, { required: false });
+    if (emailError) {
+      nextFieldErrors.email = emailError;
     }
     if (password.length < 8) {
       nextFieldErrors.password = 'Initial password must be at least 8 characters.';
@@ -1549,6 +1581,8 @@ function CreateUserForm({
         focusFieldById('new-user-username');
       } else if (nextFieldErrors.displayName) {
         focusFieldById('new-user-display-name');
+      } else if (nextFieldErrors.email) {
+        focusFieldById('new-user-email');
       } else if (nextFieldErrors.password) {
         focusFieldById('new-user-password');
       } else if (nextFieldErrors.roles) {
@@ -1674,14 +1708,19 @@ function CreateUserForm({
             />
           )}
         </FormField>
-        <FormField id="new-user-email" label="Email (optional)">
+        <FormField id="new-user-email" label="Email (optional)" error={fieldErrors.email}>
           {(controlProps) => (
             <TextInput
               {...controlProps}
               type="email"
               placeholder="taylor.auditor@acme.io"
               value={email}
-              onChange={(e) => setEmail(e.target.value)}
+              onChange={(e) => {
+                setEmail(e.target.value);
+                if (fieldErrors.email) {
+                  setFieldErrors((prev) => ({ ...prev, email: undefined }));
+                }
+              }}
               className="mt-1 w-full rounded-lg px-3 py-2 text-sm"
             />
           )}
@@ -1893,6 +1932,7 @@ function EditUserAccessPanel({
   const [email, setEmail] = useState(user.email ?? '');
   const [fieldErrors, setFieldErrors] = useState<{
     displayName?: string;
+    email?: string;
     roles?: string;
     highRisk?: string;
   }>({});
@@ -1983,6 +2023,7 @@ function EditUserAccessPanel({
     setBaseline(snapshotUser(user));
   }, [user]);
 
+  const emailValidationError = validateEmailAddress(email, { required: false });
   const saveDisabledReason = deletedByOtherAdmin
     ? 'This user was deleted by another administrator and can no longer be saved.'
     : rolesError
@@ -1991,22 +2032,33 @@ function EditUserAccessPanel({
         ? 'Wait for roles to finish loading before saving.'
         : displayName.trim().length === 0
           ? 'Display name is required before saving.'
-          : rbac.selectedRoles.length === 0
-            ? 'User must retain at least one role.'
-            : rbac.overrideDraft.hasPendingDraft
-              ? 'Apply or clear the uncommitted permission override before saving.'
-              : rbac.grantedHighRisk.length > 0 && !rbac.highRiskConfirmed
-                ? 'Confirm granting new high-risk permissions before saving.'
-                : undefined;
+          : emailValidationError
+            ? emailValidationError
+            : rbac.selectedRoles.length === 0
+              ? 'User must retain at least one role.'
+              : rbac.overrideDraft.hasPendingDraft
+                ? 'Apply or clear the uncommitted permission override before saving.'
+                : rbac.grantedHighRisk.length > 0 && !rbac.highRiskConfirmed
+                  ? 'Confirm granting new high-risk permissions before saving.'
+                  : undefined;
   const canSave = saveDisabledReason === undefined;
 
   const { evaluateHighRiskForOverrides } = rbac;
   const validateEditFields = useCallback(
     (effectiveOverrides: PermissionOverride[]): string | null => {
       const nextNewlyGrantedHighRisk = evaluateHighRiskForOverrides(effectiveOverrides);
-      const nextFieldErrors: { displayName?: string; roles?: string; highRisk?: string } = {};
+      const nextFieldErrors: {
+        displayName?: string;
+        email?: string;
+        roles?: string;
+        highRisk?: string;
+      } = {};
       if (!displayName.trim()) {
         nextFieldErrors.displayName = 'Display name is required.';
+      }
+      const nextEmailError = validateEmailAddress(email, { required: false });
+      if (nextEmailError) {
+        nextFieldErrors.email = nextEmailError;
       }
       if (rbac.selectedRoles.length === 0) {
         nextFieldErrors.roles = 'User must retain at least one role.';
@@ -2020,6 +2072,10 @@ function EditUserAccessPanel({
           focusFieldById(`edit-display-${user.id}`);
           return nextFieldErrors.displayName;
         }
+        if (nextFieldErrors.email) {
+          focusFieldById(`edit-email-${user.id}`);
+          return nextFieldErrors.email;
+        }
         if (nextFieldErrors.roles) {
           focusFirstCheckbox(rolesFieldsetRef.current);
           return nextFieldErrors.roles;
@@ -2032,6 +2088,7 @@ function EditUserAccessPanel({
     },
     [
       displayName,
+      email,
       rbac.selectedRoles,
       evaluateHighRiskForOverrides,
       user.id,
@@ -2225,6 +2282,7 @@ function EditUserAccessPanel({
             id={`edit-email-${user.id}`}
             label="Email (optional)"
             hint={deletedByOtherAdmin ? 'Read-only — preserved for reference.' : undefined}
+            error={fieldErrors.email}
           >
             {(controlProps) => (
               <TextInput
@@ -2236,6 +2294,9 @@ function EditUserAccessPanel({
                 onChange={(e) => {
                   if (deletedByOtherAdmin) return;
                   setEmail(e.target.value);
+                  if (fieldErrors.email) {
+                    setFieldErrors((prev) => ({ ...prev, email: undefined }));
+                  }
                 }}
                 className={`mt-1 w-full rounded-lg px-3 py-1.5 text-sm ${
                   deletedByOtherAdmin ? 'bg-slate-100! text-slate-700 cursor-default' : ''

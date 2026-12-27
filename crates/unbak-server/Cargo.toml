@@ -55,6 +55,7 @@ uuid.workspace = true
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt-multi-thread", "time"] }
 tokio-tungstenite.workspace = true
+unbak-keys = { workspace = true, features = ["test-support"] }
 unbak-server = { path = ".", features = ["test-support"] }
 
 [[bench]]

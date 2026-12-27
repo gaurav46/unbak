@@ -943,54 +943,34 @@ async fn establish_ssh_tunnel(
     lease: &LeasedProbeJob,
     runtime: &WorkerProbeRuntime,
 ) -> std::result::Result<(SshTunnelSession, ProbeStepResult), ProbeStepResult> {
+    const SSH_TUNNEL_SECRET_DESC: ProbeSecretDescriptor = ProbeSecretDescriptor {
+        step_name: "SSH Tunnel",
+        missing_subject: "SSH tunnel secret",
+        missing_hint: "Re-store or rotate this `ssh_tunnel_credential` secret using envelope encryption (ADR 0008).",
+        is_allowed_purpose: is_allowed_ssh_tunnel_secret_purpose,
+        purpose_msg: "Attached SSH tunnel secret purpose is not permitted; expected `ssh_tunnel_credential`",
+        purpose_hint: "Attach a secret created with purpose `ssh_tunnel_credential`.",
+        no_kek_msg: "Worker has no KEK provider configured to unwrap SSH tunnel credentials",
+        no_kek_hint: "Configure both unbak-worker (--kek-file or UNBAK_KEK_FILE) and unbak-server (UNBAK_KEK_FILE) with the same KEK file.",
+        unwrap_prefix: "Failed to unwrap SSH tunnel credential envelope",
+        unwrap_hint: "Verify that unbak-server and unbak-worker share the same KEK file matching this secret's kek_id.",
+    };
     let started = Instant::now();
-    let wrapped = match (
-        &lease.wrapped_ssh_tunnel_secret,
+    let ssh_creds = unwrap_and_parse_probe_secret(
+        lease.wrapped_ssh_tunnel_secret.as_ref(),
         lease.target.ssh_tunnel_secret_id,
-    ) {
-        (Some(w), _) => w,
-        (None, Some(secret_id)) => {
-            return Err(fatal_step("SSH Tunnel", started, format!(
-                    "SSH tunnel secret `{secret_id}` does not have a KEK-wrapped envelope available for worker unwrapping"
-                ), Some(
-                    "Re-store or rotate this `ssh_tunnel_credential` secret using envelope encryption (ADR 0008)."
-                        .to_owned(),
-                )));
-        }
-        (None, None) => {
-            return Err(fatal_step("SSH Tunnel", started, "SSH tunneling requires an envelope-encrypted `ssh_tunnel_credential` secret", Some(
-                    "Attach an `ssh_tunnel_credential` secret containing the bastion private key or password."
-                        .to_owned(),
-                )));
-        }
-    };
-
-    if !is_allowed_ssh_tunnel_secret_purpose(&wrapped.purpose) {
-        return Err(fatal_step(
-            "SSH Tunnel",
-            started,
-            "Attached SSH tunnel secret purpose is not permitted; expected `ssh_tunnel_credential`",
-            Some("Attach a secret created with purpose `ssh_tunnel_credential`.".to_owned()),
-        ));
-    }
-
-    let Some(kek) = runtime.kek_provider.as_ref() else {
-        return Err(fatal_step("SSH Tunnel", started, "Worker has no KEK provider configured to unwrap SSH tunnel credentials", Some(
-                "Configure both unbak-worker (--kek-file or UNBAK_KEK_FILE) and unbak-server (UNBAK_KEK_FILE) with the same KEK file."
-                    .to_owned(),
-            )));
-    };
-
-    let secret_bytes = unwrap_wrapped_secret(kek, wrapped).await.map_err(|err| {
-        fatal_step("SSH Tunnel", started, format!("Failed to unwrap SSH tunnel credential envelope: {err}"), Some(
-                "Verify that unbak-server and unbak-worker share the same KEK file matching this secret's kek_id."
-                    .to_owned(),
-            ))
-    })?;
-
-    let ssh_creds = SshTunnelCredentials::from_secret_bytes(&secret_bytes, cfg.method)
-        .map_err(|err| fatal_step("SSH Tunnel", started, err.message, Some(err.hint)))?;
-    drop(secret_bytes);
+        runtime,
+        started,
+        &SSH_TUNNEL_SECRET_DESC,
+        |b| SshTunnelCredentials::from_secret_bytes(b, cfg.method).map_err(|e| (e.message, e.hint)),
+    )
+    .await?
+    .ok_or_else(|| fatal_step(
+        "SSH Tunnel",
+        started,
+        "SSH tunneling requires an envelope-encrypted `ssh_tunnel_credential` secret",
+        Some("Attach an `ssh_tunnel_credential` secret containing the bastion private key or password.".into()),
+    ))?;
 
     let bastion_addr = resolve_and_validate(&cfg.host, cfg.port, runtime.probe_policy)
         .await
@@ -1090,48 +1070,80 @@ fn fatal_step(
     }
 }
 
+struct ProbeSecretDescriptor {
+    step_name: &'static str,
+    missing_subject: &'static str,
+    missing_hint: &'static str,
+    is_allowed_purpose: fn(&str) -> bool,
+    purpose_msg: &'static str,
+    purpose_hint: &'static str,
+    no_kek_msg: &'static str,
+    no_kek_hint: &'static str,
+    unwrap_prefix: &'static str,
+    unwrap_hint: &'static str,
+}
+
+async fn unwrap_and_parse_probe_secret<T, H: Into<String>>(
+    wrapped: Option<&WrappedSecret>,
+    secret_id: Option<Uuid>,
+    runtime: &WorkerProbeRuntime,
+    started: Instant,
+    d: &ProbeSecretDescriptor,
+    parse: impl FnOnce(&SecretBytes) -> std::result::Result<T, (String, H)>,
+) -> std::result::Result<Option<T>, ProbeStepResult> {
+    let fail = |m: String, h: &str| fatal_step(d.step_name, started, m, Some(h.to_owned()));
+    let wrapped = match (wrapped, secret_id) {
+        (Some(w), _) => w,
+        (None, Some(id)) => {
+            return Err(fail(
+                format!(
+                    "{} `{id}` does not have a KEK-wrapped envelope available for worker unwrapping",
+                    d.missing_subject
+                ),
+                d.missing_hint,
+            ));
+        }
+        (None, None) => return Ok(None),
+    };
+    if !(d.is_allowed_purpose)(&wrapped.purpose) {
+        return Err(fail(d.purpose_msg.into(), d.purpose_hint));
+    }
+    let Some(kek) = runtime.kek_provider.as_ref() else {
+        return Err(fail(d.no_kek_msg.into(), d.no_kek_hint));
+    };
+    let secret_bytes = unwrap_wrapped_secret(kek, wrapped)
+        .await
+        .map_err(|e| fail(format!("{}: {e}", d.unwrap_prefix), d.unwrap_hint))?;
+    let parsed = parse(&secret_bytes);
+    drop(secret_bytes);
+    parsed.map(Some).map_err(|(m, h)| fail(m, &h.into()))
+}
+
 async fn unwrap_lease_credentials(
     lease: &LeasedProbeJob,
     runtime: &WorkerProbeRuntime,
 ) -> std::result::Result<Option<ProbeCredentials>, ProbeStepResult> {
-    let started = Instant::now();
-    match (&lease.wrapped_secret, lease.target.secret_id) {
-        (Some(wrapped), _) => {
-            if !unbak_server::store::is_allowed_credential_secret_purpose(&wrapped.purpose) {
-                return Err(fatal_step("TLS & Credentials", started, "Attached secret envelope purpose is not permitted for connection or sink probes", Some(
-                        "Attach a credential-purpose secret (`connection_credential`, `sink_credential`, or `backup_cert`) rather than a de-identification or signing key."
-                            .to_owned(),
-                    )));
-            }
-            let Some(kek) = runtime.kek_provider.as_ref() else {
-                return Err(fatal_step("TLS & Credentials", started, "Worker has no KEK provider configured to unwrap credentials", Some(
-                        "Configure both unbak-worker (--kek-file or UNBAK_KEK_FILE) and unbak-server (UNBAK_KEK_FILE) with the same KEK file so credentials can be unwrapped (ADR 0008)."
-                            .to_owned(),
-                    )));
-            };
-            let secret_bytes = unwrap_wrapped_secret(kek, wrapped).await.map_err(|err| {
-                fatal_step("TLS & Credentials", started, format!("Failed to unwrap KEK-protected credential envelope: {err}"), Some(
-                        "Verify that unbak-server (UNBAK_KEK_FILE) and unbak-worker (--kek-file or UNBAK_KEK_FILE) share the same KEK file matching this secret's kek_id, and that unbak-server is not using ephemeral in-memory keys."
-                            .to_owned(),
-                    ))
-            })?;
-            let creds = ProbeCredentials::from_secret_bytes(&secret_bytes).map_err(|err| {
-                fatal_step("TLS & Credentials", started, format!("Unwrapped credential payload is invalid: {err}"), Some(
-                        "Rotate the secret value so it contains valid UTF-8 or a JSON credential object."
-                            .to_owned(),
-                    ))
-            })?;
-            drop(secret_bytes);
-            Ok(Some(creds))
-        }
-        (None, Some(secret_id)) => Err(fatal_step("TLS & Credentials", started, format!(
-                "Secret `{secret_id}` does not have a KEK-wrapped envelope available for worker unwrapping"
-            ), Some(
-                "Re-store or rotate this secret using envelope encryption so the worker can unwrap it (ADR 0008)."
-                    .to_owned(),
-            ))),
-        (None, None) => Ok(None),
-    }
+    const CREDENTIAL_SECRET_DESC: ProbeSecretDescriptor = ProbeSecretDescriptor {
+        step_name: "TLS & Credentials",
+        missing_subject: "Secret",
+        missing_hint: "Re-store or rotate this secret using envelope encryption so the worker can unwrap it (ADR 0008).",
+        is_allowed_purpose: unbak_server::store::is_allowed_credential_secret_purpose,
+        purpose_msg: "Attached secret envelope purpose is not permitted for connection or sink probes",
+        purpose_hint: "Attach a credential-purpose secret (`connection_credential`, `sink_credential`, or `backup_cert`) rather than a de-identification or signing key.",
+        no_kek_msg: "Worker has no KEK provider configured to unwrap credentials",
+        no_kek_hint: "Configure both unbak-worker (--kek-file or UNBAK_KEK_FILE) and unbak-server (UNBAK_KEK_FILE) with the same KEK file so credentials can be unwrapped (ADR 0008).",
+        unwrap_prefix: "Failed to unwrap KEK-protected credential envelope",
+        unwrap_hint: "Verify that unbak-server (UNBAK_KEK_FILE) and unbak-worker (--kek-file or UNBAK_KEK_FILE) share the same KEK file matching this secret's kek_id, and that unbak-server is not using ephemeral in-memory keys.",
+    };
+    unwrap_and_parse_probe_secret(
+        lease.wrapped_secret.as_ref(),
+        lease.target.secret_id,
+        runtime,
+        Instant::now(),
+        &CREDENTIAL_SECRET_DESC,
+        |b| ProbeCredentials::from_secret_bytes(b).map_err(|e| (format!("Unwrapped credential payload is invalid: {e}"), "Rotate the secret value so it contains valid UTF-8 or a JSON credential object.")),
+    )
+    .await
 }
 
 async fn unwrap_wrapped_secret(
@@ -1278,6 +1290,18 @@ async fn unwrap_lease_tls_client_auth(
     lease: &LeasedProbeJob,
     runtime: &WorkerProbeRuntime,
 ) -> std::result::Result<Option<TlsClientAuthMaterial>, ProbeStepResult> {
+    const TLS_CLIENT_SECRET_DESC: ProbeSecretDescriptor = ProbeSecretDescriptor {
+        step_name: "TLS & Credentials",
+        missing_subject: "mTLS secret",
+        missing_hint: "Re-store or rotate this `tls_client_cert` secret using envelope encryption so the worker can unwrap it (ADR 0008).",
+        is_allowed_purpose: unbak_server::store::is_allowed_tls_client_secret_purpose,
+        purpose_msg: "Attached mTLS secret envelope purpose is not `tls_client_cert`",
+        purpose_hint: "Attach a secret with purpose `tls_client_cert` for PostgreSQL mTLS.",
+        no_kek_msg: "Worker has no KEK provider configured to unwrap mTLS credentials",
+        no_kek_hint: "Configure both unbak-worker (--kek-file or UNBAK_KEK_FILE) and unbak-server (UNBAK_KEK_FILE) with the same KEK file (ADR 0008).",
+        unwrap_prefix: "Failed to unwrap KEK-protected mTLS envelope",
+        unwrap_hint: "Verify that unbak-server and unbak-worker share the same KEK file matching this mTLS secret's kek_id.",
+    };
     let started = Instant::now();
     let configured_tls_secret_id = if lease.job.target_kind == ProbeJobTargetKind::Connection
         && lease
@@ -1292,45 +1316,18 @@ async fn unwrap_lease_tls_client_auth(
     } else {
         None
     };
-
-    match (&lease.wrapped_tls_secret, configured_tls_secret_id) {
-        (Some(wrapped), _) => {
-            if !unbak_server::store::is_allowed_tls_client_secret_purpose(&wrapped.purpose) {
-                return Err(fatal_step("TLS & Credentials", started, "Attached mTLS secret envelope purpose is not `tls_client_cert`", Some(
-                        "Attach a secret with purpose `tls_client_cert` for PostgreSQL mTLS."
-                            .to_owned(),
-                    )));
-            }
-            let Some(kek) = runtime.kek_provider.as_ref() else {
-                return Err(fatal_step("TLS & Credentials", started, "Worker has no KEK provider configured to unwrap mTLS credentials", Some(
-                        "Configure both unbak-worker (--kek-file or UNBAK_KEK_FILE) and unbak-server (UNBAK_KEK_FILE) with the same KEK file (ADR 0008)."
-                            .to_owned(),
-                    )));
-            };
-            let secret_bytes = unwrap_wrapped_secret(kek, wrapped).await.map_err(|err| {
-                fatal_step("TLS & Credentials", started, format!("Failed to unwrap KEK-protected mTLS envelope: {err}"), Some(
-                        "Verify that unbak-server and unbak-worker share the same KEK file matching this mTLS secret's kek_id."
-                            .to_owned(),
-                    ))
-            })?;
-            let auth =
-                TlsClientAuthMaterial::from_secret_bytes(&secret_bytes).map_err(|err| {
-                    fatal_step("TLS & Credentials", started, format!("Unwrapped mTLS client certificate payload is invalid: {err}"), Some(
-                            "Paste both the PEM client certificate (`-----BEGIN CERTIFICATE-----`) and PEM private key (`-----BEGIN PRIVATE KEY-----`) into the `tls_client_cert` secret."
-                                .to_owned(),
-                        ))
-                })?;
-            drop(secret_bytes);
-            Ok(Some(auth))
-        }
-        (None, Some(tls_secret_id)) => Err(fatal_step("TLS & Credentials", started, format!(
-                "mTLS secret `{tls_secret_id}` does not have a KEK-wrapped envelope available for worker unwrapping"
-            ), Some(
-                "Re-store or rotate this `tls_client_cert` secret using envelope encryption so the worker can unwrap it (ADR 0008)."
-                    .to_owned(),
-            ))),
-        (None, None) => Ok(None),
-    }
+    unwrap_and_parse_probe_secret(
+        lease.wrapped_tls_secret.as_ref(),
+        configured_tls_secret_id,
+        runtime,
+        started,
+        &TLS_CLIENT_SECRET_DESC,
+        |b| TlsClientAuthMaterial::from_secret_bytes(b).map_err(|e| (
+            format!("Unwrapped mTLS client certificate payload is invalid: {e}"),
+            "Paste both the PEM client certificate (`-----BEGIN CERTIFICATE-----`) and PEM private key (`-----BEGIN PRIVATE KEY-----`) into the `tls_client_cert` secret.",
+        )),
+    )
+    .await
 }
 
 struct ClickHouseProbeSession {
