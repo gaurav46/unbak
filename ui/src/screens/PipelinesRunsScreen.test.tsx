@@ -73,10 +73,10 @@ describe('PipelinesRunsScreen', () => {
     ).toBeInTheDocument();
     expect(within(form).getByRole('button', { name: /^create pipeline$/i })).toBeDisabled();
 
-    // Switch back to Lower-Env Clinical De-ID -> v2 preselected and target mode inherited as raw.
+    // Switch back to Lower-Env Clinical De-ID -> v2 preselected and target mode inherited as Raw target.
     await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
     await waitFor(() => expect(versionSelect).toHaveValue('2'));
-    expect(within(form).getByTestId('readonly-target-mode')).toHaveTextContent('raw');
+    expect(within(form).getByTestId('readonly-target-mode')).toHaveTextContent('Raw target');
     await user.click(within(form).getByRole('tab', { name: /^cron$/i }));
     await user.type(within(form).getByLabelText(/cron expression/i), '0 3 * * *');
     await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
@@ -4923,7 +4923,7 @@ describe('PipelinesRunsScreen', () => {
     });
     expect(within(form).queryByLabelText(/target mode/i)).not.toBeInTheDocument();
     const targetModeBox = within(form).getByTestId('readonly-target-mode');
-    expect(targetModeBox).toHaveTextContent('raw');
+    expect(targetModeBox).toHaveTextContent('Raw target');
     expect(targetModeBox).toHaveTextContent(/inherited from policy/i);
 
     const driftSelect = within(form).getByLabelText(/schema-drift gate/i);
@@ -4977,12 +4977,12 @@ describe('PipelinesRunsScreen', () => {
 
     // Selecting POLICY_CLINICAL (raw) updates the read-only target mode badge.
     await user.selectOptions(within(createForm).getByLabelText(/^policy$/i), POLICY_CLINICAL);
-    expect(within(createForm).getByTestId('readonly-target-mode')).toHaveTextContent('raw');
+    expect(within(createForm).getByTestId('readonly-target-mode')).toHaveTextContent('Raw target');
 
     // Switching to Claims Sandbox Subset (lake, lower-env) updates the read-only target mode badge automatically.
     const claimsOption = within(createForm).getByRole('option', { name: 'Claims Sandbox Subset' });
     await user.selectOptions(within(createForm).getByLabelText(/^policy$/i), claimsOption);
-    expect(within(createForm).getByTestId('readonly-target-mode')).toHaveTextContent('lake');
+    expect(within(createForm).getByTestId('readonly-target-mode')).toHaveTextContent('Lakehouse');
 
     const createDriftSelect = within(createForm).getByLabelText(/schema-drift gate/i);
     expect(createDriftSelect).toHaveTextContent('Environment default (Block breaking)');
@@ -5003,10 +5003,10 @@ describe('PipelinesRunsScreen', () => {
     await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).queryByLabelText(/target mode/i)).not.toBeInTheDocument();
-    expect(within(dialog).getByTestId('readonly-target-mode')).toHaveTextContent('lake');
+    expect(within(dialog).getByTestId('readonly-target-mode')).toHaveTextContent('Lakehouse');
 
     await user.selectOptions(within(dialog).getByLabelText(/^policy$/i), POLICY_CLINICAL);
-    expect(within(dialog).getByTestId('readonly-target-mode')).toHaveTextContent('raw');
+    expect(within(dialog).getByTestId('readonly-target-mode')).toHaveTextContent('Raw target');
     await waitFor(() => expect(within(dialog).getByLabelText(/policy version/i)).toHaveValue('2'));
 
     await user.click(within(dialog).getByRole('button', { name: /^clone pipeline$/i }));
@@ -6074,6 +6074,40 @@ describe('PipelinesRunsScreen', () => {
     expect(
       within(runArticle).getByText('ClickHouse HTTP 403 (exception code 497)'),
     ).toBeInTheDocument();
+    expect(within(runArticle).getAllByText('ClickHouse')).toHaveLength(2);
+    expect(within(runArticle).queryByText('clickhouse')).not.toBeInTheDocument();
+  });
+
+  it('renders plain-language labels for status filter options, pipeline target modes, and dry-run read mode while keeping raw option values', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    const statusSelect = screen.getByLabelText(/filter by status/i);
+    const options = Array.from(statusSelect.querySelectorAll('option')).map((opt) => ({
+      value: opt.value,
+      label: opt.textContent,
+    }));
+    expect(options).toEqual([
+      { value: '', label: 'All statuses' },
+      { value: 'planned', label: 'Planned' },
+      { value: 'running', label: 'Running' },
+      { value: 'committing', label: 'Committing' },
+      { value: 'post_job', label: 'Post-Job SQL' },
+      { value: 'committed', label: 'Committed' },
+      { value: 'failed', label: 'Failed' },
+      { value: 'aborted', label: 'Aborted' },
+    ]);
+
+    expect(screen.getByText(/\(Raw target\)/)).toBeInTheDocument();
+    expect(screen.getByText(/\(Lakehouse\)/)).toBeInTheDocument();
+
+    const [firstDryRunButton] = screen.getAllByRole('button', { name: /dry run/i });
+    if (!firstDryRunButton) throw new Error('Expected at least one Dry Run button');
+    await user.click(firstDryRunButton);
+    const dryRunSection = await screen.findByRole('region', { name: /dry-run execution plan/i });
+    expect(dryRunSection).toHaveTextContent(/Read mode:\s*(Selective|Streaming|Columnstore)/);
   });
 
   it('edits and validates per-pipeline Retry Policy in InlineScheduleEditor with live backoff preview', async () => {

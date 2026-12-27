@@ -3,8 +3,13 @@ import type {
   ColumnAction,
   LookupTableMode,
   OutOfSubsetTableMode,
+  PlannedReadMode,
+  PolicyEnvironment,
+  PolicyVersionState,
+  RunStatus,
   SchemaChangeKind,
   TableMode,
+  TargetMode,
 } from '../api/types';
 
 const CLASSIFICATION_LABELS: Record<ClassificationLabel, string> = {
@@ -63,6 +68,47 @@ const SCHEMA_CHANGE_KIND_LABELS: Record<SchemaChangeKind, string> = {
   primary_key_changed: 'PK Changed',
 };
 
+const RUN_STATUS_LABELS: Record<RunStatus, string> = {
+  planned: 'Planned',
+  running: 'Running',
+  committing: 'Committing',
+  post_job: 'Post-Job SQL',
+  committed: 'Committed',
+  failed: 'Failed',
+  aborted: 'Aborted',
+};
+
+const POLICY_VERSION_STATE_LABELS: Record<PolicyVersionState, string> = {
+  draft: 'Draft',
+  in_review: 'In Review',
+  approved: 'Approved',
+  rejected: 'Rejected',
+  retired: 'Retired',
+};
+
+const POLICY_ENVIRONMENT_LABELS: Record<PolicyEnvironment, string> = {
+  'lower-env': 'Lower environment',
+  'prod-analytics': 'Production analytics',
+};
+
+const TARGET_MODE_LABELS: Record<TargetMode, string> = {
+  raw: 'Raw target',
+  lake: 'Lakehouse',
+};
+
+const READ_MODE_LABELS: Record<PlannedReadMode, string> = {
+  streaming: 'Streaming',
+  selective: 'Selective',
+  columnstore: 'Columnstore',
+};
+
+type KnownDestinationKind = 'clickhouse' | 'iceberg';
+
+const DESTINATION_KIND_LABELS: Record<KnownDestinationKind, string> = {
+  clickhouse: 'ClickHouse',
+  iceberg: 'Apache Iceberg',
+};
+
 function isKnownClassification(label: string): label is ClassificationLabel {
   return Object.hasOwn(CLASSIFICATION_LABELS, label);
 }
@@ -81,6 +127,30 @@ function isKnownLookupTableMode(mode: string): mode is LookupTableMode {
 
 function isKnownOutOfSubsetTableMode(mode: string): mode is OutOfSubsetTableMode {
   return Object.hasOwn(OUT_OF_SUBSET_TABLE_MODE_LABELS, mode);
+}
+
+function isKnownRunStatus(status: string): status is RunStatus {
+  return Object.hasOwn(RUN_STATUS_LABELS, status);
+}
+
+function isKnownPolicyVersionState(state: string): state is PolicyVersionState {
+  return Object.hasOwn(POLICY_VERSION_STATE_LABELS, state);
+}
+
+function isKnownPolicyEnvironment(environment: string): environment is PolicyEnvironment {
+  return Object.hasOwn(POLICY_ENVIRONMENT_LABELS, environment);
+}
+
+function isKnownTargetMode(mode: string): mode is TargetMode {
+  return Object.hasOwn(TARGET_MODE_LABELS, mode);
+}
+
+function isKnownReadMode(mode: string): mode is PlannedReadMode {
+  return Object.hasOwn(READ_MODE_LABELS, mode);
+}
+
+function isKnownDestinationKind(kind: string): kind is KnownDestinationKind {
+  return Object.hasOwn(DESTINATION_KIND_LABELS, kind);
 }
 
 /**
@@ -122,6 +192,49 @@ export function formatOutOfSubsetTableMode(mode: string | null | undefined): str
 /** Maps canonical `SchemaChangeKind` wire values to readable display labels. */
 export function formatChangeKindLabel(kind: SchemaChangeKind): string {
   return SCHEMA_CHANGE_KIND_LABELS[kind];
+}
+
+/** Maps canonical `RunStatus` wire values to readable display labels. */
+export function formatRunStatus(status: string | null | undefined): string {
+  const trimmed = status?.trim();
+  if (!trimmed) return '—';
+  return isKnownRunStatus(trimmed) ? RUN_STATUS_LABELS[trimmed] : trimmed;
+}
+
+/** Maps canonical `PolicyVersionState` wire values to readable display labels. */
+export function formatPolicyVersionState(state: string | null | undefined): string {
+  const trimmed = state?.trim();
+  if (!trimmed) return '—';
+  return isKnownPolicyVersionState(trimmed) ? POLICY_VERSION_STATE_LABELS[trimmed] : trimmed;
+}
+
+/** Maps canonical `PolicyEnvironment` wire values to readable display labels. */
+export function formatPolicyEnvironment(environment: string | null | undefined): string {
+  const trimmed = environment?.trim();
+  if (!trimmed) return '—';
+  return isKnownPolicyEnvironment(trimmed) ? POLICY_ENVIRONMENT_LABELS[trimmed] : trimmed;
+}
+
+/** Maps canonical `TargetMode` wire values to readable display labels. */
+export function formatTargetMode(mode: string | null | undefined): string {
+  const trimmed = mode?.trim();
+  if (!trimmed) return '—';
+  return isKnownTargetMode(trimmed) ? TARGET_MODE_LABELS[trimmed] : trimmed;
+}
+
+/** Maps canonical `PlannedReadMode` wire values to readable display labels. */
+export function formatReadMode(mode: string | null | undefined): string {
+  const trimmed = mode?.trim();
+  if (!trimmed) return '—';
+  return isKnownReadMode(trimmed) ? READ_MODE_LABELS[trimmed] : trimmed;
+}
+
+/** Maps destination kind wire values (e.g. `clickhouse`, `iceberg`) to readable display labels. */
+export function formatDestinationKind(kind: string | null | undefined): string {
+  const trimmed = kind?.trim();
+  if (!trimmed) return '—';
+  const normalized = trimmed.toLowerCase();
+  return isKnownDestinationKind(normalized) ? DESTINATION_KIND_LABELS[normalized] : trimmed;
 }
 
 export interface ActorIdentity {
