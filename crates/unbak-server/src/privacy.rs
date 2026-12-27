@@ -370,8 +370,9 @@ fn resolve_column_recommendation(
 /// 1. Its effective sensitivity label (approved -> highest-confidence non-rejected suggestion ->
 ///    policy rule classification) is sensitive (`secret`, `phi.direct`, `free_text_possible_phi`,
 ///    `pii`, `phi.quasi`, or `confidential`), AND
-/// 2. Its table is included in `input.definition.tables` in [`TableMode::DeIdentify`] mode (since
-///    [`TableMode::Truncate`] and [`TableMode::PreserveDestination`] emit zero source rows), AND
+/// 2. Its table is included in `input.definition.tables` in a row-emitting mode
+///    ([`TableMode::DeIdentify`] or [`TableMode::Incremental`], since [`TableMode::Truncate`] and
+///    [`TableMode::PreserveDestination`] emit zero source rows), AND
 /// 3. Its column rule is either missing or set to [`ColumnAction::Keep`].
 #[must_use]
 pub fn compute_policy_privacy_summary(
@@ -457,8 +458,7 @@ pub fn compute_policy_privacy_summary(
         let active_table =
             table_rules.get(&(table.schema_name.as_str(), table.table_name.as_str()));
         let included = active_table.is_some();
-        let emits_source_rows =
-            active_table.is_some_and(|(mode, _)| matches!(mode, TableMode::DeIdentify));
+        let emits_source_rows = active_table.is_some_and(|(mode, _)| mode.emits_source_rows());
 
         let mut tbl_total: u32 = 0;
         let mut tbl_at_risk: u32 = 0;
@@ -796,7 +796,7 @@ fn resolve_policy_fk_inheritance<'a>(
     let mut active_tables: BTreeMap<(&'a str, &'a str), BTreeMap<&'a str, &'a PolicyColumnRule>> =
         BTreeMap::new();
     for table in &definition.tables {
-        if table.mode != TableMode::DeIdentify {
+        if !table.mode.emits_source_rows() {
             continue;
         }
         let cols = table

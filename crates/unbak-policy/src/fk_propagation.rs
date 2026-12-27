@@ -2,15 +2,16 @@
 //!
 //! Deterministic, key-preserving rules ([`ColumnRule::Tokenize`] and self-keyed consistent
 //! [`ColumnRule::CharacterScramble`]) configured on a referenced parent column are propagated
-//! transitively to referencing child foreign-key columns across all active
-//! [`TableMode::DeIdentify`] tables, regardless of whether percentage subsetting is configured.
+//! transitively to referencing child foreign-key columns across all active row-emitting tables
+//! ([`crate::model::TableMode::DeIdentify`] and [`crate::model::TableMode::Incremental`]),
+//! regardless of whether percentage subsetting is configured.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use unbak_core::{TableId, TableMeta};
 
 use crate::error::{PolicyError, Result};
-use crate::model::{ColumnRule, TableMode, TablePolicy, VirtualForeignKey};
+use crate::model::{ColumnRule, TablePolicy, VirtualForeignKey};
 
 /// Resolved foreign-key inheritance provenance recorded for a child column during compilation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -68,7 +69,8 @@ struct EffectiveRuleOrigin {
     rule: ColumnRule,
 }
 
-/// Collect active physical and virtual foreign-key edges between active (`DeIdentify`) tables.
+/// Collect active physical and virtual foreign-key edges between active row-emitting
+/// (`DeIdentify` and `Incremental`) tables.
 fn collect_propagation_edges(
     active_tables: &BTreeSet<TableId>,
     catalog_map: &BTreeMap<TableId, &TableMeta>,
@@ -124,7 +126,8 @@ fn collect_propagation_edges(
     edges
 }
 
-/// Propagate deterministic primary-key generators across all active `DeIdentify` tables.
+/// Propagate deterministic primary-key generators across all active row-emitting tables
+/// ([`crate::model::TableMode::DeIdentify`] and [`crate::model::TableMode::Incremental`]).
 ///
 /// # Errors
 /// Returns [`PolicyError::DiamondForeignKeyConflict`] if multiple FK paths supply conflicting
@@ -138,7 +141,7 @@ pub(crate) fn propagate_fk_rules(
 ) -> Result<FkPropagationResult> {
     let active_tables: BTreeSet<TableId> = policy_tables
         .iter()
-        .filter(|(_, tp)| tp.mode == TableMode::DeIdentify)
+        .filter(|(_, tp)| tp.mode.emits_source_rows())
         .map(|(id, _)| id.clone())
         .collect();
 
