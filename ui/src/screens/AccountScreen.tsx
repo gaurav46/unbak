@@ -67,6 +67,7 @@ import { formatRoleLabel, useCurrentUser, useSession } from '../context/SessionC
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { useDismissiblePopover } from '../lib/useDismissiblePopover';
+import { usePendingIds } from '../lib/usePendingIds';
 import type { RegisterDirtyGuard } from '../lib/dirtyGuard';
 import {
   escapePosixSingleQuoted,
@@ -773,10 +774,10 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
   const [actionError, setActionError] = useState<string | null>(null);
   const [revokedConfirmation, setRevokedConfirmation] = useState<string | null>(null);
   const [revokedRevealNotice, setRevokedRevealNotice] = useState<string | null>(null);
-  const [revokingId, setRevokingId] = useState<string | null>(null);
+  const { isPending: isRevokingToken, run: runRevokeToken } = usePendingIds();
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [sessionConfirmation, setSessionConfirmation] = useState<string | null>(null);
-  const [revokingSessionId, setRevokingSessionId] = useState<string | null>(null);
+  const { isPending: isRevokingSession, run: runRevokeSession } = usePendingIds();
   const [signingOutOthers, setSigningOutOthers] = useState(false);
   const sessionsHeadingRef = useRef<HTMLHeadingElement | null>(null);
   const scopesGroupRef = useRef<HTMLFieldSetElement | null>(null);
@@ -860,7 +861,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
     : undefined;
   if (
     revealedToken !== null &&
-    revokingId !== revealedToken.token.id &&
+    !isRevokingToken(revealedToken.token.id) &&
     matchedRevealedToken !== undefined &&
     matchedRevealedToken.status !== 'active'
   ) {
@@ -1196,25 +1197,22 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
   }
 
   async function handleRevoke(tok: ApiTokenSummary) {
-    setActionError(null);
-    setRevokingId(tok.id);
-    try {
-      await revokeToken.mutateAsync(tok.id);
-      if (!mountedRef.current) return;
-      if (revealedToken?.token.id === tok.id) {
-        clearRevealedToken();
+    await runRevokeToken(tok.id, async () => {
+      setActionError(null);
+      try {
+        await revokeToken.mutateAsync(tok.id);
+        if (!mountedRef.current) return;
+        if (revealedToken?.token.id === tok.id) {
+          clearRevealedToken();
+        }
+        const msg = `Revoked API token "${tok.name}".`;
+        setRevokedConfirmation(msg);
+        announce(msg);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setActionError(errorMessage(err));
       }
-      const msg = `Revoked API token "${tok.name}".`;
-      setRevokedConfirmation(msg);
-      announce(msg);
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setActionError(errorMessage(err));
-    } finally {
-      if (mountedRef.current) {
-        setRevokingId(null);
-      }
-    }
+    });
   }
 
   const sessions = sessionsQuery.data ?? [];
@@ -1234,27 +1232,24 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
     });
 
   async function handleRevokeSession(session: ActiveSessionSummary, removableIndex: number) {
-    setSessionError(null);
-    setRevokingSessionId(session.id);
-    try {
-      await revokeSession.mutateAsync(session.id);
-      if (!mountedRef.current) return;
-      armSessionRemovalFocus(removableIndex);
-      const msg = `Revoked session on ${session.device}.`;
-      setSessionConfirmation(msg);
-      announce(msg);
-    } catch (err) {
-      if (!mountedRef.current) return;
-      setSessionError(errorMessage(err));
-      const active = document.activeElement;
-      if (active === null || active === document.body) {
-        restoreFocusOrFallback(sessionsHeadingRef);
+    await runRevokeSession(session.id, async () => {
+      setSessionError(null);
+      try {
+        await revokeSession.mutateAsync(session.id);
+        if (!mountedRef.current) return;
+        armSessionRemovalFocus(removableIndex);
+        const msg = `Revoked session on ${session.device}.`;
+        setSessionConfirmation(msg);
+        announce(msg);
+      } catch (err) {
+        if (!mountedRef.current) return;
+        setSessionError(errorMessage(err));
+        const active = document.activeElement;
+        if (active === null || active === document.body) {
+          restoreFocusOrFallback(sessionsHeadingRef);
+        }
       }
-    } finally {
-      if (mountedRef.current) {
-        setRevokingSessionId(null);
-      }
-    }
+    });
   }
 
   async function handleLogoutOtherSessions() {
@@ -1472,7 +1467,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                     const signedIn = formatSessionSignedIn(session.created_at);
                     const lastSeen = formatSessionLastSeen(session.last_seen_at);
                     const expires = formatSessionExpiry(session.expires_at);
-                    const isRevoking = revokingSessionId === session.id;
+                    const isRevoking = isRevokingSession(session.id);
                     return (
                       <tr
                         key={session.id}
@@ -2131,7 +2126,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                                 triggerLabel="Revoke"
                                 confirmLabel="Confirm revoke"
                                 confirmGroupLabel={`Confirm revoking API token ${tok.name}`}
-                                pending={revokingId === tok.id}
+                                pending={isRevokingToken(tok.id)}
                                 onConfirm={() => handleRevoke(tok)}
                                 fallbackFocusRef={tokensHeadingRef}
                               />
