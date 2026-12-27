@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
-import { render, screen, waitFor } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { PolicyColumnRule, PolicyPreviewResponse, PolicyTableRule } from '../api/types';
@@ -89,11 +89,13 @@ function makePreviewResponse(): PolicyPreviewResponse {
 }
 
 function renderDrawer(overrides?: {
+  tableRule?: PolicyTableRule;
   columnRule?: PolicyColumnRule;
+  editable?: boolean;
   onApply?: (patch: Partial<PolicyColumnRule>) => void;
   onClose?: () => void;
 }) {
-  const tableRule = makeTableRule();
+  const tableRule = overrides?.tableRule ?? makeTableRule();
   const columnRule = overrides?.columnRule ?? tableRule.columns.find((c) => c.column === 'email')!;
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
@@ -101,7 +103,7 @@ function renderDrawer(overrides?: {
   const onApply = overrides?.onApply ?? vi.fn();
   const onClose = overrides?.onClose ?? vi.fn();
 
-  render(
+  const view = render(
     <QueryClientProvider client={queryClient}>
       <TemplateEditorDrawer
         policyId="pol-1"
@@ -109,7 +111,7 @@ function renderDrawer(overrides?: {
         environment="lower-env"
         tableRule={tableRule}
         columnRule={columnRule}
-        editable={true}
+        editable={overrides?.editable ?? true}
         canPreview={true}
         onApply={onApply}
         onClose={onClose}
@@ -117,7 +119,7 @@ function renderDrawer(overrides?: {
     </QueryClientProvider>,
   );
 
-  return { onApply, onClose };
+  return { ...view, onApply, onClose };
 }
 
 describe('TemplateEditorDrawer', () => {
@@ -412,6 +414,340 @@ describe('TemplateEditorDrawer', () => {
     expect(alert.id).toBeTruthy();
     expect(editor).toHaveAttribute('aria-invalid', 'true');
     expect(editor.getAttribute('aria-describedby')).toContain(alert.id);
+  });
+
+  it('closes directly without confirmation when clean or read-only', async () => {
+    const user = userEvent.setup();
+    const onCloseClean = vi.fn();
+    const { unmount } = renderDrawer({ onClose: onCloseClean });
+
+    await user.click(screen.getByRole('button', { name: /Close template editor/i }));
+    await user.click(screen.getByRole('button', { name: /^Cancel$/i }));
+    await user.keyboard('{Escape}');
+    const drawerDialog = screen.getByRole('dialog', { name: /Template Editor/i });
+    fireEvent.mouseDown(drawerDialog.parentElement!);
+
+    expect(onCloseClean).toHaveBeenCalledTimes(4);
+    expect(
+      screen.queryByRole('dialog', { name: /Unsaved template changes/i }),
+    ).not.toBeInTheDocument();
+    unmount();
+
+    const onCloseReadOnly = vi.fn();
+    renderDrawer({ editable: false, onClose: onCloseReadOnly });
+    await user.click(screen.getByRole('button', { name: /^Cancel$/i }));
+    expect(onCloseReadOnly).toHaveBeenCalledTimes(1);
+    expect(
+      screen.queryByRole('dialog', { name: /Unsaved template changes/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('guards Escape, backdrop click, header close, and Cancel with UnsavedChangesDialog when dirty', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    renderDrawer({ onClose });
+
+    const editor = screen.getByRole('combobox', { name: /Template expression/i });
+    await user.type(editor, '!');
+
+    // 1. Escape while focused in editor opens UnsavedChangesDialog; Escape in dialog restores editor focus
+    await user.keyboard('{Escape}');
+    const confirmDialog = screen.getByRole('dialog', { name: /Unsaved template changes/i });
+    expect(confirmDialog).toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /Unsaved template changes/i }),
+    ).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(editor).toHaveFocus();
+    expect(editor).toHaveValue(
+      '{{ first_name | downcase }}.{{ last_name | downcase }}@example.test!',
+    );
+
+    // 2. Backdrop click opens UnsavedChangesDialog; Stay keeps drawer open and edits intact
+    const drawerDialog = screen.getByRole('dialog', { name: /Template Editor/i });
+    fireEvent.mouseDown(drawerDialog.parentElement!);
+    const backdropConfirm = screen.getByRole('dialog', { name: /Unsaved template changes/i });
+    await user.click(within(backdropConfirm).getByRole('button', { name: /^Stay$/i }));
+    expect(
+      screen.queryByRole('dialog', { name: /Unsaved template changes/i }),
+    ).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+
+    // 3. Header close button opens UnsavedChangesDialog
+    await user.click(screen.getByRole('button', { name: /Close template editor/i }));
+    expect(screen.getByRole('dialog', { name: /Unsaved template changes/i })).toBeInTheDocument();
+    await user.click(screen.getByRole('button', { name: /^Stay$/i }));
+
+    // 4. Footer Cancel button opens UnsavedChangesDialog; Discard changes closes without applying
+    await user.click(screen.getByRole('button', { name: /^Cancel$/i }));
+    const cancelConfirm = screen.getByRole('dialog', { name: /Unsaved template changes/i });
+    await user.click(within(cancelConfirm).getByRole('button', { name: /Discard changes/i }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('supports Apply and close when valid and disables it with a reason when invalid', async () => {
+    const user = userEvent.setup();
+    const onApply = vi.fn();
+    const onClose = vi.fn();
+    renderDrawer({ onApply, onClose });
+
+    const editor = screen.getByRole('combobox', { name: /Template expression/i });
+
+    // Invalid dirty expression disables Apply and close with validation reason
+    await user.clear(editor);
+    await user.type(editor, '{{{{ ssn }}@example.test');
+    await user.click(screen.getByRole('button', { name: /^Cancel$/i }));
+
+    const invalidDialog = screen.getByRole('dialog', { name: /Unsaved template changes/i });
+    const disabledApplyBtn = within(invalidDialog).getByRole('button', {
+      name: /Apply and close/i,
+    });
+    expect(disabledApplyBtn).toBeDisabled();
+    expect(disabledApplyBtn).toHaveAccessibleDescription(/Lower-env guardrail/i);
+    expect(
+      within(invalidDialog).getAllByText(/Lower-env guardrail/i).length,
+    ).toBeGreaterThanOrEqual(1);
+
+    // Stay, fix the template to a valid expression, then choose Apply and close
+    await user.click(within(invalidDialog).getByRole('button', { name: /^Stay$/i }));
+    await user.clear(editor);
+    await user.type(editor, '{{{{ first_name | downcase }}@clinic.test');
+    await user.click(screen.getByRole('button', { name: /^Cancel$/i }));
+
+    const validDialog = screen.getByRole('dialog', { name: /Unsaved template changes/i });
+    const applyAndCloseBtn = within(validDialog).getByRole('button', {
+      name: /Apply and close/i,
+    });
+    expect(applyAndCloseBtn).toBeEnabled();
+    await user.click(applyAndCloseBtn);
+
+    expect(onApply).toHaveBeenCalledWith({
+      action: 'template',
+      key_name: null,
+      preset_id: null,
+      transform_params: {
+        template: '{{ first_name | downcase }}@clinic.test',
+        preserve_nulls: true,
+        on_null_reference: 'empty',
+      },
+    });
+    expect(onClose).toHaveBeenCalledTimes(1);
+  });
+
+  it('closes open popovers on Escape before triggering UnsavedChangesDialog when dirty', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    renderDrawer({ onClose });
+
+    const editor = screen.getByRole('combobox', { name: /Template expression/i });
+    await user.type(editor, '!');
+
+    await user.click(screen.getByRole('button', { name: /Filters \(19\)/i }));
+    expect(screen.getByRole('region', { name: /Liquid filter picker/i })).toBeInTheDocument();
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('region', { name: /Liquid filter picker/i })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole('dialog', { name: /Unsaved template changes/i }),
+    ).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+  });
+
+  it('aborts superseded preview requests, ignores out-of-order responses, and aborts on invalidation or unmount', async () => {
+    const calls: Array<{
+      signal: AbortSignal | undefined;
+      resolve: (res: PolicyPreviewResponse) => void;
+      reject: (err: unknown) => void;
+    }> = [];
+
+    vi.spyOn(hooks, 'previewPolicyColumns').mockImplementation(
+      (_policyId, _body, signal) =>
+        new Promise<PolicyPreviewResponse>((resolve, reject) => {
+          calls.push({ signal, resolve, reject });
+        }),
+    );
+
+    const user = userEvent.setup();
+    const { unmount } = renderDrawer();
+
+    // Trigger first preview immediately via Refresh
+    await user.click(screen.getByRole('button', { name: /Refresh/i }));
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.signal).toBeInstanceOf(AbortSignal);
+    expect(calls[0]!.signal!.aborted).toBe(false);
+
+    // Edit expression while request 1 is in flight -> request 1 is aborted immediately
+    const editor = screen.getByRole('combobox', { name: /Template expression/i });
+    await user.type(editor, '.v2');
+    expect(calls[0]!.signal!.aborted).toBe(true);
+
+    // Click Refresh for the newer expression
+    await user.click(screen.getByRole('button', { name: /Refresh/i }));
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.signal!.aborted).toBe(false);
+
+    // Resolve request 2 (newer) first
+    const newerResp = makePreviewResponse();
+    newerResp.rows[0]!.cells.email!.output = 'newer@example.test';
+    calls[1]!.resolve(newerResp);
+
+    await waitFor(() => {
+      expect(screen.getByText('newer@example.test')).toBeInTheDocument();
+    });
+
+    // Late resolution of superseded request 1 must NOT overwrite request 2
+    const staleResp = makePreviewResponse();
+    staleResp.rows[0]!.cells.email!.output = 'stale-overwrite@example.test';
+    calls[0]!.resolve(staleResp);
+
+    await waitFor(() => {
+      expect(screen.getByText('newer@example.test')).toBeInTheDocument();
+    });
+    expect(screen.queryByText('stale-overwrite@example.test')).not.toBeInTheDocument();
+
+    // Start request 3 via edit + Refresh, then make expression invalid -> aborts request 3
+    await user.type(editor, '3');
+    await user.click(screen.getByRole('button', { name: /Refresh/i }));
+    expect(calls).toHaveLength(3);
+    expect(calls[2]!.signal!.aborted).toBe(false);
+
+    await user.clear(editor);
+    await user.type(editor, '{{{{ ssn }}');
+    expect(calls[2]!.signal!.aborted).toBe(true);
+
+    // Fix expression, trigger request 4, then unmount -> aborts request 4
+    await user.clear(editor);
+    await user.type(editor, '{{{{ first_name }}');
+    await user.click(screen.getByRole('button', { name: /Refresh/i }));
+    expect(calls).toHaveLength(4);
+    expect(calls[3]!.signal!.aborted).toBe(false);
+
+    unmount();
+    expect(calls[3]!.signal!.aborted).toBe(true);
+  });
+
+  it('ignores aborted errors and shows an error banner while clearing stale rows on active preview failure', async () => {
+    const calls: Array<{
+      signal: AbortSignal | undefined;
+      resolve: (res: PolicyPreviewResponse) => void;
+      reject: (err: unknown) => void;
+    }> = [];
+
+    vi.spyOn(hooks, 'previewPolicyColumns').mockImplementation(
+      (_policyId, _body, signal) =>
+        new Promise<PolicyPreviewResponse>((resolve, reject) => {
+          calls.push({ signal, resolve, reject });
+        }),
+    );
+
+    const user = userEvent.setup();
+    renderDrawer();
+
+    await user.click(screen.getByRole('button', { name: /Refresh/i }));
+    calls[0]!.resolve(makePreviewResponse());
+    await waitFor(() => {
+      expect(screen.getByText('maya.patel@example.test')).toBeInTheDocument();
+    });
+
+    // Trigger request 2, then supersede it with request 3 and reject request 2 as aborted
+    const editor = screen.getByRole('combobox', { name: /Template expression/i });
+    await user.type(editor, '1');
+    await user.click(screen.getByRole('button', { name: /Refresh/i }));
+    expect(calls).toHaveLength(2);
+
+    await user.type(editor, '2');
+    expect(calls[1]!.signal!.aborted).toBe(true);
+    calls[1]!.reject(new DOMException('The operation was aborted.', 'AbortError'));
+
+    // Aborted error must not display an alert banner
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+    // Active request 3 fails -> error banner displays and stale rows are cleared
+    await user.click(screen.getByRole('button', { name: /Refresh/i }));
+    expect(calls).toHaveLength(3);
+    calls[2]!.reject(new Error('Preview service temporarily unavailable'));
+
+    await waitFor(() => {
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        /Preview unavailable: Preview service temporarily unavailable/i,
+      );
+    });
+    expect(screen.queryByText('maya.patel@example.test')).not.toBeInTheDocument();
+  });
+
+  it('dims stale rows with a pending placeholder for newly referenced columns instead of NULL until the matching response arrives', async () => {
+    const tableRule = makeTableRule();
+    tableRule.columns.splice(2, 0, {
+      column: 'city',
+      action: 'fake',
+      classification: 'public',
+    });
+
+    const calls: Array<{
+      resolve: (res: PolicyPreviewResponse) => void;
+    }> = [];
+
+    vi.spyOn(hooks, 'previewPolicyColumns').mockImplementation(
+      () =>
+        new Promise<PolicyPreviewResponse>((resolve) => {
+          calls.push({ resolve });
+        }),
+    );
+
+    const user = userEvent.setup();
+    renderDrawer({ tableRule });
+
+    // Load initial preview with first_name and last_name only
+    await user.click(screen.getByRole('button', { name: /Refresh/i }));
+    calls[0]!.resolve(makePreviewResponse());
+    await waitFor(() => {
+      expect(screen.getByText('maya.patel@example.test')).toBeInTheDocument();
+    });
+
+    // Reference a new sibling column `city` not yet present in stale preview rows
+    const editor = screen.getByRole('combobox', { name: /Template expression/i });
+    await user.type(editor, ' ({{{{ city }})');
+
+    // Stale preview table is dimmed, marked aria-busy, shows inline updating indicator, and renders Pending… (not NULL)
+    const previewTable = screen.getByRole('table');
+    expect(previewTable).toHaveAttribute('aria-busy', 'true');
+    expect(previewTable.querySelector('tbody')).toHaveClass('opacity-60');
+    expect(screen.getByText(/Updating preview…/i)).toBeInTheDocument();
+    expect(screen.getAllByText('Pending…')).toHaveLength(2);
+    expect(screen.queryByText('NULL')).not.toBeInTheDocument();
+
+    // Trigger refresh and resolve with `city` present (one value, one explicit null)
+    await user.click(screen.getByRole('button', { name: /Refresh/i }));
+    expect(calls).toHaveLength(2);
+
+    const updatedResp = makePreviewResponse();
+    updatedResp.rows[0]!.cells.city = {
+      input: 'Boston',
+      output: 'Austin',
+      dropped: false,
+      overridden: false,
+    };
+    updatedResp.rows[1]!.cells.city = {
+      input: null,
+      output: null,
+      dropped: false,
+      overridden: false,
+    };
+    updatedResp.rows[0]!.cells.email!.output = 'maya.patel@example.test (Austin)';
+    updatedResp.rows[1]!.cells.email!.output = 'liam.chen@example.test ()';
+    calls[1]!.resolve(updatedResp);
+
+    await waitFor(() => {
+      expect(screen.getByText('Austin')).toBeInTheDocument();
+    });
+    expect(previewTable).not.toHaveAttribute('aria-busy');
+    expect(previewTable.querySelector('tbody')).not.toHaveClass('opacity-60');
+    expect(screen.queryByText(/Updating preview…/i)).not.toBeInTheDocument();
+    expect(screen.queryByText('Pending…')).not.toBeInTheDocument();
+    expect(screen.getAllByText('NULL')).toHaveLength(1);
   });
 
   it('focuses textarea on Insert column open, preserves caret, supports arrow-key selection, and keeps focus on trigger when toggling closed', async () => {
