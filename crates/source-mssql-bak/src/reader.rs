@@ -416,6 +416,7 @@ where
 ///
 /// # Errors
 /// Returns [`BakError::Overflow`] if any range `offset + len` overflows `u64`.
+#[cfg(any(test, feature = "test-support"))]
 pub fn coalesce_read_ranges(
     ranges: &[ReadRange],
     max_gap_bytes: u64,
