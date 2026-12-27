@@ -897,6 +897,9 @@ export function NotificationChannelsPanel({
 
   // Workspace SMTP Relay modal state
   const [smtpDialogOpen, setSmtpDialogOpen] = useState(false);
+  const smtpMutationPendingRef = useRef(false);
+  const isSmtpMutationPending =
+    updateSmtpSettings.isPending || clearSmtpSettings.isPending || testSmtpSettings.isPending;
   const [smtpHost, setSmtpHost] = useState('');
   const [smtpPort, setSmtpPort] = useState('587');
   const [smtpTlsMode, setSmtpTlsMode] = useState<SmtpTlsMode>('starttls');
@@ -1177,10 +1180,21 @@ export function NotificationChannelsPanel({
     };
   };
 
+  const handleCloseSmtpDialog = useCallback(() => {
+    if (isSmtpMutationPending || smtpMutationPendingRef.current) {
+      return;
+    }
+    setSmtpDialogOpen(false);
+  }, [isSmtpMutationPending]);
+
   const handleTestDraftSmtp = async () => {
+    if (isSmtpMutationPending || smtpMutationPendingRef.current) {
+      return;
+    }
     setSmtpDialogFeedback(null);
     const validated = validateSmtpDraft({ includeTestRecipient: true });
     if (!validated) return;
+    smtpMutationPendingRef.current = true;
     try {
       const res = await testSmtpSettings.mutateAsync({
         ...validated.payload,
@@ -1189,14 +1203,20 @@ export function NotificationChannelsPanel({
       setSmtpDialogFeedback(formatSmtpTestFeedback(res, validated.trimmedRecipient || undefined));
     } catch (err) {
       setSmtpDialogFeedback({ kind: 'err', text: errorMessage(err) });
+    } finally {
+      smtpMutationPendingRef.current = false;
     }
   };
 
   const handleSaveSmtpSettings = async (ev: SubmitEvent<HTMLFormElement>) => {
     ev.preventDefault();
+    if (isSmtpMutationPending || smtpMutationPendingRef.current) {
+      return;
+    }
     setSmtpDialogFeedback(null);
     const validated = validateSmtpDraft();
     if (!validated) return;
+    smtpMutationPendingRef.current = true;
     try {
       const saved = await updateSmtpSettings.mutateAsync(validated.payload);
       armInlineSmtpBannerFocusRestore();
@@ -1207,11 +1227,17 @@ export function NotificationChannelsPanel({
       });
     } catch (err) {
       setSmtpDialogFeedback({ kind: 'err', text: errorMessage(err) });
+    } finally {
+      smtpMutationPendingRef.current = false;
     }
   };
 
   const handleClearSmtpSettings = async () => {
+    if (isSmtpMutationPending || smtpMutationPendingRef.current) {
+      return;
+    }
     setSmtpDialogFeedback(null);
+    smtpMutationPendingRef.current = true;
     try {
       await clearSmtpSettings.mutateAsync();
       setSmtpDialogOpen(false);
@@ -1221,6 +1247,8 @@ export function NotificationChannelsPanel({
       });
     } catch (err) {
       setSmtpDialogFeedback({ kind: 'err', text: errorMessage(err) });
+    } finally {
+      smtpMutationPendingRef.current = false;
     }
   };
 
@@ -4145,10 +4173,11 @@ export function NotificationChannelsPanel({
       {/* Workspace SMTP Relay Configuration Dialog */}
       <ModalDialog
         open={smtpDialogOpen}
-        onClose={() => setSmtpDialogOpen(false)}
+        onClose={handleCloseSmtpDialog}
         labelledBy="smtp-settings-dialog-title"
         initialFocusRef={smtpHostInputRef}
         returnFocusRef={configureSmtpButtonRef}
+        preventClose={isSmtpMutationPending}
         className="w-full max-w-lg rounded-2xl bg-white shadow-xl border border-slate-200"
         formProps={{
           onSubmit: (ev) => void handleSaveSmtpSettings(ev),
@@ -4168,8 +4197,9 @@ export function NotificationChannelsPanel({
             <button
               type="button"
               aria-label="Close SMTP settings dialog"
-              onClick={() => setSmtpDialogOpen(false)}
-              className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900"
+              disabled={isSmtpMutationPending}
+              onClick={handleCloseSmtpDialog}
+              className="rounded-lg p-1 text-slate-500 hover:bg-slate-100 hover:text-slate-900 disabled:opacity-50"
             >
               <X className="h-4 w-4" aria-hidden="true" />
             </button>
@@ -4181,7 +4211,7 @@ export function NotificationChannelsPanel({
               {smtpSettings?.configured && (
                 <InlineConfirmAction
                   triggerLabel="Clear SMTP"
-                  triggerDisabled={clearSmtpSettings.isPending || updateSmtpSettings.isPending}
+                  triggerDisabled={isSmtpMutationPending}
                   confirmLabel="Confirm clear"
                   confirmPendingLabel="Clearing…"
                   cancelLabel="Cancel"
@@ -4210,7 +4240,9 @@ export function NotificationChannelsPanel({
               )}
             </div>
             <div className="flex flex-wrap items-center gap-2">
-              <OutlinedButton onClick={() => setSmtpDialogOpen(false)}>Cancel</OutlinedButton>
+              <OutlinedButton disabled={isSmtpMutationPending} onClick={handleCloseSmtpDialog}>
+                Cancel
+              </OutlinedButton>
               <OutlinedButton
                 onClick={() => void handleTestDraftSmtp()}
                 pending={testSmtpSettings.isPending}
