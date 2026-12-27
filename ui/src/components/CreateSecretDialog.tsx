@@ -7,6 +7,7 @@ import { hasPemCertificateBlock } from '../lib/pemValidation';
 import { acquirePqcChallengeContext } from '../lib/pqcChallenge';
 import { sealSecretForUpload } from '../lib/secretEnvelope';
 import {
+  ActionButton,
   FormErrorSummary,
   FormField,
   OutlinedButton,
@@ -365,13 +366,14 @@ export function CreateSecretDialog({
           >
             Cancel
           </OutlinedButton>
-          <button
+          <ActionButton
             type="submit"
-            disabled={isSubmitting}
-            className="rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+            tone="primary"
+            pending={isSubmitting}
+            pendingLabel="Encrypting…"
           >
-            {isSubmitting ? 'Encrypting…' : isServerGenerated ? 'Generate Key' : 'Save Secret'}
-          </button>
+            {isServerGenerated ? 'Generate Key' : 'Save Secret'}
+          </ActionButton>
         </div>
       }
     >

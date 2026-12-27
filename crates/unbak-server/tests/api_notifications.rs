@@ -1408,3 +1408,82 @@ async fn notification_channel_http_crud_immediately_updates_routing_snapshot_and
     assert!(!routing.is_subscribed(RealtimeEventKind::PipelineAutoDisabled));
     assert!(routing.current_snapshot().subscription_mask().is_empty());
 }
+
+#[tokio::test]
+async fn split_schema_drift_channels_route_by_severity_and_preserve_legacy_fanout() {
+    let (app, store, _, test_pass) = setup_app().await;
+    let op_tok = login(&app, "operator.notif", &test_pass).await;
+    let routing = store.subscribe_notification_routing();
+
+    let (st, breaking_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/notifications/channels",
+        Some(&op_tok),
+        Some(json!({
+            "name": "PagerDuty Breaking Drift",
+            "kind": "generic_webhook",
+            "url": "https://events.pagerduty.example.com/v2/breaking",
+            "events": ["schema_drift_breaking"],
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "breaking channel: {breaking_val}");
+    let breaking_id: Uuid =
+        serde_json::from_value(breaking_val["id"].clone()).expect("breaking id");
+
+    let (st, non_breaking_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/notifications/channels",
+        Some(&op_tok),
+        Some(json!({
+            "name": "Slack Additive Digest",
+            "kind": "slack_webhook",
+            "url": "https://hooks.slack.com/services/T000/B000/ADDITIVE",
+            "events": ["schema_drift_non_breaking"],
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::CREATED,
+        "non-breaking channel: {non_breaking_val}"
+    );
+    let non_breaking_id: Uuid =
+        serde_json::from_value(non_breaking_val["id"].clone()).expect("non_breaking id");
+
+    let (st, legacy_val) = send_json(
+        &app,
+        Method::POST,
+        "/api/notifications/channels",
+        Some(&op_tok),
+        Some(json!({
+            "name": "Legacy Drift Webhook",
+            "kind": "generic_webhook",
+            "url": "https://hooks.example.com/legacy-drift",
+            "events": ["schema_drift_detected"],
+            "enabled": true
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "legacy channel: {legacy_val}");
+    let legacy_id: Uuid = serde_json::from_value(legacy_val["id"].clone()).expect("legacy id");
+
+    let snap = routing.current_snapshot();
+    let breaking_targets: Vec<Uuid> = snap
+        .channels_for(RealtimeEventKind::SchemaDriftBreaking)
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(breaking_targets, vec![breaking_id, legacy_id]);
+
+    let non_breaking_targets: Vec<Uuid> = snap
+        .channels_for(RealtimeEventKind::SchemaDriftNonBreaking)
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(non_breaking_targets, vec![non_breaking_id, legacy_id]);
+}

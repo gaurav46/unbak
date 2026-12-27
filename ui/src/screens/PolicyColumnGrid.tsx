@@ -11,16 +11,16 @@ import {
 import { createPortal } from 'react-dom';
 import { useVirtualizer, type Rect } from '@tanstack/react-virtual';
 import {
-  AlertTriangle,
   KeyRound,
-  Link2,
-  Loader2,
+  LinkHorizontal,
+  LoaderCircle,
   Lock,
   MessageSquare,
   MessageSquareText,
   RotateCcw,
   Search,
   SlidersHorizontal,
+  TriangleExclamationPoint,
 } from 'lucide-react';
 import type {
   ClassificationLabel,
@@ -33,7 +33,7 @@ import type {
   TransformPresetRecord,
 } from '../api/types';
 import { ActionGuardrailField } from '../components/ActionGuardrailField';
-import { Checkbox, Select, TextArea, TextInput } from '../components/FormControls';
+import { ActionButton, Checkbox, Select, TextArea, TextInput } from '../components/FormControls';
 import { LoadingStatus } from '../components/LiveStatusRegion';
 import type { PickerQueryStatus } from '../components/PickerQueryState';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
@@ -468,13 +468,9 @@ function ColumnCommentPopover({
             >
               Clear
             </button>
-            <button
-              type="button"
-              onClick={handleSave}
-              className="rounded-md bg-indigo-600 px-3 py-1 text-xs font-medium text-white hover:bg-indigo-700 transition-colors"
-            >
+            <ActionButton tone="primary" size="sm" onClick={handleSave}>
               Save
-            </button>
+            </ActionButton>
           </div>
         </>
       ) : (
@@ -655,7 +651,7 @@ export function PolicyColumnGrid({
           testId="policy-column-grid-keys-loading"
           className="border-b border-slate-200 bg-slate-50 px-4 py-2 text-xs text-slate-700 flex items-center gap-2"
         >
-          <Loader2
+          <LoaderCircle
             className="h-3.5 w-3.5 animate-spin shrink-0 text-slate-600"
             aria-hidden="true"
           />
@@ -956,7 +952,7 @@ export function PolicyColumnGrid({
                             title={`Inherits ${fkInheritance.inherited_action} from ${fkInheritance.source_table_ref}.${fkInheritance.source_column} via ${fkInheritance.is_virtual ? 'virtual FK' : 'FK'} ${fkInheritance.constraint_name}`}
                             className="inline-flex max-w-full items-center gap-1 truncate rounded-full border border-emerald-200 bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium leading-none text-emerald-800"
                           >
-                            <Link2 className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                            <LinkHorizontal className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
                             <span className="truncate">
                               Inherited from {fkInheritance.source_table_ref}.
                               {fkInheritance.source_column}
@@ -989,7 +985,10 @@ export function PolicyColumnGrid({
                             }
                             className="inline-flex max-w-full items-center gap-1 truncate rounded-full border border-rose-200 bg-rose-50 px-1.5 py-0.5 text-[10px] font-medium leading-none text-rose-800"
                           >
-                            <AlertTriangle className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
+                            <TriangleExclamationPoint
+                              className="h-2.5 w-2.5 shrink-0"
+                              aria-hidden="true"
+                            />
                             <span className="truncate">FK conflict</span>
                           </span>
                         </div>
@@ -1094,7 +1093,7 @@ export function PolicyColumnGrid({
                               title={`Synced with ${fkInheritance.source_table_ref}.${fkInheritance.source_column}`}
                               className="inline-flex min-w-0 items-center gap-1 truncate rounded-md border border-emerald-200 bg-emerald-50/80 px-2 py-1 font-mono text-xs font-medium text-emerald-900"
                             >
-                              <Link2
+                              <LinkHorizontal
                                 className="h-3 w-3 shrink-0 text-emerald-700"
                                 aria-hidden="true"
                               />

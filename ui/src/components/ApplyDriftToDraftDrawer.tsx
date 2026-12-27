@@ -1,13 +1,13 @@
 import { memo, useCallback, useId, useMemo, useRef, useState } from 'react';
 import {
-  AlertTriangle,
+  CircleMinus,
+  CirclePlus,
   Info,
-  Loader2,
+  LoaderCircle,
   Lock,
-  MinusCircle,
-  PlusCircle,
   RefreshCw,
   ShieldCheck,
+  TriangleExclamationPoint,
   X,
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
@@ -192,9 +192,9 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 flex items-start gap-1.5">
           {isRemoval ? (
-            <MinusCircle className="mt-0.5 h-3.5 w-3.5 text-rose-600 shrink-0" aria-hidden="true" />
+            <CircleMinus className="mt-0.5 h-3.5 w-3.5 text-rose-600 shrink-0" aria-hidden="true" />
           ) : isAddition ? (
-            <PlusCircle
+            <CirclePlus
               className="mt-0.5 h-3.5 w-3.5 text-emerald-700 shrink-0"
               aria-hidden="true"
             />
@@ -396,8 +396,7 @@ function ApplyDriftToDraftDrawerContent({
     Boolean(previewQuery.data) &&
     baseVersionNum !== null &&
     !hasPreviewError &&
-    !previewQuery.isFetching &&
-    !applyMutation.isPending;
+    !previewQuery.isFetching;
 
   const armRetryFocusRestore = useDismissFocusRestore({
     isVisible: hasPreviewError,
@@ -418,7 +417,7 @@ function ApplyDriftToDraftDrawerContent({
   }, []);
 
   const handleStageDraft = () => {
-    if (!previewQuery.data || !canSubmit) return;
+    if (!previewQuery.data || !canSubmit || applyMutation.isPending) return;
     setSubmitError(null);
     const columnOverrides: ApplyDriftColumnOverride[] = [];
     const seenOverrideKeys = new Set<string>();
@@ -593,7 +592,7 @@ function ApplyDriftToDraftDrawerContent({
             testId="apply-drift-preview-loading"
             className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-3 text-xs font-medium text-slate-700"
           >
-            <Loader2
+            <LoaderCircle
               className="h-3.5 w-3.5 animate-spin text-indigo-600 shrink-0"
               aria-hidden="true"
             />
@@ -606,7 +605,10 @@ function ApplyDriftToDraftDrawerContent({
             className="rounded-lg border border-rose-300 bg-rose-50 px-3.5 py-3 text-xs text-rose-900 space-y-2.5"
           >
             <div className="flex items-start gap-2">
-              <AlertTriangle className="h-4 w-4 text-rose-700 shrink-0 mt-0.5" aria-hidden="true" />
+              <TriangleExclamationPoint
+                className="h-4 w-4 text-rose-700 shrink-0 mt-0.5"
+                aria-hidden="true"
+              />
               <div className="min-w-0 space-y-1">
                 <p className="font-semibold text-rose-900">
                   Failed to load authoritative drift preview

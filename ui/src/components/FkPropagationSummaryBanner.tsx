@@ -1,4 +1,4 @@
-import { AlertTriangle, Link2 } from 'lucide-react';
+import { LinkHorizontal, TriangleExclamationPoint } from 'lucide-react';
 import type { FkPropagationSummaryStats } from '../lib/fkInheritance';
 import { Checkbox } from './FormControls';
 
@@ -28,7 +28,7 @@ export function FkPropagationSummaryBanner({
     >
       <div className="flex min-w-0 flex-wrap items-center gap-2">
         <span className="inline-flex h-5 w-5 shrink-0 items-center justify-center rounded-full bg-emerald-100 text-emerald-700">
-          <Link2 className="h-3.5 w-3.5" aria-hidden="true" />
+          <LinkHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
         </span>
         <span className="font-medium">
           Auto-propagation active{scopeLabel ? ` (${scopeLabel})` : ''}:
@@ -45,7 +45,7 @@ export function FkPropagationSummaryBanner({
         </span>
         {stats.conflictCount > 0 && (
           <span className="inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800">
-            <AlertTriangle className="h-3 w-3" aria-hidden="true" />
+            <TriangleExclamationPoint className="h-3 w-3" aria-hidden="true" />
             {stats.conflictCount} {stats.conflictCount === 1 ? 'conflict' : 'conflicts'}
           </span>
         )}

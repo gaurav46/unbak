@@ -256,6 +256,53 @@ pub fn derive_ephemeral_preview_key(
     Ok(SecretBytes::new(derived.as_slice()))
 }
 
+fn derive_optional_preview_key(
+    policy_id: Uuid,
+    table_ref: &str,
+    column: &str,
+    key_ref: Option<&str>,
+) -> Result<Option<SecretBytes>> {
+    key_ref
+        .map(|kr| derive_ephemeral_preview_key(policy_id, table_ref, column, kr))
+        .transpose()
+}
+
+fn derive_sub_rule_preview_keys<'a>(
+    policy_id: Uuid,
+    table_ref: &str,
+    column: &str,
+    sub_rules: impl IntoIterator<Item = &'a ColumnRule>,
+) -> Result<BTreeMap<String, SecretBytes>> {
+    let mut keys = BTreeMap::new();
+    for sub in sub_rules {
+        let maybe_key = match sub {
+            ColumnRule::Tokenize { key_ref, .. }
+            | ColumnRule::Fake { key_ref, .. }
+            | ColumnRule::DateShift { key_ref, .. } => Some(key_ref.as_str()),
+            ColumnRule::CharacterScramble {
+                key_ref: Some(key_ref),
+                ..
+            }
+            | ColumnRule::Noise {
+                key_ref: Some(key_ref),
+                ..
+            }
+            | ColumnRule::CustomCategorical {
+                key_ref: Some(key_ref),
+                ..
+            } => Some(key_ref.as_str()),
+            _ => None,
+        };
+        if let Some(key_ref) = maybe_key
+            && !keys.contains_key(key_ref)
+        {
+            let derived = derive_ephemeral_preview_key(policy_id, table_ref, column, key_ref)?;
+            keys.insert(key_ref.to_owned(), derived);
+        }
+    }
+    Ok(keys)
+}
+
 fn check_identifier_len(field: &str, value: &str) -> Result<()> {
     if value.len() > MAX_PREVIEW_IDENTIFIER_BYTES {
         return Err(ServerError::Validation(format!(
@@ -2335,24 +2382,11 @@ fn apply_preview_transform_with_entity_keys(
                 output: Some(input.clone()),
             })
             .collect()),
-        ColumnRule::Drop => Ok(inputs
-            .iter()
-            .map(|input| PreviewSamplePair {
-                input: input.clone(),
-                output: None,
-            })
-            .collect()),
+        ColumnRule::Drop => Ok(pair_inputs_with_null_outputs(inputs)),
         ColumnRule::Null => {
             let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
             let out = null_array(arr.as_ref());
-            Ok(inputs
-                .iter()
-                .enumerate()
-                .map(|(i, input)| PreviewSamplePair {
-                    input: input.clone(),
-                    output: format_array_value(out.as_ref(), i),
-                })
-                .collect())
+            Ok(pair_inputs_and_outputs(inputs, out.as_ref()))
         }
         ColumnRule::Redact {
             mask_char,
@@ -2440,13 +2474,7 @@ fn apply_preview_transform_with_entity_keys(
                     warnings.push(format!(
                         "date_shift expects date or timestamp values; `{column}` inputs could not be parsed as dates"
                     ));
-                    Ok(inputs
-                        .iter()
-                        .map(|input| PreviewSamplePair {
-                            input: input.clone(),
-                            output: None,
-                        })
-                        .collect())
+                    Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
         }
@@ -2465,13 +2493,7 @@ fn apply_preview_transform_with_entity_keys(
                     warnings.push(format!(
                         "generalize ({mode:?}) could not parse `{column}` sample values into the required type"
                     ));
-                    Ok(inputs
-                        .iter()
-                        .map(|input| PreviewSamplePair {
-                            input: input.clone(),
-                            output: None,
-                        })
-                        .collect())
+                    Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
         }
@@ -2481,13 +2503,7 @@ fn apply_preview_transform_with_entity_keys(
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
                 Err(err) => {
                     warnings.push(format!("cast to `{target_type}` failed: {err}"));
-                    Ok(inputs
-                        .iter()
-                        .map(|input| PreviewSamplePair {
-                            input: input.clone(),
-                            output: None,
-                        })
-                        .collect())
+                    Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
         }
@@ -2504,34 +2520,12 @@ fn apply_preview_transform_with_entity_keys(
             } else {
                 SemiStructuredFormat::Xml
             };
-            let mut keys = BTreeMap::new();
-            for sub in path_rules {
-                let maybe_key = match sub.rule.as_ref() {
-                    ColumnRule::Tokenize { key_ref, .. }
-                    | ColumnRule::Fake { key_ref, .. }
-                    | ColumnRule::DateShift { key_ref, .. } => Some(key_ref.as_str()),
-                    ColumnRule::CharacterScramble {
-                        key_ref: Some(key_ref),
-                        ..
-                    }
-                    | ColumnRule::Noise {
-                        key_ref: Some(key_ref),
-                        ..
-                    }
-                    | ColumnRule::CustomCategorical {
-                        key_ref: Some(key_ref),
-                        ..
-                    } => Some(key_ref.as_str()),
-                    _ => None,
-                };
-                if let Some(key_ref) = maybe_key
-                    && !keys.contains_key(key_ref)
-                {
-                    let derived =
-                        derive_ephemeral_preview_key(policy_id, table_ref, column, key_ref)?;
-                    keys.insert(key_ref.to_owned(), derived);
-                }
-            }
+            let keys = derive_sub_rule_preview_keys(
+                policy_id,
+                table_ref,
+                column,
+                path_rules.iter().map(|sub| sub.rule.as_ref()),
+            )?;
             let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
             match mask_semi_structured_array(
                 column,
@@ -2554,23 +2548,11 @@ fn apply_preview_transform_with_entity_keys(
                     warnings.push(format!(
                         "{fmt_name} parse error at sample row {row_index} triggered `on_parse_error: fail_run`"
                     ));
-                    Ok(inputs
-                        .iter()
-                        .map(|input| PreviewSamplePair {
-                            input: input.clone(),
-                            output: None,
-                        })
-                        .collect())
+                    Ok(pair_inputs_with_null_outputs(inputs))
                 }
                 Err(err) => {
                     warnings.push(format!("preview {}_mask failed: {err}", format.as_str()));
-                    Ok(inputs
-                        .iter()
-                        .map(|input| PreviewSamplePair {
-                            input: input.clone(),
-                            output: None,
-                        })
-                        .collect())
+                    Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
         }
@@ -2580,12 +2562,8 @@ fn apply_preview_transform_with_entity_keys(
             key_ref,
             ..
         } => {
-            let key = match key_ref.as_deref() {
-                Some(kr) => Some(derive_ephemeral_preview_key(
-                    policy_id, table_ref, column, kr,
-                )?),
-                None => None,
-            };
+            let key =
+                derive_optional_preview_key(policy_id, table_ref, column, key_ref.as_deref())?;
             let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
             match character_scramble_array(
                 column,
@@ -2598,13 +2576,7 @@ fn apply_preview_transform_with_entity_keys(
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
                 Err(err) => {
                     warnings.push(format!("preview character_scramble failed: {err}"));
-                    Ok(inputs
-                        .iter()
-                        .map(|input| PreviewSamplePair {
-                            input: input.clone(),
-                            output: None,
-                        })
-                        .collect())
+                    Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
         }
@@ -2613,36 +2585,14 @@ fn apply_preview_transform_with_entity_keys(
             replace_all,
             on_no_match,
         } => {
-            let mut keys = BTreeMap::new();
-            for regex_rule in regex_rules {
-                for sub in &regex_rule.group_rules {
-                    let maybe_key = match sub {
-                        ColumnRule::Tokenize { key_ref, .. }
-                        | ColumnRule::Fake { key_ref, .. }
-                        | ColumnRule::DateShift { key_ref, .. } => Some(key_ref.as_str()),
-                        ColumnRule::CharacterScramble {
-                            key_ref: Some(key_ref),
-                            ..
-                        }
-                        | ColumnRule::Noise {
-                            key_ref: Some(key_ref),
-                            ..
-                        }
-                        | ColumnRule::CustomCategorical {
-                            key_ref: Some(key_ref),
-                            ..
-                        } => Some(key_ref.as_str()),
-                        _ => None,
-                    };
-                    if let Some(key_ref) = maybe_key
-                        && !keys.contains_key(key_ref)
-                    {
-                        let derived =
-                            derive_ephemeral_preview_key(policy_id, table_ref, column, key_ref)?;
-                        keys.insert(key_ref.to_owned(), derived);
-                    }
-                }
-            }
+            let keys = derive_sub_rule_preview_keys(
+                policy_id,
+                table_ref,
+                column,
+                regex_rules
+                    .iter()
+                    .flat_map(|regex_rule| regex_rule.group_rules.iter()),
+            )?;
             let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
             let entity_keys = preview_entity_keys(inputs);
             match regex_mask_array(
@@ -2662,23 +2612,11 @@ fn apply_preview_transform_with_entity_keys(
                     warnings.push(format!(
                         "regex_mask did not match at sample row {row_index} and triggered `on_no_match: fail_run`"
                     ));
-                    Ok(inputs
-                        .iter()
-                        .map(|input| PreviewSamplePair {
-                            input: input.clone(),
-                            output: None,
-                        })
-                        .collect())
+                    Ok(pair_inputs_with_null_outputs(inputs))
                 }
                 Err(err) => {
                     warnings.push(format!("preview regex_mask failed: {err}"));
-                    Ok(inputs
-                        .iter()
-                        .map(|input| PreviewSamplePair {
-                            input: input.clone(),
-                            output: None,
-                        })
-                        .collect())
+                    Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
         }
@@ -2692,12 +2630,8 @@ fn apply_preview_transform_with_entity_keys(
             preserve_nulls,
             ..
         } => {
-            let key = match key_ref.as_deref() {
-                Some(kr) => Some(derive_ephemeral_preview_key(
-                    policy_id, table_ref, column, kr,
-                )?),
-                None => None,
-            };
+            let key =
+                derive_optional_preview_key(policy_id, table_ref, column, key_ref.as_deref())?;
             let arr = build_typed_array_best_effort(inputs, logical_type);
             match noise_array(
                 column,
@@ -2714,13 +2648,7 @@ fn apply_preview_transform_with_entity_keys(
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
                 Err(err) => {
                     warnings.push(format!("preview noise failed: {err}"));
-                    Ok(inputs
-                        .iter()
-                        .map(|input| PreviewSamplePair {
-                            input: input.clone(),
-                            output: None,
-                        })
-                        .collect())
+                    Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
         }
@@ -2733,13 +2661,7 @@ fn apply_preview_transform_with_entity_keys(
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
                 Err(err) => {
                     warnings.push(format!("preview constant failed: {err}"));
-                    Ok(inputs
-                        .iter()
-                        .map(|input| PreviewSamplePair {
-                            input: input.clone(),
-                            output: None,
-                        })
-                        .collect())
+                    Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
         }
@@ -2749,25 +2671,15 @@ fn apply_preview_transform_with_entity_keys(
             max_categories,
             ..
         } => {
-            let key = match key_ref.as_deref() {
-                Some(kr) => Some(derive_ephemeral_preview_key(
-                    policy_id, table_ref, column, kr,
-                )?),
-                None => None,
-            };
+            let key =
+                derive_optional_preview_key(policy_id, table_ref, column, key_ref.as_deref())?;
             let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
             let mut profiler = CategoricalProfiler::new(
                 max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT),
             );
             if let Err(err) = profiler.observe_array(column, arr.as_ref()) {
                 warnings.push(format!("preview categorical profiling failed: {err}"));
-                return Ok(inputs
-                    .iter()
-                    .map(|input| PreviewSamplePair {
-                        input: input.clone(),
-                        output: None,
-                    })
-                    .collect());
+                return Ok(pair_inputs_with_null_outputs(inputs));
             }
             let profile = profiler.finish();
             match categorical_array(
@@ -2781,13 +2693,7 @@ fn apply_preview_transform_with_entity_keys(
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
                 Err(err) => {
                     warnings.push(format!("preview categorical failed: {err}"));
-                    Ok(inputs
-                        .iter()
-                        .map(|input| PreviewSamplePair {
-                            input: input.clone(),
-                            output: None,
-                        })
-                        .collect())
+                    Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
         }
@@ -2797,12 +2703,8 @@ fn apply_preview_transform_with_entity_keys(
             key_ref,
             ..
         } => {
-            let key = match key_ref.as_deref() {
-                Some(kr) => Some(derive_ephemeral_preview_key(
-                    policy_id, table_ref, column, kr,
-                )?),
-                None => None,
-            };
+            let key =
+                derive_optional_preview_key(policy_id, table_ref, column, key_ref.as_deref())?;
             let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
             match custom_categorical_array(
                 column,
@@ -2815,13 +2717,7 @@ fn apply_preview_transform_with_entity_keys(
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
                 Err(err) => {
                     warnings.push(format!("preview custom_categorical failed: {err}"));
-                    Ok(inputs
-                        .iter()
-                        .map(|input| PreviewSamplePair {
-                            input: input.clone(),
-                            output: None,
-                        })
-                        .collect())
+                    Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
         }
@@ -3056,6 +2952,16 @@ fn pair_inputs_and_outputs(inputs: &[String], output: &dyn Array) -> Vec<Preview
         .map(|(i, input)| PreviewSamplePair {
             input: input.clone(),
             output: format_array_value(output, i),
+        })
+        .collect()
+}
+
+fn pair_inputs_with_null_outputs(inputs: &[String]) -> Vec<PreviewSamplePair> {
+    inputs
+        .iter()
+        .map(|input| PreviewSamplePair {
+            input: input.clone(),
+            output: None,
         })
         .collect()
 }
@@ -6278,5 +6184,148 @@ mod tests {
             "rows slice must point directly into the shared Arc buffer"
         );
         assert_eq!(Arc::strong_count(&shared), 2);
+    }
+
+    #[test]
+    fn derive_sub_rule_preview_keys_extracts_six_keyed_variants_and_deduplicates() {
+        let policy_id = Uuid::new_v4();
+        let table_ref = "dbo.Patients";
+        let column = "payload";
+        let scale = FiniteF64::new(1.0).expect("finite scale");
+
+        let rules = vec![
+            ColumnRule::Tokenize {
+                key_ref: "key_tok".to_owned(),
+                format_preserving: false,
+            },
+            ColumnRule::Tokenize {
+                key_ref: "key_tok".to_owned(),
+                format_preserving: true,
+            },
+            ColumnRule::Fake {
+                key_ref: "key_fake".to_owned(),
+                kind: FakeKind::FullName,
+                link_group: None,
+                consistent_with: None,
+            },
+            ColumnRule::DateShift {
+                key_ref: "key_date".to_owned(),
+                max_days: 30,
+                entity_type: None,
+                generalize_over_89: false,
+                consistent_with: None,
+            },
+            ColumnRule::CharacterScramble {
+                preserve_case: true,
+                consistent: true,
+                key_ref: Some("key_scramble".to_owned()),
+                consistent_with: None,
+            },
+            ColumnRule::CharacterScramble {
+                preserve_case: true,
+                consistent: false,
+                key_ref: None,
+                consistent_with: None,
+            },
+            ColumnRule::Noise {
+                mode: NoiseMode::Additive,
+                scale,
+                min: None,
+                max: None,
+                consistent: true,
+                key_ref: Some("key_noise".to_owned()),
+                consistent_with: None,
+                preserve_nulls: true,
+            },
+            ColumnRule::Noise {
+                mode: NoiseMode::Additive,
+                scale,
+                min: None,
+                max: None,
+                consistent: false,
+                key_ref: None,
+                consistent_with: None,
+                preserve_nulls: true,
+            },
+            ColumnRule::CustomCategorical {
+                values: Vec::new(),
+                consistent: true,
+                key_ref: Some("key_custom_cat".to_owned()),
+                consistent_with: None,
+            },
+            ColumnRule::CustomCategorical {
+                values: Vec::new(),
+                consistent: false,
+                key_ref: None,
+                consistent_with: None,
+            },
+            // Unkeyed and intentionally excluded sub-rule variants:
+            ColumnRule::Keep,
+            ColumnRule::Redact {
+                mask_char: '*',
+                keep_last: 2,
+            },
+            ColumnRule::Categorical {
+                consistent: true,
+                key_ref: Some("key_categorical_excluded".to_owned()),
+                consistent_with: None,
+                max_categories: None,
+            },
+        ];
+
+        let derived_map = derive_sub_rule_preview_keys(policy_id, table_ref, column, &rules)
+            .expect("sub-rule key derivation should succeed");
+
+        let expected_names = [
+            "key_custom_cat",
+            "key_date",
+            "key_fake",
+            "key_noise",
+            "key_scramble",
+            "key_tok",
+        ];
+        let actual_names: Vec<&str> = derived_map.keys().map(String::as_str).collect();
+        assert_eq!(actual_names, expected_names);
+
+        for key_name in expected_names {
+            let expected_key = derive_ephemeral_preview_key(policy_id, table_ref, column, key_name)
+                .expect("direct key derivation should succeed");
+            let actual_key = derived_map.get(key_name).expect("derived key present");
+            assert!(
+                actual_key.expose_secret() == expected_key.expose_secret(),
+                "derived bytes for `{key_name}` must match derive_ephemeral_preview_key"
+            );
+        }
+    }
+
+    #[test]
+    fn derive_optional_preview_key_handles_none_and_some() {
+        let policy_id = Uuid::new_v4();
+        let table_ref = "dbo.Patients";
+        let column = "notes";
+
+        let none_result = derive_optional_preview_key(policy_id, table_ref, column, None)
+            .expect("None key_ref should succeed");
+        assert!(none_result.is_none());
+
+        let some_result = derive_optional_preview_key(policy_id, table_ref, column, Some("k_opt"))
+            .expect("Some key_ref should succeed")
+            .expect("Some key_ref should yield a derived key");
+        let expected_key = derive_ephemeral_preview_key(policy_id, table_ref, column, "k_opt")
+            .expect("direct key derivation should succeed");
+        assert!(some_result.expose_secret() == expected_key.expose_secret());
+    }
+
+    #[test]
+    fn pair_inputs_with_null_outputs_preserves_inputs_with_none_outputs() {
+        assert!(pair_inputs_with_null_outputs(&[]).is_empty());
+
+        let inputs = vec!["alpha".to_owned(), "beta".to_owned(), String::new()];
+        let pairs = pair_inputs_with_null_outputs(&inputs);
+        assert_eq!(pairs.len(), inputs.len());
+        for (pair, expected_input) in pairs.iter().zip(&inputs) {
+            assert_eq!(&pair.input, expected_input);
+            assert_eq!(pair.output, None);
+        }
     }
 }

@@ -1,4 +1,11 @@
-import { AlertTriangle, Check, CheckCircle2, Loader2, Minus, XCircle } from 'lucide-react';
+import {
+  Check,
+  CircleCheck,
+  CircleX,
+  LoaderCircle,
+  Minus,
+  TriangleExclamationPoint,
+} from 'lucide-react';
 
 export type StepStatus =
   'complete' | 'incomplete' | 'current' | 'pass' | 'warning' | 'fatal' | 'running' | 'skipped';
@@ -35,7 +42,7 @@ function renderDecorativeVisual(status: StepStatus, visualClassName?: string) {
   switch (status) {
     case 'complete':
       return (
-        <CheckCircle2 className={`h-4 w-4 shrink-0 text-emerald-600${extra}`} aria-hidden="true" />
+        <CircleCheck className={`h-4 w-4 shrink-0 text-emerald-600${extra}`} aria-hidden="true" />
       );
     case 'current':
       return (
@@ -50,13 +57,16 @@ function renderDecorativeVisual(status: StepStatus, visualClassName?: string) {
       return <Check className={`h-4 w-4 shrink-0 text-emerald-700${extra}`} aria-hidden="true" />;
     case 'warning':
       return (
-        <AlertTriangle className={`h-4 w-4 shrink-0 text-amber-600${extra}`} aria-hidden="true" />
+        <TriangleExclamationPoint
+          className={`h-4 w-4 shrink-0 text-amber-600${extra}`}
+          aria-hidden="true"
+        />
       );
     case 'fatal':
-      return <XCircle className={`h-4 w-4 shrink-0 text-rose-600${extra}`} aria-hidden="true" />;
+      return <CircleX className={`h-4 w-4 shrink-0 text-rose-600${extra}`} aria-hidden="true" />;
     case 'running':
       return (
-        <Loader2
+        <LoaderCircle
           className={`h-4 w-4 shrink-0 animate-spin text-indigo-600${extra}`}
           aria-hidden="true"
         />

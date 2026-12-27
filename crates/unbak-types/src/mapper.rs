@@ -1,11 +1,7 @@
-//! Native type descriptors, the [`TypeMapper`] trait, and [`TypeMapperRegistry`].
-
-use std::collections::BTreeMap;
-use std::sync::Arc;
+//! Native type descriptors and the [`TypeMapper`] trait.
 
 use crate::error::TypeError;
 use crate::logical::LogicalType;
-use crate::mssql::MssqlTypeMapper;
 
 /// Source-native column type metadata as discovered from a catalog or backup header.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -103,58 +99,14 @@ pub trait TypeMapper: Send + Sync {
     }
 }
 
-/// Registry of [`TypeMapper`] implementations keyed by [`TypeMapper::kind`].
-#[derive(Default)]
-pub struct TypeMapperRegistry {
-    mappers: BTreeMap<&'static str, Arc<dyn TypeMapper>>,
-}
-
-impl TypeMapperRegistry {
-    /// Create an empty registry.
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Create a registry pre-populated with built-in type mappers (`mssql`).
-    pub fn with_builtins() -> Self {
-        let mut reg = Self::new();
-        reg.register(Arc::new(MssqlTypeMapper));
-        reg
-    }
-
-    /// Register a [`TypeMapper`], returning any previously registered mapper for the same kind.
-    pub fn register(&mut self, mapper: Arc<dyn TypeMapper>) -> Option<Arc<dyn TypeMapper>> {
-        self.mappers.insert(mapper.kind(), mapper)
-    }
-
-    /// Look up a registered [`TypeMapper`] by its `kind` identifier.
-    pub fn get(&self, kind: &str) -> Option<&Arc<dyn TypeMapper>> {
-        self.mappers.get(kind)
-    }
-
-    /// Iterate over all registered mapper kinds in deterministic sorted order.
-    pub fn kinds(&self) -> impl Iterator<Item = &'static str> + '_ {
-        self.mappers.keys().copied()
-    }
-}
-
-impl std::fmt::Debug for TypeMapperRegistry {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let kinds: Vec<&str> = self.kinds().collect();
-        f.debug_struct("TypeMapperRegistry")
-            .field("kinds", &kinds)
-            .finish()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mssql::MssqlTypeMapper;
 
     #[test]
-    fn registry_with_builtins_contains_mssql() {
-        let reg = TypeMapperRegistry::with_builtins();
-        let mapper = reg.get("mssql").expect("mssql mapper registered");
+    fn mssql_mapper_maps_int_and_default_to_sink_ddl_returns_unsupported() {
+        let mapper = MssqlTypeMapper;
         assert_eq!(mapper.kind(), "mssql");
         assert_eq!(
             mapper.to_logical(&NativeType::new("int")).expect("int"),
@@ -179,21 +131,8 @@ mod tests {
     }
 
     #[test]
-    fn default_to_logical_returns_unsupported_and_registry_debug_and_kinds_work() {
-        let mut reg = TypeMapperRegistry::with_builtins();
-        assert!(reg.register(Arc::new(SinkOnlyMapper)).is_none());
-        // Replacing an existing mapper returns the previous one.
-        assert!(reg.register(Arc::new(SinkOnlyMapper)).is_some());
-
-        let kinds: Vec<&str> = reg.kinds().collect();
-        assert_eq!(kinds, vec!["mssql", "sink-only"]);
-
-        let dbg = format!("{reg:?}");
-        assert!(dbg.contains("TypeMapperRegistry"));
-        assert!(dbg.contains("mssql"));
-        assert!(dbg.contains("sink-only"));
-
-        let sink_mapper = reg.get("sink-only").expect("sink-only registered");
+    fn default_to_logical_returns_unsupported_and_native_type_with_nullable_works() {
+        let sink_mapper = SinkOnlyMapper;
         let native = NativeType::new("int").with_nullable(true);
         assert!(native.nullable);
         assert!(matches!(
