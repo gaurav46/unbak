@@ -3,6 +3,8 @@ import { fireEvent, render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { Play, Search } from 'lucide-react';
 import { describe, expect, it, vi } from 'vitest';
+import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
+import { useListReorderFocus } from '../lib/useDismissFocusRestore';
 import {
   ActionButton,
   Checkbox,
@@ -13,6 +15,7 @@ import {
   FormField,
   Heading,
   OutlinedButton,
+  ReorderButtons,
   Select,
   Switch,
   TextArea,
@@ -1320,5 +1323,72 @@ describe('FormControls', () => {
 
     const card = screen.getByRole('heading', { level: 3, name: 'Preset Card' });
     expect(card).toHaveClass('text-heading-card', 'font-semibold', 'text-on-surface');
+  });
+
+  it('renders ReorderButtons with accessible labels, boundary disabled states, focus handoff, and polite live announcements', async () => {
+    const user = userEvent.setup();
+
+    function ReorderListHarness() {
+      const [items, setItems] = useState(['Alpha', 'Beta', 'Gamma']);
+      const reorderFocus = useListReorderFocus();
+
+      const moveItem = (index: number, delta: -1 | 1) => {
+        setItems((prev) => {
+          const target = index + delta;
+          if (target < 0 || target >= prev.length) return prev;
+          const next = [...prev];
+          const [moved] = next.splice(index, 1);
+          if (!moved) return prev;
+          next.splice(target, 0, moved);
+          return next;
+        });
+      };
+
+      return (
+        <LiveAnnouncerProvider>
+          <ol>
+            {items.map((item, idx) => (
+              <li key={item}>
+                <span>{item}</span>
+                <ReorderButtons
+                  index={idx}
+                  totalCount={items.length}
+                  moveUpLabel={`Move item ${idx + 1} up`}
+                  moveDownLabel={`Move item ${idx + 1} down`}
+                  itemLabel={item}
+                  onMove={(delta) => moveItem(idx, delta)}
+                  reorderFocus={reorderFocus}
+                  variant="outlined"
+                  moveUpTestId={`up-${idx}`}
+                  moveDownTestId={`down-${idx}`}
+                />
+              </li>
+            ))}
+          </ol>
+        </LiveAnnouncerProvider>
+      );
+    }
+
+    render(<ReorderListHarness />);
+
+    expect(screen.getByTestId('up-0')).toBeDisabled();
+    expect(screen.getByTestId('down-0')).not.toBeDisabled();
+    expect(screen.getByTestId('down-2')).toBeDisabled();
+
+    // Move Gamma (index 2) up to index 1: keeps focus on same-direction Move item 2 up.
+    const move3Up = screen.getByRole('button', { name: 'Move item 3 up' });
+    move3Up.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'Move item 2 up' })).toHaveFocus();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      'Moved Gamma to position 2 of 3',
+    );
+
+    // Move Gamma (index 1) up to index 0: up disables, focus moves to Move item 1 down.
+    await user.keyboard(' ');
+    expect(screen.getByRole('button', { name: 'Move item 1 down' })).toHaveFocus();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      'Moved Gamma to position 1 of 3',
+    );
   });
 });
