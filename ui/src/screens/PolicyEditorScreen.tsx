@@ -119,6 +119,7 @@ import { InlineDisclosure } from '../components/InlineDisclosure';
 import { useDisclosureFocus } from '../components/useDisclosureFocus';
 import {
   defaultIncrementalConfig,
+  evaluateIncrementalWatermarkValidation,
   IncrementalTableModeConfig,
 } from '../components/IncrementalTableModeConfig';
 import {
@@ -6166,6 +6167,11 @@ function TableRuleEditor({
 
   const isPreserved = rule.mode === 'preserve_destination';
   const rulesEditable = editable && !isPreserved;
+  const incrementalWatermarkStatus = useMemo(
+    () =>
+      rule.mode === 'incremental' ? evaluateIncrementalWatermarkValidation(rule, catalog) : null,
+    [rule, catalog],
+  );
 
   const setColumn = (name: string, next: PolicyColumnRule | null) => {
     if (!rulesEditable) return;
@@ -6424,13 +6430,25 @@ function TableRuleEditor({
                   {rule.mode === 'incremental' && (
                     <span
                       data-testid="table-mode-watermark-badge"
-                      className="inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800"
+                      className={
+                        incrementalWatermarkStatus?.isReady
+                          ? 'inline-flex items-center gap-1.5 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-semibold text-emerald-800'
+                          : 'inline-flex items-center gap-1.5 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-semibold text-amber-900'
+                      }
                     >
                       <span
-                        className="h-1.5 w-1.5 rounded-full bg-emerald-600"
+                        className={
+                          incrementalWatermarkStatus?.isReady
+                            ? 'h-1.5 w-1.5 rounded-full bg-emerald-600'
+                            : 'h-1.5 w-1.5 rounded-full bg-amber-600'
+                        }
                         aria-hidden="true"
                       />
-                      <span>Watermark active</span>
+                      <span>
+                        {incrementalWatermarkStatus?.isReady
+                          ? 'Watermark active'
+                          : 'Watermark setup needed'}
+                      </span>
                     </span>
                   )}
                   {(rule.mode === 'truncate' || isPreserved) && (
@@ -6457,7 +6475,8 @@ function TableRuleEditor({
                       onChange({
                         ...rule,
                         mode: nextMode,
-                        incremental: rule.incremental ?? defaultIncrementalConfig(catalog),
+                        incremental:
+                          rule.incremental ?? defaultIncrementalConfig(catalog, rule.columns),
                       });
                     } else {
                       const rest = { ...rule, mode: nextMode };
