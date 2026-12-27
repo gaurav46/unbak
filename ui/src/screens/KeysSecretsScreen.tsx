@@ -115,7 +115,7 @@ function UsageChip({ usage, onNavigate, onBeforeNavigate }: UsageChipProps) {
           onBeforeNavigate?.();
           onNavigate(target.route);
         }}
-        className="inline-flex items-center gap-1 rounded-full border border-indigo-300 bg-white px-2.5 py-0.5 text-[11px] font-medium text-indigo-800 hover:bg-indigo-50 focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-indigo-700 whitespace-nowrap transition-colors"
+        className="inline-flex items-center gap-1 rounded-full border border-indigo-300 bg-white px-2.5 py-0.5 text-[11px] font-medium text-indigo-800 hover:bg-indigo-50 focus:outline-hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-indigo-700 whitespace-nowrap transition-colors"
       >
         <span>{label}</span>
         <ArrowUpRight className="h-3 w-3 shrink-0" aria-hidden="true" />
@@ -701,7 +701,7 @@ export function KeysSecretsScreen({
                     type="button"
                     aria-pressed={unusedOnly}
                     onClick={toggleUnusedOnly}
-                    className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition-colors focus:outline-none focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-indigo-700 whitespace-nowrap ${
+                    className={`inline-flex items-center gap-1.5 rounded-full border px-3.5 py-1.5 text-xs font-semibold transition-colors focus:outline-hidden focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-solid focus-visible:outline-indigo-700 whitespace-nowrap ${
                       unusedOnly
                         ? 'border-indigo-700 bg-indigo-50 text-indigo-900'
                         : 'border-outline bg-white text-slate-700 hover:bg-slate-50'

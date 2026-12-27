@@ -14,9 +14,9 @@ streams without restoring the backup to a running SQL Server instance:
   §2.2 LZ77+Huffman decompressor and pure-Rust `ruzstd` ZSTD decoder with checked bounds,
   `ByteBudget` reservation, and strict decompression-bomb caps (`MAX_XPRESS_CHUNK_OUTPUT`,
   `MAX_ZSTD_CHUNK_OUTPUT`).
-- **AES-256 backup & TDE page decryption** (`crypto`): pure-Rust AES-256-CBC/CTR backup stream
-  and 8 KiB TDE page decryption consuming keys strictly as `unbak_core::SecretBytes` from
-  `unbak_core::KeyProvider` (ADR 0008), refusing EKM-held keys upfront.
+- **Encryption status**: encrypted backup streams and TDE page decryption are not currently wired
+  into `source-mssql-bak`; `MtfStreamParser` rejects streams with non-zero `encryption_algorithm`
+  via `BakError::UnsupportedFeature`.
 - **Page & record decoder** (`page`, `record`, `record_cd`, `page_compression`, `values`,
   `arrow_builder`): 8 KiB page headers, reverse slot arrays, uncompressed (`NONE`), `ROW` (`CD`),
   and `PAGE` (`CI` Anchor + Column Prefix + Page Dictionary `0xB`) data records, and all
