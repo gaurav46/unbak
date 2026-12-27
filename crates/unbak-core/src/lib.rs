@@ -46,7 +46,7 @@ pub use channel::{
 };
 pub use classification::{ClassificationLabel, ParseClassificationLabelError};
 pub use ctx::{Ctx, KeyProvider, RunId};
-pub use error::{Error, ErrorKind, Result};
+pub use error::{Error, ErrorKind, FailureOrigin, Result};
 pub use plan::{
     Partition, PartitionId, PartitionSpec, Projection, ReadMode, ReadPlan, SampleRequest, Selection,
 };

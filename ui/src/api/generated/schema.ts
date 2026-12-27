@@ -3162,8 +3162,10 @@ export interface components {
             worker_id: string;
         };
         FailPartitionRequest: {
+            error_category?: string | null;
             error_detail: string;
             error_kind: string;
+            failure_origin?: string | null;
             log_entries?: components["schemas"]["PushPartitionLogItem"][];
             retryable: boolean;
             worker_id: string;
@@ -4321,6 +4323,8 @@ export interface components {
             commit_id?: string | null;
             /** Format: date-time */
             commit_started_at?: string | null;
+            /** Format: uuid */
+            connection_id?: string | null;
             data_committed: boolean;
             destination_namespace_format?: string | null;
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"] | null;
@@ -4339,6 +4343,8 @@ export interface components {
             /** Format: uuid */
             pipeline_id?: string | null;
             pipeline_name?: string | null;
+            /** Format: uuid */
+            policy_id?: string | null;
             policy_tables_total?: number | null;
             /** Format: uuid */
             policy_version_id: string;
@@ -4349,6 +4355,8 @@ export interface components {
             rows_in: number;
             rows_out: number;
             selected_tables?: string[] | null;
+            /** Format: uuid */
+            sink_id?: string | null;
             /** Format: uuid */
             snapshot_id?: string | null;
             stage_id?: string | null;
@@ -4409,8 +4417,10 @@ export interface components {
             attempt_history?: components["schemas"]["PartitionAttemptInterval"][];
             attempts: number;
             checkpoint?: unknown;
+            error_category?: string | null;
             error_detail?: string | null;
             error_kind?: string | null;
+            failure_origin?: string | null;
             /** Format: date-time */
             finished_at?: string | null;
             /** Format: uuid */

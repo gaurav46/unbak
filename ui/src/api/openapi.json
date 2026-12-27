@@ -3172,11 +3172,23 @@
       },
       "FailPartitionRequest": {
         "properties": {
+          "error_category": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "error_detail": {
             "type": "string"
           },
           "error_kind": {
             "type": "string"
+          },
+          "failure_origin": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "log_entries": {
             "items": {
@@ -8182,6 +8194,13 @@
               "null"
             ]
           },
+          "connection_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "data_committed": {
             "type": "boolean"
           },
@@ -8257,6 +8276,13 @@
               "null"
             ]
           },
+          "policy_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "policy_tables_total": {
             "minimum": 0,
             "type": [
@@ -8298,6 +8324,13 @@
             },
             "type": [
               "array",
+              "null"
+            ]
+          },
+          "sink_id": {
+            "format": "uuid",
+            "type": [
+              "string",
               "null"
             ]
           },
@@ -8546,6 +8579,12 @@
             "type": "integer"
           },
           "checkpoint": {},
+          "error_category": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "error_detail": {
             "type": [
               "string",
@@ -8553,6 +8592,12 @@
             ]
           },
           "error_kind": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "failure_origin": {
             "type": [
               "string",
               "null"

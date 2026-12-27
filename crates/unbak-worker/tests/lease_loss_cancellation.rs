@@ -57,6 +57,8 @@ fn mk_run_partition(partition_id: &str) -> RunPartition {
         write_manifest: None,
         error_kind: None,
         error_detail: None,
+        failure_origin: None,
+        error_category: None,
         started_at: None,
         finished_at: None,
         wave_index: None,
