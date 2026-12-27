@@ -3140,7 +3140,7 @@ function ClearDestinationModal({
             </p>
           </div>
 
-          <fieldset className="space-y-2.5">
+          <fieldset className="min-w-0 space-y-2.5">
             <legend className="block text-xs font-semibold text-slate-800">Tables to clear</legend>
             <div className="space-y-2">
               <label className="flex items-center gap-2.5 text-xs text-slate-700 cursor-pointer">
@@ -3279,14 +3279,15 @@ function ClearDestinationModal({
                 </CheckboxGroup>
               ))}
 
-            <LiveStatusRegion
-              message={missingTablesWarningMessage}
-              tone="warning"
-              variant="compact"
-              bannerTestId="clear-destination-missing-tables-warning"
-              testId="clear-destination-missing-tables-status"
-              className="ml-6 max-w-[calc(100%-1.5rem)]"
-            />
+            <div className="ml-6 flex">
+              <LiveStatusRegion
+                message={missingTablesWarningMessage}
+                tone="warning"
+                variant="compact"
+                bannerTestId="clear-destination-missing-tables-warning"
+                testId="clear-destination-missing-tables-status"
+              />
+            </div>
           </fieldset>
 
           <label className="flex items-start gap-2.5 pt-1 text-xs text-slate-700 cursor-pointer">
