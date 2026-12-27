@@ -1,11 +1,13 @@
 //! Clean-room SQL Server `IAM` (`m_type == 10`) & `PFS` (`m_type == 11`) allocation-map parsers,
-//! target [`PageSet`] builder, and selective compressed-chunk reader.
+//! target `PageSet` builder, and selective compressed-chunk reader.
 //!
 //! Reference: Microsoft SQL Server Documentation (*Pages and Extents Architecture Guide* —
 //! Managing Extent Allocations and Free Space: GAM, SGAM, IAM, PFS) and clean-room binary
 //! verification against synthetic SQL Server 2022 factory backups (`p0_none.bak`, `p0_xpress.bak`).
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(any(test, feature = "test-support"))]
+use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -529,11 +531,13 @@ pub struct ExtentRange {
 
 /// Deterministic set of target SQL Server data pages belonging to selected allocation units,
 /// constructed from `IAM` pages and filtered through `PFS` allocation status bytes.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct PageSet {
     pages: BTreeSet<PageId>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl PageSet {
     /// Build a [`PageSet`] from parsed `iam_pages` matching `target_aus`, filtering out any
     /// unallocated pages via `pfs_map`.
@@ -1087,6 +1091,7 @@ impl AllocationIndex {
     }
 
     /// Build the target [`PageSet`] for `target_aus` using this index's IAM and PFS maps.
+    #[cfg(any(test, feature = "test-support"))]
     #[must_use]
     pub fn page_set_for_aus(&self, target_aus: &HashSet<u64>) -> PageSet {
         let mut page_set = PageSet::default();
@@ -1100,7 +1105,7 @@ impl AllocationIndex {
 
     /// Coalesce allocated extents for `target_aus` directly from `iam_pages` and `pfs_map` into
     /// deterministic contiguous [`ExtentRange`]s per database file, splitting any range exceeding
-    /// `max_extents_per_partition` extents, without materializing a [`PageSet`].
+    /// `max_extents_per_partition` extents, without materializing a `PageSet`.
     #[must_use]
     pub fn extent_ranges_for_aus(
         &self,
