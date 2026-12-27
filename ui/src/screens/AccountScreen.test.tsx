@@ -2087,19 +2087,19 @@ describe('AccountScreen', () => {
       expect(confirmAlphaBtn).toHaveAttribute('aria-busy', 'true');
       expect(confirmBetaBtn).toHaveAttribute('aria-busy', 'true');
     });
-    expect(confirmAlphaBtn).toBeDisabled();
-    expect(confirmBetaBtn).toBeDisabled();
+    expect(confirmAlphaBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(confirmBetaBtn).toHaveAttribute('aria-disabled', 'true');
     expect(tokenCalls.get(tokenAId)).toBe(1);
     expect(tokenCalls.get(tokenBId)).toBe(1);
 
-    // Resolve token A first; token B must remain disabled with aria-busy.
+    // Resolve token A first; token B must remain soft-disabled with aria-busy.
     tokenResolvers.get(tokenAId)?.();
     await waitFor(() => {
       expect(
         within(alphaRow).queryByRole('button', { name: /confirm revoke/i }),
       ).not.toBeInTheDocument();
     });
-    expect(confirmBetaBtn).toBeDisabled();
+    expect(confirmBetaBtn).toHaveAttribute('aria-disabled', 'true');
     expect(confirmBetaBtn).toHaveAttribute('aria-busy', 'true');
 
     // Resolve token B.

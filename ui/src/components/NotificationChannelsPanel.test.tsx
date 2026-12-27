@@ -3549,7 +3549,7 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     await waitFor(() => {
       expect(within(channelsRegion).queryByText('Slack Beta')).not.toBeInTheDocument();
     });
-    expect(confirmC).toBeDisabled();
+    expect(confirmC).toHaveAttribute('aria-disabled', 'true');
     expect(confirmC).toHaveAttribute('aria-busy', 'true');
     expect(confirmC).toHaveTextContent('Deleting…');
 
