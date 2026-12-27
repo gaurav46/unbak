@@ -17,7 +17,6 @@ Read the diff. Recheck if it touches any of:
 
 - `crates/unbak-server/src/store_memory.rs`: `is_run_active`, `lease_next_partition`, `lease_next_partition_locked`, `heartbeat_partition`, `complete_partition`, `complete_partition_at`, `fail_partition_at`, `commit_run`, `abort_run`, `deactivate_run_indexes`
 - `crates/unbak-server/src/store.rs`: `MetadataStore::fail_partition` (default wrapper that calls `fail_partition_at` at `Timestamp::now()`)
-- `crates/unbak-server/src/sql.rs`: `LEASE_NEXT_PARTITION_SQL` (the documented Postgres lease; this model follows the in-memory store the server actually runs)
 - `crates/unbak-worker/src/runner.rs`: heartbeat lease-loss handling that skips `complete_partition`
 
 If none of those moved, this check is not required for the change.
