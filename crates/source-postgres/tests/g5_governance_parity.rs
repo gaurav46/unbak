@@ -367,6 +367,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
     assert!(matches!(
         PolicyCompiler::compile(&draft_policy, discovered_patients, &patient_classifications),
@@ -387,6 +388,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
     assert!(matches!(
         PolicyCompiler::compile(
@@ -549,6 +551,7 @@ async fn g5_full_governance_and_deid_parity_zero_canaries_survive() {
                 extra_entity_keys: BTreeMap::from([(EntityType::Member, "member_id".to_owned())]),
             },
         ],
+        virtual_foreign_keys: Vec::new(),
     };
 
     let compiled_patients = PolicyCompiler::compile(
@@ -971,6 +974,7 @@ async fn predicate_pushdown_enforces_exclude_when_and_direct_filters_at_sql_laye
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
     let compiled =
         PolicyCompiler::compile(&policy, &patients_meta, &classifications).expect("compile");

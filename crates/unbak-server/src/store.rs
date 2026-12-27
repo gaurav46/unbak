@@ -69,14 +69,14 @@ use crate::models::{
     Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse, RunPartition, RunStatus,
     ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
     SchemaChangesSummary, SecretRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TransformParams,
-    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation, UserProfile,
-    ValidateInvitationResponse, ValidatePasswordResetResponse, WebhookCustomHeader,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TimeoutWatchdogOutcome,
+    TransformParams, TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage,
+    UnmaskSampleRequest, UnmaskSampleResponse, UpdateClassificationRulePackRequest,
+    UpdateConnectionRequest, UpdateNotificationChannelRequest, UpdatePipelineRequest,
+    UpdatePipelineScheduleRequest, UpdatePipelineTagRequest, UpdatePolicyRequest,
+    UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest, UpdateTransformPresetRequest,
+    UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation,
+    UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WebhookCustomHeader,
     WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
     WorkerStatus, WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
@@ -2515,8 +2515,7 @@ pub struct CreatedPasswordReset {
 /// Persistence contract for the unbak control plane (ADR 0003, ADR 0008, ADR 0010).
 ///
 /// Implemented by [`crate::store_memory::InMemoryStore`] for fast offline tests and local dev,
-/// with matching PostgreSQL queries defined in [`crate::sql`] and schema in
-/// `migrations/0001_initial_schema.up.sql`.
+/// with the PostgreSQL schema defined in `migrations/`.
 #[async_trait]
 pub trait MetadataStore: Send + Sync {
     /// Return the server's configured allowed local backup directory prefix, if any.
@@ -2705,6 +2704,13 @@ pub trait MetadataStore: Send + Sync {
         &self,
         now: Timestamp,
     ) -> Result<Vec<DiscoveryJob>>;
+
+    /// Reap active runs that exceeded their pipeline's `run_timeout_secs` and leased partitions
+    /// that exceeded their pipeline's `partition_timeout_secs` at `now`.
+    async fn reap_timed_out_executions(
+        &self,
+        now: Timestamp,
+    ) -> Result<Vec<TimeoutWatchdogOutcome>>;
 
     /// Passively record an authenticated worker poll or heartbeat at `now`, returning a
     /// [`WorkerFleetTransition`] only when the worker joined or recovered from `stale`/`offline`.
@@ -4366,51 +4372,52 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 )));
             }
         }
-        let mut seen_vfk_names: BTreeSet<&str> = BTreeSet::new();
-        for vfk in &sub.virtual_foreign_keys {
-            let trimmed_name = vfk.name.trim();
-            if trimmed_name.is_empty()
-                || vfk.child_schema.trim().is_empty()
-                || vfk.child_table.trim().is_empty()
-                || vfk.parent_schema.trim().is_empty()
-                || vfk.parent_table.trim().is_empty()
-            {
-                return Err(ServerError::Validation(
-                    "subsetting virtual_foreign_keys entries must have non-empty name, child_schema, child_table, parent_schema, and parent_table".to_owned(),
-                ));
-            }
-            if !seen_vfk_names.insert(trimmed_name) {
-                return Err(ServerError::Validation(format!(
-                    "subsetting virtual_foreign_keys contains duplicate edge name `{trimmed_name}`"
-                )));
-            }
-            let child_key = format!("{}.{}", vfk.child_schema, vfk.child_table);
-            if !seen_tables.contains(&child_key) {
-                return Err(ServerError::Validation(format!(
-                    "subsetting virtual foreign key `{trimmed_name}` references unselected child table `{child_key}`"
-                )));
-            }
-            let parent_key = format!("{}.{}", vfk.parent_schema, vfk.parent_table);
-            if !seen_tables.contains(&parent_key) {
-                return Err(ServerError::Validation(format!(
-                    "subsetting virtual foreign key `{trimmed_name}` references unselected parent table `{parent_key}`"
-                )));
-            }
-            if vfk.child_columns.is_empty()
-                || vfk.parent_columns.is_empty()
-                || vfk.child_columns.len() != vfk.parent_columns.len()
-            {
-                return Err(ServerError::Validation(format!(
-                    "subsetting virtual foreign key `{trimmed_name}` must have non-empty child_columns and parent_columns of equal length"
-                )));
-            }
-            if vfk.child_columns.iter().any(|c| c.trim().is_empty())
-                || vfk.parent_columns.iter().any(|c| c.trim().is_empty())
-            {
-                return Err(ServerError::Validation(format!(
-                    "subsetting virtual foreign key `{trimmed_name}` contains an empty column identifier"
-                )));
-            }
+    }
+
+    let mut seen_vfk_names: BTreeSet<&str> = BTreeSet::new();
+    for vfk in definition.effective_virtual_foreign_keys() {
+        let trimmed_name = vfk.name.trim();
+        if trimmed_name.is_empty()
+            || vfk.child_schema.trim().is_empty()
+            || vfk.child_table.trim().is_empty()
+            || vfk.parent_schema.trim().is_empty()
+            || vfk.parent_table.trim().is_empty()
+        {
+            return Err(ServerError::Validation(
+                "virtual_foreign_keys entries must have non-empty name, child_schema, child_table, parent_schema, and parent_table".to_owned(),
+            ));
+        }
+        if !seen_vfk_names.insert(trimmed_name) {
+            return Err(ServerError::Validation(format!(
+                "virtual_foreign_keys contains duplicate edge name `{trimmed_name}`"
+            )));
+        }
+        let child_key = format!("{}.{}", vfk.child_schema, vfk.child_table);
+        if !seen_tables.contains(&child_key) {
+            return Err(ServerError::Validation(format!(
+                "virtual foreign key `{trimmed_name}` references unselected child table `{child_key}`"
+            )));
+        }
+        let parent_key = format!("{}.{}", vfk.parent_schema, vfk.parent_table);
+        if !seen_tables.contains(&parent_key) {
+            return Err(ServerError::Validation(format!(
+                "virtual foreign key `{trimmed_name}` references unselected parent table `{parent_key}`"
+            )));
+        }
+        if vfk.child_columns.is_empty()
+            || vfk.parent_columns.is_empty()
+            || vfk.child_columns.len() != vfk.parent_columns.len()
+        {
+            return Err(ServerError::Validation(format!(
+                "virtual foreign key `{trimmed_name}` must have non-empty child_columns and parent_columns of equal length"
+            )));
+        }
+        if vfk.child_columns.iter().any(|c| c.trim().is_empty())
+            || vfk.parent_columns.iter().any(|c| c.trim().is_empty())
+        {
+            return Err(ServerError::Validation(format!(
+                "virtual foreign key `{trimmed_name}` contains an empty column identifier"
+            )));
         }
     }
 
@@ -4528,7 +4535,10 @@ pub fn validate_transform_params(
         ),
         (
             ParamGroup::Categorical,
-            params.max_categories.is_some().then_some("max_categories"),
+            (params.max_categories.is_some()
+                || params.partition_by.is_some()
+                || params.max_partitions.is_some())
+            .then_some("max_categories/partition_by/max_partitions"),
         ),
         (
             ParamGroup::CustomCategorical,
@@ -4684,6 +4694,27 @@ pub fn validate_transform_params(
 
     if let Err(reason) = unbak_policy::validate_max_categories(params.max_categories) {
         return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+    }
+
+    if let Err(reason) = unbak_policy::validate_max_partitions(params.max_partitions) {
+        return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+    }
+
+    if let Some(partition_cols) = params.partition_by.as_ref() {
+        let mut seen = BTreeSet::new();
+        for raw_col in partition_cols {
+            let trimmed = raw_col.trim();
+            if trimmed.is_empty() {
+                return Err(ServerError::Validation(format!(
+                    "{target_desc} `partition_by` cannot contain empty column names"
+                )));
+            }
+            if !seen.insert(trimmed) {
+                return Err(ServerError::Validation(format!(
+                    "{target_desc} `partition_by` contains duplicate column `{trimmed}`"
+                )));
+            }
+        }
     }
 
     if action == ColumnAction::CustomCategorical {
@@ -6963,8 +6994,40 @@ pub fn action_supports_consistent_with(
     }
 }
 
-/// Clone `params` with any top-level or nested `consistent_with` column bindings removed,
-/// returning `None` if the resulting [`TransformParams`] is empty.
+/// Returns `true` if `params` (or any nested `path_rules` / `regex_rules` sub-rule) contains
+/// a table-scoped `partition_by` column binding.
+#[must_use]
+pub fn transform_params_has_partition_by(params: &TransformParams) -> bool {
+    if params
+        .partition_by
+        .as_ref()
+        .is_some_and(|cols| !cols.is_empty())
+    {
+        return true;
+    }
+    if params.path_rules.as_ref().is_some_and(|rules| {
+        rules.iter().any(|rule| {
+            rule.transform_params
+                .as_deref()
+                .is_some_and(transform_params_has_partition_by)
+        })
+    }) {
+        return true;
+    }
+    params.regex_rules.as_ref().is_some_and(|rules| {
+        rules.iter().any(|rule| {
+            rule.groups.iter().any(|group| {
+                group
+                    .transform_params
+                    .as_deref()
+                    .is_some_and(transform_params_has_partition_by)
+            })
+        })
+    })
+}
+
+/// Clone `params` with any top-level or nested table-scoped column bindings (`consistent_with`,
+/// `partition_by`) removed, returning `None` if the resulting [`TransformParams`] is empty.
 #[must_use]
 pub fn strip_consistent_with_from_params(
     params: Option<&TransformParams>,
@@ -6972,6 +7035,7 @@ pub fn strip_consistent_with_from_params(
     let params = params?;
     let mut cleaned = params.clone();
     cleaned.consistent_with = None;
+    cleaned.partition_by = None;
     if let Some(rules) = cleaned.path_rules.as_mut() {
         for rule in rules {
             rule.transform_params =
@@ -6991,8 +7055,9 @@ pub fn strip_consistent_with_from_params(
 }
 
 /// Apply a workspace preset's `transform_params` onto a target column rule without ever copying
-/// a legacy `consistent_with` value from the preset, while preserving the target column's
-/// existing `consistent_with` binding when `action` and the preset parameters support it.
+/// legacy table-scoped bindings (`consistent_with`, `partition_by`) from the preset, while
+/// preserving the target column's existing bindings when `action` and the preset parameters
+/// support them.
 #[must_use]
 pub fn apply_preset_params_preserving_consistent_with(
     action: ColumnAction,
@@ -7009,6 +7074,19 @@ pub fn apply_preset_params_preserving_consistent_with(
     {
         let target = next.get_or_insert_with(TransformParams::default);
         target.consistent_with = Some(binding.to_owned());
+    }
+    if action == ColumnAction::Categorical
+        && let Some(existing_partitions) = existing_params.and_then(|p| p.partition_by.as_ref())
+    {
+        let cleaned_partitions: Vec<String> = existing_partitions
+            .iter()
+            .map(|c| c.trim().to_owned())
+            .filter(|c| !c.is_empty())
+            .collect();
+        if !cleaned_partitions.is_empty() {
+            let target = next.get_or_insert_with(TransformParams::default);
+            target.partition_by = Some(cleaned_partitions);
+        }
     }
     next.filter(|p| !p.is_empty())
 }
@@ -7075,6 +7153,12 @@ pub fn validate_custom_transform_preset(
         if transform_params_has_consistent_with(params) {
             return Err(ServerError::Validation(
                 "workspace transform presets cannot store table-scoped `consistent_with` column bindings"
+                    .to_owned(),
+            ));
+        }
+        if transform_params_has_partition_by(params) {
+            return Err(ServerError::Validation(
+                "workspace transform presets cannot store table-scoped `partition_by` column bindings"
                     .to_owned(),
             ));
         }
@@ -7310,9 +7394,11 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
+            virtual_foreign_keys: Vec::new(),
         }
     }
 
@@ -7664,7 +7750,8 @@ mod tests {
                 PolicyEnvironment::ProdAnalytics,
                 &PolicyDefinition {
                     tables: vec![],
-                    subsetting: None
+                    subsetting: None,
+                    virtual_foreign_keys: Vec::new(),
                 }
             )
             .is_err()
@@ -7728,6 +7815,7 @@ mod tests {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         }],
                         rows: vec![],
                     },
@@ -7746,6 +7834,7 @@ mod tests {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         }],
                         rows: vec![],
                     },
@@ -7763,6 +7852,7 @@ mod tests {
                     cycle_break_edges: vec![],
                     virtual_foreign_keys: vec![],
                 }),
+                virtual_foreign_keys: Vec::new(),
             };
             assert!(validate_policy_definition(PolicyEnvironment::LowerEnv, &sub_def).is_ok());
 
@@ -8527,11 +8617,13 @@ mod tests {
                             transform_params: None,
                             preset_id: None,
                             comment: None,
+                            fk_override: false,
                         })
                         .collect(),
                     rows: Vec::new(),
                 })
                 .collect(),
+            virtual_foreign_keys: Vec::new(),
         };
         let policy_version = PolicyVersion {
             id: Uuid::new_v4(),
@@ -9970,6 +10062,8 @@ mod tests {
             preserve_nulls: None,
             values: None,
             max_categories: None,
+            partition_by: None,
+            max_partitions: None,
             consistent_with: None,
         };
 
@@ -10273,10 +10367,12 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment,
+                    fk_override: false,
                 }],
                 rows: vec![],
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
 
         assert!(
@@ -10345,6 +10441,7 @@ mod tests {
                     transform_params: None,
                     preset_id: None,
                     comment: None,
+                    fk_override: false,
                 }],
                 rows: vec![crate::models::PolicyRowRule {
                     when: Some("status = 'VIP'".to_owned()),
@@ -10363,6 +10460,7 @@ mod tests {
                 }],
             }],
             subsetting: None,
+            virtual_foreign_keys: Vec::new(),
         };
         let row_err =
             validate_policy_definition(PolicyEnvironment::ProdAnalytics, &row_override_def)
@@ -10882,5 +10980,192 @@ mod tests {
             Some(&target_existing),
         );
         assert_eq!(applied_redact, Some(redact_preset));
+    }
+
+    #[test]
+    fn validates_policy_level_virtual_foreign_keys_without_subsetting() {
+        let valid = PolicyDefinition {
+            subsetting: None,
+            virtual_foreign_keys: vec![crate::models::PolicyVirtualForeignKey {
+                name: "vfk_claims_patient".to_owned(),
+                child_schema: "dbo".to_owned(),
+                child_table: "claims".to_owned(),
+                child_columns: vec!["patient_id".to_owned()],
+                parent_schema: "dbo".to_owned(),
+                parent_table: "patients".to_owned(),
+                parent_columns: vec!["patient_id".to_owned()],
+            }],
+            tables: vec![
+                PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "patients".to_owned(),
+                    mode: crate::models::TableMode::DeIdentify,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "patient_id".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Tokenize,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    }],
+                    rows: Vec::new(),
+                },
+                PolicyTableRule {
+                    schema_name: "dbo".to_owned(),
+                    table_name: "claims".to_owned(),
+                    mode: crate::models::TableMode::DeIdentify,
+                    entity_type: None,
+                    entity_key_column: None,
+                    columns: vec![PolicyColumnRule {
+                        column: "patient_id".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Tokenize,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    }],
+                    rows: Vec::new(),
+                },
+            ],
+        };
+        validate_policy_definition(PolicyEnvironment::LowerEnv, &valid)
+            .expect("valid policy-level virtual FK should pass validation");
+
+        let mismatched_arity = PolicyDefinition {
+            virtual_foreign_keys: vec![crate::models::PolicyVirtualForeignKey {
+                name: "vfk_bad_arity".to_owned(),
+                child_schema: "dbo".to_owned(),
+                child_table: "claims".to_owned(),
+                child_columns: vec!["tenant_id".to_owned(), "patient_id".to_owned()],
+                parent_schema: "dbo".to_owned(),
+                parent_table: "patients".to_owned(),
+                parent_columns: vec!["patient_id".to_owned()],
+            }],
+            ..valid
+        };
+        let err = validate_policy_definition(PolicyEnvironment::LowerEnv, &mismatched_arity)
+            .expect_err("mismatched virtual FK column arity must fail validation");
+        assert!(err.to_string().contains("equal length"));
+    }
+
+    #[test]
+    fn validate_categorical_partition_params_and_preset_stripping() {
+        let valid = TransformParams {
+            max_categories: Some(128),
+            partition_by: Some(vec!["department".to_owned(), "age_band".to_owned()]),
+            max_partitions: Some(512),
+            ..Default::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Categorical,
+                &valid,
+                None,
+                None,
+                "column `diagnosis_code`"
+            )
+            .is_ok()
+        );
+
+        // Out-of-range max_partitions rejected.
+        for bad_cap in [0usize, 10_001] {
+            let bad = TransformParams {
+                max_partitions: Some(bad_cap),
+                ..Default::default()
+            };
+            assert!(
+                validate_transform_params(
+                    ColumnAction::Categorical,
+                    &bad,
+                    None,
+                    None,
+                    "column `diagnosis_code`"
+                )
+                .is_err()
+            );
+        }
+
+        // Duplicate or empty partition_by entries rejected.
+        let dup = TransformParams {
+            partition_by: Some(vec!["department".to_owned(), "department".to_owned()]),
+            ..Default::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Categorical,
+                &dup,
+                None,
+                None,
+                "column `diagnosis_code`"
+            )
+            .is_err()
+        );
+        let empty = TransformParams {
+            partition_by: Some(vec!["   ".to_owned()]),
+            ..Default::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Categorical,
+                &empty,
+                None,
+                None,
+                "column `diagnosis_code`"
+            )
+            .is_err()
+        );
+
+        // Non-categorical actions reject partition_by and max_partitions.
+        assert!(
+            validate_transform_params(ColumnAction::Noise, &valid, None, None, "column `amount`")
+                .is_err()
+        );
+
+        // Workspace custom presets reject partition_by.
+        assert!(
+            validate_custom_transform_preset(
+                "Partitioned Diag",
+                "desc",
+                ColumnAction::Categorical,
+                None,
+                Some(&valid),
+            )
+            .is_err()
+        );
+
+        // Stripping removes partition_by while keeping max_categories and max_partitions.
+        let stripped = strip_consistent_with_from_params(Some(&valid)).expect("non-empty");
+        assert_eq!(stripped.partition_by, None);
+        assert_eq!(stripped.max_categories, Some(128));
+        assert_eq!(stripped.max_partitions, Some(512));
+
+        // Applying a categorical preset preserves the active column's partition_by binding.
+        let preset_params = TransformParams {
+            max_categories: Some(256),
+            max_partitions: Some(1024),
+            partition_by: Some(vec!["legacy_col".to_owned()]),
+            ..Default::default()
+        };
+        let existing_col = TransformParams {
+            partition_by: Some(vec!["department".to_owned()]),
+            ..Default::default()
+        };
+        let applied = apply_preset_params_preserving_consistent_with(
+            ColumnAction::Categorical,
+            Some(&preset_params),
+            Some(&existing_col),
+        )
+        .expect("applied");
+        assert_eq!(applied.max_categories, Some(256));
+        assert_eq!(applied.max_partitions, Some(1024));
+        assert_eq!(applied.partition_by, Some(vec!["department".to_owned()]));
     }
 }
