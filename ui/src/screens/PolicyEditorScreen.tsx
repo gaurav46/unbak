@@ -116,6 +116,7 @@ import {
   Heading,
 } from '../components/FormControls';
 import { InlineDisclosure } from '../components/InlineDisclosure';
+import { useDisclosureFocus } from '../components/useDisclosureFocus';
 import {
   defaultIncrementalConfig,
   IncrementalTableModeConfig,
@@ -760,6 +761,7 @@ export function PolicyEditorScreen({
               hasApprover={governanceReadiness.hasApprover}
               onNavigate={onNavigate}
               onScreenMessage={setScreenMessage}
+              policiesHeadingRef={policiesHeadingRef}
             />
           ) : (
             !policiesQuery.isLoading &&
@@ -1720,6 +1722,7 @@ interface PolicyVersionEditorProps {
   onScreenMessage?: (
     message: { tone: 'ok' | 'error'; text: string; action?: LiveStatusAction } | null,
   ) => void;
+  policiesHeadingRef?: RefObject<HTMLHeadingElement | null>;
 }
 
 function PolicyVersionEditor({
@@ -1735,6 +1738,7 @@ function PolicyVersionEditor({
   hasApprover,
   onNavigate,
   onScreenMessage,
+  policiesHeadingRef,
 }: PolicyVersionEditorProps) {
   const user = useCurrentUser();
   const announce = useLiveAnnounce();
@@ -1791,8 +1795,11 @@ function PolicyVersionEditor({
   const { run: runSaveVersion } = saveVersionLock;
   const submitApprovalLock = useSubmissionLock();
   const saveDetailsLock = useSubmissionLock();
+  const { isLocked: isSaveDetailsLocked } = saveDetailsLock;
   const cloneLock = useSubmissionLock();
+  const { isLocked: isCloneLocked } = cloneLock;
   const archiveLock = useSubmissionLock();
+  const { isLocked: isArchiveLocked } = archiveLock;
   const restoreLock = useSubmissionLock();
   const [cloneNameError, setCloneNameError] = useState<string | null>(null);
   const [cloneError, setCloneError] = useState<string | null>(null);
@@ -1801,6 +1808,128 @@ function PolicyVersionEditor({
   const [archiveModePending, setArchiveModePending] = useState<'clean' | 'discard' | 'save' | null>(
     null,
   );
+  const policyHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const restoreButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  const handleEditOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      if (!nextOpen) {
+        if (isSaveDetailsLocked() || updatePolicy.isPending) return;
+        setActivePanel('none');
+        return;
+      }
+      setEditName(policy.name);
+      setEditDescription(policy.description);
+      setEditEnvironment(policy.environment);
+      setEditTargetMode(policy.target_mode);
+      setEditSinkId(policy.sink_id);
+      setEditNameError(null);
+      setEditError(null);
+      setCloneSavedSourceVersion(null);
+      setActivePanel('edit');
+    },
+    [
+      isSaveDetailsLocked,
+      updatePolicy.isPending,
+      policy.name,
+      policy.description,
+      policy.environment,
+      policy.target_mode,
+      policy.sink_id,
+    ],
+  );
+
+  const handleCloneOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      if (!nextOpen) {
+        if (isCloneLocked() || clonePolicy.isPending) return;
+        setCloneSavedSourceVersion(null);
+        setActivePanel('none');
+        return;
+      }
+      setCloneName(`${policy.name} (Copy)`);
+      setCloneDescription(policy.description);
+      setCloneEnvironment(policy.environment);
+      setCloneSinkId(policy.sink_id);
+      setCloneCopyRules(policy.latest_version > 0);
+      setCloneSavedSourceVersion(null);
+      setCloneDraftMode('carry');
+      setCloneNameError(null);
+      setCloneError(null);
+      setActivePanel('clone');
+    },
+    [
+      isCloneLocked,
+      clonePolicy.isPending,
+      policy.name,
+      policy.description,
+      policy.environment,
+      policy.sink_id,
+      policy.latest_version,
+    ],
+  );
+
+  const handleArchiveOpenChange = useCallback(
+    (nextOpen: boolean) => {
+      if (!nextOpen) {
+        if (isArchiveLocked() || archivePolicy.isPending || archiveModePending !== null) return;
+        setActivePanel('none');
+        return;
+      }
+      setArchiveError(null);
+      setCloneSavedSourceVersion(null);
+      setActivePanel('archive');
+    },
+    [isArchiveLocked, archivePolicy.isPending, archiveModePending],
+  );
+
+  const focusPoliciesHeadingFallback = useCallback(() => {
+    const heading = policiesHeadingRef?.current;
+    if (!heading || !heading.isConnected) return false;
+    heading.focus();
+    return document.activeElement === heading;
+  }, [policiesHeadingRef]);
+
+  // Declare before archiveDisclosure so Show archived=on moves focus to Restore before the
+  // closing disclosure effect checks whether focus was lost.
+  const armArchiveFocusRestore = useDismissFocusRestore({
+    isVisible: !isArchived,
+    returnFocusRef: restoreButtonRef,
+    fallbackRef: policyHeadingRef,
+    onFallbackFocus: focusPoliciesHeadingFallback,
+    restoreOnUnmount: true,
+  });
+
+  const armCloneFocusRestore = useDismissFocusRestore({
+    isVisible: true,
+    returnFocusRef: policyHeadingRef,
+    fallbackRef: policiesHeadingRef,
+    restoreOnUnmount: true,
+  });
+
+  const editDisclosure = useDisclosureFocus({
+    open: activePanel === 'edit' && canAuthor && !isArchived,
+    onOpenChange: handleEditOpenChange,
+    fallbackFocusRef: policyHeadingRef,
+  });
+
+  const cloneDisclosure = useDisclosureFocus({
+    open: activePanel === 'clone' && canAuthor,
+    onOpenChange: handleCloneOpenChange,
+    fallbackFocusRef: policyHeadingRef,
+  });
+
+  const archiveDisclosure = useDisclosureFocus({
+    open: activePanel === 'archive' && canAuthor && !isArchived,
+    onOpenChange: handleArchiveOpenChange,
+    fallbackFocusRef: policyHeadingRef,
+  });
+
+  const armRestoreFocusRestore = useDismissFocusRestore({
+    isVisible: isArchived,
+    returnFocusRef: editDisclosure.triggerRef,
+    fallbackRef: policyHeadingRef,
+  });
 
   // Columns come from the newest snapshot of the policy's source connection.
   const snapshotsQuery = useSnapshots(policy.connection_id);
@@ -3324,37 +3453,6 @@ function PolicyVersionEditor({
           ? 'Only draft versions can be submitted for approval.'
           : null;
 
-  const openEditPanel = () => {
-    setEditName(policy.name);
-    setEditDescription(policy.description);
-    setEditEnvironment(policy.environment);
-    setEditTargetMode(policy.target_mode);
-    setEditSinkId(policy.sink_id);
-    setEditNameError(null);
-    setEditError(null);
-    setCloneSavedSourceVersion(null);
-    setActivePanel((prev) => (prev === 'edit' ? 'none' : 'edit'));
-  };
-
-  const openClonePanel = () => {
-    setCloneName(`${policy.name} (Copy)`);
-    setCloneDescription(policy.description);
-    setCloneEnvironment(policy.environment);
-    setCloneSinkId(policy.sink_id);
-    setCloneCopyRules(policy.latest_version > 0);
-    setCloneSavedSourceVersion(null);
-    setCloneDraftMode('carry');
-    setCloneNameError(null);
-    setCloneError(null);
-    setActivePanel((prev) => (prev === 'clone' ? 'none' : 'clone'));
-  };
-
-  const openArchivePanel = () => {
-    setArchiveError(null);
-    setCloneSavedSourceVersion(null);
-    setActivePanel((prev) => (prev === 'archive' ? 'none' : 'archive'));
-  };
-
   const handleSaveDetails = async (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
     if (saveDetailsLock.isLocked() || updatePolicy.isPending) return;
@@ -3408,6 +3506,7 @@ function PolicyVersionEditor({
         const trimmedName = cloneName.trim();
         const trimmedDescription = cloneDescription.trim();
         if (dirty && cloneDraftMode === 'carry') {
+          armCloneFocusRestore();
           const cloned = await clonePolicy.mutateAsync({
             sourcePolicyId: policy.id,
             body: {
@@ -3440,6 +3539,7 @@ function PolicyVersionEditor({
           setCloneSavedSourceVersion(saved.version);
           setCloneCopyRules(true);
           onRegisterDirtyGuard?.(null);
+          armCloneFocusRestore();
           const cloned = await clonePolicy.mutateAsync({
             sourcePolicyId: policy.id,
             body: {
@@ -3489,6 +3589,7 @@ function PolicyVersionEditor({
 
         const canCopyRules = cloneSavedSourceVersion !== null || policy.latest_version > 0;
         const shouldCopyRules = canCopyRules && cloneCopyRules;
+        armCloneFocusRestore();
         const cloned = await clonePolicy.mutateAsync({
           sourcePolicyId: policy.id,
           body: {
@@ -3538,6 +3639,7 @@ function PolicyVersionEditor({
           setShowConflictDiff(false);
           onRegisterDirtyGuard?.(null);
         }
+        armArchiveFocusRestore();
         const archived = await archivePolicy.mutateAsync(policy.id);
         setActivePanel('none');
         onScreenMessage?.({
@@ -3565,6 +3667,7 @@ function PolicyVersionEditor({
     await restoreLock.run(async () => {
       setMessage(null);
       try {
+        armRestoreFocusRestore();
         const restored = await restorePolicy.mutateAsync(policy.id);
         setMessage({ tone: 'ok', text: `Restored policy "${restored.name}".` });
       } catch (err) {
@@ -3579,7 +3682,14 @@ function PolicyVersionEditor({
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div>
             <div className="flex flex-wrap items-center gap-2">
-              <Heading level="section">{policy.name}</Heading>
+              <Heading
+                level="section"
+                ref={policyHeadingRef}
+                tabIndex={-1}
+                className="focus-ring-visible"
+              >
+                {policy.name}
+              </Heading>
               {isArchived && (
                 <span className="rounded-full border border-slate-300 bg-slate-100 px-2 py-0.5 text-[11px] font-semibold text-slate-700">
                   Archived
@@ -3651,10 +3761,10 @@ function PolicyVersionEditor({
               <>
                 <button
                   type="button"
-                  aria-expanded={activePanel === 'edit'}
-                  onClick={openEditPanel}
+                  {...editDisclosure.triggerProps}
+                  onClick={editDisclosure.toggle}
                   className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
-                    activePanel === 'edit'
+                    editDisclosure.open
                       ? 'border-indigo-600 bg-indigo-50 text-indigo-700 font-semibold'
                       : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
                   }`}
@@ -3664,10 +3774,10 @@ function PolicyVersionEditor({
                 </button>
                 <button
                   type="button"
-                  aria-expanded={activePanel === 'clone'}
-                  onClick={openClonePanel}
+                  {...cloneDisclosure.triggerProps}
+                  onClick={cloneDisclosure.toggle}
                   className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
-                    activePanel === 'clone'
+                    cloneDisclosure.open
                       ? 'border-indigo-600 bg-indigo-50 text-indigo-700 font-semibold'
                       : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
                   }`}
@@ -3677,10 +3787,10 @@ function PolicyVersionEditor({
                 </button>
                 <button
                   type="button"
-                  aria-expanded={activePanel === 'archive'}
-                  onClick={openArchivePanel}
+                  {...archiveDisclosure.triggerProps}
+                  onClick={archiveDisclosure.toggle}
                   className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
-                    activePanel === 'archive'
+                    archiveDisclosure.open
                       ? 'border-amber-600 bg-amber-50 text-amber-900 font-semibold'
                       : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
                   }`}
@@ -3694,10 +3804,10 @@ function PolicyVersionEditor({
               <>
                 <button
                   type="button"
-                  aria-expanded={activePanel === 'clone'}
-                  onClick={openClonePanel}
+                  {...cloneDisclosure.triggerProps}
+                  onClick={cloneDisclosure.toggle}
                   className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-1 text-xs font-medium transition-colors ${
-                    activePanel === 'clone'
+                    cloneDisclosure.open
                       ? 'border-indigo-600 bg-indigo-50 text-indigo-700 font-semibold'
                       : 'border-outline bg-white text-slate-700 hover:bg-slate-50'
                   }`}
@@ -3706,6 +3816,7 @@ function PolicyVersionEditor({
                   Clone
                 </button>
                 <ActionButton
+                  ref={restoreButtonRef}
                   tone="outlined"
                   pending={restoreLock.isPending || restorePolicy.isPending}
                   pendingLabel="Restoring…"
@@ -3878,51 +3989,241 @@ function PolicyVersionEditor({
             className="mt-3"
           />
 
-          {activePanel === 'edit' && canAuthor && !isArchived && (
-            <form
-              aria-label="Edit policy details"
-              noValidate
-              onSubmit={(e) => void handleSaveDetails(e)}
-              className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3"
-            >
-              <h3 className="text-xs font-semibold text-slate-800">
-                Edit policy details · {policy.name}
-              </h3>
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                <FormField
-                  id="edit-policy-name"
-                  label="Policy name"
-                  error={editNameError}
-                  labelClassName="text-[11px] font-medium text-slate-600"
-                >
-                  {(fieldProps) => (
+          {editDisclosure.open && (
+            <div {...editDisclosure.panelProps}>
+              <form
+                aria-label="Edit policy details"
+                noValidate
+                onSubmit={(e) => void handleSaveDetails(e)}
+                className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3"
+              >
+                <h3 className="text-xs font-semibold text-slate-800">
+                  Edit policy details · {policy.name}
+                </h3>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                  <FormField
+                    id="edit-policy-name"
+                    label="Policy name"
+                    error={editNameError}
+                    labelClassName="text-[11px] font-medium text-slate-600"
+                  >
+                    {(fieldProps) => (
+                      <TextInput
+                        {...fieldProps}
+                        required
+                        value={editName}
+                        onChange={(e) => {
+                          setEditName(e.target.value);
+                          setEditNameError(null);
+                        }}
+                        className="w-full bg-white text-xs"
+                      />
+                    )}
+                  </FormField>
+                  <label className="block text-[11px] font-medium text-slate-600">
+                    Description
                     <TextInput
-                      {...fieldProps}
-                      required
-                      value={editName}
-                      onChange={(e) => {
-                        setEditName(e.target.value);
-                        setEditNameError(null);
-                      }}
-                      className="w-full bg-white text-xs"
+                      value={editDescription}
+                      onChange={(e) => setEditDescription(e.target.value)}
+                      className="mt-1 w-full bg-white text-xs"
                     />
+                  </label>
+                  {policy.latest_version === 0 && (
+                    <>
+                      <label className="block text-[11px] font-medium text-slate-600">
+                        Environment
+                        <Select
+                          value={editEnvironment}
+                          onChange={(e) => setEditEnvironment(e.target.value as PolicyEnvironment)}
+                          className="mt-1 w-full bg-white text-xs"
+                        >
+                          <option value="lower-env">{formatPolicyEnvironment('lower-env')}</option>
+                          <option value="prod-analytics">
+                            {formatPolicyEnvironment('prod-analytics')}
+                          </option>
+                        </Select>
+                      </label>
+                      <label className="block text-[11px] font-medium text-slate-600">
+                        Target sink
+                        <Select
+                          value={editSinkId}
+                          onChange={(e) => setEditSinkId(e.target.value)}
+                          className="mt-1 w-full bg-white text-xs"
+                        >
+                          {sinks.map((s) => (
+                            <option key={s.id} value={s.id}>
+                              {s.name}
+                            </option>
+                          ))}
+                        </Select>
+                      </label>
+                      <label className="block text-[11px] font-medium text-slate-600">
+                        Target mode
+                        <Select
+                          value={editTargetMode}
+                          onChange={(e) => setEditTargetMode(e.target.value as TargetMode)}
+                          className="mt-1 w-full bg-white text-xs"
+                        >
+                          <option value="raw">{formatTargetMode('raw')}</option>
+                          <option value="lake">{formatTargetMode('lake')}</option>
+                        </Select>
+                      </label>
+                    </>
                   )}
-                </FormField>
-                <label className="block text-[11px] font-medium text-slate-600">
-                  Description
-                  <TextInput
-                    value={editDescription}
-                    onChange={(e) => setEditDescription(e.target.value)}
-                    className="mt-1 w-full bg-white text-xs"
-                  />
-                </label>
-                {policy.latest_version === 0 && (
-                  <>
+                </div>
+                <FormErrorSummary error={editError} />
+                <div className="flex items-center justify-end gap-2 border-t border-slate-200/80 pt-3">
+                  <OutlinedButton
+                    disabled={saveDetailsLock.isPending || updatePolicy.isPending}
+                    onClick={editDisclosure.close}
+                  >
+                    Cancel
+                  </OutlinedButton>
+                  <ActionButton
+                    type="submit"
+                    pending={saveDetailsLock.isPending || updatePolicy.isPending}
+                    pendingLabel="Saving…"
+                  >
+                    Save details
+                  </ActionButton>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {cloneDisclosure.open && (
+            <div {...cloneDisclosure.panelProps}>
+              <form
+                aria-label="Clone policy"
+                noValidate
+                onSubmit={(e) => void handleCreateClone(e)}
+                className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4"
+              >
+                <h3 className="mb-3 text-xs font-semibold text-slate-800">
+                  Clone policy from {policy.name}
+                </h3>
+                {dirty && (
+                  <fieldset
+                    data-testid="clone-draft-disposition"
+                    className="mb-3.5 rounded-lg border border-amber-300 bg-amber-50/80 p-3.5"
+                  >
+                    <legend className="sr-only">How to handle unsaved draft edits</legend>
+                    <div className="mb-2.5 flex items-start gap-2 text-xs font-semibold text-amber-950">
+                      <TriangleExclamationPoint
+                        className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                        aria-hidden="true"
+                      />
+                      <span>You have unsaved draft edits</span>
+                    </div>
+                    <div className="space-y-2 pl-6">
+                      <div className="flex items-start gap-2.5">
+                        <input
+                          id={`clone-draft-mode-carry-${policy.id}`}
+                          type="radio"
+                          name="clone-draft-mode"
+                          value="carry"
+                          checked={cloneDraftMode === 'carry'}
+                          onChange={() => setCloneDraftMode('carry')}
+                          className="mt-0.5 h-3.5 w-3.5 border-amber-400 text-indigo-600 focus:ring-indigo-500"
+                        />
+                        <label
+                          htmlFor={`clone-draft-mode-carry-${policy.id}`}
+                          className="cursor-pointer text-xs"
+                        >
+                          <span className="block font-medium text-slate-900">
+                            Carry unsaved edits to clone as draft
+                          </span>
+                          <span className="block text-[11px] text-amber-900/90">
+                            Creates the new policy with your local edits ready to review and save.
+                          </span>
+                        </label>
+                      </div>
+                      <div className="flex items-start gap-2.5">
+                        <input
+                          id={`clone-draft-mode-save-${policy.id}`}
+                          type="radio"
+                          name="clone-draft-mode"
+                          value="save_first"
+                          checked={cloneDraftMode === 'save_first'}
+                          onChange={() => setCloneDraftMode('save_first')}
+                          className="mt-0.5 h-3.5 w-3.5 border-amber-400 text-indigo-600 focus:ring-indigo-500"
+                        />
+                        <label
+                          htmlFor={`clone-draft-mode-save-${policy.id}`}
+                          className="cursor-pointer text-xs"
+                        >
+                          <span className="block font-medium text-slate-900">
+                            Save as v{policy.latest_version + 1} first, then clone v
+                            {policy.latest_version + 1}
+                          </span>
+                          <span className="block text-[11px] text-amber-900/90">
+                            Saves draft v{policy.latest_version + 1} on this policy, then clones v
+                            {policy.latest_version + 1} into the new policy.
+                          </span>
+                        </label>
+                      </div>
+                      <div className="flex items-start gap-2.5">
+                        <input
+                          id={`clone-draft-mode-saved-${policy.id}`}
+                          type="radio"
+                          name="clone-draft-mode"
+                          value="clone_saved"
+                          checked={cloneDraftMode === 'clone_saved'}
+                          onChange={() => setCloneDraftMode('clone_saved')}
+                          className="mt-0.5 h-3.5 w-3.5 border-amber-400 text-indigo-600 focus:ring-indigo-500"
+                        />
+                        <label
+                          htmlFor={`clone-draft-mode-saved-${policy.id}`}
+                          className="cursor-pointer text-xs"
+                        >
+                          <span className="block font-medium text-slate-900">
+                            Clone saved v{policy.latest_version} and keep edits here
+                          </span>
+                          <span className="block text-[11px] text-amber-900/90">
+                            Clones the last saved version and leaves your local edits untouched on
+                            this policy.
+                          </span>
+                        </label>
+                      </div>
+                    </div>
+                  </fieldset>
+                )}
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+                  <div className="space-y-3">
+                    <FormField
+                      id="clone-policy-name"
+                      label="New policy name"
+                      error={cloneNameError}
+                      labelClassName="text-[11px] font-medium text-slate-600"
+                    >
+                      {(fieldProps) => (
+                        <TextInput
+                          {...fieldProps}
+                          required
+                          value={cloneName}
+                          onChange={(e) => {
+                            setCloneName(e.target.value);
+                            setCloneNameError(null);
+                          }}
+                          className="w-full bg-white text-xs"
+                        />
+                      )}
+                    </FormField>
+                    <label className="block text-[11px] font-medium text-slate-600">
+                      Description
+                      <TextInput
+                        value={cloneDescription}
+                        onChange={(e) => setCloneDescription(e.target.value)}
+                        className="mt-1 w-full bg-white text-xs"
+                      />
+                    </label>
+                  </div>
+                  <div className="space-y-3">
                     <label className="block text-[11px] font-medium text-slate-600">
                       Environment
                       <Select
-                        value={editEnvironment}
-                        onChange={(e) => setEditEnvironment(e.target.value as PolicyEnvironment)}
+                        value={cloneEnvironment}
+                        onChange={(e) => setCloneEnvironment(e.target.value as PolicyEnvironment)}
                         className="mt-1 w-full bg-white text-xs"
                       >
                         <option value="lower-env">{formatPolicyEnvironment('lower-env')}</option>
@@ -3934,8 +4235,8 @@ function PolicyVersionEditor({
                     <label className="block text-[11px] font-medium text-slate-600">
                       Target sink
                       <Select
-                        value={editSinkId}
-                        onChange={(e) => setEditSinkId(e.target.value)}
+                        value={cloneSinkId}
+                        onChange={(e) => setCloneSinkId(e.target.value)}
                         className="mt-1 w-full bg-white text-xs"
                       >
                         {sinks.map((s) => (
@@ -3945,343 +4246,158 @@ function PolicyVersionEditor({
                         ))}
                       </Select>
                     </label>
-                    <label className="block text-[11px] font-medium text-slate-600">
-                      Target mode
-                      <Select
-                        value={editTargetMode}
-                        onChange={(e) => setEditTargetMode(e.target.value as TargetMode)}
-                        className="mt-1 w-full bg-white text-xs"
-                      >
-                        <option value="raw">{formatTargetMode('raw')}</option>
-                        <option value="lake">{formatTargetMode('lake')}</option>
-                      </Select>
-                    </label>
-                  </>
-                )}
-              </div>
-              <FormErrorSummary error={editError} />
-              <div className="flex items-center justify-end gap-2 border-t border-slate-200/80 pt-3">
-                <OutlinedButton
-                  disabled={saveDetailsLock.isPending || updatePolicy.isPending}
-                  onClick={() => setActivePanel('none')}
-                >
-                  Cancel
-                </OutlinedButton>
-                <ActionButton
-                  type="submit"
-                  pending={saveDetailsLock.isPending || updatePolicy.isPending}
-                  pendingLabel="Saving…"
-                >
-                  Save details
-                </ActionButton>
-              </div>
-            </form>
-          )}
-
-          {activePanel === 'clone' && canAuthor && (
-            <form
-              aria-label="Clone policy"
-              noValidate
-              onSubmit={(e) => void handleCreateClone(e)}
-              className="mt-4 rounded-xl border border-slate-200 bg-slate-50/70 p-4"
-            >
-              <h3 className="mb-3 text-xs font-semibold text-slate-800">
-                Clone policy from {policy.name}
-              </h3>
-              {dirty && (
-                <fieldset
-                  data-testid="clone-draft-disposition"
-                  className="mb-3.5 rounded-lg border border-amber-300 bg-amber-50/80 p-3.5"
-                >
-                  <legend className="sr-only">How to handle unsaved draft edits</legend>
-                  <div className="mb-2.5 flex items-start gap-2 text-xs font-semibold text-amber-950">
-                    <TriangleExclamationPoint
-                      className="mt-0.5 h-4 w-4 shrink-0 text-amber-700"
+                  </div>
+                </div>
+                {!dirty && cloneSavedSourceVersion !== null && !cloneLock.isPending && (
+                  <div
+                    role="status"
+                    data-testid="clone-saved-version-note"
+                    className="mt-3 flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs text-emerald-900"
+                  >
+                    <CircleCheck
+                      className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700"
                       aria-hidden="true"
                     />
-                    <span>You have unsaved draft edits</span>
+                    <span>
+                      {cloneCopyRules
+                        ? `Draft v${cloneSavedSourceVersion} was saved on "${policy.name}" and will be copied when you retry.`
+                        : `Draft v${cloneSavedSourceVersion} was saved on "${policy.name}". Creating the clone without copying rules will start it at v0.`}
+                    </span>
                   </div>
-                  <div className="space-y-2 pl-6">
-                    <div className="flex items-start gap-2.5">
-                      <input
-                        id={`clone-draft-mode-carry-${policy.id}`}
-                        type="radio"
-                        name="clone-draft-mode"
-                        value="carry"
-                        checked={cloneDraftMode === 'carry'}
-                        onChange={() => setCloneDraftMode('carry')}
-                        className="mt-0.5 h-3.5 w-3.5 border-amber-400 text-indigo-600 focus:ring-indigo-500"
-                      />
-                      <label
-                        htmlFor={`clone-draft-mode-carry-${policy.id}`}
-                        className="cursor-pointer text-xs"
-                      >
-                        <span className="block font-medium text-slate-900">
-                          Carry unsaved edits to clone as draft
-                        </span>
-                        <span className="block text-[11px] text-amber-900/90">
-                          Creates the new policy with your local edits ready to review and save.
-                        </span>
-                      </label>
-                    </div>
-                    <div className="flex items-start gap-2.5">
-                      <input
-                        id={`clone-draft-mode-save-${policy.id}`}
-                        type="radio"
-                        name="clone-draft-mode"
-                        value="save_first"
-                        checked={cloneDraftMode === 'save_first'}
-                        onChange={() => setCloneDraftMode('save_first')}
-                        className="mt-0.5 h-3.5 w-3.5 border-amber-400 text-indigo-600 focus:ring-indigo-500"
-                      />
-                      <label
-                        htmlFor={`clone-draft-mode-save-${policy.id}`}
-                        className="cursor-pointer text-xs"
-                      >
-                        <span className="block font-medium text-slate-900">
-                          Save as v{policy.latest_version + 1} first, then clone v
-                          {policy.latest_version + 1}
-                        </span>
-                        <span className="block text-[11px] text-amber-900/90">
-                          Saves draft v{policy.latest_version + 1} on this policy, then clones v
-                          {policy.latest_version + 1} into the new policy.
-                        </span>
-                      </label>
-                    </div>
-                    <div className="flex items-start gap-2.5">
-                      <input
-                        id={`clone-draft-mode-saved-${policy.id}`}
-                        type="radio"
-                        name="clone-draft-mode"
-                        value="clone_saved"
-                        checked={cloneDraftMode === 'clone_saved'}
-                        onChange={() => setCloneDraftMode('clone_saved')}
-                        className="mt-0.5 h-3.5 w-3.5 border-amber-400 text-indigo-600 focus:ring-indigo-500"
-                      />
-                      <label
-                        htmlFor={`clone-draft-mode-saved-${policy.id}`}
-                        className="cursor-pointer text-xs"
-                      >
-                        <span className="block font-medium text-slate-900">
-                          Clone saved v{policy.latest_version} and keep edits here
-                        </span>
-                        <span className="block text-[11px] text-amber-900/90">
-                          Clones the last saved version and leaves your local edits untouched on
-                          this policy.
-                        </span>
-                      </label>
-                    </div>
-                  </div>
-                </fieldset>
-              )}
-              <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-                <div className="space-y-3">
-                  <FormField
-                    id="clone-policy-name"
-                    label="New policy name"
-                    error={cloneNameError}
-                    labelClassName="text-[11px] font-medium text-slate-600"
-                  >
-                    {(fieldProps) => (
-                      <TextInput
-                        {...fieldProps}
-                        required
-                        value={cloneName}
-                        onChange={(e) => {
-                          setCloneName(e.target.value);
-                          setCloneNameError(null);
-                        }}
-                        className="w-full bg-white text-xs"
-                      />
-                    )}
-                  </FormField>
-                  <label className="block text-[11px] font-medium text-slate-600">
-                    Description
-                    <TextInput
-                      value={cloneDescription}
-                      onChange={(e) => setCloneDescription(e.target.value)}
-                      className="mt-1 w-full bg-white text-xs"
-                    />
-                  </label>
-                </div>
-                <div className="space-y-3">
-                  <label className="block text-[11px] font-medium text-slate-600">
-                    Environment
-                    <Select
-                      value={cloneEnvironment}
-                      onChange={(e) => setCloneEnvironment(e.target.value as PolicyEnvironment)}
-                      className="mt-1 w-full bg-white text-xs"
-                    >
-                      <option value="lower-env">{formatPolicyEnvironment('lower-env')}</option>
-                      <option value="prod-analytics">
-                        {formatPolicyEnvironment('prod-analytics')}
-                      </option>
-                    </Select>
-                  </label>
-                  <label className="block text-[11px] font-medium text-slate-600">
-                    Target sink
-                    <Select
-                      value={cloneSinkId}
-                      onChange={(e) => setCloneSinkId(e.target.value)}
-                      className="mt-1 w-full bg-white text-xs"
-                    >
-                      {sinks.map((s) => (
-                        <option key={s.id} value={s.id}>
-                          {s.name}
-                        </option>
-                      ))}
-                    </Select>
-                  </label>
-                </div>
-              </div>
-              {!dirty && cloneSavedSourceVersion !== null && !cloneLock.isPending && (
+                )}
+                <FormErrorSummary error={cloneError} className="mt-3" />
                 <div
-                  role="status"
-                  data-testid="clone-saved-version-note"
-                  className="mt-3 flex items-start gap-2 rounded-lg border border-emerald-200 bg-emerald-50/80 px-3 py-2 text-xs text-emerald-900"
+                  className={`mt-3.5 flex flex-wrap items-center gap-3 border-t border-slate-200/80 pt-3 ${
+                    dirty ? 'justify-end' : 'justify-between'
+                  }`}
                 >
-                  <CircleCheck
-                    className="mt-0.5 h-4 w-4 shrink-0 text-emerald-700"
-                    aria-hidden="true"
-                  />
-                  <span>
-                    {cloneCopyRules
-                      ? `Draft v${cloneSavedSourceVersion} was saved on "${policy.name}" and will be copied when you retry.`
-                      : `Draft v${cloneSavedSourceVersion} was saved on "${policy.name}". Creating the clone without copying rules will start it at v0.`}
-                  </span>
-                </div>
-              )}
-              <FormErrorSummary error={cloneError} className="mt-3" />
-              <div
-                className={`mt-3.5 flex flex-wrap items-center gap-3 border-t border-slate-200/80 pt-3 ${
-                  dirty ? 'justify-end' : 'justify-between'
-                }`}
-              >
-                {!dirty &&
-                  (() => {
-                    const cloneSourceVersion =
-                      cloneSavedSourceVersion ??
-                      (policy.latest_version > 0 ? policy.latest_version : null);
-                    return cloneSourceVersion !== null ? (
-                      <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
-                        <Checkbox
-                          checked={cloneCopyRules}
-                          onChange={(e) => setCloneCopyRules(e.target.checked)}
-                        />
-                        <span>
-                          Copy v{cloneSourceVersion} allow-list and column rules as draft v1
+                  {!dirty &&
+                    (() => {
+                      const cloneSourceVersion =
+                        cloneSavedSourceVersion ??
+                        (policy.latest_version > 0 ? policy.latest_version : null);
+                      return cloneSourceVersion !== null ? (
+                        <label className="inline-flex cursor-pointer items-center gap-2 text-xs text-slate-700">
+                          <Checkbox
+                            checked={cloneCopyRules}
+                            onChange={(e) => setCloneCopyRules(e.target.checked)}
+                          />
+                          <span>
+                            Copy v{cloneSourceVersion} allow-list and column rules as draft v1
+                          </span>
+                        </label>
+                      ) : (
+                        <span className="text-xs text-slate-500">
+                          Source policy has no versions yet; clone will start at v0.
                         </span>
-                      </label>
-                    ) : (
-                      <span className="text-xs text-slate-500">
-                        Source policy has no versions yet; clone will start at v0.
-                      </span>
-                    );
-                  })()}
-                <div className="flex items-center gap-2">
+                      );
+                    })()}
+                  <div className="flex items-center gap-2">
+                    <OutlinedButton
+                      disabled={cloneLock.isPending || clonePolicy.isPending}
+                      onClick={cloneDisclosure.close}
+                      size="sm"
+                    >
+                      Cancel
+                    </OutlinedButton>
+                    <ActionButton
+                      type="submit"
+                      pending={cloneLock.isPending || clonePolicy.isPending}
+                      pendingLabel={createVersion.isPending ? 'Saving & cloning…' : 'Cloning…'}
+                      size="sm"
+                    >
+                      Create Clone
+                    </ActionButton>
+                  </div>
+                </div>
+              </form>
+            </div>
+          )}
+
+          {archiveDisclosure.open && (
+            <div {...archiveDisclosure.panelProps}>
+              <div
+                role="region"
+                aria-label="Archive policy confirmation"
+                className="mt-4 rounded-xl border border-amber-300 bg-amber-50/70 p-4 space-y-3"
+              >
+                <div className="flex items-start gap-2.5 text-xs text-amber-950">
+                  <Archive className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
+                  <div>
+                    <p className="font-semibold">Archive &ldquo;{policy.name}&rdquo;?</p>
+                    <p className="mt-0.5 text-amber-900">
+                      The policy will be hidden from the active sidebar and pipeline selectors while
+                      preserving all historical versions, approvals, and runs. You can restore it
+                      later via &ldquo;Show archived&rdquo;.
+                    </p>
+                  </div>
+                </div>
+                {dirty && (
+                  <div
+                    data-testid="archive-dirty-warning"
+                    className="flex items-start gap-2 rounded-lg border border-amber-400/80 bg-amber-100/70 px-3 py-2 text-xs text-amber-950"
+                  >
+                    <TriangleExclamationPoint
+                      className="mt-0.5 h-4 w-4 shrink-0 text-amber-800"
+                      aria-hidden="true"
+                    />
+                    <div>
+                      <p className="font-semibold">You have unsaved draft edits</p>
+                      <p className="mt-0.5 text-amber-900">
+                        Save your local edits as draft v{policy.latest_version + 1} before
+                        archiving, or discard them to archive with the last saved rules.
+                      </p>
+                    </div>
+                  </div>
+                )}
+                {archiveError && (
+                  <p role="alert" className="text-xs font-medium text-rose-700">
+                    {archiveError}
+                  </p>
+                )}
+                <div className="flex flex-wrap items-center justify-end gap-2">
                   <OutlinedButton
-                    disabled={cloneLock.isPending || clonePolicy.isPending}
-                    onClick={() => {
-                      setCloneSavedSourceVersion(null);
-                      setActivePanel('none');
-                    }}
+                    disabled={archiveModePending !== null}
+                    onClick={archiveDisclosure.close}
                     size="sm"
                   >
                     Cancel
                   </OutlinedButton>
-                  <ActionButton
-                    type="submit"
-                    pending={cloneLock.isPending || clonePolicy.isPending}
-                    pendingLabel={createVersion.isPending ? 'Saving & cloning…' : 'Cloning…'}
-                    size="sm"
-                  >
-                    Create Clone
-                  </ActionButton>
-                </div>
-              </div>
-            </form>
-          )}
-
-          {activePanel === 'archive' && canAuthor && !isArchived && (
-            <div
-              role="region"
-              aria-label="Archive policy confirmation"
-              className="mt-4 rounded-xl border border-amber-300 bg-amber-50/70 p-4 space-y-3"
-            >
-              <div className="flex items-start gap-2.5 text-xs text-amber-950">
-                <Archive className="mt-0.5 h-4 w-4 shrink-0 text-amber-700" aria-hidden="true" />
-                <div>
-                  <p className="font-semibold">Archive &ldquo;{policy.name}&rdquo;?</p>
-                  <p className="mt-0.5 text-amber-900">
-                    The policy will be hidden from the active sidebar and pipeline selectors while
-                    preserving all historical versions, approvals, and runs. You can restore it
-                    later via &ldquo;Show archived&rdquo;.
-                  </p>
-                </div>
-              </div>
-              {dirty && (
-                <div
-                  data-testid="archive-dirty-warning"
-                  className="flex items-start gap-2 rounded-lg border border-amber-400/80 bg-amber-100/70 px-3 py-2 text-xs text-amber-950"
-                >
-                  <TriangleExclamationPoint
-                    className="mt-0.5 h-4 w-4 shrink-0 text-amber-800"
-                    aria-hidden="true"
-                  />
-                  <div>
-                    <p className="font-semibold">You have unsaved draft edits</p>
-                    <p className="mt-0.5 text-amber-900">
-                      Save your local edits as draft v{policy.latest_version + 1} before archiving,
-                      or discard them to archive with the last saved rules.
-                    </p>
-                  </div>
-                </div>
-              )}
-              {archiveError && (
-                <p role="alert" className="text-xs font-medium text-rose-700">
-                  {archiveError}
-                </p>
-              )}
-              <div className="flex flex-wrap items-center justify-end gap-2">
-                <OutlinedButton
-                  disabled={archiveModePending !== null}
-                  onClick={() => setActivePanel('none')}
-                  size="sm"
-                >
-                  Cancel
-                </OutlinedButton>
-                {dirty ? (
-                  <>
+                  {dirty ? (
+                    <>
+                      <ActionButton
+                        tone="outlined"
+                        disabled={archiveModePending !== null && archiveModePending !== 'discard'}
+                        pending={archiveModePending === 'discard'}
+                        pendingLabel="Archiving…"
+                        onClick={() => void handleConfirmArchive('discard')}
+                        size="sm"
+                      >
+                        Discard draft &amp; archive
+                      </ActionButton>
+                      <ActionButton
+                        disabled={archiveModePending !== null && archiveModePending !== 'save'}
+                        pending={archiveModePending === 'save'}
+                        pendingLabel={
+                          createVersion.isPending ? 'Saving & archiving…' : 'Archiving…'
+                        }
+                        onClick={() => void handleConfirmArchive('save')}
+                        size="sm"
+                      >
+                        Save as v{policy.latest_version + 1} &amp; archive
+                      </ActionButton>
+                    </>
+                  ) : (
                     <ActionButton
-                      tone="outlined"
-                      disabled={archiveModePending !== null && archiveModePending !== 'discard'}
-                      pending={archiveModePending === 'discard'}
+                      pending={archiveModePending === 'clean' || archivePolicy.isPending}
                       pendingLabel="Archiving…"
-                      onClick={() => void handleConfirmArchive('discard')}
+                      onClick={() => void handleConfirmArchive('clean')}
                       size="sm"
                     >
-                      Discard draft &amp; archive
+                      Confirm Archive
                     </ActionButton>
-                    <ActionButton
-                      disabled={archiveModePending !== null && archiveModePending !== 'save'}
-                      pending={archiveModePending === 'save'}
-                      pendingLabel={createVersion.isPending ? 'Saving & archiving…' : 'Archiving…'}
-                      onClick={() => void handleConfirmArchive('save')}
-                      size="sm"
-                    >
-                      Save as v{policy.latest_version + 1} &amp; archive
-                    </ActionButton>
-                  </>
-                ) : (
-                  <ActionButton
-                    pending={archiveModePending === 'clean' || archivePolicy.isPending}
-                    pendingLabel="Archiving…"
-                    onClick={() => void handleConfirmArchive('clean')}
-                    size="sm"
-                  >
-                    Confirm Archive
-                  </ActionButton>
-                )}
+                  )}
+                </div>
               </div>
             </div>
           )}

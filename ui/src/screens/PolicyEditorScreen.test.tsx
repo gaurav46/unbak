@@ -7272,3 +7272,271 @@ describe('PolicyEditorScreen submission locks and re-entry protection', () => {
     expect(previewBtn).toHaveFocus();
   });
 });
+
+describe('PolicyVersionEditor inline disclosure focus and aria-controls', () => {
+  it('exposes aria-controls on open Edit details, Clone, and Archive triggers and restores focus on Cancel, Escape, and panel switching', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    const editBtn = screen.getByRole('button', { name: /^edit details$/i });
+    const cloneBtn = screen.getByRole('button', { name: /^clone$/i });
+    const archiveBtn = screen.getByRole('button', { name: /^archive$/i });
+
+    // Closed triggers must not set aria-controls to unmounted panels.
+    expect(editBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editBtn).not.toHaveAttribute('aria-controls');
+    expect(cloneBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(cloneBtn).not.toHaveAttribute('aria-controls');
+    expect(archiveBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(archiveBtn).not.toHaveAttribute('aria-controls');
+
+    // Open Edit details: exposes matching aria-controls and focuses Policy name input.
+    await user.click(editBtn);
+    expect(editBtn).toHaveAttribute('aria-expanded', 'true');
+    const editPanelId = editBtn.getAttribute('aria-controls');
+    expect(editPanelId).toBeTruthy();
+    const editPanel = document.getElementById(editPanelId!);
+    expect(editPanel).not.toBeNull();
+    expect(
+      within(editPanel!).getByRole('form', { name: /edit policy details/i }),
+    ).toBeInTheDocument();
+    expect(within(editPanel!).getByLabelText(/policy name/i)).toHaveFocus();
+
+    // Switching directly to Clone moves focus into Clone without Edit stealing focus back.
+    await user.click(cloneBtn);
+    expect(editBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editBtn).not.toHaveAttribute('aria-controls');
+    expect(cloneBtn).toHaveAttribute('aria-expanded', 'true');
+    const clonePanelId = cloneBtn.getAttribute('aria-controls');
+    expect(clonePanelId).toBeTruthy();
+    const clonePanel = document.getElementById(clonePanelId!);
+    expect(clonePanel).not.toBeNull();
+    expect(within(clonePanel!).getByRole('form', { name: /clone policy/i })).toBeInTheDocument();
+    expect(within(clonePanel!).getByLabelText(/new policy name/i)).toHaveFocus();
+
+    // Switching directly to Archive moves focus into Archive (Cancel button).
+    await user.click(archiveBtn);
+    expect(cloneBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(cloneBtn).not.toHaveAttribute('aria-controls');
+    expect(archiveBtn).toHaveAttribute('aria-expanded', 'true');
+    const archivePanelId = archiveBtn.getAttribute('aria-controls');
+    expect(archivePanelId).toBeTruthy();
+    const archivePanel = document.getElementById(archivePanelId!);
+    expect(archivePanel).not.toBeNull();
+    const archiveRegion = within(archivePanel!).getByRole('region', {
+      name: /archive policy confirmation/i,
+    });
+    expect(within(archiveRegion).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
+
+    // Escape closes Archive and returns focus to Archive trigger.
+    await user.keyboard('{Escape}');
+    expect(archiveBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(archiveBtn).not.toHaveAttribute('aria-controls');
+    expect(archiveBtn).toHaveFocus();
+
+    // Cancel closes Edit details and returns focus to Edit details trigger.
+    await user.click(editBtn);
+    const reopenedEditForm = screen.getByRole('form', { name: /edit policy details/i });
+    await user.click(within(reopenedEditForm).getByRole('button', { name: /^cancel$/i }));
+    expect(editBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editBtn).toHaveFocus();
+
+    // Escape closes Clone and returns focus to Clone trigger.
+    await user.click(cloneBtn);
+    expect(screen.getByRole('form', { name: /clone policy/i })).toBeInTheDocument();
+    await user.keyboard('{Escape}');
+    expect(cloneBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(cloneBtn).toHaveFocus();
+
+    // Cancel closes Archive and returns focus to Archive trigger.
+    await user.click(archiveBtn);
+    const reopenedArchiveRegion = screen.getByRole('region', {
+      name: /archive policy confirmation/i,
+    });
+    await user.click(within(reopenedArchiveRegion).getByRole('button', { name: /^cancel$/i }));
+    expect(archiveBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(archiveBtn).toHaveFocus();
+  });
+
+  it('guards Escape while Save details is pending, preserves focus on error, and restores focus on Save details and Clone', async () => {
+    const user = userEvent.setup();
+    let patchAttempts = 0;
+    let resolvePatch: () => void = () => {};
+
+    server.use(
+      http.patch(`${API_BASE}/policies/${POLICY_CLINICAL}`, async ({ request }) => {
+        patchAttempts += 1;
+        const body = (await request.json()) as { name?: string; description?: string };
+        if (patchAttempts === 1) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Temporary conflict saving policy details.' } },
+            { status: 500 },
+          );
+        }
+        await new Promise<void>((resolve) => {
+          resolvePatch = resolve;
+        });
+        return HttpResponse.json({
+          id: POLICY_CLINICAL,
+          name: body.name ?? 'Lower-Env Clinical De-ID',
+          description: body.description ?? '',
+          environment: 'lower-env',
+          target_mode: 'raw',
+          connection_id: CONN_CLAIMS,
+          sink_id: SINK_ICEBERG,
+          latest_version: 3,
+          approved_version: 2,
+          archived_at: null,
+          created_at: '2026-12-26T00:00:00Z',
+          updated_at: '2026-12-26T00:00:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    const editBtn = screen.getByRole('button', { name: /^edit details$/i });
+    await user.click(editBtn);
+    const editForm = screen.getByRole('form', { name: /edit policy details/i });
+
+    // Failed Save details keeps panel mounted and focus preserved (not body).
+    await user.click(within(editForm).getByRole('button', { name: /save details/i }));
+    await waitFor(() =>
+      expect(screen.getByText(/temporary conflict saving policy details/i)).toBeInTheDocument(),
+    );
+    expect(editBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(document.activeElement).not.toBe(document.body);
+
+    // Pending Save details ignores Escape until mutation settles, then restores focus to Edit details.
+    await user.click(within(editForm).getByRole('button', { name: /save details/i }));
+    await waitFor(() => expect(patchAttempts).toBe(2));
+    await user.keyboard('{Escape}');
+    expect(screen.getByRole('form', { name: /edit policy details/i })).toBeInTheDocument();
+
+    resolvePatch();
+    await waitFor(() =>
+      expect(screen.queryByRole('form', { name: /edit policy details/i })).not.toBeInTheDocument(),
+    );
+    expect(editBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(editBtn).toHaveFocus();
+
+    // Clean Clone switches policies and restores focus to Policies heading (never document.body).
+    const cloneBtn = screen.getByRole('button', { name: /^clone$/i });
+    await user.click(cloneBtn);
+    const cloneForm = screen.getByRole('form', { name: /clone policy/i });
+    const cloneNameInput = within(cloneForm).getByLabelText(/new policy name/i);
+    await user.clear(cloneNameInput);
+    await user.type(cloneNameInput, 'Clinical De-ID Keyboard Clone');
+    await user.click(within(cloneForm).getByRole('button', { name: /create clone/i }));
+
+    await screen.findByRole('heading', { name: 'Clinical De-ID Keyboard Clone' });
+    const policiesHeading = screen.getByRole('heading', { name: /^policies$/i });
+    expect(policiesHeading).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+  });
+
+  it('restores focus after Archive (Show archived off and on) and Restore, and preserves focus on Archive/Restore failure', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+
+    const sidebar = screen.getByRole('complementary', { name: /^policies$/i });
+    const policiesHeading = within(sidebar).getByRole('heading', { name: /^policies$/i });
+
+    // 1. Archive failure on bound policy keeps panel mounted and focus preserved.
+    const clinicalArchiveBtn = screen.getByRole('button', { name: /^archive$/i });
+    await user.click(clinicalArchiveBtn);
+    const clinicalArchiveRegion = screen.getByRole('region', {
+      name: /archive policy confirmation/i,
+    });
+    await user.click(
+      within(clinicalArchiveRegion).getByRole('button', { name: /confirm archive/i }),
+    );
+    expect(await within(clinicalArchiveRegion).findByRole('alert')).toHaveTextContent(
+      /clinical-lowerenv-to-clickhouse/i,
+    );
+    expect(clinicalArchiveBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(document.activeElement).not.toBe(document.body);
+
+    // 2. Archive with Show archived OFF hides Analytics Prod Export and restores focus to Policies heading.
+    await user.click(within(sidebar).getByRole('button', { name: /analytics prod export/i }));
+    await screen.findByRole('heading', { name: 'Analytics Prod Export' });
+    await user.click(screen.getByRole('button', { name: /^archive$/i }));
+    const archiveRegion = screen.getByRole('region', { name: /archive policy confirmation/i });
+    await user.click(within(archiveRegion).getByRole('button', { name: /confirm archive/i }));
+
+    await waitFor(() =>
+      expect(screen.getByTestId('policy-status-region')).toHaveTextContent(
+        /archived policy "Analytics Prod Export"/i,
+      ),
+    );
+    expect(policiesHeading).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+
+    // 3. Enable Show archived, select Analytics Prod Export, restore it, then archive again with Show archived ON.
+    await user.click(within(sidebar).getByRole('switch', { name: /show archived/i }));
+    await user.click(
+      await within(sidebar).findByRole('button', { name: /analytics prod export/i }),
+    );
+    await screen.findByRole('heading', { name: 'Analytics Prod Export' });
+    const initialRestoreBtn = screen.getByRole('button', { name: /^restore$/i });
+    await user.click(initialRestoreBtn);
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: /^restore$/i })).not.toBeInTheDocument(),
+    );
+    expect(screen.getByRole('button', { name: /^edit details$/i })).toHaveFocus();
+
+    // Archive with Show archived ON keeps policy mounted and moves focus to Restore button.
+    await user.click(screen.getByRole('button', { name: /^archive$/i }));
+    const prodArchiveRegion = screen.getByRole('region', { name: /archive policy confirmation/i });
+    await user.click(within(prodArchiveRegion).getByRole('button', { name: /confirm archive/i }));
+
+    await waitFor(() => expect(screen.getByTestId('policy-archived-banner')).toBeInTheDocument());
+    const restoreBtn = screen.getByRole('button', { name: /^restore$/i });
+    expect(restoreBtn).toHaveFocus();
+
+    // Archived Clone trigger also exposes aria-controls and restores focus on Escape.
+    const archivedCloneBtn = screen.getByRole('button', { name: /^clone$/i });
+    expect(archivedCloneBtn).not.toHaveAttribute('aria-controls');
+    await user.click(archivedCloneBtn);
+    const archivedClonePanelId = archivedCloneBtn.getAttribute('aria-controls');
+    expect(archivedClonePanelId).toBeTruthy();
+    expect(document.getElementById(archivedClonePanelId!)).not.toBeNull();
+    await user.keyboard('{Escape}');
+    expect(archivedCloneBtn).toHaveFocus();
+
+    // 4. Restore failure keeps Restore button mounted with focus preserved.
+    server.use(
+      http.post(
+        `${API_BASE}/policies/:id/restore`,
+        () =>
+          HttpResponse.json(
+            { error: { code: 'internal', message: 'Restore temporarily unavailable.' } },
+            { status: 500 },
+          ),
+        { once: true },
+      ),
+    );
+
+    restoreBtn.focus();
+    await user.click(restoreBtn);
+    await waitFor(() =>
+      expect(screen.getByTestId('policy-status-alert')).toHaveTextContent(
+        /restore temporarily unavailable/i,
+      ),
+    );
+    expect(restoreBtn).toBeInTheDocument();
+    expect(restoreBtn).toHaveFocus();
+
+    // 5. Restore success unmounts Restore and moves focus to Edit details button.
+    await user.click(restoreBtn);
+    await waitFor(() =>
+      expect(screen.queryByRole('button', { name: /^restore$/i })).not.toBeInTheDocument(),
+    );
+    const restoredEditBtn = screen.getByRole('button', { name: /^edit details$/i });
+    expect(restoredEditBtn).toHaveFocus();
+    expect(document.activeElement).not.toBe(document.body);
+  });
+});
