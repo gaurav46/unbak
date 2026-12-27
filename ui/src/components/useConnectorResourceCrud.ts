@@ -327,151 +327,128 @@ export function useConnectorResourceCrud<
     setEditProbe(null);
   };
 
-  const applyAddValidationFailure = (result: {
-    error?: string;
-    fieldErrors?: ConnectorFieldErrors;
-    firstInvalidFieldIdSuffix?: string;
-  }) => {
-    invalidateAddProbe();
-    const fieldErrors = result.fieldErrors ?? {};
-    const hasFieldErrors = Object.keys(fieldErrors).length > 0;
-    setAddFieldErrors(fieldErrors);
-    setAddError(hasFieldErrors ? null : (result.error ?? null));
-    setAddProbe(null);
-    if (result.firstInvalidFieldIdSuffix) {
-      focusInvalidControl(`add-${idPrefix}-${result.firstInvalidFieldIdSuffix}`);
-    }
-  };
-
-  const applyEditValidationFailure = (
-    itemId: string | null,
-    result: {
+  const applyAddValidationFailure = useCallback(
+    (result: {
       error?: string;
       fieldErrors?: ConnectorFieldErrors;
       firstInvalidFieldIdSuffix?: string;
+    }) => {
+      invalidateAddProbe();
+      const fieldErrors = result.fieldErrors ?? {};
+      const hasFieldErrors = Object.keys(fieldErrors).length > 0;
+      setAddFieldErrors(fieldErrors);
+      setAddError(hasFieldErrors ? null : (result.error ?? null));
+      setAddProbe(null);
+      if (result.firstInvalidFieldIdSuffix) {
+        focusInvalidControl(`add-${idPrefix}-${result.firstInvalidFieldIdSuffix}`);
+      }
     },
-  ) => {
-    invalidateEditProbe();
-    const fieldErrors = result.fieldErrors ?? {};
-    const hasFieldErrors = Object.keys(fieldErrors).length > 0;
-    setEditFieldErrors(fieldErrors);
-    setEditError(hasFieldErrors ? null : (result.error ?? null));
-    setEditProbe(null);
-    if (itemId && result.firstInvalidFieldIdSuffix) {
-      focusInvalidControl(`edit-${idPrefix}-${itemId}-${result.firstInvalidFieldIdSuffix}`);
-    }
-  };
+    [idPrefix, invalidateAddProbe],
+  );
+
+  const applyEditValidationFailure = useCallback(
+    (
+      itemId: string | null,
+      result: {
+        error?: string;
+        fieldErrors?: ConnectorFieldErrors;
+        firstInvalidFieldIdSuffix?: string;
+      },
+    ) => {
+      invalidateEditProbe();
+      const fieldErrors = result.fieldErrors ?? {};
+      const hasFieldErrors = Object.keys(fieldErrors).length > 0;
+      setEditFieldErrors(fieldErrors);
+      setEditError(hasFieldErrors ? null : (result.error ?? null));
+      setEditProbe(null);
+      if (itemId && result.firstInvalidFieldIdSuffix) {
+        focusInvalidControl(`edit-${idPrefix}-${itemId}-${result.firstInvalidFieldIdSuffix}`);
+      }
+    },
+    [idPrefix, invalidateEditProbe],
+  );
+
+  const resetAddAfterSave = useCallback(() => {
+    invalidateAddProbe();
+    const fresh = emptyForm();
+    setAddInitialForm(fresh);
+    setAddForm(fresh);
+    setAddProbe(null);
+    setAddFieldErrors({});
+    setShowFormState(false);
+  }, [emptyForm, invalidateAddProbe]);
+
+  const submitAdd = useCallback(
+    async (
+      options: { mode: 'mutate' } | { mode: 'mutateAsync'; rethrowErrors: boolean },
+    ): Promise<void> => {
+      if (isCreatingRef.current || createMutation.isPending) return;
+      const built = validatePayload(addForm, {
+        requireName: true,
+        validateUuid: !canReadKeys,
+      });
+      if (built.create === undefined) {
+        applyAddValidationFailure(built);
+        if (options.mode === 'mutateAsync' && options.rethrowErrors) {
+          throw new Error(built.error ?? 'Invalid configuration.');
+        }
+        return;
+      }
+      isCreatingRef.current = true;
+      invalidateAddProbe();
+      setAddError(null);
+      setAddFieldErrors({});
+      if (options.mode === 'mutate') {
+        createMutation.mutate(built.create, {
+          onSuccess: () => {
+            isCreatingRef.current = false;
+            resetAddAfterSave();
+          },
+          onError: (err) => {
+            isCreatingRef.current = false;
+            setAddError(errorMessage(err));
+          },
+          onSettled: () => {
+            isCreatingRef.current = false;
+          },
+        });
+        return;
+      }
+      try {
+        await createMutation.mutateAsync(built.create);
+        resetAddAfterSave();
+      } catch (err) {
+        if (options.rethrowErrors) {
+          throw err;
+        }
+        setAddError(errorMessage(err));
+      } finally {
+        isCreatingRef.current = false;
+      }
+    },
+    [
+      addForm,
+      applyAddValidationFailure,
+      canReadKeys,
+      createMutation,
+      invalidateAddProbe,
+      resetAddAfterSave,
+      validatePayload,
+    ],
+  );
 
   const handleCreate = (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (isCreatingRef.current || createMutation.isPending) return;
-    const built = validatePayload(addForm, {
-      requireName: true,
-      validateUuid: !canReadKeys,
-    });
-    if (built.create === undefined) {
-      applyAddValidationFailure(built);
-      return;
-    }
-    isCreatingRef.current = true;
-    invalidateAddProbe();
-    setAddError(null);
-    setAddFieldErrors({});
-    createMutation.mutate(built.create, {
-      onSuccess: () => {
-        isCreatingRef.current = false;
-        invalidateAddProbe();
-        const fresh = emptyForm();
-        setAddInitialForm(fresh);
-        setAddForm(fresh);
-        setAddProbe(null);
-        setAddFieldErrors({});
-        setShowFormState(false);
-      },
-      onError: (err) => {
-        isCreatingRef.current = false;
-        setAddError(errorMessage(err));
-      },
-      onSettled: () => {
-        isCreatingRef.current = false;
-      },
-    });
+    void submitAdd({ mode: 'mutate' });
   };
 
-  const handleCreateWithoutLiveVerification = async () => {
-    if (isCreatingRef.current || createMutation.isPending) return;
-    const built = validatePayload(addForm, {
-      requireName: true,
-      validateUuid: !canReadKeys,
-    });
-    if (built.create === undefined) {
-      applyAddValidationFailure(built);
-      return;
-    }
-    isCreatingRef.current = true;
-    invalidateAddProbe();
-    setAddError(null);
-    setAddFieldErrors({});
-    try {
-      await createMutation.mutateAsync(built.create);
-      invalidateAddProbe();
-      const fresh = emptyForm();
-      setAddInitialForm(fresh);
-      setAddForm(fresh);
-      setAddProbe(null);
-      setAddFieldErrors({});
-      setShowFormState(false);
-    } catch (err) {
-      setAddError(errorMessage(err));
-    } finally {
-      isCreatingRef.current = false;
-    }
-  };
+  const handleCreateWithoutLiveVerification = () =>
+    submitAdd({ mode: 'mutateAsync', rethrowErrors: false });
 
   const saveAddAsync = useCallback(async () => {
-    if (!showForm || isCreatingRef.current || createMutation.isPending) return;
-    const built = validatePayload(addForm, {
-      requireName: true,
-      validateUuid: !canReadKeys,
-    });
-    if (built.create === undefined) {
-      invalidateAddProbe();
-      const fieldErrors = built.fieldErrors ?? {};
-      const hasFieldErrors = Object.keys(fieldErrors).length > 0;
-      setAddFieldErrors(fieldErrors);
-      setAddError(hasFieldErrors ? null : (built.error ?? null));
-      setAddProbe(null);
-      if (built.firstInvalidFieldIdSuffix) {
-        focusInvalidControl(`add-${idPrefix}-${built.firstInvalidFieldIdSuffix}`);
-      }
-      throw new Error(built.error ?? 'Invalid configuration.');
-    }
-    isCreatingRef.current = true;
-    invalidateAddProbe();
-    setAddError(null);
-    setAddFieldErrors({});
-    try {
-      await createMutation.mutateAsync(built.create);
-      invalidateAddProbe();
-      const fresh = emptyForm();
-      setAddInitialForm(fresh);
-      setAddForm(fresh);
-      setAddProbe(null);
-      setAddFieldErrors({});
-      setShowFormState(false);
-    } finally {
-      isCreatingRef.current = false;
-    }
-  }, [
-    showForm,
-    addForm,
-    validatePayload,
-    canReadKeys,
-    idPrefix,
-    createMutation,
-    emptyForm,
-    invalidateAddProbe,
-  ]);
+    if (!showForm) return;
+    await submitAdd({ mode: 'mutateAsync', rethrowErrors: true });
+  }, [showForm, submitAdd]);
 
   const handleTestAdd = () => {
     if (isTestingAddRef.current) return;
@@ -542,51 +519,86 @@ export function useConnectorResourceCrud<
     guardAction(discardEdit);
   };
 
-  const saveEditAsync = useCallback(async () => {
-    if (editingId === null || isUpdatingRef.current || updateMutation.isPending) return;
-    const targetId = editingId;
-    const built = validatePayload(editForm, {
-      requireName: true,
-      validateUuid: !canReadKeys,
-    });
-    if (!('update' in built)) {
-      invalidateEditProbe();
-      const fieldErrors = built.fieldErrors ?? {};
-      const hasFieldErrors = Object.keys(fieldErrors).length > 0;
-      setEditFieldErrors(fieldErrors);
-      setEditError(hasFieldErrors ? null : (built.error ?? null));
-      setEditProbe(null);
-      if (built.firstInvalidFieldIdSuffix) {
-        focusInvalidControl(`edit-${idPrefix}-${targetId}-${built.firstInvalidFieldIdSuffix}`);
-      }
-      throw new Error(built.error ?? 'Invalid configuration.');
-    }
-    isUpdatingRef.current = true;
-    invalidateEditProbe();
-    setEditError(null);
-    setEditFieldErrors({});
-    try {
-      await updateMutation.mutateAsync({ id: targetId, body: built.update });
+  const resetEditAfterSave = useCallback(
+    (itemId: string) => {
       editingIdRef.current = null;
       invalidateEditProbe();
       setEditingId(null);
       setEditInitialForm(null);
       setEditFieldErrors({});
       setEditProbe(null);
-      clearRowProbeState(targetId);
-    } finally {
-      isUpdatingRef.current = false;
-    }
-  }, [
-    editingId,
-    editForm,
-    validatePayload,
-    canReadKeys,
-    idPrefix,
-    updateMutation,
-    invalidateEditProbe,
-    clearRowProbeState,
-  ]);
+      clearRowProbeState(itemId);
+    },
+    [clearRowProbeState, invalidateEditProbe],
+  );
+
+  const submitEdit = useCallback(
+    async (
+      itemId: string,
+      options: { mode: 'mutate' } | { mode: 'mutateAsync'; rethrowErrors: boolean },
+    ): Promise<void> => {
+      if (isUpdatingRef.current || updateMutation.isPending) return;
+      const built = validatePayload(editForm, {
+        requireName: true,
+        validateUuid: !canReadKeys,
+      });
+      if (!('update' in built)) {
+        applyEditValidationFailure(itemId, built);
+        if (options.mode === 'mutateAsync' && options.rethrowErrors) {
+          throw new Error(built.error ?? 'Invalid configuration.');
+        }
+        return;
+      }
+      isUpdatingRef.current = true;
+      invalidateEditProbe();
+      setEditError(null);
+      setEditFieldErrors({});
+      if (options.mode === 'mutate') {
+        updateMutation.mutate(
+          { id: itemId, body: built.update },
+          {
+            onSuccess: () => {
+              isUpdatingRef.current = false;
+              resetEditAfterSave(itemId);
+            },
+            onError: (err) => {
+              isUpdatingRef.current = false;
+              setEditError(errorMessage(err));
+            },
+            onSettled: () => {
+              isUpdatingRef.current = false;
+            },
+          },
+        );
+        return;
+      }
+      try {
+        await updateMutation.mutateAsync({ id: itemId, body: built.update });
+        resetEditAfterSave(itemId);
+      } catch (err) {
+        if (options.rethrowErrors) {
+          throw err;
+        }
+        setEditError(errorMessage(err));
+      } finally {
+        isUpdatingRef.current = false;
+      }
+    },
+    [
+      applyEditValidationFailure,
+      canReadKeys,
+      editForm,
+      invalidateEditProbe,
+      resetEditAfterSave,
+      updateMutation,
+      validatePayload,
+    ],
+  );
+
+  const saveEditAsync = useCallback(async () => {
+    if (editingId === null) return;
+    await submitEdit(editingId, { mode: 'mutateAsync', rethrowErrors: true });
+  }, [editingId, submitEdit]);
 
   const handleTestEdit = () => {
     if (isTestingEditRef.current) return;
@@ -628,72 +640,11 @@ export function useConnectorResourceCrud<
 
   const handleSaveEdit = (event: SubmitEvent<HTMLFormElement>, itemId: string) => {
     event.preventDefault();
-    if (isUpdatingRef.current || updateMutation.isPending) return;
-    const built = validatePayload(editForm, {
-      requireName: true,
-      validateUuid: !canReadKeys,
-    });
-    if (!('update' in built)) {
-      applyEditValidationFailure(itemId, built);
-      return;
-    }
-    isUpdatingRef.current = true;
-    invalidateEditProbe();
-    setEditError(null);
-    setEditFieldErrors({});
-    updateMutation.mutate(
-      { id: itemId, body: built.update },
-      {
-        onSuccess: () => {
-          isUpdatingRef.current = false;
-          editingIdRef.current = null;
-          invalidateEditProbe();
-          setEditingId(null);
-          setEditInitialForm(null);
-          setEditFieldErrors({});
-          setEditProbe(null);
-          clearRowProbeState(itemId);
-        },
-        onError: (err) => {
-          isUpdatingRef.current = false;
-          setEditError(errorMessage(err));
-        },
-        onSettled: () => {
-          isUpdatingRef.current = false;
-        },
-      },
-    );
+    void submitEdit(itemId, { mode: 'mutate' });
   };
 
-  const handleSaveEditWithoutLiveVerification = async (itemId: string) => {
-    if (isUpdatingRef.current || updateMutation.isPending) return;
-    const built = validatePayload(editForm, {
-      requireName: true,
-      validateUuid: !canReadKeys,
-    });
-    if (!('update' in built)) {
-      applyEditValidationFailure(itemId, built);
-      return;
-    }
-    isUpdatingRef.current = true;
-    invalidateEditProbe();
-    setEditError(null);
-    setEditFieldErrors({});
-    try {
-      await updateMutation.mutateAsync({ id: itemId, body: built.update });
-      editingIdRef.current = null;
-      invalidateEditProbe();
-      setEditingId(null);
-      setEditInitialForm(null);
-      setEditFieldErrors({});
-      setEditProbe(null);
-      clearRowProbeState(itemId);
-    } catch (err) {
-      setEditError(errorMessage(err));
-    } finally {
-      isUpdatingRef.current = false;
-    }
-  };
+  const handleSaveEditWithoutLiveVerification = (itemId: string) =>
+    submitEdit(itemId, { mode: 'mutateAsync', rethrowErrors: false });
 
   const handleTestRow = (itemId: string) => {
     if (probingIdsRef.current.has(itemId)) return;

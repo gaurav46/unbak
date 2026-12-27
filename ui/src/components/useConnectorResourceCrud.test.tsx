@@ -646,4 +646,129 @@ describe('useConnectorResourceCrud', () => {
       await firstSaveEditPromise;
     });
   });
+
+  it('preserves validation-failure throws, open/editing guards, and distinct error handling across create and edit handlers', async () => {
+    let createMutateOpts: MutationCallbacks | undefined;
+    let updateMutateOpts: MutationCallbacks | undefined;
+
+    const mutations = makeDummyMutations();
+    mutations.createMutation.mutate = vi.fn((_vars: unknown, opts?: MutationCallbacks) => {
+      createMutateOpts = opts;
+    });
+    mutations.createMutation.mutateAsync = vi.fn().mockRejectedValue(new Error('create boom'));
+    mutations.updateMutation.mutate = vi.fn((_vars: unknown, opts?: MutationCallbacks) => {
+      updateMutateOpts = opts;
+    });
+    mutations.updateMutation.mutateAsync = vi.fn().mockRejectedValue(new Error('update boom'));
+
+    const { result } = renderHook(() =>
+      useConnectorResourceCrud<DummyItem, DummyForm, DummyForm, DummyForm>({
+        idPrefix: 'conn',
+        emptyForm: () => ({ name: '', secretId: 'sec-1', sshTunnelSecretId: '' }),
+        itemToForm: (item) => ({
+          name: item.name,
+          secretId: item.secretId,
+          sshTunnelSecretId: '',
+        }),
+        validatePayload: (form) => {
+          if (!form.name.trim()) {
+            return {
+              error: 'Name is required.',
+              fieldErrors: { name: 'Name is required.' },
+              firstInvalidFieldIdSuffix: 'name',
+            };
+          }
+          return { create: form, test: form, update: form };
+        },
+        canReadKeys: true,
+        ...mutations,
+      }),
+    );
+
+    // Guards: saveAddAsync when !showForm and saveEditAsync when editingId === null are no-ops.
+    await act(async () => {
+      await result.current.saveAddAsync();
+      await result.current.saveEditAsync();
+    });
+    expect(mutations.createMutation.mutateAsync).not.toHaveBeenCalled();
+    expect(mutations.updateMutation.mutateAsync).not.toHaveBeenCalled();
+
+    // Validation failure in saveAddAsync sets addFieldErrors and throws.
+    act(() => {
+      result.current.handleAddDisclosureChange(true);
+    });
+    await act(async () => {
+      await expect(result.current.saveAddAsync()).rejects.toThrow('Name is required.');
+    });
+    expect(result.current.addFieldErrors).toEqual({ name: 'Name is required.' });
+    expect(result.current.addError).toBeNull();
+
+    // Make addForm valid; handleCreate and handleCreateWithoutLiveVerification store errorMessage(err).
+    act(() => {
+      result.current.handleAddFormChange({
+        name: 'pg-main',
+        secretId: 'sec-1',
+        sshTunnelSecretId: '',
+      });
+    });
+    act(() => {
+      result.current.handleCreate(fakeSubmitEvent());
+    });
+    act(() => {
+      createMutateOpts?.onError?.(new Error('create callback boom'));
+      createMutateOpts?.onSettled?.();
+    });
+    expect(result.current.addError).toBe('create callback boom');
+
+    await act(async () => {
+      await result.current.handleCreateWithoutLiveVerification();
+    });
+    expect(result.current.addError).toBe('create boom');
+
+    // saveAddAsync rethrows mutation errors without setting addError and releases concurrency guard.
+    await act(async () => {
+      await expect(result.current.saveAddAsync()).rejects.toThrow('create boom');
+    });
+    expect(result.current.addError).toBeNull();
+    expect(mutations.createMutation.mutateAsync).toHaveBeenCalledTimes(2);
+
+    // Open edit with invalid name; saveEditAsync sets editFieldErrors and throws.
+    act(() => {
+      result.current.handleOpenEdit({ id: 'row-1', name: '', secretId: 'sec-1' });
+    });
+    await act(async () => {
+      await expect(result.current.saveEditAsync()).rejects.toThrow('Name is required.');
+    });
+    expect(result.current.editFieldErrors).toEqual({ name: 'Name is required.' });
+    expect(result.current.editError).toBeNull();
+
+    // Make editForm valid; handleSaveEdit and handleSaveEditWithoutLiveVerification store errorMessage(err).
+    act(() => {
+      result.current.handleEditFormChange({
+        name: 'Row 1 Updated',
+        secretId: 'sec-1',
+        sshTunnelSecretId: '',
+      });
+    });
+    act(() => {
+      result.current.handleSaveEdit(fakeSubmitEvent(), 'row-1');
+    });
+    act(() => {
+      updateMutateOpts?.onError?.(new Error('update callback boom'));
+      updateMutateOpts?.onSettled?.();
+    });
+    expect(result.current.editError).toBe('update callback boom');
+
+    await act(async () => {
+      await result.current.handleSaveEditWithoutLiveVerification('row-1');
+    });
+    expect(result.current.editError).toBe('update boom');
+
+    // saveEditAsync rethrows mutation errors without setting editError and releases concurrency guard.
+    await act(async () => {
+      await expect(result.current.saveEditAsync()).rejects.toThrow('update boom');
+    });
+    expect(result.current.editError).toBeNull();
+    expect(mutations.updateMutation.mutateAsync).toHaveBeenCalledTimes(2);
+  });
 });
