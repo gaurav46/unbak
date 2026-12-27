@@ -1653,4 +1653,36 @@ describe('policyJson and policyDiff with transform_params', () => {
       partition_by: ['department'],
     });
   });
+
+  it('seeds template params with an empty expression instead of silently substituting REDACTED', () => {
+    expect(seedTransformParamsForAction('template', null)).toEqual({
+      template: '',
+      preserve_nulls: true,
+      on_null_reference: 'empty',
+    });
+
+    expect(
+      seedTransformParamsForAction('template', {
+        template: '',
+        preserve_nulls: false,
+        on_null_reference: 'propagate_null',
+      }),
+    ).toEqual({
+      template: '',
+      preserve_nulls: false,
+      on_null_reference: 'propagate_null',
+    });
+
+    expect(
+      seedTransformParamsForAction('template', {
+        template: '{{ first_name | downcase }}@internal.test',
+        preserve_nulls: true,
+        on_null_reference: 'empty',
+      }),
+    ).toEqual({
+      template: '{{ first_name | downcase }}@internal.test',
+      preserve_nulls: true,
+      on_null_reference: 'empty',
+    });
+  });
 });
