@@ -116,3 +116,7 @@ harness = false
 [[bench]]
 name = "policy_mutation_contention"
 harness = false
+
+[[bench]]
+name = "pipeline_mutation_contention"
+harness = false
