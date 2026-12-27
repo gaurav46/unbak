@@ -4018,8 +4018,14 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     await user.keyboard('{Enter}');
 
     await waitFor(() => {
-      expect(within(modal).getByRole('button', { name: /saving…/i })).toHaveAttribute('aria-disabled', 'true');
-      expect(within(modal).getByRole('button', { name: /saving…/i })).toHaveAttribute('aria-busy', 'true');
+      expect(within(modal).getByRole('button', { name: /saving…/i })).toHaveAttribute(
+        'aria-disabled',
+        'true',
+      );
+      expect(within(modal).getByRole('button', { name: /saving…/i })).toHaveAttribute(
+        'aria-busy',
+        'true',
+      );
     });
     expect(putCount).toBe(1);
 
@@ -4123,8 +4129,14 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
 
     await user.click(within(modal).getByRole('button', { name: /test smtp/i }));
     await waitFor(() => {
-      expect(within(modal).getByRole('button', { name: /testing…/i })).toHaveAttribute('aria-disabled', 'true');
-      expect(within(modal).getByRole('button', { name: /testing…/i })).toHaveAttribute('aria-busy', 'true');
+      expect(within(modal).getByRole('button', { name: /testing…/i })).toHaveAttribute(
+        'aria-disabled',
+        'true',
+      );
+      expect(within(modal).getByRole('button', { name: /testing…/i })).toHaveAttribute(
+        'aria-busy',
+        'true',
+      );
     });
     expect(testCount).toBe(1);
 

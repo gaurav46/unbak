@@ -1185,8 +1185,8 @@ export function TemplateEditorDrawer({
           <div className="flex items-start gap-2 rounded-md border border-outline bg-surface-subtle/50 px-3 py-2 text-[11px] text-ink-muted">
             <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-muted" aria-hidden="true" />
             <span>
-              Preview uses ephemeral keys and evaluates referenced siblings first in dependency order.
-              Source PHI/PII is never written.
+              Preview uses ephemeral keys and evaluates referenced siblings first in dependency
+              order. Source PHI/PII is never written.
             </span>
           </div>
         </section>
