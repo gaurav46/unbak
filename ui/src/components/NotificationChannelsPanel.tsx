@@ -3434,7 +3434,7 @@ export function NotificationChannelsPanel({
                     onKeyDown={handleRecipientKeyDown}
                     onBlur={handleRecipientBlur}
                     placeholder={recipients.length === 0 ? 'Add email…' : 'Add another…'}
-                    className="min-w-[120px] flex-1 bg-transparent text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none"
+                    className="min-w-[120px] flex-1 bg-transparent text-xs text-slate-900 placeholder:text-slate-400 focus:outline-hidden"
                   />
                 </div>
                 <FieldError id="notif-channel-recipients-error" error={fieldErrors.recipients} />

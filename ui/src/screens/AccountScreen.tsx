@@ -331,7 +331,7 @@ function TokenScopesBadge({
         aria-controls={open ? popoverId : undefined}
         aria-describedby={open ? popoverId : undefined}
         onClick={() => setOpen((prev) => !prev)}
-        className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-xs whitespace-nowrap transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 ${
+        className={`inline-flex cursor-pointer items-center gap-1 rounded-full border px-2.5 py-0.5 font-mono text-xs whitespace-nowrap transition-colors focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1 ${
           open
             ? 'border-primary bg-surface-container-high text-primary'
             : isInactive
@@ -394,7 +394,7 @@ function TokenScopesBadge({
                 ref={closeButtonRef}
                 type="button"
                 onClick={closeAndRestoreFocus}
-                className="cursor-pointer rounded-lg px-2.5 py-1 text-xs font-medium text-on-surface-variant transition-colors hover:bg-surface-container hover:text-on-surface focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1"
+                className="cursor-pointer rounded-lg px-2.5 py-1 text-xs font-medium text-on-surface-variant transition-colors hover:bg-surface-container hover:text-on-surface focus-visible:outline-hidden focus-visible:ring-2 focus-visible:ring-primary focus-visible:ring-offset-1"
               >
                 Close
               </button>
@@ -1377,7 +1377,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
               id="active-sessions-heading"
               ref={sessionsHeadingRef}
               tabIndex={-1}
-              className="focus:outline-none focus-visible:outline-2 focus-visible:outline-solid"
+              className="focus:outline-hidden focus-visible:outline-2 focus-visible:outline-solid"
             >
               Active Sessions
             </Heading>
