@@ -260,6 +260,68 @@ describe('Pipeline tags and multi-tag filtering', () => {
     expect(statusRegion).toHaveAttribute('aria-live', 'polite');
     expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
     expect(statusRegion).toHaveTextContent(/no workspace tags yet/i);
+    expect(within(popover).queryByRole('group', { name: 'Tags' })).not.toBeInTheDocument();
+  });
+
+  it('exposes a keyboard-focusable tag ScrollableRegion, Tags CheckboxGroup fieldset, and SoftDisabledButton description in PipelineFiltersPopover', async () => {
+    const user = userEvent.setup();
+    const tags = [makeTag(1), makeTag(2)];
+    const commonProps = {
+      connections: [],
+      sinks: [],
+      connectionFilter: '',
+      sinkFilter: '',
+      scheduleFilter: '' as const,
+      tags,
+      selectedTagIds: [],
+      tagUsageCounts: new Map([
+        ['tag-1', 2],
+        ['tag-2', 1],
+      ]),
+      onConnectionChange: vi.fn(),
+      onSinkChange: vi.fn(),
+      onScheduleChange: vi.fn(),
+      onToggleTag: vi.fn(),
+      onClearTags: vi.fn(),
+      onResetPopoverFilters: vi.fn(),
+      onOpenManageTags: vi.fn(),
+    };
+
+    const { rerender } = render(<PipelineFiltersPopover {...commonProps} canManageTags={false} />);
+
+    await user.click(screen.getByTestId('pipeline-filters-trigger'));
+    const popover = screen.getByTestId('pipeline-filters-popover');
+
+    // Scrollable tag list is a keyboard-focusable region landmark (WCAG 2.2 SC 2.1.1 / G202)
+    const scrollRegion = within(popover).getByRole('region', { name: 'Tag filters' });
+    expect(scrollRegion).toHaveAttribute('tabindex', '0');
+
+    // Tag checkboxes are grouped in a native fieldset named "Tags" (WCAG 2.2 SC 1.3.1 / H71)
+    const tagGroup = within(scrollRegion).getByRole('group', { name: 'Tags' });
+    expect(tagGroup.tagName).toBe('FIELDSET');
+    expect(within(tagGroup).getByRole('checkbox', { name: /tag-1/i })).toBeInTheDocument();
+    expect(within(tagGroup).getByRole('checkbox', { name: /tag-2/i })).toBeInTheDocument();
+
+    // Disabled Manage tags button exposes its reason via title and aria-describedby (WCAG 2.2 SC 4.1.2 / ARIA1)
+    const disabledReason = 'Managing workspace tags requires the Operator or Admin role.';
+    const manageBtn = within(popover).getByRole('button', { name: /manage tags/i });
+    expect(manageBtn).toBeDisabled();
+    expect(manageBtn).toHaveAttribute('title', disabledReason);
+    expect(manageBtn).toHaveAttribute('aria-describedby');
+    expect(manageBtn).toHaveAccessibleDescription(disabledReason);
+
+    // Filtering out all tags omits the empty fieldset while keeping the persistent status region in ScrollableRegion
+    const searchInput = within(popover).getByRole('searchbox', { name: /search tags/i });
+    await user.type(searchInput, 'no-matching-tag');
+    expect(within(scrollRegion).queryByRole('group', { name: 'Tags' })).not.toBeInTheDocument();
+    expect(within(scrollRegion).getByRole('status')).toHaveTextContent(/no tags match/i);
+
+    // When canManageTags is true, SoftDisabledButton omits aria-describedby and enables Manage tags
+    rerender(<PipelineFiltersPopover {...commonProps} canManageTags={true} />);
+    const enabledManageBtn = within(popover).getByRole('button', { name: /manage tags/i });
+    expect(enabledManageBtn).toBeEnabled();
+    expect(enabledManageBtn).not.toHaveAttribute('aria-describedby');
+    expect(enabledManageBtn).not.toHaveAttribute('title');
   });
 
   it('retains checkbox focus with aria-disabled during isUpdating, moves focus after quick-create, and announces max-length and atLimit in InlinePipelineTagPicker', async () => {
