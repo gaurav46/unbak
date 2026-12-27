@@ -131,7 +131,7 @@ describe('TemplateEditorDrawer', () => {
 
     expect(screen.getByText('email')).toBeInTheDocument();
     expect(screen.getByText(/template · phi\.direct/i)).toBeInTheDocument();
-    expect(screen.getByRole('textbox', { name: /Template expression/i })).toHaveValue(
+    expect(screen.getByRole('combobox', { name: /Template expression/i })).toHaveValue(
       '{{ first_name | downcase }}.{{ last_name | downcase }}@example.test',
     );
 
@@ -158,7 +158,7 @@ describe('TemplateEditorDrawer', () => {
     expect(screen.getByText(/truncatewords/i)).toBeInTheDocument();
 
     // Change on_null_reference to propagate_null
-    const nullRefSelect = screen.getByRole('combobox');
+    const nullRefSelect = screen.getByRole('combobox', { name: /On Null Reference/i });
     await user.selectOptions(nullRefSelect, 'propagate_null');
 
     // Apply button submits sanitized template transform_params
@@ -179,11 +179,206 @@ describe('TemplateEditorDrawer', () => {
     const user = userEvent.setup();
     renderDrawer();
 
-    const editor = screen.getByRole('textbox', { name: /Template expression/i });
+    const editor = screen.getByRole('combobox', { name: /Template expression/i });
     await user.clear(editor);
     await user.type(editor, '{{{{ ssn }}@example.test');
 
     expect(screen.getByText(/Lower-env guardrail/i)).toBeInTheDocument();
     expect(screen.getByRole('button', { name: /Apply template/i })).toBeDisabled();
+  });
+
+  it('activates sibling column options with Enter and Space keys', async () => {
+    const user = userEvent.setup();
+    renderDrawer({
+      columnRule: {
+        column: 'email',
+        action: 'template',
+        classification: 'phi.direct',
+        transform_params: { template: '', preserve_nulls: true, on_null_reference: 'empty' },
+      },
+    });
+
+    const editor = screen.getByRole('combobox', { name: /Template expression/i });
+    const insertBtn = screen.getByRole('button', { name: /Insert column/i });
+
+    // Open column listbox and activate first_name option with Enter
+    await user.click(insertBtn);
+    const firstNameOpt = screen.getByRole('option', { name: /first_name/i });
+    firstNameOpt.focus();
+    await user.keyboard('{Enter}');
+    expect(editor).toHaveValue('{{ first_name }}');
+
+    // Open column listbox again and activate last_name option with Space
+    await user.click(insertBtn);
+    const lastNameOpt = screen.getByRole('option', { name: /last_name/i });
+    lastNameOpt.focus();
+    await user.keyboard(' ');
+    expect(editor).toHaveValue('{{ first_name }}{{ last_name }}');
+  });
+
+  it('renders a keyboard-focusable scrollable drawer body via SlideOverDrawer slots', () => {
+    renderDrawer();
+
+    const bodyRegion = screen.getByRole('region', { name: /Template Editor/i });
+    expect(bodyRegion).toHaveAttribute('tabindex', '0');
+    expect(bodyRegion).toContainElement(
+      screen.getByRole('combobox', { name: /Template expression/i }),
+    );
+  });
+
+  it('closes only the filter picker on Escape or Close button and restores focus to Filters', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    renderDrawer({ onClose });
+
+    const filtersBtn = screen.getByRole('button', { name: /Filters \(19\)/i });
+    await user.click(filtersBtn);
+
+    const filterRegion = screen.getByRole('region', { name: /Liquid filter picker/i });
+    expect(filterRegion).toBeInTheDocument();
+
+    // Pressing Escape inside the filter picker closes only the picker, not the drawer
+    const searchInput = screen.getByRole('textbox', { name: /Search Liquid filters/i });
+    searchInput.focus();
+    await user.keyboard('{Escape}');
+
+    expect(screen.queryByRole('region', { name: /Liquid filter picker/i })).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(filtersBtn).toHaveFocus();
+
+    // Closing via the close button also restores focus to Filters
+    await user.click(filtersBtn);
+    const closePickerBtn = screen.getByRole('button', { name: /Close filter picker/i });
+    await user.click(closePickerBtn);
+
+    expect(screen.queryByRole('region', { name: /Liquid filter picker/i })).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(filtersBtn).toHaveFocus();
+  });
+
+  it('closes only the column listbox on Escape and restores focus to the template editor', async () => {
+    const user = userEvent.setup();
+    const onClose = vi.fn();
+    renderDrawer({ onClose });
+
+    const editor = screen.getByRole('combobox', { name: /Template expression/i });
+    await user.click(screen.getByRole('button', { name: /Insert column/i }));
+    const firstOpt = screen.getByRole('option', { name: /first_name/i });
+    firstOpt.focus();
+    await user.keyboard('{Escape}');
+
+    expect(
+      screen.queryByRole('listbox', { name: /Sibling column suggestions/i }),
+    ).not.toBeInTheDocument();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(editor).toHaveFocus();
+  });
+
+  it('restores focus to the template editor when Reset unmounts', async () => {
+    const user = userEvent.setup();
+    renderDrawer();
+
+    const editor = screen.getByRole('combobox', { name: /Template expression/i });
+    await user.type(editor, 'x');
+
+    const resetBtn = screen.getByRole('button', { name: /Reset/i });
+    resetBtn.focus();
+    await user.click(resetBtn);
+
+    expect(screen.queryByRole('button', { name: /Reset/i })).not.toBeInTheDocument();
+    expect(editor).toHaveFocus();
+  });
+
+  it('keeps keyboard focus on Refresh while preview request is pending', async () => {
+    let resolvePreview!: (res: PolicyPreviewResponse) => void;
+    vi.spyOn(hooks, 'previewPolicyColumns').mockImplementation(
+      () =>
+        new Promise<PolicyPreviewResponse>((resolve) => {
+          resolvePreview = resolve;
+        }),
+    );
+
+    const user = userEvent.setup();
+    renderDrawer();
+
+    const refreshBtn = screen.getByRole('button', { name: /Refresh/i });
+    refreshBtn.focus();
+    await user.click(refreshBtn);
+
+    expect(refreshBtn).toHaveFocus();
+    expect(refreshBtn).not.toBeDisabled();
+    expect(refreshBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(refreshBtn).toHaveAttribute('aria-busy', 'true');
+
+    resolvePreview(makePreviewResponse());
+    await waitFor(() => {
+      expect(refreshBtn).not.toHaveAttribute('aria-busy', 'true');
+    });
+  });
+
+  it('exposes disclosure, combobox, validation, table scope, and live status ARIA semantics', async () => {
+    const user = userEvent.setup();
+    renderDrawer();
+
+    const insertBtn = screen.getByRole('button', { name: /Insert column/i });
+    const filtersBtn = screen.getByRole('button', { name: /Filters \(19\)/i });
+    const editor = screen.getByRole('combobox', { name: /Template expression/i });
+
+    // Closed disclosure & combobox state
+    expect(insertBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(insertBtn).not.toHaveAttribute('aria-controls');
+    expect(filtersBtn).toHaveAttribute('aria-expanded', 'false');
+    expect(filtersBtn).not.toHaveAttribute('aria-controls');
+    expect(editor).toHaveAttribute('aria-autocomplete', 'list');
+    expect(editor).toHaveAttribute('aria-haspopup', 'listbox');
+    expect(editor).toHaveAttribute('aria-expanded', 'false');
+    expect(editor).toHaveAttribute('aria-invalid', 'false');
+    expect(editor).toHaveAttribute('aria-describedby');
+
+    // Open column listbox and verify combobox + option IDs
+    await user.click(insertBtn);
+    const listbox = screen.getByRole('listbox', { name: /Sibling column suggestions/i });
+    const firstOption = screen.getByRole('option', { name: /first_name/i });
+    expect(insertBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(insertBtn).toHaveAttribute('aria-controls', listbox.id);
+    expect(editor).toHaveAttribute('aria-expanded', 'true');
+    expect(editor).toHaveAttribute('aria-controls', listbox.id);
+    expect(firstOption.id).toBeTruthy();
+    expect(editor).toHaveAttribute('aria-activedescendant', firstOption.id);
+
+    // Open filter picker and verify region + disclosure link
+    await user.click(filtersBtn);
+    const filterRegion = screen.getByRole('region', { name: /Liquid filter picker/i });
+    expect(filtersBtn).toHaveAttribute('aria-expanded', 'true');
+    expect(filtersBtn).toHaveAttribute('aria-controls', filterRegion.id);
+    await user.click(screen.getByRole('button', { name: /Close filter picker/i }));
+
+    // Preview table headers have scope="col"
+    const columnHeaders = screen.getAllByRole('columnheader');
+    expect(columnHeaders.length).toBeGreaterThanOrEqual(3);
+    for (const th of columnHeaders) {
+      expect(th).toHaveAttribute('scope', 'col');
+    }
+
+    // Valid-template banner and preview status use persistent role="status"
+    const statuses = screen.getAllByRole('status');
+    expect(
+      statuses.some((el) => /Valid template · 2 sibling references/i.test(el.textContent ?? '')),
+    ).toBe(true);
+    await waitFor(() => {
+      expect(
+        screen
+          .getAllByRole('status')
+          .some((el) => /Showing 2 preview rows\./i.test(el.textContent ?? '')),
+      ).toBe(true);
+    });
+
+    // Invalid state links validation alert via aria-describedby and sets aria-invalid="true"
+    await user.clear(editor);
+    await user.type(editor, '{{{{ ssn }}@example.test');
+    const alert = screen.getByRole('alert');
+    expect(alert.id).toBeTruthy();
+    expect(editor).toHaveAttribute('aria-invalid', 'true');
+    expect(editor.getAttribute('aria-describedby')).toContain(alert.id);
   });
 });
