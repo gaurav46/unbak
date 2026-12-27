@@ -237,7 +237,7 @@ function ConnectorResourceRow<
   };
 
   const isEditing = crud.editingId === item.id;
-  const isProbingRow = crud.probingId === item.id;
+  const isProbingRow = crud.probingIds.has(item.id);
   const isSample = item.is_sample === true;
   const sampleTestDisabledReason =
     'Synthetic sample connectors use local fixtures and cannot run live probes.';
@@ -467,7 +467,7 @@ function ConnectorResourceRow<
                           onDismiss={crud.dismissEditProbe}
                           returnFocusRef={editTestButtonRef}
                           onRetry={crud.handleTestEdit}
-                          retrying={crud.isTesting}
+                          retrying={crud.isTestingEdit}
                           onSaveWithoutLiveVerification={() =>
                             void crud.handleSaveEditWithoutLiveVerification(item.id)
                           }
@@ -477,7 +477,7 @@ function ConnectorResourceRow<
                       <div className="flex flex-wrap justify-end gap-2 pt-1">
                         <OutlinedButton
                           onClick={crud.handleCancelEdit}
-                          disabled={crud.isTesting || crud.isUpdating}
+                          disabled={crud.isTestingEdit || crud.isUpdating}
                           className="hover:bg-slate-100"
                         >
                           Cancel
@@ -486,7 +486,7 @@ function ConnectorResourceRow<
                           ref={editTestButtonRef}
                           tone="outlined"
                           onClick={crud.handleTestEdit}
-                          pending={crud.isTesting}
+                          pending={crud.isTestingEdit}
                           disabled={isSample || crud.isUpdating}
                           disabledReason={isSample ? sampleTestDisabledReason : undefined}
                           className="hover:bg-slate-100"
@@ -495,7 +495,7 @@ function ConnectorResourceRow<
                         </ActionButton>
                         <ActionButton
                           type="submit"
-                          disabled={crud.isTesting}
+                          disabled={crud.isTestingEdit}
                           pending={crud.isUpdating}
                           pendingLabel="Saving…"
                         >
@@ -736,7 +736,7 @@ export function ConnectorResourceSection<
                           onDismiss={crud.dismissAddProbe}
                           returnFocusRef={addTestButtonRef}
                           onRetry={crud.handleTestAdd}
-                          retrying={crud.isTesting}
+                          retrying={crud.isTestingAdd}
                           onSaveWithoutLiveVerification={() =>
                             void crud.handleCreateWithoutLiveVerification()
                           }
@@ -746,6 +746,7 @@ export function ConnectorResourceSection<
                       <div className="flex flex-wrap justify-end gap-2">
                         <OutlinedButton
                           onClick={() => crud.handleAddDisclosureChange(false)}
+                          disabled={crud.isTestingAdd || crud.isCreating}
                           className="hover:bg-slate-100"
                         >
                           Cancel
@@ -754,7 +755,7 @@ export function ConnectorResourceSection<
                           ref={addTestButtonRef}
                           tone="outlined"
                           onClick={crud.handleTestAdd}
-                          pending={crud.isTesting}
+                          pending={crud.isTestingAdd}
                           disabled={crud.isCreating}
                           className="hover:bg-slate-100"
                         >
@@ -762,7 +763,7 @@ export function ConnectorResourceSection<
                         </ActionButton>
                         <ActionButton
                           type="submit"
-                          disabled={crud.isTesting}
+                          disabled={crud.isTestingAdd}
                           pending={crud.isCreating}
                           pendingLabel="Saving…"
                         >
