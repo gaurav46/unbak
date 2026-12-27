@@ -23,7 +23,12 @@ pub use compiler::{
 };
 pub use constant_literal::{ParsedConstant, parse_constant_literal};
 pub use error::{PolicyError, Result};
-pub use fk_propagation::{ResolvedFkInheritance, is_propagatable_pk_rule};
+pub use fk_propagation::{
+    FkColumnRuleState, FkPropagationColumn, FkPropagationConflict, FkPropagationDiagnostics,
+    FkPropagationEdge, FkPropagationInput, FkPropagationOutcome, FkPropagationStatus,
+    FkPropagationTable, PropagatableGenerator, ResolvedFkInheritance, is_propagatable_pk_rule,
+    propagate_fk_diagnostics,
+};
 pub use model::{
     ClassificationLabel, ColumnPolicy, ColumnRule, CustomCategoryValue, CycleBreakEdge,
     DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityBinding,

@@ -16,6 +16,8 @@ export interface InlineConfirmActionProps {
   onConfirmingChange?: (confirming: boolean) => void;
   /** Label of the initial trigger button (e.g. "Delete" or "Delete role"). */
   triggerLabel: string;
+  /** Optional accessible label forwarded to `aria-label` on the trigger button. */
+  triggerAriaLabel?: string;
   /** Optional icon rendered before `triggerLabel`. */
   triggerIcon?: ReactNode;
   /** Tooltip / reason shown on the trigger button (e.g. self-lockout or in-use role notice). */
@@ -24,6 +26,8 @@ export interface InlineConfirmActionProps {
   triggerDisabled?: boolean;
   /** Label of the destructive confirm button. Defaults to "Confirm delete". */
   confirmLabel?: string;
+  /** Optional accessible label forwarded to `aria-label` on the confirm button. */
+  confirmAriaLabel?: string;
   /** Optional label shown on the confirm button while pending/submitting. */
   confirmPendingLabel?: string;
   /** Label of the cancel button. Defaults to "Cancel". */
@@ -62,10 +66,12 @@ export function InlineConfirmAction({
   confirming: controlledConfirming,
   onConfirmingChange,
   triggerLabel,
+  triggerAriaLabel,
   triggerIcon,
   triggerTitle,
   triggerDisabled = false,
   confirmLabel = 'Confirm delete',
+  confirmAriaLabel,
   confirmPendingLabel,
   cancelLabel = 'Cancel',
   confirmGroupLabel,
@@ -230,6 +236,7 @@ export function InlineConfirmAction({
         type="button"
         disabled={triggerDisabled}
         title={triggerTitle}
+        aria-label={triggerAriaLabel}
         onClick={() => {
           if (onBeforeOpen && !onBeforeOpen()) {
             return;
@@ -250,6 +257,7 @@ export function InlineConfirmAction({
       <SoftDisabledButton
         type="button"
         pending={isBusy}
+        aria-label={confirmAriaLabel}
         onClick={handleConfirmClick}
         className={confirmClassName}
       >

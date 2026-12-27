@@ -1818,7 +1818,7 @@ pub(crate) fn plan_selected_sorted_chunks(
     total_compressed_bytes: u64,
 ) -> BakResult<SelectedChunksPlan> {
     debug_assert!(
-        sorted_unique_chunks.windows(2).all(|w| w[0] < w[1]),
+        sorted_unique_chunks.is_sorted_by(|a, b| a < b),
         "plan_selected_sorted_chunks requires strictly increasing unique chunk indices"
     );
     let runs = merge_contiguous_chunk_runs(sorted_unique_chunks)?;
@@ -1994,7 +1994,7 @@ pub fn bench_plan_and_decompress_windows<R: BakReadAt + ?Sized>(
     let mut run_buffer_allocations = 0usize;
 
     let plan_window = |chunks: &[usize]| {
-        if chunks.windows(2).all(|w| w[0] < w[1]) {
+        if chunks.is_sorted_by(|a, b| a < b) {
             plan_selected_sorted_chunks(
                 container,
                 chunks,
@@ -2888,10 +2888,7 @@ mod tests {
         for index in [&from_builder, &from_parts] {
             assert_eq!(index.iam_pages().len(), 6);
             assert!(
-                index
-                    .iam_pages()
-                    .windows(2)
-                    .all(|w| w[0].allocation_unit_id <= w[1].allocation_unit_id),
+                index.iam_pages().is_sorted_by_key(|p| p.allocation_unit_id),
                 "iam_pages must be sorted by allocation_unit_id"
             );
 

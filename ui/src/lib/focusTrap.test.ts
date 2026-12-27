@@ -87,6 +87,27 @@ describe('focusTrap', () => {
       const inertBtn = container.querySelector<HTMLElement>('#ancestor-inert')!;
       expect(isElementFocusable(inertBtn, container)).toBe(false);
     });
+
+    it('excludes native controls with negative tabindex (-1, -2, or DOM property) while keeping isElementFocusable true for programmatic focus', () => {
+      const container = createContainer(`
+        <input id="search" type="text" />
+        <button id="btn-tabgable" type="button">Tabbable</button>
+        <button id="btn-neg-one" type="button" role="option" tabindex="-1">Option -1</button>
+        <button id="btn-neg-two" type="button" tabindex="-2">Option -2</button>
+        <a id="link-neg-one" href="#x" tabindex="-1">Link -1</a>
+        <button id="btn-prop-neg" type="button">Property -1</button>
+        <div id="editable-neg" contenteditable="true" tabindex="-1">Non-tabbable edit</div>
+      `);
+      const propNegBtn = container.querySelector<HTMLButtonElement>('#btn-prop-neg')!;
+      propNegBtn.tabIndex = -1;
+
+      const ids = getFocusableElements(container).map((el) => el.id);
+      expect(ids).toEqual(['search', 'btn-tabgable']);
+
+      // Programmatic initialFocusRef targets with tabindex="-1" remain valid for isElementFocusable.
+      const negOneBtn = container.querySelector<HTMLElement>('#btn-neg-one')!;
+      expect(isElementFocusable(negOneBtn, container)).toBe(true);
+    });
   });
 
   describe('trapTabFocus', () => {
@@ -212,6 +233,33 @@ describe('focusTrap', () => {
       trapTabFocus(backwardFromBefore, container);
       expect(backwardFromBefore.defaultPrevented).toBe(true);
       expect(document.activeElement).toBe(last);
+    });
+
+    it('wraps Tab and Shift+Tab cleanly when trailing role="option" buttons have tabindex="-1"', () => {
+      const container = createContainer(`
+        <input id="combobox" type="text" role="combobox" />
+        <button id="retry" type="button">Retry</button>
+        <div role="listbox">
+          <button id="opt-1" type="button" role="option" tabindex="-1">Option 1</button>
+          <button id="opt-2" type="button" role="option" tabindex="-1">Option 2</button>
+        </div>
+      `);
+      const combobox = container.querySelector<HTMLElement>('#combobox')!;
+      const retry = container.querySelector<HTMLElement>('#retry')!;
+
+      // Tab from last tabbable control (#retry) wraps to #combobox instead of letting focus escape
+      retry.focus();
+      const tabFromLastTabbable = makeTabEvent(false);
+      trapTabFocus(tabFromLastTabbable, container);
+      expect(tabFromLastTabbable.defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(combobox);
+
+      // Shift+Tab from first tabbable control (#combobox) wraps to #retry, never onto #opt-2
+      combobox.focus();
+      const shiftTabFromFirst = makeTabEvent(true);
+      trapTabFocus(shiftTabFromFirst, container);
+      expect(shiftTabFromFirst.defaultPrevented).toBe(true);
+      expect(document.activeElement).toBe(retry);
     });
   });
 });

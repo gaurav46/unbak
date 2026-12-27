@@ -566,6 +566,7 @@ export function LeafTransformParamsEditor({
   const noiseModeRadioRefs = useRef<Map<NoiseMode, HTMLButtonElement>>(new Map());
   const firstCategoryValueInputRef = useRef<HTMLInputElement | null>(null);
   const addCategoryValueBtnRef = useRef<HTMLButtonElement | null>(null);
+  const partitionAddSelectRef = useRef<HTMLSelectElement | null>(null);
 
   const customCategoryEntries: CustomCategoryValue[] =
     action === 'custom_categorical' && Array.isArray(params?.values) ? params.values : [];
@@ -574,6 +575,16 @@ export function LeafTransformParamsEditor({
       itemCount: customCategoryEntries.length,
       fallbackRef: firstCategoryValueInputRef,
       fallbackRefs: [addCategoryValueBtnRef],
+    });
+  const selectedPartitionBy =
+    action === 'categorical' && Array.isArray(params?.partition_by)
+      ? params.partition_by.map((col) => col.trim()).filter((col) => col.length > 0)
+      : [];
+  const { armRemovalFocus: armPartitionRemovalFocus, getItemRef: getPartitionRemoveBtnRef } =
+    useListRemovalFocus({
+      itemCount: selectedPartitionBy.length,
+      fallbackRef: partitionAddSelectRef,
+      fallbackToMainContent: false,
     });
   const armLoadDefaultsFocusRestore = useDismissFocusRestore({
     isVisible: action === 'custom_categorical' && customCategoryEntries.length === 0,
@@ -1880,9 +1891,6 @@ export function LeafTransformParamsEditor({
     const maxPartitionsErrorId = `${editorIdPrefix}-max-partitions-error`;
     const partitionSelectId = `${editorIdPrefix}-partition-by-add`;
 
-    const selectedPartitionBy = Array.isArray(params?.partition_by)
-      ? params.partition_by.map((col) => col.trim()).filter((col) => col.length > 0)
-      : [];
     const selectedPartitionSet = new Set(selectedPartitionBy);
     const eligiblePartitionColumns = tableColumns.filter(
       (col) =>
@@ -1900,7 +1908,8 @@ export function LeafTransformParamsEditor({
       });
     };
 
-    const handleRemovePartitionColumn = (colName: string) => {
+    const handleRemovePartitionColumn = (colName: string, index: number) => {
+      armPartitionRemovalFocus(index);
       const remaining = selectedPartitionBy.filter((c) => c !== colName);
       const next: TransformParams = { ...params };
       if (remaining.length > 0) {
@@ -1948,7 +1957,7 @@ export function LeafTransformParamsEditor({
                 role="list"
                 aria-label="Selected partition columns"
               >
-                {selectedPartitionBy.map((colName) => (
+                {selectedPartitionBy.map((colName, index) => (
                   <span
                     key={colName}
                     role="listitem"
@@ -1957,8 +1966,9 @@ export function LeafTransformParamsEditor({
                     <span className="font-mono text-[11px]">{colName}</span>
                     {editable && (
                       <button
+                        ref={getPartitionRemoveBtnRef(index)}
                         type="button"
-                        onClick={() => handleRemovePartitionColumn(colName)}
+                        onClick={() => handleRemovePartitionColumn(colName, index)}
                         aria-label={`Remove partition column ${colName}`}
                         className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-indigo-600 hover:bg-indigo-100 hover:text-indigo-900 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-indigo-500"
                       >
@@ -1971,6 +1981,7 @@ export function LeafTransformParamsEditor({
             )}
 
             <Select
+              ref={partitionAddSelectRef}
               id={partitionSelectId}
               disabled={!editable || eligiblePartitionColumns.length === 0}
               value=""
