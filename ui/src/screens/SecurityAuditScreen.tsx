@@ -1510,7 +1510,7 @@ const AuditEntryRow = memo(function AuditEntryRow({
         type="button"
         aria-pressed={selected}
         onClick={(e) => onSelect(entry, e.currentTarget)}
-        className={`group w-full px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-left transition-colors focus:outline-none focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-indigo-600 ${
+        className={`group w-full px-4 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-left transition-colors focus:outline-hidden focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-indigo-600 ${
           selected ? '' : 'hover:bg-slate-50/60'
         }`}
       >

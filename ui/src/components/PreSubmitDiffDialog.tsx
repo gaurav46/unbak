@@ -76,8 +76,6 @@ export function PreSubmitDiffDialog({
 
   const isBaselineBlocked = isLoadingBaseline || isFetchingBaseline || Boolean(baselineError);
 
-  const submitDisabled = submitting || isBaselineBlocked;
-
   const diffEntries = useMemo(
     () =>
       isBaselineBlocked ? [] : diffPolicyDefinitions(baselineDefinition, candidate.definition),
@@ -167,7 +165,7 @@ export function PreSubmitDiffDialog({
               Cancel
             </OutlinedButton>
             <ActionButton
-              disabled={submitDisabled}
+              disabled={isBaselineBlocked}
               pending={submitting}
               pendingLabel="Submitting…"
               onClick={onConfirmSubmit}

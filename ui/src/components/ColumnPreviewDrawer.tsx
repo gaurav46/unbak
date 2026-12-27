@@ -1,7 +1,14 @@
 import { useEffect, useId, useRef, useState, type SubmitEvent } from 'react';
 import { Eye, Info, Lock, TriangleExclamationPoint, X } from 'lucide-react';
 import type { PolicyColumnRule, PolicyTableRule } from '../api/types';
-import { FormField, OutlinedButton, TextInput, focusFieldById, Heading } from './FormControls';
+import {
+  ActionButton,
+  FormField,
+  OutlinedButton,
+  TextInput,
+  focusFieldById,
+  Heading,
+} from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
 import { LoadingStatus } from './LiveStatusRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
@@ -400,12 +407,9 @@ export function ColumnPreviewDrawer({
                       )}
                     </FormField>
                     <div className="flex items-center gap-2">
-                      <button
-                        type="submit"
-                        className="rounded-full bg-indigo-600 px-3 py-1 text-xs font-semibold text-white hover:bg-indigo-700"
-                      >
+                      <ActionButton type="submit" tone="primary" size="sm">
                         Run audited preview
-                      </button>
+                      </ActionButton>
                       <OutlinedButton onClick={close} size="sm">
                         Cancel
                       </OutlinedButton>

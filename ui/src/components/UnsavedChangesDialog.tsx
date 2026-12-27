@@ -1,6 +1,6 @@
 import { useId, useRef, type ReactNode } from 'react';
 import { Save, TriangleExclamationPoint } from 'lucide-react';
-import { OutlinedButton, Heading } from './FormControls';
+import { ActionButton, OutlinedButton, Heading } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
 export interface UnsavedChangesDialogProps {
@@ -62,7 +62,7 @@ export function UnsavedChangesDialog({
       initialFocusRef={stayButtonRef}
       preventClose={saving}
       restoreFocusRef={shouldRestoreFocusRef}
-      className="w-full max-w-md rounded-2xl border border-outline bg-white p-5 shadow-xl space-y-4"
+      className="w-full max-w-md p-5 space-y-4"
     >
       <div className="flex items-start gap-3">
         <span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-amber-100 text-amber-900">
@@ -100,16 +100,17 @@ export function UnsavedChangesDialog({
         <OutlinedButton tone="danger" disabled={saving} onClick={handleDiscard}>
           {discardLabel}
         </OutlinedButton>
-        <button
-          type="button"
-          disabled={saving || !canSave}
-          title={!canSave ? saveDisabledReason : undefined}
+        <ActionButton
+          tone="primary"
+          disabled={!canSave}
+          disabledReason={saveDisabledReason}
+          pending={saving}
+          pendingLabel="Saving…"
+          icon={<Save className="h-3.5 w-3.5" aria-hidden="true" />}
           onClick={handleSaveAndContinue}
-          className="inline-flex items-center gap-1.5 rounded-full bg-indigo-600 px-3.5 py-1.5 text-xs font-semibold text-white hover:bg-indigo-700 disabled:cursor-not-allowed disabled:opacity-50"
         >
-          <Save className="h-3.5 w-3.5" aria-hidden="true" />
-          {saving ? 'Saving…' : saveLabel}
-        </button>
+          {saveLabel}
+        </ActionButton>
       </div>
     </ModalDialog>
   );
