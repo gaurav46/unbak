@@ -15,6 +15,7 @@ import {
 } from '../api/client';
 import { getRunPollIntervalMs } from '../api/hooks';
 import { computeMockSimilarColumnGroups } from '../lib/columnSimilarity';
+import { fkColumnKey, resolvePolicyFkInheritance } from '../lib/fkInheritance';
 import {
   defaultNamespaceModeForSink,
   resolveDestinationTarget,
@@ -7418,6 +7419,53 @@ export const handlers: HttpHandler[] = [
       auditEntryId = entry.id;
     }
 
+    const responseColumns = results.map((colRes) => {
+      const colRule = tableRule.columns.find((c) => c.column === colRes.column);
+      const partitionBy = colRule?.transform_params?.partition_by?.filter(
+        (c) => c.trim().length > 0,
+      );
+      if (colRule?.action !== 'categorical' || !partitionBy || partitionBy.length === 0) {
+        return colRes;
+      }
+      const maxPartitions = colRule.transform_params?.max_partitions ?? 1024;
+      const counts = new Map<string, number>();
+      for (const row of sourceRows) {
+        const keyParts = partitionBy.map((partCol) => {
+          const val = row[partCol];
+          return val === undefined || val === null ? '\0NULL' : `\x01${val.length}:${val}`;
+        });
+        const tupleKey = keyParts.join('|');
+        counts.set(tupleKey, (counts.get(tupleKey) ?? 0) + 1);
+      }
+      let largest = 0;
+      let smallest = counts.size > 0 ? Number.MAX_SAFE_INTEGER : 0;
+      for (const count of counts.values()) {
+        if (count > largest) largest = count;
+        if (count < smallest) smallest = count;
+      }
+      const observedPartitions = counts.size;
+      const warnings = [...colRes.warnings];
+      if (observedPartitions > maxPartitions) {
+        warnings.push(
+          `categorical partition limit exceeded on column \`${colRes.column}\` (max_partitions = ${maxPartitions})`,
+        );
+      } else if (observedPartitions * 10 >= maxPartitions * 8) {
+        warnings.push(
+          `preview observed ${observedPartitions} of ${maxPartitions} max_partitions on column \`${colRes.column}\`; consider reducing partition columns or increasing max_partitions`,
+        );
+      }
+      return {
+        ...colRes,
+        warnings,
+        partition_summary: {
+          observed_partitions: observedPartitions,
+          max_partitions: maxPartitions,
+          largest_group_size: largest,
+          smallest_group_size: smallest,
+        },
+      };
+    });
+
     const response: PolicyPreviewResponse = {
       policy_id: policy.id,
       snapshot_id: snapshotId,
@@ -7427,7 +7475,7 @@ export const handlers: HttpHandler[] = [
       total_cached_rows: totalCachedRows,
       matched_rows: matchedRows,
       rows: previewRows,
-      columns: results,
+      columns: responseColumns,
       audit_entry_id: auditEntryId,
     };
     return response;
@@ -7476,6 +7524,7 @@ export const handlers: HttpHandler[] = [
 
     const catalog = snapshotId ? state.catalogs.get(snapshotId) : undefined;
     const catalogTables = catalog?.tables ?? [];
+    const fkInheritanceMap = resolvePolicyFkInheritance(resolvedDefinition, catalogTables);
     const tableRules = new Map<
       string,
       {
@@ -7587,6 +7636,9 @@ export const handlers: HttpHandler[] = [
         const bestSug = bestSuggestionByCol.get(col.id);
         const activeRule = activeTable?.columns.get(col.name);
         const currentAction = activeRule?.action ?? null;
+        const fkInheritance = fkInheritanceMap.get(fkColumnKey(tableRef, col.name)) ?? null;
+        const effectiveAction =
+          fkInheritance?.status === 'inherited' ? fkInheritance.inherited_action : currentAction;
         const policyComment = activeRule?.comment?.trim() || null;
         const approvedLabel = (col.classification_label ?? null) as ClassificationLabel | null;
         let effectiveLabel: ClassificationLabel | null = null;
@@ -7620,6 +7672,7 @@ export const handlers: HttpHandler[] = [
             detector: bestSug?.detector ?? null,
             confidence_score: bestSug?.score ?? null,
             policy_comment: policyComment,
+            fk_inheritance: fkInheritance,
           });
           continue;
         }
@@ -7647,11 +7700,11 @@ export const handlers: HttpHandler[] = [
         }
 
         const isForbiddenInLowerEnv =
-          currentAction !== null &&
-          getLowerEnvForbiddenActions(policy.environment, effectiveLabel).includes(currentAction);
+          effectiveAction !== null &&
+          getLowerEnvForbiddenActions(policy.environment, effectiveLabel).includes(effectiveAction);
         if (
           emitsSourceRows &&
-          (currentAction === null || currentAction === 'keep' || isForbiddenInLowerEnv)
+          (effectiveAction === null || effectiveAction === 'keep' || isForbiddenInLowerEnv)
         ) {
           tblAtRisk += 1;
           atRiskColumns += 1;
@@ -7678,6 +7731,7 @@ export const handlers: HttpHandler[] = [
             detector: bestSug?.detector ?? null,
             confidence_score: bestSug?.score ?? null,
             policy_comment: policyComment,
+            fk_inheritance: fkInheritance,
           });
           const item: RecommendedColumnRule = {
             schema_name: tbl.schema_name,
@@ -7715,6 +7769,7 @@ export const handlers: HttpHandler[] = [
             detector: bestSug?.detector ?? null,
             confidence_score: bestSug?.score ?? null,
             policy_comment: policyComment,
+            fk_inheritance: fkInheritance,
           });
         }
       }
@@ -9536,6 +9591,9 @@ export const handlers: HttpHandler[] = [
         retry_initial_delay_secs: pipe.retry_initial_delay_secs,
         retry_max_delay_secs: pipe.retry_max_delay_secs,
         retry_backoff_multiplier: pipe.retry_backoff_multiplier,
+        max_concurrent_partitions: pipe.max_concurrent_partitions ?? null,
+        run_timeout_secs: pipe.run_timeout_secs ?? null,
+        partition_timeout_secs: pipe.partition_timeout_secs ?? null,
         destination_namespace_mode: pipe.destination_namespace_mode,
         destination_namespace_format: pipe.destination_namespace_format ?? null,
         destination_table_prefix: pipe.destination_table_prefix ?? null,
@@ -9761,6 +9819,9 @@ export const handlers: HttpHandler[] = [
         retry_initial_delay_secs: cfg.retry_initial_delay_secs ?? 10,
         retry_max_delay_secs: cfg.retry_max_delay_secs ?? 300,
         retry_backoff_multiplier: cfg.retry_backoff_multiplier ?? 2.0,
+        max_concurrent_partitions: cfg.max_concurrent_partitions ?? null,
+        run_timeout_secs: cfg.run_timeout_secs ?? null,
+        partition_timeout_secs: cfg.partition_timeout_secs ?? null,
         destination_namespace_mode: cfg.destination_namespace_mode ?? 'destination_defined',
         destination_namespace_format: cfg.destination_namespace_format ?? null,
         destination_table_prefix: cfg.destination_table_prefix ?? null,
@@ -10028,6 +10089,9 @@ export const handlers: HttpHandler[] = [
         retry_initial_delay_secs: source.retry_initial_delay_secs,
         retry_max_delay_secs: source.retry_max_delay_secs,
         retry_backoff_multiplier: source.retry_backoff_multiplier,
+        max_concurrent_partitions: source.max_concurrent_partitions ?? null,
+        run_timeout_secs: source.run_timeout_secs ?? null,
+        partition_timeout_secs: source.partition_timeout_secs ?? null,
         destination_namespace_mode: nextDestMode,
         destination_namespace_format: nextDestMode === 'custom' ? nextDestFormat : null,
         destination_table_prefix: nextDestPrefix,
@@ -10137,6 +10201,38 @@ export const handlers: HttpHandler[] = [
       ) {
         throw validation('retry_backoff_multiplier must be between 1.0 and 10.0');
       }
+      const maxConcurrentPartitions = body.max_concurrent_partitions ?? null;
+      const runTimeoutSecs = body.run_timeout_secs ?? null;
+      const partitionTimeoutSecs = body.partition_timeout_secs ?? null;
+      if (
+        maxConcurrentPartitions !== null &&
+        (!Number.isInteger(maxConcurrentPartitions) ||
+          maxConcurrentPartitions < 1 ||
+          maxConcurrentPartitions > 1000)
+      ) {
+        throw validation('max_concurrent_partitions must be between 1 and 1000');
+      }
+      if (
+        runTimeoutSecs !== null &&
+        (!Number.isInteger(runTimeoutSecs) || runTimeoutSecs < 60 || runTimeoutSecs > 604800)
+      ) {
+        throw validation('run_timeout_secs must be between 60 and 604800');
+      }
+      if (
+        partitionTimeoutSecs !== null &&
+        (!Number.isInteger(partitionTimeoutSecs) ||
+          partitionTimeoutSecs < 30 ||
+          partitionTimeoutSecs > 86400)
+      ) {
+        throw validation('partition_timeout_secs must be between 30 and 86400');
+      }
+      if (
+        runTimeoutSecs !== null &&
+        partitionTimeoutSecs !== null &&
+        partitionTimeoutSecs > runTimeoutSecs
+      ) {
+        throw validation('partition_timeout_secs must not exceed run_timeout_secs');
+      }
       const driftPolicy =
         body.drift_policy ?? (policy.environment === 'lower-env' ? 'block_breaking' : 'warn');
       const preRunFreshnessLimitSecs = body.pre_run_freshness_limit_secs ?? 900;
@@ -10212,6 +10308,9 @@ export const handlers: HttpHandler[] = [
         retry_initial_delay_secs: retryInitialDelaySecs,
         retry_max_delay_secs: retryMaxDelaySecs,
         retry_backoff_multiplier: retryBackoffMultiplier,
+        max_concurrent_partitions: maxConcurrentPartitions,
+        run_timeout_secs: runTimeoutSecs,
+        partition_timeout_secs: partitionTimeoutSecs,
         destination_namespace_mode: destMode,
         destination_namespace_format: destFormat,
         destination_table_prefix: destPrefix,
@@ -10450,6 +10549,46 @@ export const handlers: HttpHandler[] = [
     ) {
       throw validation('retry_backoff_multiplier must be between 1.0 and 10.0');
     }
+    const nextMaxConcurrentPartitions = Object.hasOwn(body, 'max_concurrent_partitions')
+      ? (body.max_concurrent_partitions ?? null)
+      : (existing.max_concurrent_partitions ?? null);
+    const nextRunTimeoutSecs = Object.hasOwn(body, 'run_timeout_secs')
+      ? (body.run_timeout_secs ?? null)
+      : (existing.run_timeout_secs ?? null);
+    const nextPartitionTimeoutSecs = Object.hasOwn(body, 'partition_timeout_secs')
+      ? (body.partition_timeout_secs ?? null)
+      : (existing.partition_timeout_secs ?? null);
+    if (
+      nextMaxConcurrentPartitions !== null &&
+      (!Number.isInteger(nextMaxConcurrentPartitions) ||
+        nextMaxConcurrentPartitions < 1 ||
+        nextMaxConcurrentPartitions > 1000)
+    ) {
+      throw validation('max_concurrent_partitions must be between 1 and 1000');
+    }
+    if (
+      nextRunTimeoutSecs !== null &&
+      (!Number.isInteger(nextRunTimeoutSecs) ||
+        nextRunTimeoutSecs < 60 ||
+        nextRunTimeoutSecs > 604800)
+    ) {
+      throw validation('run_timeout_secs must be between 60 and 604800');
+    }
+    if (
+      nextPartitionTimeoutSecs !== null &&
+      (!Number.isInteger(nextPartitionTimeoutSecs) ||
+        nextPartitionTimeoutSecs < 30 ||
+        nextPartitionTimeoutSecs > 86400)
+    ) {
+      throw validation('partition_timeout_secs must be between 30 and 86400');
+    }
+    if (
+      nextRunTimeoutSecs !== null &&
+      nextPartitionTimeoutSecs !== null &&
+      nextPartitionTimeoutSecs > nextRunTimeoutSecs
+    ) {
+      throw validation('partition_timeout_secs must not exceed run_timeout_secs');
+    }
 
     const sink = state.sinks.find((s) => s.id === nextSinkId);
     const nextDestMode = body.destination_namespace_mode ?? existing.destination_namespace_mode;
@@ -10504,6 +10643,9 @@ export const handlers: HttpHandler[] = [
     existing.retry_initial_delay_secs = nextRetryInitialDelaySecs;
     existing.retry_max_delay_secs = nextRetryMaxDelaySecs;
     existing.retry_backoff_multiplier = nextRetryBackoffMultiplier;
+    existing.max_concurrent_partitions = nextMaxConcurrentPartitions;
+    existing.run_timeout_secs = nextRunTimeoutSecs;
+    existing.partition_timeout_secs = nextPartitionTimeoutSecs;
     existing.destination_namespace_mode = nextDestMode;
     existing.destination_namespace_format = nextDestMode === 'custom' ? nextDestFormat : null;
     existing.destination_table_prefix = nextDestPrefix;
@@ -10834,6 +10976,47 @@ export const handlers: HttpHandler[] = [
       throw validation('retry_backoff_multiplier must be between 1.0 and 10.0');
     }
 
+    const nextMaxConcurrentPartitions = Object.hasOwn(body, 'max_concurrent_partitions')
+      ? (body.max_concurrent_partitions ?? null)
+      : (pipe.max_concurrent_partitions ?? null);
+    const nextRunTimeoutSecs = Object.hasOwn(body, 'run_timeout_secs')
+      ? (body.run_timeout_secs ?? null)
+      : (pipe.run_timeout_secs ?? null);
+    const nextPartitionTimeoutSecs = Object.hasOwn(body, 'partition_timeout_secs')
+      ? (body.partition_timeout_secs ?? null)
+      : (pipe.partition_timeout_secs ?? null);
+    if (
+      nextMaxConcurrentPartitions !== null &&
+      (!Number.isInteger(nextMaxConcurrentPartitions) ||
+        nextMaxConcurrentPartitions < 1 ||
+        nextMaxConcurrentPartitions > 1000)
+    ) {
+      throw validation('max_concurrent_partitions must be between 1 and 1000');
+    }
+    if (
+      nextRunTimeoutSecs !== null &&
+      (!Number.isInteger(nextRunTimeoutSecs) ||
+        nextRunTimeoutSecs < 60 ||
+        nextRunTimeoutSecs > 604800)
+    ) {
+      throw validation('run_timeout_secs must be between 60 and 604800');
+    }
+    if (
+      nextPartitionTimeoutSecs !== null &&
+      (!Number.isInteger(nextPartitionTimeoutSecs) ||
+        nextPartitionTimeoutSecs < 30 ||
+        nextPartitionTimeoutSecs > 86400)
+    ) {
+      throw validation('partition_timeout_secs must be between 30 and 86400');
+    }
+    if (
+      nextRunTimeoutSecs !== null &&
+      nextPartitionTimeoutSecs !== null &&
+      nextPartitionTimeoutSecs > nextRunTimeoutSecs
+    ) {
+      throw validation('partition_timeout_secs must not exceed run_timeout_secs');
+    }
+
     const wasEnabled = pipe.schedule_enabled;
     const wasAutoDisabled = Boolean(pipe.auto_disabled_at);
 
@@ -10850,6 +11033,9 @@ export const handlers: HttpHandler[] = [
     pipe.retry_initial_delay_secs = nextRetryInitialDelaySecs;
     pipe.retry_max_delay_secs = nextRetryMaxDelaySecs;
     pipe.retry_backoff_multiplier = nextRetryBackoffMultiplier;
+    pipe.max_concurrent_partitions = nextMaxConcurrentPartitions;
+    pipe.run_timeout_secs = nextRunTimeoutSecs;
+    pipe.partition_timeout_secs = nextPartitionTimeoutSecs;
 
     if (nextCron === null) {
       pipe.auto_disabled_at = null;
@@ -11832,8 +12018,14 @@ export const handlers: HttpHandler[] = [
     const runs = filtered.slice(start, end).map((run) => {
       const partitionsTotal = run.partitions.length;
       const partitionsCompleted = run.partitions.filter((p) => p.status === 'completed').length;
+      const parent = run.pipeline_id
+        ? state.pipelines.find((p) => p.id === run.pipeline_id)
+        : undefined;
       return {
         ...run,
+        connection_id: run.connection_id ?? parent?.connection_id ?? null,
+        sink_id: run.sink_id ?? parent?.sink_id ?? null,
+        policy_id: run.policy_id ?? parent?.policy_id ?? null,
         partitions_total: partitionsTotal,
         partitions_completed: partitionsCompleted,
         partitions: includePartitions ? run.partitions : [],
@@ -11850,8 +12042,14 @@ export const handlers: HttpHandler[] = [
   route('get', '/runs/{id}', ({ params, caller }) => {
     requirePermission(caller, 'catalog:read');
     const run = findRun(params.id ?? '');
+    const parent = run.pipeline_id
+      ? state.pipelines.find((p) => p.id === run.pipeline_id)
+      : undefined;
     return {
       ...run,
+      connection_id: run.connection_id ?? parent?.connection_id ?? null,
+      sink_id: run.sink_id ?? parent?.sink_id ?? null,
+      policy_id: run.policy_id ?? parent?.policy_id ?? null,
       partitions_total: run.partitions.length,
       partitions_completed: run.partitions.filter((p) => p.status === 'completed').length,
     };
@@ -11923,6 +12121,8 @@ export const handlers: HttpHandler[] = [
       part.lease_owner = null;
       part.lease_expires_at = null;
       part.next_attempt_at = null;
+      part.failure_origin = null;
+      part.error_category = null;
       part.error_kind = null;
       part.error_detail = null;
       part.finished_at = null;
@@ -13444,6 +13644,26 @@ function mockTransformSamples(
         if (mode === 'year_only') {
           const yearMatch = /^(\d{4})/.exec(input);
           return { input, output: yearMatch ? (yearMatch[1] ?? input) : input };
+        }
+        if (mode === 'month_only') {
+          const match = /^(\d{4}-\d{2})/.exec(input);
+          return { input, output: match ? `${match[1]}-01` : input };
+        }
+        if (mode === 'day_only') {
+          const match = /^(\d{4}-\d{2}-\d{2})/.exec(input);
+          return { input, output: match ? (match[1] ?? input) : input };
+        }
+        if (mode === 'hour_only') {
+          const match = /^(\d{4}-\d{2}-\d{2})([T ])(\d{2})/.exec(input);
+          return { input, output: match ? `${match[1]}${match[2]}${match[3]}:00:00` : input };
+        }
+        if (mode === 'minute_only') {
+          const match = /^(\d{4}-\d{2}-\d{2})([T ])(\d{2}:\d{2})/.exec(input);
+          return { input, output: match ? `${match[1]}${match[2]}${match[3]}:00` : input };
+        }
+        if (mode === 'second_only') {
+          const match = /^(\d{4}-\d{2}-\d{2})([T ])(\d{2}:\d{2}:\d{2})/.exec(input);
+          return { input, output: match ? `${match[1]}${match[2]}${match[3]}` : input };
         }
         if (mode && typeof mode === 'object' && 'bucket' in mode) {
           const width = Math.max(2, mode.bucket);

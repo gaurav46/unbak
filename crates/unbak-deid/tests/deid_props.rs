@@ -220,6 +220,7 @@ proptest! {
                 entity_binding: None,
                 extra_entity_keys: BTreeMap::new(),
             }],
+            virtual_foreign_keys: Vec::new(),
         };
         let res = PolicyCompiler::compile(&policy, &table, &classifications);
         let is_forbidden = matches!(res, Err(PolicyError::LowerEnvKeepForbidden { .. }));
@@ -342,6 +343,7 @@ async fn date_shift_supports_patient_member_link_inheritance_and_dob_over_89_buc
                 extra_entity_keys: BTreeMap::new(),
             },
         ],
+        virtual_foreign_keys: Vec::new(),
     };
 
     let p_cls = BTreeMap::from([
@@ -500,6 +502,7 @@ async fn row_exclusion_and_conditional_column_rules_work_end_to_end() {
             entity_binding: None,
             extra_entity_keys: BTreeMap::new(),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
 
     let classifications = BTreeMap::from([
@@ -716,6 +719,7 @@ async fn p0_synthetic_patients_end_to_end_zero_canaries_and_fk_joins_preserved()
             }),
             extra_entity_keys: BTreeMap::from([(EntityType::Member, "member_id".to_owned())]),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
 
     let plan = PolicyCompiler::compile(&policy, &table_meta, &classifications).expect("compile");
@@ -834,6 +838,7 @@ async fn p0_synthetic_patients_end_to_end_zero_canaries_and_fk_joins_preserved()
             }),
             extra_entity_keys: BTreeMap::from([(EntityType::Member, "member_id".to_owned())]),
         }],
+        virtual_foreign_keys: Vec::new(),
     };
     let enc_cls = BTreeMap::from([
         ("encounter_id".to_owned(), ClassificationLabel::Public),

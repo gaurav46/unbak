@@ -36,6 +36,7 @@ import {
 } from '../api/hooks';
 import type {
   ColumnAction,
+  ColumnPreviewResult,
   NoMatchFallback,
   ParseErrorFallback,
   PathRuleParam,
@@ -155,6 +156,8 @@ export interface TransformPresetDrawerProps {
   docked?: boolean;
   /** Live health status of the adjacent table preview when `docked` is true. */
   previewStatus?: TablePreviewStatus;
+  /** Live column preview result from the adjacent table preview when `docked` is true. */
+  dockedPreviewColumnResult?: ColumnPreviewResult | null;
   /** Optional full catalog column list for this table (including hidden/unselected columns). */
   catalogColumns?: readonly TableColumnOption[];
 }
@@ -304,6 +307,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   conditionalOverride,
   docked = false,
   previewStatus = 'live',
+  dockedPreviewColumnResult = null,
   catalogColumns,
 }: TransformPresetDrawerProps) {
   const isTablePreserved = tableRule.mode === 'preserve_destination';
@@ -377,12 +381,15 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const availableTableColumns = useMemo<TableColumnOption[]>(() => {
     const byName = new Map<string, TableColumnOption>();
     for (const col of catalogColumns ?? []) {
-      byName.set(col.name, col);
+      byName.set(col.name, { name: col.name, dataType: col.dataType });
     }
     for (const col of tableRule.columns) {
-      if (!byName.has(col.column)) {
-        byName.set(col.column, { name: col.column });
-      }
+      const existing = byName.get(col.column);
+      byName.set(col.column, {
+        name: col.column,
+        ...(existing?.dataType ? { dataType: existing.dataType } : {}),
+        action: col.action,
+      });
     }
     return Array.from(byName.values());
   }, [catalogColumns, tableRule.columns]);
@@ -2201,6 +2208,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           flushRef={flushTopLevelDraftsRef}
           tableColumns={availableTableColumns}
           currentColumnName={effectiveRule.column}
+          partitionSummary={
+            (docked ? dockedPreviewColumnResult : previewColumnResult)?.partition_summary ?? null
+          }
           extraFakeContent={
             <div className="space-y-1.5">
               <FormField

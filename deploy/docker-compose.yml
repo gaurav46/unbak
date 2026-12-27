@@ -58,7 +58,8 @@ services:
       - ../migrations/0023_pipeline_destination_naming.up.sql:/docker-entrypoint-initdb.d/0023_pipeline_destination_naming.up.sql:ro
       - ../migrations/0024_pipeline_tags.up.sql:/docker-entrypoint-initdb.d/0024_pipeline_tags.up.sql:ro
       - ../migrations/0025_run_stage_timeline.up.sql:/docker-entrypoint-initdb.d/0025_run_stage_timeline.up.sql:ro
-      - ../migrations/0026_audit_log_status_and_error.up.sql:/docker-entrypoint-initdb.d/0026_audit_log_status_and_error.up.sql:ro
+      - ../migrations/0026_pipeline_execution_limits.up.sql:/docker-entrypoint-initdb.d/0026_pipeline_execution_limits.up.sql:ro
+      - ../migrations/0027_audit_log_status_and_error.up.sql:/docker-entrypoint-initdb.d/0027_audit_log_status_and_error.up.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${UNBAK_PG_USER:-unbak_dev} -d ${UNBAK_PG_DB:-unbak}"]
       interval: 5s

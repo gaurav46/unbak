@@ -76,7 +76,7 @@ postgres:
   # Dedicated Postgres schema for unbak's LakeCatalog Iceberg v2 SQL catalog in
   # crates/sink-iceberg (ADR 0004).
   icebergCatalogSchema: "iceberg"
-  # Run embedded raw SQL migrations (crates/unbak-server/src/sql.rs) automatically on
+  # Run raw SQL migrations (migrations/*.sql) automatically on
   # server startup. For strict production change control, prefer running migrations in
   # a dedicated pre-upgrade step.
   runMigrationsOnStartup: false

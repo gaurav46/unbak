@@ -14,8 +14,19 @@ describe('privacySummary helpers', () => {
     expect(formatPrivacySummaryVersionLabel(0, false)).toBe('unversioned');
   });
 
-  it('projects PolicyDefinition to only privacy-relevant fields', () => {
+  it('projects PolicyDefinition to privacy- and FK-propagation-relevant fields', () => {
     const fullDef: PolicyDefinition = {
+      virtual_foreign_keys: [
+        {
+          name: 'vfk_claims_patient',
+          child_schema: 'dbo',
+          child_table: 'Claims',
+          child_columns: ['patient_id'],
+          parent_schema: 'dbo',
+          parent_table: 'Patients',
+          parent_columns: ['id'],
+        },
+      ],
       subsetting: {
         targets: [
           {
@@ -45,6 +56,7 @@ describe('privacySummary helpers', () => {
               key_name: 'patient-key',
               preset_id: '00000000-0000-4000-8000-000000000001',
               transform_params: { kind: 'mrn' },
+              fk_override: true,
             },
             {
               column: 'id',
@@ -57,6 +69,7 @@ describe('privacySummary helpers', () => {
 
     const projected = projectPolicyDefinitionForPrivacySummary(fullDef);
     expect(projected).toEqual({
+      virtual_foreign_keys: fullDef.virtual_foreign_keys,
       tables: [
         {
           schema_name: 'dbo',
@@ -67,6 +80,9 @@ describe('privacySummary helpers', () => {
               column: 'mrn',
               action: 'tokenize',
               classification: 'phi.direct',
+              key_name: 'patient-key',
+              transform_params: { kind: 'mrn' },
+              fk_override: true,
             },
             {
               column: 'id',
@@ -80,8 +96,6 @@ describe('privacySummary helpers', () => {
     expect('subsetting' in projected).toBe(false);
     expect('rows' in projected.tables[0]!).toBe(false);
     expect('entity_type' in projected.tables[0]!).toBe(false);
-    expect('key_name' in projected.tables[0]!.columns[0]!).toBe(false);
-    expect('transform_params' in projected.tables[0]!.columns[0]!).toBe(false);
     expect('preset_id' in projected.tables[0]!.columns[0]!).toBe(false);
   });
 
