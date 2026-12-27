@@ -155,4 +155,89 @@ describe('DeleteResourceDialog', () => {
       within(dialogWithImpact).getByRole('button', { name: /delete source connection/i }),
     ).toBeEnabled();
   });
+
+  it('submits via Enter key once when typed name matches and ignores empty or mismatched input', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+    const onCancel = vi.fn();
+
+    render(
+      <DeleteResourceDialog
+        open={true}
+        resourceLabel="connection"
+        resourceName="prod-sql-01"
+        deleting={false}
+        error={null}
+        onCancel={onCancel}
+        onConfirm={onConfirm}
+      />,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const input = within(dialog).getByLabelText(/type prod-sql-01 to confirm/i);
+    const cancelBtn = within(dialog).getByRole('button', { name: /^cancel$/i });
+    const confirmBtn = within(dialog).getByRole('button', { name: /delete connection/i });
+
+    expect(cancelBtn).toHaveAttribute('type', 'button');
+    expect(confirmBtn).toHaveAttribute('type', 'submit');
+
+    // Pressing Enter while empty is a no-op and never cancels.
+    await user.keyboard('{Enter}');
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
+
+    // Pressing Enter with a mismatched name is also a no-op.
+    await user.type(input, 'prod-sql-02{Enter}');
+    expect(onConfirm).not.toHaveBeenCalled();
+    expect(onCancel).not.toHaveBeenCalled();
+
+    // Typing the exact resource name and pressing Enter invokes onConfirm once.
+    await user.clear(input);
+    await user.type(input, 'prod-sql-01{Enter}');
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+    expect(onCancel).not.toHaveBeenCalled();
+  });
+
+  it('blocks duplicate form submissions while deleting is true', async () => {
+    const user = userEvent.setup();
+    const onConfirm = vi.fn();
+
+    function DeletingTransitionHarness() {
+      const [deleting, setDeleting] = useState(false);
+
+      return (
+        <DeleteResourceDialog
+          open={true}
+          resourceLabel="connection"
+          resourceName="prod-sql-01"
+          deleting={deleting}
+          error={null}
+          onCancel={vi.fn()}
+          onConfirm={() => {
+            onConfirm();
+            setDeleting(true);
+          }}
+        />
+      );
+    }
+
+    render(<DeletingTransitionHarness />);
+
+    const dialog = screen.getByRole('dialog');
+    const input = within(dialog).getByLabelText(/type prod-sql-01 to confirm/i);
+    await user.type(input, 'prod-sql-01{Enter}');
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+
+    const deletingBtn = within(dialog).getByRole('button', { name: /deleting…/i });
+    expect(deletingBtn).toHaveAttribute('type', 'submit');
+    expect(deletingBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(deletingBtn).toHaveAttribute('aria-busy', 'true');
+
+    // Clicking the soft-disabled submit button or submitting the form directly does not re-trigger onConfirm.
+    await user.click(deletingBtn);
+    const form = dialog.querySelector('form');
+    expect(form).not.toBeNull();
+    fireEvent.submit(form!);
+    expect(onConfirm).toHaveBeenCalledTimes(1);
+  });
 });
