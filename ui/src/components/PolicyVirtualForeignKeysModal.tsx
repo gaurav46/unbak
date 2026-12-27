@@ -1,8 +1,16 @@
 import { useMemo, useRef, useState } from 'react';
-import { ArrowRight, LinkHorizontal, Plus, Trash } from 'lucide-react';
-import type { CatalogTable, PolicyVirtualForeignKey } from '../api/types';
+import { ArrowRight, LinkHorizontal, Plus, Trash, TriangleExclamationPoint } from 'lucide-react';
+import type { CatalogTable, PolicyVirtualForeignKey, TableMode } from '../api/types';
+import { getOrphanedVirtualFkMissingTables } from '../lib/fkInheritance';
 import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
-import { FieldError, focusFieldById, Select, TextInput } from './FormControls';
+import {
+  ActionButton,
+  FieldError,
+  focusFieldById,
+  OutlinedButton,
+  Select,
+  TextInput,
+} from './FormControls';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
 
@@ -25,6 +33,7 @@ export interface PolicyVirtualForeignKeysModalProps {
   onClose: () => void;
   editable: boolean;
   catalogTables: readonly CatalogTable[];
+  includedTableModeByKey: ReadonlyMap<string, TableMode>;
   policyVirtualFks: readonly PolicyVirtualForeignKey[];
   legacySubsettingVirtualFks: readonly PolicyVirtualForeignKey[];
   onSavePolicyVirtualFks: (next: PolicyVirtualForeignKey[]) => void;
@@ -35,6 +44,7 @@ export function PolicyVirtualForeignKeysModal({
   onClose,
   editable,
   catalogTables,
+  includedTableModeByKey,
   policyVirtualFks,
   legacySubsettingVirtualFks,
   onSavePolicyVirtualFks,
@@ -67,21 +77,53 @@ export function PolicyVirtualForeignKeysModal({
     fallbackToMainContent: false,
   });
 
-  const tablesByRef = useMemo(() => {
+  const { includedTablesByRef, unselectedCatalogTableCount } = useMemo(() => {
     const map = new Map<string, CatalogTable>();
+    let unselectedCount = 0;
     for (const tbl of catalogTables) {
-      map.set(`${tbl.schema_name}.${tbl.table_name}`, tbl);
+      const ref = `${tbl.schema_name}.${tbl.table_name}`;
+      if (includedTableModeByKey.has(ref)) {
+        map.set(ref, tbl);
+      } else {
+        unselectedCount += 1;
+      }
     }
-    return map;
-  }, [catalogTables]);
+    return { includedTablesByRef: map, unselectedCatalogTableCount: unselectedCount };
+  }, [catalogTables, includedTableModeByKey]);
 
-  const sortedTableRefs = useMemo(
-    () => Array.from(tablesByRef.keys()).sort((a, b) => a.localeCompare(b)),
-    [tablesByRef],
+  const sortedIncludedTableRefs = useMemo(
+    () => Array.from(includedTablesByRef.keys()).sort((a, b) => a.localeCompare(b)),
+    [includedTablesByRef],
   );
 
-  const childTable = childTableRef ? tablesByRef.get(childTableRef) : undefined;
-  const parentTable = parentTableRef ? tablesByRef.get(parentTableRef) : undefined;
+  const hasIncludedTables = sortedIncludedTableRefs.length > 0;
+
+  const nonDeIdentifyIncludedTables = useMemo(() => {
+    const list: string[] = [];
+    for (const [ref, mode] of includedTableModeByKey.entries()) {
+      if (mode !== 'de_identify') {
+        list.push(ref);
+      }
+    }
+    return list.sort((a, b) => a.localeCompare(b));
+  }, [includedTableModeByKey]);
+
+  const effectiveChildTableRef =
+    childTableRef && includedTablesByRef.has(childTableRef) ? childTableRef : '';
+  const effectiveParentTableRef =
+    parentTableRef && includedTablesByRef.has(parentTableRef) ? parentTableRef : '';
+
+  const childTable = effectiveChildTableRef
+    ? includedTablesByRef.get(effectiveChildTableRef)
+    : undefined;
+  const parentTable = effectiveParentTableRef
+    ? includedTablesByRef.get(effectiveParentTableRef)
+    : undefined;
+
+  const effectiveChildColumn =
+    childTable && childTable.columns.some((col) => col.name === childColumn) ? childColumn : '';
+  const effectiveParentColumn =
+    parentTable && parentTable.columns.some((col) => col.name === parentColumn) ? parentColumn : '';
 
   const existingNames = useMemo(() => {
     const set = new Set<string>();
@@ -96,6 +138,9 @@ export function PolicyVirtualForeignKeysModal({
   };
 
   const handleAdd = () => {
+    if (!hasIncludedTables) {
+      return;
+    }
     const trimmedName = name.trim();
     if (!trimmedName) {
       failValidation('vfk-edge-name', 'Enter a unique name for the virtual foreign key.');
@@ -108,30 +153,68 @@ export function PolicyVirtualForeignKeysModal({
       );
       return;
     }
-    if (!childTable) {
+    if (!effectiveChildTableRef) {
       failValidation('vfk-child-table', 'Select a child table and referencing column.');
       return;
     }
-    if (!childColumn) {
+    if (!childTable || !includedTableModeByKey.has(effectiveChildTableRef)) {
+      failValidation('vfk-child-table', 'Select a child table included in this policy.');
+      return;
+    }
+    if (!effectiveChildColumn) {
       failValidation('vfk-child-column', 'Select a child table and referencing column.');
       return;
     }
-    if (!parentTable) {
+    if (!effectiveParentTableRef) {
       failValidation('vfk-parent-table', 'Select a parent table and referenced column.');
       return;
     }
-    if (!parentColumn) {
+    if (!parentTable || !includedTableModeByKey.has(effectiveParentTableRef)) {
+      failValidation('vfk-parent-table', 'Select a parent table included in this policy.');
+      return;
+    }
+    if (!effectiveParentColumn) {
       failValidation('vfk-parent-column', 'Select a parent table and referenced column.');
+      return;
+    }
+    if (
+      childTable.schema_name === parentTable.schema_name &&
+      childTable.table_name === parentTable.table_name &&
+      effectiveChildColumn === effectiveParentColumn
+    ) {
+      failValidation(
+        'vfk-parent-column',
+        'A column cannot reference itself. Choose a different parent table or column.',
+      );
+      return;
+    }
+    const allExistingEdges = [...policyVirtualFks, ...legacySubsettingVirtualFks];
+    const duplicatePair = allExistingEdges.find(
+      (edge) =>
+        edge.child_schema === childTable.schema_name &&
+        edge.child_table === childTable.table_name &&
+        edge.parent_schema === parentTable.schema_name &&
+        edge.parent_table === parentTable.table_name &&
+        edge.child_columns.length === 1 &&
+        edge.parent_columns.length === 1 &&
+        edge.child_columns[0] === effectiveChildColumn &&
+        edge.parent_columns[0] === effectiveParentColumn,
+    );
+    if (duplicatePair) {
+      failValidation(
+        'vfk-parent-column',
+        `A virtual foreign key for ${effectiveChildTableRef}(${effectiveChildColumn}) -> ${effectiveParentTableRef}(${effectiveParentColumn}) already exists ("${duplicatePair.name}").`,
+      );
       return;
     }
     const nextEdge: PolicyVirtualForeignKey = {
       name: trimmedName,
       child_schema: childTable.schema_name,
       child_table: childTable.table_name,
-      child_columns: [childColumn],
+      child_columns: [effectiveChildColumn],
       parent_schema: parentTable.schema_name,
       parent_table: parentTable.table_name,
-      parent_columns: [parentColumn],
+      parent_columns: [effectiveParentColumn],
     };
     const nextList = [...policyVirtualFks, nextEdge];
     onSavePolicyVirtualFks(nextList);
@@ -163,6 +246,23 @@ export function PolicyVirtualForeignKeysModal({
   const parentTableInvalid = formError?.fieldId === 'vfk-parent-table';
   const parentColumnInvalid = Boolean(parentTable) && formError?.fieldId === 'vfk-parent-column';
 
+  const selectedNonDeIdentifyTables = useMemo(() => {
+    const selected: string[] = [];
+    if (effectiveChildTableRef) {
+      const mode = includedTableModeByKey.get(effectiveChildTableRef);
+      if (mode && mode !== 'de_identify') {
+        selected.push(effectiveChildTableRef);
+      }
+    }
+    if (effectiveParentTableRef && effectiveParentTableRef !== effectiveChildTableRef) {
+      const mode = includedTableModeByKey.get(effectiveParentTableRef);
+      if (mode && mode !== 'de_identify') {
+        selected.push(effectiveParentTableRef);
+      }
+    }
+    return selected;
+  }, [effectiveChildTableRef, effectiveParentTableRef, includedTableModeByKey]);
+
   return (
     <ModalDialog
       open={open}
@@ -188,14 +288,9 @@ export function PolicyVirtualForeignKeysModal({
       bodyClassName="px-5 py-4"
       footer={
         <div className="flex justify-end border-t border-slate-100 px-5 py-3">
-          <button
-            ref={doneButtonRef}
-            type="button"
-            onClick={onClose}
-            className="rounded-md border border-outline bg-white px-3.5 py-1.5 text-xs font-medium text-slate-700 hover:bg-slate-50"
-          >
+          <OutlinedButton ref={doneButtonRef} size="sm" onClick={onClose}>
             Done
-          </button>
+          </OutlinedButton>
         </div>
       }
     >
@@ -219,44 +314,82 @@ export function PolicyVirtualForeignKeysModal({
               No policy-level virtual foreign keys configured yet.
             </div>
           ) : (
-            <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-white">
-              {policyVirtualFks.map((vfk, idx) => (
-                <li
-                  key={`${vfk.name}-${idx}`}
-                  className="flex items-center justify-between gap-3 px-3 py-2.5 text-xs"
-                >
-                  <div className="min-w-0 space-y-0.5">
-                    <div className="flex items-center gap-1.5 font-medium text-slate-900">
-                      <LinkHorizontal
-                        className="h-3.5 w-3.5 shrink-0 text-emerald-700"
-                        aria-hidden="true"
-                      />
-                      <span className="truncate font-mono">{vfk.name}</span>
+            <ul className="divide-y divide-slate-100 rounded-lg border border-slate-200 bg-white overflow-hidden">
+              {policyVirtualFks.map((vfk, idx) => {
+                const missingTables = getOrphanedVirtualFkMissingTables(
+                  vfk,
+                  includedTableModeByKey,
+                );
+                const isOrphaned = missingTables.length > 0;
+                return (
+                  <li
+                    key={`${vfk.name}-${idx}`}
+                    data-testid={isOrphaned ? 'vfk-orphaned-edge-row' : 'vfk-edge-row'}
+                    className={`flex items-start justify-between gap-3 px-3 py-2.5 text-xs ${
+                      isOrphaned ? 'border-l-4 border-l-amber-600 bg-amber-50/70' : ''
+                    }`}
+                  >
+                    <div className="min-w-0 space-y-1">
+                      <div className="flex flex-wrap items-center gap-2 font-medium text-slate-900">
+                        {isOrphaned ? (
+                          <TriangleExclamationPoint
+                            className="h-3.5 w-3.5 shrink-0 text-amber-700"
+                            aria-hidden="true"
+                          />
+                        ) : (
+                          <LinkHorizontal
+                            className="h-3.5 w-3.5 shrink-0 text-emerald-700"
+                            aria-hidden="true"
+                          />
+                        )}
+                        <span className="truncate font-mono">{vfk.name}</span>
+                        {isOrphaned && (
+                          <span
+                            data-testid="vfk-orphan-badge"
+                            className="inline-flex items-center rounded-md border border-amber-300 bg-amber-100 px-1.5 py-0.5 text-[11px] font-semibold text-amber-900"
+                          >
+                            Not in policy: {missingTables.join(', ')}
+                          </span>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-600">
+                        <span>
+                          {vfk.child_schema}.{vfk.child_table}({vfk.child_columns.join(', ')})
+                        </span>
+                        <ArrowRight
+                          className="h-3 w-3 shrink-0 text-slate-400"
+                          aria-hidden="true"
+                        />
+                        <span className={isOrphaned ? 'text-slate-700' : 'text-emerald-800'}>
+                          {vfk.parent_schema}.{vfk.parent_table}({vfk.parent_columns.join(', ')})
+                        </span>
+                      </div>
+                      {isOrphaned && (
+                        <p className="text-[11px] text-amber-900">
+                          <span className="font-mono font-medium">
+                            {missingTables.join(' and ')}
+                          </span>{' '}
+                          {missingTables.length === 1 ? 'was' : 'were'} removed from this policy and
+                          will block save until removed or re-included.
+                        </p>
+                      )}
                     </div>
-                    <div className="flex flex-wrap items-center gap-1.5 font-mono text-[11px] text-slate-600">
-                      <span>
-                        {vfk.child_schema}.{vfk.child_table}({vfk.child_columns.join(', ')})
-                      </span>
-                      <ArrowRight className="h-3 w-3 shrink-0 text-slate-400" aria-hidden="true" />
-                      <span className="text-emerald-800">
-                        {vfk.parent_schema}.{vfk.parent_table}({vfk.parent_columns.join(', ')})
-                      </span>
-                    </div>
-                  </div>
-                  {editable && (
-                    <button
-                      ref={getItemRef(idx)}
-                      type="button"
-                      onClick={() => handleRemove(idx)}
-                      aria-label={`Remove virtual foreign key ${vfk.name}`}
-                      className="inline-flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-rose-700 hover:bg-rose-50"
-                    >
-                      <Trash className="h-3.5 w-3.5" aria-hidden="true" />
-                      Remove
-                    </button>
-                  )}
-                </li>
-              ))}
+                    {editable && (
+                      <OutlinedButton
+                        ref={getItemRef(idx)}
+                        tone="danger"
+                        size="sm"
+                        onClick={() => handleRemove(idx)}
+                        aria-label={`Remove virtual foreign key ${vfk.name}`}
+                        className="shrink-0"
+                      >
+                        <Trash className="h-3.5 w-3.5" aria-hidden="true" />
+                        Remove
+                      </OutlinedButton>
+                    )}
+                  </li>
+                );
+              })}
             </ul>
           )}
         </div>
@@ -292,7 +425,30 @@ export function PolicyVirtualForeignKeysModal({
 
         {editable && (
           <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/80 p-3.5">
-            <div className="text-xs font-semibold text-slate-800">Add virtual foreign key</div>
+            <div className="space-y-1">
+              <div className="text-xs font-semibold text-slate-800">Add virtual foreign key</div>
+              {!hasIncludedTables ? (
+                <p data-testid="vfk-empty-policy-guidance" className="text-[11px] text-slate-600">
+                  No catalog tables are included in this policy yet. Close this dialog and include
+                  at least one table in the policy before adding a virtual foreign key.
+                </p>
+              ) : unselectedCatalogTableCount > 0 ? (
+                <p data-testid="vfk-scoped-tables-helper" className="text-[11px] text-slate-600">
+                  Showing {sortedIncludedTableRefs.length}{' '}
+                  {sortedIncludedTableRefs.length === 1 ? 'table' : 'tables'} included in this
+                  policy. To link another catalog table, include it in the policy first.
+                </p>
+              ) : null}
+              {nonDeIdentifyIncludedTables.length > 0 && (
+                <p data-testid="vfk-non-deidentify-note" className="text-[11px] text-amber-900">
+                  Primary key inheritance applies only to{' '}
+                  <span className="font-mono font-medium">de_identify</span> tables.
+                  {selectedNonDeIdentifyTables.length > 0
+                    ? ` Selected ${selectedNonDeIdentifyTables.length === 1 ? 'table' : 'tables'} ${selectedNonDeIdentifyTables.join(', ')} will not propagate PK generators unless switched to de_identify.`
+                    : ` Included tables using another mode (${nonDeIdentifyIncludedTables.join(', ')}) will not propagate PK generators.`}
+                </p>
+              )}
+            </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
               <div className="sm:col-span-2">
                 <label
@@ -305,6 +461,7 @@ export function PolicyVirtualForeignKeysModal({
                   ref={edgeNameInputRef}
                   id="vfk-edge-name"
                   value={name}
+                  disabled={!hasIncludedTables}
                   invalid={edgeNameInvalid}
                   aria-describedby={edgeNameInvalid ? FORM_ERROR_ID : undefined}
                   onChange={(e) => {
@@ -324,7 +481,8 @@ export function PolicyVirtualForeignKeysModal({
                 </label>
                 <Select
                   id="vfk-child-table"
-                  value={childTableRef}
+                  value={effectiveChildTableRef}
+                  disabled={!hasIncludedTables}
                   invalid={childTableInvalid}
                   aria-describedby={childTableInvalid ? FORM_ERROR_ID : undefined}
                   onChange={(e) => {
@@ -335,7 +493,7 @@ export function PolicyVirtualForeignKeysModal({
                   className="w-full rounded-md px-2 py-1.5 text-xs"
                 >
                   <option value="">Select child table…</option>
-                  {sortedTableRefs.map((ref) => (
+                  {sortedIncludedTableRefs.map((ref) => (
                     <option key={ref} value={ref}>
                       {ref}
                     </option>
@@ -351,8 +509,8 @@ export function PolicyVirtualForeignKeysModal({
                 </label>
                 <Select
                   id="vfk-child-column"
-                  value={childColumn}
-                  disabled={!childTable}
+                  value={effectiveChildColumn}
+                  disabled={!hasIncludedTables || !childTable}
                   invalid={childColumnInvalid}
                   aria-describedby={childColumnInvalid ? FORM_ERROR_ID : undefined}
                   onChange={(e) => {
@@ -378,7 +536,8 @@ export function PolicyVirtualForeignKeysModal({
                 </label>
                 <Select
                   id="vfk-parent-table"
-                  value={parentTableRef}
+                  value={effectiveParentTableRef}
+                  disabled={!hasIncludedTables}
                   invalid={parentTableInvalid}
                   aria-describedby={parentTableInvalid ? FORM_ERROR_ID : undefined}
                   onChange={(e) => {
@@ -389,7 +548,7 @@ export function PolicyVirtualForeignKeysModal({
                   className="w-full rounded-md px-2 py-1.5 text-xs"
                 >
                   <option value="">Select parent table…</option>
-                  {sortedTableRefs.map((ref) => (
+                  {sortedIncludedTableRefs.map((ref) => (
                     <option key={ref} value={ref}>
                       {ref}
                     </option>
@@ -405,8 +564,8 @@ export function PolicyVirtualForeignKeysModal({
                 </label>
                 <Select
                   id="vfk-parent-column"
-                  value={parentColumn}
-                  disabled={!parentTable}
+                  value={effectiveParentColumn}
+                  disabled={!hasIncludedTables || !parentTable}
                   invalid={parentColumnInvalid}
                   aria-describedby={parentColumnInvalid ? FORM_ERROR_ID : undefined}
                   onChange={(e) => {
@@ -426,14 +585,16 @@ export function PolicyVirtualForeignKeysModal({
             </div>
             <FieldError id={FORM_ERROR_ID} error={formError?.message} className="mt-0" />
             <div className="flex justify-end">
-              <button
-                type="button"
+              <ActionButton
+                tone="success"
+                size="sm"
+                disabled={!hasIncludedTables}
+                disabledReason="Include at least one table in the policy before adding a virtual foreign key."
                 onClick={handleAdd}
-                className="inline-flex items-center gap-1.5 rounded-md bg-emerald-700 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-800 transition-colors"
+                icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
               >
-                <Plus className="h-3.5 w-3.5" aria-hidden="true" />
                 Add virtual foreign key
-              </button>
+              </ActionButton>
             </div>
           </div>
         )}

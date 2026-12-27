@@ -7540,3 +7540,71 @@ describe('PolicyVersionEditor inline disclosure focus and aria-controls', () => 
     expect(document.activeElement).not.toBe(document.body);
   });
 });
+
+describe('PolicyEditorScreen virtual FK scoping and orphan warnings', () => {
+  it('scopes virtual FK selectors to included policy tables, warns on orphan when unchecking a referenced table, and clears the warning when removing affected edges', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+    await screen.findByRole('heading', { name: 'Lower-Env Clinical De-ID' });
+    await screen.findByText('v3');
+
+    // Open Virtual Foreign Keys modal and add a valid edge between two included tables.
+    await user.click(screen.getByRole('button', { name: /foreign keys/i }));
+    const dialog = await screen.findByTestId('policy-virtual-fks-modal');
+
+    const childTableSelect = within(dialog).getByLabelText('Child table (referencing)');
+    const childOptions = within(childTableSelect)
+      .getAllByRole('option')
+      .map((opt) => (opt as HTMLOptionElement).value);
+    expect(childOptions).toContain('dbo.Encounters');
+    expect(childOptions).toContain('dbo.Patients');
+    expect(childOptions).not.toContain('dbo.WideClinicalRegistry');
+
+    await user.type(within(dialog).getByLabelText('Edge name'), 'vfk_encounters_patient');
+    await user.selectOptions(childTableSelect, 'dbo.Encounters');
+    await user.selectOptions(within(dialog).getByLabelText('Child column'), 'patient_id');
+    await user.selectOptions(
+      within(dialog).getByLabelText('Parent table (referenced PK)'),
+      'dbo.Patients',
+    );
+    await user.selectOptions(within(dialog).getByLabelText('Parent column'), 'patient_id');
+    await user.click(within(dialog).getByRole('button', { name: 'Add virtual foreign key' }));
+
+    expect(within(dialog).getByRole('status')).toHaveTextContent(
+      /Added virtual foreign key "vfk_encounters_patient"/i,
+    );
+    await user.click(within(dialog).getByRole('button', { name: 'Done' }));
+    await waitFor(() =>
+      expect(screen.queryByTestId('policy-virtual-fks-modal')).not.toBeInTheDocument(),
+    );
+
+    // Uncheck dbo.Encounters -> orphan warning banner appears immediately without silently deleting the edge.
+    const encountersSwitch = screen.getByRole('switch', { name: 'Include table dbo.Encounters' });
+    await user.click(encountersSwitch);
+
+    const banner = await screen.findByTestId('orphaned-virtual-fks-banner');
+    expect(banner).toHaveTextContent(/orphaned virtual foreign key will block policy save/i);
+    expect(banner).toHaveTextContent('dbo.Encounters');
+
+    // Re-open the modal from the banner -> orphaned edge is preserved with an amber badge naming dbo.Encounters.
+    await user.click(within(banner).getByRole('button', { name: /open virtual foreign keys/i }));
+    const reopenedDialog = await screen.findByTestId('policy-virtual-fks-modal');
+    expect(within(reopenedDialog).getByTestId('vfk-orphan-badge')).toHaveTextContent(
+      'Not in policy: dbo.Encounters',
+    );
+    await user.click(within(reopenedDialog).getByRole('button', { name: 'Done' }));
+    await waitFor(() =>
+      expect(screen.queryByTestId('policy-virtual-fks-modal')).not.toBeInTheDocument(),
+    );
+
+    // Remove the affected edge directly from the warning banner -> banner clears.
+    await user.click(
+      within(screen.getByTestId('orphaned-virtual-fks-banner')).getByRole('button', {
+        name: /remove affected edge/i,
+      }),
+    );
+    await waitFor(() =>
+      expect(screen.queryByTestId('orphaned-virtual-fks-banner')).not.toBeInTheDocument(),
+    );
+  });
+});

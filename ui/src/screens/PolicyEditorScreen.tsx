@@ -151,6 +151,7 @@ import {
 import {
   buildCatalogKeyRoleMap,
   buildFkInheritanceMap,
+  findOrphanedVirtualForeignKeys,
   fkColumnKey,
   getEffectiveVirtualForeignKeys,
   resolvePolicyFkInheritance,
@@ -2515,6 +2516,35 @@ function PolicyVersionEditor({
     return map;
   }, [subsettingTables]);
 
+  const orphanedPolicyVirtualFks = useMemo(
+    () =>
+      findOrphanedVirtualForeignKeys(
+        displayedDefinition.virtual_foreign_keys ?? [],
+        includedTableModeByKey,
+      ),
+    [displayedDefinition.virtual_foreign_keys, includedTableModeByKey],
+  );
+
+  const orphanedLegacyVirtualFks = useMemo(
+    () =>
+      findOrphanedVirtualForeignKeys(
+        displayedDefinition.subsetting?.virtual_foreign_keys ?? [],
+        includedTableModeByKey,
+      ),
+    [displayedDefinition.subsetting?.virtual_foreign_keys, includedTableModeByKey],
+  );
+
+  const orphanedVirtualFkMissingTables = useMemo(() => {
+    const set = new Set<string>();
+    for (const item of orphanedPolicyVirtualFks) {
+      for (const tbl of item.missingTables) set.add(tbl);
+    }
+    for (const item of orphanedLegacyVirtualFks) {
+      for (const tbl of item.missingTables) set.add(tbl);
+    }
+    return Array.from(set).sort((a, b) => a.localeCompare(b));
+  }, [orphanedPolicyVirtualFks, orphanedLegacyVirtualFks]);
+
   const noRulesTablesKey = useMemo(
     () => encodeNoRulesTablesKey(displayedDefinition.tables),
     [displayedDefinition.tables],
@@ -2660,6 +2690,26 @@ function PolicyVersionEditor({
     },
     [updateDraftState, setMessage],
   );
+
+  const handleRemoveOrphanedVirtualFks = useCallback(() => {
+    if (!editable || orphanedPolicyVirtualFks.length === 0) return;
+    const orphanedIndices = new Set(orphanedPolicyVirtualFks.map((item) => item.index));
+    const current = displayedDefinition.virtual_foreign_keys ?? [];
+    const next = current.filter((_, idx) => !orphanedIndices.has(idx));
+    const removedCount = current.length - next.length;
+    updatePolicyVirtualForeignKeys(next);
+    if (removedCount > 0) {
+      announce(
+        `Removed ${removedCount} orphaned virtual foreign ${removedCount === 1 ? 'key' : 'keys'}.`,
+      );
+    }
+  }, [
+    editable,
+    orphanedPolicyVirtualFks,
+    displayedDefinition.virtual_foreign_keys,
+    updatePolicyVirtualForeignKeys,
+    announce,
+  ]);
 
   const handleOverrideFkInheritance = useCallback(
     (targetTableKey: string, columnName: string, inheritance: ColumnFkInheritanceDto) => {
@@ -2879,11 +2929,23 @@ function PolicyVersionEditor({
           ? [...tables, { schema_name, table_name, columns: [], rows: [] }]
           : tables.filter((t) => tableKey(t) !== key),
       );
+      if (!include) {
+        const affectedEdges = getEffectiveVirtualForeignKeys(displayedDefinition).filter(
+          (vfk) =>
+            `${vfk.child_schema}.${vfk.child_table}` === key ||
+            `${vfk.parent_schema}.${vfk.parent_table}` === key,
+        );
+        if (affectedEdges.length > 0) {
+          announce(
+            `Warning: Removing ${key} leaves ${affectedEdges.length} orphaned virtual foreign ${affectedEdges.length === 1 ? 'key' : 'keys'} that will block saving this policy.`,
+          );
+        }
+      }
       if (editorViewMode === 'table') {
         handleSelectTable(key);
       }
     },
-    [editorViewMode, handleSelectTable, update],
+    [editorViewMode, handleSelectTable, update, displayedDefinition, announce],
   );
 
   const handleApplyRecommendedRules = (rules: readonly AppliedRecommendedRule[]) => {
@@ -4757,6 +4819,74 @@ function PolicyVersionEditor({
         onChange={updateSubsetting}
       />
 
+      {!isViewingHistory &&
+        (orphanedPolicyVirtualFks.length > 0 || orphanedLegacyVirtualFks.length > 0) && (
+          <section
+            aria-label="Orphaned virtual foreign keys warning"
+            data-testid="orphaned-virtual-fks-banner"
+            className="rounded-xl border border-amber-600 bg-amber-50 px-4 py-3 text-amber-900 space-y-2.5"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-3">
+              <div className="flex items-start gap-2.5 min-w-0">
+                <TriangleExclamationPoint
+                  className="h-4 w-4 shrink-0 mt-0.5 text-amber-700"
+                  aria-hidden="true"
+                />
+                <div role="alert" className="min-w-0 space-y-1 text-xs">
+                  <p className="font-semibold text-amber-900">
+                    Orphaned virtual foreign{' '}
+                    {orphanedPolicyVirtualFks.length + orphanedLegacyVirtualFks.length === 1
+                      ? 'key'
+                      : 'keys'}{' '}
+                    will block policy save
+                  </p>
+                  <p>
+                    {orphanedPolicyVirtualFks.length + orphanedLegacyVirtualFks.length} configured
+                    virtual foreign{' '}
+                    {orphanedPolicyVirtualFks.length + orphanedLegacyVirtualFks.length === 1
+                      ? 'key references'
+                      : 'keys reference'}{' '}
+                    {orphanedVirtualFkMissingTables.length === 1
+                      ? 'an unchecked table'
+                      : 'unchecked tables'}{' '}
+                    (
+                    <span className="font-mono font-semibold">
+                      {orphanedVirtualFkMissingTables.join(', ')}
+                    </span>
+                    ). Re-include the{' '}
+                    {orphanedVirtualFkMissingTables.length === 1 ? 'table' : 'tables'} or remove the
+                    affected{' '}
+                    {orphanedPolicyVirtualFks.length + orphanedLegacyVirtualFks.length === 1
+                      ? 'edge'
+                      : 'edges'}{' '}
+                    before saving.
+                  </p>
+                </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-2 shrink-0">
+                <OutlinedButton
+                  tone="warning"
+                  size="sm"
+                  onClick={(e) => openVirtualFksModal(e.currentTarget)}
+                >
+                  <LinkHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                  Open Virtual Foreign Keys
+                </OutlinedButton>
+                {editable && orphanedPolicyVirtualFks.length > 0 && (
+                  <ActionButton
+                    tone="outlined-danger"
+                    size="sm"
+                    onClick={handleRemoveOrphanedVirtualFks}
+                    icon={<Trash className="h-3.5 w-3.5" aria-hidden="true" />}
+                  >
+                    Remove affected {orphanedPolicyVirtualFks.length === 1 ? 'edge' : 'edges'}
+                  </ActionButton>
+                )}
+              </div>
+            </div>
+          </section>
+        )}
+
       <div className="grid grid-cols-1 2xl:grid-cols-12 gap-4">
         <section
           aria-label="Table allow-list"
@@ -5372,6 +5502,7 @@ function PolicyVersionEditor({
               onClose={() => setVirtualFksModalOpen(false)}
               editable={editable}
               catalogTables={catalogTables}
+              includedTableModeByKey={includedTableModeByKey}
               policyVirtualFks={displayedDefinition.virtual_foreign_keys ?? []}
               legacySubsettingVirtualFks={
                 displayedDefinition.subsetting?.virtual_foreign_keys ?? []
