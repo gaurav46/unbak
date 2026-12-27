@@ -34,6 +34,7 @@ const EXHAUSTIVE_COLUMN_ACTIONS: Record<ColumnAction, true> = {
   constant: true,
   categorical: true,
   custom_categorical: true,
+  template: true,
 };
 
 describe('lowerEnvGuardrails', () => {

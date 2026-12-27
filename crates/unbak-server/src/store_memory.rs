@@ -21737,7 +21737,8 @@ impl MetadataStore for InMemoryStore {
                     | "run.commit"
                     | "run.commit_rejected"
                     | "run.abort"
-                    | "run.retry_failed" => {
+                    | "run.retry_failed"
+                    | "run.reset_partition_checkpoint" => {
                         if !want_run || entry.resource_kind != "run" {
                             continue;
                         }
@@ -21930,7 +21931,8 @@ impl MetadataStore for InMemoryStore {
                             | "run.commit"
                             | "run.commit_rejected"
                             | "run.abort"
-                            | "run.retry_failed" => TimelinePageDraft::AuditRun {
+                            | "run.retry_failed"
+                            | "run.reset_partition_checkpoint" => TimelinePageDraft::AuditRun {
                                 id: candidate.id,
                                 occurred_at: candidate.occurred_at,
                                 action: entry.action.clone(),
@@ -22237,6 +22239,15 @@ impl MetadataStore for InMemoryStore {
                                 "Run {short_id} retried failed partitions ({requeued} requeued)"
                             );
                             (summary, json!({ "requeued_pending_count": requeued }))
+                        }
+                        "run.reset_partition_checkpoint" => {
+                            let part_id = metadata
+                                .get("partition_id")
+                                .and_then(serde_json::Value::as_str)
+                                .unwrap_or("unknown");
+                            let summary =
+                                format!("Run {short_id} reset checkpoint for partition {part_id}");
+                            (summary, json!({ "partition_id": part_id }))
                         }
                         _ => continue,
                     };
@@ -23665,6 +23676,9 @@ impl MetadataStore for InMemoryStore {
                         part.failure_origin = None;
                         part.error_category = None;
                         part.finished_at = None;
+                        if req.reset_checkpoint {
+                            part.checkpoint = None;
+                        }
                         if was_failed {
                             part.max_attempts =
                                 part.max_attempts.saturating_add(additional_attempts);
@@ -23773,10 +23787,103 @@ impl MetadataStore for InMemoryStore {
                         "retried_partition_ids": retried_partition_ids,
                         "additional_attempts": additional_attempts,
                         "requeued_pending_count": requeued_pending_count,
+                        "reset_checkpoint": req.reset_checkpoint,
                     }),
                 };
                 Ok((updated_run, audit_event))
 }).await
+    }
+
+    async fn reset_partition_checkpoint(
+        &self,
+        actor: &AuthUser,
+        run_id: Uuid,
+        partition_id: &str,
+    ) -> Result<Run> {
+        let target = partition_id.trim();
+        if target.is_empty() {
+            return Err(ServerError::Validation(
+                "partition_id must not be empty".to_owned(),
+            ));
+        }
+
+        self.audited_write(|guard| {
+            let run = guard.runs.get(&run_id).ok_or(ServerError::NotFound {
+                resource: "run",
+                id: run_id.to_string(),
+            })?;
+            if !matches!(run.status, RunStatus::Running | RunStatus::Failed) {
+                return Err(ServerError::Conflict(format!(
+                    "cannot reset partition checkpoint on run `{run_id}` with status `{:?}`",
+                    run.status
+                )));
+            }
+
+            let target_row_id = if let Ok(parsed_uuid) = Uuid::parse_str(target) {
+                guard
+                    .partitions
+                    .get(&parsed_uuid)
+                    .filter(|p| p.run_id == run_id)
+                    .map(|p| p.id)
+            } else {
+                guard.partitions_by_run.get(&run_id).and_then(|run_parts| {
+                    run_parts
+                        .range((target.to_owned(), Uuid::nil())..=(target.to_owned(), Uuid::max()))
+                        .next()
+                        .map(|(_, row_id)| *row_id)
+                })
+            }
+            .ok_or_else(|| ServerError::NotFound {
+                resource: "run_partition",
+                id: target.to_owned(),
+            })?;
+
+            let (resolved_partition_id, had_checkpoint) = {
+                let part = guard.partitions.get_mut(&target_row_id).ok_or_else(|| {
+                    ServerError::NotFound {
+                        resource: "run_partition",
+                        id: target.to_owned(),
+                    }
+                })?;
+                if !matches!(
+                    part.status,
+                    PartitionStatus::Pending | PartitionStatus::Failed
+                ) {
+                    return Err(ServerError::Conflict(format!(
+                        "cannot reset checkpoint for partition `{}` with status `{:?}`",
+                        part.partition_id, part.status
+                    )));
+                }
+                let had_cp = part.checkpoint.take().is_some();
+                (part.partition_id.clone(), had_cp)
+            };
+
+            let mut updated_run =
+                guard
+                    .runs
+                    .get(&run_id)
+                    .cloned()
+                    .ok_or(ServerError::NotFound {
+                        resource: "run",
+                        id: run_id.to_string(),
+                    })?;
+            updated_run.partitions = guard.run_partitions_for(run_id);
+
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "run.reset_partition_checkpoint".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: run_id.to_string(),
+                metadata: json!({
+                    "partition_id": resolved_partition_id,
+                    "partition_row_id": target_row_id,
+                    "had_checkpoint": had_checkpoint,
+                }),
+            };
+            Ok((updated_run, audit_event))
+        })
+        .await
     }
 
     async fn get_compliance_report(&self, run_id: Uuid) -> Result<ComplianceReport> {
@@ -37831,6 +37938,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: None,
                     additional_attempts: Some(0),
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -37844,6 +37952,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![]),
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -37894,6 +38003,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec!["does-not-exist".to_owned()]),
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -37923,6 +38033,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![p0.partition_id.clone()]),
                     additional_attempts: Some(2),
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -38090,6 +38201,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![p0.partition_id.clone()]),
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -38405,6 +38517,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![p1.partition_id.clone()]),
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -38587,6 +38700,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![p0.partition_id.clone()]),
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -38613,6 +38727,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![p0.partition_id.clone()]),
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -38627,6 +38742,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![p1.partition_id.clone()]),
                     additional_attempts: Some(2),
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -38817,6 +38933,7 @@ mod tests {
                     RetryFailedPartitionsRequest {
                         partition_ids: Some(bad_ids),
                         additional_attempts: None,
+                        reset_checkpoint: false,
                     },
                 )
                 .await
@@ -38838,6 +38955,7 @@ mod tests {
                     RetryFailedPartitionsRequest {
                         partition_ids: Some(vec![non_canonical]),
                         additional_attempts: None,
+                        reset_checkpoint: false,
                     },
                 )
                 .await
@@ -38853,6 +38971,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![other_part.id.to_string()]),
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -38875,6 +38994,7 @@ mod tests {
                         p2.id.to_string(),
                     ]),
                     additional_attempts: Some(2),
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -38915,6 +39035,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![format!("  {}  ", p1.id)]),
                     additional_attempts: Some(1),
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -38946,6 +39067,190 @@ mod tests {
             json!([p1.partition_id])
         );
         assert_eq!(latest.metadata["requeued_pending_count"], json!(1));
+    }
+
+    #[tokio::test]
+    async fn retry_failed_checkpoint_preservation_and_reset_partition_checkpoint() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-ckpt", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-ckpt", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "ckpt").await;
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("run");
+
+        let now = Timestamp::now();
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-1".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                now,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0");
+        let ckpt_json = json!({
+            "cursor": { "kind": "key_range_offset", "offset": 450 },
+            "rows_processed": 450,
+            "bytes_processed": 3600,
+            "staged_artifacts": ["part-0-00000.parquet"]
+        });
+        let hb = store
+            .heartbeat_partition(
+                p0.id,
+                HeartbeatRequest {
+                    worker_id: "w-1".to_owned(),
+                    lease_ttl_secs: Some(60),
+                    checkpoint: Some(ckpt_json.clone()),
+                },
+                now,
+            )
+            .await
+            .expect("heartbeat");
+        assert_eq!(hb.checkpoint, Some(ckpt_json.clone()));
+
+        // Active leased partition cannot have its checkpoint reset.
+        let leased_err = store
+            .reset_partition_checkpoint(&op, run.id, &p0.id.to_string())
+            .await
+            .expect_err("cannot reset leased partition");
+        assert!(matches!(leased_err, ServerError::Conflict(_)));
+
+        // Lease p1 and record its checkpoint before failing p0 and p1.
+        let p1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-2".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(60),
+                },
+                now,
+            )
+            .await
+            .expect("lease p1")
+            .expect("p1");
+        store
+            .heartbeat_partition(
+                p1.id,
+                HeartbeatRequest {
+                    worker_id: "w-2".to_owned(),
+                    lease_ttl_secs: Some(60),
+                    checkpoint: Some(ckpt_json.clone()),
+                },
+                now,
+            )
+            .await
+            .expect("hb p1");
+
+        // Fail p0 and p1 so run transitions to Failed.
+        store
+            .fail_partition(
+                p0.id,
+                FailPartitionRequest {
+                    worker_id: "w-1".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "boom".to_owned(),
+                    retryable: false,
+                    log_entries: vec![],
+
+                    failure_origin: None,
+                    error_category: None,
+                },
+            )
+            .await
+            .expect("fail p0");
+        store
+            .fail_partition(
+                p1.id,
+                FailPartitionRequest {
+                    worker_id: "w-2".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "boom".to_owned(),
+                    retryable: false,
+                    log_entries: vec![],
+
+                    failure_origin: None,
+                    error_category: None,
+                },
+            )
+            .await
+            .expect("fail p1");
+
+        // 1. retry-failed with reset_checkpoint=false (default) preserves checkpoint on p0.
+        let retried_preserve = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![p0.partition_id.clone()]),
+                    additional_attempts: Some(1),
+                    reset_checkpoint: false,
+                },
+            )
+            .await
+            .expect("retry preserve");
+        let p0_after = retried_preserve
+            .partitions
+            .iter()
+            .find(|p| p.id == p0.id)
+            .expect("p0");
+        assert_eq!(p0_after.checkpoint, Some(ckpt_json.clone()));
+
+        // 2. Single-partition reset clears p0 checkpoint and emits atomic audit event.
+        let reset_run = store
+            .reset_partition_checkpoint(&op, run.id, &p0.id.to_string())
+            .await
+            .expect("reset p0 checkpoint");
+        let p0_reset = reset_run
+            .partitions
+            .iter()
+            .find(|p| p.id == p0.id)
+            .expect("p0");
+        assert_eq!(p0_reset.checkpoint, None);
+        let reset_audit = store
+            .list_audit(AuditListParams {
+                action: Some("run.reset_partition_checkpoint".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("audit");
+        assert_eq!(reset_audit.entries.len(), 1);
+        assert_eq!(
+            reset_audit.entries[0].metadata["partition_id"],
+            json!(p0.partition_id)
+        );
+
+        // 3. retry-failed with reset_checkpoint=true clears p1 checkpoint.
+        let retried_clear = store
+            .retry_failed_partitions(
+                &op,
+                run.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![p1.partition_id.clone()]),
+                    additional_attempts: Some(1),
+                    reset_checkpoint: true,
+                },
+            )
+            .await
+            .expect("retry clear");
+        let p1_after = retried_clear
+            .partitions
+            .iter()
+            .find(|p| p.id == p1.id)
+            .expect("p1");
+        assert_eq!(p1_after.checkpoint, None);
     }
 
     #[tokio::test]
@@ -47340,6 +47645,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![p1.partition_id.clone()]),
                     additional_attempts: Some(2),
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -48299,6 +48605,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: Some(vec![backed_off.partition.partition_id.clone()]),
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -49988,6 +50295,7 @@ mod tests {
                     RetryFailedPartitionsRequest {
                         partition_ids: None,
                         additional_attempts: None,
+                        reset_checkpoint: false,
                     },
                 )
                 .await
@@ -50744,6 +51052,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: None,
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await
@@ -50800,6 +51109,7 @@ mod tests {
                 RetryFailedPartitionsRequest {
                     partition_ids: None,
                     additional_attempts: None,
+                    reset_checkpoint: false,
                 },
             )
             .await

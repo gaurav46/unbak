@@ -42,7 +42,7 @@ pub use probes::{
 };
 pub use runner::{
     DEFAULT_BYTE_BUDGET, DEFAULT_CANCEL_GRACE_PERIOD, DEFAULT_CHANNEL_CAPACITY, WorkerConfig,
-    WorkerRunner,
+    WorkerRunner, parse_partition_checkpoint,
 };
 pub use ssh::{SshLoopbackForwarder, SshTunnelCredentials, SshTunnelError, SshTunnelSession};
 pub use subset::{

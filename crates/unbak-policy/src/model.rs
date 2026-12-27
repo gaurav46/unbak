@@ -516,6 +516,29 @@ const fn is_false(value: &bool) -> bool {
     !*value
 }
 
+/// Behavior when a sibling column referenced by [`ColumnRule::Template`] evaluates to `NULL`
+/// on a row.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NullReferenceBehavior {
+    /// Substitute an empty string `""` for `NULL` sibling references (default).
+    #[default]
+    Empty,
+    /// Propagate `NULL`: emit `NULL` for the template column when any referenced sibling is `NULL`.
+    PropagateNull,
+}
+
+impl NullReferenceBehavior {
+    /// Canonical `snake_case` wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::PropagateNull => "propagate_null",
+        }
+    }
+}
+
 /// A single path-targeted sub-rule inside [`ColumnRule::JsonMask`] or [`ColumnRule::XmlMask`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathMaskRule {
@@ -721,6 +744,21 @@ pub enum ColumnRule {
         /// `consistent` is `true`.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         consistent_with: Option<String>,
+    },
+    /// Compose a string value from transformed sibling columns in the same row using a compiled
+    /// Liquid-subset template expression.
+    Template {
+        /// Liquid-subset template string (e.g.
+        /// `"{{ first_name | downcase }}.{{ last_name | downcase }}@staging.example"`).
+        template: String,
+        /// Preserve existing `NULL` values in the target column when `true` (default: `true`);
+        /// evaluate the template even when the target cell is `NULL` when `false`.
+        #[serde(default = "default_true")]
+        preserve_nulls: bool,
+        /// Behavior when a referenced sibling column's transformed value is `NULL` on a row
+        /// (`empty` or `propagate_null`, default: `empty`).
+        #[serde(default)]
+        on_null_reference: NullReferenceBehavior,
     },
 }
 

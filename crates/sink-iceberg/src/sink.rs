@@ -438,6 +438,7 @@ impl IcebergSink {
         stage_id: &str,
         partition_id: PartitionId,
         entries: Vec<DataFileEntry>,
+        preserve_existing: bool,
     ) -> Result<()> {
         let stage = {
             let guard = self
@@ -453,7 +454,6 @@ impl IcebergSink {
             )
         })?;
 
-        let entries: Arc<[DataFileEntry]> = Arc::from(entries);
         let mut mutable = stage
             .mutable
             .lock()
@@ -464,7 +464,228 @@ impl IcebergSink {
                 format!("stage handle `{stage_id}` was aborted or finalized during write"),
             ));
         }
-        mutable.staged_files.insert(partition_id, entries);
+        let merged: Vec<DataFileEntry> = if preserve_existing {
+            let mut combined = mutable
+                .staged_files
+                .get(&partition_id)
+                .map_or_default(|existing| existing.to_vec());
+            for entry in entries {
+                if !combined.iter().any(|e| e.file_path == entry.file_path) {
+                    combined.push(entry);
+                }
+            }
+            combined
+        } else {
+            entries
+        };
+        mutable.staged_files.insert(partition_id, Arc::from(merged));
+        Ok(())
+    }
+
+    async fn cleanup_fallback_artifacts(&self, table_location: &Path, artifacts: &[String]) {
+        let Ok(canonical_root) = tokio::fs::canonicalize(table_location).await else {
+            return;
+        };
+        for artifact in artifacts {
+            let path = Path::new(artifact);
+            if path
+                .components()
+                .any(|component| matches!(component, Component::ParentDir))
+            {
+                continue;
+            }
+            let Ok(meta) = tokio::fs::symlink_metadata(path).await else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                continue;
+            }
+            let Ok(canonical_path) = tokio::fs::canonicalize(path).await else {
+                continue;
+            };
+            if canonical_path.starts_with(&canonical_root) && canonical_path != canonical_root {
+                let _ = tokio::fs::remove_file(&canonical_path).await;
+            }
+        }
+    }
+
+    async fn resolve_checkpoint_state(
+        &self,
+        ctx: &Ctx,
+        table_location: &Path,
+    ) -> Result<(u64, u64, Vec<String>, u64, bool)> {
+        let Some(tracker) = ctx.checkpoint_tracker() else {
+            return Ok((0, 0, Vec::new(), 0, false));
+        };
+        if tracker.was_fallback_reset() {
+            let prior_artifacts = tracker.fallback_artifacts();
+            if !prior_artifacts.is_empty() {
+                self.cleanup_fallback_artifacts(table_location, &prior_artifacts)
+                    .await;
+            }
+            return Ok((0, 0, Vec::new(), 0, false));
+        }
+        let Some(cp) = tracker.initial_checkpoint() else {
+            return Ok((0, 0, Vec::new(), 0, false));
+        };
+        cp.validate()?;
+        let seq = u64::try_from(cp.staged_artifacts.len()).unwrap_or(0);
+        Ok((
+            cp.rows_processed,
+            cp.bytes_processed,
+            cp.staged_artifacts,
+            seq,
+            true,
+        ))
+    }
+
+    async fn write_with_checkpoint(
+        &self,
+        ctx: &Ctx,
+        handle: &StageHandle,
+        part: &Partition,
+        mut batches: SendableBatchStream,
+    ) -> Result<PartitionWrite> {
+        if ctx.is_cancelled() {
+            return Err(Error::Cancelled);
+        }
+
+        let stage = self.get_stage(&handle.stage_id)?;
+        let meta = &stage.meta;
+        if meta.target_table != handle.target_table {
+            return Err(Error::data(
+                "IcebergSink::write",
+                "stage handle target table does not match prepared stage",
+            ));
+        }
+
+        let (mut rows_written, mut bytes_written, mut artifact_ids, initial_file_seq, resumed) =
+            self.resolve_checkpoint_state(ctx, &meta.table_location)
+                .await?;
+
+        let mut entries: Vec<DataFileEntry> = Vec::new();
+        let mut writer = PartitionParquetWriter::with_initial_file_seq(
+            &meta.table_location,
+            ctx.run_id().as_str(),
+            &part.id,
+            initial_file_seq,
+            meta.arrow_schema.as_ref(),
+            &meta.iceberg_schema,
+            PartitionParquetWriterOptions {
+                zstd_level: self.config.zstd_level,
+                batch_budget_bytes: self.config.batch_budget_bytes,
+                target_file_size_bytes: self.config.target_file_size_bytes,
+                max_row_group_bytes: self.config.max_row_group_bytes,
+            },
+        )?;
+
+        loop {
+            if ctx.is_cancelled() {
+                writer.abort_active();
+                return Err(Error::Cancelled);
+            }
+
+            let next_item = tokio::select! {
+                biased;
+                () = ctx.cancel().cancelled() => {
+                    writer.abort_active();
+                    return Err(Error::Cancelled);
+                }
+                item = batches.next() => item,
+            };
+
+            let Some(batch_res) = next_item else {
+                break;
+            };
+            let batch = batch_res?;
+            validate_batch_schema(meta.arrow_schema.as_ref(), batch.schema().as_ref())?;
+
+            if batch.num_rows() == 0 {
+                continue;
+            }
+
+            if let Some(written) = writer.write_batch_tracked(ctx, &batch).await? {
+                self.record_flushed_parquet(
+                    ctx,
+                    &handle.stage_id,
+                    written,
+                    &mut rows_written,
+                    &mut bytes_written,
+                    &mut artifact_ids,
+                    &mut entries,
+                )?;
+            }
+        }
+
+        if let Some(written) = writer.finish_tracked(ctx).await? {
+            self.record_flushed_parquet(
+                ctx,
+                &handle.stage_id,
+                written,
+                &mut rows_written,
+                &mut bytes_written,
+                &mut artifact_ids,
+                &mut entries,
+            )?;
+        }
+
+        self.record_partition_files(&handle.stage_id, part.id, entries, resumed)?;
+
+        tracing::debug!(
+            run_id = %ctx.run_id(),
+            namespace = %meta.namespace,
+            table = %meta.table,
+            partition_id = %part.id,
+            rows_written,
+            bytes_written,
+            files = artifact_ids.len(),
+            resumed,
+            "completed Iceberg partition write"
+        );
+
+        Ok(PartitionWrite {
+            partition_id: part.id,
+            rows_written,
+            bytes_written,
+            artifact_ids,
+        })
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn record_flushed_parquet(
+        &self,
+        ctx: &Ctx,
+        stage_id: &str,
+        written: crate::writer::WrittenDataFile,
+        rows_written: &mut u64,
+        bytes_written: &mut u64,
+        artifact_ids: &mut Vec<String>,
+        entries: &mut Vec<DataFileEntry>,
+    ) -> Result<()> {
+        let entry = written.entry;
+        self.record_written_file(
+            stage_id,
+            Path::new(&entry.file_path),
+            written.existed_before_write,
+        )?;
+
+        *rows_written = rows_written
+            .checked_add(entry.record_count)
+            .ok_or_else(|| Error::data("IcebergSink::write", "rows_written overflow"))?;
+        *bytes_written = bytes_written
+            .checked_add(entry.file_size_in_bytes)
+            .ok_or_else(|| Error::data("IcebergSink::write", "bytes_written overflow"))?;
+
+        if let Some(tracker) = ctx.checkpoint_tracker() {
+            tracker.record_sink_flush(
+                entry.record_count,
+                entry.file_size_in_bytes,
+                entry.file_path.clone(),
+            );
+        }
+
+        artifact_ids.push(entry.file_path.clone());
+        entries.push(entry);
         Ok(())
     }
 
@@ -660,123 +881,9 @@ impl Sink for IcebergSink {
         ctx: &Ctx,
         handle: &StageHandle,
         part: &Partition,
-        mut batches: SendableBatchStream,
+        batches: SendableBatchStream,
     ) -> Result<PartitionWrite> {
-        if ctx.is_cancelled() {
-            return Err(Error::Cancelled);
-        }
-
-        let stage = self.get_stage(&handle.stage_id)?;
-        let meta = &stage.meta;
-        if meta.target_table != handle.target_table {
-            return Err(Error::data(
-                "IcebergSink::write",
-                "stage handle target table does not match prepared stage",
-            ));
-        }
-
-        let mut rows_written: u64 = 0;
-        let mut bytes_written: u64 = 0;
-        let mut entries: Vec<DataFileEntry> = Vec::new();
-        let mut artifact_ids: Vec<String> = Vec::new();
-
-        let mut writer = PartitionParquetWriter::new(
-            &meta.table_location,
-            ctx.run_id().as_str(),
-            &part.id,
-            meta.arrow_schema.as_ref(),
-            &meta.iceberg_schema,
-            PartitionParquetWriterOptions {
-                zstd_level: self.config.zstd_level,
-                batch_budget_bytes: self.config.batch_budget_bytes,
-                target_file_size_bytes: self.config.target_file_size_bytes,
-                max_row_group_bytes: self.config.max_row_group_bytes,
-            },
-        )?;
-
-        loop {
-            if ctx.is_cancelled() {
-                writer.abort_active();
-                return Err(Error::Cancelled);
-            }
-
-            let next_item = tokio::select! {
-                biased;
-                () = ctx.cancel().cancelled() => {
-                    writer.abort_active();
-                    return Err(Error::Cancelled);
-                }
-                item = batches.next() => item,
-            };
-
-            let Some(batch_res) = next_item else {
-                break;
-            };
-            let batch = batch_res?;
-            validate_batch_schema(meta.arrow_schema.as_ref(), batch.schema().as_ref())?;
-
-            if batch.num_rows() == 0 {
-                continue;
-            }
-
-            if let Some(written) = writer.write_batch_tracked(ctx, &batch).await? {
-                let entry = written.entry;
-                self.record_written_file(
-                    &handle.stage_id,
-                    Path::new(&entry.file_path),
-                    written.existed_before_write,
-                )?;
-
-                rows_written = rows_written
-                    .checked_add(entry.record_count)
-                    .ok_or_else(|| Error::data("IcebergSink::write", "rows_written overflow"))?;
-                bytes_written = bytes_written
-                    .checked_add(entry.file_size_in_bytes)
-                    .ok_or_else(|| Error::data("IcebergSink::write", "bytes_written overflow"))?;
-
-                artifact_ids.push(entry.file_path.clone());
-                entries.push(entry);
-            }
-        }
-
-        if let Some(written) = writer.finish_tracked(ctx).await? {
-            let entry = written.entry;
-            self.record_written_file(
-                &handle.stage_id,
-                Path::new(&entry.file_path),
-                written.existed_before_write,
-            )?;
-
-            rows_written = rows_written
-                .checked_add(entry.record_count)
-                .ok_or_else(|| Error::data("IcebergSink::write", "rows_written overflow"))?;
-            bytes_written = bytes_written
-                .checked_add(entry.file_size_in_bytes)
-                .ok_or_else(|| Error::data("IcebergSink::write", "bytes_written overflow"))?;
-
-            artifact_ids.push(entry.file_path.clone());
-            entries.push(entry);
-        }
-
-        self.record_partition_files(&handle.stage_id, part.id, entries)?;
-
-        tracing::debug!(
-            run_id = %ctx.run_id(),
-            namespace = %meta.namespace,
-            table = %meta.table,
-            partition_id = %part.id,
-            rows_written,
-            bytes_written,
-            files = artifact_ids.len(),
-            "completed Iceberg partition write"
-        );
-
-        Ok(PartitionWrite {
-            partition_id: part.id,
-            rows_written,
-            bytes_written,
-            artifact_ids,
-        })
+        self.write_with_checkpoint(ctx, handle, part, batches).await
     }
 
     async fn commit(
@@ -2046,7 +2153,7 @@ mod tests {
 
         // Stage missing during record_partition_files returns InvalidInput.
         assert!(
-            sink.record_partition_files("missing-stage", p0.id, vec![])
+            sink.record_partition_files("missing-stage", p0.id, vec![], false)
                 .is_err()
         );
 
@@ -3107,6 +3214,155 @@ mod tests {
             "second snapshot must chain onto the first snapshot"
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn write_from_checkpoint_resumes_and_handles_fallback_cleanup() {
+        use futures::stream;
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{ByteBudget, CheckpointCursor, CheckpointTracker, RunId};
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbak-iceberg-checkpoint-resume-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let (target, arrow_schema) = make_int64_target("ckpt_resume_tbl");
+        let catalog = Arc::new(InMemorySqlCatalog::new("ckpt_lake").expect("catalog"));
+        let sink = IcebergSink::new(
+            IcebergConfig::new(&dir, "dbo").with_target_file_size_bytes(1),
+            Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+        )
+        .expect("sink");
+        let budget = Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget"));
+        let base_ctx = Ctx::new(RunId::new("ckpt-run"), budget, CancellationToken::new());
+        let handle = sink
+            .prepare(&base_ctx, &target, WriteMode::Raw)
+            .await
+            .expect("prepare");
+        let p0 = make_range_partition(&target.table, 0);
+
+        // Attempt 1: flush batch 1 (rows 1..=3), then fail mid-stream before batch 2.
+        let tracker1 = Arc::new(CheckpointTracker::new(None));
+        tracker1.record_source_batch_cursor(CheckpointCursor::KeyRangeOffset { offset: 3 });
+        tracker1.commit_source_batch_to_sink(3);
+        let ctx1 = base_ctx
+            .clone()
+            .with_checkpoint_tracker(Arc::clone(&tracker1));
+        let b1 = make_int64_batch(&arrow_schema, vec![1, 2, 3]);
+        let err = sink
+            .write(
+                &ctx1,
+                &handle,
+                &p0,
+                Box::pin(stream::iter(vec![
+                    Ok(b1),
+                    Err(Error::transient("test", "simulated worker crash")),
+                ])),
+            )
+            .await
+            .expect_err("attempt 1 fails mid-stream");
+        assert!(err.is_retryable());
+        let cp = tracker1
+            .latest_checkpoint()
+            .expect("flushed checkpoint after batch 1");
+        assert_eq!(cp.cursor, CheckpointCursor::KeyRangeOffset { offset: 3 });
+        assert_eq!(cp.rows_processed, 3);
+        assert_eq!(cp.staged_artifacts.len(), 1);
+        assert!(std::path::Path::new(&cp.staged_artifacts[0]).exists());
+
+        // Attempt 2: resume from checkpoint with remaining rows 4..=6.
+        let tracker2 = Arc::new(CheckpointTracker::new(Some(cp.clone())));
+        tracker2.record_source_batch_cursor(CheckpointCursor::KeyRangeOffset { offset: 6 });
+        tracker2.commit_source_batch_to_sink(3);
+        let ctx2 = base_ctx
+            .clone()
+            .with_checkpoint_tracker(Arc::clone(&tracker2));
+        let b2 = make_int64_batch(&arrow_schema, vec![4, 5, 6]);
+        let write = sink
+            .write(&ctx2, &handle, &p0, Box::pin(stream::iter(vec![Ok(b2)])))
+            .await
+            .expect("resumed write succeeds");
+        assert_eq!(write.rows_written, 6);
+        assert_eq!(write.artifact_ids.len(), 2);
+        let commit = sink
+            .commit(&ctx2, handle, vec![write.clone()])
+            .await
+            .expect("commit");
+        assert_eq!(commit.total_rows, 6);
+
+        // Fallback reset: prior staged artifacts are deleted and rewritten cleanly from row 0.
+        let mut cp_fb = cp;
+        cp_fb.staged_artifacts = write.artifact_ids;
+        assert!(std::path::Path::new(&cp_fb.staged_artifacts[1]).exists());
+        let handle_fb = sink
+            .prepare(&base_ctx, &target, WriteMode::Raw)
+            .await
+            .expect("prepare fallback");
+        let tracker_fb = Arc::new(CheckpointTracker::new(Some(cp_fb.clone())));
+        tracker_fb.mark_fallback_reset();
+        let ctx_fb = base_ctx.with_checkpoint_tracker(tracker_fb);
+        let full_batch = make_int64_batch(&arrow_schema, vec![1, 2, 3, 4, 5, 6]);
+        let fb_write = sink
+            .write(
+                &ctx_fb,
+                &handle_fb,
+                &p0,
+                Box::pin(stream::iter(vec![Ok(full_batch)])),
+            )
+            .await
+            .expect("fallback write succeeds");
+        assert!(!std::path::Path::new(&cp_fb.staged_artifacts[1]).exists());
+        assert_eq!((fb_write.rows_written, fb_write.artifact_ids.len()), (6, 1));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cleanup_fallback_artifacts_rejects_path_traversal_outside_table_location() {
+        let dir = std::env::temp_dir().join(format!(
+            "unbak-iceberg-fallback-traversal-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let table_dir = dir.join("dbo").join("tbl");
+        std::fs::create_dir_all(&table_dir).expect("mkdir");
+
+        let outside_file = dir.join("outside_sentinel.parquet");
+        std::fs::write(&outside_file, b"keep-me").expect("write outside sentinel");
+        let inside_file = table_dir.join("part-00000.parquet");
+        std::fs::write(&inside_file, b"remove-me").expect("write inside file");
+
+        let traversal_path = table_dir
+            .join("..")
+            .join("..")
+            .join("outside_sentinel.parquet")
+            .to_string_lossy()
+            .into_owned();
+
+        let catalog = Arc::new(InMemorySqlCatalog::new("ckpt_lake").expect("catalog"));
+        let sink = IcebergSink::new(
+            IcebergConfig::new(&dir, "dbo"),
+            Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+        )
+        .expect("sink");
+
+        sink.cleanup_fallback_artifacts(
+            &table_dir,
+            &[traversal_path, inside_file.to_string_lossy().into_owned()],
+        )
+        .await;
+
+        assert!(
+            outside_file.exists(),
+            "path traversal outside table_location must not be deleted"
+        );
+        assert!(
+            !inside_file.exists(),
+            "legitimate staged file inside table_location must be deleted"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

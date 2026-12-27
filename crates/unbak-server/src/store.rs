@@ -3340,6 +3340,15 @@ pub trait MetadataStore: Send + Sync {
         req: RetryFailedPartitionsRequest,
     ) -> Result<Run>;
 
+    /// Clear the persisted checkpoint cursor on a single non-leased, non-completed partition so
+    /// its next execution starts from row 0, and append an atomic audit entry.
+    async fn reset_partition_checkpoint(
+        &self,
+        actor: &AuthUser,
+        run_id: Uuid,
+        partition_id: &str,
+    ) -> Result<Run>;
+
     /// Fetch the immutable compliance report for a committed run.
     async fn get_compliance_report(&self, run_id: Uuid) -> Result<ComplianceReport>;
 
@@ -4272,6 +4281,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     "column `{table_key}.{}` action `custom_categorical` requires `transform_params.values` with at least one category value",
                     col.column
                 )));
+            } else if col.action == ColumnAction::Template {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `template` requires `transform_params.template`",
+                    col.column
+                )));
             }
 
             col_info.insert(col.column.as_str(), (effective_label, col.action));
@@ -4349,9 +4363,15 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     return Err(ServerError::Validation(format!(
                         "row rule override `{table_key}.{col_name}` action `custom_categorical` requires `transform_params.values` with at least one category value"
                     )));
+                } else if override_action == ColumnAction::Template {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override `{table_key}.{col_name}` action `template` requires `transform_params.template`"
+                    )));
                 }
             }
         }
+
+        validate_table_template_dag(table, &table_key, &col_info, environment)?;
     }
 
     if let Some(ref sub) = definition.subsetting {
@@ -4486,6 +4506,186 @@ pub(crate) fn validate_policy_definition_with_lookup(
     Ok(())
 }
 
+/// Validate sibling references, DAG acyclicity, and `lower-env` sibling guardrails for any
+/// `template` column rules or conditional row overrides in `table`.
+fn validate_table_template_dag(
+    table: &crate::models::PolicyTableRule,
+    table_key: &str,
+    col_info: &BTreeMap<&str, (Option<ClassificationLabel>, ColumnAction)>,
+    environment: PolicyEnvironment,
+) -> Result<()> {
+    let mut deps_by_col: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+
+    let mut check_template = |target_col: &str, raw_template: &str, desc: &str| -> Result<()> {
+        let compiled = unbak_policy::template::CompiledTemplate::parse(raw_template)
+            .map_err(|err| ServerError::Validation(format!("{desc} invalid template: {err}")))?;
+        for dep in compiled.referenced_columns() {
+            if dep == target_col {
+                return Err(ServerError::Validation(format!(
+                    "{desc} cannot reference itself (`{{{{ {dep} }}}}`)"
+                )));
+            }
+            let Some((dep_label, dep_action)) = col_info.get(dep.as_str()).copied() else {
+                return Err(ServerError::Validation(format!(
+                    "{desc} references unknown or unlisted sibling column `{dep}`"
+                )));
+            };
+            if dep_action == ColumnAction::Drop {
+                return Err(ServerError::Validation(format!(
+                    "{desc} cannot reference dropped sibling column `{dep}`"
+                )));
+            }
+            if environment == PolicyEnvironment::LowerEnv
+                && let Some(label) = dep_label
+                && is_lower_env_action_forbidden(label, dep_action)
+            {
+                return Err(ServerError::Validation(format!(
+                    "{desc} cannot reference sibling column `{dep}` ({}) with unsafe lower-env action `{}`",
+                    label.as_str(),
+                    dep_action.as_str()
+                )));
+            }
+            deps_by_col
+                .entry(target_col.to_owned())
+                .or_default()
+                .insert(dep.to_owned());
+        }
+        Ok(())
+    };
+
+    for col in &table.columns {
+        if col.action == ColumnAction::Template
+            && let Some(raw_template) = col
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.template.as_deref())
+        {
+            check_template(
+                &col.column,
+                raw_template,
+                &format!("column `{table_key}.{}`", col.column),
+            )?;
+        }
+    }
+
+    for row_rule in &table.rows {
+        for (col_name, ov) in &row_rule.column_overrides {
+            if ov.action() == ColumnAction::Template
+                && let Some(raw_template) =
+                    ov.transform_params().and_then(|p| p.template.as_deref())
+            {
+                check_template(
+                    col_name,
+                    raw_template,
+                    &format!("row rule override `{table_key}.{col_name}`"),
+                )?;
+            }
+        }
+    }
+
+    if deps_by_col.is_empty() {
+        return Ok(());
+    }
+
+    // Kahn's topological cycle check over all columns participating in template dependencies.
+    let mut nodes: BTreeSet<&str> = BTreeSet::new();
+    for (col, deps) in &deps_by_col {
+        nodes.insert(col.as_str());
+        for d in deps {
+            nodes.insert(d.as_str());
+        }
+    }
+    let mut in_degree: BTreeMap<&str, usize> = nodes.iter().map(|&n| (n, 0)).collect();
+    let mut dependents: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for (col, deps) in &deps_by_col {
+        for d in deps {
+            *in_degree.entry(col.as_str()).or_insert(0) += 1;
+            dependents.entry(d.as_str()).or_default().push(col.as_str());
+        }
+    }
+    let mut ready: BTreeSet<&str> = in_degree
+        .iter()
+        .filter_map(|(&n, &deg)| (deg == 0).then_some(n))
+        .collect();
+    let mut visited = 0_usize;
+    while let Some(node) = ready.pop_first() {
+        visited += 1;
+        if let Some(children) = dependents.get(node) {
+            for &child in children {
+                if let Some(deg) = in_degree.get_mut(child) {
+                    *deg -= 1;
+                    if *deg == 0 {
+                        ready.insert(child);
+                    }
+                }
+            }
+        }
+    }
+    if visited < nodes.len() {
+        let cycle_cols = find_store_template_cycle(&deps_by_col, &in_degree);
+        return Err(ServerError::Validation(format!(
+            "table `{table_key}` has a cyclic template column dependency involving: {}",
+            cycle_cols.join(" -> ")
+        )));
+    }
+    Ok(())
+}
+
+/// Extract a deterministic elementary cycle path via DFS over nodes with remaining
+/// `in_degree > 0`, excluding downstream nodes that are merely blocked by the cycle.
+fn find_store_template_cycle<'a>(
+    deps_by_col: &'a BTreeMap<String, BTreeSet<String>>,
+    in_degree: &BTreeMap<&'a str, usize>,
+) -> Vec<&'a str> {
+    fn dfs<'a>(
+        node: &'a str,
+        deps_by_col: &'a BTreeMap<String, BTreeSet<String>>,
+        state: &mut BTreeMap<&'a str, u8>,
+        stack: &mut Vec<&'a str>,
+    ) -> Option<Vec<&'a str>> {
+        state.insert(node, 1);
+        stack.push(node);
+        if let Some(deps) = deps_by_col.get(node) {
+            for dep in deps {
+                let dep_str = dep.as_str();
+                match state.get(dep_str).copied().unwrap_or(0) {
+                    1 => {
+                        if let Some(pos) = stack.iter().position(|&x| x == dep_str) {
+                            let mut cycle = stack[pos..].to_vec();
+                            cycle.push(dep_str);
+                            return Some(cycle);
+                        }
+                    }
+                    0 => {
+                        if let Some(cycle) = dfs(dep_str, deps_by_col, state, stack) {
+                            return Some(cycle);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        stack.pop();
+        state.insert(node, 2);
+        None
+    }
+
+    let mut state: BTreeMap<&'a str, u8> = BTreeMap::new();
+    let mut stack: Vec<&'a str> = Vec::new();
+    for (&node, &deg) in in_degree {
+        if deg == 0 || state.get(node).copied().unwrap_or(0) != 0 {
+            continue;
+        }
+        if let Some(cycle) = dfs(node, deps_by_col, &mut state, &mut stack) {
+            return cycle;
+        }
+    }
+    in_degree
+        .iter()
+        .filter_map(|(&n, &deg)| (deg > 0).then_some(n))
+        .collect()
+}
+
 /// Validate typed [`TransformParams`] against `action` and compiler/lower-env bounds.
 ///
 /// # Errors
@@ -4515,6 +4715,7 @@ pub fn validate_transform_params(
         Constant,
         Categorical,
         CustomCategorical,
+        Template,
     }
 
     let allowed_group = match action {
@@ -4532,6 +4733,7 @@ pub fn validate_transform_params(
         ColumnAction::Constant => Some(ParamGroup::Constant),
         ColumnAction::Categorical => Some(ParamGroup::Categorical),
         ColumnAction::CustomCategorical => Some(ParamGroup::CustomCategorical),
+        ColumnAction::Template => Some(ParamGroup::Template),
     };
 
     let fake_field = match (params.kind.is_some(), params.link_group.is_some()) {
@@ -4540,7 +4742,7 @@ pub fn validate_transform_params(
         (false, true) => Some("link_group"),
         (false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 13] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 14] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -4606,6 +4808,11 @@ pub fn validate_transform_params(
             ParamGroup::CustomCategorical,
             params.values.is_some().then_some("values"),
         ),
+        (
+            ParamGroup::Template,
+            (params.template.is_some() || params.on_null_reference.is_some())
+                .then_some("template/on_null_reference"),
+        ),
     ];
 
     let wrong_field = match allowed_group {
@@ -4639,7 +4846,10 @@ pub fn validate_transform_params(
             })
             .or_else(|| {
                 (params.preserve_nulls.is_some()
-                    && !matches!(allowed, ParamGroup::Noise | ParamGroup::Constant))
+                    && !matches!(
+                        allowed,
+                        ParamGroup::Noise | ParamGroup::Constant | ParamGroup::Template
+                    ))
                 .then_some("preserve_nulls")
             }),
     };
@@ -4792,6 +5002,19 @@ pub fn validate_transform_params(
         && let Err(reason) = unbak_policy::validate_custom_categories(values)
     {
         return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+    }
+
+    if action == ColumnAction::Template {
+        let Some(raw_template) = params.template.as_deref() else {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `template` requires a non-empty `template` expression"
+            )));
+        };
+        if let Err(err) = unbak_policy::template::CompiledTemplate::parse(raw_template) {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} invalid template: {err}"
+            )));
+        }
     }
 
     if let Some(format) = semi_structured_format(action) {
@@ -4969,6 +5192,7 @@ const fn semi_structured_leaf_action(
         ColumnAction::Constant => SemiStructuredLeafAction::Constant,
         ColumnAction::Categorical => SemiStructuredLeafAction::Categorical,
         ColumnAction::CustomCategorical => SemiStructuredLeafAction::CustomCategorical,
+        ColumnAction::Template => SemiStructuredLeafAction::Template,
     }
 }
 
@@ -5060,6 +5284,15 @@ fn map_semi_structured_validation_error(
                 )
             }
         },
+        SemiStructuredValidationError::NestedTemplateForbidden {
+            outer_format,
+            index,
+        } => {
+            format!(
+                "{target_desc} path_rules[{index}] cannot use `template` inside `{}`",
+                outer_format.rule_label()
+            )
+        }
     };
     ServerError::Validation(message)
 }
@@ -7237,6 +7470,10 @@ pub fn validate_custom_transform_preset(
     } else if action == ColumnAction::CustomCategorical {
         return Err(ServerError::Validation(
             "transform preset action `custom_categorical` requires `transform_params.values` with at least one category value".to_owned(),
+        ));
+    } else if action == ColumnAction::Template {
+        return Err(ServerError::Validation(
+            "transform preset action `template` requires `transform_params.template`".to_owned(),
         ));
     }
     Ok(())
@@ -10131,6 +10368,8 @@ mod tests {
             partition_by: None,
             max_partitions: None,
             consistent_with: None,
+            template: None,
+            on_null_reference: None,
         };
 
         // For JsonMask, peel off each preceding disallowed group in exact precedence order.
@@ -11237,5 +11476,18 @@ mod tests {
         assert_eq!(applied.max_categories, Some(256));
         assert_eq!(applied.max_partitions, Some(1024));
         assert_eq!(applied.partition_by, Some(vec!["department".to_owned()]));
+    }
+
+    #[test]
+    fn find_store_template_cycle_excludes_blocked_downstream_nodes() {
+        // Cycle: a -> b -> a; downstream c -> a (blocked by cycle, not part of cycle).
+        let mut deps_by_col: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        deps_by_col.insert("a".to_owned(), BTreeSet::from(["b".to_owned()]));
+        deps_by_col.insert("b".to_owned(), BTreeSet::from(["a".to_owned()]));
+        deps_by_col.insert("c".to_owned(), BTreeSet::from(["a".to_owned()]));
+        let in_degree = BTreeMap::from([("a", 1_usize), ("b", 1_usize), ("c", 1_usize)]);
+
+        let cycle = find_store_template_cycle(&deps_by_col, &in_degree);
+        assert_eq!(cycle, vec!["a", "b", "a"]);
     }
 }
