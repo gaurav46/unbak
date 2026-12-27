@@ -13,6 +13,7 @@ pub mod predicate;
 pub mod regex_mask;
 pub mod semi_structured;
 pub mod subset;
+pub mod template;
 
 pub use compiler::{
     CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan,
@@ -24,9 +25,9 @@ pub use model::{
     ClassificationLabel, ColumnPolicy, ColumnRule, CustomCategoryValue, CycleBreakEdge,
     DEFAULT_MAX_CATEGORICAL_DISTINCT, EntityBinding, EntityType, EnvironmentTag, FakeKind,
     FiniteF64, GeneralizeMode, LookupTableMode, MAX_CATEGORICAL_DISTINCT_LIMIT,
-    MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN, NoMatchFallback, NoiseMode, OutOfSubsetTableMode,
-    ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RegexMaskRule, RowRule,
-    SubsetTarget, SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey,
+    MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN, NoMatchFallback, NoiseMode, NullReferenceBehavior,
+    OutOfSubsetTableMode, ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RegexMaskRule,
+    RowRule, SubsetTarget, SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey,
     validate_custom_categories, validate_link_group, validate_max_categories,
 };
 pub use path::{
@@ -53,4 +54,9 @@ pub use semi_structured::{
 pub use subset::{
     CompiledPolicyPlan, ExecutionWave, ForeignKeyFilter, KeySetExport, KeySetId, SubsetTableRole,
     TableExecutionStep,
+};
+pub use template::{
+    CompiledTemplate, MAX_FILTER_ARG_BYTES, MAX_FILTER_CHAIN_DEPTH, MAX_TEMPLATE_BYTES,
+    MAX_TEMPLATE_PARTS, SUPPORTED_TEMPLATE_FILTERS, TemplateFilter, TemplateParseError,
+    TemplatePlaceholder, TemplateSegment,
 };

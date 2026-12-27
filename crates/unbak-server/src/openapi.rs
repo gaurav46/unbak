@@ -3994,7 +3994,7 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "character_scramble", "regex_mask", "noise", "constant", "categorical", "custom_categorical"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "character_scramble", "regex_mask", "noise", "constant", "categorical", "custom_categorical", "template"] }),
     );
     add(
         "NoiseMode",
@@ -4157,6 +4157,10 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "NullReferenceBehavior",
+        json!({ "type": "string", "enum": ["empty", "propagate_null"] }),
+    );
+    add(
         "TransformParams",
         json!({
             "type": "object",
@@ -4216,7 +4220,9 @@ fn build_schemas() -> Value {
                         { "type": "null" }
                     ]
                 },
-                "max_categories": { "type": ["integer", "null"], "minimum": 1, "maximum": 100000 }
+                "max_categories": { "type": ["integer", "null"], "minimum": 1, "maximum": 100000 },
+                "template": { "type": ["string", "null"], "maxLength": 4096 },
+                "on_null_reference": { "oneOf": [ref_schema("NullReferenceBehavior"), { "type": "null" }] }
             }
         }),
     );

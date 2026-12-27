@@ -15,7 +15,7 @@ pub use unbak_core::DestinationNamespaceMode;
 pub use unbak_keys::PqcEncryptedEnvelope;
 pub use unbak_policy::{
     CustomCategoryValue, FakeKind, FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode,
-    ParseErrorFallback,
+    NullReferenceBehavior, ParseErrorFallback,
 };
 use unbak_types::LogicalType;
 
@@ -2660,11 +2660,13 @@ pub enum ColumnAction {
     Categorical,
     /// Single-pass deterministic weighted sampling from a steward-configured list of synthetic values.
     CustomCategorical,
+    /// DAG-ordered Liquid-subset text template generator referencing already-transformed sibling columns.
+    Template,
 }
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 17] = [
+    pub const ALL: [Self; 18] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -2682,6 +2684,7 @@ impl ColumnAction {
         Self::Constant,
         Self::Categorical,
         Self::CustomCategorical,
+        Self::Template,
     ];
 
     /// Canonical snake_case wire representation.
@@ -2704,6 +2707,7 @@ impl ColumnAction {
             Self::Constant => "constant",
             Self::Categorical => "categorical",
             Self::CustomCategorical => "custom_categorical",
+            Self::Template => "template",
         }
     }
 }
@@ -2932,6 +2936,12 @@ pub struct TransformParams {
     /// Optional upper bound on distinct categories tracked during Pass 1 for `categorical` (default: `10_000`, max: `100_000`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_categories: Option<usize>,
+    /// Liquid-subset template expression for `template` (referencing sibling columns via `{{ col }}`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub template: Option<String>,
+    /// Behavior when a referenced sibling column value is `NULL` for `template` (`empty` or `propagate_null`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_null_reference: Option<NullReferenceBehavior>,
 }
 
 impl TransformParams {
@@ -2963,6 +2973,8 @@ impl TransformParams {
             && self.preserve_nulls.is_none()
             && self.values.is_none()
             && self.max_categories.is_none()
+            && self.template.is_none()
+            && self.on_null_reference.is_none()
     }
 }
 
@@ -7914,6 +7926,7 @@ mod tests {
                 ColumnAction::Constant => 14,
                 ColumnAction::Categorical => 15,
                 ColumnAction::CustomCategorical => 16,
+                ColumnAction::Template => 17,
             }
         }
 

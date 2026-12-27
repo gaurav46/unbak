@@ -2706,7 +2706,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask" | "noise" | "constant" | "categorical" | "custom_categorical";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask" | "noise" | "constant" | "categorical" | "custom_categorical" | "template";
         ColumnPreviewResult: {
             action: components["schemas"]["ColumnAction"];
             classification: components["schemas"]["ClassificationLabel"] | null;
@@ -3416,6 +3416,8 @@ export interface components {
         };
         /** @enum {string} */
         NotificationDeliveryStatus: "delivered" | "failed" | "blocked";
+        /** @enum {string} */
+        NullReferenceBehavior: "empty" | "propagate_null";
         /** @enum {string} */
         OutOfSubsetTableMode: "full" | "truncate";
         /** @enum {string} */
@@ -4723,6 +4725,7 @@ export interface components {
             mode?: components["schemas"]["GeneralizeMode"] | null;
             noise_mode?: components["schemas"]["NoiseMode"] | null;
             on_no_match?: components["schemas"]["NoMatchFallback"] | null;
+            on_null_reference?: components["schemas"]["NullReferenceBehavior"] | null;
             on_parse_error?: components["schemas"]["ParseErrorFallback"] | null;
             path_rules?: components["schemas"]["PathRuleParam"][] | null;
             preserve_case?: boolean | null;
@@ -4731,6 +4734,7 @@ export interface components {
             replace_all?: boolean | null;
             scale?: number | null;
             target_type?: components["schemas"]["LogicalTypeParam"] | null;
+            template?: string | null;
             value?: string | null;
             values?: components["schemas"]["CustomCategoryValue"][] | null;
         };

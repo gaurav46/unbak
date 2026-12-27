@@ -1273,7 +1273,8 @@
           "noise",
           "constant",
           "categorical",
-          "custom_categorical"
+          "custom_categorical",
+          "template"
         ],
         "type": "string"
       },
@@ -4283,6 +4284,13 @@
           "delivered",
           "failed",
           "blocked"
+        ],
+        "type": "string"
+      },
+      "NullReferenceBehavior": {
+        "enum": [
+          "empty",
+          "propagate_null"
         ],
         "type": "string"
       },
@@ -9889,6 +9897,16 @@
               }
             ]
           },
+          "on_null_reference": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/NullReferenceBehavior"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "on_parse_error": {
             "oneOf": [
               {
@@ -9962,6 +9980,13 @@
               {
                 "type": "null"
               }
+            ]
+          },
+          "template": {
+            "maxLength": 4096,
+            "type": [
+              "string",
+              "null"
             ]
           },
           "value": {

@@ -1,0 +1,851 @@
+import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useMutation } from '@tanstack/react-query';
+import {
+  AlertCircle,
+  ArrowRight,
+  CheckCircle2,
+  Code2,
+  Eye,
+  Lock,
+  RefreshCw,
+  RotateCcw,
+  SlidersHorizontal,
+  Sparkles,
+  X,
+} from 'lucide-react';
+import { previewPolicyColumns } from '../api/hooks';
+import type {
+  ClassificationLabel,
+  NullReferenceBehavior,
+  PolicyColumnRule,
+  PolicyEnvironment,
+  PolicyPreviewRequest,
+  PolicyTableRule,
+  TransformParams,
+} from '../api/types';
+import { isLowerEnvActionForbidden } from '../lib/lowerEnvGuardrails';
+import {
+  LIQUID_FILTERS,
+  type LiquidFilterSpec,
+  validateTemplateExpression,
+} from '../lib/templateParser';
+import { formatColumnActionLabel } from '../lib/transformParams';
+import { ScrollableRegion } from './ScrollableRegion';
+import { SlideOverDrawer } from './SlideOverDrawer';
+
+export interface TemplateEditorDrawerProps {
+  policyId: string;
+  snapshotId: string | null;
+  environment: PolicyEnvironment;
+  tableRule: PolicyTableRule;
+  columnRule: PolicyColumnRule;
+  catalogClassifications?: ReadonlyMap<string, ClassificationLabel>;
+  editable: boolean;
+  canPreview: boolean;
+  onApply: (patch: Partial<PolicyColumnRule>) => void;
+  onClose: () => void;
+  returnFocusRef?: React.RefObject<HTMLElement | null>;
+}
+
+const FILTER_CATEGORIES: readonly LiquidFilterSpec['category'][] = [
+  'Case',
+  'Substring',
+  'Replace & Trim',
+  'Affix & Encode',
+  'Utility',
+];
+
+export function TemplateEditorDrawer({
+  policyId,
+  snapshotId,
+  environment,
+  tableRule,
+  columnRule,
+  catalogClassifications,
+  editable,
+  canPreview,
+  onApply,
+  onClose,
+  returnFocusRef,
+}: TemplateEditorDrawerProps) {
+  const titleId = useId();
+  const textareaRef = useRef<HTMLTextAreaElement | null>(null);
+
+  const initialTemplate = columnRule.transform_params?.template ?? 'REDACTED';
+  const initialPreserveNulls = columnRule.transform_params?.preserve_nulls !== false;
+  const initialOnNullRef: NullReferenceBehavior =
+    columnRule.transform_params?.on_null_reference ?? 'empty';
+
+  const [templateExpr, setTemplateExpr] = useState(initialTemplate);
+  const [preserveNulls, setPreserveNulls] = useState(initialPreserveNulls);
+  const [onNullRef, setOnNullRef] = useState<NullReferenceBehavior>(initialOnNullRef);
+
+  // Autocomplete popover state (triggered on `{{` or via "Insert column" button)
+  const [colMenuOpen, setColMenuOpen] = useState(false);
+  const [colFilter, setColFilter] = useState('');
+  const [colHighlightIdx, setColHighlightIdx] = useState(0);
+  const [autocompleteReplaceStart, setAutocompleteReplaceStart] = useState<number | null>(null);
+
+  // 19-filter picker popover state
+  const [filterPickerOpen, setFilterPickerOpen] = useState(false);
+  const [filterQuery, setFilterQuery] = useState('');
+
+  const previewMutation = useMutation({
+    mutationFn: (body: PolicyPreviewRequest) => previewPolicyColumns(policyId, body),
+  });
+
+  const effectiveClassification =
+    columnRule.classification ?? catalogClassifications?.get(columnRule.column) ?? null;
+
+  const validation = useMemo(
+    () =>
+      validateTemplateExpression(templateExpr, {
+        targetColumn: columnRule.column,
+        tableColumns: tableRule.columns,
+        environment,
+        catalogClassifications,
+      }),
+    [templateExpr, columnRule.column, tableRule.columns, environment, catalogClassifications],
+  );
+
+  // Available sibling columns for `{{` autocomplete (excludes self and dropped columns)
+  const availableSiblings = useMemo(() => {
+    const query = colFilter.trim().toLowerCase();
+    return tableRule.columns
+      .filter((col) => {
+        if (col.column === columnRule.column) return false;
+        if (col.action === 'drop') return false;
+        if (query && !col.column.toLowerCase().includes(query)) return false;
+        return true;
+      })
+      .map((col) => {
+        const label = col.classification ?? catalogClassifications?.get(col.column);
+        const lowerEnvBlocked =
+          environment === 'lower-env' &&
+          label !== undefined &&
+          isLowerEnvActionForbidden(environment, label, col.action);
+        return {
+          column: col.column,
+          action: col.action,
+          classification: label,
+          lowerEnvBlocked,
+        };
+      });
+  }, [tableRule.columns, columnRule.column, colFilter, environment, catalogClassifications]);
+
+  const filteredLiquidFilters = useMemo(() => {
+    const q = filterQuery.trim().toLowerCase();
+    if (!q) return LIQUID_FILTERS;
+    return LIQUID_FILTERS.filter(
+      (f) =>
+        f.name.toLowerCase().includes(q) ||
+        f.description.toLowerCase().includes(q) ||
+        f.category.toLowerCase().includes(q),
+    );
+  }, [filterQuery]);
+
+  const isDirty =
+    templateExpr !== initialTemplate ||
+    preserveNulls !== initialPreserveNulls ||
+    onNullRef !== initialOnNullRef;
+
+  // Debounced live row-aligned preview whenever the template is valid
+  useEffect(() => {
+    if (!canPreview || !validation.valid) return;
+    const handle = window.setTimeout(() => {
+      const draftParams: TransformParams = {
+        template: templateExpr,
+        preserve_nulls: preserveNulls,
+        on_null_reference: onNullRef,
+      };
+      const patchedTable: PolicyTableRule = {
+        ...tableRule,
+        columns: tableRule.columns.map((c) =>
+          c.column === columnRule.column
+            ? {
+                ...c,
+                action: 'template',
+                key_name: null,
+                preset_id: null,
+                transform_params: draftParams,
+              }
+            : c,
+        ),
+      };
+      previewMutation.mutate({
+        snapshot_id: snapshotId,
+        table_rule: patchedTable,
+        column: columnRule.column,
+        use_unmasked: false,
+      });
+    }, 260);
+    return () => window.clearTimeout(handle);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [
+    templateExpr,
+    preserveNulls,
+    onNullRef,
+    validation.valid,
+    canPreview,
+    policyId,
+    snapshotId,
+    columnRule.column,
+  ]);
+
+  const triggerManualPreview = () => {
+    if (!canPreview || !validation.valid) return;
+    const draftParams: TransformParams = {
+      template: templateExpr,
+      preserve_nulls: preserveNulls,
+      on_null_reference: onNullRef,
+    };
+    const patchedTable: PolicyTableRule = {
+      ...tableRule,
+      columns: tableRule.columns.map((c) =>
+        c.column === columnRule.column
+          ? {
+              ...c,
+              action: 'template',
+              key_name: null,
+              preset_id: null,
+              transform_params: draftParams,
+            }
+          : c,
+      ),
+    };
+    previewMutation.mutate({
+      snapshot_id: snapshotId,
+      table_rule: patchedTable,
+      column: columnRule.column,
+      use_unmasked: false,
+    });
+  };
+
+  const handleTextareaChange = (e: React.ChangeEvent<HTMLTextAreaElement>) => {
+    const nextVal = e.target.value;
+    const caret = e.target.selectionStart ?? nextVal.length;
+    setTemplateExpr(nextVal);
+
+    // Detect an open `{{` token immediately before the caret for inline column autocomplete
+    const beforeCaret = nextVal.slice(0, caret);
+    const lastOpen = beforeCaret.lastIndexOf('{{');
+    const lastClose = beforeCaret.lastIndexOf('}}');
+    if (lastOpen !== -1 && lastOpen > lastClose) {
+      const inner = beforeCaret.slice(lastOpen + 2);
+      if (!inner.includes('|') && /^[A-Za-z0-9_\s]*$/.test(inner)) {
+        setAutocompleteReplaceStart(lastOpen);
+        setColFilter(inner.trim());
+        setColHighlightIdx(0);
+        setColMenuOpen(true);
+        setFilterPickerOpen(false);
+        return;
+      }
+    }
+    setColMenuOpen(false);
+    setAutocompleteReplaceStart(null);
+  };
+
+  const insertColumnPlaceholder = (colName: string) => {
+    const el = textareaRef.current;
+    const caret = el?.selectionStart ?? templateExpr.length;
+    const replaceStart = autocompleteReplaceStart ?? caret;
+    const before = templateExpr.slice(0, replaceStart);
+    const after = templateExpr.slice(caret);
+    const hasTrailingClose = after.trimStart().startsWith('}}');
+    const snippet = hasTrailingClose ? `{{ ${colName} ` : `{{ ${colName} }}`;
+    const next = before + snippet + after;
+    setTemplateExpr(next);
+    setColMenuOpen(false);
+    setAutocompleteReplaceStart(null);
+    setColFilter('');
+    window.requestAnimationFrame(() => {
+      if (el) {
+        const nextPos = before.length + snippet.length;
+        el.focus();
+        el.setSelectionRange(nextPos, nextPos);
+      }
+    });
+  };
+
+  const insertLiquidFilter = (filter: LiquidFilterSpec) => {
+    const el = textareaRef.current;
+    const caret = el?.selectionStart ?? templateExpr.length;
+    // If caret is inside `{{ ... }}` or right after `}}`, insert before the closing `}}`
+    const beforeCaret = templateExpr.slice(0, caret);
+    const afterCaret = templateExpr.slice(caret);
+    const lastOpen = beforeCaret.lastIndexOf('{{');
+    const lastClose = beforeCaret.lastIndexOf('}}');
+
+    let insertAt = caret;
+    if (lastOpen !== -1 && lastOpen > lastClose) {
+      const nextClose = afterCaret.indexOf('}}');
+      if (nextClose !== -1) {
+        insertAt = caret + nextClose;
+      }
+    } else if (lastClose !== -1 && lastClose === caret - 2) {
+      insertAt = caret - 2;
+    }
+
+    const prefix = templateExpr.slice(0, insertAt).replace(/\s+$/, '');
+    const suffix = templateExpr.slice(insertAt);
+    const needsSpace = suffix.startsWith('}}') ? ' ' : '';
+    const next = `${prefix}${filter.insertSnippet}${needsSpace}${suffix}`;
+    setTemplateExpr(next);
+    setFilterPickerOpen(false);
+    setFilterQuery('');
+    window.requestAnimationFrame(() => {
+      if (el) {
+        const nextPos = prefix.length + filter.insertSnippet.length;
+        el.focus();
+        el.setSelectionRange(nextPos, nextPos);
+      }
+    });
+  };
+
+  const handleTextareaKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if (!colMenuOpen || availableSiblings.length === 0) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      setColHighlightIdx((prev) => (prev + 1) % availableSiblings.length);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      setColHighlightIdx(
+        (prev) => (prev - 1 + availableSiblings.length) % availableSiblings.length,
+      );
+    } else if (e.key === 'Enter' || e.key === 'Tab') {
+      const picked = availableSiblings[colHighlightIdx];
+      if (picked && !picked.lowerEnvBlocked) {
+        e.preventDefault();
+        insertColumnPlaceholder(picked.column);
+      }
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      setColMenuOpen(false);
+      setAutocompleteReplaceStart(null);
+    }
+  };
+
+  const handleReset = () => {
+    setTemplateExpr(initialTemplate);
+    setPreserveNulls(initialPreserveNulls);
+    setOnNullRef(initialOnNullRef);
+  };
+
+  const handleApply = () => {
+    if (!editable || !validation.valid) return;
+    onApply({
+      action: 'template',
+      key_name: null,
+      preset_id: null,
+      transform_params: {
+        template: templateExpr,
+        preserve_nulls: preserveNulls,
+        on_null_reference: onNullRef,
+      },
+    });
+    onClose();
+  };
+
+  const previewRows = previewMutation.data?.rows ?? [];
+  const previewSiblingCols = validation.referencedColumns.slice(0, 3);
+
+  return (
+    <SlideOverDrawer
+      open
+      onClose={onClose}
+      labelledBy={titleId}
+      widthClassName="max-w-[540px]"
+      returnFocusRef={returnFocusRef}
+    >
+      {/* Header */}
+      <div className="flex items-start justify-between gap-3 border-b border-outline px-6 py-4">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2">
+            <h2 id={titleId} className="text-base font-semibold text-ink">
+              Template Editor
+            </h2>
+            <span className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-mono text-[11px] font-medium text-emerald-700">
+              template{effectiveClassification ? ` · ${effectiveClassification}` : ''}
+            </span>
+          </div>
+          <p className="mt-1 truncate font-mono text-xs text-ink-muted">
+            {tableRule.schema_name}.{tableRule.table_name}.{columnRule.column}
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={onClose}
+          aria-label="Close template editor"
+          className="rounded-md p-1.5 text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink"
+        >
+          <X className="h-4 w-4" aria-hidden="true" />
+        </button>
+      </div>
+
+      {/* Scrollable Body */}
+      <div className="flex-1 space-y-6 overflow-y-auto px-6 py-5">
+        {/* Section 1: Template Expression */}
+        <section aria-labelledby="tpl-expr-heading" className="space-y-2.5">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <label
+              id="tpl-expr-heading"
+              htmlFor="template-expression-input"
+              className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-ink-muted"
+            >
+              <Code2 className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+              Template Expression
+            </label>
+            <div className="flex items-center gap-1.5">
+              <button
+                type="button"
+                disabled={!editable}
+                onClick={() => {
+                  setColFilter('');
+                  setAutocompleteReplaceStart(null);
+                  setColHighlightIdx(0);
+                  setColMenuOpen((prev) => !prev);
+                  setFilterPickerOpen(false);
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-outline bg-white px-2.5 py-1 text-xs font-medium text-ink shadow-xs transition-colors hover:bg-surface-subtle disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <Sparkles className="h-3.5 w-3.5 text-emerald-600" aria-hidden="true" />
+                Insert column
+              </button>
+              <button
+                type="button"
+                disabled={!editable}
+                onClick={() => {
+                  setFilterPickerOpen((prev) => !prev);
+                  setColMenuOpen(false);
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-outline bg-white px-2.5 py-1 text-xs font-medium text-ink shadow-xs transition-colors hover:bg-surface-subtle disabled:cursor-not-allowed disabled:opacity-50"
+              >
+                <SlidersHorizontal className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+                Filters ({LIQUID_FILTERS.length})
+              </button>
+            </div>
+          </div>
+
+          <div className="relative">
+            <textarea
+              ref={textareaRef}
+              id="template-expression-input"
+              rows={3}
+              value={templateExpr}
+              disabled={!editable}
+              onChange={handleTextareaChange}
+              onKeyDown={handleTextareaKeyDown}
+              placeholder="{{ first_name | downcase }}.{{ last_name | downcase }}@example.test"
+              spellCheck={false}
+              className={`w-full rounded-lg border bg-surface-subtle/60 px-3 py-2.5 font-mono text-[13px] leading-relaxed text-ink placeholder:text-ink-muted/60 focus:bg-white focus:outline-none focus:ring-2 ${
+                validation.valid
+                  ? 'border-outline focus:border-emerald-500 focus:ring-emerald-500/20'
+                  : 'border-rose-400 focus:border-rose-500 focus:ring-rose-500/20'
+              }`}
+            />
+
+            {/* Floating Sibling Column Autocomplete */}
+            {colMenuOpen && editable && (
+              <div
+                role="listbox"
+                aria-label="Sibling column suggestions"
+                className="absolute left-0 right-0 z-20 mt-1 max-h-56 overflow-y-auto rounded-lg border border-outline bg-white p-1.5 shadow-lg"
+              >
+                <div className="flex items-center justify-between px-2 py-1 text-[11px] font-medium text-ink-muted">
+                  <span>Sibling columns in {tableRule.table_name}</span>
+                  <span className="font-mono">{availableSiblings.length} available</span>
+                </div>
+                {availableSiblings.length === 0 ? (
+                  <p className="px-2 py-2 text-xs text-ink-muted">
+                    No matching non-dropped sibling columns.
+                  </p>
+                ) : (
+                  availableSiblings.map((sib, idx) => (
+                    <button
+                      key={sib.column}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === colHighlightIdx}
+                      disabled={sib.lowerEnvBlocked}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        if (!sib.lowerEnvBlocked) insertColumnPlaceholder(sib.column);
+                      }}
+                      className={`flex w-full items-center justify-between gap-2 rounded-md px-2.5 py-1.5 text-left text-xs transition-colors ${
+                        sib.lowerEnvBlocked
+                          ? 'cursor-not-allowed opacity-50'
+                          : idx === colHighlightIdx
+                            ? 'bg-emerald-50 text-emerald-900'
+                            : 'text-ink hover:bg-surface-subtle'
+                      }`}
+                    >
+                      <span className="font-mono font-medium">{sib.column}</span>
+                      <span className="flex items-center gap-1.5 text-[11px] text-ink-muted">
+                        <span className="rounded bg-surface-subtle px-1.5 py-0.5 font-mono">
+                          {formatColumnActionLabel(sib.action)}
+                        </span>
+                        {sib.lowerEnvBlocked && (
+                          <span className="text-rose-600">blocked in lower-env</span>
+                        )}
+                      </span>
+                    </button>
+                  ))
+                )}
+              </div>
+            )}
+
+            {/* Floating 19-Filter Picker */}
+            {filterPickerOpen && editable && (
+              <div
+                aria-label="Liquid filter picker"
+                className="absolute left-0 right-0 z-20 mt-1 max-h-72 overflow-y-auto rounded-lg border border-outline bg-white p-2.5 shadow-lg"
+              >
+                <div className="mb-2 flex items-center gap-2">
+                  <input
+                    type="text"
+                    value={filterQuery}
+                    onChange={(e) => setFilterQuery(e.target.value)}
+                    placeholder="Filter 19 Liquid string filters..."
+                    aria-label="Search Liquid filters"
+                    className="w-full rounded-md border border-outline px-2.5 py-1 text-xs text-ink focus:border-emerald-500 focus:outline-none"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setFilterPickerOpen(false)}
+                    className="rounded p-1 text-ink-muted hover:bg-surface-subtle"
+                    aria-label="Close filter picker"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+                <div className="space-y-2.5">
+                  {FILTER_CATEGORIES.map((category) => {
+                    const items = filteredLiquidFilters.filter((f) => f.category === category);
+                    if (items.length === 0) return null;
+                    return (
+                      <div key={category}>
+                        <p className="mb-1 px-1 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
+                          {category}
+                        </p>
+                        <div className="space-y-0.5">
+                          {items.map((f) => (
+                            <button
+                              key={f.name}
+                              type="button"
+                              onClick={() => insertLiquidFilter(f)}
+                              className="flex w-full items-start justify-between gap-2 rounded-md px-2 py-1.5 text-left hover:bg-surface-subtle"
+                            >
+                              <div className="min-w-0">
+                                <p className="font-mono text-xs font-medium text-ink">
+                                  {f.signature}
+                                </p>
+                                <p className="text-[11px] text-ink-muted">{f.description}</p>
+                              </div>
+                              <span className="shrink-0 rounded bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] text-emerald-700">
+                                Insert
+                              </span>
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </div>
+
+          <p className="text-[11px] text-ink-muted">
+            Type <code className="rounded bg-surface-subtle px-1 py-0.5 font-mono">{'{{'}</code> to
+            autocomplete transformed sibling columns. Control tags (
+            <code className="rounded bg-surface-subtle px-1 py-0.5 font-mono">{'{% ... %}'}</code>)
+            are disallowed.
+          </p>
+
+          {/* Inline Validation Banner */}
+          {validation.valid ? (
+            <div className="flex items-center gap-2 rounded-md border border-emerald-200 bg-emerald-50/70 px-3 py-2 text-xs text-emerald-800">
+              <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-600" aria-hidden="true" />
+              <span>
+                Valid template ·{' '}
+                {validation.referencedColumns.length === 0
+                  ? '0 sibling references'
+                  : `${validation.referencedColumns.length} sibling ${
+                      validation.referencedColumns.length === 1 ? 'reference' : 'references'
+                    }`}
+              </span>
+            </div>
+          ) : (
+            <div
+              role="alert"
+              className="space-y-1 rounded-md border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-800"
+            >
+              {validation.errors.map((err, i) => (
+                <div key={i} className="flex items-start gap-2">
+                  <AlertCircle
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 text-rose-600"
+                    aria-hidden="true"
+                  />
+                  <span>{err}</span>
+                </div>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Section 2: Sibling Dependencies (Evaluation Order) */}
+        <section aria-labelledby="tpl-deps-heading" className="space-y-2.5">
+          <div className="flex items-center justify-between">
+            <h3
+              id="tpl-deps-heading"
+              className="text-xs font-semibold uppercase tracking-wide text-ink-muted"
+            >
+              Sibling Dependencies (Evaluation Order)
+            </h3>
+            <span
+              className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
+                validation.valid ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'
+              }`}
+            >
+              {validation.valid ? 'DAG validated' : 'Invalid DAG'}
+            </span>
+          </div>
+
+          {validation.dependencyChips.length === 0 ? (
+            <div className="rounded-lg border border-dashed border-outline bg-surface-subtle/40 px-3.5 py-2.5 text-xs text-ink-muted">
+              No sibling dependencies — evaluates as a static literal template.
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-1.5 rounded-lg border border-outline bg-surface-subtle/40 p-3">
+              {validation.dependencyChips.map((chip) => (
+                <div key={chip.column} className="flex items-center gap-1.5">
+                  <span className="inline-flex items-center gap-1.5 rounded-md border border-outline bg-white px-2 py-1 text-xs shadow-2xs">
+                    <span className="inline-flex h-4 w-4 items-center justify-center rounded-full bg-surface-subtle font-mono text-[10px] font-semibold text-ink-muted">
+                      {chip.step}
+                    </span>
+                    <span className="font-mono font-medium text-ink">{chip.column}</span>
+                    <span className="rounded bg-surface-subtle px-1 py-0.5 font-mono text-[10px] text-ink-muted">
+                      {chip.action}
+                    </span>
+                  </span>
+                  <ArrowRight className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+                </div>
+              ))}
+              <span className="inline-flex items-center gap-1.5 rounded-md border border-emerald-300 bg-emerald-50 px-2 py-1 text-xs font-medium text-emerald-800">
+                <span className="font-mono">{columnRule.column}</span>
+                <span className="rounded bg-emerald-100 px-1 py-0.5 font-mono text-[10px] text-emerald-700">
+                  template
+                </span>
+              </span>
+            </div>
+          )}
+        </section>
+
+        {/* Section 3: Null Handling */}
+        <section aria-labelledby="tpl-nulls-heading" className="space-y-3">
+          <h3
+            id="tpl-nulls-heading"
+            className="text-xs font-semibold uppercase tracking-wide text-ink-muted"
+          >
+            Null Handling
+          </h3>
+          <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
+            <div className="space-y-1">
+              <label htmlFor="template-on-null-ref" className="block text-xs font-medium text-ink">
+                On Null Reference
+              </label>
+              <select
+                id="template-on-null-ref"
+                disabled={!editable}
+                value={onNullRef}
+                onChange={(e) => setOnNullRef(e.target.value as NullReferenceBehavior)}
+                className="w-full rounded-md border border-outline bg-white px-2.5 py-1.5 text-xs text-ink focus:border-emerald-500 focus:outline-none disabled:opacity-50"
+              >
+                <option value="empty">Substitute empty string (&quot;&quot;)</option>
+                <option value="propagate_null">Propagate NULL</option>
+              </select>
+            </div>
+            <div className="flex items-start gap-2.5 rounded-md border border-outline bg-surface-subtle/40 px-3 py-2">
+              <input
+                id="template-preserve-nulls"
+                type="checkbox"
+                disabled={!editable}
+                checked={preserveNulls}
+                onChange={(e) => setPreserveNulls(e.target.checked)}
+                className="mt-0.5 h-4 w-4 rounded border-outline text-emerald-600 focus:ring-emerald-500"
+              />
+              <label htmlFor="template-preserve-nulls" className="space-y-0.5 text-xs">
+                <span className="block font-medium text-ink">Preserve source NULLs</span>
+                <span className="block text-[11px] text-ink-muted">
+                  Keep existing NULL cells as NULL without evaluating the template.
+                </span>
+              </label>
+            </div>
+          </div>
+        </section>
+
+        {/* Section 4: Live Row-Aligned Preview */}
+        <section aria-labelledby="tpl-preview-heading" className="space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <h3
+              id="tpl-preview-heading"
+              className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-ink-muted"
+            >
+              <Eye className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
+              Live Row-Aligned Preview
+            </h3>
+            {canPreview && (
+              <button
+                type="button"
+                disabled={!validation.valid || previewMutation.isPending}
+                onClick={triggerManualPreview}
+                className="inline-flex items-center gap-1 rounded-md border border-outline bg-white px-2 py-1 text-[11px] font-medium text-ink transition-colors hover:bg-surface-subtle disabled:opacity-50"
+              >
+                <RefreshCw
+                  className={`h-3 w-3 ${previewMutation.isPending ? 'animate-spin' : ''}`}
+                  aria-hidden="true"
+                />
+                Refresh
+              </button>
+            )}
+          </div>
+
+          {!canPreview ? (
+            <p className="rounded-lg border border-outline bg-surface-subtle/40 px-3 py-2.5 text-xs text-ink-muted">
+              Preview permission is required to inspect row-aligned sample outputs.
+            </p>
+          ) : !validation.valid ? (
+            <p className="rounded-lg border border-outline bg-surface-subtle/40 px-3 py-2.5 text-xs text-ink-muted">
+              Fix template validation errors above to generate a live row-aligned preview.
+            </p>
+          ) : previewMutation.isError ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2 text-xs text-rose-700"
+            >
+              Preview unavailable: {previewMutation.error.message}
+            </div>
+          ) : (
+            <ScrollableRegion
+              axis="x"
+              ariaLabel="Live row-aligned template preview"
+              className="rounded-lg border border-outline"
+            >
+              <table className="w-full border-collapse text-left text-xs">
+                <thead>
+                  <tr className="border-b border-outline bg-surface-subtle/70 text-[11px] font-semibold text-ink-muted">
+                    <th className="px-2.5 py-2 font-mono">#</th>
+                    {previewSiblingCols.map((colName) => (
+                      <th key={colName} className="px-2.5 py-2 font-mono">
+                        {colName}
+                      </th>
+                    ))}
+                    <th className="px-2.5 py-2 text-emerald-700">Protected Output</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-outline bg-white">
+                  {previewMutation.isPending && previewRows.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={previewSiblingCols.length + 2}
+                        className="px-3 py-4 text-center text-ink-muted"
+                      >
+                        Evaluating row-aligned preview…
+                      </td>
+                    </tr>
+                  ) : previewRows.length === 0 ? (
+                    <tr>
+                      <td
+                        colSpan={previewSiblingCols.length + 2}
+                        className="px-3 py-4 text-center text-ink-muted"
+                      >
+                        No sample rows returned.
+                      </td>
+                    </tr>
+                  ) : (
+                    previewRows.slice(0, 5).map((row) => {
+                      const outCell = row.cells[columnRule.column];
+                      const outVal = outCell?.output ?? null;
+                      return (
+                        <tr key={row.row_index} className="hover:bg-surface-subtle/30">
+                          <td className="px-2.5 py-2 font-mono text-[11px] text-ink-muted">
+                            {row.row_index + 1}
+                          </td>
+                          {previewSiblingCols.map((colName) => {
+                            const sibVal = row.cells[colName]?.output ?? null;
+                            return (
+                              <td key={colName} className="px-2.5 py-2 font-mono text-ink-muted">
+                                {sibVal === null ? (
+                                  <span className="rounded bg-surface-subtle px-1 py-0.5 text-[10px] italic">
+                                    NULL
+                                  </span>
+                                ) : (
+                                  sibVal
+                                )}
+                              </td>
+                            );
+                          })}
+                          <td className="px-2.5 py-2 font-mono font-medium text-emerald-700">
+                            {outVal === null ? (
+                              <span className="rounded bg-surface-subtle px-1.5 py-0.5 text-[10px] italic text-ink-muted">
+                                NULL
+                              </span>
+                            ) : (
+                              outVal
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </ScrollableRegion>
+          )}
+
+          {/* Privacy notice */}
+          <div className="flex items-start gap-2 rounded-md border border-outline bg-surface-subtle/50 px-3 py-2 text-[11px] text-ink-muted">
+            <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-ink-muted" aria-hidden="true" />
+            <span>
+              Preview uses ephemeral keys and evaluates referenced siblings first in DAG order.
+              Source PHI/PII is never written.
+            </span>
+          </div>
+        </section>
+      </div>
+
+      {/* Footer */}
+      <div className="flex items-center justify-between gap-3 border-t border-outline bg-surface-subtle/40 px-6 py-3.5">
+        <div>
+          {editable && isDirty && (
+            <button
+              type="button"
+              onClick={handleReset}
+              className="inline-flex items-center gap-1 rounded-md px-2.5 py-1.5 text-xs font-medium text-ink-muted transition-colors hover:bg-surface-subtle hover:text-ink"
+            >
+              <RotateCcw className="h-3.5 w-3.5" aria-hidden="true" />
+              Reset
+            </button>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={onClose}
+            className="rounded-md border border-outline bg-white px-3.5 py-1.5 text-xs font-medium text-ink transition-colors hover:bg-surface-subtle"
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={!editable || !validation.valid}
+            onClick={handleApply}
+            className="rounded-md bg-emerald-600 px-3.5 py-1.5 text-xs font-semibold text-white shadow-xs transition-colors hover:bg-emerald-700 disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            Apply template
+          </button>
+        </div>
+      </div>
+    </SlideOverDrawer>
+  );
+}
