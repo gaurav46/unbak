@@ -268,6 +268,53 @@ function getServerChainStatus(params: {
   return { label: 'Unavailable', className: 'text-slate-600' };
 }
 
+type AuditPaginationControl = 'first' | 'prev' | 'next' | 'last';
+
+function isDisabledFocusElement(element: Element | null): boolean {
+  return (
+    element instanceof HTMLElement &&
+    (('disabled' in element && Boolean((element as HTMLButtonElement).disabled)) ||
+      element.getAttribute('aria-disabled') === 'true')
+  );
+}
+
+function focusFirstEnabledElement(
+  candidates: readonly (HTMLElement | null | undefined)[],
+): boolean {
+  for (const element of candidates) {
+    if (!element || !element.isConnected) continue;
+    if (isDisabledFocusElement(element)) continue;
+    element.focus();
+    if (document.activeElement === element) return true;
+  }
+  return false;
+}
+
+function formatAuditStatusAnnouncement(params: {
+  readonly entryCount: number;
+  readonly totalEntries: number;
+  readonly hasActiveFilters: boolean;
+  readonly isPartialPage: boolean;
+  readonly rangeStart: number;
+  readonly rangeEnd: number;
+  readonly currentPage: number;
+  readonly totalPages: number;
+  readonly sortOrder: AuditSortOrder;
+}): string {
+  const sortLabel = params.sortOrder === 'desc' ? 'newest first' : 'oldest first';
+  if (params.entryCount === 0) {
+    return params.hasActiveFilters
+      ? `No matching audit entries, sorted ${sortLabel}.`
+      : `No audit entries, sorted ${sortLabel}.`;
+  }
+  const filterPrefix = params.hasActiveFilters ? 'matching ' : '';
+  const entryNoun = params.totalEntries === 1 ? 'entry' : 'entries';
+  if (params.isPartialPage) {
+    return `Showing ${params.rangeStart}–${params.rangeEnd} of ${params.totalEntries} ${filterPrefix}audit ${entryNoun}, page ${params.currentPage} of ${params.totalPages}, sorted ${sortLabel}.`;
+  }
+  return `Showing ${params.totalEntries} ${filterPrefix}audit ${entryNoun}, sorted ${sortLabel}.`;
+}
+
 export interface SecurityAuditScreenProps {
   onSelectScreen?: (screen: ScreenId) => void;
 }
@@ -275,6 +322,7 @@ export interface SecurityAuditScreenProps {
 export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps = {}) {
   const currentUser = useCurrentUser();
   const { hasPermission } = useSession();
+  const announce = useLiveAnnounce();
 
   const canReadAudit = hasPermission('audit:read');
   const canReadUsers = hasPermission('users:manage');
@@ -300,6 +348,13 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
   const actionFilterRef = useRef<HTMLInputElement | null>(null);
   const actorFilterRef = useRef<HTMLElement | null>(null);
   const resourceFilterRef = useRef<HTMLSelectElement | null>(null);
+  const firstPageButtonRef = useRef<HTMLButtonElement | null>(null);
+  const prevPageButtonRef = useRef<HTMLButtonElement | null>(null);
+  const nextPageButtonRef = useRef<HTMLButtonElement | null>(null);
+  const lastPageButtonRef = useRef<HTMLButtonElement | null>(null);
+  const paginationSummaryRef = useRef<HTMLSpanElement | null>(null);
+  const pendingPaginationFocusRef = useRef<AuditPaginationControl | null>(null);
+  const pendingStatusAnnouncementRef = useRef(false);
   const [exportError, setExportError] = useState<string | null>(null);
   const [exportTruncatedNotice, setExportTruncatedNotice] = useState<string | null>(null);
   const [exportingFormat, setExportingFormat] = useState<'csv' | 'json' | null>(null);
@@ -394,8 +449,10 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
     };
   }, []);
 
-  const goToAuditOffset = (nextOffset: number) => {
+  const goToAuditOffset = (nextOffset: number, activatedControl?: AuditPaginationControl) => {
     abortClientVerify();
+    pendingPaginationFocusRef.current = activatedControl ?? null;
+    pendingStatusAnnouncementRef.current = true;
     setAuditOffset(Math.max(0, nextOffset));
     setSelectedEntry(null);
     setClientVerifyResult(null);
@@ -404,6 +461,8 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
 
   const resetAuditFilters = () => {
     abortClientVerify();
+    pendingPaginationFocusRef.current = null;
+    pendingStatusAnnouncementRef.current = true;
     setStartDate('');
     setEndDate('');
     setStatusFilter('');
@@ -424,6 +483,8 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
 
   const updateFilter = (setter: (value: string) => void) => (value: string) => {
     abortClientVerify();
+    pendingPaginationFocusRef.current = null;
+    pendingStatusAnnouncementRef.current = true;
     setter(value);
     setAuditOffset(0);
     setSelectedEntry(null);
@@ -435,6 +496,8 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
 
   const handleSortOrderChange = (nextOrder: AuditSortOrder) => {
     abortClientVerify();
+    pendingPaginationFocusRef.current = null;
+    pendingStatusAnnouncementRef.current = true;
     setSortOrder(nextOrder);
     setAuditOffset(0);
     setSelectedEntry(null);
@@ -444,6 +507,8 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
 
   const handleFilterByActor = useCallback((actorId: string) => {
     abortClientVerify();
+    pendingPaginationFocusRef.current = null;
+    pendingStatusAnnouncementRef.current = true;
     setActorIdFilter(actorId);
     setAuditOffset(0);
     setSelectedEntry(null);
@@ -456,6 +521,8 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
 
   const handleFilterByResource = useCallback((resourceKind: string, resourceId: string) => {
     abortClientVerify();
+    pendingPaginationFocusRef.current = null;
+    pendingStatusAnnouncementRef.current = true;
     setResourceFilter(resourceKind.trim());
     setResourceIdFilter(resourceId);
     setAuditOffset(0);
@@ -665,6 +732,119 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
   const totalPages = Math.max(1, Math.ceil(totalEntries / effectiveLimit));
   const lastPageOffset =
     totalEntries > 0 ? Math.floor((totalEntries - 1) / effectiveLimit) * effectiveLimit : 0;
+  const isTextFilterPending =
+    trimmedActionFilter !== debouncedActionFilter ||
+    trimmedResourceIdFilter !== debouncedResourceIdFilter;
+
+  useEffect(() => {
+    if (!canReadAudit) return;
+    const activatedControl = pendingPaginationFocusRef.current;
+    if (!activatedControl) return;
+    if (auditQuery.isLoading || auditQuery.isFetching) return;
+
+    pendingPaginationFocusRef.current = null;
+    if (dateRangeInvalid || actorIdInvalid) return;
+
+    const active = document.activeElement;
+    const shouldRestoreFocus =
+      active === null || active === document.body || isDisabledFocusElement(active);
+    if (!shouldRestoreFocus) return;
+
+    if (auditQuery.error || entries.length === 0 || !isPartialPage) {
+      restoreFocusOrFallback(auditHeadingRef);
+      return;
+    }
+
+    const candidates: readonly (HTMLElement | null)[] =
+      activatedControl === 'first'
+        ? [
+            firstPageButtonRef.current,
+            nextPageButtonRef.current,
+            prevPageButtonRef.current,
+            paginationSummaryRef.current,
+          ]
+        : activatedControl === 'prev'
+          ? [prevPageButtonRef.current, nextPageButtonRef.current, paginationSummaryRef.current]
+          : activatedControl === 'next'
+            ? [nextPageButtonRef.current, prevPageButtonRef.current, paginationSummaryRef.current]
+            : [
+                lastPageButtonRef.current,
+                prevPageButtonRef.current,
+                nextPageButtonRef.current,
+                paginationSummaryRef.current,
+              ];
+
+    if (!focusFirstEnabledElement(candidates)) {
+      restoreFocusOrFallback(auditHeadingRef);
+    }
+  }, [
+    canReadAudit,
+    auditQuery.isLoading,
+    auditQuery.isFetching,
+    auditQuery.error,
+    auditQuery.data,
+    effectiveOffset,
+    hasMore,
+    isPartialPage,
+    entries.length,
+    dateRangeInvalid,
+    actorIdInvalid,
+  ]);
+
+  useEffect(() => {
+    if (!canReadAudit || !pendingStatusAnnouncementRef.current) return;
+    if (dateRangeInvalid || actorIdInvalid) {
+      pendingStatusAnnouncementRef.current = false;
+      return;
+    }
+    if (
+      isTextFilterPending ||
+      auditQuery.isLoading ||
+      auditQuery.isFetching ||
+      auditQuery.isPlaceholderData
+    ) {
+      return;
+    }
+
+    pendingStatusAnnouncementRef.current = false;
+    if (auditQuery.error || !auditQuery.data) return;
+
+    announce(
+      formatAuditStatusAnnouncement({
+        entryCount: entries.length,
+        totalEntries,
+        hasActiveFilters,
+        isPartialPage,
+        rangeStart,
+        rangeEnd,
+        currentPage,
+        totalPages,
+        sortOrder,
+      }),
+    );
+  }, [
+    canReadAudit,
+    dateRangeInvalid,
+    actorIdInvalid,
+    isTextFilterPending,
+    auditQuery.isLoading,
+    auditQuery.isFetching,
+    auditQuery.isPlaceholderData,
+    auditQuery.error,
+    auditQuery.data,
+    queryFilters,
+    auditOffset,
+    sortOrder,
+    entries.length,
+    totalEntries,
+    hasActiveFilters,
+    isPartialPage,
+    rangeStart,
+    rangeEnd,
+    currentPage,
+    totalPages,
+    announce,
+  ]);
 
   if (!canReadAudit) {
     return (
@@ -1224,36 +1404,40 @@ export function SecurityAuditScreen({ onSelectScreen }: SecurityAuditScreenProps
                       aria-label="Audit log pagination"
                       className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 text-xs text-slate-600"
                     >
-                      <span>
+                      <span ref={paginationSummaryRef} tabIndex={-1} className="focus-ring-visible">
                         Page <strong>{currentPage}</strong> of <strong>{totalPages}</strong> ·
                         Showing {sortOrder === 'desc' ? 'newest' : 'oldest'} {rangeStart}–{rangeEnd}{' '}
                         of {totalEntries} entries
                       </span>
                       <div className="flex flex-wrap items-center gap-1.5">
                         <OutlinedButton
+                          ref={firstPageButtonRef}
                           disabled={effectiveOffset === 0}
-                          onClick={() => goToAuditOffset(0)}
+                          onClick={() => goToAuditOffset(0, 'first')}
                           size="sm"
                         >
                           {sortOrder === 'desc' ? 'Newest' : 'Oldest'}
                         </OutlinedButton>
                         <OutlinedButton
+                          ref={prevPageButtonRef}
                           disabled={effectiveOffset === 0}
-                          onClick={() => goToAuditOffset(effectiveOffset - effectiveLimit)}
+                          onClick={() => goToAuditOffset(effectiveOffset - effectiveLimit, 'prev')}
                           size="sm"
                         >
                           {sortOrder === 'desc' ? 'Newer' : 'Previous'}
                         </OutlinedButton>
                         <OutlinedButton
+                          ref={nextPageButtonRef}
                           disabled={!hasMore}
-                          onClick={() => goToAuditOffset(effectiveOffset + effectiveLimit)}
+                          onClick={() => goToAuditOffset(effectiveOffset + effectiveLimit, 'next')}
                           size="sm"
                         >
                           {sortOrder === 'desc' ? 'Older' : 'Next'}
                         </OutlinedButton>
                         <OutlinedButton
+                          ref={lastPageButtonRef}
                           disabled={!hasMore}
-                          onClick={() => goToAuditOffset(lastPageOffset)}
+                          onClick={() => goToAuditOffset(lastPageOffset, 'last')}
                           size="sm"
                         >
                           {sortOrder === 'desc' ? 'Oldest' : 'Newest'}

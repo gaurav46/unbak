@@ -3047,4 +3047,332 @@ describe('SecurityAuditScreen (Post-Quantum Security & Audit)', () => {
       anchorClickSpy.mockRestore();
     }
   });
+
+  it('restores keyboard focus inside audit log pagination across uncached page loads, page boundaries, and error unmounts', async () => {
+    const user = userEvent.setup();
+    let resolvePage2: (() => void) | null = null;
+    let shouldDeferPage2 = true;
+    let failPage2 = false;
+
+    const makePageEntry = (offset: number, order: string) => ({
+      id: `audit-${order}-offset-${offset}`,
+      seq: 300 - offset,
+      actor_id: null,
+      actor_role: 'admin',
+      action: `audit.${order}.offset_${offset}`,
+      resource_kind: 'doc',
+      resource_id: `dbo.doc_${offset}`,
+      metadata: {},
+      prev_hash: '0'.repeat(64),
+      entry_hash: 'a'.repeat(64),
+      pqc_key_id: null,
+      pqc_algorithm: null,
+      pqc_signature_b64: null,
+      occurred_at: '2026-12-07T09:00:00Z',
+    });
+
+    server.use(
+      http.get(`${API_BASE}/audit`, async ({ request }) => {
+        const url = new URL(request.url);
+        const limit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10);
+        const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
+        const order = url.searchParams.get('order') ?? 'desc';
+        const total = 250;
+
+        if (offset === 100 && failPage2) {
+          return HttpResponse.json(
+            {
+              error: {
+                code: 'too_many_requests',
+                message: 'Audit verification busy; please retry shortly.',
+              },
+            },
+            { status: 429 },
+          );
+        }
+
+        if (offset === 100 && shouldDeferPage2) {
+          shouldDeferPage2 = false;
+          await new Promise<void>((resolve) => {
+            resolvePage2 = resolve;
+          });
+        }
+
+        return HttpResponse.json({
+          chain_valid: true,
+          pqc_verified: true,
+          entries: [makePageEntry(offset, order)],
+          total,
+          limit,
+          offset,
+          has_more: offset + limit < total,
+        });
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'security');
+    expect(await screen.findByText('audit.desc.offset_0')).toBeInTheDocument();
+
+    // 1. Uncached Page 1 -> Page 2 via Older: pagination bar unmounts during loading, then focus returns to Older.
+    const page1Nav = screen.getByRole('navigation', { name: /audit log pagination/i });
+    const page1OlderBtn = within(page1Nav).getByRole('button', { name: /^older$/i });
+    page1OlderBtn.focus();
+    expect(page1OlderBtn).toHaveFocus();
+    await user.keyboard('{Enter}');
+
+    expect(await screen.findByText(/loading audit log/i)).toBeInTheDocument();
+    expect(
+      screen.queryByRole('navigation', { name: /audit log pagination/i }),
+    ).not.toBeInTheDocument();
+
+    resolvePage2!();
+    expect(await screen.findByText('audit.desc.offset_100')).toBeInTheDocument();
+    const page2Nav = screen.getByRole('navigation', { name: /audit log pagination/i });
+    const page2OlderBtn = within(page2Nav).getByRole('button', { name: /^older$/i });
+    await waitFor(() => {
+      expect(page2OlderBtn).toHaveFocus();
+    });
+
+    // 2. Page 2 -> Page 3 (last-page boundary) via Older: Older disables, focus moves to Newer.
+    await user.keyboard('{Enter}');
+    expect(await screen.findByText('audit.desc.offset_200')).toBeInTheDocument();
+    const page3Nav = screen.getByRole('navigation', { name: /audit log pagination/i });
+    expect(within(page3Nav).getByRole('button', { name: /^older$/i })).toBeDisabled();
+    const page3NewerBtn = within(page3Nav).getByRole('button', { name: /^newer$/i });
+    await waitFor(() => {
+      expect(page3NewerBtn).toHaveFocus();
+    });
+
+    // 3. Page 3 -> Page 1 (first-page boundary) via Newest: Newest & Newer disable, focus moves to Older.
+    const page3NewestBtn = within(page3Nav).getByRole('button', { name: /^newest$/i });
+    page3NewestBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(await screen.findByText('audit.desc.offset_0')).toBeInTheDocument();
+    const backToPage1Nav = screen.getByRole('navigation', { name: /audit log pagination/i });
+    expect(within(backToPage1Nav).getByRole('button', { name: /^newest$/i })).toBeDisabled();
+    await waitFor(() => {
+      expect(within(backToPage1Nav).getByRole('button', { name: /^older$/i })).toHaveFocus();
+    });
+
+    // 4. Page 1 -> Page 3 (last-page boundary) via Oldest: Oldest & Older disable, focus moves to Newer.
+    const page1OldestBtn = within(backToPage1Nav).getByRole('button', { name: /^oldest$/i });
+    page1OldestBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(await screen.findByText('audit.desc.offset_200')).toBeInTheDocument();
+    const backToPage3Nav = screen.getByRole('navigation', { name: /audit log pagination/i });
+    expect(within(backToPage3Nav).getByRole('button', { name: /^oldest$/i })).toBeDisabled();
+    await waitFor(() => {
+      expect(within(backToPage3Nav).getByRole('button', { name: /^newer$/i })).toHaveFocus();
+    });
+
+    // 5. Page 3 -> Page 2 -> Page 1 via Newer: stays on Newer on Page 2, then moves to Older on Page 1.
+    await user.keyboard('{Enter}');
+    expect(await screen.findByText('audit.desc.offset_100')).toBeInTheDocument();
+    const midPage2Nav = screen.getByRole('navigation', { name: /audit log pagination/i });
+    await waitFor(() => {
+      expect(within(midPage2Nav).getByRole('button', { name: /^newer$/i })).toHaveFocus();
+    });
+    await user.keyboard('{Enter}');
+    expect(await screen.findByText('audit.desc.offset_0')).toBeInTheDocument();
+    const finalPage1Nav = screen.getByRole('navigation', { name: /audit log pagination/i });
+    await waitFor(() => {
+      expect(within(finalPage1Nav).getByRole('button', { name: /^older$/i })).toHaveFocus();
+    });
+
+    // 6. Error unmount fallback: switch to asc (uncached) and fail page 2 so pagination unmounts.
+    failPage2 = true;
+    await user.selectOptions(screen.getByLabelText(/^sort order$/i), 'asc');
+    expect(await screen.findByText('audit.asc.offset_0')).toBeInTheDocument();
+    const ascPage1Nav = screen.getByRole('navigation', { name: /audit log pagination/i });
+    const ascNextBtn = within(ascPage1Nav).getByRole('button', { name: /^next$/i });
+    ascNextBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(await screen.findByRole('alert')).toHaveTextContent(/audit verification busy/i);
+    await waitFor(() => {
+      expect(
+        screen.getByRole('heading', { level: 2, name: /tamper-evident audit log/i }),
+      ).toHaveFocus();
+    });
+  });
+
+  it('politely announces settled filter, sort, and pagination updates via live-announcer without announcing on initial render', async () => {
+    const user = userEvent.setup();
+    const actorUuid = '11111111-1111-4111-8111-111111111111';
+
+    server.use(
+      http.get(`${API_BASE}/audit`, ({ request }) => {
+        const url = new URL(request.url);
+        const limit = Number.parseInt(url.searchParams.get('limit') ?? '100', 10);
+        const offset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
+        const order = url.searchParams.get('order') ?? 'desc';
+        const action = url.searchParams.get('action');
+        const status = url.searchParams.get('status');
+        const actorId = url.searchParams.get('actor_id');
+        const resourceKind = url.searchParams.get('resource_kind');
+
+        if (action === 'nonexistent.action') {
+          return HttpResponse.json({
+            chain_valid: true,
+            pqc_verified: true,
+            entries: [],
+            total: 0,
+            limit,
+            offset: 0,
+            has_more: false,
+          });
+        }
+
+        if (status === 'failed') {
+          return HttpResponse.json({
+            chain_valid: true,
+            pqc_verified: true,
+            entries: [
+              {
+                id: 'audit-failed-1',
+                seq: 149,
+                actor_id: actorUuid,
+                actor_role: 'operator',
+                action: 'run.commit_rejected',
+                status: 'failed',
+                error_message: 'Canary leak detected',
+                resource_kind: 'run',
+                resource_id: 'run-42',
+                metadata: {},
+                prev_hash: '0'.repeat(64),
+                entry_hash: 'e'.repeat(64),
+                pqc_key_id: null,
+                pqc_algorithm: null,
+                pqc_signature_b64: null,
+                occurred_at: '2026-12-07T09:05:00Z',
+              },
+            ],
+            total: 1,
+            limit,
+            offset: 0,
+            has_more: false,
+          });
+        }
+
+        if (actorId === actorUuid || resourceKind === 'run') {
+          return HttpResponse.json({
+            chain_valid: true,
+            pqc_verified: true,
+            entries: [
+              {
+                id: 'audit-quick-filter-1',
+                seq: 148,
+                actor_id: actorUuid,
+                actor_role: 'operator',
+                action: 'run.start',
+                resource_kind: 'run',
+                resource_id: 'run-42',
+                metadata: {},
+                prev_hash: '0'.repeat(64),
+                entry_hash: 'f'.repeat(64),
+                pqc_key_id: null,
+                pqc_algorithm: null,
+                pqc_signature_b64: null,
+                occurred_at: '2026-12-07T09:04:00Z',
+              },
+            ],
+            total: 1,
+            limit,
+            offset: 0,
+            has_more: false,
+          });
+        }
+
+        return HttpResponse.json({
+          chain_valid: true,
+          pqc_verified: true,
+          entries: [
+            {
+              id: `audit-${order}-${offset}`,
+              seq: order === 'asc' ? offset + 1 : 150 - offset,
+              actor_id: actorUuid,
+              actor_role: 'admin',
+              action: `audit.${order}.page_${offset}`,
+              resource_kind: 'run',
+              resource_id: 'run-42',
+              metadata: {},
+              prev_hash: '0'.repeat(64),
+              entry_hash: 'a'.repeat(64),
+              pqc_key_id: null,
+              pqc_algorithm: null,
+              pqc_signature_b64: null,
+              occurred_at: '2026-12-07T09:00:00Z',
+            },
+          ],
+          total: 150,
+          limit,
+          offset,
+          has_more: offset + limit < 150,
+        });
+      }),
+    );
+
+    renderAppAs('morgan.approver', 'security');
+    expect(await screen.findByText('audit.desc.page_0')).toBeInTheDocument();
+
+    // No announcement on initial render.
+    const liveAnnouncer = screen.getByTestId('live-announcer');
+    expect(liveAnnouncer).toHaveTextContent('');
+
+    // Page change announces updated range, total, page, and sort order.
+    const paginationNav = screen.getByRole('navigation', { name: /audit log pagination/i });
+    await user.click(within(paginationNav).getByRole('button', { name: /^older$/i }));
+    expect(await screen.findByText('audit.desc.page_100')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(liveAnnouncer).toHaveTextContent(
+        'Showing 101–101 of 150 audit entries, page 2 of 2, sorted newest first.',
+      );
+    });
+
+    // Sort order change announces updated sort order and page 1 range.
+    await user.selectOptions(screen.getByLabelText(/^sort order$/i), 'asc');
+    expect(await screen.findByText('audit.asc.page_0')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(liveAnnouncer).toHaveTextContent(
+        'Showing 1–1 of 150 audit entries, page 1 of 2, sorted oldest first.',
+      );
+    });
+
+    // Filter change announces matching count.
+    await user.selectOptions(screen.getByLabelText(/^status$/i), 'failed');
+    expect(await screen.findByText('run.commit_rejected')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(liveAnnouncer).toHaveTextContent(
+        'Showing 1 matching audit entry, sorted oldest first.',
+      );
+    });
+
+    // Debounced text filter with zero matches announces zero matching entries once settled.
+    await user.type(screen.getByLabelText(/^action$/i), 'nonexistent.action');
+    expect(
+      await screen.findByText(/no audit entries match the current filters/i),
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      expect(liveAnnouncer).toHaveTextContent('No matching audit entries, sorted oldest first.');
+    });
+
+    // Reset filters announces restored entries and default newest-first sort order.
+    await user.click(screen.getAllByRole('button', { name: /reset filters/i })[0]!);
+    expect(await screen.findByText('audit.desc.page_0')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(liveAnnouncer).toHaveTextContent(
+        'Showing 1–1 of 150 audit entries, page 1 of 2, sorted newest first.',
+      );
+    });
+
+    // Quick filter from detail drawer announces settled matching count.
+    await user.click(screen.getByRole('button', { name: /audit\.desc\.page_0/i }));
+    const drawer = await screen.findByTestId('audit-event-detail-drawer');
+    await user.click(within(drawer).getByRole('button', { name: /filter by actor/i }));
+    expect(await screen.findByText('run.start')).toBeInTheDocument();
+    await waitFor(() => {
+      expect(liveAnnouncer).toHaveTextContent(
+        'Showing 1 matching audit entry, sorted newest first.',
+      );
+    });
+  });
 });
