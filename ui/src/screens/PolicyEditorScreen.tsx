@@ -5165,12 +5165,14 @@ function useBulkColumnEditorState({
   editable,
   selectedColumnClassifications,
   transformPresets,
+  presetsById,
 }: {
   selectedCount: number;
   environment: PolicyEnvironment;
   editable: boolean;
   selectedColumnClassifications: readonly (ClassificationLabel | null | undefined)[];
   transformPresets: readonly TransformPresetRecord[];
+  presetsById: ReadonlyMap<string, TransformPresetRecord>;
 }) {
   const [bulkClassification, setBulkClassification] = useState<BulkClassificationValue>(UNCHANGED);
   const [bulkAction, setBulkAction] = useState<BulkActionValue>(UNCHANGED);
@@ -5223,10 +5225,7 @@ function useBulkColumnEditorState({
     !isBulkActionForbidden &&
     (bulkClassification !== UNCHANGED || bulkAction !== UNCHANGED || bulkPresetId !== UNCHANGED);
 
-  const chosenPreset =
-    bulkPresetId !== UNCHANGED
-      ? (transformPresets.find((p) => p.id === bulkPresetId) ?? null)
-      : null;
+  const chosenPreset = bulkPresetId !== UNCHANGED ? (presetsById.get(bulkPresetId) ?? null) : null;
 
   const mutationConfig: BulkColumnMutationConfig = {
     bulkClassification,
@@ -5776,6 +5775,7 @@ function TableRuleEditor({
     editable: rulesEditable,
     selectedColumnClassifications,
     transformPresets,
+    presetsById,
   });
 
   const applyBulkAttributes = () => {
@@ -7170,6 +7170,7 @@ function AllColumnsRuleEditor({
     editable,
     selectedColumnClassifications,
     transformPresets,
+    presetsById,
   });
 
   const applyBulkAttributes = () => {
