@@ -4363,6 +4363,510 @@ describe('PipelinesRunsScreen', () => {
     expect(within(runArticle).queryByText('Appended page 2 log line')).not.toBeInTheDocument();
   });
 
+  it('cancels pending JobLogPanel pagination requests on filter switches, re-enables Load more logs immediately, and ignores stale responses or errors', async () => {
+    const user = userEvent.setup({ delay: null });
+    const runId = '00000000-0000-4000-800c-000000000904';
+    const sampleRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000104',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: { kind: 'full_table' },
+          status: 'completed',
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          attempts: 2,
+          max_attempts: 3,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+        {
+          id: '00000000-0000-4000-800d-000000000105',
+          run_id: runId,
+          partition_id: 'dbo.Orders#0',
+          table_schema: 'dbo',
+          table_name: 'Orders',
+          spec: { kind: 'full_table' },
+          status: 'failed',
+          lease_owner: 'worker-02',
+          lease_expires_at: null,
+          attempts: 2,
+          max_attempts: 3,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+      ],
+      rows_in: 200,
+      rows_out: 180,
+      bytes_written: 8192,
+      partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
+      destination_targets: [],
+      partitions_total: 2,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-06T02:00:00Z',
+      finished_at: '2026-12-06T02:01:00Z',
+      commit_id: 'commit-904',
+      stage_id: 'stage-904',
+    };
+
+    const paginationSignals: {
+      unfilteredPage2: AbortSignal | null;
+      attempt2Page2: AbortSignal | null;
+    } = {
+      unfilteredPage2: null,
+      attempt2Page2: null,
+    };
+    let resolveUnfilteredPage2: (() => void) | null = null;
+    let resolveOrdersPage2: (() => void) | null = null;
+    let resolveAttempt2Page2: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([sampleRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(sampleRun)),
+      http.get(`${API_BASE}/runs/${runId}/logs`, async ({ request }) => {
+        const url = new URL(request.url);
+        const partitionId = url.searchParams.get('partition_id');
+        const attempt = url.searchParams.get('attempt');
+        const level = url.searchParams.get('level');
+        const cursor = url.searchParams.get('cursor');
+
+        if (level === 'error') {
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 30,
+                timestamp: '2026-12-06T02:03:00Z',
+                level: 'error',
+                partition_id: 'dbo.Orders#0',
+                attempt: 2,
+                message: 'Error level page 1 line',
+              },
+            ],
+            total_retained: 40,
+            total_matching: 2,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: 31,
+            available_partitions: ['dbo.Patients#0', 'dbo.Orders#0'],
+            available_attempts: [1, 2],
+          });
+        }
+
+        if (attempt === '2') {
+          if (cursor === '21') {
+            paginationSignals.attempt2Page2 = request.signal;
+            await new Promise<void>((resolve) => {
+              resolveAttempt2Page2 = resolve;
+            });
+            return HttpResponse.json(
+              { error: { code: 'INTERNAL_ERROR', message: 'Stale attempt 2 pagination error' } },
+              { status: 500 },
+            );
+          }
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 20,
+                timestamp: '2026-12-06T02:02:00Z',
+                level: 'warn',
+                partition_id: 'dbo.Orders#0',
+                attempt: 2,
+                message: 'Attempt 2 page 1 line',
+              },
+            ],
+            total_retained: 40,
+            total_matching: 2,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: 21,
+            available_partitions: ['dbo.Patients#0', 'dbo.Orders#0'],
+            available_attempts: [1, 2],
+          });
+        }
+
+        if (partitionId === 'dbo.Orders#0') {
+          if (cursor === '11') {
+            await new Promise<void>((resolve) => {
+              resolveOrdersPage2 = resolve;
+            });
+            return HttpResponse.json({
+              run_id: runId,
+              entries: [
+                {
+                  seq: 11,
+                  timestamp: '2026-12-06T02:01:30Z',
+                  level: 'info',
+                  partition_id: 'dbo.Orders#0',
+                  attempt: 1,
+                  message: 'Orders page 2 line',
+                },
+              ],
+              total_retained: 40,
+              total_matching: 2,
+              dropped_count: 0,
+              truncated: false,
+              next_cursor: null,
+              available_partitions: ['dbo.Patients#0', 'dbo.Orders#0'],
+              available_attempts: [1, 2],
+            });
+          }
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 10,
+                timestamp: '2026-12-06T02:01:00Z',
+                level: 'info',
+                partition_id: 'dbo.Orders#0',
+                attempt: 1,
+                message: 'Orders page 1 line',
+              },
+            ],
+            total_retained: 40,
+            total_matching: 2,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: 11,
+            available_partitions: ['dbo.Patients#0', 'dbo.Orders#0'],
+            available_attempts: [1, 2],
+          });
+        }
+
+        if (cursor === '2') {
+          paginationSignals.unfilteredPage2 = request.signal;
+          await new Promise<void>((resolve) => {
+            resolveUnfilteredPage2 = resolve;
+          });
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 2,
+                timestamp: '2026-12-06T02:00:30Z',
+                level: 'info',
+                partition_id: 'dbo.Patients#0',
+                attempt: 1,
+                message: 'Stale unfiltered page 2 line',
+              },
+            ],
+            total_retained: 40,
+            total_matching: 2,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: null,
+            available_partitions: ['dbo.Patients#0', 'dbo.Orders#0'],
+            available_attempts: [1, 2],
+          });
+        }
+
+        return HttpResponse.json({
+          run_id: runId,
+          entries: [
+            {
+              seq: 1,
+              timestamp: '2026-12-06T02:00:00Z',
+              level: 'info',
+              partition_id: 'dbo.Patients#0',
+              attempt: 1,
+              message: 'Unfiltered page 1 line',
+            },
+          ],
+          total_retained: 40,
+          total_matching: 2,
+          dropped_count: 0,
+          truncated: false,
+          next_cursor: 2,
+          available_partitions: ['dbo.Patients#0', 'dbo.Orders#0'],
+          available_attempts: [1, 2],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    const runArticle = await screen.findByRole('article', { name: `Run ${runId}` });
+    await user.click(within(runArticle).getByRole('tab', { name: /^job log$/i }));
+
+    expect(await within(runArticle).findByText('Unfiltered page 1 line')).toBeInTheDocument();
+
+    // Start Load more logs on unfiltered view and verify it enters pending state.
+    await user.click(within(runArticle).getByRole('button', { name: /load more logs/i }));
+    await waitFor(() => {
+      expect(resolveUnfilteredPage2).not.toBeNull();
+    });
+    const unfilteredLoadingButton = within(runArticle).getByRole('button', {
+      name: /loading more/i,
+    });
+    expect(unfilteredLoadingButton).toHaveAttribute('aria-disabled', 'true');
+    expect(unfilteredLoadingButton).toHaveAttribute('aria-busy', 'true');
+
+    // Switch partition filter while unfiltered pagination is pending.
+    await user.selectOptions(
+      within(runArticle).getByLabelText(/filter logs by partition/i),
+      'dbo.Orders#0',
+    );
+    expect(paginationSignals.unfilteredPage2?.aborted).toBe(true);
+    expect(await within(runArticle).findByText('Orders page 1 line')).toBeInTheDocument();
+
+    // Button immediately re-enables for the new partition filter with no false abort error.
+    const ordersLoadMoreButton = within(runArticle).getByRole('button', {
+      name: /load more logs/i,
+    });
+    expect(ordersLoadMoreButton).not.toHaveAttribute('aria-disabled', 'true');
+    expect(ordersLoadMoreButton).not.toHaveAttribute('aria-busy', 'true');
+    expect(within(runArticle).queryByRole('alert')).not.toBeInTheDocument();
+
+    // Start a new pagination request on dbo.Orders#0, then let the stale unfiltered request settle.
+    await user.click(ordersLoadMoreButton);
+    await waitFor(() => {
+      expect(resolveOrdersPage2).not.toBeNull();
+    });
+    resolveUnfilteredPage2!();
+
+    // The stale request must neither overwrite entries nor clear the active Orders loading state.
+    await waitFor(() => {
+      expect(within(runArticle).getByRole('button', { name: /loading more/i })).toHaveAttribute(
+        'aria-disabled',
+        'true',
+      );
+    });
+    expect(within(runArticle).queryByText('Stale unfiltered page 2 line')).not.toBeInTheDocument();
+
+    // Resolve the active Orders pagination request.
+    resolveOrdersPage2!();
+    expect(await within(runArticle).findByText('Orders page 2 line')).toBeInTheDocument();
+
+    // Switch attempt filter, start a failing pagination request, then switch level filter before it settles.
+    await user.selectOptions(within(runArticle).getByLabelText(/filter logs by attempt/i), '2');
+    expect(await within(runArticle).findByText('Attempt 2 page 1 line')).toBeInTheDocument();
+    await user.click(within(runArticle).getByRole('button', { name: /load more logs/i }));
+    await waitFor(() => {
+      expect(resolveAttempt2Page2).not.toBeNull();
+    });
+
+    await user.selectOptions(within(runArticle).getByLabelText(/filter logs by level/i), 'error');
+    expect(paginationSignals.attempt2Page2?.aborted).toBe(true);
+    expect(await within(runArticle).findByText('Error level page 1 line')).toBeInTheDocument();
+    const errorLevelLoadMoreButton = within(runArticle).getByRole('button', {
+      name: /load more logs/i,
+    });
+    expect(errorLevelLoadMoreButton).not.toHaveAttribute('aria-disabled', 'true');
+    expect(errorLevelLoadMoreButton).not.toHaveAttribute('aria-busy', 'true');
+
+    // Even after the canceled request settles with a 500 error, no error alert is shown.
+    resolveAttempt2Page2!();
+    await waitFor(() => {
+      expect(within(runArticle).queryByRole('alert')).not.toBeInTheDocument();
+    });
+    expect(
+      within(runArticle).queryByText(/stale attempt 2 pagination error/i),
+    ).not.toBeInTheDocument();
+  });
+
+  it('clears stale appended JobLogPanel pages and aborts pending pagination immediately on search keystrokes before debounce completes', async () => {
+    const user = userEvent.setup({ delay: null });
+    const runId = '00000000-0000-4000-800c-000000000905';
+    const sampleRun: Run = {
+      id: runId,
+      pipeline_id: PIPELINE_CLINICAL,
+      policy_version_id: '00000000-0000-4000-8009-000000000002',
+      snapshot_id: null,
+      status: 'failed',
+      read_mode: 'selective',
+      partitions: [
+        {
+          id: '00000000-0000-4000-800d-000000000106',
+          run_id: runId,
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: { kind: 'full_table' },
+          status: 'completed',
+          lease_owner: 'worker-02',
+          lease_expires_at: null,
+          attempts: 1,
+          max_attempts: 3,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+        },
+      ],
+      rows_in: 100,
+      rows_out: 100,
+      bytes_written: 4096,
+      partitions_completed: 1,
+      data_committed: false,
+      post_job_results: [],
+      destination_targets: [],
+      partitions_total: 1,
+      key_versions: {},
+      triggered_by: '00000000-0000-4000-8001-000000000005',
+      started_at: '2026-12-06T02:00:00Z',
+      finished_at: '2026-12-06T02:01:00Z',
+      commit_id: 'commit-905',
+      stage_id: 'stage-905',
+    };
+
+    const paginationSignals: { page3: AbortSignal | null } = { page3: null };
+    let resolvePage3: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () => HttpResponse.json(runListPage([sampleRun]))),
+      http.get(`${API_BASE}/runs/${runId}`, () => HttpResponse.json(sampleRun)),
+      http.get(`${API_BASE}/runs/${runId}/logs`, async ({ request }) => {
+        const url = new URL(request.url);
+        const q = url.searchParams.get('q');
+        const cursor = url.searchParams.get('cursor');
+
+        if (q === 'timeout') {
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 50,
+                timestamp: '2026-12-06T02:05:00Z',
+                level: 'error',
+                partition_id: 'dbo.Patients#0',
+                attempt: 1,
+                message: 'Matched timeout entry',
+              },
+            ],
+            total_retained: 10,
+            total_matching: 1,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: null,
+            available_partitions: ['dbo.Patients#0'],
+            available_attempts: [1],
+          });
+        }
+
+        if (cursor === '3') {
+          paginationSignals.page3 = request.signal;
+          await new Promise<void>((resolve) => {
+            resolvePage3 = resolve;
+          });
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 3,
+                timestamp: '2026-12-06T02:02:00Z',
+                level: 'info',
+                partition_id: 'dbo.Patients#0',
+                attempt: 1,
+                message: 'Stale page 3 log line',
+              },
+            ],
+            total_retained: 10,
+            total_matching: 3,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: null,
+            available_partitions: ['dbo.Patients#0'],
+            available_attempts: [1],
+          });
+        }
+
+        if (cursor === '2') {
+          return HttpResponse.json({
+            run_id: runId,
+            entries: [
+              {
+                seq: 2,
+                timestamp: '2026-12-06T02:01:00Z',
+                level: 'info',
+                partition_id: 'dbo.Patients#0',
+                attempt: 1,
+                message: 'Appended page 2 log line',
+              },
+            ],
+            total_retained: 10,
+            total_matching: 3,
+            dropped_count: 0,
+            truncated: false,
+            next_cursor: 3,
+            available_partitions: ['dbo.Patients#0'],
+            available_attempts: [1],
+          });
+        }
+
+        return HttpResponse.json({
+          run_id: runId,
+          entries: [
+            {
+              seq: 1,
+              timestamp: '2026-12-06T02:00:00Z',
+              level: 'info',
+              partition_id: 'dbo.Patients#0',
+              attempt: 1,
+              message: 'Initial page 1 log line',
+            },
+          ],
+          total_retained: 10,
+          total_matching: 3,
+          dropped_count: 0,
+          truncated: false,
+          next_cursor: 2,
+          available_partitions: ['dbo.Patients#0'],
+          available_attempts: [1],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    const runArticle = await screen.findByRole('article', { name: `Run ${runId}` });
+    await user.click(within(runArticle).getByRole('tab', { name: /^job log$/i }));
+
+    expect(await within(runArticle).findByText('Initial page 1 log line')).toBeInTheDocument();
+
+    // Append page 2, then start pending page 3 request.
+    await user.click(within(runArticle).getByRole('button', { name: /load more logs/i }));
+    expect(await within(runArticle).findByText('Appended page 2 log line')).toBeInTheDocument();
+
+    await user.click(within(runArticle).getByRole('button', { name: /load more logs/i }));
+    await waitFor(() => {
+      expect(resolvePage3).not.toBeNull();
+    });
+    const page3LoadingButton = within(runArticle).getByRole('button', { name: /loading more/i });
+    expect(page3LoadingButton).toHaveAttribute('aria-disabled', 'true');
+    expect(page3LoadingButton).toHaveAttribute('aria-busy', 'true');
+
+    // Typing immediately aborts pending page 3, clears appended page 2, and re-enables the button before debounce finishes.
+    const logSearchInput = within(runArticle).getByLabelText(/search job logs/i);
+    await user.type(logSearchInput, 'timeout');
+
+    expect(paginationSignals.page3?.aborted).toBe(true);
+    expect(within(runArticle).queryByText('Appended page 2 log line')).not.toBeInTheDocument();
+    const searchLoadMoreButton = within(runArticle).getByRole('button', {
+      name: /load more logs/i,
+    });
+    expect(searchLoadMoreButton).not.toHaveAttribute('aria-disabled', 'true');
+    expect(searchLoadMoreButton).not.toHaveAttribute('aria-busy', 'true');
+    expect(within(runArticle).queryByRole('alert')).not.toBeInTheDocument();
+
+    // Settling the canceled page 3 request does not re-introduce stale entries.
+    resolvePage3!();
+    expect(await within(runArticle).findByText('Matched timeout entry')).toBeInTheDocument();
+    expect(within(runArticle).queryByText('Stale page 3 log line')).not.toBeInTheDocument();
+    expect(within(runArticle).queryByRole('alert')).not.toBeInTheDocument();
+  });
+
   it('derives tail cursor on active runs after next_cursor is null, preserves rows on empty tail checks, and loads newly emitted logs', async () => {
     const user = userEvent.setup({ delay: null });
     const runId = '00000000-0000-4000-800c-000000000903';
@@ -7615,11 +8119,18 @@ describe('PipelinesRunsScreen', () => {
       expect(panelRenders).toBe(0);
       expect(listRenders).toBe(0);
 
-      // Search keystroke isolation: typing into searchInput before debounce settles produces 0 JobLogList renders.
+      // Search keystroke isolation: the first keystroke clears stale appended pages once, and
+      // subsequent keystrokes before debounce settles produce 0 additional JobLogList renders.
       const searchInput = within(runArticle).getByLabelText(/search job logs/i);
       panelRenders = 0;
       listRenders = 0;
-      await user.type(searchInput, 'timeout');
+      await user.type(searchInput, 't');
+      expect(panelRenders).toBeGreaterThan(0);
+      expect(listRenders).toBe(1);
+
+      panelRenders = 0;
+      listRenders = 0;
+      await user.type(searchInput, 'imeout');
       expect(panelRenders).toBeGreaterThan(0);
       expect(listRenders).toBe(0);
     } finally {
