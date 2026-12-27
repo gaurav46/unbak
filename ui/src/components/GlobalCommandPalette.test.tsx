@@ -342,7 +342,7 @@ describe('GlobalCommandPalette', () => {
     expect(onClose).toHaveBeenCalledTimes(1);
   });
 
-  it('renders role="alert" error rows with per-category Retry buttons, disables while refetching, refetches only the retried category, and returns focus to the search input on recovery', async () => {
+  it('renders role="alert" error rows outside role="listbox" with per-category soft-disabled Retry buttons, preserves focus while refetching, refetches only the retried category, and returns focus to the search input on recovery', async () => {
     const user = userEvent.setup();
     const requestCounts = {
       pipelines: 0,
@@ -395,6 +395,11 @@ describe('GlobalCommandPalette', () => {
       name: /retry sources/i,
     });
 
+    // Alerts render outside role="listbox" so listbox only contains valid option groups.
+    const listbox = within(dialog).getByRole('listbox', { name: /command palette results/i });
+    expect(within(listbox).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(listbox).queryByRole('button', { name: /retry/i })).not.toBeInTheDocument();
+
     // Retry buttons are reachable by Tab (after the scrollable results region) while ArrowDown keeps option selection on valid commands.
     expect(combobox).toHaveFocus();
     await user.tab();
@@ -403,17 +408,27 @@ describe('GlobalCommandPalette', () => {
     await user.tab();
     expect(retrySourcesButton).toHaveFocus();
 
+    // Tab from the last tabbable control wraps back to the combobox instead of escaping the dialog.
+    await user.tab();
+    expect(combobox).toHaveFocus();
+
+    // Shift+Tab from the combobox wraps back to the last tabbable control, never onto a tabindex="-1" option.
+    await user.tab({ shift: true });
+    expect(retrySourcesButton).toHaveFocus();
+
     // Activate Retry on Pipelines via keyboard.
     await user.tab({ shift: true });
     expect(retryPipelinesButton).toHaveFocus();
     await user.keyboard('{Enter}');
 
-    // Button shows disabled Retrying state while refetch is in flight.
+    // Button uses soft-disabled semantics (aria-disabled + aria-busy) and preserves keyboard focus while refetch is in flight.
     await waitFor(() => {
-      expect(retryPipelinesButton).toBeDisabled();
+      expect(retryPipelinesButton).toHaveAttribute('aria-disabled', 'true');
     });
+    expect(retryPipelinesButton).not.toBeDisabled();
     expect(retryPipelinesButton).toHaveTextContent(/retrying…/i);
     expect(retryPipelinesButton).toHaveAttribute('aria-busy', 'true');
+    expect(retryPipelinesButton).toHaveFocus();
 
     // Only pipelines was refetched; healthy categories and other failed categories were not.
     expect(requestCounts).toEqual({
@@ -467,5 +482,68 @@ describe('GlobalCommandPalette', () => {
     );
     // Same persistent DOM node remains mounted across query updates.
     expect(within(dialog).getByRole('status')).toBe(statusRegion);
+  });
+
+  it('unmounts role="listbox", clears aria-controls, and renders empty-search message outside listbox when no options match', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(TEST_PIPELINES)),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json(TEST_POLICIES)),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json(TEST_CONNECTIONS)),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(TEST_SINKS)),
+    );
+
+    renderPalette();
+
+    const dialog = screen.getByRole('dialog', { name: /command palette/i });
+    const combobox = within(dialog).getByRole('combobox');
+
+    await within(dialog).findByRole('option', { name: /prod-pg-nightly-mask/i });
+    expect(combobox).toHaveAttribute('aria-expanded', 'true');
+    expect(combobox).toHaveAttribute('aria-controls', 'global-command-palette-listbox');
+    expect(within(dialog).getByRole('listbox')).toBeInTheDocument();
+
+    await user.paste('nonexistent-resource-xyz');
+
+    expect(within(dialog).queryByRole('listbox')).not.toBeInTheDocument();
+    expect(combobox).toHaveAttribute('aria-expanded', 'false');
+    expect(combobox).not.toHaveAttribute('aria-controls');
+    expect(combobox).not.toHaveAttribute('aria-activedescendant');
+    const emptyMatches = within(dialog).getAllByText(
+      'No matching commands or resources for "nonexistent-resource-xyz".',
+    );
+    const visibleEmpty = emptyMatches.find((el) => !el.classList.contains('sr-only'));
+    expect(visibleEmpty).toBeDefined();
+    expect(visibleEmpty).toBeVisible();
+  });
+
+  it('renders category loading notes outside role="listbox" while resource queries are pending', async () => {
+    let resolvePipelines: (() => void) | undefined;
+    const pipelinesGate = new Promise<void>((resolve) => {
+      resolvePipelines = resolve;
+    });
+    server.use(
+      http.get(`${API_BASE}/pipelines`, async () => {
+        await pipelinesGate;
+        return HttpResponse.json(TEST_PIPELINES);
+      }),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json(TEST_POLICIES)),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json(TEST_CONNECTIONS)),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(TEST_SINKS)),
+    );
+
+    renderPalette();
+
+    const dialog = screen.getByRole('dialog', { name: /command palette/i });
+    const loadingNote = await within(dialog).findByText('Loading pipelines…');
+    expect(loadingNote).toBeVisible();
+
+    const listbox = within(dialog).getByRole('listbox', { name: /command palette results/i });
+    expect(within(listbox).queryByText('Loading pipelines…')).not.toBeInTheDocument();
+
+    resolvePipelines?.();
+    expect(
+      await within(dialog).findByRole('option', { name: /prod-pg-nightly-mask/i }),
+    ).toBeVisible();
   });
 });

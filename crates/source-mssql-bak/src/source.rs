@@ -1798,7 +1798,7 @@ trait PageWindowSource {
     /// Returns `true` while additional pages or chunk windows remain to decode.
     fn has_more(&self) -> bool;
 
-    /// Acquire working permits for the next window, build a stack-scoped [`LobPageStore`], and
+    /// Acquire working permits for the next window, build a stack-scoped `LobPageStore`, and
     /// feed raw 8 KiB page slices to [`DecodeContext::process_page`].
     ///
     /// When returning [`WindowOutcome::NeedBlockingSend`], all window-scoped buffers and permits
@@ -2991,7 +2991,7 @@ impl SelectivePlanScratch {
         if self.range_scratch.is_empty() {
             return 0;
         }
-        if !self.range_scratch.windows(2).all(|w| w[0] <= w[1]) {
+        if !self.range_scratch.is_sorted() {
             self.range_scratch.sort_unstable();
         }
         let mut write = 0usize;
