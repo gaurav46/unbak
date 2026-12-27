@@ -5888,6 +5888,9 @@ impl StoreInner {
         {
             return Ok(None);
         }
+        let sink = self.sinks.get(&pipeline_snapshot.sink_id);
+        let destination_targets =
+            resolve_run_destination_targets(sink, pipeline_snapshot, pv, None)?;
         let run_id = Uuid::new_v4();
         let stage_id = format!("stage_{}", run_id.simple());
         let planned = self.index_precomputed_run_partitions(
@@ -5898,9 +5901,6 @@ impl StoreInner {
 
         let partitions_total = u32::try_from(planned.partitions.len()).unwrap_or(u32::MAX);
         let policy_tables_total = u32::try_from(pv.definition.tables.len()).unwrap_or(u32::MAX);
-        let sink = self.sinks.get(&pipeline_snapshot.sink_id);
-        let destination_targets =
-            resolve_run_destination_targets(sink, pipeline_snapshot, pv, None)?;
         let mut run = Run {
             id: run_id,
             pipeline_id: Some(pipeline_id),
@@ -9867,7 +9867,7 @@ struct RunPlanCacheKey {
     definition_hash: String,
     is_prod_analytics: bool,
     effective_snapshot_id: Option<Uuid>,
-    catalog_tables_ptr: *const Vec<CatalogTableDto>,
+    catalog_tables_ptr: usize,
 }
 
 fn compute_scheduled_run_plans_off_lock(
@@ -9883,7 +9883,7 @@ fn compute_scheduled_run_plans_off_lock(
             definition_hash: input.policy_version.definition_hash.clone(),
             is_prod_analytics: matches!(input.environment, PolicyEnvironment::ProdAnalytics),
             effective_snapshot_id: input.effective_snapshot_id,
-            catalog_tables_ptr: Arc::as_ptr(&input.catalog_tables),
+            catalog_tables_ptr: Arc::as_ptr(&input.catalog_tables).addr(),
         };
         let plan_res = if let Some(cached) = cache.get(&cache_key) {
             Ok(cached.clone())
