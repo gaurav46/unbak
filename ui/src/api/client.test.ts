@@ -10,7 +10,7 @@ import {
   apiCall,
   apiDownload,
   errorMessage,
-  hasBearerToken,
+  getBearerToken,
   setBearerToken,
   setUnauthorizedListener,
 } from './client';
@@ -39,7 +39,7 @@ describe('API client', () => {
     );
 
     setBearerToken('token-123');
-    expect(hasBearerToken()).toBe(true);
+    expect(getBearerToken() !== null).toBe(true);
     await expect(apiCall('get', '/connections')).resolves.toEqual([]);
     expect(seen).toEqual({
       accept: 'application/json',

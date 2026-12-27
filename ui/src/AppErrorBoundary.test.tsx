@@ -4,7 +4,7 @@ import { act, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { App } from './App';
-import { getBearerToken, hasBearerToken } from './api/client';
+import { getBearerToken } from './api/client';
 import {
   MAX_LAZY_RETRIES,
   resetAllLazyLoaders,
@@ -60,7 +60,7 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     expect(await screen.findByText('Pipelines screen loaded')).toBeInTheDocument();
     expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-    expect(hasBearerToken()).toBe(true);
+    expect(getBearerToken() !== null).toBe(true);
   });
 
   it('recovers from a rejected React.lazy import on Try again while preserving bearerToken', async () => {
@@ -107,7 +107,7 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     expect(await screen.findByText('Pipelines screen loaded')).toBeInTheDocument();
     expect(attempts).toBe(MAX_LAZY_RETRIES + 2);
     expect(getBearerToken()).toBe(initialToken);
-    expect(hasBearerToken()).toBe(true);
+    expect(getBearerToken() !== null).toBe(true);
   });
 
   it('resets a failed screen loader when navigating away and recovers cleanly on return', async () => {
@@ -144,7 +144,7 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     shouldFailChunk = false;
     await user.click(screen.getByRole('link', { name: /Pipelines/i }));
     expect(await screen.findByText('Pipelines screen loaded')).toBeInTheDocument();
-    expect(hasBearerToken()).toBe(true);
+    expect(getBearerToken() !== null).toBe(true);
   });
 
   it('recovers when the workspace chunk fails to load and the operator clicks Try again', async () => {
@@ -356,7 +356,7 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     ).toBeInTheDocument();
     expect(screen.getByText(/exclude when facility_code = 'DRAFT01'/i)).toBeInTheDocument();
     expect(getBearerToken()).toBe(initialToken);
-    expect(hasBearerToken()).toBe(true);
+    expect(getBearerToken() !== null).toBe(true);
   });
 
   it('isolates ChangePasswordDialog chunk failures in a recovery modal, restores menu focus on dismiss, and retries cleanly', async () => {
@@ -436,7 +436,7 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     expect(await screen.findByRole('dialog', { name: /change password/i })).toBeInTheDocument();
     expect(screen.getByText('Source Connections')).toBeInTheDocument();
     expect(getBearerToken()).toBe(initialToken);
-    expect(hasBearerToken()).toBe(true);
+    expect(getBearerToken() !== null).toBe(true);
   });
 
   it('automatically retries transient rejected LoginScreen lazy imports before surfacing an error', async () => {
@@ -531,7 +531,7 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     ).toBeInTheDocument();
     expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
-    expect(hasBearerToken()).toBe(true);
+    expect(getBearerToken() !== null).toBe(true);
   });
 
   it('isolates ActiveSessionConflictDialog chunk failures in a recovery modal, supports Stay signed in and Escape dismissal with URL restoration, and recovers on Try again', async () => {
@@ -571,7 +571,7 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     expect(
       screen.queryByRole('button', { name: /reload & sign in again/i }),
     ).not.toBeInTheDocument();
-    expect(hasBearerToken()).toBe(true);
+    expect(getBearerToken() !== null).toBe(true);
 
     // Stay signed in closes the recovery modal, restores the workspace URL, and resets the failed loader.
     const staySignedInButton = within(recoveryDialog).getByRole('button', {
@@ -584,7 +584,7 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     ).not.toBeInTheDocument();
     expect(window.location.pathname).toBe('/connections');
     expect(getBearerToken()).toBe(initialToken);
-    expect(hasBearerToken()).toBe(true);
+    expect(getBearerToken() !== null).toBe(true);
 
     // Re-entering a public auth route retries from a fresh loader; Escape also dismisses and restores the URL.
     act(() => {
@@ -605,7 +605,7 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
     ).not.toBeInTheDocument();
     expect(window.location.pathname).toBe('/connections');
     expect(getBearerToken()).toBe(initialToken);
-    expect(hasBearerToken()).toBe(true);
+    expect(getBearerToken() !== null).toBe(true);
 
     // Re-entering a public auth route again can recover via Try again once connectivity returns.
     act(() => {
@@ -623,7 +623,7 @@ describe('App screen-level ErrorBoundary and retryable lazy loaders', () => {
       await screen.findByRole('dialog', { name: /you are already signed in/i }),
     ).toBeInTheDocument();
     expect(getBearerToken()).toBe(initialToken);
-    expect(hasBearerToken()).toBe(true);
+    expect(getBearerToken() !== null).toBe(true);
   });
 
   it('keeps LoginScreen, DialogErrorBoundary, ActiveSessionConflictDialog, FormControls, and pqcChallenge out of static entry imports', () => {

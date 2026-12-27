@@ -100,7 +100,9 @@ const DagEdgeItem = memo(function DagEdgeItem({
   onMouseEnter,
   onMouseLeave,
 }: DagEdgeItemProps) {
-  subsetGraphRenderObserver?.('edge', edge.id);
+  if (import.meta.env.MODE === 'test') {
+    subsetGraphRenderObserver?.('edge', edge.id);
+  }
   const isVirtual = edge.edge.origin === 'virtual';
   const strokeColor = isVirtual ? 'var(--md-accent)' : 'var(--md-primary)';
   const markerId = isVirtual ? `${markerPrefix}-arrow-virtual` : `${markerPrefix}-arrow-physical`;
@@ -169,7 +171,9 @@ const DagNodeCard = memo(function DagNodeCard({
   roleLabel,
   formatTableRowFlow,
 }: DagNodeCardProps) {
-  subsetGraphRenderObserver?.('node', node.id);
+  if (import.meta.env.MODE === 'test') {
+    subsetGraphRenderObserver?.('node', node.id);
+  }
   const setButtonRef = useCallback(
     (el: HTMLButtonElement | null) => {
       registerButtonRef(node.id, el);

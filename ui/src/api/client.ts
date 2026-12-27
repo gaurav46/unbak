@@ -83,11 +83,6 @@ export function getBearerToken(): string | null {
   return bearerToken;
 }
 
-/** @testOnly */
-export function hasBearerToken(): boolean {
-  return bearerToken !== null;
-}
-
 /** Called when the server answers 401 to an authenticated request (expired or revoked token). */
 export function setUnauthorizedListener(listener: (() => void) | null): void {
   unauthorizedListener = listener;
