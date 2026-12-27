@@ -866,4 +866,117 @@ describe('IncrementalTableModeConfig loading skeletons, retry alerts, and scoped
       within(patientsStripAfterSwitch).getByTestId('watermark-reset-status'),
     ).toBeEmptyDOMElement();
   });
+
+  it('does not flash stale error banners during subsequent background refetches after retry recovery', async () => {
+    const user = userEvent.setup();
+    let pipelinesAttempts = 0;
+    let watermarksAttempts = 0;
+    const pipelinesBgRefetchDeferred = createDeferred<Response>();
+    const watermarksBgRefetchDeferred = createDeferred<Response>();
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => {
+        pipelinesAttempts += 1;
+        if (pipelinesAttempts === 1) {
+          return HttpResponse.json(
+            { error: { code: 'unavailable', message: 'Pipelines temporarily unavailable' } },
+            { status: 503 },
+          );
+        }
+        if (pipelinesAttempts === 2) {
+          return HttpResponse.json([
+            makeMockPipeline('pipe-1', 'nightly-incremental', 'policy-inc-1'),
+          ]);
+        }
+        return pipelinesBgRefetchDeferred.promise;
+      }),
+      http.get(`${API_BASE}/pipelines/pipe-1/watermarks`, () => {
+        watermarksAttempts += 1;
+        if (watermarksAttempts === 1) {
+          return HttpResponse.json(
+            { error: { code: 'internal', message: 'Watermark store timed out' } },
+            { status: 500 },
+          );
+        }
+        if (watermarksAttempts === 2) {
+          return HttpResponse.json({
+            pipeline_id: 'pipe-1',
+            items: [
+              {
+                schema_name: 'dbo',
+                table_name: 'Encounters',
+                watermark_column: 'admit_date',
+                watermark_value: '2026-12-26T18:40:00Z',
+                last_delta_rows: 500,
+                updated_at: '2026-12-26T18:40:00Z',
+              },
+            ],
+          });
+        }
+        return watermarksBgRefetchDeferred.promise;
+      }),
+    );
+
+    const { queryClient } = renderBoundIncrementalConfig('policy-inc-1');
+    const statusStrip = screen.getByTestId('watermark-status-strip');
+
+    // 1. Recover from pipelinesQuery error via Retry.
+    const pipelinesAlert = await within(statusStrip).findByRole('alert');
+    expect(pipelinesAlert).toHaveTextContent('Unable to load bound pipelines.');
+    await user.click(within(pipelinesAlert).getByRole('button', { name: 'Retry' }));
+
+    // 2. Recover from watermarksQuery error via Retry.
+    const watermarksAlert = await within(statusStrip).findByRole('alert');
+    expect(watermarksAlert).toHaveTextContent('Unable to load committed watermark.');
+    await user.click(within(watermarksAlert).getByRole('button', { name: 'Retry' }));
+
+    await waitFor(() => {
+      expect(within(statusStrip).queryByRole('alert')).not.toBeInTheDocument();
+      expect(statusStrip).toHaveTextContent(
+        'Last committed watermark: 2026-12-26 18:40:00 UTC · 500 delta rows on last run',
+      );
+    });
+
+    // 3. Trigger a background refetch for pipelinesQuery and verify no stale alert flashes while fetching.
+    const pipelinesRefetchPromise = queryClient.refetchQueries({ queryKey: ['pipelines'] });
+    await waitFor(() => {
+      expect(pipelinesAttempts).toBe(3);
+    });
+    expect(within(statusStrip).queryByRole('alert')).not.toBeInTheDocument();
+    expect(statusStrip).toHaveTextContent(
+      'Last committed watermark: 2026-12-26 18:40:00 UTC · 500 delta rows on last run',
+    );
+    pipelinesBgRefetchDeferred.resolve(
+      HttpResponse.json([makeMockPipeline('pipe-1', 'nightly-incremental', 'policy-inc-1')]),
+    );
+    await pipelinesRefetchPromise;
+
+    // 4. Trigger a background refetch for watermarksQuery and verify no stale alert flashes while fetching.
+    const watermarksRefetchPromise = queryClient.refetchQueries({
+      queryKey: ['pipeline-watermarks', 'pipe-1'],
+    });
+    await waitFor(() => {
+      expect(watermarksAttempts).toBe(3);
+    });
+    expect(within(statusStrip).queryByRole('alert')).not.toBeInTheDocument();
+    expect(statusStrip).toHaveTextContent(
+      'Last committed watermark: 2026-12-26 18:40:00 UTC · 500 delta rows on last run',
+    );
+    watermarksBgRefetchDeferred.resolve(
+      HttpResponse.json({
+        pipeline_id: 'pipe-1',
+        items: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Encounters',
+            watermark_column: 'admit_date',
+            watermark_value: '2026-12-26T18:40:00Z',
+            last_delta_rows: 500,
+            updated_at: '2026-12-26T18:40:00Z',
+          },
+        ],
+      }),
+    );
+    await watermarksRefetchPromise;
+  });
 });
