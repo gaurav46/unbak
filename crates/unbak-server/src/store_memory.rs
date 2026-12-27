@@ -9560,90 +9560,68 @@ fn rewrite_definition_for_preset_propagation(
                 })
         };
 
+    let normalized_preset_key = preset
+        .key_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let mut updated_columns = 0usize;
-    for table in &mut definition.tables {
-        for col in &mut table.columns {
-            if col.preset_id != Some(preset.id) {
-                continue;
+    let mut maybe_rewrite_rule =
+        |preset_id: Option<Uuid>,
+         action: &mut ColumnAction,
+         key_name: &mut Option<String>,
+         transform_params: &mut Option<TransformParams>| {
+            if preset_id != Some(preset.id) {
+                return;
             }
             let next_params = apply_preset_params_preserving_consistent_with(
                 preset.action,
                 preset.transform_params.as_ref(),
-                col.transform_params.as_ref(),
+                transform_params.as_ref(),
             );
-            let normalized_col_key = col
-                .key_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let normalized_preset_key = preset
-                .key_name
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty());
-            let normalized_col_params = col.transform_params.as_ref().filter(|p| !p.is_empty());
-            let already_matches = col.action == preset.action
-                && normalized_col_key == normalized_preset_key
-                && normalized_col_params == next_params.as_ref();
+            let normalized_rule_key = key_name.as_deref().map(str::trim).filter(|s| !s.is_empty());
+            let normalized_rule_params = transform_params.as_ref().filter(|p| !p.is_empty());
+            let already_matches = *action == preset.action
+                && normalized_rule_key == normalized_preset_key
+                && normalized_rule_params == next_params.as_ref();
             if already_matches {
-                continue;
+                return;
             }
             if include_overrides
                 || is_baseline_for_propagation(
-                    col.action,
-                    col.key_name.as_deref(),
-                    col.transform_params.as_ref(),
+                    *action,
+                    key_name.as_deref(),
+                    transform_params.as_ref(),
                 )
             {
-                col.action = preset.action;
-                col.key_name.clone_from(&preset.key_name);
-                col.transform_params = next_params;
+                *action = preset.action;
+                key_name.clone_from(&preset.key_name);
+                *transform_params = next_params;
                 updated_columns += 1;
             }
+        };
+
+    for table in &mut definition.tables {
+        for col in &mut table.columns {
+            maybe_rewrite_rule(
+                col.preset_id,
+                &mut col.action,
+                &mut col.key_name,
+                &mut col.transform_params,
+            );
         }
         for row_rule in &mut table.rows {
             for override_val in row_rule.column_overrides.values_mut() {
                 let RowColumnOverride::Detailed(spec) = override_val else {
                     continue;
                 };
-                if spec.preset_id != Some(preset.id) {
-                    continue;
-                }
-                let next_params = apply_preset_params_preserving_consistent_with(
-                    preset.action,
-                    preset.transform_params.as_ref(),
-                    spec.transform_params.as_ref(),
+                maybe_rewrite_rule(
+                    spec.preset_id,
+                    &mut spec.action,
+                    &mut spec.key_name,
+                    &mut spec.transform_params,
                 );
-                let normalized_spec_key = spec
-                    .key_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let normalized_preset_key = preset
-                    .key_name
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty());
-                let normalized_spec_params =
-                    spec.transform_params.as_ref().filter(|p| !p.is_empty());
-                let already_matches = spec.action == preset.action
-                    && normalized_spec_key == normalized_preset_key
-                    && normalized_spec_params == next_params.as_ref();
-                if already_matches {
-                    continue;
-                }
-                if include_overrides
-                    || is_baseline_for_propagation(
-                        spec.action,
-                        spec.key_name.as_deref(),
-                        spec.transform_params.as_ref(),
-                    )
-                {
-                    spec.action = preset.action;
-                    spec.key_name.clone_from(&preset.key_name);
-                    spec.transform_params = next_params;
-                    updated_columns += 1;
-                }
             }
         }
     }
@@ -14911,55 +14889,22 @@ impl MetadataStore for InMemoryStore {
 
                         let mut policy_matched = false;
                         for table in &pv.definition.tables {
-                            for col in &table.columns {
-                                if col.preset_id != Some(preset.id) {
-                                    continue;
-                                }
-                                policy_matched = true;
-                                let is_baseline = transform_preset_config_matches(
-                                    col.action,
-                                    col.key_name.as_deref(),
-                                    col.transform_params.as_ref(),
-                                    preset.action,
-                                    preset.key_name.as_deref(),
-                                    preset.transform_params.as_ref(),
-                                );
-                                if is_baseline {
-                                    baseline_count += 1;
-                                } else {
-                                    override_count += 1;
-                                }
-                                if include_occurrences {
-                                    occurrences.push(TransformPresetOccurrence {
-                                        policy_id: policy.id,
-                                        policy_name: policy.name.clone(),
-                                        policy_version: pv.version,
-                                        policy_version_state: pv.state,
-                                        schema: table.schema_name.clone(),
-                                        table: table.table_name.clone(),
-                                        column: col.column.clone(),
-                                        is_row_override: false,
-                                        row_rule_when: None,
-                                        is_override: !is_baseline,
-                                        action: col.action,
-                                        key_name: col.key_name.clone(),
-                                        transform_params: col.transform_params.clone(),
-                                    });
-                                }
-                            }
-                            for row_rule in &table.rows {
-                                for (col_name, override_val) in &row_rule.column_overrides {
-                                    let RowColumnOverride::Detailed(spec) = override_val else {
-                                        continue;
-                                    };
-                                    if spec.preset_id != Some(preset.id) {
-                                        continue;
+                            let mut record_preset_occurrence =
+                                |preset_id: Option<Uuid>,
+                                 action: ColumnAction,
+                                 key_name: Option<&str>,
+                                 transform_params: Option<&TransformParams>,
+                                 column: &str,
+                                 is_row_override: bool,
+                                 row_rule_when: Option<&str>| {
+                                    if preset_id != Some(preset.id) {
+                                        return;
                                     }
                                     policy_matched = true;
                                     let is_baseline = transform_preset_config_matches(
-                                        spec.action,
-                                        spec.key_name.as_deref(),
-                                        spec.transform_params.as_ref(),
+                                        action,
+                                        key_name,
+                                        transform_params,
                                         preset.action,
                                         preset.key_name.as_deref(),
                                         preset.transform_params.as_ref(),
@@ -14977,15 +14922,41 @@ impl MetadataStore for InMemoryStore {
                                             policy_version_state: pv.state,
                                             schema: table.schema_name.clone(),
                                             table: table.table_name.clone(),
-                                            column: col_name.clone(),
-                                            is_row_override: true,
-                                            row_rule_when: row_rule.when.clone(),
+                                            column: column.to_owned(),
+                                            is_row_override,
+                                            row_rule_when: row_rule_when.map(str::to_owned),
                                             is_override: !is_baseline,
-                                            action: spec.action,
-                                            key_name: spec.key_name.clone(),
-                                            transform_params: spec.transform_params.clone(),
+                                            action,
+                                            key_name: key_name.map(str::to_owned),
+                                            transform_params: transform_params.cloned(),
                                         });
                                     }
+                                };
+                            for col in &table.columns {
+                                record_preset_occurrence(
+                                    col.preset_id,
+                                    col.action,
+                                    col.key_name.as_deref(),
+                                    col.transform_params.as_ref(),
+                                    &col.column,
+                                    false,
+                                    None,
+                                );
+                            }
+                            for row_rule in &table.rows {
+                                for (col_name, override_val) in &row_rule.column_overrides {
+                                    let RowColumnOverride::Detailed(spec) = override_val else {
+                                        continue;
+                                    };
+                                    record_preset_occurrence(
+                                        spec.preset_id,
+                                        spec.action,
+                                        spec.key_name.as_deref(),
+                                        spec.transform_params.as_ref(),
+                                        col_name,
+                                        true,
+                                        row_rule.when.as_deref(),
+                                    );
                                 }
                             }
                         }
@@ -40699,6 +40670,443 @@ mod tests {
             assert!(!guard.policies.contains_key(&sample_policy.id));
             assert!(!guard.active_policies_by_preset.contains_key(&preset_b.id));
         }
+    }
+
+    #[tokio::test]
+    async fn transform_preset_usage_and_propagation_handle_row_overrides_and_consistent_with() {
+        use crate::models::{
+            CreatePolicyRequest, CreatePolicyVersionRequest, CreateTransformPresetRequest,
+            PolicyColumnRule, PolicyDefinition, PolicyRowRule, PolicyTableRule,
+            PropagateTransformPresetRequest, RowColumnOverride, RowColumnOverrideSpec, TableMode,
+            UpdateTransformPresetRequest,
+        };
+
+        let store = InMemoryStore::new();
+        let steward = mk_user(&store, "preset-row-steward", vec![Role::DataSteward]).await;
+        let op = mk_user(&store, "preset-row-op", vec![Role::Operator]).await;
+
+        let conn = store
+            .create_connection(
+                &op,
+                CreateConnectionRequest {
+                    name: "preset-row-src".to_owned(),
+                    kind: "mssql-bak".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("conn");
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "preset-row-dst".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: None,
+                },
+            )
+            .await
+            .expect("sink");
+
+        let target_preset = store
+            .create_transform_preset(
+                &steward,
+                CreateTransformPresetRequest {
+                    name: "Date Shift Baseline".to_owned(),
+                    description: "Shift dates by 30 days".to_owned(),
+                    action: ColumnAction::DateShift,
+                    key_name: Some("shift-key-v1".to_owned()),
+                    transform_params: Some(TransformParams {
+                        max_days: Some(30),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect("target preset");
+        let other_preset = store
+            .create_transform_preset(
+                &steward,
+                CreateTransformPresetRequest {
+                    name: "Other Preset".to_owned(),
+                    description: "Unrelated preset".to_owned(),
+                    action: ColumnAction::Redact,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        mask_char: Some("*".to_owned()),
+                        keep_last: Some(2),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect("other preset");
+
+        let policy = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "Row Override Preset Policy".to_owned(),
+                    description: "test".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::ProdAnalytics,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("policy");
+
+        let mut row_overrides = BTreeMap::new();
+        // Bare RowColumnOverride::Action entry must be skipped by both usage and propagation.
+        row_overrides.insert(
+            "bare_action_col".to_owned(),
+            RowColumnOverride::Action(ColumnAction::Redact),
+        );
+        // Detailed row override referencing another preset must be skipped.
+        row_overrides.insert(
+            "other_preset_col".to_owned(),
+            RowColumnOverride::Detailed(Box::new(RowColumnOverrideSpec {
+                action: ColumnAction::Redact,
+                key_name: None,
+                transform_params: Some(TransformParams {
+                    mask_char: Some("*".to_owned()),
+                    keep_last: Some(2),
+                    ..Default::default()
+                }),
+                preset_id: Some(other_preset.id),
+            })),
+        );
+        // Baseline row override referencing target_preset with a consistent_with binding.
+        row_overrides.insert(
+            "admit_date".to_owned(),
+            RowColumnOverride::Detailed(Box::new(RowColumnOverrideSpec {
+                action: ColumnAction::DateShift,
+                key_name: Some("shift-key-v1".to_owned()),
+                transform_params: Some(TransformParams {
+                    max_days: Some(30),
+                    consistent_with: Some("row_entity_id".to_owned()),
+                    ..Default::default()
+                }),
+                preset_id: Some(target_preset.id),
+            })),
+        );
+        // Overridden row override referencing target_preset (custom key_name + max_days) with consistent_with.
+        row_overrides.insert(
+            "discharge_date".to_owned(),
+            RowColumnOverride::Detailed(Box::new(RowColumnOverrideSpec {
+                action: ColumnAction::DateShift,
+                key_name: Some("custom-shift-key".to_owned()),
+                transform_params: Some(TransformParams {
+                    max_days: Some(90),
+                    consistent_with: Some("discharge_entity_id".to_owned()),
+                    ..Default::default()
+                }),
+                preset_id: Some(target_preset.id),
+            })),
+        );
+
+        let v1 = store
+            .create_policy_version(
+                &steward,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        subsetting: None,
+                        tables: vec![PolicyTableRule {
+                            schema_name: "dbo".to_owned(),
+                            table_name: "visits".to_owned(),
+                            mode: TableMode::DeIdentify,
+                            entity_type: None,
+                            entity_key_column: None,
+                            columns: vec![
+                                PolicyColumnRule {
+                                    column: "admit_date".to_owned(),
+                                    classification: Some(ClassificationLabel::Public),
+                                    action: ColumnAction::DateShift,
+                                    entity_type: None,
+                                    key_name: Some("shift-key-v1".to_owned()),
+                                    transform_params: Some(TransformParams {
+                                        max_days: Some(30),
+                                        consistent_with: Some("col_entity_id".to_owned()),
+                                        ..Default::default()
+                                    }),
+                                    preset_id: Some(target_preset.id),
+                                    comment: None,
+                                },
+                                PolicyColumnRule {
+                                    column: "bare_action_col".to_owned(),
+                                    classification: Some(ClassificationLabel::Public),
+                                    action: ColumnAction::Redact,
+                                    entity_type: None,
+                                    key_name: None,
+                                    transform_params: None,
+                                    preset_id: None,
+                                    comment: None,
+                                },
+                                PolicyColumnRule {
+                                    column: "other_preset_col".to_owned(),
+                                    classification: Some(ClassificationLabel::Public),
+                                    action: ColumnAction::Redact,
+                                    entity_type: None,
+                                    key_name: None,
+                                    transform_params: None,
+                                    preset_id: None,
+                                    comment: None,
+                                },
+                                PolicyColumnRule {
+                                    column: "discharge_date".to_owned(),
+                                    classification: Some(ClassificationLabel::Public),
+                                    action: ColumnAction::Redact,
+                                    entity_type: None,
+                                    key_name: None,
+                                    transform_params: None,
+                                    preset_id: None,
+                                    comment: None,
+                                },
+                                PolicyColumnRule {
+                                    column: "col_entity_id".to_owned(),
+                                    classification: Some(ClassificationLabel::Public),
+                                    action: ColumnAction::Redact,
+                                    entity_type: None,
+                                    key_name: None,
+                                    transform_params: None,
+                                    preset_id: None,
+                                    comment: None,
+                                },
+                                PolicyColumnRule {
+                                    column: "row_entity_id".to_owned(),
+                                    classification: Some(ClassificationLabel::Public),
+                                    action: ColumnAction::Redact,
+                                    entity_type: None,
+                                    key_name: None,
+                                    transform_params: None,
+                                    preset_id: None,
+                                    comment: None,
+                                },
+                                PolicyColumnRule {
+                                    column: "discharge_entity_id".to_owned(),
+                                    classification: Some(ClassificationLabel::Public),
+                                    action: ColumnAction::Redact,
+                                    entity_type: None,
+                                    key_name: None,
+                                    transform_params: None,
+                                    preset_id: None,
+                                    comment: None,
+                                },
+                            ],
+                            rows: vec![PolicyRowRule {
+                                exclude_when: None,
+                                when: Some("region = 'west'".to_owned()),
+                                column_overrides: row_overrides,
+                            }],
+                        }],
+                    },
+                },
+            )
+            .await
+            .expect("v1");
+        assert_eq!(v1.version, 1);
+
+        // Usage accounts for the baseline column, baseline row override, and overridden row override,
+        // while skipping RowColumnOverride::Action and unrelated preset entries.
+        let usage = store
+            .list_transform_preset_usage(TransformPresetUsageParams {
+                include_occurrences: Some(true),
+                preset_id: Some(target_preset.id),
+            })
+            .await
+            .expect("usage");
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].baseline_count, 2);
+        assert_eq!(usage[0].override_count, 1);
+        assert_eq!(usage[0].affected_policy_count, 1);
+        assert_eq!(usage[0].occurrences.len(), 3);
+        assert_eq!(usage[0].occurrences[0].column, "admit_date");
+        assert!(!usage[0].occurrences[0].is_row_override);
+        assert!(!usage[0].occurrences[0].is_override);
+        assert_eq!(usage[0].occurrences[0].row_rule_when, None);
+        assert_eq!(usage[0].occurrences[1].column, "admit_date");
+        assert!(usage[0].occurrences[1].is_row_override);
+        assert!(!usage[0].occurrences[1].is_override);
+        assert_eq!(
+            usage[0].occurrences[1].row_rule_when.as_deref(),
+            Some("region = 'west'")
+        );
+        assert_eq!(usage[0].occurrences[2].column, "discharge_date");
+        assert!(usage[0].occurrences[2].is_row_override);
+        assert!(usage[0].occurrences[2].is_override);
+
+        // Update preset to v2 config.
+        store
+            .update_transform_preset(
+                &steward,
+                target_preset.id,
+                UpdateTransformPresetRequest {
+                    name: None,
+                    description: None,
+                    action: None,
+                    key_name: Some("shift-key-v2".to_owned()),
+                    transform_params: Some(TransformParams {
+                        max_days: Some(60),
+                        ..Default::default()
+                    }),
+                },
+            )
+            .await
+            .expect("update preset");
+
+        // Propagate with include_overrides = false: updates baseline column + baseline row override,
+        // preserves consistent_with on both, and leaves overridden row override & Action untouched.
+        let prop_baseline = store
+            .propagate_transform_preset(
+                &steward,
+                target_preset.id,
+                PropagateTransformPresetRequest {
+                    policy_ids: vec![policy.id],
+                    include_overrides: false,
+                },
+            )
+            .await
+            .expect("propagate baseline");
+        assert_eq!(prop_baseline.total_columns_updated, 2);
+
+        let versions_after_baseline = store
+            .list_policy_versions(policy.id, None, true)
+            .await
+            .expect("versions after baseline");
+        let table = &versions_after_baseline[0]
+            .definition
+            .as_ref()
+            .expect("definition after baseline")
+            .tables[0];
+        assert_eq!(table.columns[0].key_name.as_deref(), Some("shift-key-v2"));
+        assert_eq!(
+            table.columns[0]
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.max_days),
+            Some(60)
+        );
+        assert_eq!(
+            table.columns[0]
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.consistent_with.as_deref()),
+            Some("col_entity_id")
+        );
+
+        let overrides = &table.rows[0].column_overrides;
+        assert_eq!(
+            overrides.get("bare_action_col"),
+            Some(&RowColumnOverride::Action(ColumnAction::Redact))
+        );
+        let RowColumnOverride::Detailed(other_spec) =
+            overrides.get("other_preset_col").expect("other_preset_col")
+        else {
+            panic!("expected detailed override for other_preset_col");
+        };
+        assert_eq!(other_spec.action, ColumnAction::Redact);
+        assert_eq!(other_spec.preset_id, Some(other_preset.id));
+
+        let RowColumnOverride::Detailed(admit_spec) =
+            overrides.get("admit_date").expect("admit_date")
+        else {
+            panic!("expected detailed override for admit_date");
+        };
+        assert_eq!(admit_spec.key_name.as_deref(), Some("shift-key-v2"));
+        assert_eq!(
+            admit_spec
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.max_days),
+            Some(60)
+        );
+        assert_eq!(
+            admit_spec
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.consistent_with.as_deref()),
+            Some("row_entity_id")
+        );
+
+        let RowColumnOverride::Detailed(discharge_spec) =
+            overrides.get("discharge_date").expect("discharge_date")
+        else {
+            panic!("expected detailed override for discharge_date");
+        };
+        assert_eq!(discharge_spec.key_name.as_deref(), Some("custom-shift-key"));
+        assert_eq!(
+            discharge_spec
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.max_days),
+            Some(90)
+        );
+        assert_eq!(
+            discharge_spec
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.consistent_with.as_deref()),
+            Some("discharge_entity_id")
+        );
+
+        // Propagate with include_overrides = true: updates only the overridden row override,
+        // preserves its consistent_with binding, and skips already-matching baseline entries.
+        let prop_overrides = store
+            .propagate_transform_preset(
+                &steward,
+                target_preset.id,
+                PropagateTransformPresetRequest {
+                    policy_ids: vec![policy.id],
+                    include_overrides: true,
+                },
+            )
+            .await
+            .expect("propagate overrides");
+        assert_eq!(prop_overrides.total_columns_updated, 1);
+
+        let versions_after_overrides = store
+            .list_policy_versions(policy.id, None, true)
+            .await
+            .expect("versions after overrides");
+        let overrides_after = &versions_after_overrides[0]
+            .definition
+            .as_ref()
+            .expect("definition after overrides")
+            .tables[0]
+            .rows[0]
+            .column_overrides;
+        let RowColumnOverride::Detailed(discharge_after) = overrides_after
+            .get("discharge_date")
+            .expect("discharge_date after")
+        else {
+            panic!("expected detailed override for discharge_date");
+        };
+        assert_eq!(discharge_after.key_name.as_deref(), Some("shift-key-v2"));
+        assert_eq!(
+            discharge_after
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.max_days),
+            Some(60)
+        );
+        assert_eq!(
+            discharge_after
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.consistent_with.as_deref()),
+            Some("discharge_entity_id")
+        );
+        assert_eq!(
+            overrides_after.get("bare_action_col"),
+            Some(&RowColumnOverride::Action(ColumnAction::Redact))
+        );
     }
 
     #[tokio::test]
