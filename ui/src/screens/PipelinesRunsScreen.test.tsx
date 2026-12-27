@@ -14253,7 +14253,7 @@ describe('PipelinesRunsScreen', () => {
     expect(liveStatus).toHaveTextContent('Showing 3 of 3 partitions.');
   });
 
-  it('preserves focus during run-history pagination fetches, hands off focus at page boundaries and single-page fallback, and updates a persistent live status region', async () => {
+  it('preserves focus during run-history pagination fetches, hands off focus at page boundaries without stale cross-arming, and updates a persistent live status region', async () => {
     const user = userEvent.setup({ delay: null });
 
     const makeRun = (index: number): Run => ({
@@ -14285,7 +14285,8 @@ describe('PipelinesRunsScreen', () => {
     const page2Runs = [makeRun(51), makeRun(52)];
 
     const nextPageDeferred: { resolve: (() => void) | null } = { resolve: null };
-    let deferPage2 = true;
+    const page1RefetchDeferred: { resolve: (() => void) | null } = { resolve: null };
+    let deferPage1Refetch = false;
     let shrinkToSinglePage = false;
 
     server.use(
@@ -14293,6 +14294,11 @@ describe('PipelinesRunsScreen', () => {
         const url = new URL(request.url);
         const numericOffset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
         if (numericOffset === 0) {
+          if (deferPage1Refetch) {
+            await new Promise<void>((resolve) => {
+              page1RefetchDeferred.resolve = resolve;
+            });
+          }
           return HttpResponse.json({
             runs: page1Runs,
             total: shrinkToSinglePage ? 2 : 60,
@@ -14301,11 +14307,9 @@ describe('PipelinesRunsScreen', () => {
             has_more: !shrinkToSinglePage,
           });
         }
-        if (deferPage2) {
-          await new Promise<void>((resolve) => {
-            nextPageDeferred.resolve = resolve;
-          });
-        }
+        await new Promise<void>((resolve) => {
+          nextPageDeferred.resolve = resolve;
+        });
         return HttpResponse.json({
           runs: page2Runs,
           total: 60,
@@ -14358,6 +14362,10 @@ describe('PipelinesRunsScreen', () => {
     expect(prevBtn).toHaveFocus();
 
     // Activate Previous with keyboard: reaching page 1 disables Previous and hands focus off to Next.
+    // Defer the background refetch for page 1 so we can verify Previous does not leave a stale
+    // cross-armed Next focus flag that would steal focus if a later refetch shrinks totalRuns.
+    deferPage1Refetch = true;
+    shrinkToSinglePage = true;
     await user.keyboard('{Enter}');
     await waitFor(() => {
       expect(summaryStatus).toHaveTextContent(/Page 1 of 2 · Showing 1–2 of 60 runs/i);
@@ -14366,19 +14374,94 @@ describe('PipelinesRunsScreen', () => {
     expect(nextBtn).toBeEnabled();
     expect(nextBtn).toHaveFocus();
 
-    // Navigate back to page 2, then shrink total runs to a single page on Previous:
-    // both buttons become disabled, so focus falls back to the tabIndex={-1} summary status.
-    deferPage2 = false;
-    await user.keyboard('{Enter}');
-    await waitFor(() => {
-      expect(summaryStatus).toHaveTextContent(/Page 2 of 2/i);
-    });
-    expect(prevBtn).toHaveFocus();
+    // Move focus away before the background refetch shrinks totalRuns to a single page.
+    nextBtn.blur();
+    expect(document.body).toHaveFocus();
 
-    shrinkToSinglePage = true;
-    await user.keyboard('{Enter}');
+    page1RefetchDeferred.resolve?.();
     await waitFor(() => {
       expect(summaryStatus).toHaveTextContent(/Page 1 of 1 · Showing 1–2 of 2 runs/i);
+    });
+    expect(prevBtn).toBeDisabled();
+    expect(nextBtn).toBeDisabled();
+    expect(summaryStatus).not.toHaveFocus();
+    expect(document.body).toHaveFocus();
+  });
+
+  it('falls back to the pagination summary status when a pagination click lands on a single page', async () => {
+    const user = userEvent.setup({ delay: null });
+
+    const singlePageRuns: Run[] = [
+      {
+        id: 'dddd0000-0000-4000-8012-000000000001',
+        pipeline_id: PIPELINE_CLAIMS,
+        pipeline_name: 'claims-to-iceberg-lake',
+        snapshot_id: null,
+        policy_version_id: '00000000-0000-4000-8009-000000000001',
+        status: 'committed',
+        read_mode: 'selective',
+        partitions_total: 4,
+        partitions_completed: 4,
+        data_committed: false,
+        post_job_results: [],
+        destination_targets: [],
+        partitions: [],
+        rows_in: 100,
+        rows_out: 100,
+        bytes_written: 512,
+        key_versions: {},
+        triggered_by: '00000000-0000-4000-8001-000000000005',
+        started_at: '2026-12-14T02:00:04Z',
+        finished_at: '2026-12-14T02:01:04Z',
+        commit_id: 'commit-single-1',
+        stage_id: 'stage-single-1',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/runs`, ({ request }) => {
+        const url = new URL(request.url);
+        const numericOffset = Number.parseInt(url.searchParams.get('offset') ?? '0', 10);
+        if (numericOffset === 0) {
+          return HttpResponse.json({
+            runs: singlePageRuns,
+            total: 60,
+            limit: 50,
+            offset: 0,
+            has_more: true,
+          });
+        }
+        return HttpResponse.json({
+          runs: singlePageRuns,
+          total: 1,
+          limit: 50,
+          offset: 0,
+          has_more: false,
+        });
+      }),
+      http.get(`${API_BASE}/runs/:id`, () => HttpResponse.json(singlePageRuns[0])),
+      http.get(`${API_BASE}/runs/:id/compliance-report`, () =>
+        HttpResponse.json({ error: { code: 'not_found', message: 'none' } }, { status: 404 }),
+      ),
+      http.get(`${API_BASE}/runs/:id/lineage`, () => HttpResponse.json([])),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+
+    const paginationNav = await screen.findByRole('navigation', {
+      name: /run history pagination/i,
+    });
+    const summaryStatus = within(paginationNav).getByRole('status');
+    expect(summaryStatus).toHaveTextContent(/Page 1 of 2 · Showing 1–1 of 60 runs/i);
+
+    const prevBtn = within(paginationNav).getByRole('button', { name: /^previous$/i });
+    const nextBtn = within(paginationNav).getByRole('button', { name: /^next$/i });
+
+    nextBtn.focus();
+    await user.keyboard('{Enter}');
+
+    await waitFor(() => {
+      expect(summaryStatus).toHaveTextContent(/Page 1 of 1 · Showing 1–1 of 1 run/i);
     });
     expect(prevBtn).toBeDisabled();
     expect(nextBtn).toBeDisabled();

@@ -2686,7 +2686,6 @@ export function PipelinesRunsScreen({
                     pending={runsQuery.isPlaceholderData}
                     onClick={() => {
                       armPreviousRunsPageFocus();
-                      armNextRunsPageFocus();
                       setRunsOffset(Math.max(0, effectiveRunsOffset - effectiveRunsLimit));
                     }}
                   >
@@ -2698,7 +2697,6 @@ export function PipelinesRunsScreen({
                     pending={runsQuery.isPlaceholderData}
                     onClick={() => {
                       armNextRunsPageFocus();
-                      armPreviousRunsPageFocus();
                       setRunsOffset(effectiveRunsOffset + effectiveRunsLimit);
                     }}
                   >
