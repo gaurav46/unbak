@@ -23,7 +23,9 @@ streams without restoring the backup to a running SQL Server instance:
   P0–P3 SQL Server types.
 - **Columnstore segments & dictionaries** (`columnstore`): clean-room `CSSG` / `CSDC` segment and
   dictionary reader supporting RLE and bit-packed encodings, decoded in bounded row slices under
-  `ByteBudget` with deterministic `PartitionSpec::Columnstore` rowgroup partitioning.
+  `ByteBudget` with deterministic `PartitionSpec::Columnstore` rowgroup partitioning. The module is
+  retained in-crate for P3 wiring, while `MssqlBakSource::capabilities().columnstore` currently
+  reports `false` and `MssqlBakSource::read()` rejects `PartitionSpec::Columnstore` until wired.
 - **Row-overflow & in-row LOBs** (`lob`, `source`): 24-byte `RowOverflowPointer` and `InRowLobRoot`
   multi-chunk reassembly over `TextMix` (`3`) / `TextTree` (`4`) pages with cycle detection,
   bomb caps, `ByteBudget` reservation, zero fetches for unselected columns, and on-demand
