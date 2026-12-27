@@ -332,6 +332,26 @@ interface TrackedQueueScan {
   action: 'rescan' | 'cancel';
 }
 
+type PaginationTriggerSource = 'button' | 'scroll';
+
+interface PendingPaginationState {
+  source: PaginationTriggerSource;
+  previousCount: number;
+  viewGen: number;
+  pageCount: number;
+  startedFetching: boolean;
+}
+
+function formatPaginationAnnouncement(
+  loadedDelta: number,
+  loadedCount: number,
+  totalMatching: number,
+): string {
+  const deltaNoun = loadedDelta === 1 ? 'suggestion' : 'suggestions';
+  const totalNoun = totalMatching === 1 ? 'suggestion' : 'suggestions';
+  return `Loaded ${loadedDelta} more ${deltaNoun}. Showing ${loadedCount} of ${totalMatching} matching ${totalNoun}.`;
+}
+
 const QueueDiscoveryStatusStrip = memo(function QueueDiscoveryStatusStrip({
   job,
   canScan,
@@ -914,6 +934,11 @@ export function ClassificationQueueScreen({
     [requestFocus],
   );
 
+  const queueSectionRef = useRef<HTMLDivElement | null>(null);
+  const pendingPaginationRef = useRef<PendingPaginationState | null>(null);
+  const lastLoadMoreSourceRef = useRef<PaginationTriggerSource | null>(null);
+  const paginationFocusHandoffActiveRef = useRef(false);
+
   const viewGenRef = useRef(0);
   const visibleIdSetRef = useRef(visibleIdSet);
   const currentViewRef = useRef({
@@ -939,6 +964,7 @@ export function ClassificationQueueScreen({
       currentViewRef.current.minScore !== minScore
     ) {
       viewGenRef.current += 1;
+      pendingPaginationRef.current = null;
       currentViewRef.current = {
         snapshotId: selection.snapshotId,
         statusFilter,
@@ -949,6 +975,138 @@ export function ClassificationQueueScreen({
       };
     }
   }, [selection.snapshotId, statusFilter, searchText, tableFilter, labelFilter, minScore]);
+
+  const loadedPageCount = suggestionsQuery.data?.pages.length ?? 0;
+
+  useEffect(() => {
+    const pending = pendingPaginationRef.current;
+    if (!pending) return;
+
+    if (pending.viewGen !== viewGenRef.current) {
+      pendingPaginationRef.current = null;
+      return;
+    }
+
+    if (suggestionsQuery.isFetchingNextPage) {
+      pending.startedFetching = true;
+      return;
+    }
+
+    if (
+      !pending.startedFetching &&
+      loadedPageCount === pending.pageCount &&
+      !suggestionsQuery.error
+    ) {
+      return;
+    }
+
+    pendingPaginationRef.current = null;
+
+    if (suggestionsQuery.error) {
+      return;
+    }
+
+    const loadedDelta = Math.max(0, suggestions.length - pending.previousCount);
+    if (loadedPageCount > pending.pageCount && loadedDelta > 0) {
+      announce(formatPaginationAnnouncement(loadedDelta, suggestions.length, totalMatching));
+    }
+
+    if (pending.source === 'button' && !suggestionsQuery.hasNextPage) {
+      const candidates: string[] = [];
+      const firstNewId = suggestions[pending.previousCount]?.id;
+      const lastLoadedId = suggestions.at(-1)?.id;
+      if (firstNewId) candidates.push(firstNewId);
+      if (lastLoadedId && lastLoadedId !== firstNewId) candidates.push(lastLoadedId);
+      candidates.push('empty-state', 'filter-group');
+      paginationFocusHandoffActiveRef.current = true;
+      requestQueueFocus(candidates);
+    }
+  }, [
+    announce,
+    loadedPageCount,
+    requestQueueFocus,
+    suggestions,
+    suggestionsQuery.error,
+    suggestionsQuery.hasNextPage,
+    suggestionsQuery.isFetchingNextPage,
+    totalMatching,
+  ]);
+
+  const handleLoadMoreFallbackFocus = useCallback((): boolean => {
+    if (lastLoadMoreSourceRef.current !== 'button') {
+      return true;
+    }
+    if (paginationFocusHandoffActiveRef.current) {
+      paginationFocusHandoffActiveRef.current = false;
+      return true;
+    }
+    if (suggestionsQuery.error) {
+      const retryBtn =
+        queueSectionRef.current?.querySelector<HTMLButtonElement>('[role="alert"] button') ?? null;
+      if (
+        retryBtn &&
+        retryBtn.isConnected &&
+        !retryBtn.disabled &&
+        retryBtn.getAttribute('aria-disabled') !== 'true'
+      ) {
+        retryBtn.focus();
+        if (document.activeElement === retryBtn) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }, [suggestionsQuery.error]);
+
+  const isLoadMoreButtonVisible = Boolean(
+    selection.snapshotId &&
+    !suggestionsQuery.isLoading &&
+    !suggestionsQuery.error &&
+    suggestions.length > 0 &&
+    suggestionsQuery.hasNextPage,
+  );
+
+  const armLoadMoreFocusRestore = useDismissFocusRestore({
+    isVisible: isLoadMoreButtonVisible,
+    onFallbackFocus: handleLoadMoreFallbackFocus,
+  });
+
+  const {
+    hasNextPage: hasNextSuggestionsPage,
+    isFetchingNextPage: isFetchingNextSuggestionsPage,
+    fetchNextPage: fetchNextSuggestionsPage,
+  } = suggestionsQuery;
+
+  const handleLoadMore = useCallback(
+    (source: PaginationTriggerSource) => {
+      if (!hasNextSuggestionsPage || isFetchingNextSuggestionsPage) return;
+      lastLoadMoreSourceRef.current = source;
+      paginationFocusHandoffActiveRef.current = false;
+      pendingPaginationRef.current = {
+        source,
+        previousCount: suggestions.length,
+        viewGen: viewGenRef.current,
+        pageCount: loadedPageCount,
+        startedFetching: false,
+      };
+      if (source === 'button') {
+        armLoadMoreFocusRestore();
+      }
+      void fetchNextSuggestionsPage();
+    },
+    [
+      armLoadMoreFocusRestore,
+      fetchNextSuggestionsPage,
+      hasNextSuggestionsPage,
+      isFetchingNextSuggestionsPage,
+      loadedPageCount,
+      suggestions.length,
+    ],
+  );
+
+  const handleScrollLoadMore = useCallback(() => {
+    handleLoadMore('scroll');
+  }, [handleLoadMore]);
 
   const prevFilterAnnounceRef = useRef({
     snapshotId: selection.snapshotId,
@@ -1034,6 +1192,7 @@ export function ClassificationQueueScreen({
       ...nextPatch,
     };
     viewGenRef.current += 1;
+    pendingPaginationRef.current = null;
     currentViewRef.current = {
       snapshotId: selection.snapshotId,
       ...nextFilters,
@@ -1871,7 +2030,7 @@ export function ClassificationQueueScreen({
                 />
               </div>
 
-              <div className="space-y-3">
+              <div ref={queueSectionRef} className="space-y-3">
                 {!selection.snapshotId && !connectionsQuery.isLoading ? (
                   <EmptyState
                     icon={SquareCheckBig}
@@ -1969,14 +2128,14 @@ export function ClassificationQueueScreen({
                       onFocusReady={requestFocus}
                       hasNextPage={Boolean(suggestionsQuery.hasNextPage)}
                       isFetchingNextPage={suggestionsQuery.isFetchingNextPage}
-                      onLoadMore={() => void suggestionsQuery.fetchNextPage()}
+                      onLoadMore={handleScrollLoadMore}
                     />
                     {suggestionsQuery.hasNextPage && (
                       <div className="flex justify-center pt-2">
                         <OutlinedButton
                           size="sm"
-                          disabled={suggestionsQuery.isFetchingNextPage}
-                          onClick={() => void suggestionsQuery.fetchNextPage()}
+                          pending={suggestionsQuery.isFetchingNextPage}
+                          onClick={() => handleLoadMore('button')}
                         >
                           {suggestionsQuery.isFetchingNextPage ? (
                             <>
@@ -2566,8 +2725,8 @@ function CustomRulePacksPanel({
                               size="md"
                               checked={pack.enabled}
                               aria-label={`Enable ${pack.name}`}
-                              aria-busy={isToggling || undefined}
-                              disabled={!canManageRules || isToggling}
+                              pending={isToggling}
+                              disabled={!canManageRules}
                               disabledReason={
                                 !canManageRules
                                   ? 'Managing custom rule packs requires the Data Steward or Admin role.'
