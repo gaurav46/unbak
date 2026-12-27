@@ -848,6 +848,8 @@ describe('PreSubmitDiffDialog', () => {
     );
 
     expect(within(dialog).getByTestId('pre-submit-error-region')).toBe(errorRegion);
+    expect(errorRegion).toHaveAttribute('role', 'alert');
+    expect(within(dialog).getByRole('alert')).toBe(errorRegion);
     expect(errorRegion).not.toHaveClass('sr-only');
     expect(errorRegion).toHaveTextContent(
       'Version v1 cannot be submitted because a conflicting approval is already open.',
