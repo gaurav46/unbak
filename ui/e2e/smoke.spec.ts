@@ -77,7 +77,7 @@ test.describe('unbak governance UI: end-to-end smoke flow', () => {
       .getByRole('button', { name: /dry run \(plan\) clinical-lowerenv-to-clickhouse/i })
       .click();
     await expect(page.getByRole('region', { name: /dry-run execution plan/i })).toContainText(
-      'selective',
+      'Selective',
     );
     // Approving v3 retired v2, so the server refuses the pipeline that is still pinned to v2.
     await page.getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i }).click();

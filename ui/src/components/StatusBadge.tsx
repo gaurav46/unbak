@@ -20,7 +20,11 @@ import type {
   RunStatus,
   SuggestionStatus,
 } from '../api/types';
-import { formatClassificationLabel } from '../lib/presentation';
+import {
+  formatClassificationLabel,
+  formatPolicyVersionState,
+  formatRunStatus,
+} from '../lib/presentation';
 
 type Tone = 'emerald' | 'amber' | 'rose' | 'indigo' | 'slate' | 'sky';
 
@@ -79,38 +83,38 @@ export function ClassificationBadge({ label }: { label: string | null | undefine
   );
 }
 
-const POLICY_STATE_STYLE: Record<PolicyVersionState, [Tone, LucideIcon, string]> = {
-  draft: ['sky', FileExclamationPoint, 'Draft'],
-  in_review: ['amber', Clock, 'In Review'],
-  approved: ['emerald', CircleCheck, 'Approved'],
-  rejected: ['rose', CircleX, 'Rejected'],
-  retired: ['slate', Ban, 'Retired'],
+const POLICY_STATE_STYLE: Record<PolicyVersionState, [Tone, LucideIcon]> = {
+  draft: ['sky', FileExclamationPoint],
+  in_review: ['amber', Clock],
+  approved: ['emerald', CircleCheck],
+  rejected: ['rose', CircleX],
+  retired: ['slate', Ban],
 };
 
 export function PolicyStateBadge({ state }: { state: PolicyVersionState }) {
-  const [tone, icon, text] = POLICY_STATE_STYLE[state];
+  const [tone, icon] = POLICY_STATE_STYLE[state];
   return (
     <Badge tone={tone} icon={icon}>
-      {text}
+      {formatPolicyVersionState(state)}
     </Badge>
   );
 }
 
-const RUN_STATUS_STYLE: Record<RunStatus, [Tone, LucideIcon, string]> = {
-  planned: ['slate', Clock, 'Planned'],
-  running: ['indigo', Play, 'Running'],
-  committing: ['indigo', Play, 'Committing'],
-  post_job: ['sky', Play, 'Post-Job SQL'],
-  committed: ['emerald', CircleCheck, 'Committed'],
-  failed: ['rose', CircleX, 'Failed'],
-  aborted: ['slate', Ban, 'Aborted'],
+const RUN_STATUS_STYLE: Record<RunStatus, [Tone, LucideIcon]> = {
+  planned: ['slate', Clock],
+  running: ['indigo', Play],
+  committing: ['indigo', Play],
+  post_job: ['sky', Play],
+  committed: ['emerald', CircleCheck],
+  failed: ['rose', CircleX],
+  aborted: ['slate', Ban],
 };
 
 export function RunStatusBadge({ status }: { status: RunStatus }) {
-  const [tone, icon, text] = RUN_STATUS_STYLE[status];
+  const [tone, icon] = RUN_STATUS_STYLE[status];
   return (
     <Badge tone={tone} icon={icon}>
-      {text}
+      {formatRunStatus(status)}
     </Badge>
   );
 }

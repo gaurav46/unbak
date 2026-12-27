@@ -73,10 +73,10 @@ describe('PipelinesRunsScreen', () => {
     ).toBeInTheDocument();
     expect(within(form).getByRole('button', { name: /^create pipeline$/i })).toBeDisabled();
 
-    // Switch back to Lower-Env Clinical De-ID -> v2 preselected and target mode inherited as raw.
+    // Switch back to Lower-Env Clinical De-ID -> v2 preselected and target mode inherited as Raw target.
     await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
     await waitFor(() => expect(versionSelect).toHaveValue('2'));
-    expect(within(form).getByTestId('readonly-target-mode')).toHaveTextContent('raw');
+    expect(within(form).getByTestId('readonly-target-mode')).toHaveTextContent('Raw target');
     await user.click(within(form).getByRole('tab', { name: /^cron$/i }));
     await user.type(within(form).getByLabelText(/cron expression/i), '0 3 * * *');
     await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
@@ -4923,7 +4923,7 @@ describe('PipelinesRunsScreen', () => {
     });
     expect(within(form).queryByLabelText(/target mode/i)).not.toBeInTheDocument();
     const targetModeBox = within(form).getByTestId('readonly-target-mode');
-    expect(targetModeBox).toHaveTextContent('raw');
+    expect(targetModeBox).toHaveTextContent('Raw target');
     expect(targetModeBox).toHaveTextContent(/inherited from policy/i);
 
     const driftSelect = within(form).getByLabelText(/schema-drift gate/i);
@@ -4977,12 +4977,12 @@ describe('PipelinesRunsScreen', () => {
 
     // Selecting POLICY_CLINICAL (raw) updates the read-only target mode badge.
     await user.selectOptions(within(createForm).getByLabelText(/^policy$/i), POLICY_CLINICAL);
-    expect(within(createForm).getByTestId('readonly-target-mode')).toHaveTextContent('raw');
+    expect(within(createForm).getByTestId('readonly-target-mode')).toHaveTextContent('Raw target');
 
     // Switching to Claims Sandbox Subset (lake, lower-env) updates the read-only target mode badge automatically.
     const claimsOption = within(createForm).getByRole('option', { name: 'Claims Sandbox Subset' });
     await user.selectOptions(within(createForm).getByLabelText(/^policy$/i), claimsOption);
-    expect(within(createForm).getByTestId('readonly-target-mode')).toHaveTextContent('lake');
+    expect(within(createForm).getByTestId('readonly-target-mode')).toHaveTextContent('Lakehouse');
 
     const createDriftSelect = within(createForm).getByLabelText(/schema-drift gate/i);
     expect(createDriftSelect).toHaveTextContent('Environment default (Block breaking)');
@@ -5003,10 +5003,10 @@ describe('PipelinesRunsScreen', () => {
     await user.click(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i }));
     const dialog = await screen.findByRole('dialog');
     expect(within(dialog).queryByLabelText(/target mode/i)).not.toBeInTheDocument();
-    expect(within(dialog).getByTestId('readonly-target-mode')).toHaveTextContent('lake');
+    expect(within(dialog).getByTestId('readonly-target-mode')).toHaveTextContent('Lakehouse');
 
     await user.selectOptions(within(dialog).getByLabelText(/^policy$/i), POLICY_CLINICAL);
-    expect(within(dialog).getByTestId('readonly-target-mode')).toHaveTextContent('raw');
+    expect(within(dialog).getByTestId('readonly-target-mode')).toHaveTextContent('Raw target');
     await waitFor(() => expect(within(dialog).getByLabelText(/policy version/i)).toHaveValue('2'));
 
     await user.click(within(dialog).getByRole('button', { name: /^clone pipeline$/i }));
@@ -6074,6 +6074,40 @@ describe('PipelinesRunsScreen', () => {
     expect(
       within(runArticle).getByText('ClickHouse HTTP 403 (exception code 497)'),
     ).toBeInTheDocument();
+    expect(within(runArticle).getAllByText('ClickHouse')).toHaveLength(2);
+    expect(within(runArticle).queryByText('clickhouse')).not.toBeInTheDocument();
+  });
+
+  it('renders plain-language labels for status filter options, pipeline target modes, and dry-run read mode while keeping raw option values', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    const statusSelect = screen.getByLabelText(/filter by status/i);
+    const options = Array.from(statusSelect.querySelectorAll('option')).map((opt) => ({
+      value: opt.value,
+      label: opt.textContent,
+    }));
+    expect(options).toEqual([
+      { value: '', label: 'All statuses' },
+      { value: 'planned', label: 'Planned' },
+      { value: 'running', label: 'Running' },
+      { value: 'committing', label: 'Committing' },
+      { value: 'post_job', label: 'Post-Job SQL' },
+      { value: 'committed', label: 'Committed' },
+      { value: 'failed', label: 'Failed' },
+      { value: 'aborted', label: 'Aborted' },
+    ]);
+
+    expect(screen.getByText(/\(Raw target\)/)).toBeInTheDocument();
+    expect(screen.getByText(/\(Lakehouse\)/)).toBeInTheDocument();
+
+    const [firstDryRunButton] = screen.getAllByRole('button', { name: /dry run/i });
+    if (!firstDryRunButton) throw new Error('Expected at least one Dry Run button');
+    await user.click(firstDryRunButton);
+    const dryRunSection = await screen.findByRole('region', { name: /dry-run execution plan/i });
+    expect(dryRunSection).toHaveTextContent(/Read mode:\s*(Selective|Streaming|Columnstore)/);
   });
 
   it('edits and validates per-pipeline Retry Policy in InlineScheduleEditor with live backoff preview', async () => {
@@ -13507,5 +13541,145 @@ describe('PipelinesRunsScreen', () => {
     await user.click(rowReason);
     const detailReason = await screen.findByTestId('run-detail-failure-reason');
     expect(detailReason).toHaveTextContent('Run timed out after exceeding 3600s execution timeout');
+  });
+
+  it('blocks duplicate CreatePipelineForm submissions on repeated Enter presses and allows retry after error', async () => {
+    const user = userEvent.setup();
+    let createCalls = 0;
+    let resolveFirst: () => void = () => {};
+    server.use(
+      http.post(`${API_BASE}/pipelines`, async ({ request }) => {
+        createCalls += 1;
+        const body = (await request.json()) as { name: string };
+        if (createCalls === 1) {
+          await new Promise<void>((resolve) => {
+            resolveFirst = resolve;
+          });
+          return HttpResponse.json(
+            { error: { code: 'INTERNAL', message: 'temporary pipeline create failure' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json(
+          {
+            ...createInitialMockState().pipelines[0],
+            id: '00000000-0000-4000-8000-000000000099',
+            name: body.name,
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+
+    const form = screen.getByRole('form', { name: /create pipeline/i });
+    await within(form).findByRole('option', { name: 'Lower-Env Clinical De-ID' });
+    const nameInput = within(form).getByLabelText(/pipeline name/i);
+    await user.type(nameInput, 'single-flight-pipeline');
+    await user.selectOptions(within(form).getByLabelText(/^policy$/i), POLICY_CLINICAL);
+    await waitFor(() => expect(within(form).getByLabelText(/policy version/i)).toHaveValue('2'));
+
+    nameInput.focus();
+    await user.keyboard('{Enter}{Enter}');
+    fireEvent.submit(form);
+
+    const submitBtn = await within(form).findByRole('button', { name: /creating…/i });
+    expect(createCalls).toBe(1);
+    expect(submitBtn).not.toBeDisabled();
+    expect(submitBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(submitBtn).toHaveAttribute('aria-busy', 'true');
+
+    resolveFirst();
+    expect(await within(form).findByRole('alert')).toHaveTextContent(
+      /temporary pipeline create failure/i,
+    );
+
+    // Retry after failure must succeed cleanly.
+    await user.click(within(form).getByRole('button', { name: /^create pipeline$/i }));
+    await waitFor(() => expect(createCalls).toBe(2));
+  });
+
+  it('isolates concurrent pipeline JSON exports per row so settling one does not unlock another', async () => {
+    const createObjectUrlSpy = vi
+      .spyOn(URL, 'createObjectURL')
+      .mockReturnValue('blob:mock-concurrent-export');
+    const revokeObjectUrlSpy = vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+    const callsById: Record<string, number> = {};
+    const resolversById: Record<string, () => void> = {};
+
+    server.use(
+      http.get(`${API_BASE}/pipelines/:id/export`, async ({ params }) => {
+        const id = String(params.id);
+        callsById[id] = (callsById[id] ?? 0) + 1;
+        await new Promise<void>((resolve) => {
+          resolversById[id] = resolve;
+        });
+        return HttpResponse.json({
+          schema_version: 1,
+          exported_at: '2026-12-26T00:00:00Z',
+          pipeline: { id },
+        });
+      }),
+    );
+
+    try {
+      const user = userEvent.setup();
+      renderAppAs('riley.operator', 'pipelines');
+
+      const exportClinicalBtn = await screen.findByRole('button', {
+        name: /export json for clinical-lowerenv-to-clickhouse/i,
+      });
+      const exportClaimsBtn = await screen.findByRole('button', {
+        name: /export json for claims-to-iceberg-lake/i,
+      });
+
+      // Start export on pipeline A.
+      exportClinicalBtn.focus();
+      await user.keyboard('{Enter}');
+      await waitFor(() => expect(exportClinicalBtn).toHaveTextContent('Exporting…'));
+      expect(exportClinicalBtn).toHaveFocus();
+      expect(exportClinicalBtn).not.toBeDisabled();
+      expect(exportClinicalBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(exportClinicalBtn).toHaveAttribute('aria-busy', 'true');
+
+      // Start export on pipeline B while A is still in flight -> both stay busy & locked.
+      await user.click(exportClaimsBtn);
+      await waitFor(() => expect(exportClaimsBtn).toHaveTextContent('Exporting…'));
+      expect(exportClinicalBtn).toHaveTextContent('Exporting…');
+      expect(exportClinicalBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(exportClinicalBtn).toHaveAttribute('aria-busy', 'true');
+      expect(exportClaimsBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(exportClaimsBtn).toHaveAttribute('aria-busy', 'true');
+
+      // Re-clicking both in-flight buttons must not start duplicate exports.
+      await user.click(exportClinicalBtn);
+      await user.click(exportClaimsBtn);
+      expect(callsById[PIPELINE_CLINICAL]).toBe(1);
+      expect(callsById[PIPELINE_CLAIMS]).toBe(1);
+
+      // Settle B first -> B unlocks while A stays busy and non-reentrant.
+      resolversById[PIPELINE_CLAIMS]?.();
+      await waitFor(() => expect(exportClaimsBtn).toHaveTextContent('Export JSON'));
+      expect(exportClaimsBtn).not.toHaveAttribute('aria-disabled');
+      expect(exportClaimsBtn).not.toHaveAttribute('aria-busy');
+
+      expect(exportClinicalBtn).toHaveTextContent('Exporting…');
+      expect(exportClinicalBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(exportClinicalBtn).toHaveAttribute('aria-busy', 'true');
+      await user.click(exportClinicalBtn);
+      expect(callsById[PIPELINE_CLINICAL]).toBe(1);
+
+      // Settle A -> A unlocks cleanly.
+      resolversById[PIPELINE_CLINICAL]?.();
+      await waitFor(() => expect(exportClinicalBtn).toHaveTextContent('Export JSON'));
+      expect(exportClinicalBtn).not.toHaveAttribute('aria-disabled');
+      expect(exportClinicalBtn).not.toHaveAttribute('aria-busy');
+    } finally {
+      createObjectUrlSpy.mockRestore();
+      revokeObjectUrlSpy.mockRestore();
+    }
   });
 });

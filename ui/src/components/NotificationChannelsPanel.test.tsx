@@ -1796,13 +1796,13 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     expect(within(formRegion).getByLabelText(/property 2 json key/i)).toHaveValue('severity');
     expect(within(formRegion).getByLabelText(/property 3 json key/i)).toHaveValue('source_url');
 
-    // Live JSON preview reflects seeded custom properties
+    // Live JSON preview reflects seeded custom properties with real server event schema values
     const preview = within(formRegion).getByTestId('webhook-live-json-preview');
     expect(preview.textContent).toContain(
-      '"title": "pqc_key_rotation_overdue: ML-KEM-768 rotation window exceeded"',
+      '"title": "pqc_keys_rotated: casey.admin rotated NIST PQC keys (KEM key_01, Audit audit_01)"',
     );
-    expect(preview.textContent).toContain('"severity": "high"');
-    expect(preview.textContent).toContain('"source_url": "/security-audit/pqc-keys/key_01"');
+    expect(preview.textContent).toContain('"severity": "warning"');
+    expect(preview.textContent).toContain('"source_url": "/security"');
 
     // Clicking a variable chip inserts into the focused value template input
     const prop1Val = within(formRegion).getByLabelText(/property 1 value template/i);
@@ -1812,6 +1812,27 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     expect(within(formRegion).getByTestId('webhook-live-json-preview').textContent).toContain(
       '2026-12-25T16:00:00Z',
     );
+
+    // Unknown tokens (including Object.prototype keys) remain verbatim in preview substitution
+    await user.click(prop1Val);
+    await user.paste(' {unknown_token} {toString}');
+    expect(within(formRegion).getByTestId('webhook-live-json-preview').textContent).toContain(
+      '{unknown_token} {toString}',
+    );
+
+    // Switching to Default payload mode shows the aligned 14-field payload with boolean is_test
+    await user.click(within(formRegion).getByRole('button', { name: /default payload/i }));
+    const defaultPreview = JSON.parse(
+      within(formRegion).getByTestId('webhook-live-json-preview').textContent ?? '{}',
+    ) as Record<string, unknown>;
+    expect(defaultPreview).toMatchObject({
+      event_kind: 'pqc_keys_rotated',
+      severity: 'warning',
+      screen: 'security',
+      console_path: '/security',
+      summary: 'casey.admin rotated NIST PQC keys (KEM key_01, Audit audit_01)',
+      is_test: false,
+    });
 
     // Collapsing Live JSON preview hides the <pre>
     await user.click(within(formRegion).getByRole('button', { name: /live json preview/i }));
@@ -3251,5 +3272,290 @@ describe('AlertsScreen — Alert Channels & Webhooks', () => {
     expect(within(editEventsGroup).getByTestId('drift-routing-preview')).toHaveTextContent(
       /breaking and non-breaking drift alerts enabled \(via legacy schema_drift_detected subscription\)\./i,
     );
+  });
+
+  it('preserves independent pending states across concurrent toggles, test sends, channel deletes, and delivery retries', async () => {
+    const user = userEvent.setup();
+    const channelAId = '00000000-0000-4000-8020-000000000101';
+    const channelBId = '00000000-0000-4000-8020-000000000102';
+    const channelCId = '00000000-0000-4000-8020-000000000103';
+    let mockChannels = [
+      {
+        id: channelAId,
+        name: 'Slack Alpha',
+        kind: 'slack_webhook',
+        url: 'https://hooks.slack.com/services/T000/B000/ALPHA',
+        events: ['run_failed'],
+        enabled: true,
+        secret_id: null,
+        created_at: '2026-12-01T10:00:00Z',
+        updated_at: '2026-12-01T10:00:00Z',
+      },
+      {
+        id: channelBId,
+        name: 'Slack Beta',
+        kind: 'slack_webhook',
+        url: 'https://hooks.slack.com/services/T000/B000/BETA',
+        events: ['run_failed'],
+        enabled: true,
+        secret_id: null,
+        created_at: '2026-12-01T10:05:00Z',
+        updated_at: '2026-12-01T10:05:00Z',
+      },
+      {
+        id: channelCId,
+        name: 'Slack Gamma',
+        kind: 'slack_webhook',
+        url: 'https://hooks.slack.com/services/T000/B000/GAMMA',
+        events: ['run_failed'],
+        enabled: true,
+        secret_id: null,
+        created_at: '2026-12-01T10:10:00Z',
+        updated_at: '2026-12-01T10:10:00Z',
+      },
+    ];
+
+    const deliveryAId = 'aaaa0000-0000-4000-8021-000000000201';
+    const deliveryBId = 'bbbb0000-0000-4000-8021-000000000202';
+    const mockDeliveries = [
+      {
+        id: deliveryAId,
+        channel_id: channelAId,
+        channel_name: 'Slack Alpha',
+        channel_kind: 'slack_webhook',
+        event_kind: 'run_failed',
+        status: 'failed',
+        http_status: 502,
+        error_detail: 'upstream gateway timeout',
+        attempts: 1,
+        created_at: '2026-12-26T10:00:00Z',
+        delivered_at: null,
+      },
+      {
+        id: deliveryBId,
+        channel_id: channelBId,
+        channel_name: 'Slack Beta',
+        channel_kind: 'slack_webhook',
+        event_kind: 'run_failed',
+        status: 'failed',
+        http_status: 503,
+        error_detail: 'service unavailable',
+        attempts: 1,
+        created_at: '2026-12-26T10:05:00Z',
+        delivered_at: null,
+      },
+    ];
+
+    const toggleResolvers = new Map<string, () => void>();
+    const testResolvers = new Map<string, () => void>();
+    const deleteResolvers = new Map<string, () => void>();
+    const retryResolvers = new Map<string, () => void>();
+
+    server.use(
+      http.get(`${API_BASE}/notifications/channels`, () => HttpResponse.json(mockChannels)),
+      http.patch(`${API_BASE}/notifications/channels/:id`, async ({ params, request }) => {
+        const id = String(params.id);
+        const body = (await request.json()) as { enabled?: boolean };
+        return new Promise<Response>((resolve) => {
+          toggleResolvers.set(id, () => {
+            mockChannels = mockChannels.map((c) =>
+              c.id === id ? { ...c, enabled: body.enabled ?? c.enabled } : c,
+            );
+            const updated = mockChannels.find((c) => c.id === id)!;
+            resolve(HttpResponse.json(updated));
+          });
+        });
+      }),
+      http.post(`${API_BASE}/notifications/channels/:id/test`, ({ params }) => {
+        const id = String(params.id);
+        return new Promise<Response>((resolve) => {
+          testResolvers.set(id, () => {
+            const channel = mockChannels.find((c) => c.id === id)!;
+            resolve(
+              HttpResponse.json({
+                id: `test-${id}`,
+                channel_id: id,
+                channel_name: channel.name,
+                channel_kind: channel.kind,
+                event_kind: 'test',
+                status: 'delivered',
+                http_status: 200,
+                error_detail: null,
+                attempts: 1,
+                created_at: '2026-12-26T12:00:00Z',
+                delivered_at: '2026-12-26T12:00:00Z',
+              }),
+            );
+          });
+        });
+      }),
+      http.delete(`${API_BASE}/notifications/channels/:id`, ({ params }) => {
+        const id = String(params.id);
+        return new Promise<Response>((resolve) => {
+          deleteResolvers.set(id, () => {
+            mockChannels = mockChannels.filter((c) => c.id !== id);
+            resolve(new HttpResponse(null, { status: 204 }));
+          });
+        });
+      }),
+      http.get(`${API_BASE}/notifications/deliveries`, () => HttpResponse.json(mockDeliveries)),
+      http.post(`${API_BASE}/notifications/deliveries/:id/retry`, ({ params }) => {
+        const id = String(params.id);
+        return new Promise<Response>((resolve) => {
+          retryResolvers.set(id, () => {
+            const existing = mockDeliveries.find((d) => d.id === id)!;
+            resolve(
+              HttpResponse.json({
+                ...existing,
+                status: 'delivered',
+                http_status: 200,
+                error_detail: null,
+                delivered_at: '2026-12-26T12:01:00Z',
+              }),
+            );
+          });
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'alerts');
+    const channelsRegion = await screen.findByRole('region', {
+      name: /configured alert channels/i,
+    });
+    expect(await within(channelsRegion).findByText('Slack Alpha')).toBeInTheDocument();
+    expect(within(channelsRegion).getByText('Slack Beta')).toBeInTheDocument();
+
+    // 1. Concurrent toggles
+    const toggleA = within(channelsRegion).getByRole('switch', { name: 'Enable Slack Alpha' });
+    const toggleB = within(channelsRegion).getByRole('switch', { name: 'Enable Slack Beta' });
+    await user.click(toggleA);
+    await user.click(toggleB);
+
+    await waitFor(() => {
+      expect(toggleA).toHaveAttribute('aria-busy', 'true');
+      expect(toggleB).toHaveAttribute('aria-busy', 'true');
+    });
+
+    toggleResolvers.get(channelAId)?.();
+    await waitFor(() => {
+      expect(toggleA).not.toHaveAttribute('aria-busy');
+    });
+    expect(toggleB).toHaveAttribute('aria-busy', 'true');
+    expect(toggleB).toHaveAttribute('aria-disabled', 'true');
+
+    toggleResolvers.get(channelBId)?.();
+    await waitFor(() => {
+      expect(toggleB).not.toHaveAttribute('aria-busy');
+    });
+
+    // 2. Concurrent test sends
+    const sendTestA = within(channelsRegion).getByRole('button', {
+      name: 'Send test for Slack Alpha',
+    });
+    const sendTestB = within(channelsRegion).getByRole('button', {
+      name: 'Send test for Slack Beta',
+    });
+    await user.click(sendTestA);
+    await user.click(sendTestB);
+
+    await waitFor(() => {
+      expect(sendTestA).toHaveAttribute('aria-busy', 'true');
+      expect(sendTestB).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(sendTestA).toHaveTextContent('Sending…');
+    expect(sendTestB).toHaveTextContent('Sending…');
+
+    testResolvers.get(channelAId)?.();
+    await waitFor(() => {
+      expect(sendTestA).not.toHaveAttribute('aria-busy');
+    });
+    expect(sendTestB).toHaveAttribute('aria-busy', 'true');
+    expect(sendTestB).toHaveTextContent('Sending…');
+
+    testResolvers.get(channelBId)?.();
+    await waitFor(() => {
+      expect(sendTestB).not.toHaveAttribute('aria-busy');
+    });
+
+    // 3. Concurrent delivery retries
+    const deliveriesRegion = screen.getByRole('region', {
+      name: /^recent notification deliveries$/i,
+    });
+    const retryA = await within(deliveriesRegion).findByRole('button', {
+      name: `Retry delivery ${deliveryAId.slice(0, 8)}`,
+    });
+    const retryB = within(deliveriesRegion).getByRole('button', {
+      name: `Retry delivery ${deliveryBId.slice(0, 8)}`,
+    });
+
+    await user.click(retryA);
+    await user.click(retryB);
+
+    await waitFor(() => {
+      expect(retryA).toBeDisabled();
+      expect(retryB).toBeDisabled();
+    });
+    expect(retryA).toHaveTextContent('Retrying…');
+    expect(retryB).toHaveTextContent('Retrying…');
+
+    retryResolvers.get(deliveryAId)?.();
+    await waitFor(() => {
+      expect(retryA).toBeEnabled();
+    });
+    expect(retryB).toBeDisabled();
+    expect(retryB).toHaveTextContent('Retrying…');
+
+    retryResolvers.get(deliveryBId)?.();
+    await waitFor(() => {
+      expect(retryB).toBeEnabled();
+    });
+
+    // 4. Delete channel A while opening delete confirmation on channel B, then overlap deletes on B and C
+    const rowA = within(channelsRegion).getByText('Slack Alpha').closest('li')!;
+    const rowB = within(channelsRegion).getByText('Slack Beta').closest('li')!;
+    const rowC = within(channelsRegion).getByText('Slack Gamma').closest('li')!;
+
+    await user.click(within(rowA).getByRole('button', { name: /^delete$/i }));
+    await user.click(within(rowA).getByRole('button', { name: /^confirm delete$/i }));
+
+    // Immediately open delete confirmation on channel B while channel A is still deleting.
+    await user.click(within(rowB).getByRole('button', { name: /^delete$/i }));
+    expect(within(rowB).getByRole('group', { name: 'Confirm delete Slack Beta' })).toBeVisible();
+
+    // Channel A stays locked while its delete is still in flight.
+    expect(within(rowA).getByRole('button', { name: /^delete$/i })).toBeDisabled();
+    expect(within(rowA).getByRole('button', { name: 'Edit Slack Alpha' })).toBeDisabled();
+
+    // Resolving channel A removes A without dismissing channel B's confirmation controls.
+    deleteResolvers.get(channelAId)?.();
+    await waitFor(() => {
+      expect(within(channelsRegion).queryByText('Slack Alpha')).not.toBeInTheDocument();
+    });
+    expect(within(rowB).getByRole('group', { name: 'Confirm delete Slack Beta' })).toBeVisible();
+
+    // Confirm delete on channel B and concurrently confirm delete on channel C.
+    await user.click(within(rowB).getByRole('button', { name: /^confirm delete$/i }));
+    await user.click(within(rowC).getByRole('button', { name: /^delete$/i }));
+    const confirmC = within(rowC).getByRole('button', { name: /^confirm delete$/i });
+    await user.click(confirmC);
+
+    await waitFor(() => {
+      expect(confirmC).toHaveAttribute('aria-busy', 'true');
+      expect(confirmC).toHaveTextContent('Deleting…');
+    });
+
+    // Resolving channel B first must keep channel C in Deleting… state.
+    deleteResolvers.get(channelBId)?.();
+    await waitFor(() => {
+      expect(within(channelsRegion).queryByText('Slack Beta')).not.toBeInTheDocument();
+    });
+    expect(confirmC).toHaveAttribute('aria-disabled', 'true');
+    expect(confirmC).toHaveAttribute('aria-busy', 'true');
+    expect(confirmC).toHaveTextContent('Deleting…');
+
+    deleteResolvers.get(channelCId)?.();
+    await waitFor(() => {
+      expect(within(channelsRegion).queryByText('Slack Gamma')).not.toBeInTheDocument();
+    });
   });
 });

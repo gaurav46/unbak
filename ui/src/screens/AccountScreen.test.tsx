@@ -1925,4 +1925,189 @@ describe('AccountScreen', () => {
     expect(safariBtn).not.toHaveAttribute('aria-busy');
     expect(safariBtn).toHaveFocus();
   });
+
+  it('keeps independent pending states during concurrent session and API token revocations', async () => {
+    const user = userEvent.setup();
+    const sessionAId = '00000000-0000-4000-8031-000000000011';
+    const sessionBId = '00000000-0000-4000-8031-000000000012';
+    let mockSessions = [
+      {
+        id: '00000000-0000-4000-8031-000000000010',
+        device: 'Chrome on macOS',
+        client_ip: '203.0.113.42',
+        created_at: '2026-12-23T10:00:00Z',
+        last_seen_at: '2026-12-23T11:55:00Z',
+        expires_at: '2026-12-23T22:00:00Z',
+        is_current: true,
+      },
+      {
+        id: sessionAId,
+        device: 'Safari on iOS',
+        client_ip: '198.51.100.14',
+        created_at: '2026-12-22T09:15:00Z',
+        last_seen_at: '2026-12-23T08:00:00Z',
+        expires_at: '2026-12-23T21:15:00Z',
+        is_current: false,
+      },
+      {
+        id: sessionBId,
+        device: 'Firefox on Linux',
+        client_ip: '198.51.100.15',
+        created_at: '2026-12-22T10:00:00Z',
+        last_seen_at: '2026-12-23T09:00:00Z',
+        expires_at: '2026-12-23T21:30:00Z',
+        is_current: false,
+      },
+    ];
+
+    const tokenAId = '00000000-0000-4000-8032-000000000021';
+    const tokenBId = '00000000-0000-4000-8032-000000000022';
+    let mockTokens: {
+      id: string;
+      name: string;
+      token_prefix: string;
+      scopes: string[];
+      status: string;
+      created_at: string;
+      expires_at: string;
+      last_used_at: string | null;
+      revoked_at: string | null;
+    }[] = [
+      {
+        id: tokenAId,
+        name: 'worker-alpha',
+        token_prefix: 'unbak_pqt_aaaa',
+        scopes: ['runs:execute'],
+        status: 'active',
+        created_at: '2026-12-20T10:00:00Z',
+        expires_at: '2027-03-20T10:00:00Z',
+        last_used_at: null,
+        revoked_at: null,
+      },
+      {
+        id: tokenBId,
+        name: 'worker-beta',
+        token_prefix: 'unbak_pqt_bbbb',
+        scopes: ['runs:execute'],
+        status: 'active',
+        created_at: '2026-12-21T10:00:00Z',
+        expires_at: '2027-03-21T10:00:00Z',
+        last_used_at: null,
+        revoked_at: null,
+      },
+    ];
+
+    const sessionResolvers = new Map<string, () => void>();
+    const sessionCalls = new Map<string, number>();
+    const tokenResolvers = new Map<string, () => void>();
+    const tokenCalls = new Map<string, number>();
+
+    server.use(
+      http.get(`${API_BASE}/auth/sessions`, () => HttpResponse.json(mockSessions)),
+      http.delete(`${API_BASE}/auth/sessions/:id`, ({ params }) => {
+        const id = String(params.id);
+        sessionCalls.set(id, (sessionCalls.get(id) ?? 0) + 1);
+        return new Promise<Response>((resolve) => {
+          sessionResolvers.set(id, () => {
+            mockSessions = mockSessions.filter((s) => s.id !== id);
+            resolve(new HttpResponse(null, { status: 204 }));
+          });
+        });
+      }),
+      http.get(`${API_BASE}/auth/tokens`, () => HttpResponse.json(mockTokens)),
+      http.delete(`${API_BASE}/auth/tokens/:id`, ({ params }) => {
+        const id = String(params.id);
+        tokenCalls.set(id, (tokenCalls.get(id) ?? 0) + 1);
+        return new Promise<Response>((resolve) => {
+          tokenResolvers.set(id, () => {
+            mockTokens = mockTokens.map((t) =>
+              t.id === id ? { ...t, status: 'revoked', revoked_at: '2026-12-26T18:00:00Z' } : t,
+            );
+            resolve(new HttpResponse(null, { status: 204 }));
+          });
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'account');
+
+    // 1. Concurrent session revocations
+    const sessionsTable = await screen.findByRole('table', { name: /active sessions/i });
+    const safariBtn = within(sessionsTable).getByRole('button', {
+      name: /revoke session safari on ios/i,
+    });
+    const firefoxBtn = within(sessionsTable).getByRole('button', {
+      name: /revoke session firefox on linux/i,
+    });
+
+    await user.click(safariBtn);
+    await user.click(firefoxBtn);
+
+    await waitFor(() => {
+      expect(safariBtn).toHaveAttribute('aria-busy', 'true');
+      expect(firefoxBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(safariBtn).toHaveTextContent('Revoking…');
+    expect(firefoxBtn).toHaveTextContent('Revoking…');
+
+    // Duplicate click on an already-pending row does not dispatch a second request.
+    await user.click(firefoxBtn);
+    expect(sessionCalls.get(sessionAId)).toBe(1);
+    expect(sessionCalls.get(sessionBId)).toBe(1);
+
+    // Resolve session A first; session B must remain pending.
+    sessionResolvers.get(sessionAId)?.();
+    await waitFor(() => {
+      expect(within(sessionsTable).queryByText('Safari on iOS')).not.toBeInTheDocument();
+    });
+    expect(firefoxBtn).toHaveAttribute('aria-busy', 'true');
+    expect(firefoxBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(firefoxBtn).toHaveTextContent('Revoking…');
+
+    // Resolve session B; it clears and disappears.
+    sessionResolvers.get(sessionBId)?.();
+    await waitFor(() => {
+      expect(within(sessionsTable).queryByText('Firefox on Linux')).not.toBeInTheDocument();
+    });
+
+    // 2. Concurrent API token revocations
+    const tokensTable = await screen.findByRole('table', { name: /personal api tokens/i });
+    const alphaRow = within(tokensTable).getByText('worker-alpha').closest('tr')!;
+    const betaRow = within(tokensTable).getByText('worker-beta').closest('tr')!;
+
+    await user.click(within(alphaRow).getByRole('button', { name: /^revoke$/i }));
+    const confirmAlphaBtn = within(alphaRow).getByRole('button', { name: /confirm revoke/i });
+    await user.click(confirmAlphaBtn);
+
+    await user.click(within(betaRow).getByRole('button', { name: /^revoke$/i }));
+    const confirmBetaBtn = within(betaRow).getByRole('button', { name: /confirm revoke/i });
+    await user.click(confirmBetaBtn);
+
+    await waitFor(() => {
+      expect(confirmAlphaBtn).toHaveAttribute('aria-busy', 'true');
+      expect(confirmBetaBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(confirmAlphaBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(confirmBetaBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(tokenCalls.get(tokenAId)).toBe(1);
+    expect(tokenCalls.get(tokenBId)).toBe(1);
+
+    // Resolve token A first; token B must remain soft-disabled with aria-busy.
+    tokenResolvers.get(tokenAId)?.();
+    await waitFor(() => {
+      expect(
+        within(alphaRow).queryByRole('button', { name: /confirm revoke/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(confirmBetaBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(confirmBetaBtn).toHaveAttribute('aria-busy', 'true');
+
+    // Resolve token B.
+    tokenResolvers.get(tokenBId)?.();
+    await waitFor(() => {
+      expect(
+        within(betaRow).queryByRole('button', { name: /confirm revoke/i }),
+      ).not.toBeInTheDocument();
+    });
+  });
 });

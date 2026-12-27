@@ -1,7 +1,7 @@
 import { Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { errorMessage } from './api/client';
 import type { UserProfile } from './api/types';
-import { AppShell } from './components/AppShell';
+import { AppShell, type NavigateOptions } from './components/AppShell';
 import { DialogErrorBoundary } from './components/DialogErrorBoundary';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { ScreenLoadingFallback } from './components/ScreenLoadingFallback';
@@ -221,6 +221,8 @@ function AuthenticatedWorkspaceContent({
   const historyIndexRef = useRef<number | null>(null);
   const pendingReversalTargetIdxRef = useRef<number | null>(null);
   const activeUserIdRef = useRef<string | null>(user.id);
+  const pendingCancelRef = useRef<(() => void) | null>(null);
+  const guardReturnFocusRef = useRef<HTMLElement | null>(null);
 
   const syncBeforeUnload = useCallback((active: boolean) => {
     if (active && !beforeUnloadBoundRef.current) {
@@ -252,6 +254,7 @@ function AuthenticatedWorkspaceContent({
   const prevUserIdRef = useRef<string>(user.id);
   useEffect(() => {
     if (prevUserIdRef.current !== user.id) {
+      pendingCancelRef.current = null;
       registerDirtyGuard(null);
       routeRef.current = { screen: initialScreen, params: {} };
     }
@@ -276,8 +279,15 @@ function AuthenticatedWorkspaceContent({
   }, [activeScreen]);
 
   useEffect(() => {
-    if (pendingNav === null) {
-      UnsavedChangesDialog.resetIfFailed();
+    if (pendingNav !== null) {
+      guardReturnFocusRef.current = document.getElementById('main-content');
+      return;
+    }
+    UnsavedChangesDialog.resetIfFailed();
+    const onCancel = pendingCancelRef.current;
+    if (onCancel) {
+      pendingCancelRef.current = null;
+      onCancel();
     }
   }, [pendingNav]);
 
@@ -364,21 +374,24 @@ function AuthenticatedWorkspaceContent({
   }, [requestNavigation, onSignOutAndContinue, onStaySignedIn]);
 
   const navigate = useCallback(
-    (nextRoute: AppRoute, options?: { replace?: boolean; onComplete?: () => void }): boolean => {
+    (nextRoute: AppRoute, options?: NavigateOptions): boolean => {
       if (routesEqual(nextRoute, routeRef.current)) {
         options?.onComplete?.();
         return true;
       }
-      return requestNavigation(() => {
-        const mode = resolveHistoryMode(
-          routeRef.current,
-          nextRoute,
-          'screen',
-          options?.replace ? 'replace' : undefined,
-        );
-        commitRoute(nextRoute, { replace: mode === 'replace' });
-        options?.onComplete?.();
-      });
+      return requestNavigation(
+        () => {
+          const mode = resolveHistoryMode(
+            routeRef.current,
+            nextRoute,
+            'screen',
+            options?.replace ? 'replace' : undefined,
+          );
+          commitRoute(nextRoute, { replace: mode === 'replace' });
+          options?.onComplete?.();
+        },
+        options?.onCancel ? { onCancel: options.onCancel } : undefined,
+      );
     },
     [commitRoute, requestNavigation],
   );
@@ -995,14 +1008,14 @@ function AuthenticatedWorkspaceContent({
           chunkDescription={`This dialog could not be loaded after a brief network interruption. Your unsaved edits in ${activeNav.label} are still intact.`}
           description={`Something went wrong while opening this dialog. Your unsaved edits in ${activeNav.label} are still intact.`}
           dismissLabel="Stay on page"
+          returnFocusRef={guardReturnFocusRef}
           onReset={() => {
             UnsavedChangesDialog.reset();
           }}
           onDismiss={() => {
-            const onCancel = pendingNav.onCancel;
+            pendingCancelRef.current = pendingNav.onCancel ?? null;
             setPendingNav(null);
             setGuardError(null);
-            onCancel?.();
           }}
         >
           <Suspense fallback={null}>
@@ -1016,14 +1029,15 @@ function AuthenticatedWorkspaceContent({
               saveDisabledReason={pendingNav.saveDisabledReason}
               saving={guardSaving}
               saveError={guardError}
+              returnFocusRef={guardReturnFocusRef}
               onStay={() => {
-                const onCancel = pendingNav.onCancel;
+                pendingCancelRef.current = pendingNav.onCancel ?? null;
                 setPendingNav(null);
                 setGuardError(null);
-                onCancel?.();
               }}
               onDiscard={() => {
                 const pending = pendingNav;
+                pendingCancelRef.current = null;
                 dirtyGuardRef.current?.discard();
                 registerDirtyGuard(null);
                 setPendingNav(null);
@@ -1041,6 +1055,7 @@ function AuthenticatedWorkspaceContent({
                   .save()
                   .then(() => {
                     if (activeUserIdRef.current !== sessionUserId) return;
+                    pendingCancelRef.current = null;
                     registerDirtyGuard(null);
                     setGuardSaving(false);
                     setPendingNav(null);

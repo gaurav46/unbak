@@ -1987,3 +1987,407 @@ async fn scheduler_timeout_watchdog_reaps_partitions_and_runs_and_rejects_heartb
         .expect("run_pipe present");
     assert_eq!(updated_run_pipe.consecutive_failures, 1);
 }
+
+#[tokio::test]
+async fn scheduler_run_timeout_auto_disables_schedule_and_records_audit() {
+    let fx = setup_fixture().await;
+
+    let (st, pipe_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "run-timeout-auto-disable-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+            "schedule_cron": "0 * * * *",
+            "schedule_enabled": true,
+            "run_timeout_secs": 120,
+            "partition_timeout_secs": 60
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create pipe: {pipe_body}");
+    let pipe: Pipeline = serde_json::from_value(pipe_body).expect("pipeline");
+    assert!(pipe.schedule_enabled);
+    assert!(pipe.next_run_at.is_some());
+
+    let (st, patch_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "failure_warning_count": 1,
+            "failure_warning_window_hours": 1,
+            "failure_auto_disable_count": 2,
+            "failure_auto_disable_window_hours": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "patch schedule: {patch_body}");
+
+    // First run times out -> increments consecutive_failures to 1, schedule stays enabled.
+    let (st, run1_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "partition_count": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "run1: {run1_body}");
+    let run1: Run = serde_json::from_value(run1_body).expect("run1");
+
+    let t1 = run1.started_at + SignedDuration::from_secs(121);
+    run_scheduler_tick(fx.store.as_ref(), &fx.events, t1)
+        .await
+        .expect("tick run1 timeout");
+
+    let after_first = fx
+        .store
+        .list_pipelines()
+        .await
+        .expect("list pipelines")
+        .into_iter()
+        .find(|p| p.id == pipe.id)
+        .expect("pipeline after first timeout");
+    assert_eq!(after_first.consecutive_failures, 1);
+    assert_eq!(after_first.first_failure_at, Some(t1));
+    assert!(after_first.schedule_enabled);
+    assert_eq!(after_first.auto_disabled_at, None);
+
+    // Second run times out at least 1 hour later -> trips auto-disable.
+    let (st, run2_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "partition_count": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "run2: {run2_body}");
+    let run2: Run = serde_json::from_value(run2_body).expect("run2");
+
+    let t2 = t1 + SignedDuration::from_hours(1);
+    run_scheduler_tick(fx.store.as_ref(), &fx.events, t2)
+        .await
+        .expect("tick run2 timeout");
+
+    let disabled = fx
+        .store
+        .list_pipelines()
+        .await
+        .expect("list pipelines")
+        .into_iter()
+        .find(|p| p.id == pipe.id)
+        .expect("disabled pipeline");
+    assert_eq!(disabled.consecutive_failures, 2);
+    assert!(!disabled.schedule_enabled);
+    assert_eq!(disabled.next_run_at, None);
+    assert!(
+        disabled
+            .schedules
+            .iter()
+            .all(|s| !s.enabled && s.next_run_at.is_none()),
+        "all schedule entries must be disabled"
+    );
+    assert_eq!(disabled.auto_disabled_at, Some(t2));
+    let reason = disabled
+        .auto_disable_reason
+        .as_deref()
+        .expect("auto_disable_reason");
+    assert!(
+        reason.contains("2 consecutive failures"),
+        "reason: {reason}"
+    );
+    assert!(reason.contains("1 hour"), "reason: {reason}");
+    assert!(reason.contains("timeout"), "reason: {reason}");
+
+    // Audit log must contain pipeline.schedule.auto_disabled before run.timeout for run2.
+    let verify: AuditVerifyResponse = fx.store.verify_audit_log().await.expect("verify audit");
+    assert!(verify.chain_valid);
+    assert!(verify.pqc_signatures_valid);
+    let audit: AuditListResponse = fx
+        .store
+        .list_audit(unbak_server::AuditListParams {
+            limit: Some(100),
+            ..Default::default()
+        })
+        .await
+        .expect("list audit");
+    let auto_disable_entry = audit
+        .entries
+        .iter()
+        .find(|e| {
+            e.action == "pipeline.schedule.auto_disabled"
+                && e.resource_id == pipe.id.to_string()
+                && e.metadata.get("run_id") == Some(&json!(run2.id))
+        })
+        .expect("expected pipeline.schedule.auto_disabled audit entry");
+    assert_eq!(auto_disable_entry.actor_role, "system:scheduler");
+    assert_eq!(auto_disable_entry.resource_kind, "pipeline");
+    assert_eq!(
+        auto_disable_entry.metadata.get("pipeline_id"),
+        Some(&json!(pipe.id))
+    );
+    assert_eq!(
+        auto_disable_entry.metadata.get("consecutive_failures"),
+        Some(&json!(2))
+    );
+    assert_eq!(
+        auto_disable_entry.metadata.get("window_hours"),
+        Some(&json!(1))
+    );
+    assert_eq!(
+        auto_disable_entry.metadata.get("error_kind"),
+        Some(&json!("timeout"))
+    );
+    assert_eq!(
+        auto_disable_entry.metadata.get("reason"),
+        Some(&json!(reason))
+    );
+
+    let run_timeout_entry = audit
+        .entries
+        .iter()
+        .find(|e| e.action == "run.timeout" && e.resource_id == run2.id.to_string())
+        .expect("expected run.timeout audit entry");
+    assert!(
+        auto_disable_entry.seq < run_timeout_entry.seq,
+        "pipeline.schedule.auto_disabled (seq={}) must precede run.timeout (seq={})",
+        auto_disable_entry.seq,
+        run_timeout_entry.seq
+    );
+
+    // Schedule index parity: scheduler must not fire the auto-disabled pipeline.
+    let scheduled_outcomes = fx
+        .store
+        .evaluate_scheduled_pipelines(t2 + SignedDuration::from_hours(2))
+        .await
+        .expect("evaluate_scheduled_pipelines");
+    assert!(
+        scheduled_outcomes.is_empty(),
+        "auto-disabled pipeline must not fire on subsequent scheduler ticks"
+    );
+}
+
+#[tokio::test]
+async fn scheduler_partition_timeout_exhaustion_auto_disables_schedule_and_records_audit() {
+    let fx = setup_fixture().await;
+
+    let (st, pipe_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&fx.operator_tok),
+        Some(json!({
+            "name": "part-timeout-auto-disable-pipe",
+            "connection_id": fx.connection_id,
+            "sink_id": fx.sink_id,
+            "policy_id": fx.policy_id,
+            "policy_version": 1,
+            "target_mode": "lake",
+            "schedule_cron": "0 * * * *",
+            "schedule_enabled": true,
+            "retry_max_attempts": 1,
+            "partition_timeout_secs": 60
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "create pipe: {pipe_body}");
+    let pipe: Pipeline = serde_json::from_value(pipe_body).expect("pipeline");
+
+    let (st, patch_body) = send_json(
+        &fx.app,
+        Method::PATCH,
+        &format!("/api/pipelines/{}/schedule", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "failure_warning_count": 1,
+            "failure_warning_window_hours": 1,
+            "failure_auto_disable_count": 2,
+            "failure_auto_disable_window_hours": 1
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "patch schedule: {patch_body}");
+
+    // First run: partition times out and exhausts its single attempt.
+    let (st, run1_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "partition_count": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "run1: {run1_body}");
+    let run1: Run = serde_json::from_value(run1_body).expect("run1");
+
+    let t0 = jiff::Timestamp::now();
+    let _leased1 = fx
+        .store
+        .lease_next_partition(
+            LeasePartitionRequest {
+                worker_id: "worker-stuck-1".to_owned(),
+                run_id: Some(run1.id),
+                lease_ttl_secs: Some(300),
+            },
+            t0,
+        )
+        .await
+        .expect("lease1")
+        .expect("partition1");
+
+    let t1 = t0 + SignedDuration::from_secs(61);
+    run_scheduler_tick(fx.store.as_ref(), &fx.events, t1)
+        .await
+        .expect("tick partition1 timeout exhaustion");
+
+    let after_first = fx
+        .store
+        .list_pipelines()
+        .await
+        .expect("list pipelines")
+        .into_iter()
+        .find(|p| p.id == pipe.id)
+        .expect("pipeline after first partition exhaustion");
+    assert_eq!(after_first.consecutive_failures, 1);
+    assert_eq!(after_first.first_failure_at, Some(t1));
+    assert!(after_first.schedule_enabled);
+    assert_eq!(after_first.auto_disabled_at, None);
+
+    // Second run: partition times out >= 1 hour later -> trips auto-disable.
+    let (st, run2_body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", pipe.id),
+        Some(&fx.operator_tok),
+        Some(json!({ "partition_count": 1 })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "run2: {run2_body}");
+    let run2: Run = serde_json::from_value(run2_body).expect("run2");
+
+    let t_lease2 = t1 + SignedDuration::from_hours(1);
+    let leased2 = fx
+        .store
+        .lease_next_partition(
+            LeasePartitionRequest {
+                worker_id: "worker-stuck-2".to_owned(),
+                run_id: Some(run2.id),
+                lease_ttl_secs: Some(300),
+            },
+            t_lease2,
+        )
+        .await
+        .expect("lease2")
+        .expect("partition2");
+
+    let t2 = t_lease2 + SignedDuration::from_secs(61);
+    run_scheduler_tick(fx.store.as_ref(), &fx.events, t2)
+        .await
+        .expect("tick partition2 timeout exhaustion");
+
+    let disabled = fx
+        .store
+        .list_pipelines()
+        .await
+        .expect("list pipelines")
+        .into_iter()
+        .find(|p| p.id == pipe.id)
+        .expect("disabled pipeline");
+    assert_eq!(disabled.consecutive_failures, 2);
+    assert!(!disabled.schedule_enabled);
+    assert_eq!(disabled.next_run_at, None);
+    assert!(
+        disabled
+            .schedules
+            .iter()
+            .all(|s| !s.enabled && s.next_run_at.is_none()),
+        "all schedule entries must be disabled"
+    );
+    assert_eq!(disabled.auto_disabled_at, Some(t2));
+    let reason = disabled
+        .auto_disable_reason
+        .as_deref()
+        .expect("auto_disable_reason");
+    assert!(
+        reason.contains("2 consecutive failures"),
+        "reason: {reason}"
+    );
+    assert!(reason.contains("1 hour"), "reason: {reason}");
+    assert!(reason.contains("timeout"), "reason: {reason}");
+
+    // Audit log must contain pipeline.schedule.auto_disabled before partition.timeout for run2.
+    let verify: AuditVerifyResponse = fx.store.verify_audit_log().await.expect("verify audit");
+    assert!(verify.chain_valid);
+    assert!(verify.pqc_signatures_valid);
+    let audit: AuditListResponse = fx
+        .store
+        .list_audit(unbak_server::AuditListParams {
+            limit: Some(100),
+            ..Default::default()
+        })
+        .await
+        .expect("list audit");
+    let auto_disable_entry = audit
+        .entries
+        .iter()
+        .find(|e| {
+            e.action == "pipeline.schedule.auto_disabled"
+                && e.resource_id == pipe.id.to_string()
+                && e.metadata.get("run_id") == Some(&json!(run2.id))
+        })
+        .expect("expected pipeline.schedule.auto_disabled audit entry");
+    assert_eq!(auto_disable_entry.actor_role, "system:scheduler");
+    assert_eq!(auto_disable_entry.resource_kind, "pipeline");
+    assert_eq!(
+        auto_disable_entry.metadata.get("pipeline_id"),
+        Some(&json!(pipe.id))
+    );
+    assert_eq!(
+        auto_disable_entry.metadata.get("consecutive_failures"),
+        Some(&json!(2))
+    );
+    assert_eq!(
+        auto_disable_entry.metadata.get("window_hours"),
+        Some(&json!(1))
+    );
+    assert_eq!(
+        auto_disable_entry.metadata.get("error_kind"),
+        Some(&json!("timeout"))
+    );
+    assert_eq!(
+        auto_disable_entry.metadata.get("reason"),
+        Some(&json!(reason))
+    );
+
+    let part_timeout_entry = audit
+        .entries
+        .iter()
+        .find(|e| e.action == "partition.timeout" && e.resource_id == leased2.id.to_string())
+        .expect("expected partition.timeout audit entry");
+    assert!(
+        auto_disable_entry.seq < part_timeout_entry.seq,
+        "pipeline.schedule.auto_disabled (seq={}) must precede partition.timeout (seq={})",
+        auto_disable_entry.seq,
+        part_timeout_entry.seq
+    );
+
+    // Schedule index parity: scheduler must not fire the auto-disabled pipeline.
+    let scheduled_outcomes = fx
+        .store
+        .evaluate_scheduled_pipelines(t2 + SignedDuration::from_hours(2))
+        .await
+        .expect("evaluate_scheduled_pipelines");
+    assert!(
+        scheduled_outcomes.is_empty(),
+        "auto-disabled pipeline must not fire on subsequent scheduler ticks"
+    );
+}

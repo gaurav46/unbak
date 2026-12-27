@@ -125,6 +125,7 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
   const clientRef = useRef<RealtimeClient | null>(null);
   const coalescerRef = useRef<InvalidationCoalescer | null>(null);
   const userRef = useRef(user);
+  const previousUserIdRef = useRef<string | null>(null);
   const transportStateRef = useRef<RealtimeConnectionState>('disconnected');
   const syncGenerationRef = useRef(0);
 
@@ -451,9 +452,15 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
 
   // Connect or disconnect the SharedWorker WebSocket as the authenticated session changes.
   useEffect(() => {
+    const previousUserId = previousUserIdRef.current;
+    const isSameUserTokenRotation = Boolean(user && userId && previousUserId === userId);
+    previousUserIdRef.current = user && userId ? userId : null;
+
     syncGenerationRef.current += 1;
     clearAllToastTimers();
-    coalescerRef.current?.clear();
+    if (!isSameUserTokenRotation) {
+      coalescerRef.current?.clear();
+    }
     const client = clientRef.current;
     if (!client) return;
     if (!user || !userId) {
@@ -463,6 +470,8 @@ export function RealtimeProvider({ children, clientOptions }: RealtimeProviderPr
     }
     const token = getBearerToken();
     if (!token) {
+      previousUserIdRef.current = null;
+      coalescerRef.current?.clear();
       client.disconnect();
       return;
     }

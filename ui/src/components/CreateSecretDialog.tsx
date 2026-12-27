@@ -155,6 +155,7 @@ export function CreateSecretDialog({
     tlsKey?: string;
   }>({});
   const [serverError, setServerError] = useState<string | null>(null);
+  const submittingRef = useRef(false);
   const nameInputRef = useRef<HTMLInputElement | null>(null);
 
   const syncKey = `${open}:${effectiveDefaultPurpose}:${defaultSshCredentialMode}:${defaultConnectionCredentialFormat}`;
@@ -200,6 +201,7 @@ export function CreateSecretDialog({
 
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
+    if (isSubmitting || submittingRef.current) return;
     const trimmedName = name.trim();
     const trimmedKek = displayedKekId.trim();
     const nextFieldErrors: {
@@ -277,10 +279,10 @@ export function CreateSecretDialog({
 
     setFieldErrors({});
     setServerError(null);
-    let pqcEncryptedSecret: PqcEncryptedEnvelope | null = null;
-
-    if (!isServerGenerated && secretPayload !== null) {
-      try {
+    submittingRef.current = true;
+    try {
+      let pqcEncryptedSecret: PqcEncryptedEnvelope | null = null;
+      if (!isServerGenerated && secretPayload !== null) {
         setSealing(true);
         const { kemKey, challenges } = await acquirePqcChallengeContext();
         pqcEncryptedSecret = await sealSecretForUpload(
@@ -290,39 +292,30 @@ export function CreateSecretDialog({
           challenges[0]!.challenge,
           secretPayload,
         );
-      } catch (err) {
-        setServerError(errorMessage(err));
-        return;
-      } finally {
-        setSealing(false);
       }
-    }
 
-    createKey.mutate(
-      {
+      const created = await createKey.mutateAsync({
         name: trimmedName,
         purpose,
         kek_id: trimmedKek || null,
         ciphertext_hex: null,
         wrapped_dek_hex: null,
         pqc_encrypted_secret: pqcEncryptedSecret,
-      },
-      {
-        onSuccess: (created) => {
-          setName('');
-          setSecretValue('');
-          setConnectionCredential(
-            createEmptyConnectionCredential(defaultConnectionCredentialFormat),
-          );
-          setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
-          setTlsClientCert(createEmptyTlsClientCert());
-          setFieldErrors({});
-          setServerError(null);
-          onCreated(created);
-        },
-        onError: (err) => setServerError(errorMessage(err)),
-      },
-    );
+      });
+      setName('');
+      setSecretValue('');
+      setConnectionCredential(createEmptyConnectionCredential(defaultConnectionCredentialFormat));
+      setSshCredential(createEmptySshCredential(defaultSshCredentialMode));
+      setTlsClientCert(createEmptyTlsClientCert());
+      setFieldErrors({});
+      setServerError(null);
+      onCreated(created);
+    } catch (err) {
+      setServerError(errorMessage(err));
+    } finally {
+      submittingRef.current = false;
+      setSealing(false);
+    }
   };
 
   return (

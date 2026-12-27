@@ -135,6 +135,7 @@ export function EditSecretDialog({
     reason?: string;
   }>({});
   const [serverError, setServerError] = useState<string | null>(null);
+  const submittingRef = useRef(false);
   const [prevSessionId, setPrevSessionId] = useState<string | null>(null);
   const [openedBaseline, setOpenedBaseline] = useState<{
     id: string;
@@ -211,7 +212,7 @@ export function EditSecretDialog({
 
   const handleSubmit = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
-    if (!secret) return;
+    if (!secret || isSubmitting || submittingRef.current) return;
 
     const trimmedName = name.trim();
     const trimmedReason = reason.trim();
@@ -313,10 +314,10 @@ export function EditSecretDialog({
 
     setFieldErrors({});
     setServerError(null);
-    let pqcEncryptedSecret: PqcEncryptedEnvelope | null = null;
-
-    if (secretPayload !== null) {
-      try {
+    submittingRef.current = true;
+    try {
+      let pqcEncryptedSecret: PqcEncryptedEnvelope | null = null;
+      if (secretPayload !== null) {
         setSealing(true);
         let challengeRes = await apiCall('post', '/crypto/pqc-challenge');
         const pqcKeys = await apiCall('get', '/crypto/pqc-keys');
@@ -330,16 +331,9 @@ export function EditSecretDialog({
           challengeRes.challenge,
           secretPayload,
         );
-      } catch (err) {
-        setServerError(errorMessage(err));
-        return;
-      } finally {
-        setSealing(false);
       }
-    }
 
-    updateKey.mutate(
-      {
+      const updated = await updateKey.mutateAsync({
         secretId: secret.id,
         body: {
           name: nameChanged ? trimmedName : null,
@@ -347,21 +341,21 @@ export function EditSecretDialog({
           pqc_encrypted_secret: pqcEncryptedSecret,
           reason: trimmedReason,
         },
-      },
-      {
-        onSuccess: (updated) => {
-          setSecretValue('');
-          setConnectionCredential(createEmptyConnectionCredential('raw'));
-          setSshCredential(createEmptySshCredential('ssh_key'));
-          setTlsClientCert(createEmptyTlsClientCert());
-          setReason('');
-          setFieldErrors({});
-          setServerError(null);
-          onUpdated(updated, hasNewValue);
-        },
-        onError: (err) => setServerError(errorMessage(err)),
-      },
-    );
+      });
+      setSecretValue('');
+      setConnectionCredential(createEmptyConnectionCredential('raw'));
+      setSshCredential(createEmptySshCredential('ssh_key'));
+      setTlsClientCert(createEmptyTlsClientCert());
+      setReason('');
+      setFieldErrors({});
+      setServerError(null);
+      onUpdated(updated, hasNewValue);
+    } catch (err) {
+      setServerError(errorMessage(err));
+    } finally {
+      submittingRef.current = false;
+      setSealing(false);
+    }
   };
 
   return (

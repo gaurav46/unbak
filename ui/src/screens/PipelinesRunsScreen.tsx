@@ -186,6 +186,8 @@ import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/g
 import { summarizeRunPartitions } from '../lib/runPartitions';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
+import { usePendingSet } from '../lib/usePendingSet';
+import { useSubmissionLock } from '../lib/useSubmissionLock';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
 import {
   DEFAULT_PRESET_CRON,
@@ -210,6 +212,12 @@ import {
   formatShortHash,
   formatTimestamp,
 } from '../lib/format';
+import {
+  formatDestinationKind,
+  formatReadMode,
+  formatRunStatus,
+  formatTargetMode,
+} from '../lib/presentation';
 import {
   buildStaticTableRollups,
   computeElapsedSeconds,
@@ -406,7 +414,7 @@ export function PipelinesRunsScreen({
   );
   const [cloneSource, setCloneSource] = useState<Pipeline | null>(null);
   const [importModalOpen, setImportModalOpen] = useState(false);
-  const [exportingPipelineId, setExportingPipelineId] = useState<string | null>(null);
+  const exportingPipelines = usePendingSet<string>();
   const exportPipeline = useExportPipeline();
   const [runOptionsTarget, setRunOptionsTarget] = useState<{
     pipeline: Pipeline;
@@ -1664,7 +1672,8 @@ export function PipelinesRunsScreen({
                                   <strong>
                                     {nameOf(policies, pipe.policy_id)} v{pipe.policy_version}
                                   </strong>{' '}
-                                  → {nameOf(sinks, pipe.sink_id)} ({pipe.target_mode})
+                                  → {nameOf(sinks, pipe.sink_id)} (
+                                  {formatTargetMode(pipe.target_mode)})
                                 </p>
                                 <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
                                   <span
@@ -1833,14 +1842,12 @@ export function PipelinesRunsScreen({
                               <OutlinedButton
                                 disabled={!canReadCatalog}
                                 disabledReason="Exporting pipeline JSON requires catalog read access."
-                                aria-disabled={exportingPipelineId === pipe.id ? 'true' : undefined}
-                                aria-busy={exportingPipelineId === pipe.id ? 'true' : undefined}
+                                pending={exportingPipelines.isPending(pipe.id)}
                                 onClick={() => {
-                                  if (exportingPipelineId === pipe.id) return;
-                                  setActionError(null);
-                                  setExportingPipelineId(pipe.id);
-                                  exportPipeline.mutate(pipe.id, {
-                                    onSuccess: (exported) => {
+                                  void exportingPipelines.run(pipe.id, async () => {
+                                    setActionError(null);
+                                    try {
+                                      const exported = await exportPipeline.mutateAsync(pipe.id);
                                       const slug =
                                         pipe.name
                                           .replace(/[^a-zA-Z0-9._-]+/g, '-')
@@ -1851,22 +1858,18 @@ export function PipelinesRunsScreen({
                                         'application/json;charset=utf-8',
                                       );
                                       announce(`Exported pipeline "${pipe.name}" to ${slug}.json.`);
-                                    },
-                                    onError: (err) => {
+                                    } catch (err) {
                                       setActionError(errorMessage(err));
-                                    },
-                                    onSettled: () => {
-                                      setExportingPipelineId((cur) =>
-                                        cur === pipe.id ? null : cur,
-                                      );
-                                    },
+                                    }
                                   });
                                 }}
                                 aria-label={`Export JSON for ${pipe.name}`}
                                 size="sm"
                               >
                                 <Download className="h-3 w-3" aria-hidden="true" />
-                                {exportingPipelineId === pipe.id ? 'Exporting…' : 'Export JSON'}
+                                {exportingPipelines.isPending(pipe.id)
+                                  ? 'Exporting…'
+                                  : 'Export JSON'}
                               </OutlinedButton>
                               <OutlinedButton
                                 disabled={!canCreate}
@@ -2133,7 +2136,7 @@ export function PipelinesRunsScreen({
           </div>
           <div className="text-xs text-slate-700 flex flex-wrap gap-x-5 gap-y-1">
             <span>
-              Read mode: <strong>{plan.read_mode}</strong>
+              Read mode: <strong>{formatReadMode(plan.read_mode)}</strong>
             </span>
             <span>
               Partitions: <strong>{plan.partition_count}</strong>
@@ -2230,7 +2233,7 @@ export function PipelinesRunsScreen({
               <option value="">All statuses</option>
               {RUN_STATUS_OPTIONS.map((status) => (
                 <option key={status} value={status}>
-                  {status}
+                  {formatRunStatus(status)}
                 </option>
               ))}
             </Select>
@@ -2944,7 +2947,7 @@ function ClearDestinationModal({
             <p className="leading-relaxed">
               This empties destination tables in{' '}
               <span className="font-semibold">
-                {sinkName} ({pipeline.target_mode})
+                {sinkName} ({formatTargetMode(pipeline.target_mode)})
               </span>{' '}
               without reading source data or changing the approved policy.
               {hasEstimatedImpact && (
@@ -6507,6 +6510,7 @@ function CreatePipelineForm({
   const pipelinesQuery = usePipelines();
   const allPipelines = pipelinesQuery.data ?? EMPTY_PIPELINES;
   const create = useCreatePipeline();
+  const createLock = useSubmissionLock();
   const [name, setName] = useState('');
   const [policyId, setPolicyId] = useState(() => initialPolicyId ?? '');
   const [selectedVersion, setSelectedVersion] = useState<number | null>(null);
@@ -6659,6 +6663,7 @@ function CreatePipelineForm({
 
   const submit = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (createLock.isLocked() || create.isPending) return;
     if (isScheduleInvalid && firstInvalidRow && expandedScheduleKey !== firstInvalidRow.row.key) {
       flushSync(() => {
         setExpandedScheduleKey(firstInvalidRow.row.key);
@@ -6698,34 +6703,45 @@ function CreatePipelineForm({
     ) {
       return;
     }
+    const release = createLock.acquire();
+    if (!release) return;
     setError(null);
     const primaryProjected =
       currentSerializedSchedules.find((s) => s.enabled) ?? currentSerializedSchedules[0] ?? null;
-    create.mutate(
-      {
-        name: name.trim(),
-        policy_id: policy.id,
-        policy_version: effectiveVersion,
-        connection_id: policy.connection_id,
-        sink_id: policy.sink_id,
-        target_mode: policy.target_mode,
-        ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
-        pre_run_freshness_check_enabled: hasAnyScheduledRow
-          ? effectivePreRunFreshnessEnabled
-          : false,
-        pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
-        schedules: currentSerializedSchedules,
-        schedule_cron: primaryProjected ? primaryProjected.cron : null,
-        schedule_timezone: primaryProjected ? (primaryProjected.timezone ?? null) : null,
-        ...(effectiveNamingMode ? { destination_namespace_mode: effectiveNamingMode } : {}),
-        destination_namespace_format:
-          effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
-        destination_table_prefix: namingDraft.tablePrefix.trim() || null,
-        post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
-        ...(tagIds.length > 0 ? { tag_ids: tagIds } : {}),
-      },
-      { onSuccess: onDone, onError: (err) => setError(errorMessage(err)) },
-    );
+    try {
+      create.mutate(
+        {
+          name: name.trim(),
+          policy_id: policy.id,
+          policy_version: effectiveVersion,
+          connection_id: policy.connection_id,
+          sink_id: policy.sink_id,
+          target_mode: policy.target_mode,
+          ...(driftPolicy ? { drift_policy: driftPolicy } : {}),
+          pre_run_freshness_check_enabled: hasAnyScheduledRow
+            ? effectivePreRunFreshnessEnabled
+            : false,
+          pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
+          schedules: currentSerializedSchedules,
+          schedule_cron: primaryProjected ? primaryProjected.cron : null,
+          schedule_timezone: primaryProjected ? (primaryProjected.timezone ?? null) : null,
+          ...(effectiveNamingMode ? { destination_namespace_mode: effectiveNamingMode } : {}),
+          destination_namespace_format:
+            effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
+          destination_table_prefix: namingDraft.tablePrefix.trim() || null,
+          post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
+          ...(tagIds.length > 0 ? { tag_ids: tagIds } : {}),
+        },
+        {
+          onSuccess: onDone,
+          onError: (err) => setError(errorMessage(err)),
+          onSettled: release,
+        },
+      );
+    } catch (err) {
+      release();
+      throw err;
+    }
   };
 
   return (
@@ -7041,7 +7057,7 @@ function CreatePipelineForm({
             isScheduleInvalid ||
             !namingValidation.isValid
           }
-          pending={create.isPending}
+          pending={createLock.isPending || create.isPending}
           pendingLabel="Creating…"
         >
           Create Pipeline
@@ -8973,7 +8989,7 @@ function RunDetail({
           </div>
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-xs text-slate-600 tabular-nums">
-              Read mode <strong>{run.read_mode}</strong>
+              Read mode <strong>{formatReadMode(run.read_mode)}</strong>
               {' · '}Duration{' '}
               <strong>
                 <RunDurationValue
@@ -9983,7 +9999,9 @@ function RunDetail({
                                 {item.on_failure === 'fail_run' ? 'Fail run' : 'Warn & continue'}
                               </div>
                             </td>
-                            <td className="px-3 py-2.5 text-slate-700">{item.destination_kind}</td>
+                            <td className="px-3 py-2.5 text-slate-700">
+                              {formatDestinationKind(item.destination_kind)}
+                            </td>
                             <td className="px-3 py-2.5">
                               <PostJobScriptStatusBadge status={item.status} />
                             </td>
@@ -10870,7 +10888,7 @@ function ReadOnlyTargetModeField({ targetMode }: { targetMode: TargetMode | null
         className="mt-1 flex min-h-[30px] items-center gap-2 rounded-md border border-slate-200 bg-slate-100/80 px-2.5 py-1"
       >
         <span className="inline-flex items-center rounded-full bg-slate-200/80 px-2 py-0.5 font-mono text-[11px] font-medium text-slate-700">
-          {targetMode ?? '—'}
+          {targetMode ? formatTargetMode(targetMode) : '—'}
         </span>
         <span className="text-[11px] text-slate-600">Inherited from policy</span>
       </div>
