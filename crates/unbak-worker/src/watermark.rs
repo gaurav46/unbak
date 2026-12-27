@@ -2,11 +2,15 @@
 //! [`unbak_policy::TableMode::Incremental`] tables.
 
 use std::collections::BTreeMap;
-use std::sync::{Arc, Mutex};
+#[cfg(test)]
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
+use arrow_array::builder::BooleanBufferBuilder;
 use arrow_array::{
-    Array, BooleanArray, Date32Array, Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch,
-    TimestampMicrosecondArray, TimestampNanosecondArray, UInt8Array,
+    Array, ArrowPrimitiveType, BooleanArray, Date32Array, Int8Array, Int16Array, Int32Array,
+    Int64Array, PrimitiveArray, RecordBatch, TimestampMicrosecondArray, TimestampNanosecondArray,
+    UInt8Array,
 };
 use arrow_schema::{DataType, SchemaRef, TimeUnit};
 use arrow_select::filter::filter_record_batch;
@@ -259,6 +263,9 @@ pub struct WatermarkFilterAndTrackTransform {
     watermark_column: String,
     threshold: Option<(WatermarkValue, bool)>,
     tracker: WatermarkTracker,
+    cached_col_idx: OnceLock<usize>,
+    #[cfg(test)]
+    filter_calls: Arc<AtomicUsize>,
 }
 
 impl WatermarkFilterAndTrackTransform {
@@ -273,7 +280,38 @@ impl WatermarkFilterAndTrackTransform {
             watermark_column,
             threshold,
             tracker,
+            cached_col_idx: OnceLock::new(),
+            #[cfg(test)]
+            filter_calls: Arc::new(AtomicUsize::new(0)),
         }
+    }
+
+    #[cfg(test)]
+    fn filter_call_count(&self) -> usize {
+        self.filter_calls.load(Ordering::Relaxed)
+    }
+
+    fn resolve_watermark_column_index(&self, schema: &SchemaRef) -> CoreResult<usize> {
+        if let Some(&idx) = self.cached_col_idx.get()
+            && schema
+                .fields()
+                .get(idx)
+                .is_some_and(|field| field.name() == &self.watermark_column)
+        {
+            return Ok(idx);
+        }
+
+        let idx = schema.index_of(&self.watermark_column).map_err(|_| {
+            Error::data(
+                "watermark_filter_and_track",
+                format!(
+                    "watermark column `{}` missing from source batch",
+                    self.watermark_column
+                ),
+            )
+        })?;
+        let _ = self.cached_col_idx.set(idx);
+        Ok(idx)
     }
 }
 
@@ -291,99 +329,333 @@ impl Transform for WatermarkFilterAndTrackTransform {
             return Ok(batch);
         }
 
-        let col_idx = batch
-            .schema()
-            .index_of(&self.watermark_column)
-            .map_err(|_| {
-                Error::data(
-                    "watermark_filter_and_track",
-                    format!(
-                        "watermark column `{}` missing from source batch",
-                        self.watermark_column
-                    ),
-                )
-            })?;
+        let col_idx = self.resolve_watermark_column_index(batch.schema_ref())?;
 
-        let filtered = if let Some((threshold, inclusive)) = self.threshold {
-            let mask = evaluate_watermark_mask(
+        if let Some((threshold, inclusive)) = self.threshold {
+            match evaluate_watermark_and_max(
                 batch.column(col_idx).as_ref(),
                 &self.watermark_column,
                 threshold,
                 inclusive,
-            )?;
-            filter_record_batch(&batch, &mask)
-                .map_err(|err| Error::arrow("watermark_filter_and_track", &err))?
+            )? {
+                WatermarkEvalOutcome::AllMatch { max_watermark } => {
+                    if let Some(batch_max) = max_watermark {
+                        self.tracker.observe(batch_max);
+                    }
+                    Ok(batch)
+                }
+                WatermarkEvalOutcome::NoneMatch => Ok(RecordBatch::new_empty(batch.schema())),
+                WatermarkEvalOutcome::Partial {
+                    mask,
+                    max_watermark,
+                } => {
+                    #[cfg(test)]
+                    self.filter_calls.fetch_add(1, Ordering::Relaxed);
+                    let filtered = filter_record_batch(&batch, &mask)
+                        .map_err(|err| Error::arrow("watermark_filter_and_track", &err))?;
+                    if let Some(batch_max) = max_watermark {
+                        self.tracker.observe(batch_max);
+                    }
+                    Ok(filtered)
+                }
+            }
         } else {
-            batch
-        };
-
-        if filtered.num_rows() == 0 {
-            return Ok(filtered);
+            let array = batch.column(col_idx);
+            if let Some(batch_max) = extract_max_watermark(array.as_ref(), &self.watermark_column)?
+            {
+                self.tracker.observe(batch_max);
+            }
+            Ok(batch)
         }
-
-        let array = filtered.column(col_idx);
-        if let Some(batch_max) = extract_max_watermark(array.as_ref(), &self.watermark_column)? {
-            self.tracker.observe(batch_max);
-        }
-
-        Ok(filtered)
     }
 }
 
-fn evaluate_watermark_mask(
+#[derive(Debug)]
+enum WatermarkEvalOutcome {
+    AllMatch {
+        max_watermark: Option<WatermarkValue>,
+    },
+    NoneMatch,
+    Partial {
+        mask: BooleanArray,
+        max_watermark: Option<WatermarkValue>,
+    },
+}
+
+fn eval_primitive_slice<T, V>(
+    values: &[T],
+    threshold: V,
+    inclusive: bool,
+    to_comparable: impl Fn(T) -> V,
+    wrap: impl Fn(V) -> WatermarkValue,
+) -> WatermarkEvalOutcome
+where
+    T: Copy,
+    V: Copy + Ord,
+{
+    let Some((&first_raw, rest)) = values.split_first() else {
+        return WatermarkEvalOutcome::NoneMatch;
+    };
+
+    let len = values.len();
+    let first_val = to_comparable(first_raw);
+    let prefix_match = if inclusive {
+        first_val >= threshold
+    } else {
+        first_val > threshold
+    };
+
+    if prefix_match {
+        // Phase 1 (all-true prefix): tight scan with no mask builder or Option branching.
+        let mut max_val = first_val;
+        let mut split_idx = None;
+        for (offset, &raw) in rest.iter().enumerate() {
+            let v = to_comparable(raw);
+            let matched = if inclusive {
+                v >= threshold
+            } else {
+                v > threshold
+            };
+            if !matched {
+                split_idx = Some(offset + 1);
+                break;
+            }
+            if v > max_val {
+                max_val = v;
+            }
+        }
+
+        let Some(idx) = split_idx else {
+            return WatermarkEvalOutcome::AllMatch {
+                max_watermark: Some(wrap(max_val)),
+            };
+        };
+
+        // Phase 2 (partial tail): backfill matching prefix, then append remaining bits.
+        let mut builder = BooleanBufferBuilder::new(len);
+        builder.append_n(idx, true);
+        builder.append(false);
+        for &raw in &values[idx + 1..] {
+            let v = to_comparable(raw);
+            let matched = if inclusive {
+                v >= threshold
+            } else {
+                v > threshold
+            };
+            if matched && v > max_val {
+                max_val = v;
+            }
+            builder.append(matched);
+        }
+        WatermarkEvalOutcome::Partial {
+            mask: BooleanArray::new(builder.finish(), None),
+            max_watermark: Some(wrap(max_val)),
+        }
+    } else {
+        // Phase 1 (all-false prefix): tight scan with no max tracking or mask builder.
+        let mut first_match: Option<(usize, V)> = None;
+        for (offset, &raw) in rest.iter().enumerate() {
+            let v = to_comparable(raw);
+            let matched = if inclusive {
+                v >= threshold
+            } else {
+                v > threshold
+            };
+            if matched {
+                first_match = Some((offset + 1, v));
+                break;
+            }
+        }
+
+        let Some((idx, mut max_val)) = first_match else {
+            return WatermarkEvalOutcome::NoneMatch;
+        };
+
+        // Phase 2 (partial tail): backfill non-matching prefix, then append remaining bits.
+        let mut builder = BooleanBufferBuilder::new(len);
+        builder.append_n(idx, false);
+        builder.append(true);
+        for &raw in &values[idx + 1..] {
+            let v = to_comparable(raw);
+            let matched = if inclusive {
+                v >= threshold
+            } else {
+                v > threshold
+            };
+            if matched && v > max_val {
+                max_val = v;
+            }
+            builder.append(matched);
+        }
+        WatermarkEvalOutcome::Partial {
+            mask: BooleanArray::new(builder.finish(), None),
+            max_watermark: Some(wrap(max_val)),
+        }
+    }
+}
+
+fn eval_primitive_with_nulls<T, V>(
+    mut iter: impl ExactSizeIterator<Item = Option<T>>,
+    threshold: V,
+    inclusive: bool,
+    to_comparable: impl Fn(T) -> V,
+    wrap: impl Fn(V) -> WatermarkValue,
+) -> WatermarkEvalOutcome
+where
+    V: Copy + Ord,
+{
+    let len = iter.len();
+    let Some(first_opt) = iter.next() else {
+        return WatermarkEvalOutcome::NoneMatch;
+    };
+
+    let mut max_val: Option<V> = None;
+    let prefix_match = match first_opt {
+        Some(raw) => {
+            let v = to_comparable(raw);
+            let ok = if inclusive {
+                v >= threshold
+            } else {
+                v > threshold
+            };
+            if ok {
+                max_val = Some(v);
+            }
+            ok
+        }
+        None => false,
+    };
+
+    let mut mask_builder: Option<BooleanBufferBuilder> = None;
+
+    for (offset, opt) in iter.enumerate() {
+        let matched = match opt {
+            Some(raw) => {
+                let v = to_comparable(raw);
+                let ok = if inclusive {
+                    v >= threshold
+                } else {
+                    v > threshold
+                };
+                if ok && max_val.is_none_or(|cur| v > cur) {
+                    max_val = Some(v);
+                }
+                ok
+            }
+            None => false,
+        };
+
+        if let Some(builder) = mask_builder.as_mut() {
+            builder.append(matched);
+        } else if matched != prefix_match {
+            let mut builder = BooleanBufferBuilder::new(len);
+            builder.append_n(offset + 1, prefix_match);
+            builder.append(matched);
+            mask_builder = Some(builder);
+        }
+    }
+
+    if let Some(mut builder) = mask_builder {
+        WatermarkEvalOutcome::Partial {
+            mask: BooleanArray::new(builder.finish(), None),
+            max_watermark: max_val.map(wrap),
+        }
+    } else if prefix_match {
+        WatermarkEvalOutcome::AllMatch {
+            max_watermark: max_val.map(wrap),
+        }
+    } else {
+        WatermarkEvalOutcome::NoneMatch
+    }
+}
+
+fn eval_primitive_array<P, V>(
+    arr: &PrimitiveArray<P>,
+    threshold: V,
+    inclusive: bool,
+    to_comparable: impl Fn(P::Native) -> V,
+    wrap: impl Fn(V) -> WatermarkValue,
+) -> WatermarkEvalOutcome
+where
+    P: ArrowPrimitiveType,
+    V: Copy + Ord,
+{
+    if arr.is_empty() || arr.null_count() == arr.len() {
+        return WatermarkEvalOutcome::NoneMatch;
+    }
+    if arr.null_count() == 0 {
+        eval_primitive_slice(arr.values(), threshold, inclusive, to_comparable, wrap)
+    } else {
+        eval_primitive_with_nulls(arr.iter(), threshold, inclusive, to_comparable, wrap)
+    }
+}
+
+fn evaluate_watermark_and_max(
     array: &dyn Array,
     column_name: &str,
     threshold: WatermarkValue,
     inclusive: bool,
-) -> CoreResult<BooleanArray> {
-    let cmp_i64 = |v: i64, t: i64| if inclusive { v >= t } else { v > t };
-    let cmp_i32 = |v: i32, t: i32| if inclusive { v >= t } else { v > t };
-
+) -> CoreResult<WatermarkEvalOutcome> {
     match (array.data_type(), threshold) {
         (DataType::Int8, WatermarkValue::Int(t)) => {
             let arr = array.as_any().downcast_ref::<Int8Array>().ok_or_else(|| {
                 Error::data("evaluate_watermark_mask", "failed to downcast Int8Array")
             })?;
-            Ok(arr
-                .iter()
-                .map(|opt| Some(opt.is_some_and(|v| cmp_i64(i64::from(v), t))))
-                .collect())
+            Ok(eval_primitive_array(
+                arr,
+                t,
+                inclusive,
+                i64::from,
+                WatermarkValue::Int,
+            ))
         }
         (DataType::Int16, WatermarkValue::Int(t)) => {
             let arr = array.as_any().downcast_ref::<Int16Array>().ok_or_else(|| {
                 Error::data("evaluate_watermark_mask", "failed to downcast Int16Array")
             })?;
-            Ok(arr
-                .iter()
-                .map(|opt| Some(opt.is_some_and(|v| cmp_i64(i64::from(v), t))))
-                .collect())
+            Ok(eval_primitive_array(
+                arr,
+                t,
+                inclusive,
+                i64::from,
+                WatermarkValue::Int,
+            ))
         }
         (DataType::Int32, WatermarkValue::Int(t)) => {
             let arr = array.as_any().downcast_ref::<Int32Array>().ok_or_else(|| {
                 Error::data("evaluate_watermark_mask", "failed to downcast Int32Array")
             })?;
-            Ok(arr
-                .iter()
-                .map(|opt| Some(opt.is_some_and(|v| cmp_i64(i64::from(v), t))))
-                .collect())
+            Ok(eval_primitive_array(
+                arr,
+                t,
+                inclusive,
+                i64::from,
+                WatermarkValue::Int,
+            ))
         }
         (DataType::Int64, WatermarkValue::Int(t)) => {
             let arr = array.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
                 Error::data("evaluate_watermark_mask", "failed to downcast Int64Array")
             })?;
-            Ok(arr
-                .iter()
-                .map(|opt| Some(opt.is_some_and(|v| cmp_i64(v, t))))
-                .collect())
+            Ok(eval_primitive_array(
+                arr,
+                t,
+                inclusive,
+                |v| v,
+                WatermarkValue::Int,
+            ))
         }
         (DataType::UInt8, WatermarkValue::Int(t)) => {
             let arr = array.as_any().downcast_ref::<UInt8Array>().ok_or_else(|| {
                 Error::data("evaluate_watermark_mask", "failed to downcast UInt8Array")
             })?;
-            Ok(arr
-                .iter()
-                .map(|opt| Some(opt.is_some_and(|v| cmp_i64(i64::from(v), t))))
-                .collect())
+            Ok(eval_primitive_array(
+                arr,
+                t,
+                inclusive,
+                i64::from,
+                WatermarkValue::Int,
+            ))
         }
         (DataType::Date32, WatermarkValue::DateDays(t)) => {
             let arr = array
@@ -392,10 +664,13 @@ fn evaluate_watermark_mask(
                 .ok_or_else(|| {
                     Error::data("evaluate_watermark_mask", "failed to downcast Date32Array")
                 })?;
-            Ok(arr
-                .iter()
-                .map(|opt| Some(opt.is_some_and(|v| cmp_i32(v, t))))
-                .collect())
+            Ok(eval_primitive_array(
+                arr,
+                t,
+                inclusive,
+                |v| v,
+                WatermarkValue::DateDays,
+            ))
         }
         (DataType::Timestamp(TimeUnit::Microsecond, _), WatermarkValue::TimestampMicros(t)) => {
             let arr = array
@@ -407,10 +682,13 @@ fn evaluate_watermark_mask(
                         "failed to downcast TimestampMicrosecondArray",
                     )
                 })?;
-            Ok(arr
-                .iter()
-                .map(|opt| Some(opt.is_some_and(|v| cmp_i64(v, t))))
-                .collect())
+            Ok(eval_primitive_array(
+                arr,
+                t,
+                inclusive,
+                |v| v,
+                WatermarkValue::TimestampMicros,
+            ))
         }
         (DataType::Timestamp(TimeUnit::Nanosecond, _), WatermarkValue::TimestampNanos(t)) => {
             let arr = array
@@ -422,10 +700,13 @@ fn evaluate_watermark_mask(
                         "failed to downcast TimestampNanosecondArray",
                     )
                 })?;
-            Ok(arr
-                .iter()
-                .map(|opt| Some(opt.is_some_and(|v| cmp_i64(v, t))))
-                .collect())
+            Ok(eval_primitive_array(
+                arr,
+                t,
+                inclusive,
+                |v| v,
+                WatermarkValue::TimestampNanos,
+            ))
         }
         (other, _) => Err(Error::data(
             "evaluate_watermark_mask",
@@ -434,6 +715,28 @@ fn evaluate_watermark_mask(
             ),
         )),
     }
+}
+
+fn extract_max_primitive<P>(
+    arr: &PrimitiveArray<P>,
+    wrap: impl Fn(P::Native) -> WatermarkValue,
+) -> Option<WatermarkValue>
+where
+    P: ArrowPrimitiveType,
+    P::Native: Ord,
+{
+    if arr.is_empty() || arr.null_count() == arr.len() {
+        return None;
+    }
+    let max_raw = if arr.null_count() == 0 {
+        let values = arr.values();
+        values
+            .split_first()
+            .map(|(&first, rest)| rest.iter().copied().fold(first, Ord::max))
+    } else {
+        arr.iter().flatten().max()
+    };
+    max_raw.map(wrap)
 }
 
 fn extract_max_watermark(
@@ -445,51 +748,39 @@ fn extract_max_watermark(
             let arr = array.as_any().downcast_ref::<Int8Array>().ok_or_else(|| {
                 Error::data("extract_max_watermark", "failed to downcast Int8Array")
             })?;
-            Ok(arr
-                .iter()
-                .flatten()
-                .map(i64::from)
-                .max()
-                .map(WatermarkValue::Int))
+            Ok(extract_max_primitive(arr, |v| {
+                WatermarkValue::Int(i64::from(v))
+            }))
         }
         DataType::Int16 => {
             let arr = array.as_any().downcast_ref::<Int16Array>().ok_or_else(|| {
                 Error::data("extract_max_watermark", "failed to downcast Int16Array")
             })?;
-            Ok(arr
-                .iter()
-                .flatten()
-                .map(i64::from)
-                .max()
-                .map(WatermarkValue::Int))
+            Ok(extract_max_primitive(arr, |v| {
+                WatermarkValue::Int(i64::from(v))
+            }))
         }
         DataType::Int32 => {
             let arr = array.as_any().downcast_ref::<Int32Array>().ok_or_else(|| {
                 Error::data("extract_max_watermark", "failed to downcast Int32Array")
             })?;
-            Ok(arr
-                .iter()
-                .flatten()
-                .map(i64::from)
-                .max()
-                .map(WatermarkValue::Int))
+            Ok(extract_max_primitive(arr, |v| {
+                WatermarkValue::Int(i64::from(v))
+            }))
         }
         DataType::Int64 => {
             let arr = array.as_any().downcast_ref::<Int64Array>().ok_or_else(|| {
                 Error::data("extract_max_watermark", "failed to downcast Int64Array")
             })?;
-            Ok(arr.iter().flatten().max().map(WatermarkValue::Int))
+            Ok(extract_max_primitive(arr, WatermarkValue::Int))
         }
         DataType::UInt8 => {
             let arr = array.as_any().downcast_ref::<UInt8Array>().ok_or_else(|| {
                 Error::data("extract_max_watermark", "failed to downcast UInt8Array")
             })?;
-            Ok(arr
-                .iter()
-                .flatten()
-                .map(i64::from)
-                .max()
-                .map(WatermarkValue::Int))
+            Ok(extract_max_primitive(arr, |v| {
+                WatermarkValue::Int(i64::from(v))
+            }))
         }
         DataType::Date32 => {
             let arr = array
@@ -498,7 +789,7 @@ fn extract_max_watermark(
                 .ok_or_else(|| {
                     Error::data("extract_max_watermark", "failed to downcast Date32Array")
                 })?;
-            Ok(arr.iter().flatten().max().map(WatermarkValue::DateDays))
+            Ok(extract_max_primitive(arr, WatermarkValue::DateDays))
         }
         DataType::Timestamp(TimeUnit::Microsecond, _) => {
             let arr = array
@@ -510,11 +801,7 @@ fn extract_max_watermark(
                         "failed to downcast TimestampMicrosecondArray",
                     )
                 })?;
-            Ok(arr
-                .iter()
-                .flatten()
-                .max()
-                .map(WatermarkValue::TimestampMicros))
+            Ok(extract_max_primitive(arr, WatermarkValue::TimestampMicros))
         }
         DataType::Timestamp(TimeUnit::Nanosecond, _) => {
             let arr = array
@@ -526,11 +813,7 @@ fn extract_max_watermark(
                         "failed to downcast TimestampNanosecondArray",
                     )
                 })?;
-            Ok(arr
-                .iter()
-                .flatten()
-                .max()
-                .map(WatermarkValue::TimestampNanos))
+            Ok(extract_max_primitive(arr, WatermarkValue::TimestampNanos))
         }
         other => Err(Error::data(
             "extract_max_watermark",
@@ -633,7 +916,33 @@ impl WatermarkStore for InMemoryWatermarkStore {
 
 #[cfg(test)]
 mod tests {
+    use arrow_array::{ArrayRef, StringArray};
+    use arrow_schema::{Field, Schema};
+
     use super::*;
+
+    fn make_batch(wm_col: ArrayRef) -> RecordBatch {
+        let len = wm_col.len();
+        let payloads: Vec<String> = (0..len).map(|i| format!("row-{i}")).collect();
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("wm", wm_col.data_type().clone(), true),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        RecordBatch::try_new(schema, vec![wm_col, Arc::new(StringArray::from(payloads))])
+            .expect("valid test batch")
+    }
+
+    fn payload_values(batch: &RecordBatch) -> Vec<String> {
+        let arr = batch
+            .column_by_name("payload")
+            .expect("payload column")
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        arr.iter()
+            .map(|opt| opt.expect("non-null payload").to_owned())
+            .collect()
+    }
 
     #[test]
     fn parse_timestamp_handles_space_separated_negative_and_positive_offsets() {
@@ -665,5 +974,593 @@ mod tests {
             WatermarkValue::parse("2026-12-26 18:40:00z", &LogicalType::TimestampMicrosecond)
                 .expect("space-separated lowercase z must parse");
         assert_eq!(lower_z.to_canonical_string(), "2026-12-26T18:40:00Z");
+    }
+
+    struct TypeMatrixCase {
+        label: &'static str,
+        all_match_col: ArrayRef,
+        none_match_col: ArrayRef,
+        partial_true_prefix_col: ArrayRef,
+        partial_false_prefix_col: ArrayRef,
+        all_null_col: ArrayRef,
+        mixed_null_col: ArrayRef,
+        threshold: WatermarkValue,
+        expected_all_max: WatermarkValue,
+        expected_partial_true_max: WatermarkValue,
+        expected_partial_false_max: WatermarkValue,
+        expected_mixed_null_max: WatermarkValue,
+        expected_no_threshold_max: WatermarkValue,
+    }
+
+    fn verify_type_matrix(case: TypeMatrixCase) {
+        let TypeMatrixCase {
+            label,
+            all_match_col,
+            none_match_col,
+            partial_true_prefix_col,
+            partial_false_prefix_col,
+            all_null_col,
+            mixed_null_col,
+            threshold,
+            expected_all_max,
+            expected_partial_true_max,
+            expected_partial_false_max,
+            expected_mixed_null_max,
+            expected_no_threshold_max,
+        } = case;
+        // 1. 100%-match (exclusive)
+        let tracker = WatermarkTracker::new();
+        let tx = WatermarkFilterAndTrackTransform::new(
+            "wm".to_owned(),
+            Some((threshold, false)),
+            tracker.clone(),
+        );
+        let batch = make_batch(all_match_col);
+        let orig_cols: Vec<ArrayRef> = batch.columns().to_vec();
+        let out = tx.apply(batch).expect(label);
+        assert_eq!(out.num_rows(), 3, "{label}: all-match row count");
+        assert_eq!(
+            tracker.max_observed(),
+            Some(expected_all_max),
+            "{label}: all-match max"
+        );
+        assert_eq!(
+            tx.filter_call_count(),
+            0,
+            "{label}: all-match must skip filter_record_batch"
+        );
+        for (orig, actual) in orig_cols.iter().zip(out.columns().iter()) {
+            assert!(
+                Arc::ptr_eq(orig, actual),
+                "{label}: all-match must preserve column Arc identity"
+            );
+        }
+
+        // 2. 0%-match (exclusive — boundary value excluded)
+        let tracker = WatermarkTracker::new();
+        let tx = WatermarkFilterAndTrackTransform::new(
+            "wm".to_owned(),
+            Some((threshold, false)),
+            tracker.clone(),
+        );
+        let out = tx
+            .apply(make_batch(Arc::clone(&none_match_col)))
+            .expect(label);
+        assert_eq!(out.num_rows(), 0, "{label}: none-match row count");
+        assert_eq!(
+            tracker.max_observed(),
+            None,
+            "{label}: none-match must not update tracker"
+        );
+        assert_eq!(
+            tx.filter_call_count(),
+            0,
+            "{label}: none-match must skip filter_record_batch"
+        );
+
+        // 3. Inclusive boundary keeps the exact threshold row in none_match_col (last row == threshold)
+        let tracker = WatermarkTracker::new();
+        let tx = WatermarkFilterAndTrackTransform::new(
+            "wm".to_owned(),
+            Some((threshold, true)),
+            tracker.clone(),
+        );
+        let out = tx.apply(make_batch(none_match_col)).expect(label);
+        assert_eq!(out.num_rows(), 1, "{label}: inclusive boundary row count");
+        assert_eq!(payload_values(&out), vec!["row-2"]);
+        assert_eq!(
+            tracker.max_observed(),
+            Some(threshold),
+            "{label}: inclusive boundary max"
+        );
+        assert_eq!(tx.filter_call_count(), 1);
+
+        // 4. Partial-match starting with matching prefix [match, match, no-match]
+        let tracker = WatermarkTracker::new();
+        let tx = WatermarkFilterAndTrackTransform::new(
+            "wm".to_owned(),
+            Some((threshold, false)),
+            tracker.clone(),
+        );
+        let out = tx.apply(make_batch(partial_true_prefix_col)).expect(label);
+        assert_eq!(payload_values(&out), vec!["row-0", "row-1"]);
+        assert_eq!(
+            tracker.max_observed(),
+            Some(expected_partial_true_max),
+            "{label}: partial true-prefix max"
+        );
+        assert_eq!(tx.filter_call_count(), 1);
+
+        // 5. Partial-match starting with non-matching prefix [no-match, no-match, match]
+        let tracker = WatermarkTracker::new();
+        let tx = WatermarkFilterAndTrackTransform::new(
+            "wm".to_owned(),
+            Some((threshold, false)),
+            tracker.clone(),
+        );
+        let out = tx.apply(make_batch(partial_false_prefix_col)).expect(label);
+        assert_eq!(payload_values(&out), vec!["row-2"]);
+        assert_eq!(
+            tracker.max_observed(),
+            Some(expected_partial_false_max),
+            "{label}: partial false-prefix max"
+        );
+        assert_eq!(tx.filter_call_count(), 1);
+
+        // 6. All-null with threshold -> NoneMatch fast path
+        let tracker = WatermarkTracker::new();
+        let tx = WatermarkFilterAndTrackTransform::new(
+            "wm".to_owned(),
+            Some((threshold, true)),
+            tracker.clone(),
+        );
+        let out = tx
+            .apply(make_batch(Arc::clone(&all_null_col)))
+            .expect(label);
+        assert_eq!(out.num_rows(), 0, "{label}: all-null with threshold");
+        assert_eq!(tracker.max_observed(), None);
+        assert_eq!(tx.filter_call_count(), 0);
+
+        // 7. All-null without threshold -> returns batch untouched, tracker stays None
+        let tracker = WatermarkTracker::new();
+        let tx = WatermarkFilterAndTrackTransform::new("wm".to_owned(), None, tracker.clone());
+        let out = tx.apply(make_batch(all_null_col)).expect(label);
+        assert_eq!(out.num_rows(), 3, "{label}: all-null without threshold");
+        assert_eq!(tracker.max_observed(), None);
+
+        // 8. Mixed-null with threshold [None, below, above, None]
+        let tracker = WatermarkTracker::new();
+        let tx = WatermarkFilterAndTrackTransform::new(
+            "wm".to_owned(),
+            Some((threshold, false)),
+            tracker.clone(),
+        );
+        let out = tx
+            .apply(make_batch(Arc::clone(&mixed_null_col)))
+            .expect(label);
+        assert_eq!(payload_values(&out), vec!["row-2"]);
+        assert_eq!(
+            tracker.max_observed(),
+            Some(expected_mixed_null_max),
+            "{label}: mixed-null max"
+        );
+        assert_eq!(tx.filter_call_count(), 1);
+
+        // 9. No-threshold with mixed-null -> retains all rows, tracks max non-null
+        let tracker = WatermarkTracker::new();
+        let tx = WatermarkFilterAndTrackTransform::new("wm".to_owned(), None, tracker.clone());
+        let batch = make_batch(mixed_null_col);
+        let orig_cols: Vec<ArrayRef> = batch.columns().to_vec();
+        let out = tx.apply(batch).expect(label);
+        assert_eq!(out.num_rows(), 4, "{label}: no-threshold row count");
+        assert_eq!(
+            tracker.max_observed(),
+            Some(expected_no_threshold_max),
+            "{label}: no-threshold max"
+        );
+        assert_eq!(tx.filter_call_count(), 0);
+        for (orig, actual) in orig_cols.iter().zip(out.columns().iter()) {
+            assert!(
+                Arc::ptr_eq(orig, actual),
+                "{label}: no-threshold must preserve column Arc identity"
+            );
+        }
+    }
+
+    #[test]
+    fn watermark_transform_covers_all_eight_arrow_types() {
+        verify_type_matrix(TypeMatrixCase {
+            label: "Int8",
+            all_match_col: Arc::new(Int8Array::from(vec![11, 25, 19])),
+            none_match_col: Arc::new(Int8Array::from(vec![-5, 0, 10])),
+            partial_true_prefix_col: Arc::new(Int8Array::from(vec![15, 30, 5])),
+            partial_false_prefix_col: Arc::new(Int8Array::from(vec![1, 10, 42])),
+            all_null_col: Arc::new(Int8Array::from(vec![None, None, None])),
+            mixed_null_col: Arc::new(Int8Array::from(vec![None, Some(5), Some(20), None])),
+            threshold: WatermarkValue::Int(10),
+            expected_all_max: WatermarkValue::Int(25),
+            expected_partial_true_max: WatermarkValue::Int(30),
+            expected_partial_false_max: WatermarkValue::Int(42),
+            expected_mixed_null_max: WatermarkValue::Int(20),
+            expected_no_threshold_max: WatermarkValue::Int(20),
+        });
+
+        verify_type_matrix(TypeMatrixCase {
+            label: "Int16",
+            all_match_col: Arc::new(Int16Array::from(vec![101, 500, 250])),
+            none_match_col: Arc::new(Int16Array::from(vec![-100, 50, 100])),
+            partial_true_prefix_col: Arc::new(Int16Array::from(vec![200, 300, 99])),
+            partial_false_prefix_col: Arc::new(Int16Array::from(vec![10, 100, 999])),
+            all_null_col: Arc::new(Int16Array::from(vec![None, None, None])),
+            mixed_null_col: Arc::new(Int16Array::from(vec![None, Some(50), Some(400), None])),
+            threshold: WatermarkValue::Int(100),
+            expected_all_max: WatermarkValue::Int(500),
+            expected_partial_true_max: WatermarkValue::Int(300),
+            expected_partial_false_max: WatermarkValue::Int(999),
+            expected_mixed_null_max: WatermarkValue::Int(400),
+            expected_no_threshold_max: WatermarkValue::Int(400),
+        });
+
+        verify_type_matrix(TypeMatrixCase {
+            label: "Int32",
+            all_match_col: Arc::new(Int32Array::from(vec![1001, 5000, 2000])),
+            none_match_col: Arc::new(Int32Array::from(vec![-10, 500, 1000])),
+            partial_true_prefix_col: Arc::new(Int32Array::from(vec![2000, 3000, 1000])),
+            partial_false_prefix_col: Arc::new(Int32Array::from(vec![100, 1000, 9000])),
+            all_null_col: Arc::new(Int32Array::from(vec![None, None, None])),
+            mixed_null_col: Arc::new(Int32Array::from(vec![None, Some(500), Some(4000), None])),
+            threshold: WatermarkValue::Int(1000),
+            expected_all_max: WatermarkValue::Int(5000),
+            expected_partial_true_max: WatermarkValue::Int(3000),
+            expected_partial_false_max: WatermarkValue::Int(9000),
+            expected_mixed_null_max: WatermarkValue::Int(4000),
+            expected_no_threshold_max: WatermarkValue::Int(4000),
+        });
+
+        verify_type_matrix(TypeMatrixCase {
+            label: "Int64",
+            all_match_col: Arc::new(Int64Array::from(vec![10_001, 50_000, 20_000])),
+            none_match_col: Arc::new(Int64Array::from(vec![-1, 5_000, 10_000])),
+            partial_true_prefix_col: Arc::new(Int64Array::from(vec![20_000, 30_000, 10_000])),
+            partial_false_prefix_col: Arc::new(Int64Array::from(vec![1, 10_000, 90_000])),
+            all_null_col: Arc::new(Int64Array::from(vec![None, None, None])),
+            mixed_null_col: Arc::new(Int64Array::from(vec![
+                None,
+                Some(5_000),
+                Some(40_000),
+                None,
+            ])),
+            threshold: WatermarkValue::Int(10_000),
+            expected_all_max: WatermarkValue::Int(50_000),
+            expected_partial_true_max: WatermarkValue::Int(30_000),
+            expected_partial_false_max: WatermarkValue::Int(90_000),
+            expected_mixed_null_max: WatermarkValue::Int(40_000),
+            expected_no_threshold_max: WatermarkValue::Int(40_000),
+        });
+
+        verify_type_matrix(TypeMatrixCase {
+            label: "UInt8",
+            all_match_col: Arc::new(UInt8Array::from(vec![11, 250, 100])),
+            none_match_col: Arc::new(UInt8Array::from(vec![0, 5, 10])),
+            partial_true_prefix_col: Arc::new(UInt8Array::from(vec![20, 40, 10])),
+            partial_false_prefix_col: Arc::new(UInt8Array::from(vec![0, 10, 200])),
+            all_null_col: Arc::new(UInt8Array::from(vec![None, None, None])),
+            mixed_null_col: Arc::new(UInt8Array::from(vec![None, Some(3), Some(150), None])),
+            threshold: WatermarkValue::Int(10),
+            expected_all_max: WatermarkValue::Int(250),
+            expected_partial_true_max: WatermarkValue::Int(40),
+            expected_partial_false_max: WatermarkValue::Int(200),
+            expected_mixed_null_max: WatermarkValue::Int(150),
+            expected_no_threshold_max: WatermarkValue::Int(150),
+        });
+
+        verify_type_matrix(TypeMatrixCase {
+            label: "Date32",
+            all_match_col: Arc::new(Date32Array::from(vec![20_001, 20_050, 20_010])),
+            none_match_col: Arc::new(Date32Array::from(vec![19_000, 19_999, 20_000])),
+            partial_true_prefix_col: Arc::new(Date32Array::from(vec![20_010, 20_030, 20_000])),
+            partial_false_prefix_col: Arc::new(Date32Array::from(vec![19_500, 20_000, 20_090])),
+            all_null_col: Arc::new(Date32Array::from(vec![None, None, None])),
+            mixed_null_col: Arc::new(Date32Array::from(vec![
+                None,
+                Some(19_500),
+                Some(20_040),
+                None,
+            ])),
+            threshold: WatermarkValue::DateDays(20_000),
+            expected_all_max: WatermarkValue::DateDays(20_050),
+            expected_partial_true_max: WatermarkValue::DateDays(20_030),
+            expected_partial_false_max: WatermarkValue::DateDays(20_090),
+            expected_mixed_null_max: WatermarkValue::DateDays(20_040),
+            expected_no_threshold_max: WatermarkValue::DateDays(20_040),
+        });
+
+        verify_type_matrix(TypeMatrixCase {
+            label: "TimestampMicrosecond(UTC)",
+            all_match_col: Arc::new(
+                TimestampMicrosecondArray::from(vec![1_000_001, 5_000_000, 2_000_000])
+                    .with_timezone("UTC"),
+            ),
+            none_match_col: Arc::new(
+                TimestampMicrosecondArray::from(vec![0, 500_000, 1_000_000]).with_timezone("UTC"),
+            ),
+            partial_true_prefix_col: Arc::new(
+                TimestampMicrosecondArray::from(vec![2_000_000, 3_000_000, 1_000_000])
+                    .with_timezone("UTC"),
+            ),
+            partial_false_prefix_col: Arc::new(
+                TimestampMicrosecondArray::from(vec![500_000, 1_000_000, 9_000_000])
+                    .with_timezone("UTC"),
+            ),
+            all_null_col: Arc::new(
+                TimestampMicrosecondArray::from(vec![None, None, None]).with_timezone("UTC"),
+            ),
+            mixed_null_col: Arc::new(
+                TimestampMicrosecondArray::from(vec![None, Some(500_000), Some(4_000_000), None])
+                    .with_timezone("UTC"),
+            ),
+            threshold: WatermarkValue::TimestampMicros(1_000_000),
+            expected_all_max: WatermarkValue::TimestampMicros(5_000_000),
+            expected_partial_true_max: WatermarkValue::TimestampMicros(3_000_000),
+            expected_partial_false_max: WatermarkValue::TimestampMicros(9_000_000),
+            expected_mixed_null_max: WatermarkValue::TimestampMicros(4_000_000),
+            expected_no_threshold_max: WatermarkValue::TimestampMicros(4_000_000),
+        });
+
+        verify_type_matrix(TypeMatrixCase {
+            label: "TimestampNanosecond",
+            all_match_col: Arc::new(TimestampNanosecondArray::from(vec![
+                1_000_000_001,
+                5_000_000_000,
+                2_000_000_000,
+            ])),
+            none_match_col: Arc::new(TimestampNanosecondArray::from(vec![
+                0,
+                500_000_000,
+                1_000_000_000,
+            ])),
+            partial_true_prefix_col: Arc::new(TimestampNanosecondArray::from(vec![
+                2_000_000_000,
+                3_000_000_000,
+                1_000_000_000,
+            ])),
+            partial_false_prefix_col: Arc::new(TimestampNanosecondArray::from(vec![
+                500_000_000,
+                1_000_000_000,
+                9_000_000_000,
+            ])),
+            all_null_col: Arc::new(TimestampNanosecondArray::from(vec![None, None, None])),
+            mixed_null_col: Arc::new(TimestampNanosecondArray::from(vec![
+                None,
+                Some(500_000_000),
+                Some(4_000_000_000),
+                None,
+            ])),
+            threshold: WatermarkValue::TimestampNanos(1_000_000_000),
+            expected_all_max: WatermarkValue::TimestampNanos(5_000_000_000),
+            expected_partial_true_max: WatermarkValue::TimestampNanos(3_000_000_000),
+            expected_partial_false_max: WatermarkValue::TimestampNanos(9_000_000_000),
+            expected_mixed_null_max: WatermarkValue::TimestampNanos(4_000_000_000),
+            expected_no_threshold_max: WatermarkValue::TimestampNanos(4_000_000_000),
+        });
+    }
+
+    #[test]
+    fn watermark_transform_handles_empty_batch_and_mixed_null_none_match() {
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("wm", DataType::Int64, true),
+            Field::new("payload", DataType::Utf8, false),
+        ]));
+        let empty = RecordBatch::new_empty(Arc::clone(&schema));
+        let tracker = WatermarkTracker::new();
+        let tx = WatermarkFilterAndTrackTransform::new(
+            "wm".to_owned(),
+            Some((WatermarkValue::Int(10), false)),
+            tracker.clone(),
+        );
+        let out = tx.apply(empty).expect("empty batch succeeds");
+        assert_eq!(out.num_rows(), 0);
+        assert_eq!(tracker.max_observed(), None);
+        assert_eq!(tx.filter_call_count(), 0);
+
+        // Mixed nulls where all non-null values are <= threshold -> NoneMatch fast path
+        let mixed_below = make_batch(Arc::new(Int64Array::from(vec![
+            None,
+            Some(5),
+            Some(10),
+            None,
+        ])));
+        let out = tx.apply(mixed_below).expect("mixed-null none-match");
+        assert_eq!(out.num_rows(), 0);
+        assert_eq!(tracker.max_observed(), None);
+        assert_eq!(tx.filter_call_count(), 0);
+    }
+
+    #[test]
+    fn watermark_transform_reports_missing_column_and_type_mismatch_errors() {
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new(
+                "other",
+                DataType::Int64,
+                false,
+            )])),
+            vec![Arc::new(Int64Array::from(vec![1, 2, 3]))],
+        )
+        .expect("batch");
+        let tx = WatermarkFilterAndTrackTransform::new(
+            "wm".to_owned(),
+            Some((WatermarkValue::Int(0), false)),
+            WatermarkTracker::new(),
+        );
+        let err = tx.apply(batch).expect_err("missing column must fail");
+        assert!(
+            err.to_string()
+                .contains("watermark column `wm` missing from source batch"),
+            "unexpected error: {err}"
+        );
+
+        // Threshold type mismatch (Date32 column vs Int threshold)
+        let date_batch = make_batch(Arc::new(Date32Array::from(vec![None, None])));
+        let err = tx
+            .apply(date_batch)
+            .expect_err("all-null type mismatch must still fail");
+        assert!(
+            err.to_string()
+                .contains("does not match watermark threshold type"),
+            "unexpected error: {err}"
+        );
+
+        // Unsupported Arrow type on no-threshold path
+        let str_batch = make_batch(Arc::new(StringArray::from(vec!["a", "b"])));
+        let no_thresh =
+            WatermarkFilterAndTrackTransform::new("wm".to_owned(), None, WatermarkTracker::new());
+        let err = no_thresh
+            .apply(str_batch)
+            .expect_err("unsupported Arrow type must fail");
+        assert!(
+            err.to_string().contains("has unsupported Arrow type"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn watermark_transform_handles_reordered_schemas_after_caching_index() {
+        let tracker = WatermarkTracker::new();
+        let tx = WatermarkFilterAndTrackTransform::new(
+            "wm".to_owned(),
+            Some((WatermarkValue::Int(10), false)),
+            tracker.clone(),
+        );
+
+        // Batch 1: wm at index 0 -> caches index 0
+        let batch1 = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("wm", DataType::Int64, false),
+                Field::new("a", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![11, 12])),
+                Arc::new(StringArray::from(vec!["x", "y"])),
+            ],
+        )
+        .expect("batch1");
+        let out1 = tx.apply(batch1).expect("batch1");
+        assert_eq!(out1.num_rows(), 2);
+        assert_eq!(tracker.max_observed(), Some(WatermarkValue::Int(12)));
+
+        // Batch 2: wm moved to index 2 -> cached index 0 name mismatches, falls back to index_of
+        let batch2 = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("a", DataType::Utf8, false),
+                Field::new("b", DataType::Int64, false),
+                Field::new("wm", DataType::Int64, false),
+            ])),
+            vec![
+                Arc::new(StringArray::from(vec!["p", "q"])),
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![5, 25])),
+            ],
+        )
+        .expect("batch2");
+        let out2 = tx.apply(batch2).expect("batch2");
+        assert_eq!(out2.num_rows(), 1);
+        assert_eq!(tracker.max_observed(), Some(WatermarkValue::Int(25)));
+
+        // Batch 3: missing wm column after cache populated -> exact missing-column error
+        let batch3 = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![Field::new("a", DataType::Utf8, false)])),
+            vec![Arc::new(StringArray::from(vec!["z"]))],
+        )
+        .expect("batch3");
+        let err = tx
+            .apply(batch3)
+            .expect_err("missing wm after cache must still fail");
+        assert!(
+            err.to_string()
+                .contains("watermark column `wm` missing from source batch"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn regression_zero_copy_fast_paths_skip_filtering_on_all_and_none_match() {
+        let tracker = WatermarkTracker::new();
+        let tx = WatermarkFilterAndTrackTransform::new(
+            "wm".to_owned(),
+            Some((WatermarkValue::Int(100), false)),
+            tracker.clone(),
+        );
+
+        // 100%-match batch: must return exact input column Arcs and 0 filter calls
+        let all_match_batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("id", DataType::Int64, false),
+                Field::new("wm", DataType::Int64, false),
+                Field::new("payload", DataType::Utf8, false),
+            ])),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 3, 4])),
+                Arc::new(Int64Array::from(vec![101, 105, 102, 110])),
+                Arc::new(StringArray::from(vec!["a", "b", "c", "d"])),
+            ],
+        )
+        .expect("all_match_batch");
+        let orig_cols: Vec<ArrayRef> = all_match_batch.columns().to_vec();
+        let out_all = tx.apply(all_match_batch).expect("all_match");
+        assert_eq!(out_all.num_rows(), 4);
+        assert_eq!(tx.filter_call_count(), 0);
+        assert_eq!(tracker.max_observed(), Some(WatermarkValue::Int(110)));
+        for (orig, actual) in orig_cols.iter().zip(out_all.columns().iter()) {
+            assert!(
+                Arc::ptr_eq(orig, actual),
+                "100%-match batch must be returned zero-copy without filter_record_batch"
+            );
+        }
+
+        // 0%-match batch: must return empty batch with matching schema and 0 filter calls
+        let none_match_batch = RecordBatch::try_new(
+            Arc::clone(out_all.schema_ref()),
+            vec![
+                Arc::new(Int64Array::from(vec![5, 6, 7])),
+                Arc::new(Int64Array::from(vec![50, 99, 100])),
+                Arc::new(StringArray::from(vec!["e", "f", "g"])),
+            ],
+        )
+        .expect("none_match_batch");
+        assert!(matches!(
+            evaluate_watermark_and_max(
+                none_match_batch.column(1).as_ref(),
+                "wm",
+                WatermarkValue::Int(100),
+                false,
+            )
+            .expect("eval"),
+            WatermarkEvalOutcome::NoneMatch
+        ));
+        let out_none = tx.apply(none_match_batch).expect("none_match");
+        assert_eq!(out_none.num_rows(), 0);
+        assert_eq!(out_none.schema(), out_all.schema());
+        assert_eq!(
+            tx.filter_call_count(),
+            0,
+            "0%-match batch must skip filter_record_batch"
+        );
+        assert_eq!(tracker.max_observed(), Some(WatermarkValue::Int(110)));
+
+        // Partial-match batch: calls filter_record_batch exactly once and updates tracker
+        let partial_batch = RecordBatch::try_new(
+            Arc::clone(out_all.schema_ref()),
+            vec![
+                Arc::new(Int64Array::from(vec![8, 9, 10])),
+                Arc::new(Int64Array::from(vec![99, 150, 100])),
+                Arc::new(StringArray::from(vec!["h", "i", "j"])),
+            ],
+        )
+        .expect("partial_batch");
+        let out_partial = tx.apply(partial_batch).expect("partial");
+        assert_eq!(out_partial.num_rows(), 1);
+        assert_eq!(payload_values(&out_partial), vec!["i"]);
+        assert_eq!(tx.filter_call_count(), 1);
+        assert_eq!(tracker.max_observed(), Some(WatermarkValue::Int(150)));
     }
 }
