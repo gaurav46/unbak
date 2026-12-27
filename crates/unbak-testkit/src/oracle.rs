@@ -288,7 +288,7 @@ pub fn parse_mssql_native_type(sql_type: &str, nullable: bool) -> Result<NativeT
         });
     }
 
-    let Some(open_idx) = trimmed.find('(') else {
+    let Some((base_raw, after_open)) = trimmed.split_once('(') else {
         if trimmed.contains(')') {
             return Err(TestkitError::InvalidFixture {
                 context: format!("sql_type `{trimmed}`"),
@@ -298,30 +298,28 @@ pub fn parse_mssql_native_type(sql_type: &str, nullable: bool) -> Result<NativeT
         return Ok(NativeType::new(trimmed).with_nullable(nullable));
     };
 
-    if !trimmed.ends_with(')') {
+    let Some(args_raw) = after_open.strip_suffix(')') else {
         return Err(TestkitError::InvalidFixture {
             context: format!("sql_type `{trimmed}`"),
             reason: "missing closing parenthesis".to_owned(),
         });
-    }
+    };
 
-    let base = trimmed
-        .get(..open_idx)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| TestkitError::InvalidFixture {
+    let base = base_raw.trim();
+    if base.is_empty() {
+        return Err(TestkitError::InvalidFixture {
             context: format!("sql_type `{trimmed}`"),
             reason: "missing base type name before parenthesis".to_owned(),
-        })?;
+        });
+    }
 
-    let args_str = trimmed
-        .get(open_idx + 1..trimmed.len() - 1)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| TestkitError::InvalidFixture {
+    let args_str = args_raw.trim();
+    if args_str.is_empty() {
+        return Err(TestkitError::InvalidFixture {
             context: format!("sql_type `{trimmed}`"),
             reason: "empty parameter list inside parentheses".to_owned(),
-        })?;
+        });
+    }
 
     let args: Vec<&str> = args_str.split(',').map(str::trim).collect();
     let lower_base = base.to_ascii_lowercase();

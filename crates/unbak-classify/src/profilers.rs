@@ -1310,17 +1310,15 @@ fn is_base64url_segment(seg: &str) -> bool {
 #[must_use]
 pub fn is_pem_material(raw: &str) -> bool {
     const PREFIX: &str = "-----BEGIN ";
-    let Some(start) = raw.find(PREFIX) else {
+    let Some((_, rest)) = raw.split_once(PREFIX) else {
         return false;
     };
-    let rest = &raw[start + PREFIX.len()..];
-    let Some(end) = rest.find("-----") else {
+    let Some((label, _)) = rest.split_once("-----") else {
         return false;
     };
-    if end == 0 || end > 64 {
+    if label.is_empty() || label.len() > 64 {
         return false;
     }
-    let label = &rest[..end];
     label.contains("KEY")
         || label.contains("CERTIFICATE")
         || label.contains("PKCS")
