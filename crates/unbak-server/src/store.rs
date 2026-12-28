@@ -11283,6 +11283,7 @@ mod tests {
                 ColumnAction::Keep,
                 ColumnAction::Generalize,
                 ColumnAction::Cast,
+                ColumnAction::FindAndReplace,
                 ColumnAction::Noise,
                 ColumnAction::Categorical,
             ]
@@ -11296,6 +11297,7 @@ mod tests {
                 ColumnAction::Keep,
                 ColumnAction::Generalize,
                 ColumnAction::Cast,
+                ColumnAction::FindAndReplace,
                 ColumnAction::Noise,
                 ColumnAction::Categorical,
             ]
@@ -11310,6 +11312,7 @@ mod tests {
                 ColumnAction::Redact,
                 ColumnAction::Generalize,
                 ColumnAction::Cast,
+                ColumnAction::FindAndReplace,
                 ColumnAction::Noise,
                 ColumnAction::Categorical,
             ]
