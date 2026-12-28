@@ -453,3 +453,75 @@ async fn worker_registry_enforces_capacity_cap_and_24h_eviction() {
         .expect("list after eviction");
     assert!(listed_after_evict.is_empty());
 }
+
+#[tokio::test]
+async fn worker_registry_bounds_memory_telemetry_and_clears_on_offline_reconcile() {
+    let store = InMemoryStore::new();
+    let t0 = Timestamp::from_second(1_800_000_000).expect("t0");
+
+    // Values exceeding MAX_BUDGET_CAPACITY are ignored (not stored).
+    let over_cap = (unbak_core::MAX_BUDGET_CAPACITY as u64) + 1;
+    let _ = store
+        .record_worker_activity_with_telemetry(
+            "worker-mem-bounds",
+            WorkerActivityKind::Idle,
+            None,
+            unbak_server::models::WorkerMemoryTelemetry {
+                default_memory_limit_bytes: Some(over_cap),
+                effective_memory_ceiling_bytes: Some(over_cap),
+            },
+            t0,
+        )
+        .await
+        .expect("record over-cap telemetry");
+
+    let listed = store.list_workers(t0).await.expect("list after over-cap");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].default_memory_limit_bytes, None);
+    assert_eq!(listed[0].effective_memory_ceiling_bytes, None);
+
+    // Valid values within [1, MAX_BUDGET_CAPACITY] are recorded.
+    let t1 = t0 + SignedDuration::from_secs(5);
+    let _ = store
+        .record_worker_activity_with_telemetry(
+            "worker-mem-bounds",
+            WorkerActivityKind::Idle,
+            None,
+            unbak_server::models::WorkerMemoryTelemetry {
+                default_memory_limit_bytes: Some(64 * 1024 * 1024),
+                effective_memory_ceiling_bytes: Some(unbak_core::MAX_BUDGET_CAPACITY as u64),
+            },
+            t1,
+        )
+        .await
+        .expect("record valid telemetry");
+
+    let listed = store.list_workers(t1).await.expect("list after valid");
+    assert_eq!(listed[0].default_memory_limit_bytes, Some(64 * 1024 * 1024));
+    assert_eq!(
+        listed[0].effective_memory_ceiling_bytes,
+        Some(unbak_core::MAX_BUDGET_CAPACITY as u64)
+    );
+
+    // Reconciling to Offline clears memory telemetry immediately.
+    let t_offline = t1 + SignedDuration::from_secs(WORKER_STALE_THRESHOLD_SECS + 1);
+    let transitions = store
+        .reconcile_worker_fleet(t_offline)
+        .await
+        .expect("reconcile offline");
+    assert_eq!(
+        transitions,
+        vec![WorkerFleetTransition::WentOffline {
+            worker_id: "worker-mem-bounds".to_owned(),
+        }]
+    );
+
+    let listed = store
+        .list_workers(t_offline)
+        .await
+        .expect("list after offline reconcile");
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].status, WorkerHealthStatus::Offline);
+    assert_eq!(listed[0].default_memory_limit_bytes, None);
+    assert_eq!(listed[0].effective_memory_ceiling_bytes, None);
+}

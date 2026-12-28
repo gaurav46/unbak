@@ -10031,10 +10031,10 @@ impl WorkerRegistry {
         let worker_id: String = trimmed.chars().take(MAX_TRACKED_WORKER_ID_CHARS).collect();
         let reported_default = memory_telemetry
             .default_memory_limit_bytes
-            .filter(|&v| v > 0);
+            .filter(|&v| v > 0 && v <= MAX_MEMORY_LIMIT_BYTES);
         let reported_ceiling = memory_telemetry
             .effective_memory_ceiling_bytes
-            .filter(|&v| v > 0);
+            .filter(|&v| v > 0 && v <= MAX_MEMORY_LIMIT_BYTES);
         self.evict_expired(now);
 
         if let Some(existing) = self.workers.get_mut(&worker_id) {
@@ -10110,6 +10110,8 @@ impl WorkerRegistry {
                         });
                         worker.activity_kind = WorkerActivityKind::Idle;
                         worker.active_job_id = None;
+                        worker.default_memory_limit_bytes = None;
+                        worker.effective_memory_ceiling_bytes = None;
                     }
                     WorkerHealthStatus::Online => {}
                 }

@@ -2809,8 +2809,8 @@ fn build_schemas() -> Value {
                 "uptime_secs": { "type": "integer", "minimum": 0 },
                 "activity_kind": ref_schema("WorkerActivityKind"),
                 "active_job_id": { "type": ["string", "null"] },
-                "default_memory_limit_bytes": { "type": ["integer", "null"], "minimum": 1 },
-                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1 }
+                "default_memory_limit_bytes": { "type": ["integer", "null"], "minimum": 1, "maximum": u32::MAX },
+                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1, "maximum": u32::MAX }
             }
         }),
     );
@@ -7197,8 +7197,8 @@ fn build_schemas() -> Value {
                 "worker_id": { "type": "string" },
                 "run_id": { "type": ["string", "null"], "format": "uuid" },
                 "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 },
-                "default_memory_limit_bytes": { "type": ["integer", "null"], "minimum": 1 },
-                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1 }
+                "default_memory_limit_bytes": { "type": ["integer", "null"], "minimum": 1, "maximum": u32::MAX },
+                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1, "maximum": u32::MAX }
             }
         }),
     );
@@ -7219,8 +7219,8 @@ fn build_schemas() -> Value {
                 "worker_id": { "type": "string" },
                 "run_id": { "type": ["string", "null"], "format": "uuid" },
                 "lease_ttl_secs": { "type": ["integer", "null"], "minimum": 5, "maximum": 3600 },
-                "default_memory_limit_bytes": { "type": ["integer", "null"], "minimum": 1 },
-                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1 }
+                "default_memory_limit_bytes": { "type": ["integer", "null"], "minimum": 1, "maximum": u32::MAX },
+                "effective_memory_ceiling_bytes": { "type": ["integer", "null"], "minimum": 1, "maximum": u32::MAX }
             }
         }),
     );

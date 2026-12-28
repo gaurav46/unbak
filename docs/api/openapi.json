@@ -4021,6 +4021,7 @@
       "LeasePartitionRequest": {
         "properties": {
           "default_memory_limit_bytes": {
+            "maximum": 4294967295,
             "minimum": 1,
             "type": [
               "integer",
@@ -4028,6 +4029,7 @@
             ]
           },
           "effective_memory_ceiling_bytes": {
+            "maximum": 4294967295,
             "minimum": 1,
             "type": [
               "integer",
@@ -4113,6 +4115,7 @@
       "LeaseWorkRequest": {
         "properties": {
           "default_memory_limit_bytes": {
+            "maximum": 4294967295,
             "minimum": 1,
             "type": [
               "integer",
@@ -4120,6 +4123,7 @@
             ]
           },
           "effective_memory_ceiling_bytes": {
+            "maximum": 4294967295,
             "minimum": 1,
             "type": [
               "integer",
@@ -12556,6 +12560,7 @@
             "$ref": "#/components/schemas/WorkerActivityKind"
           },
           "default_memory_limit_bytes": {
+            "maximum": 4294967295,
             "minimum": 1,
             "type": [
               "integer",
@@ -12563,6 +12568,7 @@
             ]
           },
           "effective_memory_ceiling_bytes": {
+            "maximum": 4294967295,
             "minimum": 1,
             "type": [
               "integer",

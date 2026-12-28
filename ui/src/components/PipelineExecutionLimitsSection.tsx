@@ -168,7 +168,7 @@ export function validateExecutionLimitsDraft(
     (!Number.isInteger(parsedMemoryBudgetMib) ||
       parsedMemoryBudgetMib < 1 ||
       parsedMemoryBudgetMib > MAX_MEMORY_BUDGET_MIB);
-  const runTimeoutInvalid =
+  const runTimeoutRangeInvalid =
     parsedRunTimeoutMins !== null &&
     (!Number.isInteger(parsedRunTimeoutMins) ||
       parsedRunTimeoutMins < 1 ||
@@ -179,11 +179,12 @@ export function validateExecutionLimitsDraft(
       parsedPartitionTimeoutSecs < 30 ||
       parsedPartitionTimeoutSecs > 86400);
   const partitionExceedsRunTimeout =
-    !runTimeoutInvalid &&
+    !runTimeoutRangeInvalid &&
     !partitionTimeoutRangeInvalid &&
     parsedRunTimeoutSecs !== null &&
     parsedPartitionTimeoutSecs !== null &&
     parsedPartitionTimeoutSecs > parsedRunTimeoutSecs;
+  const runTimeoutInvalid = runTimeoutRangeInvalid || partitionExceedsRunTimeout;
   const partitionTimeoutInvalid = partitionTimeoutRangeInvalid || partitionExceedsRunTimeout;
 
   let error: string | null = null;
@@ -191,7 +192,7 @@ export function validateExecutionLimitsDraft(
     error = 'Max concurrent partitions must be an integer between 1 and 1000.';
   } else if (memoryBudgetInvalid) {
     error = `Memory budget must be an integer between 1 and ${MAX_MEMORY_BUDGET_MIB} MiB.`;
-  } else if (runTimeoutInvalid) {
+  } else if (runTimeoutRangeInvalid) {
     error = 'Run timeout must be between 1 and 10080 minutes (7 days).';
   } else if (partitionTimeoutRangeInvalid) {
     error = 'Partition timeout must be between 30 and 86400 seconds (24 hours).';
@@ -202,7 +203,7 @@ export function validateExecutionLimitsDraft(
   const preview = formatExecutionLimitsPreview(
     maxConcurrentInvalid ? null : parsedMaxConcurrent,
     memoryBudgetInvalid ? null : parsedMemoryBudgetMib,
-    runTimeoutInvalid ? null : parsedRunTimeoutSecs,
+    runTimeoutRangeInvalid ? null : parsedRunTimeoutSecs,
     partitionTimeoutRangeInvalid ? null : parsedPartitionTimeoutSecs,
   );
 

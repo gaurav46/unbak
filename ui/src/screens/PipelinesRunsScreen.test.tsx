@@ -16675,4 +16675,29 @@ describe('PipelinesRunsScreen', () => {
       screen.queryByRole('dialog', { name: /unsaved schedule changes/i }),
     ).not.toBeInTheDocument();
   });
+
+  it('marks both run timeout and partition timeout invalid when partition timeout exceeds run timeout', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    const claimsCard = await screen.findByTestId(`pipeline-card-${PIPELINE_CLAIMS}`);
+    await user.click(
+      within(claimsCard).getByRole('button', { name: 'Edit claims-to-iceberg-lake' }),
+    );
+    const editForm = await within(claimsCard).findByRole('form', { name: /edit pipeline/i });
+
+    const runTimeoutInput = within(editForm).getByLabelText(/run timeout \(min\)/i);
+    const partitionTimeoutInput = within(editForm).getByLabelText(/partition timeout \(sec\)/i);
+
+    await user.clear(runTimeoutInput);
+    await user.type(runTimeoutInput, '2');
+    await user.clear(partitionTimeoutInput);
+    await user.type(partitionTimeoutInput, '180');
+
+    expect(
+      within(editForm).getByText('Partition timeout must not exceed run timeout.'),
+    ).toBeInTheDocument();
+    expect(runTimeoutInput).toHaveAttribute('aria-invalid', 'true');
+    expect(partitionTimeoutInput).toHaveAttribute('aria-invalid', 'true');
+  });
 });
