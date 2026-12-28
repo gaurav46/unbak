@@ -11,7 +11,13 @@ use arrow_array::builder::{LargeStringBuilder, StringBuilder};
 use arrow_array::{Array, ArrayRef, LargeStringArray, StringArray};
 use arrow_schema::DataType;
 use regex::Regex;
-use unbak_policy::{PolicyError, compile_find_and_replace_regex};
+use unbak_policy::{
+    MAX_FIND_REPLACE_LITERAL_BYTES, MAX_FIND_REPLACE_REPLACEMENT_BYTES, PolicyError,
+    compile_find_and_replace_regex,
+};
+
+/// Maximum UTF-8 byte length allowed for a single `find_and_replace` output cell (1 MiB).
+pub const MAX_FIND_REPLACE_OUTPUT_BYTES: usize = 1_048_576;
 
 use crate::downcast;
 use crate::error::{DeidError, Result};
@@ -41,6 +47,24 @@ impl CompiledFindAndReplacePlan {
                 table: "<runtime>".to_owned(),
                 column: column.to_owned(),
                 reason: "`find_and_replace` `find` must be non-empty".to_owned(),
+            }));
+        }
+        if replace.len() > MAX_FIND_REPLACE_REPLACEMENT_BYTES {
+            return Err(DeidError::Policy(PolicyError::InvalidRule {
+                table: "<runtime>".to_owned(),
+                column: column.to_owned(),
+                reason: format!(
+                    "`find_and_replace` `replace` exceeds maximum of {MAX_FIND_REPLACE_REPLACEMENT_BYTES} bytes"
+                ),
+            }));
+        }
+        if !use_regex && find.len() > MAX_FIND_REPLACE_LITERAL_BYTES {
+            return Err(DeidError::Policy(PolicyError::InvalidRule {
+                table: "<runtime>".to_owned(),
+                column: column.to_owned(),
+                reason: format!(
+                    "`find_and_replace` literal `find` exceeds maximum of {MAX_FIND_REPLACE_LITERAL_BYTES} bytes"
+                ),
             }));
         }
         let matcher = if use_regex {
@@ -82,6 +106,65 @@ impl CompiledFindAndReplacePlan {
             }
         }
     }
+
+    /// Apply this plan to a single UTF-8 string value, failing before allocation if the expanded
+    /// result would exceed [`MAX_FIND_REPLACE_OUTPUT_BYTES`].
+    ///
+    /// # Errors
+    /// Returns [`DeidError::TemplateOutputExceeded`] if expansion exceeds
+    /// [`MAX_FIND_REPLACE_OUTPUT_BYTES`] or overflows `usize`.
+    pub fn try_apply_str<'a>(
+        &self,
+        column: &str,
+        row_index: usize,
+        input: &'a str,
+    ) -> Result<Cow<'a, str>> {
+        let exceeded = || DeidError::TemplateOutputExceeded {
+            column: column.to_owned(),
+            row_index,
+            max_bytes: MAX_FIND_REPLACE_OUTPUT_BYTES,
+        };
+        match &self.matcher {
+            CompiledFindAndReplaceMatcher::Literal { find, replace } => {
+                let mut count: usize = 0;
+                for _ in input.match_indices(find.as_str()) {
+                    count = count.checked_add(1).ok_or_else(exceeded)?;
+                }
+                if count == 0 {
+                    return Ok(Cow::Borrowed(input));
+                }
+                let matched_bytes = count.checked_mul(find.len()).ok_or_else(exceeded)?;
+                let inserted_bytes = count.checked_mul(replace.len()).ok_or_else(exceeded)?;
+                let projected = input
+                    .len()
+                    .checked_sub(matched_bytes)
+                    .and_then(|rem| rem.checked_add(inserted_bytes))
+                    .ok_or_else(exceeded)?;
+                if projected > MAX_FIND_REPLACE_OUTPUT_BYTES {
+                    return Err(exceeded());
+                }
+                Ok(Cow::Owned(input.replace(find.as_str(), replace.as_str())))
+            }
+            CompiledFindAndReplaceMatcher::Regex { regex, replace } => {
+                let mut projected = input.len();
+                let mut matched = false;
+                for m in regex.find_iter(input) {
+                    matched = true;
+                    projected = projected
+                        .checked_sub(m.end() - m.start())
+                        .and_then(|rem| rem.checked_add(replace.len()))
+                        .ok_or_else(exceeded)?;
+                    if projected > MAX_FIND_REPLACE_OUTPUT_BYTES {
+                        return Err(exceeded());
+                    }
+                }
+                if !matched {
+                    return Ok(Cow::Borrowed(input));
+                }
+                Ok(regex.replace_all(input, regex::NoExpand(replace.as_str())))
+            }
+        }
+    }
 }
 
 /// Apply a precompiled [`CompiledFindAndReplacePlan`] to a `Utf8` or `LargeUtf8` Arrow array.
@@ -100,11 +183,26 @@ pub fn find_and_replace_array_compiled(
         DataType::Utf8 => {
             let s = downcast::<StringArray>(arr, column, "find_and_replace")?;
             let mut builder = StringBuilder::with_capacity(s.len(), s.values().len());
+            let mut total_bytes: usize = 0;
             for i in 0..s.len() {
                 if s.is_null(i) {
                     builder.append_null();
                 } else {
-                    let replaced = plan.apply_str(s.value(i));
+                    let replaced = plan.try_apply_str(column, i, s.value(i))?;
+                    total_bytes = total_bytes.checked_add(replaced.len()).ok_or_else(|| {
+                        DeidError::TemplateOutputExceeded {
+                            column: column.to_owned(),
+                            row_index: i,
+                            max_bytes: MAX_FIND_REPLACE_OUTPUT_BYTES,
+                        }
+                    })?;
+                    if i32::try_from(total_bytes).is_err() {
+                        return Err(DeidError::TemplateOutputExceeded {
+                            column: column.to_owned(),
+                            row_index: i,
+                            max_bytes: i32::MAX as usize,
+                        });
+                    }
                     builder.append_value(replaced.as_ref());
                 }
             }
@@ -117,7 +215,7 @@ pub fn find_and_replace_array_compiled(
                 if s.is_null(i) {
                     builder.append_null();
                 } else {
-                    let replaced = plan.apply_str(s.value(i));
+                    let replaced = plan.try_apply_str(column, i, s.value(i))?;
                     builder.append_value(replaced.as_ref());
                 }
             }

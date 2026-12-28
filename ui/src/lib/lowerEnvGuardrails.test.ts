@@ -38,6 +38,8 @@ const EXHAUSTIVE_COLUMN_ACTIONS: Record<ColumnAction, true> = {
   sequential_integer: true,
   random_number: true,
   template: true,
+  algebraic: true,
+  cross_table_sum: true,
 };
 
 describe('lowerEnvGuardrails', () => {

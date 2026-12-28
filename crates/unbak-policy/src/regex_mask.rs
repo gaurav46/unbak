@@ -320,15 +320,37 @@ pub fn compile_find_and_replace_regex(pattern: &str) -> std::result::Result<Rege
 ///
 /// # Errors
 /// Returns a value-free error string on validation failure.
+/// Maximum UTF-8 byte length for a literal `find_and_replace` search string.
+pub const MAX_FIND_REPLACE_LITERAL_BYTES: usize = 4096;
+
+/// Maximum UTF-8 byte length for a `find_and_replace` replacement string.
+pub const MAX_FIND_REPLACE_REPLACEMENT_BYTES: usize = 4096;
+
+/// Validate `find_and_replace` parameters (`find` must be non-empty and bounded; `replace` must
+/// not exceed [`MAX_FIND_REPLACE_REPLACEMENT_BYTES`]; when `use_regex` is `true`, `find` must
+/// also satisfy [`MAX_REGEX_PATTERN_BYTES`] and compile within [`MAX_REGEX_COMPILED_SIZE_BYTES`]).
+///
+/// # Errors
+/// Returns a value-free error string on validation failure.
 pub fn validate_find_and_replace_params(
     find: &str,
+    replace: &str,
     use_regex: bool,
 ) -> std::result::Result<(), String> {
     if find.is_empty() {
         return Err("`find_and_replace` `find` must be non-empty".to_owned());
     }
+    if replace.len() > MAX_FIND_REPLACE_REPLACEMENT_BYTES {
+        return Err(format!(
+            "`find_and_replace` `replace` exceeds maximum of {MAX_FIND_REPLACE_REPLACEMENT_BYTES} bytes"
+        ));
+    }
     if use_regex {
         let _compiled = compile_find_and_replace_regex(find)?;
+    } else if find.len() > MAX_FIND_REPLACE_LITERAL_BYTES {
+        return Err(format!(
+            "`find_and_replace` literal `find` exceeds maximum of {MAX_FIND_REPLACE_LITERAL_BYTES} bytes"
+        ));
     }
     Ok(())
 }
@@ -419,6 +441,20 @@ pub const fn validate_regex_group_leaf_action(
                 rule_index,
                 group_index,
                 nested_action: "template",
+            })
+        }
+        SemiStructuredLeafAction::Algebraic => {
+            Err(RegexMaskValidationError::NestedCompositeForbidden {
+                rule_index,
+                group_index,
+                nested_action: "algebraic",
+            })
+        }
+        SemiStructuredLeafAction::CrossTableSum => {
+            Err(RegexMaskValidationError::NestedCompositeForbidden {
+                rule_index,
+                group_index,
+                nested_action: "cross_table_sum",
             })
         }
         _ => Ok(()),

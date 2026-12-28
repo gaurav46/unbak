@@ -2516,6 +2516,8 @@ export interface components {
             policy_version: number;
         };
         /** @enum {string} */
+        AlgebraicNullPolicy: "propagate_null" | "zero";
+        /** @enum {string} */
         ApiTokenStatus: "active" | "revoked" | "expired";
         ApiTokenSummary: {
             /** Format: date-time */
@@ -2802,7 +2804,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "template";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "template" | "algebraic" | "cross_table_sum";
         ColumnFkInheritanceDto: {
             conflict_reason?: string | null;
             constraint_name: string;
@@ -3212,6 +3214,8 @@ export interface components {
         DiscoveryJobStatus: "pending" | "leased" | "completed" | "failed" | "cancelled";
         /** @enum {string} */
         DiscoveryJobTrigger: "manual" | "scheduler";
+        /** @enum {string} */
+        DivisionByZeroBehavior: "null" | "error";
         DocEntry: {
             description: string;
             /** Format: uuid */
@@ -3255,6 +3259,8 @@ export interface components {
             read_mode: components["schemas"]["PlannedReadMode"];
             warnings: string[];
         };
+        /** @enum {string} */
+        EmptyGroupFallback: "zero" | "null";
         ErrorBody: {
             code: string;
             message: string;
@@ -4928,9 +4934,15 @@ export interface components {
             tls_mode: components["schemas"]["SmtpTlsMode"];
         };
         TransformParams: {
+            algebraic_on_null?: components["schemas"]["AlgebraicNullPolicy"] | null;
+            child_column?: string | null;
+            child_key_columns?: string[] | null;
+            child_table?: string | null;
             consistent?: boolean | null;
             consistent_with?: string | null;
+            expression?: string | null;
             find?: string | null;
+            foreign_key_name?: string | null;
             format_preserving?: boolean | null;
             generalize_over_89?: boolean | null;
             keep_last?: number | null;
@@ -4944,9 +4956,12 @@ export interface components {
             min?: number | null;
             mode?: components["schemas"]["GeneralizeMode"] | null;
             noise_mode?: components["schemas"]["NoiseMode"] | null;
+            on_divide_by_zero?: components["schemas"]["DivisionByZeroBehavior"] | null;
+            on_empty_group?: components["schemas"]["EmptyGroupFallback"] | null;
             on_no_match?: components["schemas"]["NoMatchFallback"] | null;
             on_null_reference?: components["schemas"]["NullReferenceBehavior"] | null;
             on_parse_error?: components["schemas"]["ParseErrorFallback"] | null;
+            parent_key_columns?: string[] | null;
             partition_by?: string[] | null;
             path_rules?: components["schemas"]["PathRuleParam"][] | null;
             preserve_case?: boolean | null;

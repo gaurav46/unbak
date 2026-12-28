@@ -87,6 +87,10 @@ pub enum SemiStructuredLeafAction {
     RandomNumber,
     /// Cross-column `template` composition (forbidden as a semi-structured leaf action).
     Template,
+    /// Cross-column `algebraic` numeric formula (forbidden as a semi-structured leaf action).
+    Algebraic,
+    /// Cross-table `cross_table_sum` rollup (forbidden as a semi-structured leaf action).
+    CrossTableSum,
 }
 
 impl SemiStructuredLeafAction {
@@ -115,6 +119,8 @@ impl SemiStructuredLeafAction {
             Self::SequentialInteger => "sequential_integer",
             Self::RandomNumber => "random_number",
             Self::Template => "template",
+            Self::Algebraic => "algebraic",
+            Self::CrossTableSum => "cross_table_sum",
         }
     }
 
@@ -156,6 +162,8 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
             ColumnRule::SequentialInteger { .. } => Self::SequentialInteger,
             ColumnRule::RandomNumber { .. } => Self::RandomNumber,
             ColumnRule::Template { .. } => Self::Template,
+            ColumnRule::Algebraic { .. } => Self::Algebraic,
+            ColumnRule::CrossTableSum { .. } => Self::CrossTableSum,
         }
     }
 }
@@ -402,7 +410,12 @@ pub fn validate_semi_structured_path_entry(
             index,
         });
     }
-    if matches!(action, SemiStructuredLeafAction::Template) {
+    if matches!(
+        action,
+        SemiStructuredLeafAction::Template
+            | SemiStructuredLeafAction::Algebraic
+            | SemiStructuredLeafAction::CrossTableSum
+    ) {
         return Err(SemiStructuredValidationError::NestedTemplateForbidden {
             outer_format: format,
             index,

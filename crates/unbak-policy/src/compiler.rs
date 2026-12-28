@@ -8,9 +8,11 @@ use arrow_schema::{Field, Schema, SchemaRef};
 use unbak_core::{Catalog, ColumnMeta, Projection, Selection, TableId, TableMeta};
 use unbak_types::LogicalType;
 
+use crate::algebraic::CompiledAlgebraicExpr;
 use crate::error::{PolicyError, Result};
 use crate::model::{
-    ClassificationLabel, ColumnRule, EntityBinding, EntityType, EnvironmentTag, GeneralizeMode,
+    AlgebraicNullPolicy, ClassificationLabel, ColumnRule, DivisionByZeroBehavior,
+    EmptyGroupFallback, EntityBinding, EntityType, EnvironmentTag, GeneralizeMode,
     IncrementalTableConfig, IncrementalWriteStrategy, NoMatchFallback, NullReferenceBehavior,
     ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RegexMaskRule, RowRule, TableMode,
     TablePolicy, validate_custom_categories, validate_link_group, validate_max_categories,
@@ -579,6 +581,14 @@ impl PolicyCompiler {
                                 .to_owned(),
                         });
                     }
+                    if matches!(rule, ColumnRule::CrossTableSum { .. }) {
+                        return Err(PolicyError::InvalidRule {
+                            table: table_name.clone(),
+                            column: column.clone(),
+                            reason: "conditional column rule cannot use `cross_table_sum`; apply `cross_table_sum` at the column level"
+                                .to_owned(),
+                        });
+                    }
 
                     let target_classification = output_columns[target_idx].classification;
                     let target_output_type = output_columns[target_idx].output_type.clone();
@@ -667,9 +677,9 @@ impl PolicyCompiler {
 
         validate_categorical_partition_cycles(&table_name, &output_columns, &conditional_rules)?;
 
-        // Validate template sibling column references, enforce lower-env sibling guardrails,
-        // and compute deterministic topological evaluation order across all output columns.
-        let evaluation_order = resolve_template_evaluation_order(
+        // Validate template and algebraic sibling column references, enforce lower-env sibling
+        // guardrails, and compute deterministic topological evaluation order across output columns.
+        let evaluation_order = resolve_column_evaluation_order(
             policy.environment,
             &table_name,
             &catalog_cols,
@@ -678,6 +688,17 @@ impl PolicyCompiler {
             &output_col_idx,
             &conditional_rules,
         )?;
+
+        for col in &output_columns {
+            if let ColumnRule::CrossTableSum {
+                parent_key_columns, ..
+            } = &col.rule
+            {
+                for key_col in parent_key_columns {
+                    helper_cols.insert(key_col.clone());
+                }
+            }
+        }
 
         // Build minimal projection: output columns in policy order, followed by any hidden helper
         // columns needed by transforms or row predicates.
@@ -951,7 +972,7 @@ fn map_regex_mask_error(
     }
 }
 
-fn enforce_lower_env_rule(
+pub(crate) fn enforce_lower_env_rule(
     environment: EnvironmentTag,
     table_name: &str,
     col_name: &str,
@@ -1596,7 +1617,9 @@ fn validate_column_rule(
             required_key_refs,
         ),
         ColumnRule::FindAndReplace {
-            find, use_regex, ..
+            find,
+            replace,
+            use_regex,
         } => {
             if !matches!(
                 col_meta.logical_type,
@@ -1611,13 +1634,12 @@ fn validate_column_rule(
                     ),
                 });
             }
-            crate::regex_mask::validate_find_and_replace_params(find, *use_regex).map_err(
-                |reason| PolicyError::InvalidRule {
+            crate::regex_mask::validate_find_and_replace_params(find, replace, *use_regex)
+                .map_err(|reason| PolicyError::InvalidRule {
                     table: table_name.to_owned(),
                     column: col_meta.name.clone(),
                     reason,
-                },
-            )?;
+                })?;
             Ok(plain_rule(col_meta.logical_type.clone(), col_meta.nullable))
         }
         ColumnRule::Noise {
@@ -1879,7 +1901,189 @@ fn validate_column_rule(
                 || matches!(on_null_reference, NullReferenceBehavior::PropagateNull);
             Ok(plain_rule(col_meta.logical_type.clone(), nullable))
         }
+        ColumnRule::Algebraic {
+            expression,
+            preserve_nulls,
+            on_null_reference,
+            on_divide_by_zero,
+        } => {
+            if !is_numeric_logical_type(&col_meta.logical_type) {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`algebraic` requires a numeric column (Int8..Int64, UInt8, Float32, Float64, or Decimal), got `{}`",
+                        col_meta.logical_type
+                    ),
+                });
+            }
+            CompiledAlgebraicExpr::parse(expression).map_err(|err| PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_meta.name.clone(),
+                reason: format!("invalid `algebraic` expression: {err}"),
+            })?;
+            let nullable = (col_meta.nullable && *preserve_nulls)
+                || matches!(on_null_reference, AlgebraicNullPolicy::PropagateNull)
+                || matches!(on_divide_by_zero, DivisionByZeroBehavior::Null);
+            Ok(plain_rule(col_meta.logical_type.clone(), nullable))
+        }
+        ColumnRule::CrossTableSum {
+            child_table,
+            child_column,
+            child_key_columns,
+            parent_key_columns,
+            on_empty_group,
+            preserve_nulls,
+            ..
+        } => {
+            if !is_numeric_logical_type(&col_meta.logical_type) {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`cross_table_sum` requires a numeric column (Int8..Int64, UInt8, Float32, Float64, or Decimal), got `{}`",
+                        col_meta.logical_type
+                    ),
+                });
+            }
+            if child_table.schema.trim().is_empty() || child_table.name.trim().is_empty() {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: "`cross_table_sum` requires a non-empty `child_table`".to_owned(),
+                });
+            }
+            if child_column.trim().is_empty() {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: "`cross_table_sum` requires a non-empty `child_column`".to_owned(),
+                });
+            }
+            if child_key_columns.is_empty()
+                || parent_key_columns.is_empty()
+                || child_key_columns.len() != parent_key_columns.len()
+            {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: "`cross_table_sum` requires non-empty `child_key_columns` and `parent_key_columns` of equal length"
+                        .to_owned(),
+                });
+            }
+            if child_key_columns.iter().any(|c| c.trim().is_empty())
+                || parent_key_columns.iter().any(|c| c.trim().is_empty())
+            {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: "`cross_table_sum` key column names must be non-empty".to_owned(),
+                });
+            }
+            for key_col in parent_key_columns {
+                if !catalog_cols.contains_key(key_col.as_str()) {
+                    return Err(PolicyError::UnknownColumn {
+                        table: table_name.to_owned(),
+                        column: key_col.clone(),
+                    });
+                }
+            }
+            let nullable = (col_meta.nullable && *preserve_nulls)
+                || matches!(on_empty_group, EmptyGroupFallback::Null);
+            Ok(plain_rule(col_meta.logical_type.clone(), nullable))
+        }
     }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn register_algebraic_dependencies(
+    environment: EnvironmentTag,
+    table_name: &str,
+    catalog_cols: &BTreeMap<&str, &ColumnMeta>,
+    dropped_cols: &BTreeSet<String>,
+    output_columns: &[CompiledColumnPlan],
+    output_col_idx: &BTreeMap<String, usize>,
+    conditional_rules: &[CompiledConditionalRule],
+    target_idx: usize,
+    expression: &str,
+    deps_of: &mut [BTreeSet<usize>],
+    dependents: &mut [Vec<usize>],
+) -> Result<()> {
+    let target_name = &output_columns[target_idx].name;
+    let compiled =
+        CompiledAlgebraicExpr::parse(expression).map_err(|err| PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: target_name.clone(),
+            reason: format!("invalid `algebraic` expression: {err}"),
+        })?;
+    for ref_col in compiled.referenced_columns_ordered() {
+        if !catalog_cols.contains_key(ref_col.as_str()) {
+            return Err(PolicyError::UnknownColumn {
+                table: table_name.to_owned(),
+                column: ref_col.clone(),
+            });
+        }
+        if dropped_cols.contains(ref_col) {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: target_name.clone(),
+                reason: format!("`algebraic` references dropped column `{ref_col}`"),
+            });
+        }
+        if ref_col == target_name {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: target_name.clone(),
+                reason: format!("`algebraic` column `{target_name}` cannot reference itself"),
+            });
+        }
+        let Some(&ref_idx) = output_col_idx.get(ref_col) else {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: target_name.clone(),
+                reason: format!(
+                    "`algebraic` references column `{ref_col}` which is not included in the table output"
+                ),
+            });
+        };
+
+        let ref_plan = &output_columns[ref_idx];
+        if !is_numeric_logical_type(&ref_plan.output_type) {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: target_name.clone(),
+                reason: format!(
+                    "`algebraic` references non-numeric sibling column `{ref_col}` of type `{}`",
+                    ref_plan.output_type
+                ),
+            });
+        }
+
+        // Enforce lower-env privacy guardrail on referenced sibling columns.
+        enforce_lower_env_rule(
+            environment,
+            table_name,
+            &ref_plan.name,
+            ref_plan.classification,
+            &ref_plan.rule,
+        )?;
+        for cond in conditional_rules {
+            if cond.column == ref_plan.name {
+                enforce_lower_env_rule(
+                    environment,
+                    table_name,
+                    &ref_plan.name,
+                    ref_plan.classification,
+                    &cond.rule,
+                )?;
+            }
+        }
+
+        if deps_of[target_idx].insert(ref_idx) {
+            dependents[ref_idx].push(target_idx);
+        }
+    }
+    Ok(())
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1962,7 +2166,8 @@ fn register_template_dependencies(
     Ok(())
 }
 
-fn resolve_template_evaluation_order(
+#[expect(clippy::too_many_lines)]
+fn resolve_column_evaluation_order(
     environment: EnvironmentTag,
     table_name: &str,
     catalog_cols: &BTreeMap<&str, &ColumnMeta>,
@@ -1976,43 +2181,79 @@ fn resolve_template_evaluation_order(
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
 
     for (idx, col) in output_columns.iter().enumerate() {
-        if let ColumnRule::Template { template, .. } = &col.rule {
-            register_template_dependencies(
-                environment,
-                table_name,
-                catalog_cols,
-                dropped_cols,
-                output_columns,
-                output_col_idx,
-                conditional_rules,
-                idx,
-                template,
-                &mut deps_of,
-                &mut dependents,
-            )?;
+        match &col.rule {
+            ColumnRule::Template { template, .. } => {
+                register_template_dependencies(
+                    environment,
+                    table_name,
+                    catalog_cols,
+                    dropped_cols,
+                    output_columns,
+                    output_col_idx,
+                    conditional_rules,
+                    idx,
+                    template,
+                    &mut deps_of,
+                    &mut dependents,
+                )?;
+            }
+            ColumnRule::Algebraic { expression, .. } => {
+                register_algebraic_dependencies(
+                    environment,
+                    table_name,
+                    catalog_cols,
+                    dropped_cols,
+                    output_columns,
+                    output_col_idx,
+                    conditional_rules,
+                    idx,
+                    expression,
+                    &mut deps_of,
+                    &mut dependents,
+                )?;
+            }
+            _ => {}
         }
     }
     for cond in conditional_rules {
-        if let ColumnRule::Template { template, .. } = &cond.rule
-            && let Some(&target_idx) = output_col_idx.get(&cond.column)
-        {
-            register_template_dependencies(
-                environment,
-                table_name,
-                catalog_cols,
-                dropped_cols,
-                output_columns,
-                output_col_idx,
-                conditional_rules,
-                target_idx,
-                template,
-                &mut deps_of,
-                &mut dependents,
-            )?;
+        if let Some(&target_idx) = output_col_idx.get(&cond.column) {
+            match &cond.rule {
+                ColumnRule::Template { template, .. } => {
+                    register_template_dependencies(
+                        environment,
+                        table_name,
+                        catalog_cols,
+                        dropped_cols,
+                        output_columns,
+                        output_col_idx,
+                        conditional_rules,
+                        target_idx,
+                        template,
+                        &mut deps_of,
+                        &mut dependents,
+                    )?;
+                }
+                ColumnRule::Algebraic { expression, .. } => {
+                    register_algebraic_dependencies(
+                        environment,
+                        table_name,
+                        catalog_cols,
+                        dropped_cols,
+                        output_columns,
+                        output_col_idx,
+                        conditional_rules,
+                        target_idx,
+                        expression,
+                        &mut deps_of,
+                        &mut dependents,
+                    )?;
+                }
+                _ => {}
+            }
         }
     }
 
-    // Fast path when no template dependencies exist: preserve schema order directly.
+    // Fast path when no intra-table dependencies exist: preserve schema order directly.
     if deps_of.iter().all(BTreeSet::is_empty) {
         return Ok((0..n).collect());
     }
@@ -2032,7 +2273,7 @@ fn resolve_template_evaluation_order(
     }
 
     if evaluation_order.len() < n {
-        let cycle = find_template_cycle(&deps_of, &in_degree, output_columns);
+        let cycle = find_column_cycle(&deps_of, &in_degree, output_columns);
         let first_col = cycle
             .first()
             .cloned()
@@ -2040,17 +2281,14 @@ fn resolve_template_evaluation_order(
         return Err(PolicyError::InvalidRule {
             table: table_name.to_owned(),
             column: first_col,
-            reason: format!(
-                "`template` dependency cycle detected: {}",
-                cycle.join(" -> ")
-            ),
+            reason: format!("column dependency cycle detected: {}", cycle.join(" -> ")),
         });
     }
 
     Ok(evaluation_order)
 }
 
-fn find_template_cycle(
+fn find_column_cycle(
     deps_of: &[BTreeSet<usize>],
     in_degree: &[usize],
     output_columns: &[CompiledColumnPlan],
@@ -2288,15 +2526,16 @@ fn validate_composite_leaf_rule(
         }
         ColumnRule::Keep | ColumnRule::Drop | ColumnRule::Null | ColumnRule::Constant { .. } => {}
         ColumnRule::FindAndReplace {
-            find, use_regex, ..
+            find,
+            replace,
+            use_regex,
         } => {
-            crate::regex_mask::validate_find_and_replace_params(find, *use_regex).map_err(
-                |reason| PolicyError::InvalidRule {
+            crate::regex_mask::validate_find_and_replace_params(find, replace, *use_regex)
+                .map_err(|reason| PolicyError::InvalidRule {
                     table: table_name.to_owned(),
                     column: col_name.to_owned(),
                     reason: format!("{reason} at {location}"),
-                },
-            )?;
+                })?;
         }
         ColumnRule::Redact { keep_last, .. } => {
             if *keep_last > MAX_REDACT_KEEP_LAST {
@@ -2556,6 +2795,20 @@ fn validate_composite_leaf_rule(
                 reason: format!("`template` is forbidden as a leaf sub-rule at {location}"),
             });
         }
+        ColumnRule::Algebraic { .. } => {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!("`algebraic` is forbidden as a leaf sub-rule at {location}"),
+            });
+        }
+        ColumnRule::CrossTableSum { .. } => {
+            return Err(PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!("`cross_table_sum` is forbidden as a leaf sub-rule at {location}"),
+            });
+        }
     }
     Ok(())
 }
@@ -2699,7 +2952,7 @@ const fn is_integer_logical_type(ty: &LogicalType) -> bool {
     )
 }
 
-const fn is_numeric_logical_type(ty: &LogicalType) -> bool {
+pub(crate) const fn is_numeric_logical_type(ty: &LogicalType) -> bool {
     matches!(
         ty,
         LogicalType::Int8

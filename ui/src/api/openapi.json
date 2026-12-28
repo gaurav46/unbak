@@ -101,6 +101,13 @@
         ],
         "type": "object"
       },
+      "AlgebraicNullPolicy": {
+        "enum": [
+          "propagate_null",
+          "zero"
+        ],
+        "type": "string"
+      },
       "ApiTokenStatus": {
         "enum": [
           "active",
@@ -1319,7 +1326,9 @@
           "custom_categorical",
           "sequential_integer",
           "random_number",
-          "template"
+          "template",
+          "algebraic",
+          "cross_table_sum"
         ],
         "type": "string"
       },
@@ -3035,6 +3044,13 @@
         ],
         "type": "string"
       },
+      "DivisionByZeroBehavior": {
+        "enum": [
+          "null",
+          "error"
+        ],
+        "type": "string"
+      },
       "DocEntry": {
         "properties": {
           "description": {
@@ -3237,6 +3253,13 @@
           "caveats"
         ],
         "type": "object"
+      },
+      "EmptyGroupFallback": {
+        "enum": [
+          "zero",
+          "null"
+        ],
+        "type": "string"
       },
       "ErrorBody": {
         "properties": {
@@ -10357,6 +10380,45 @@
       "TransformParams": {
         "additionalProperties": false,
         "properties": {
+          "algebraic_on_null": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AlgebraicNullPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "child_column": {
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "child_key_columns": {
+            "oneOf": [
+              {
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "child_table": {
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "consistent": {
             "type": [
               "boolean",
@@ -10370,7 +10432,22 @@
               "null"
             ]
           },
+          "expression": {
+            "maxLength": 4096,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "find": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "foreign_key_name": {
             "minLength": 1,
             "type": [
               "string",
@@ -10477,6 +10554,26 @@
               }
             ]
           },
+          "on_divide_by_zero": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DivisionByZeroBehavior"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "on_empty_group": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EmptyGroupFallback"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "on_no_match": {
             "oneOf": [
               {
@@ -10501,6 +10598,21 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ParseErrorFallback"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parent_key_columns": {
+            "oneOf": [
+              {
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
               },
               {
                 "type": "null"
@@ -10564,6 +10676,7 @@
             ]
           },
           "replace": {
+            "maxLength": 4096,
             "type": [
               "string",
               "null"

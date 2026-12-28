@@ -4379,6 +4379,16 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     "column `{table_key}.{}` action `template` requires `transform_params.template`",
                     col.column
                 )));
+            } else if col.action == ColumnAction::Algebraic {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `algebraic` requires `transform_params.expression`",
+                    col.column
+                )));
+            } else if col.action == ColumnAction::CrossTableSum {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `cross_table_sum` requires `transform_params.child_table` and `transform_params.child_column`",
+                    col.column
+                )));
             }
 
             col_info.insert(col.column.as_str(), (effective_label, col.action));
@@ -4401,6 +4411,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 if override_action == ColumnAction::Drop {
                     return Err(ServerError::Validation(format!(
                         "row rule override on `{table_key}.{col_name}` cannot use `drop`; use `null` instead"
+                    )));
+                }
+                if override_action == ColumnAction::CrossTableSum {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override on `{table_key}.{col_name}` cannot use `cross_table_sum`; configure it on the column rule"
                     )));
                 }
                 if environment == PolicyEnvironment::LowerEnv
@@ -4467,6 +4482,10 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 } else if override_action == ColumnAction::Template {
                     return Err(ServerError::Validation(format!(
                         "row rule override `{table_key}.{col_name}` action `template` requires `transform_params.template`"
+                    )));
+                } else if override_action == ColumnAction::Algebraic {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override `{table_key}.{col_name}` action `algebraic` requires `transform_params.expression`"
                     )));
                 }
             }
@@ -4617,7 +4636,11 @@ fn validate_table_template_dag(
 ) -> Result<()> {
     let mut deps_by_col: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
-    let mut check_template = |target_col: &str, raw_template: &str, desc: &str| -> Result<()> {
+    let check_template = |deps_by_col: &mut BTreeMap<String, BTreeSet<String>>,
+                          target_col: &str,
+                          raw_template: &str,
+                          desc: &str|
+     -> Result<()> {
         let compiled = unbak_policy::template::CompiledTemplate::parse(raw_template)
             .map_err(|err| ServerError::Validation(format!("{desc} invalid template: {err}")))?;
         for dep in compiled.referenced_columns() {
@@ -4654,6 +4677,48 @@ fn validate_table_template_dag(
         Ok(())
     };
 
+    let check_algebraic = |deps_by_col: &mut BTreeMap<String, BTreeSet<String>>,
+                           target_col: &str,
+                           raw_expr: &str,
+                           desc: &str|
+     -> Result<()> {
+        let compiled = unbak_policy::CompiledAlgebraicExpr::parse(raw_expr).map_err(|err| {
+            ServerError::Validation(format!("{desc} invalid algebraic expression: {err}"))
+        })?;
+        for dep in compiled.referenced_columns_ordered() {
+            if dep == target_col {
+                return Err(ServerError::Validation(format!(
+                    "{desc} cannot reference itself (`{dep}`)"
+                )));
+            }
+            let Some((dep_label, dep_action)) = col_info.get(dep.as_str()).copied() else {
+                return Err(ServerError::Validation(format!(
+                    "{desc} references unknown or unlisted sibling column `{dep}`"
+                )));
+            };
+            if dep_action == ColumnAction::Drop {
+                return Err(ServerError::Validation(format!(
+                    "{desc} cannot reference dropped sibling column `{dep}`"
+                )));
+            }
+            if environment == PolicyEnvironment::LowerEnv
+                && let Some(label) = dep_label
+                && is_lower_env_action_forbidden(label, dep_action)
+            {
+                return Err(ServerError::Validation(format!(
+                    "{desc} cannot reference sibling column `{dep}` ({}) with unsafe lower-env action `{}`",
+                    label.as_str(),
+                    dep_action.as_str()
+                )));
+            }
+            deps_by_col
+                .entry(target_col.to_owned())
+                .or_default()
+                .insert(dep.clone());
+        }
+        Ok(())
+    };
+
     for col in &table.columns {
         if col.action == ColumnAction::Template
             && let Some(raw_template) = col
@@ -4662,8 +4727,22 @@ fn validate_table_template_dag(
                 .and_then(|p| p.template.as_deref())
         {
             check_template(
+                &mut deps_by_col,
                 &col.column,
                 raw_template,
+                &format!("column `{table_key}.{}`", col.column),
+            )?;
+        }
+        if col.action == ColumnAction::Algebraic
+            && let Some(raw_expr) = col
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.expression.as_deref())
+        {
+            check_algebraic(
+                &mut deps_by_col,
+                &col.column,
+                raw_expr,
                 &format!("column `{table_key}.{}`", col.column),
             )?;
         }
@@ -4676,8 +4755,19 @@ fn validate_table_template_dag(
                     ov.transform_params().and_then(|p| p.template.as_deref())
             {
                 check_template(
+                    &mut deps_by_col,
                     col_name,
                     raw_template,
+                    &format!("row rule override `{table_key}.{col_name}`"),
+                )?;
+            }
+            if ov.action() == ColumnAction::Algebraic
+                && let Some(raw_expr) = ov.transform_params().and_then(|p| p.expression.as_deref())
+            {
+                check_algebraic(
+                    &mut deps_by_col,
+                    col_name,
+                    raw_expr,
                     &format!("row rule override `{table_key}.{col_name}`"),
                 )?;
             }
@@ -4820,6 +4910,8 @@ pub fn validate_transform_params(
         SequentialInteger,
         RandomNumber,
         Template,
+        Algebraic,
+        CrossTableSum,
     }
 
     let allowed_group = match action {
@@ -4841,6 +4933,8 @@ pub fn validate_transform_params(
         ColumnAction::SequentialInteger => Some(ParamGroup::SequentialInteger),
         ColumnAction::RandomNumber => Some(ParamGroup::RandomNumber),
         ColumnAction::Template => Some(ParamGroup::Template),
+        ColumnAction::Algebraic => Some(ParamGroup::Algebraic),
+        ColumnAction::CrossTableSum => Some(ParamGroup::CrossTableSum),
     };
 
     let fake_field = match (params.kind.is_some(), params.link_group.is_some()) {
@@ -4849,7 +4943,7 @@ pub fn validate_transform_params(
         (false, true) => Some("link_group"),
         (false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 16] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 18] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -4925,6 +5019,23 @@ pub fn validate_transform_params(
             (params.template.is_some() || params.on_null_reference.is_some())
                 .then_some("template/on_null_reference"),
         ),
+        (
+            ParamGroup::Algebraic,
+            (params.expression.is_some()
+                || params.algebraic_on_null.is_some()
+                || params.on_divide_by_zero.is_some())
+            .then_some("expression/algebraic_on_null/on_divide_by_zero"),
+        ),
+        (
+            ParamGroup::CrossTableSum,
+            (params.child_table.is_some()
+                || params.child_column.is_some()
+                || params.child_key_columns.is_some()
+                || params.parent_key_columns.is_some()
+                || params.foreign_key_name.is_some()
+                || params.on_empty_group.is_some())
+            .then_some("child_table/child_column/key_columns/on_empty_group"),
+        ),
     ];
 
     let wrong_field = match allowed_group {
@@ -4972,6 +5083,8 @@ pub fn validate_transform_params(
                             | ParamGroup::SequentialInteger
                             | ParamGroup::RandomNumber
                             | ParamGroup::Template
+                            | ParamGroup::Algebraic
+                            | ParamGroup::CrossTableSum
                     ))
                 .then_some("preserve_nulls")
             }),
@@ -5165,6 +5278,52 @@ pub fn validate_transform_params(
         }
     }
 
+    if action == ColumnAction::Algebraic {
+        let Some(raw_expr) = params.expression.as_deref() else {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `algebraic` requires a non-empty `expression`"
+            )));
+        };
+        if let Err(err) = unbak_policy::CompiledAlgebraicExpr::parse(raw_expr) {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} invalid algebraic expression: {err}"
+            )));
+        }
+    }
+
+    if action == ColumnAction::CrossTableSum {
+        let child_table = params.child_table.as_deref().map(str::trim).unwrap_or("");
+        if child_table.is_empty() {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `cross_table_sum` requires a non-empty `child_table`"
+            )));
+        }
+        let child_column = params.child_column.as_deref().map(str::trim).unwrap_or("");
+        if child_column.is_empty() {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `cross_table_sum` requires a non-empty `child_column`"
+            )));
+        }
+        match (
+            params.child_key_columns.as_ref(),
+            params.parent_key_columns.as_ref(),
+        ) {
+            (Some(ck), Some(pk)) => {
+                if ck.is_empty() || ck.len() != pk.len() {
+                    return Err(ServerError::Validation(format!(
+                        "{target_desc} `child_key_columns` and `parent_key_columns` must be non-empty and have matching lengths"
+                    )));
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(ServerError::Validation(format!(
+                    "{target_desc} `child_key_columns` and `parent_key_columns` must both be set or both omitted"
+                )));
+            }
+            (None, None) => {}
+        }
+    }
+
     if let Some(format) = semi_structured_format(action) {
         let Some(path_rules) = params.path_rules.as_ref() else {
             return Err(ServerError::Validation(format!(
@@ -5325,8 +5484,12 @@ pub fn validate_transform_params(
             )));
         };
         let use_regex = params.use_regex.unwrap_or(false);
-        unbak_policy::validate_find_and_replace_params(find, use_regex)
-            .map_err(|reason| ServerError::Validation(format!("{target_desc} {reason}")))?;
+        unbak_policy::validate_find_and_replace_params(
+            find,
+            params.replace.as_deref().unwrap_or(""),
+            use_regex,
+        )
+        .map_err(|reason| ServerError::Validation(format!("{target_desc} {reason}")))?;
     }
 
     Ok(())
@@ -5370,7 +5533,9 @@ const fn semi_structured_leaf_action(
         ColumnAction::CustomCategorical => SemiStructuredLeafAction::CustomCategorical,
         ColumnAction::SequentialInteger => SemiStructuredLeafAction::SequentialInteger,
         ColumnAction::RandomNumber => SemiStructuredLeafAction::RandomNumber,
-        ColumnAction::Template => SemiStructuredLeafAction::Template,
+        ColumnAction::Template | ColumnAction::Algebraic | ColumnAction::CrossTableSum => {
+            SemiStructuredLeafAction::Template
+        }
     }
 }
 
@@ -7662,6 +7827,14 @@ pub fn validate_custom_transform_preset(
     } else if action == ColumnAction::Template {
         return Err(ServerError::Validation(
             "transform preset action `template` requires `transform_params.template`".to_owned(),
+        ));
+    } else if action == ColumnAction::Algebraic {
+        return Err(ServerError::Validation(
+            "transform preset action `algebraic` requires `transform_params.expression`".to_owned(),
+        ));
+    } else if action == ColumnAction::CrossTableSum {
+        return Err(ServerError::Validation(
+            "transform preset action `cross_table_sum` requires `transform_params.child_table` and `transform_params.child_column`".to_owned(),
         ));
     }
     Ok(())
@@ -10568,6 +10741,15 @@ mod tests {
             step: None,
             template: None,
             on_null_reference: None,
+            expression: None,
+            algebraic_on_null: None,
+            on_divide_by_zero: None,
+            child_table: None,
+            child_column: None,
+            child_key_columns: None,
+            parent_key_columns: None,
+            foreign_key_name: None,
+            on_empty_group: None,
         };
 
         // For JsonMask, peel off each preceding disallowed group in exact precedence order.

@@ -1600,9 +1600,11 @@ export function validateTransformParams(
     action !== 'constant' &&
     action !== 'sequential_integer' &&
     action !== 'random_number' &&
-    action !== 'template'
+    action !== 'template' &&
+    action !== 'algebraic' &&
+    action !== 'cross_table_sum'
   ) {
-    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, \`random_number\`, or \`template\`, not \`${action}\``;
+    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, \`random_number\`, \`template\`, \`algebraic\`, or \`cross_table_sum\`, not \`${action}\``;
   }
   if (hasTemplateOnly && action !== 'template') {
     return `${context}: template parameters (\`template\`, \`on_null_reference\`) are only valid for action \`template\`, not \`${action}\``;

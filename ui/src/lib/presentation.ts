@@ -45,6 +45,8 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   sequential_integer: 'Sequential Integer',
   random_number: 'Random Number',
   template: 'Template',
+  algebraic: 'Algebraic',
+  cross_table_sum: 'Cross-Table Sum',
 };
 
 const TABLE_MODE_LABELS: Record<TableMode, string> = {

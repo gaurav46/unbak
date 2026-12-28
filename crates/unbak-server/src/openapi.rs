@@ -4241,7 +4241,7 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template", "algebraic", "cross_table_sum"] }),
     );
     add(
         "NoiseMode",
@@ -4499,15 +4499,84 @@ fn build_schemas() -> Value {
     {
         props.insert(
             "find".to_owned(),
-            json!({ "type": ["string", "null"], "minLength": 1 }),
+            json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 4096 }),
         );
-        props.insert("replace".to_owned(), json!({ "type": ["string", "null"] }));
+        props.insert(
+            "replace".to_owned(),
+            json!({ "type": ["string", "null"], "maxLength": 4096 }),
+        );
         props.insert(
             "use_regex".to_owned(),
             json!({ "type": ["boolean", "null"] }),
         );
+        props.insert(
+            "expression".to_owned(),
+            json!({ "type": ["string", "null"], "maxLength": 4096 }),
+        );
+        props.insert(
+            "algebraic_on_null".to_owned(),
+            json!({ "oneOf": [ref_schema("AlgebraicNullPolicy"), { "type": "null" }] }),
+        );
+        props.insert(
+            "on_divide_by_zero".to_owned(),
+            json!({ "oneOf": [ref_schema("DivisionByZeroBehavior"), { "type": "null" }] }),
+        );
+        props.insert(
+            "child_table".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1 }),
+        );
+        props.insert(
+            "child_column".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1 }),
+        );
+        props.insert(
+            "child_key_columns".to_owned(),
+            json!({
+                "oneOf": [
+                    {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": { "type": "string", "minLength": 1 }
+                    },
+                    { "type": "null" }
+                ]
+            }),
+        );
+        props.insert(
+            "parent_key_columns".to_owned(),
+            json!({
+                "oneOf": [
+                    {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": { "type": "string", "minLength": 1 }
+                    },
+                    { "type": "null" }
+                ]
+            }),
+        );
+        props.insert(
+            "foreign_key_name".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1 }),
+        );
+        props.insert(
+            "on_empty_group".to_owned(),
+            json!({ "oneOf": [ref_schema("EmptyGroupFallback"), { "type": "null" }] }),
+        );
     }
     add("TransformParams", transform_params_schema);
+    add(
+        "AlgebraicNullPolicy",
+        json!({ "type": "string", "enum": ["propagate_null", "zero"] }),
+    );
+    add(
+        "DivisionByZeroBehavior",
+        json!({ "type": "string", "enum": ["null", "error"] }),
+    );
+    add(
+        "EmptyGroupFallback",
+        json!({ "type": "string", "enum": ["zero", "null"] }),
+    );
     add(
         "TransformPresetRecord",
         json!({
