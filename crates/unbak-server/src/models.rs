@@ -5937,7 +5937,7 @@ pub enum ScheduledTickOutcome {
 }
 
 /// Planned read mode (mirrors `unbak_core::ReadMode`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlannedReadMode {
     /// Streaming stripe/block scan.
@@ -5946,6 +5946,18 @@ pub enum PlannedReadMode {
     Selective,
     /// Columnstore rowgroup reads.
     Columnstore,
+}
+
+impl PlannedReadMode {
+    /// Canonical lowercase wire string for this read mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Streaming => "streaming",
+            Self::Selective => "selective",
+            Self::Columnstore => "columnstore",
+        }
+    }
 }
 
 /// Dry-run response returned by `POST /api/pipelines/{id}/dry-run`.
@@ -5991,6 +6003,22 @@ pub enum RunStatus {
     Failed,
     /// Explicitly aborted before commit.
     Aborted,
+}
+
+impl RunStatus {
+    /// Canonical lowercase wire string for this run status.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Running => "running",
+            Self::Committing => "committing",
+            Self::PostJob => "post_job",
+            Self::Committed => "committed",
+            Self::Failed => "failed",
+            Self::Aborted => "aborted",
+        }
+    }
 }
 
 /// Execution status of a single `run_partitions` queue row.
@@ -8065,6 +8093,121 @@ pub struct NotificationDelivery {
     pub replay_event: Option<crate::events::RealtimeEvent>,
     /// UTC timestamp when the final delivery attempt completed.
     pub attempted_at: Timestamp,
+}
+
+/// Per-pipeline usage rollup aggregated on demand from run counters.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineUsageRollup {
+    /// Active pipeline UUID (`None` when the pipeline was deleted after runs completed).
+    pub pipeline_id: Option<Uuid>,
+    /// Pipeline display name (snapshotted at run start so deleted pipelines remain attributed).
+    pub pipeline_name: String,
+    /// Whether the underlying pipeline has been deleted.
+    pub deleted: bool,
+    /// Source connection UUID associated with the pipeline's runs, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<Uuid>,
+    /// Target sink UUID associated with the pipeline's runs, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink_id: Option<Uuid>,
+    /// Planned read mode of the most recent matching run.
+    pub read_mode: PlannedReadMode,
+    /// Number of matching runs included in this rollup.
+    pub run_count: u64,
+    /// Total rows read across matching runs.
+    pub rows_in: u64,
+    /// Total rows written across matching runs.
+    pub rows_out: u64,
+    /// Total bytes written across matching runs.
+    pub bytes_written: u64,
+    /// UTC timestamp of the most recent matching run.
+    pub last_run_at: Option<Timestamp>,
+}
+
+/// Per-table usage rollup aggregated on demand from partition write manifests.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TableUsageRollup {
+    /// Source table schema name.
+    pub table_schema: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Planned read mode for matching runs.
+    pub read_mode: PlannedReadMode,
+    /// Number of distinct matching runs that processed this table.
+    pub run_count: u64,
+    /// Total rows read for this table across matching runs.
+    pub rows_in: u64,
+    /// Total rows written for this table across matching runs.
+    pub rows_out: u64,
+    /// Total bytes written for this table across matching runs.
+    pub bytes_written: u64,
+    /// UTC timestamp of the most recent matching run that processed this table.
+    pub last_run_at: Option<Timestamp>,
+}
+
+/// Workspace usage summary returned by `GET /api/usage/summary`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsageSummaryResponse {
+    /// Inclusive UTC start timestamp of the aggregated window.
+    pub from: Timestamp,
+    /// Inclusive UTC end timestamp of the aggregated window.
+    pub to: Timestamp,
+    /// Whether non-committed runs were included in the aggregation.
+    pub include_non_committed: bool,
+    /// Total number of matching runs in the window.
+    pub total_runs: u64,
+    /// Total rows read across all matching runs.
+    pub rows_in: u64,
+    /// Total rows written across all matching runs.
+    pub rows_out: u64,
+    /// Total bytes written across all matching runs.
+    pub bytes_written: u64,
+    /// Per-pipeline usage rollups sorted by bytes written descending.
+    pub pipelines: Vec<PipelineUsageRollup>,
+    /// Per-table usage rollups sorted by bytes written descending.
+    pub tables: Vec<TableUsageRollup>,
+}
+
+/// Single flat row emitted by `GET /api/usage/export`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsageExportRow {
+    /// Run UUID.
+    pub run_id: Uuid,
+    /// Snapshotted pipeline name.
+    pub pipeline_name: String,
+    /// Planned read mode for this run.
+    pub read_mode: PlannedReadMode,
+    /// Source table schema name (empty for runs without partition manifests).
+    pub table_schema: String,
+    /// Source table name (empty for runs without partition manifests).
+    pub table_name: String,
+    /// Run execution status.
+    pub status: RunStatus,
+    /// Run start timestamp in UTC.
+    pub started_at: Timestamp,
+    /// Run completion timestamp in UTC, if finished.
+    pub finished_at: Option<Timestamp>,
+    /// Total rows read for this run/table entry.
+    pub rows_in: u64,
+    /// Total rows written for this run/table entry.
+    pub rows_out: u64,
+    /// Total bytes written for this run/table entry.
+    pub bytes_written: u64,
+}
+
+/// Bounded usage export result returned by [`crate::store::MetadataStore::list_usage_export`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageExportResult {
+    /// Export rows capped at the requested row limit.
+    pub rows: Vec<UsageExportRow>,
+    /// Total number of matching export rows before capping.
+    pub total_matching: usize,
+    /// Whether `rows` was truncated by the row cap.
+    pub truncated: bool,
+    /// Effective normalized inclusive start timestamp.
+    pub from: Timestamp,
+    /// Effective normalized inclusive end timestamp.
+    pub to: Timestamp,
 }
 
 #[cfg(test)]
