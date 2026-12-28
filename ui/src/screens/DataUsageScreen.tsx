@@ -131,6 +131,26 @@ function dateRangeSummaryLabel(
   }
 }
 
+function buildUsageQueryScope(params: {
+  datePreset: DateRangePreset;
+  fromDate: string;
+  toDate: string;
+  windowAnchorMs: number;
+  activePipelineId: string;
+  connectionId?: string;
+  sinkId?: string;
+}): string {
+  return JSON.stringify({
+    datePreset: params.datePreset,
+    fromDate: params.datePreset === 'custom' ? params.fromDate : '',
+    toDate: params.datePreset === 'custom' ? params.toDate : '',
+    windowAnchorMs: params.datePreset === 'custom' ? null : params.windowAnchorMs,
+    activePipelineId: params.activePipelineId,
+    connectionId: params.connectionId ?? '',
+    sinkId: params.sinkId ?? '',
+  });
+}
+
 export interface DataUsageScreenProps {
   pipelineId?: string;
   connectionId?: string;
@@ -213,13 +233,54 @@ export function DataUsageScreen({
   });
   const exportUsage = useExportUsageReport();
 
+  const summary = usageQuery.data;
+  const usageQueryScope = buildUsageQueryScope({
+    datePreset,
+    fromDate,
+    toDate,
+    windowAnchorMs,
+    activePipelineId,
+    connectionId,
+    sinkId,
+  });
+
+  const pipelinesBannerError =
+    pipelinesQuery.error ?? (pipelinesQuery.isFetching ? retryingPipelinesError : null);
+  const hasPipelinesError = pipelinesQuery.isError || pipelinesBannerError !== null;
+
+  const matchedCatalogPipeline = useMemo(
+    () =>
+      activePipelineId
+        ? (pipelinesQuery.data?.find((p) => p.id === activePipelineId) ?? null)
+        : null,
+    [activePipelineId, pipelinesQuery.data],
+  );
+  const isPipelineUnmatched = Boolean(activePipelineId) && matchedCatalogPipeline === null;
+  const resolvedActivePipelineLabel = useMemo(() => {
+    if (!activePipelineId) return null;
+    if (matchedCatalogPipeline) return matchedCatalogPipeline.name;
+    const summaryMatch = summary?.pipelines.find((p) => p.pipeline_id === activePipelineId);
+    return summaryMatch?.pipeline_name ?? activePipelineId;
+  }, [activePipelineId, matchedCatalogPipeline, summary?.pipelines]);
+  const showPipelineChip =
+    Boolean(activePipelineId) &&
+    (hasPipelinesError || (!pipelinesQuery.isPending && isPipelineUnmatched));
+
   const activeChips = useMemo(() => {
     const chips: {
-      key: 'connection' | 'sink';
-      kindLabel: 'Connection' | 'Sink';
+      key: 'pipeline' | 'connection' | 'sink';
+      kindLabel: 'Pipeline' | 'Connection' | 'Sink';
       valueLabel: string;
       onDismiss: () => void;
     }[] = [];
+    if (showPipelineChip) {
+      chips.push({
+        key: 'pipeline',
+        kindLabel: 'Pipeline',
+        valueLabel: resolvedActivePipelineLabel ?? activePipelineId,
+        onDismiss: () => onFiltersChange?.({ pipelineId: null }),
+      });
+    }
     if (connectionId) {
       const resolvedName =
         connectionsQuery.data?.find((conn) => conn.id === connectionId)?.name ?? connectionId;
@@ -240,7 +301,16 @@ export function DataUsageScreen({
       });
     }
     return chips;
-  }, [connectionId, sinkId, connectionsQuery.data, sinksQuery.data, onFiltersChange]);
+  }, [
+    showPipelineChip,
+    resolvedActivePipelineLabel,
+    activePipelineId,
+    connectionId,
+    sinkId,
+    connectionsQuery.data,
+    sinksQuery.data,
+    onFiltersChange,
+  ]);
 
   const { armRemovalFocus, getItemRef: getChipRemoveButtonRef } = useListRemovalFocus({
     itemCount: activeChips.length,
@@ -252,7 +322,6 @@ export function DataUsageScreen({
     returnFocusRef: pipelineSelectRef,
   });
 
-  const summary = usageQuery.data;
   const activeSearch = searchQuery.trim().toLowerCase();
 
   const filteredPipelines = useMemo<PipelineUsageRollup[]>(() => {
@@ -341,11 +410,7 @@ export function DataUsageScreen({
   };
 
   const handlePipelineChange = (nextId: string) => {
-    if (nextId) {
-      onFiltersChange?.({ pipelineId: nextId });
-    } else {
-      onFiltersChange?.({ pipelineId: null, connectionId: null, sinkId: null });
-    }
+    onFiltersChange?.({ pipelineId: nextId || null });
     notifyFilterChange('immediate');
   };
 
@@ -420,10 +485,14 @@ export function DataUsageScreen({
   const activeRowsCount =
     breakdownMode === 'pipeline' ? filteredPipelines.length : filteredTables.length;
 
-  const selectedPipelineName = useMemo(() => {
-    if (!activePipelineId) return null;
-    return pipelinesQuery.data?.find((p) => p.id === activePipelineId)?.name ?? 'selected pipeline';
-  }, [activePipelineId, pipelinesQuery.data]);
+  const selectedPipelineName = resolvedActivePipelineLabel;
+
+  if (
+    retryingUsageError !== null &&
+    (!usageQuery.isFetching || usageQuery.isSuccess || retryingUsageError.scope !== usageQueryScope)
+  ) {
+    setRetryingUsageError(null);
+  }
 
   const trimmedSearch = searchQuery.trim();
 
@@ -512,25 +581,15 @@ export function DataUsageScreen({
 
   const hasActiveFilters = Boolean(activeSearch || activePipelineId || connectionId || sinkId);
 
-  const usageQueryScope = JSON.stringify({
-    datePreset,
-    fromDate,
-    toDate,
-    activePipelineId,
-    connectionId: connectionId ?? '',
-    sinkId: sinkId ?? '',
-  });
   const activeRetryingUsageError =
-    retryingUsageError?.scope === usageQueryScope ? retryingUsageError.error : null;
+    retryingUsageError?.scope === usageQueryScope && !usageQuery.isSuccess
+      ? retryingUsageError.error
+      : null;
   const usageBannerError =
     usageQuery.error ?? (usageQuery.isFetching ? activeRetryingUsageError : null);
   const hasUsageError = !customRangeInvalid && (usageQuery.isError || usageBannerError !== null);
   const isUsageLoading = !customRangeInvalid && usageQuery.isLoading && !hasUsageError;
   const isMetricsUnavailable = customRangeInvalid || !summary;
-
-  const pipelinesBannerError =
-    pipelinesQuery.error ?? (pipelinesQuery.isFetching ? retryingPipelinesError : null);
-  const hasPipelinesError = pipelinesQuery.isError || pipelinesBannerError !== null;
 
   const breakdownState: BreakdownViewState = customRangeInvalid
     ? { kind: 'invalid_range' }
@@ -887,10 +946,19 @@ export function DataUsageScreen({
           title="Unable to load workspace usage"
           fallback="The usage aggregation service did not respond."
           onRetry={() => {
-            const retryScope = usageQueryScope;
-            setRetryingUsageError({ scope: retryScope, error: usageBannerError });
             const now = Date.now();
             const willChangePresetWindow = datePreset !== 'custom' && now !== windowAnchorMs;
+            const nextAnchorMs = willChangePresetWindow ? now : windowAnchorMs;
+            const retryScope = buildUsageQueryScope({
+              datePreset,
+              fromDate,
+              toDate,
+              windowAnchorMs: nextAnchorMs,
+              activePipelineId,
+              connectionId,
+              sinkId,
+            });
+            setRetryingUsageError({ scope: retryScope, error: usageBannerError });
             setWindowAnchorMs(now);
             if (!willChangePresetWindow) {
               void usageQuery.refetch().finally(() => {
@@ -1055,6 +1123,9 @@ export function DataUsageScreen({
               data-testid="usage-pipeline-filter"
             >
               <option value="">All pipelines</option>
+              {isPipelineUnmatched && (
+                <option value={activePipelineId}>{resolvedActivePipelineLabel}</option>
+              )}
               {(pipelinesQuery.data ?? []).map((p) => (
                 <option key={p.id} value={p.id}>
                   {p.name}
@@ -1126,6 +1197,9 @@ export function DataUsageScreen({
                     onClick={() => {
                       armRemovalFocus(index);
                       chip.onDismiss();
+                      if (chip.key === 'pipeline') {
+                        notifyFilterChange('immediate');
+                      }
                     }}
                     data-testid={`usage-filter-chip-${chip.key}-remove`}
                     className="inline-flex h-6 w-6 items-center justify-center rounded-full text-indigo-700 hover:bg-indigo-100 hover:text-indigo-900 transition-colors focus-ring-visible cursor-pointer"
