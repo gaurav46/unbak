@@ -8035,6 +8035,154 @@ export const handlers: HttpHandler[] = [
       const partitionBy = colRule?.transform_params?.partition_by?.filter(
         (c) => c.trim().length > 0,
       );
+      if (colRule?.action === 'continuous') {
+        const maxPartitions = colRule.transform_params?.max_partitions ?? 1024;
+        const partitionCounts = new Map<string, number>();
+        if (partitionBy && partitionBy.length > 0) {
+          for (const row of sourceRows) {
+            const keyParts = partitionBy.map((partCol) => {
+              const val = row[partCol];
+              return val === undefined || val === null ? '\0NULL' : `\x01${val.length}:${val}`;
+            });
+            const tupleKey = keyParts.join('|');
+            partitionCounts.set(tupleKey, (partitionCounts.get(tupleKey) ?? 0) + 1);
+          }
+        }
+        const observedPartitions =
+          partitionBy && partitionBy.length > 0
+            ? partitionCounts.size
+            : sourceRows.length > 0
+              ? 1
+              : 0;
+        const dpEnabled = Boolean(colRule.transform_params?.differential_privacy);
+        const epsilon = colRule.transform_params?.epsilon ?? 1.0;
+        const minPartSize = colRule.transform_params?.min_partition_size ?? 25;
+        const clipMin = colRule.transform_params?.min;
+        const clipMax = colRule.transform_params?.max;
+        const hasClipBounds =
+          typeof clipMin === 'number' &&
+          typeof clipMax === 'number' &&
+          Number.isFinite(clipMin) &&
+          Number.isFinite(clipMax) &&
+          clipMin < clipMax;
+        const dpLaplace = (seedKey: string, scale: number): number => {
+          if (!Number.isFinite(scale) || scale <= 0) return 0;
+          const uRaw = (Number.parseInt(deterministicHex(seedKey, 8), 16) + 0.5) / 0x100000000;
+          const u = Math.max(-0.499999, Math.min(0.499999, uRaw - 0.5));
+          return -scale * Math.sign(u) * Math.log(1 - 2 * Math.abs(u));
+        };
+        let suppressedPartitions = 0;
+        if (dpEnabled && partitionBy && partitionBy.length > 0) {
+          for (const count of partitionCounts.values()) {
+            if (count < minPartSize) suppressedPartitions += 1;
+          }
+        }
+        const rawNumericValues = sourceRows
+          .map((row) => Number(row[colRes.column]))
+          .filter((v) => Number.isFinite(v));
+        const numericValues = hasClipBounds
+          ? rawNumericValues.map((v) => Math.max(clipMin, Math.min(clipMax, v)))
+          : rawNumericValues;
+        const rawMean =
+          numericValues.length > 0
+            ? numericValues.reduce((acc, v) => acc + v, 0) / numericValues.length
+            : 0;
+        const rawVariance =
+          numericValues.length > 1
+            ? numericValues.reduce((acc, v) => acc + (v - rawMean) * (v - rawMean), 0) /
+              (numericValues.length - 1)
+            : 0;
+        let reportedMean = rawMean;
+        let reportedStdDev = Math.sqrt(Math.max(0, rawVariance));
+        if (dpEnabled && numericValues.length > 0) {
+          const range = hasClipBounds
+            ? clipMax - clipMin
+            : Math.max(1, Math.max(...numericValues) - Math.min(...numericValues));
+          const epsMean = epsilon * 0.35;
+          const epsVar = epsilon * 0.45;
+          const n = Math.max(1, numericValues.length);
+          const noisyMean =
+            rawMean + dpLaplace(`dp-cont-mean|${colRes.column}|${epsilon}`, range / (n * epsMean));
+          reportedMean = hasClipBounds
+            ? Math.max(clipMin, Math.min(clipMax, noisyMean))
+            : noisyMean;
+          const noisyVar = Math.max(
+            0,
+            rawVariance +
+              dpLaplace(
+                `dp-cont-var|${colRes.column}|${epsilon}`,
+                (range * range) / (4 * n * epsVar),
+              ),
+          );
+          reportedStdDev = Math.sqrt(noisyVar);
+        }
+        const linkGroup = colRule.transform_params?.link_group?.trim();
+        const correlations: { column_a: string; column_b: string; correlation: number }[] = [];
+        if (linkGroup) {
+          const siblingCols = tableRule.columns.filter(
+            (c) =>
+              c.column !== colRes.column &&
+              c.action === 'continuous' &&
+              c.transform_params?.link_group?.trim() === linkGroup,
+          );
+          for (const sib of siblingCols) {
+            const pairs: [number, number][] = [];
+            for (const row of sourceRows) {
+              const a = Number(row[colRes.column]);
+              const b = Number(row[sib.column]);
+              if (Number.isFinite(a) && Number.isFinite(b)) {
+                pairs.push([a, b]);
+              }
+            }
+            if (pairs.length >= 2) {
+              const meanA = pairs.reduce((acc, [a]) => acc + a, 0) / pairs.length;
+              const meanB = pairs.reduce((acc, [, b]) => acc + b, 0) / pairs.length;
+              let num = 0;
+              let denA = 0;
+              let denB = 0;
+              for (const [a, b] of pairs) {
+                const da = a - meanA;
+                const db = b - meanB;
+                num += da * db;
+                denA += da * da;
+                denB += db * db;
+              }
+              const denom = Math.sqrt(denA * denB);
+              let r = denom > 0 ? Math.max(-1, Math.min(1, num / denom)) : 0;
+              if (dpEnabled) {
+                const epsCov = epsilon * 0.45;
+                r = Math.max(
+                  -1,
+                  Math.min(
+                    1,
+                    r +
+                      dpLaplace(
+                        `dp-cont-corr|${colRes.column}|${sib.column}|${epsilon}`,
+                        2 / (pairs.length * epsCov),
+                      ),
+                  ),
+                );
+              }
+              correlations.push({ column_a: colRes.column, column_b: sib.column, correlation: r });
+            } else {
+              correlations.push({ column_a: colRes.column, column_b: sib.column, correlation: 0 });
+            }
+          }
+        }
+        return {
+          ...colRes,
+          continuous_summary: {
+            observed_partitions: observedPartitions,
+            max_partitions: maxPartitions,
+            suppressed_partitions: suppressedPartitions,
+            mean: dpEnabled && numericValues.length > 0 ? reportedMean : null,
+            std_dev: dpEnabled && numericValues.length > 0 ? reportedStdDev : null,
+            differential_privacy: dpEnabled,
+            epsilon: dpEnabled ? epsilon : null,
+            correlations: dpEnabled ? correlations : [],
+          },
+        };
+      }
       const dpEnabled =
         colRule?.action === 'categorical' &&
         colRule.transform_params?.differential_privacy === true;
@@ -15192,6 +15340,64 @@ function mockTransformSamples(
           : `${policyId}|${tableRef}|${column}|${input}|row-${idx}`;
         const pickIdx = Number.parseInt(deterministicHex(seed, 8), 16) % inputs.length;
         return { input, output: inputs[pickIdx] ?? inputs[0] ?? input };
+      }
+      case 'continuous': {
+        const numericInputs = inputs.map((v) => Number(v)).filter((v) => Number.isFinite(v));
+        const hasBounds =
+          typeof params?.min === 'number' &&
+          typeof params?.max === 'number' &&
+          Number.isFinite(params.min) &&
+          Number.isFinite(params.max) &&
+          params.min < params.max;
+        const clipped = hasBounds
+          ? numericInputs.map((v) => Math.max(params.min!, Math.min(params.max!, v)))
+          : numericInputs;
+        let mean =
+          clipped.length > 0 ? clipped.reduce((acc, v) => acc + v, 0) / clipped.length : 50;
+        let std =
+          clipped.length > 1
+            ? Math.sqrt(
+                clipped.reduce((acc, v) => acc + (v - mean) * (v - mean), 0) / (clipped.length - 1),
+              )
+            : 10;
+        if (params?.differential_privacy && clipped.length > 0) {
+          const eps = params.epsilon ?? 1.0;
+          const range = hasBounds
+            ? params.max! - params.min!
+            : Math.max(1, Math.max(...clipped) - Math.min(...clipped));
+          const uRaw =
+            (Number.parseInt(
+              deterministicHex(`dp-sample|${policyId}|${tableRef}|${column}|${eps}`, 8),
+              16,
+            ) +
+              0.5) /
+            0x100000000;
+          const u = Math.max(-0.499999, Math.min(0.499999, uRaw - 0.5));
+          const laplace =
+            -(range / (clipped.length * eps * 0.35)) * Math.sign(u) * Math.log(1 - 2 * Math.abs(u));
+          mean = hasBounds
+            ? Math.max(params.min!, Math.min(params.max!, mean + laplace))
+            : mean + laplace;
+          std = Math.max(1e-3, std + Math.abs(laplace) * 0.25);
+        }
+        const consistent = Boolean(params?.consistent);
+        const groupLabel = params?.link_group?.trim() || column;
+        const seed = consistent
+          ? `${policyId}|${keyName}|${tableRef}|${groupLabel}|${input}`
+          : `${policyId}|${tableRef}|${groupLabel}|${input}|row-${idx}`;
+        const u1 = Math.max(
+          1e-6,
+          (Number.parseInt(deterministicHex(seed, 8), 16) + 1) / 0x100000001,
+        );
+        const u2 = (Number.parseInt(deterministicHex(`${seed}:b`, 8), 16) + 1) / 0x100000001;
+        const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+        let sample = mean + z * std;
+        if (params?.min !== undefined && params.min !== null) sample = Math.max(params.min, sample);
+        if (params?.max !== undefined && params.max !== null) sample = Math.min(params.max, sample);
+        return {
+          input,
+          output: Number.isInteger(Number(input)) ? String(Math.round(sample)) : sample.toFixed(2),
+        };
       }
       case 'event_timestamps': {
         const stageOrder = params?.sequence_order ?? 1;

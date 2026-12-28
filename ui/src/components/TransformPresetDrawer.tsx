@@ -536,8 +536,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const columnIdentityKey = `${tableRule.schema_name}.${tableRule.table_name}.${effectiveRule.column}`;
   const draftSourceKey = `${columnIdentityKey}:${effectiveRule.action}:${effectiveRule.preset_id ?? ''}:${draftResetVersion}`;
 
-  const activeLinkGroup =
-    effectiveRule.action === 'fake' ? params?.link_group?.trim() || null : null;
+  const supportsLinkGroup =
+    effectiveRule.action === 'fake' || effectiveRule.action === 'continuous';
+  const activeLinkGroup = supportsLinkGroup ? params?.link_group?.trim() || null : null;
   const activeSequenceGroup =
     effectiveRule.action === 'event_timestamps' &&
     params?.sequence_group?.trim() &&
@@ -546,15 +547,13 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       ? params.sequence_group.trim()
       : null;
   const activeInvalidLinkGroup =
-    effectiveRule.action === 'fake' &&
-    invalidLinkGroupDraft &&
-    invalidLinkGroupDraft.source === draftSourceKey
+    supportsLinkGroup && invalidLinkGroupDraft && invalidLinkGroupDraft.source === draftSourceKey
       ? invalidLinkGroupDraft.value
       : null;
   const linkGroupInputValue = activeInvalidLinkGroup ?? params?.link_group ?? '';
   const linkGroupError =
     activeInvalidLinkGroup !== null ? validateLinkGroupName(activeInvalidLinkGroup) : null;
-  const hasActiveLinkGroupError = effectiveRule.action === 'fake' && linkGroupError !== null;
+  const hasActiveLinkGroupError = supportsLinkGroup && linkGroupError !== null;
   const activeOverrideError = hasActiveLinkGroupError ? overrideError : null;
   const formPresetError = hasActiveLinkGroupError ? INVALID_LINK_GROUP_PRESET_ERROR : presetError;
 
@@ -658,13 +657,13 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const existingLinkGroups = useMemo(() => {
     const groups = new Set<string>();
     for (const col of tableRule.columns) {
-      if (col.action === 'fake') {
+      if (col.action === effectiveRule.action) {
         const group = col.transform_params?.link_group?.trim();
         if (group) groups.add(group);
       }
     }
     return Array.from(groups).sort();
-  }, [tableRule.columns]);
+  }, [tableRule.columns, effectiveRule.action]);
 
   const siblingLinkedColumns = useMemo(() => {
     if (!activeLinkGroup) return [];
@@ -672,11 +671,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       .filter(
         (col) =>
           col.column !== effectiveRule.column &&
-          col.action === 'fake' &&
+          col.action === effectiveRule.action &&
           col.transform_params?.link_group?.trim() === activeLinkGroup,
       )
       .map((col) => col.column);
-  }, [activeLinkGroup, effectiveRule.column, tableRule.columns]);
+  }, [activeLinkGroup, effectiveRule.action, effectiveRule.column, tableRule.columns]);
 
   const linkedPreviewColumns = useMemo(() => {
     if (isOverrideMode) return undefined;
@@ -684,7 +683,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       const groupCols = tableRule.columns.filter(
         (col) =>
           col.column === effectiveRule.column ||
-          (col.action === 'fake' && col.transform_params?.link_group?.trim() === activeLinkGroup),
+          (col.action === effectiveRule.action &&
+            col.transform_params?.link_group?.trim() === activeLinkGroup),
       );
       const hasActive = groupCols.some((col) => col.column === effectiveRule.column);
       const merged = hasActive
@@ -2649,6 +2649,83 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
             (docked ? dockedPreviewColumnResult : previewColumnResult)?.partition_summary ?? null
           }
           dpSummary={(docked ? dockedPreviewColumnResult : previewColumnResult)?.dp_summary ?? null}
+          continuousSummary={
+            (docked ? dockedPreviewColumnResult : previewColumnResult)?.continuous_summary ?? null
+          }
+          extraContinuousContent={
+            <div className="space-y-1.5">
+              <FormField
+                id={linkGroupInputId}
+                label="Link group"
+                error={linkGroupError}
+                className="space-y-1"
+              >
+                {(controlProps) => (
+                  <div className="mt-1 flex flex-wrap items-center gap-2">
+                    <ClearableTextInput
+                      {...controlProps}
+                      disabled={!editable}
+                      list={linkGroupDatalistId}
+                      value={linkGroupInputValue}
+                      maxLength={64}
+                      placeholder="e.g. comp_pair"
+                      clearLabel="Clear link group"
+                      clearButtonContent="Clear"
+                      containerClassName="min-w-0 flex-1"
+                      onChange={(e) => {
+                        const raw = e.target.value;
+                        const trimmed = raw.trim();
+                        if (!trimmed) {
+                          clearInvalidLinkGroupDraft();
+                          updateParams({ ...params, link_group: undefined });
+                          return;
+                        }
+                        if (validateLinkGroupName(trimmed) === null) {
+                          clearInvalidLinkGroupDraft();
+                          updateParams({ ...params, link_group: trimmed });
+                        } else {
+                          setInvalidLinkGroupDraft({
+                            source: draftSourceKey,
+                            value: raw,
+                          });
+                        }
+                      }}
+                      onClear={() => {
+                        clearInvalidLinkGroupDraft();
+                        updateParams({ ...params, link_group: undefined });
+                      }}
+                      className="rounded-md px-2.5 py-1.5 font-mono text-xs"
+                      clearButtonClassName="rounded-md"
+                    >
+                      <datalist id={linkGroupDatalistId}>
+                        {existingLinkGroups.map((group) => (
+                          <option key={group} value={group} />
+                        ))}
+                      </datalist>
+                    </ClearableTextInput>
+                    {!linkGroupError && activeLinkGroup && siblingLinkedColumns.length > 0 && (
+                      <div className="flex flex-wrap gap-1.5" data-testid="link-group-siblings">
+                        {siblingLinkedColumns.map((sibling) => (
+                          <span
+                            key={sibling}
+                            className="inline-flex items-center rounded-md border border-indigo-200 bg-indigo-50 px-2 py-1 font-mono text-[11px] font-medium text-indigo-900"
+                          >
+                            {sibling}
+                          </span>
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                )}
+              </FormField>
+
+              {!linkGroupError && (
+                <p className="text-[11px] text-slate-500">
+                  Jointly fits covariance across linked numeric columns.
+                </p>
+              )}
+            </div>
+          }
           extraFakeContent={
             <div className="space-y-1.5">
               <FormField

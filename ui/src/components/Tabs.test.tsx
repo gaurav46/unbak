@@ -718,4 +718,93 @@ describe('Tabs', () => {
     expect(alphaTab).toHaveAttribute('aria-selected', 'true');
     expect(alphaTab).toHaveAttribute('tabindex', '0');
   });
+
+  it('skips disabled tabs on ArrowRight, ArrowLeft, Home, and End and stays on active tab when all others are disabled', async () => {
+    const user = userEvent.setup();
+    const tabsWithMiddleDisabled: readonly TabItem<DemoTab>[] = [
+      { id: 'alpha', label: 'Alpha' },
+      { id: 'beta', label: 'Beta', disabled: true },
+      { id: 'gamma', label: 'Gamma' },
+    ];
+
+    render(<StatefulTabs tabs={tabsWithMiddleDisabled} />);
+
+    const alphaTab = screen.getByRole('tab', { name: 'Alpha' });
+    const betaTab = screen.getByRole('tab', { name: 'Beta' });
+    const gammaTab = screen.getByRole('tab', { name: 'Gamma' });
+
+    expect(betaTab).toBeDisabled();
+    expect(alphaTab).not.toBeDisabled();
+    expect(gammaTab).not.toBeDisabled();
+
+    alphaTab.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(gammaTab).toHaveFocus();
+    expect(gammaTab).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{ArrowLeft}');
+    expect(alphaTab).toHaveFocus();
+    expect(alphaTab).toHaveAttribute('aria-selected', 'true');
+
+    await user.keyboard('{End}');
+    expect(gammaTab).toHaveFocus();
+
+    await user.keyboard('{Home}');
+    expect(alphaTab).toHaveFocus();
+
+    // When all other tabs are disabled, navigation keys stay on the active tab without looping.
+    const onTabChange = vi.fn();
+    const onlyMiddleEnabled: readonly TabItem<DemoTab>[] = [
+      { id: 'alpha', label: 'Alpha', disabled: true },
+      { id: 'beta', label: 'Beta' },
+      { id: 'gamma', label: 'Gamma', disabled: true },
+    ];
+
+    render(
+      <Tabs
+        tabs={onlyMiddleEnabled}
+        activeTab="beta"
+        onTabChange={onTabChange}
+        ariaLabel="Locked tabs"
+        renderPanel={(tabId) => <p>{`Locked ${tabId}`}</p>}
+      />,
+    );
+
+    const lockedList = screen.getByRole('tablist', { name: 'Locked tabs' });
+    const lockedBeta = lockedList.querySelectorAll<HTMLButtonElement>('[role="tab"]')[1]!;
+    lockedBeta.focus();
+
+    for (const key of ['{ArrowRight}', '{ArrowLeft}', '{Home}', '{End}']) {
+      await user.keyboard(key);
+      expect(lockedBeta).toHaveFocus();
+      expect(lockedBeta).toHaveAttribute('aria-selected', 'true');
+    }
+    expect(onTabChange).not.toHaveBeenCalled();
+  });
+
+  it('renders tabpanels inside renderPanelsContainer while preserving aria-controls wiring', () => {
+    render(
+      <Tabs
+        tabs={THREE_TABS}
+        activeTab="alpha"
+        onTabChange={vi.fn()}
+        ariaLabel="Scrollable tabs"
+        renderPanel={(tabId) => <p>{`Body ${tabId}`}</p>}
+        renderPanelsContainer={(panels) => (
+          <div data-testid="custom-panels-container">
+            {panels}
+            <p>Shared footer</p>
+          </div>
+        )}
+      />,
+    );
+
+    const container = screen.getByTestId('custom-panels-container');
+    const alphaTab = screen.getByRole('tab', { name: 'Alpha' });
+    const alphaPanel = document.getElementById(alphaTab.getAttribute('aria-controls')!);
+    expect(alphaPanel).not.toBeNull();
+    expect(container).toContainElement(alphaPanel);
+    expect(container).toHaveTextContent('Body alpha');
+    expect(container).toHaveTextContent('Shared footer');
+  });
 });

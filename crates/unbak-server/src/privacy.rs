@@ -394,7 +394,7 @@ pub fn compute_policy_privacy_summary(
             ColumnAction,
             Option<ClassificationLabel>,
             Option<String>,
-            Option<&'a crate::models::TransformParams>,
+            Option<&'a TransformParams>,
         ),
     >;
     let mut table_rules: BTreeMap<(&str, &str), (TableMode, ColumnRuleMap<'_>)> = BTreeMap::new();

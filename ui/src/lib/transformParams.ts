@@ -134,6 +134,8 @@ export function formatColumnActionLabel(action: ColumnAction): string {
       return 'Algebraic';
     case 'cross_table_sum':
       return 'Cross-Table Sum';
+    case 'continuous':
+      return 'Continuous';
     case 'event_timestamps':
       return 'Event Timestamps';
     default: {
@@ -941,6 +943,7 @@ export function actionSupportsKeyName(
     action === 'categorical' ||
     action === 'custom_categorical' ||
     action === 'random_number' ||
+    action === 'continuous' ||
     action === 'event_timestamps'
   ) {
     return params?.consistent === true;
@@ -1033,6 +1036,7 @@ function sanitizeCompositeLeafAction(leaf: RegexCaptureGroupParam): RegexCapture
     leaf.action === 'csv_mask' ||
     leaf.action === 'regex_mask' ||
     leaf.action === 'categorical' ||
+    leaf.action === 'continuous' ||
     leaf.action === 'template' ||
     leaf.action === 'event_timestamps'
       ? 'null'
@@ -1233,6 +1237,52 @@ export function sanitizeTransformParamsForAction(
         }
       }
       break;
+    case 'continuous':
+      if (params.link_group !== undefined && params.link_group !== null) {
+        const trimmedGroup = params.link_group.trim();
+        if (trimmedGroup.length > 0) {
+          clean.link_group = trimmedGroup;
+        }
+      }
+      if (Array.isArray(params.partition_by)) {
+        const seen = new Set<string>();
+        const cleanedPartitionBy: string[] = [];
+        for (const col of params.partition_by) {
+          const trimmed = col.trim();
+          if (trimmed.length > 0 && !seen.has(trimmed)) {
+            seen.add(trimmed);
+            cleanedPartitionBy.push(trimmed);
+          }
+        }
+        if (cleanedPartitionBy.length > 0) {
+          clean.partition_by = cleanedPartitionBy;
+        }
+      }
+      if (params.max_partitions !== undefined && params.max_partitions !== null) {
+        clean.max_partitions = params.max_partitions;
+      }
+      if (params.min !== undefined && params.min !== null) {
+        clean.min = params.min;
+      }
+      if (params.max !== undefined && params.max !== null) {
+        clean.max = params.max;
+      }
+      if (params.differential_privacy !== undefined && params.differential_privacy !== null) {
+        clean.differential_privacy = params.differential_privacy;
+      }
+      if (params.differential_privacy === true) {
+        if (params.epsilon !== undefined && params.epsilon !== null) {
+          clean.epsilon = params.epsilon;
+        }
+        if (params.min_partition_size !== undefined && params.min_partition_size !== null) {
+          clean.min_partition_size = params.min_partition_size;
+        }
+      }
+      copyConsistentParams(clean, params, { requireConsistentFlag: true });
+      if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+        clean.preserve_nulls = params.preserve_nulls;
+      }
+      break;
     case 'custom_categorical':
       if (Array.isArray(params.values)) {
         clean.values = params.values.map((entry) => ({
@@ -1384,6 +1434,7 @@ export function actionSupportsConsistentWith(
     case 'categorical':
     case 'custom_categorical':
     case 'random_number':
+    case 'continuous':
     case 'event_timestamps':
       return params?.consistent === true;
     default:
@@ -1483,7 +1534,7 @@ export function applyPresetTransformParams(
     };
   }
   if (
-    (action === 'categorical' || action === 'event_timestamps') &&
+    (action === 'categorical' || action === 'continuous' || action === 'event_timestamps') &&
     Array.isArray(existingParams?.partition_by)
   ) {
     const cleanedPartitions = existingParams.partition_by
@@ -1869,6 +1920,44 @@ export function summarizeColumnParams(
         parts.push(`keyed by ${consistentWith}`);
       }
       return parts.join(' · ');
+    }
+    case 'continuous': {
+      const parts: string[] = [];
+      if (params?.link_group?.trim()) {
+        parts.push(params.link_group.trim());
+      }
+      if (params?.differential_privacy) {
+        const eps = params.epsilon ?? 1.0;
+        parts.push(`DP ε=${eps}`);
+      }
+      if (params?.partition_by && params.partition_by.length > 0) {
+        parts.push(`by ${params.partition_by.join(', ')}`);
+      }
+      if (params?.max_partitions !== undefined && params?.max_partitions !== null) {
+        parts.push(`cap ${params.max_partitions}`);
+      }
+      const hasMin = params?.min !== undefined && params?.min !== null;
+      const hasMax = params?.max !== undefined && params?.max !== null;
+      if (hasMin && hasMax) {
+        parts.push(`[${params.min}, ${params.max}]`);
+      } else if (hasMin) {
+        parts.push(`≥ ${params.min}`);
+      } else if (hasMax) {
+        parts.push(`≤ ${params.max}`);
+      }
+      if (params?.consistent) {
+        if (col.key_name) {
+          parts.push(col.key_name);
+        }
+        parts.push('Consistent');
+        if (consistentWith) {
+          parts.push(`keyed by ${consistentWith}`);
+        }
+      }
+      if (params?.preserve_nulls === false) {
+        parts.push('overwrite nulls');
+      }
+      return parts.length > 0 ? parts.join(' · ') : 'Gaussian';
     }
     case 'custom_categorical': {
       const count = params?.values?.length ?? 0;

@@ -704,6 +704,106 @@ describe('LeafTransformParamsEditor', () => {
     });
   });
 
+  describe('continuous', () => {
+    it('supports partition_by, differential privacy switch, clip validation, and scrubbed distribution preview', async () => {
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+      const columns: readonly TableColumnOption[] = [
+        { name: 'salary', dataType: 'decimal(12,2)', action: 'continuous' },
+        { name: 'bonus', dataType: 'decimal(12,2)', action: 'continuous' },
+        { name: 'department', dataType: 'utf8', action: 'keep' },
+      ];
+
+      const { rerender } = render(
+        <LeafTransformParamsEditor
+          action="continuous"
+          params={null}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="cont-test"
+          tableColumns={columns}
+          currentColumnName="salary"
+          onChange={onChange}
+        />,
+      );
+
+      // Toggle Differential privacy ON.
+      const dpSwitch = screen.getByRole('switch', { name: 'Differential privacy' });
+      expect(dpSwitch).toHaveAttribute('aria-checked', 'false');
+      await user.click(dpSwitch);
+      expect(onChange).toHaveBeenLastCalledWith({
+        differential_privacy: true,
+        epsilon: 1.0,
+        min_partition_size: 25,
+      });
+
+      // Rerender with DP enabled, missing clip bounds -> shows validation alert.
+      rerender(
+        <LeafTransformParamsEditor
+          action="continuous"
+          params={{
+            partition_by: ['department'],
+            max_partitions: 1024,
+            differential_privacy: true,
+            epsilon: 1.0,
+            min_partition_size: 25,
+          }}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="cont-test"
+          tableColumns={columns}
+          currentColumnName="salary"
+          onChange={onChange}
+        />,
+      );
+      expect(screen.getByRole('alert')).toHaveTextContent(
+        /requires finite min clip and max clip bounds/i,
+      );
+
+      // Rerender with clip bounds + scrubbed continuousSummary.
+      rerender(
+        <LeafTransformParamsEditor
+          action="continuous"
+          params={{
+            partition_by: ['department'],
+            max_partitions: 1024,
+            differential_privacy: true,
+            epsilon: 1.0,
+            min_partition_size: 25,
+            min: 30000,
+            max: 400000,
+          }}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="cont-test"
+          tableColumns={columns}
+          currentColumnName="salary"
+          continuousSummary={{
+            observed_partitions: 12,
+            max_partitions: 1024,
+            suppressed_partitions: 1,
+            mean: 118450,
+            std_dev: 24120,
+            differential_privacy: true,
+            epsilon: 1.0,
+            correlations: [{ column_a: 'salary', column_b: 'bonus', correlation: 0.74 }],
+          }}
+          onChange={onChange}
+        />,
+      );
+
+      const previewCard = screen.getByTestId('continuous-distribution-preview');
+      expect(previewCard).toHaveTextContent('Distribution preview (scrubbed)');
+      expect(previewCard).toHaveTextContent('Observed partitions: 12 / 1024');
+      expect(previewCard).toHaveTextContent('Fitted mean');
+      expect(previewCard).toHaveTextContent('Std dev');
+      expect(previewCard).toHaveTextContent('Linked r(salary, bonus)');
+      expect(previewCard).toHaveTextContent('0.74');
+      expect(previewCard).toHaveTextContent('1 partition suppressed below min partition size.');
+      expect(previewCard).toHaveTextContent('No raw source rows shown.');
+    });
+  });
+
   describe('find_and_replace editor', () => {
     it('edits Find, Replace, and Use regular expression controls in full mode', async () => {
       const user = userEvent.setup();
