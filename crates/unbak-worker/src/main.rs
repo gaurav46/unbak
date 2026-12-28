@@ -144,18 +144,23 @@ async fn run_worker(
         "unbak-worker starting discovery and partition lease loop"
     );
     let completed = runner
-        .run_lease_loop_with_discovery(
+        .run_lease_loop_with_checkpoints(
             &client,
             None,
             &cancel,
             max_idle_polls,
-            |part, part_cancel| async move {
+            |part, part_cancel, _checkpoint_tracker, partition_budget| async move {
                 if part_cancel.is_cancelled() {
                     return Err(unbak_worker::WorkerError::Core(
                         unbak_core::Error::Cancelled,
                     ));
                 }
-                tracing::info!(partition_id = %part.partition_id, table = %part.table_name, "leased partition");
+                tracing::info!(
+                    partition_id = %part.partition_id,
+                    table = %part.table_name,
+                    memory_budget_bytes = partition_budget.stats().capacity,
+                    "leased partition"
+                );
                 let manifest = PartitionWriteManifest {
                     partition_id: part.partition_id.clone(),
                     rows_in: 0,

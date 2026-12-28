@@ -57,8 +57,16 @@ pub const DEFAULT_CANCEL_GRACE_PERIOD: Duration = Duration::from_secs(5);
 pub struct WorkerConfig {
     /// Unique worker identifier reported on control-plane leases.
     pub worker_id: String,
-    /// Per-worker [`ByteBudget`] limit in bytes.
+    /// Per-worker [`ByteBudget`] limit in bytes. Also acts as the default hard ceiling for
+    /// per-pipeline `memory_limit_bytes` overrides unless [`Self::max_byte_budget_bytes`] is set.
     pub byte_budget_bytes: usize,
+    /// Optional opt-in worker-side ceiling in bytes for per-pipeline `memory_limit_bytes`
+    /// overrides.
+    ///
+    /// When `None`, per-pipeline overrides are clamped to [`Self::byte_budget_bytes`] so
+    /// control-plane users cannot exceed the worker's configured `--memory-limit-bytes` ceiling
+    /// (Goal G3). When `Some(cap)`, must satisfy `byte_budget_bytes <= cap <= MAX_BUDGET_CAPACITY`.
+    pub max_byte_budget_bytes: Option<usize>,
     /// Bounded in-flight Arrow batch queue depth between transform and sink stages.
     pub channel_capacity: usize,
     /// Partition lease TTL in seconds when polling `unbak-server`.
@@ -96,6 +104,7 @@ impl fmt::Debug for WorkerConfig {
         f.debug_struct("WorkerConfig")
             .field("worker_id", &self.worker_id)
             .field("byte_budget_bytes", &self.byte_budget_bytes)
+            .field("max_byte_budget_bytes", &self.max_byte_budget_bytes)
             .field("channel_capacity", &self.channel_capacity)
             .field("lease_ttl_secs", &self.lease_ttl_secs)
             .field("heartbeat_interval", &self.heartbeat_interval)
@@ -119,6 +128,7 @@ impl WorkerConfig {
         Self {
             worker_id: worker_id.into(),
             byte_budget_bytes: DEFAULT_BYTE_BUDGET,
+            max_byte_budget_bytes: None,
             channel_capacity: DEFAULT_CHANNEL_CAPACITY,
             lease_ttl_secs: 60,
             heartbeat_interval: None,
@@ -492,6 +502,25 @@ impl WorkerRunner {
             return Err(WorkerError::InvalidConfig(
                 "byte_budget_bytes must be positive".to_owned(),
             ));
+        }
+        if config.byte_budget_bytes > MAX_BUDGET_CAPACITY {
+            return Err(WorkerError::InvalidConfig(format!(
+                "byte_budget_bytes ({}) must not exceed MAX_BUDGET_CAPACITY ({MAX_BUDGET_CAPACITY})",
+                config.byte_budget_bytes
+            )));
+        }
+        if let Some(max_cap) = config.max_byte_budget_bytes {
+            if max_cap < config.byte_budget_bytes {
+                return Err(WorkerError::InvalidConfig(format!(
+                    "max_byte_budget_bytes ({max_cap}) must be at least byte_budget_bytes ({})",
+                    config.byte_budget_bytes
+                )));
+            }
+            if max_cap > MAX_BUDGET_CAPACITY {
+                return Err(WorkerError::InvalidConfig(format!(
+                    "max_byte_budget_bytes ({max_cap}) must not exceed MAX_BUDGET_CAPACITY ({MAX_BUDGET_CAPACITY})"
+                )));
+            }
         }
         if config.channel_capacity == 0 {
             return Err(WorkerError::InvalidConfig(
@@ -1122,12 +1151,23 @@ pub fn parse_partition_checkpoint(
 }
 
 impl WorkerRunner {
+    /// Return the effective worker-side ceiling in bytes for per-pipeline `memory_limit_bytes`
+    /// overrides.
+    pub fn effective_memory_ceiling(&self) -> usize {
+        self.config
+            .max_byte_budget_bytes
+            .unwrap_or(self.config.byte_budget_bytes)
+            .min(MAX_BUDGET_CAPACITY)
+    }
+
     fn resolve_partition_budget(
         &self,
         partition_id: &str,
         override_bytes: Option<u64>,
-    ) -> Result<(Arc<ByteBudget>, usize, bool)> {
-        let (effective_bytes, is_override) = match override_bytes {
+        worker_budget: &Arc<ByteBudget>,
+    ) -> Result<(Arc<ByteBudget>, usize, &'static str)> {
+        let ceiling = self.effective_memory_ceiling();
+        let (effective_bytes, budget_source) = match override_bytes {
             Some(0) => {
                 tracing::warn!(
                     worker_id = %self.config.worker_id,
@@ -1135,28 +1175,33 @@ impl WorkerRunner {
                     fallback_bytes = self.config.byte_budget_bytes,
                     "ignoring zero partition memory_limit_bytes override; falling back to worker default"
                 );
-                (self.config.byte_budget_bytes, false)
+                (self.config.byte_budget_bytes, "worker default")
             }
             Some(raw) => {
-                let max_cap = MAX_BUDGET_CAPACITY as u64;
-                let clamped = if raw > max_cap {
+                let ceiling_u64 = ceiling as u64;
+                if raw > ceiling_u64 {
                     tracing::warn!(
                         worker_id = %self.config.worker_id,
                         partition_id = %partition_id,
                         requested_bytes = raw,
-                        clamped_bytes = MAX_BUDGET_CAPACITY,
-                        "clamping oversized partition memory_limit_bytes override to MAX_BUDGET_CAPACITY"
+                        ceiling_bytes = ceiling,
+                        worker_default_bytes = self.config.byte_budget_bytes,
+                        "clamping partition memory_limit_bytes override to worker memory ceiling"
                     );
-                    MAX_BUDGET_CAPACITY
+                    (ceiling, "pipeline override (clamped to worker ceiling)")
                 } else {
-                    usize::try_from(raw).unwrap_or(MAX_BUDGET_CAPACITY)
-                };
-                (clamped, true)
+                    (usize::try_from(raw).unwrap_or(ceiling), "pipeline override")
+                }
             }
-            None => (self.config.byte_budget_bytes, false),
+            None => (self.config.byte_budget_bytes, "worker default"),
         };
-        let budget = Arc::new(ByteBudget::new(effective_bytes).map_err(WorkerError::Core)?);
-        Ok((budget, effective_bytes, is_override))
+
+        let budget = if effective_bytes == self.config.byte_budget_bytes {
+            Arc::clone(worker_budget)
+        } else {
+            Arc::new(ByteBudget::new(effective_bytes).map_err(WorkerError::Core)?)
+        };
+        Ok((budget, effective_bytes, budget_source))
     }
 
     #[cfg(test)]
@@ -1172,9 +1217,12 @@ impl WorkerRunner {
         F: FnMut(unbak_server::models::RunPartition, tokio_util::sync::CancellationToken) -> Fut,
         Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
     {
+        let worker_budget =
+            Arc::new(ByteBudget::new(self.config.byte_budget_bytes).map_err(WorkerError::Core)?);
         self.execute_leased_partition_with_checkpoints(
             client,
             part,
+            &worker_budget,
             cancel,
             &mut |p, token, _tracker, _budget| executor(p, token),
         )
@@ -1185,6 +1233,7 @@ impl WorkerRunner {
         &self,
         client: &C,
         part: unbak_server::models::RunPartition,
+        worker_budget: &Arc<ByteBudget>,
         cancel: &tokio_util::sync::CancellationToken,
         executor: &mut F,
     ) -> Result<bool>
@@ -1206,13 +1255,8 @@ impl WorkerRunner {
         let initial_checkpoint =
             parse_partition_checkpoint(part.checkpoint.as_ref(), &partition_id);
         let checkpoint_tracker = Arc::new(CheckpointTracker::new(initial_checkpoint));
-        let (partition_budget, effective_budget_bytes, budget_overridden) =
-            self.resolve_partition_budget(&partition_id, part.memory_limit_bytes)?;
-        let budget_source = if budget_overridden {
-            "pipeline override"
-        } else {
-            "worker default"
-        };
+        let (partition_budget, effective_budget_bytes, budget_source) =
+            self.resolve_partition_budget(&partition_id, part.memory_limit_bytes, worker_budget)?;
 
         let mut log_shipper = PartitionLogShipper::new(row_id, &self.config.worker_id);
         log_shipper.record(
@@ -1661,6 +1705,7 @@ impl WorkerRunner {
                     .execute_leased_partition_with_checkpoints(
                         client,
                         *partition,
+                        budget,
                         state.cancel,
                         executor,
                     )
@@ -1747,7 +1792,7 @@ impl WorkerRunner {
         };
 
         let worked = self
-            .execute_leased_partition_with_checkpoints(client, part, state.cancel, executor)
+            .execute_leased_partition_with_checkpoints(client, part, budget, state.cancel, executor)
             .await?;
         Ok(PollStepOutcome::Worked(worked))
     }
@@ -2821,11 +2866,14 @@ mod tests {
             checkpoints: Mutex::new(Vec::new()),
             on_heartbeat: Arc::clone(&hb_notify),
         };
+        let worker_budget =
+            Arc::new(ByteBudget::new(runner.config().byte_budget_bytes).expect("worker budget"));
         let cancel = CancellationToken::new();
         let ok = runner
             .execute_leased_partition_with_checkpoints(
                 &client,
                 sample_run_partition("ckpt-part"),
+                &worker_budget,
                 &cancel,
                 &mut |part, _part_cancel, tracker, _budget| {
                     let wait_hb = Arc::clone(&hb_notify);
@@ -3236,8 +3284,9 @@ mod tests {
 
     async fn run_partition_capturing_budget(
         runner: &WorkerRunner,
+        worker_budget: &Arc<ByteBudget>,
         part: unbak_server::models::RunPartition,
-    ) -> (usize, Vec<String>) {
+    ) -> (Arc<ByteBudget>, Vec<String>) {
         let cancel = CancellationToken::new();
         let client = RecordingLogClient {
             logs: Mutex::new(Vec::new()),
@@ -3247,9 +3296,10 @@ mod tests {
             .execute_leased_partition_with_checkpoints(
                 &client,
                 part,
+                worker_budget,
                 &cancel,
                 &mut |part, _cancel, _tracker, budget| {
-                    observed = Some(budget.stats().capacity);
+                    observed = Some(budget);
                     async move {
                         Ok((
                             PartitionWriteManifest {
@@ -3272,30 +3322,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn execute_leased_partition_scopes_byte_budget_and_clamps_oversized_wire_value() {
+    async fn execute_leased_partition_enforces_worker_ceiling_and_reuses_worker_budget() {
         let default_budget = 32 * 1024 * 1024;
         let mut cfg = WorkerConfig::new("w-mem-scope");
         cfg.byte_budget_bytes = default_budget;
         let runner = WorkerRunner::new(cfg).expect("runner");
+        let worker_budget = Arc::new(ByteBudget::new(default_budget).expect("worker budget"));
 
-        // 1. Explicit pipeline override (128 MiB).
-        let mut part_override = sample_run_partition("part-override");
-        part_override.memory_limit_bytes = Some(128 * 1024 * 1024);
-        let (cap_override, logs_override) =
-            run_partition_capturing_budget(&runner, part_override).await;
-        assert_eq!(cap_override, 128 * 1024 * 1024);
-        assert!(
-            logs_override
-                .iter()
-                .any(|m| m.contains("134217728 bytes, pipeline override")),
-            "expected override budget log, got: {logs_override:?}"
-        );
-
-        // 2. Absent override falls back to worker default (32 MiB).
+        // 1. Absent override reuses the shared worker ByteBudget (32 MiB).
         let part_default = sample_run_partition("part-default");
-        let (cap_default, logs_default) =
-            run_partition_capturing_budget(&runner, part_default).await;
-        assert_eq!(cap_default, default_budget);
+        let (budget_default, logs_default) =
+            run_partition_capturing_budget(&runner, &worker_budget, part_default).await;
+        assert_eq!(budget_default.stats().capacity, default_budget);
+        assert!(
+            Arc::ptr_eq(&budget_default, &worker_budget),
+            "default partition should reuse shared worker ByteBudget"
+        );
         assert!(
             logs_default
                 .iter()
@@ -3303,10 +3345,85 @@ mod tests {
             "expected default budget log, got: {logs_default:?}"
         );
 
-        // 3. Oversized wire value (> MAX_BUDGET_CAPACITY) clamps safely to MAX_BUDGET_CAPACITY.
+        // 2. Lower pipeline override (16 MiB) tightens the partition budget.
+        let mut part_tightened = sample_run_partition("part-tightened");
+        part_tightened.memory_limit_bytes = Some(16 * 1024 * 1024);
+        let (budget_tightened, logs_tightened) =
+            run_partition_capturing_budget(&runner, &worker_budget, part_tightened).await;
+        assert_eq!(budget_tightened.stats().capacity, 16 * 1024 * 1024);
+        assert!(!Arc::ptr_eq(&budget_tightened, &worker_budget));
+        assert!(
+            logs_tightened
+                .iter()
+                .any(|m| m.contains("16777216 bytes, pipeline override")),
+            "expected tightened override log, got: {logs_tightened:?}"
+        );
+
+        // 3. Higher pipeline override (128 MiB) without opt-in max_byte_budget_bytes clamps to
+        // worker default ceiling (32 MiB) and reuses the shared worker ByteBudget.
+        let mut part_above_default = sample_run_partition("part-above-default");
+        part_above_default.memory_limit_bytes = Some(128 * 1024 * 1024);
+        let (budget_clamped, logs_clamped) =
+            run_partition_capturing_budget(&runner, &worker_budget, part_above_default).await;
+        assert_eq!(budget_clamped.stats().capacity, default_budget);
+        assert!(
+            Arc::ptr_eq(&budget_clamped, &worker_budget),
+            "override clamped to worker default should reuse shared worker ByteBudget"
+        );
+        assert!(
+            logs_clamped.iter().any(
+                |m| m.contains("33554432 bytes, pipeline override (clamped to worker ceiling)")
+            ),
+            "expected clamped ceiling log, got: {logs_clamped:?}"
+        );
+
+        // 4. Opt-in max_byte_budget_bytes allows raising up to that cap and clamps oversized wire values.
+        let mut opt_in_cfg = WorkerConfig::new("w-mem-opt-in");
+        opt_in_cfg.byte_budget_bytes = default_budget;
+        opt_in_cfg.max_byte_budget_bytes = Some(256 * 1024 * 1024);
+        let opt_in_runner = WorkerRunner::new(opt_in_cfg).expect("opt-in runner");
+
+        let mut part_raised = sample_run_partition("part-raised");
+        part_raised.memory_limit_bytes = Some(128 * 1024 * 1024);
+        let (budget_raised, logs_raised) =
+            run_partition_capturing_budget(&opt_in_runner, &worker_budget, part_raised).await;
+        assert_eq!(budget_raised.stats().capacity, 128 * 1024 * 1024);
+        assert!(
+            logs_raised
+                .iter()
+                .any(|m| m.contains("134217728 bytes, pipeline override")),
+            "expected raised override log, got: {logs_raised:?}"
+        );
+
         let mut part_oversized = sample_run_partition("part-oversized");
         part_oversized.memory_limit_bytes = Some((MAX_BUDGET_CAPACITY as u64) + 4096);
-        let (cap_oversized, _) = run_partition_capturing_budget(&runner, part_oversized).await;
-        assert_eq!(cap_oversized, MAX_BUDGET_CAPACITY);
+        let (budget_oversized, logs_oversized) =
+            run_partition_capturing_budget(&opt_in_runner, &worker_budget, part_oversized).await;
+        assert_eq!(budget_oversized.stats().capacity, 256 * 1024 * 1024);
+        assert!(
+            logs_oversized.iter().any(|m| {
+                m.contains("268435456 bytes, pipeline override (clamped to worker ceiling)")
+            }),
+            "expected opt-in ceiling clamp log, got: {logs_oversized:?}"
+        );
+    }
+
+    #[test]
+    fn worker_runner_rejects_invalid_max_byte_budget_bytes() {
+        let mut too_small = WorkerConfig::new("w-bad-cap-small");
+        too_small.byte_budget_bytes = 64 * 1024 * 1024;
+        too_small.max_byte_budget_bytes = Some(32 * 1024 * 1024);
+        assert!(matches!(
+            WorkerRunner::new(too_small),
+            Err(WorkerError::InvalidConfig(_))
+        ));
+
+        let mut too_large = WorkerConfig::new("w-bad-cap-large");
+        too_large.byte_budget_bytes = 64 * 1024 * 1024;
+        too_large.max_byte_budget_bytes = Some(MAX_BUDGET_CAPACITY.saturating_add(1));
+        assert!(matches!(
+            WorkerRunner::new(too_large),
+            Err(WorkerError::InvalidConfig(_))
+        ));
     }
 }

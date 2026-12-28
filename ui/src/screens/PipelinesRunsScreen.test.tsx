@@ -14292,6 +14292,57 @@ describe('PipelinesRunsScreen', () => {
     });
   });
 
+  it('preserves non-MiB-aligned memory_limit_bytes when saving unrelated fields in InlineScheduleEditor', async () => {
+    const user = userEvent.setup();
+    const exactNonAlignedBytes = 1_500_000;
+    const savedBodies: Array<Record<string, unknown>> = [];
+    const seededPipelines = createInitialMockState().pipelines.map((p) =>
+      p.id === PIPELINE_CLINICAL ? { ...p, memory_limit_bytes: exactNonAlignedBytes } : p,
+    );
+    const clinicalPipe = seededPipelines.find((p) => p.id === PIPELINE_CLINICAL)!;
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(seededPipelines)),
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/schedule`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        savedBodies.push(body);
+        return HttpResponse.json({
+          ...clinicalPipe,
+          memory_limit_bytes: body.memory_limit_bytes ?? null,
+          max_concurrent_partitions: body.max_concurrent_partitions ?? null,
+          run_timeout_secs: body.run_timeout_secs ?? null,
+          partition_timeout_secs: body.partition_timeout_secs ?? null,
+          schedule_cron: body.schedule_cron ?? null,
+          schedule_timezone: body.schedule_timezone ?? null,
+          schedule_enabled: Boolean(body.schedule_enabled),
+          schedules: body.schedules ?? [],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(
+      screen.getByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const form = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    const memoryInput = within(form).getByLabelText(/memory budget \(mib\)/i);
+    expect(memoryInput).toHaveValue(1);
+
+    // Edit an unrelated field (Max concurrent partitions) and save without touching Memory budget.
+    const maxConcurrentInput = within(form).getByLabelText(/max concurrent partitions/i);
+    await user.clear(maxConcurrentInput);
+    await user.type(maxConcurrentInput, '6');
+    await user.click(within(form).getByRole('button', { name: /save schedule/i }));
+
+    await waitFor(() => {
+      expect(savedBodies).toHaveLength(1);
+    });
+    expect(savedBodies[0]?.memory_limit_bytes).toBe(exactNonAlignedBytes);
+  });
+
   it('displays explicit timeout failure_reason on failed run rows and in RunDetail', async () => {
     const user = userEvent.setup();
     const timedOutRunId = '00000000-0000-4000-8099-000000009999';

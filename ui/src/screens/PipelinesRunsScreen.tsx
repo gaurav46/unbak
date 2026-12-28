@@ -5277,7 +5277,11 @@ function formatPipelineExecutionLimitsBadge(pipe: Pipeline): string | null {
     parts.push(`Cap: ${pipe.max_concurrent_partitions}`);
   }
   if (pipe.memory_limit_bytes != null) {
-    parts.push(`Mem: ${Math.max(1, Math.round(pipe.memory_limit_bytes / BYTES_PER_MIB))} MiB`);
+    const displayMib = Math.min(
+      MAX_MEMORY_BUDGET_MIB,
+      Math.max(1, Math.round(pipe.memory_limit_bytes / BYTES_PER_MIB)),
+    );
+    parts.push(`Mem: ${displayMib} MiB`);
   }
   if (pipe.run_timeout_secs != null) {
     parts.push(`Timeout: ${formatExecutionTimeoutCompact(pipe.run_timeout_secs)}`);
@@ -6163,11 +6167,16 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const [maxConcurrentInput, setMaxConcurrentInput] = useState(
     pipeline.max_concurrent_partitions != null ? String(pipeline.max_concurrent_partitions) : '',
   );
-  const [memoryBudgetMibInput, setMemoryBudgetMibInput] = useState(
+  const initialMemoryBudgetMibInput =
     pipeline.memory_limit_bytes != null
-      ? String(Math.max(1, Math.round(pipeline.memory_limit_bytes / BYTES_PER_MIB)))
-      : '',
-  );
+      ? String(
+          Math.min(
+            MAX_MEMORY_BUDGET_MIB,
+            Math.max(1, Math.round(pipeline.memory_limit_bytes / BYTES_PER_MIB)),
+          ),
+        )
+      : '';
+  const [memoryBudgetMibInput, setMemoryBudgetMibInput] = useState(initialMemoryBudgetMibInput);
   const [runTimeoutMinsInput, setRunTimeoutMinsInput] = useState(
     pipeline.run_timeout_secs != null ? String(Math.round(pipeline.run_timeout_secs / 60)) : '',
   );
@@ -6199,11 +6208,13 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         ? Number.parseInt(trimmedMemoryBudgetMib, 10)
         : Number.NaN;
   const parsedMemoryLimitBytes =
-    parsedMemoryBudgetMib === null
-      ? null
-      : Number.isInteger(parsedMemoryBudgetMib)
-        ? parsedMemoryBudgetMib * BYTES_PER_MIB
-        : Number.NaN;
+    memoryBudgetMibInput === initialMemoryBudgetMibInput
+      ? (pipeline.memory_limit_bytes ?? null)
+      : parsedMemoryBudgetMib === null
+        ? null
+        : Number.isInteger(parsedMemoryBudgetMib)
+          ? parsedMemoryBudgetMib * BYTES_PER_MIB
+          : Number.NaN;
   const trimmedRunTimeoutMins = runTimeoutMinsInput.trim();
   const parsedRunTimeoutMins =
     trimmedRunTimeoutMins === ''

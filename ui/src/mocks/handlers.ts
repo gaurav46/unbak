@@ -9919,6 +9919,16 @@ export const handlers: HttpHandler[] = [
         on_failure: s.on_failure ?? 'fail_run',
       }));
 
+      const importedMemoryLimitBytes = cfg.memory_limit_bytes ?? null;
+      if (
+        importedMemoryLimitBytes !== null &&
+        (!Number.isInteger(importedMemoryLimitBytes) ||
+          importedMemoryLimitBytes < 1_048_576 ||
+          importedMemoryLimitBytes > 4_294_967_295)
+      ) {
+        throw validation('memory_limit_bytes must be between 1048576 and 4294967295');
+      }
+
       const nextPipe: Pipeline = {
         id: existing ? existing.id : crypto.randomUUID(),
         name: nextName,
