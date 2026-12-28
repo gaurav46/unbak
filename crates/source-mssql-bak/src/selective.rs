@@ -20,6 +20,7 @@ use crate::container::{
     BakContainer, DEFAULT_COALESCED_CHUNK_SPAN_BYTES, coalesced_chunk_scratch_bytes,
 };
 use crate::error::{BakError, BakResult};
+use crate::le::{read_i16_le, read_i32_le, read_u16_le};
 use crate::page::{PAGE_SIZE, Page, PageType};
 use crate::reader::BakReadAt;
 use crate::xpress::XpressHuffmanDecoder;
@@ -141,24 +142,17 @@ impl IamPage {
             page_id: hdr.page_id,
             detail: "IAM page slot 0 (header record) is empty",
         })?;
+        let hdr_err = || BakError::InvalidPage {
+            file_id: hdr.file_id,
+            page_id: hdr.page_id,
+            detail: "IAM slot 0 record shorter than 94 bytes",
+        };
         let hdr_rec = slot0
             .get(0..IAM_HEADER_RECORD_MIN_LEN)
-            .ok_or(BakError::InvalidPage {
-                file_id: hdr.file_id,
-                page_id: hdr.page_id,
-                detail: "IAM slot 0 record shorter than 94 bytes",
-            })?;
+            .ok_or_else(hdr_err)?;
 
-        let base_page_num = i32::from_le_bytes([
-            hdr_rec[IAM_START_PAGE_OFFSET],
-            hdr_rec[IAM_START_PAGE_OFFSET + 1],
-            hdr_rec[IAM_START_PAGE_OFFSET + 2],
-            hdr_rec[IAM_START_PAGE_OFFSET + 3],
-        ]);
-        let base_file_num = i16::from_le_bytes([
-            hdr_rec[IAM_START_PAGE_OFFSET + 4],
-            hdr_rec[IAM_START_PAGE_OFFSET + 5],
-        ]);
+        let base_page_num = read_i32_le(hdr_rec, IAM_START_PAGE_OFFSET).ok_or_else(hdr_err)?;
+        let base_file_num = read_i16_le(hdr_rec, IAM_START_PAGE_OFFSET + 4).ok_or_else(hdr_err)?;
         let start_page = PageId::new(base_file_num, base_page_num);
 
         let mut single_page_slots = Vec::new();
@@ -170,13 +164,8 @@ impl IamPage {
                 .ok_or(BakError::Overflow {
                     context: "iam_single_slot_off",
                 })?;
-            let page_num = i32::from_le_bytes([
-                hdr_rec[base],
-                hdr_rec[base + 1],
-                hdr_rec[base + 2],
-                hdr_rec[base + 3],
-            ]);
-            let file_num = i16::from_le_bytes([hdr_rec[base + 4], hdr_rec[base + 5]]);
+            let page_num = read_i32_le(hdr_rec, base).ok_or_else(hdr_err)?;
+            let file_num = read_i16_le(hdr_rec, base + 4).ok_or_else(hdr_err)?;
             if file_num > 0 && page_num >= 0 {
                 single_page_slots.push(PageId::new(file_num, page_num));
             }
@@ -241,12 +230,13 @@ pub(crate) fn decode_slot1_extent_bitmap(
     labels: &ExtentBitmapLabels,
     out: &mut impl Extend<u64>,
 ) -> BakResult<()> {
-    let slot1_hdr = slot1.get(0..4).ok_or(BakError::InvalidPage {
+    let hdr_err = || BakError::InvalidPage {
         file_id: page_id.file_id,
         page_id: page_id.page_id,
         detail: labels.short_header_detail,
-    })?;
-    let declared_len = usize::from(u16::from_le_bytes([slot1_hdr[2], slot1_hdr[3]]));
+    };
+    let slot1_hdr = slot1.get(0..4).ok_or_else(hdr_err)?;
+    let declared_len = usize::from(read_u16_le(slot1_hdr, 2).ok_or_else(hdr_err)?);
     let bitmap_end = declared_len
         .min(slot1.len())
         .min(4 + EXTENT_BITMAP_MAX_BYTES);
@@ -329,12 +319,13 @@ impl PfsPage {
             page_id: hdr.page_id,
             detail: "PFS page slot 0 is empty",
         })?;
-        let rec_hdr = slot0.get(0..4).ok_or(BakError::InvalidPage {
+        let hdr_err = || BakError::InvalidPage {
             file_id: hdr.file_id,
             page_id: hdr.page_id,
             detail: "PFS slot 0 shorter than 4-byte record header",
-        })?;
-        let fixed_len = usize::from(u16::from_le_bytes([rec_hdr[2], rec_hdr[3]]));
+        };
+        let rec_hdr = slot0.get(0..4).ok_or_else(hdr_err)?;
+        let fixed_len = usize::from(read_u16_le(rec_hdr, 2).ok_or_else(hdr_err)?);
         let max_bytes = usize::try_from(PFS_INTERVAL_PAGES).unwrap_or(8088);
         let end = fixed_len.min(slot0.len()).min(4 + max_bytes);
         if end < 4 {

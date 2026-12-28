@@ -3,7 +3,7 @@
 //! - Concurrent multi-partition decoding keeps Tokio async worker threads responsive.
 //! - Tight `ByteBudget` stress tests verify zero FIFO deadlocks and exact permit release on
 //!   completion, `BudgetExceeded`, cancellation, and early consumer drop.
-//! - Framing and EOF errors propagate unchanged from offloaded `push_chunk` and `finish`.
+//! - Framing and EOF errors propagate unchanged from offloaded `push_chunk_cancellable` and `finish`.
 
 #![forbid(unsafe_code)]
 #![expect(clippy::expect_used)]
