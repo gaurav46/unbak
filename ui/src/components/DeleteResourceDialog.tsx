@@ -11,6 +11,7 @@ export interface DeleteResourceDialogProps {
   impactNotice?: ReactNode;
   deleting: boolean;
   error: string | null;
+  returnFocusRef?: RefObject<HTMLElement | null>;
   onCancel: () => void;
   onConfirm: () => void;
 }
@@ -23,6 +24,7 @@ export function DeleteResourceDialog({
   impactNotice,
   deleting,
   error,
+  returnFocusRef,
   onCancel,
   onConfirm,
 }: DeleteResourceDialogProps) {
@@ -37,6 +39,7 @@ export function DeleteResourceDialog({
       labelledBy={titleId}
       describedBy={descriptionId}
       initialFocusRef={inputRef}
+      returnFocusRef={returnFocusRef}
       preventClose={deleting}
       className={`w-full ${impactNotice ? 'max-w-lg' : 'max-w-md'} p-5`}
     >

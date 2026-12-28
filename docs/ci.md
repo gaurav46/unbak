@@ -111,8 +111,8 @@ CI never hangs waiting for an unavailable runner.
   remote GHA cache (when `unbak-server` hits remote cache) or the local BuildKit daemon (when
   `unbak-server` compiles locally) without a second `mode=max` export.
 - **Main cache pruning (`cache-prune.yml`)**: Runs every 6 hours, on manual `workflow_dispatch`
-  (with an optional `dry_run` input), and after successful `push` runs of `CI` on `main` (never on
-  pull requests). Top-level permissions remain `contents: read`, with `actions: write` scoped to
+  (with an optional `dry_run` input), and after completed (`success` or `failure`) `push` runs of
+  `CI` on `main` (never on pull requests). Top-level permissions remain `contents: read`, with `actions: write` scoped to
   the `prune-main-caches` job. `.github/scripts/prune_main_caches.py` prunes superseded entries on
   `refs/heads/main` only: it keeps the newest 2 `v0-rust-rust-workspace-*` entries, the newest 2
   `v0-rust-integration-full-*` entries (bounding nightly `integration-full` caches while keeping a
