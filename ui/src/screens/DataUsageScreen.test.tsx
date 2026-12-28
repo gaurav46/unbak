@@ -370,4 +370,57 @@ describe('DataUsageScreen', () => {
     expect(await screen.findByTestId('usage-metric-total-runs')).toHaveTextContent('15');
     expect(document.getElementById('main-content')).toHaveFocus();
   });
+
+  it('clears stale retry error banner when changing filters mid-retry and avoids .finally() races', async () => {
+    const user = userEvent.setup();
+    let releaseFirstScopeRetry: () => void = () => {};
+    let releaseSecondScopeFetch: () => void = () => {};
+    let requestCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, async () => {
+        requestCount += 1;
+        if (requestCount === 1) {
+          // Initial 30d load fails.
+          return HttpResponse.json({ message: 'Initial 30d failure' }, { status: 400 });
+        }
+        if (requestCount === 2) {
+          // 30d retry hangs while user switches to 7d.
+          await new Promise<void>((resolve) => {
+            releaseFirstScopeRetry = resolve;
+          });
+          return HttpResponse.json({ message: 'Stale 30d retry failure' }, { status: 400 });
+        }
+        // 7d fetch stays in flight until released, then succeeds.
+        await new Promise<void>((resolve) => {
+          releaseSecondScopeFetch = resolve;
+        });
+        return HttpResponse.json(SAMPLE_SUMMARY);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'usage');
+
+    const errorBanner = await screen.findByTestId('usage-query-error');
+    const retryBtn = within(errorBanner).getByRole('button', { name: /retry/i });
+    await user.click(retryBtn);
+
+    await waitFor(() => {
+      expect(retryBtn).toHaveTextContent('Retrying…');
+    });
+
+    // Switch date range preset mid-retry: stale 30d error banner must disappear immediately
+    // even while the 7d query is still fetching.
+    await user.click(screen.getByTestId('usage-range-7d'));
+    await waitFor(() => {
+      expect(screen.queryByTestId('usage-query-error')).not.toBeInTheDocument();
+    });
+
+    // Settling the stale 30d retry must not re-show or interfere with the active 7d scope.
+    releaseFirstScopeRetry();
+    releaseSecondScopeFetch();
+
+    expect(await screen.findByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+    expect(screen.queryByTestId('usage-query-error')).not.toBeInTheDocument();
+  });
 });

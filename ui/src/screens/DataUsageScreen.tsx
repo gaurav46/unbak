@@ -120,7 +120,10 @@ export function DataUsageScreen({
     tone: 'success' | 'warning' | 'error';
     message: string;
   } | null>(null);
-  const [retryingError, setRetryingError] = useState<unknown>(null);
+  const [retryingUsageError, setRetryingUsageError] = useState<{
+    scope: string;
+    error: unknown;
+  } | null>(null);
   const [filterAnnouncement, setFilterAnnouncement] = useState<string | null>(null);
   const [filterAnnounceSeq, setFilterAnnounceSeq] = useState(0);
   const pendingFilterAnnounceRef = useRef<FilterAnnounceMode | null>(null);
@@ -395,10 +398,13 @@ export function DataUsageScreen({
     usageQuery.isPending,
   ]);
 
+  const usageQueryScope = JSON.stringify(queryFilters);
+  const activeRetryingUsageError =
+    retryingUsageError?.scope === usageQueryScope ? retryingUsageError.error : null;
   const displayedQueryError = usageQuery.isError
     ? usageQuery.error
     : usageQuery.isFetching
-      ? retryingError
+      ? activeRetryingUsageError
       : null;
 
   return (
@@ -451,8 +457,11 @@ export function DataUsageScreen({
           title="Unable to load workspace usage"
           fallback="The usage aggregation service did not respond."
           onRetry={() => {
-            setRetryingError(displayedQueryError);
-            void usageQuery.refetch().finally(() => setRetryingError(null));
+            const retryScope = usageQueryScope;
+            setRetryingUsageError({ scope: retryScope, error: displayedQueryError });
+            void usageQuery.refetch().finally(() => {
+              setRetryingUsageError((prev) => (prev?.scope === retryScope ? null : prev));
+            });
           }}
           isRetrying={usageQuery.isFetching}
           tone="error"
