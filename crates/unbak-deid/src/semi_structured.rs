@@ -17,10 +17,11 @@ use std::fmt::Write as _;
 
 use arrow_array::{Array, ArrayRef};
 use serde_json::Value;
-use unbak_core::{SecretBytes, Sensitive};
+use unbak_core::{BudgetPermit, ByteBudget, SecretBytes, Sensitive};
 use unbak_policy::{
-    ColumnRule, EntityType, FakeKind, GeneralizeMode, JsonPath, NoiseMode, ParseErrorFallback,
-    PathMaskRule, XPath, XPathPredicate,
+    ColumnRule, CsvIndexMaskRule, EntityType, FakeKind, GeneralizeMode, JsonPath,
+    MAX_CSV_FIELD_INDEX, MAX_CSV_INDEX_RULES, NoiseMode, ParseErrorFallback, PathMaskRule, XPath,
+    XPathPredicate, validate_csv_mask_config,
 };
 #[cfg(test)]
 use unbak_policy::{JsonPathSegment, XPathAxis, XPathNodeTest, XPathStep};
@@ -31,6 +32,8 @@ use crate::categorical::{WeightedCategoryTable, sample_custom_categorical_leaf};
 use crate::character_scramble::character_scramble_str_into;
 #[cfg(test)]
 use crate::composite_string::SemiStructuredScratch;
+#[cfg(test)]
+use crate::composite_string::run_standalone_composite_string_with_budget;
 use crate::composite_string::{
     CompositeStringExecCtx, RowTransformCtx, run_composite_string_array,
     run_standalone_composite_string,
@@ -54,8 +57,12 @@ use crate::redact::{generalize_zip3_bytes, redact_str, redact_str_into};
 use crate::sequential::SequentialCounter;
 use crate::tokenize::{fpe_tokenize_str_into, tokenize_str_into};
 
-/// Maximum XML element nesting depth permitted by the clean-room DOM parser.
+/// Maximum XML/HTML element nesting depth permitted by the clean-room DOM parser.
 const MAX_XML_NESTING_DEPTH: usize = 128;
+
+/// Maximum number of delimited fields permitted in a single CSV cell before treating the row as a
+/// parse error.
+pub const MAX_CSV_FIELDS_PER_CELL: usize = 1_024;
 
 /// Maximum number of recursive path-traversal steps permitted per JSON or XML document across all
 /// configured path rules before aborting with [`DeidError::TraversalBudgetExceeded`].
@@ -97,6 +104,47 @@ impl TraversalBudget {
     }
 }
 
+/// Accumulates per-row [`BudgetPermit`] reservations against an optional [`ByteBudget`] so DOM
+/// and CSV field-vector allocations stay bounded and are released when the parsed row is dropped.
+struct RowByteTracker<'a> {
+    budget: Option<&'a ByteBudget>,
+    permit: Option<BudgetPermit>,
+}
+
+impl<'a> RowByteTracker<'a> {
+    const fn new(budget: Option<&'a ByteBudget>) -> Self {
+        Self {
+            budget,
+            permit: None,
+        }
+    }
+
+    fn reserve(&mut self, bytes: usize) -> Result<()> {
+        let Some(b) = self.budget else {
+            return Ok(());
+        };
+        if bytes == 0 {
+            return Ok(());
+        }
+        let permit = b
+            .try_acquire(bytes)?
+            .ok_or_else(|| unbak_core::Error::BudgetExceeded {
+                requested: bytes,
+                capacity: b.capacity(),
+            })?;
+        if let Some(existing) = self.permit.as_mut() {
+            existing.merge(permit)?;
+        } else {
+            self.permit = Some(permit);
+        }
+        Ok(())
+    }
+
+    fn into_permit(self) -> Option<BudgetPermit> {
+        self.permit
+    }
+}
+
 /// Semi-structured document format targeted by [`mask_semi_structured_array`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SemiStructuredFormat {
@@ -104,6 +152,10 @@ pub enum SemiStructuredFormat {
     Json,
     /// XML document masked using `XPath` rules.
     Xml,
+    /// HTML5 fragment/document masked using `XPath` rules.
+    Html,
+    /// Delimited-text (RFC 4180 CSV) cell masked by zero-based field index.
+    Csv,
 }
 
 impl SemiStructuredFormat {
@@ -113,6 +165,8 @@ impl SemiStructuredFormat {
         match self {
             Self::Json => "json",
             Self::Xml => "xml",
+            Self::Html => "html",
+            Self::Csv => "csv",
         }
     }
 }
@@ -141,6 +195,16 @@ pub(crate) struct CompiledSemiStructuredPlan {
 enum CompiledPathRules {
     Json(CompiledJsonPlan),
     Xml(CompiledXmlPlan),
+    Html(CompiledXmlPlan),
+    Csv(Box<CompiledCsvPlan>),
+}
+
+pub(crate) struct CompiledCsvPlan {
+    delimiter: char,
+    quote_char: Option<char>,
+    preserve_quotes: bool,
+    index_rules: Vec<(usize, CompiledLeafRule)>,
+    default_rule: Option<CompiledLeafRule>,
 }
 
 impl fmt::Debug for CompiledSemiStructuredPlan {
@@ -148,6 +212,8 @@ impl fmt::Debug for CompiledSemiStructuredPlan {
         let (format, rule_count) = match &self.rules {
             CompiledPathRules::Json(plan) => (SemiStructuredFormat::Json, plan.rule_count()),
             CompiledPathRules::Xml(plan) => (SemiStructuredFormat::Xml, plan.rule_count()),
+            CompiledPathRules::Html(plan) => (SemiStructuredFormat::Html, plan.rule_count()),
+            CompiledPathRules::Csv(plan) => (SemiStructuredFormat::Csv, plan.index_rules.len()),
         };
         f.debug_struct("CompiledSemiStructuredPlan")
             .field("format", &format)
@@ -356,13 +422,15 @@ impl CompiledLeafRule {
             )),
             ColumnRule::JsonMask { .. }
             | ColumnRule::XmlMask { .. }
+            | ColumnRule::HtmlMask { .. }
+            | ColumnRule::CsvMask { .. }
             | ColumnRule::RegexMask { .. }
             | ColumnRule::Categorical { .. } => {
                 Err(DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
                     table: "<runtime>".to_owned(),
                     column: column.to_owned(),
                     reason:
-                        "nested composite/categorical masks (`json_mask`/`xml_mask`/`regex_mask`/`categorical`) are forbidden"
+                        "nested composite/categorical masks (`json_mask`/`xml_mask`/`html_mask`/`csv_mask`/`regex_mask`/`categorical`) are forbidden"
                             .to_owned(),
                 }))
             }
@@ -441,6 +509,15 @@ impl CompiledLeafRule {
                     ),
                 }))
             }
+            ColumnRule::EventTimestamps { .. } => Err(DeidError::Policy(
+                unbak_policy::PolicyError::InvalidRule {
+                    table: "<runtime>".to_owned(),
+                    column: column.to_owned(),
+                    reason:
+                        "`event_timestamps` cannot be nested inside semi-structured or regex masks"
+                            .to_owned(),
+                },
+            )),
         }
     }
 
@@ -508,7 +585,7 @@ impl CompiledSemiStructuredPlan {
                     rules: CompiledPathRules::Json(CompiledJsonPlan::compile(compiled)),
                 })
             }
-            SemiStructuredFormat::Xml => {
+            SemiStructuredFormat::Xml | SemiStructuredFormat::Html => {
                 let mut compiled = Vec::with_capacity(path_rules.len());
                 for pr in path_rules {
                     let parsed = XPath::parse(&pr.path).map_err(|reason| {
@@ -522,19 +599,135 @@ impl CompiledSemiStructuredPlan {
                         CompiledLeafRule::compile(column, pr.rule.as_ref(), entity_type, keys)?;
                     compiled.push((parsed, leaf));
                 }
-                Ok(Self {
-                    rules: CompiledPathRules::Xml(CompiledXmlPlan::compile(compiled)),
-                })
+                let rules = if matches!(format, SemiStructuredFormat::Html) {
+                    CompiledPathRules::Html(CompiledXmlPlan::compile_html(compiled))
+                } else {
+                    CompiledPathRules::Xml(CompiledXmlPlan::compile(compiled))
+                };
+                Ok(Self { rules })
+            }
+            SemiStructuredFormat::Csv => {
+                Err(DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
+                    table: "<runtime>".to_owned(),
+                    column: column.to_owned(),
+                    reason: "`csv_mask` must be compiled via `compile_csv`".to_owned(),
+                }))
             }
         }
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn compile_csv(
+        column: &str,
+        delimiter: char,
+        quote_char: Option<char>,
+        preserve_quotes: bool,
+        index_rules: &[CsvIndexMaskRule],
+        default_rule: Option<&ColumnRule>,
+        entity_type: &EntityType,
+        keys: &BTreeMap<String, SecretBytes>,
+    ) -> Result<Self> {
+        #[cfg(test)]
+        SEMI_STRUCTURED_COMPILE_COUNT.with(|c| c.set(c.get() + 1));
+
+        validate_csv_mask_config(delimiter, quote_char).map_err(|err| {
+            DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
+                table: "<runtime>".to_owned(),
+                column: column.to_owned(),
+                reason: err.to_string(),
+            })
+        })?;
+        if index_rules.len() > MAX_CSV_INDEX_RULES {
+            return Err(DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
+                table: "<runtime>".to_owned(),
+                column: column.to_owned(),
+                reason: format!("`csv_mask` exceeds maximum of {MAX_CSV_INDEX_RULES} index rules"),
+            }));
+        }
+        let mut compiled_rules = Vec::with_capacity(index_rules.len());
+        for ir in index_rules {
+            if ir.index >= MAX_CSV_FIELD_INDEX {
+                return Err(DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
+                    table: "<runtime>".to_owned(),
+                    column: column.to_owned(),
+                    reason: format!(
+                        "`csv_mask` field index {} must be < {MAX_CSV_FIELD_INDEX}",
+                        ir.index
+                    ),
+                }));
+            }
+            let leaf = CompiledLeafRule::compile(column, ir.rule.as_ref(), entity_type, keys)?;
+            compiled_rules.push((ir.index, leaf));
+        }
+        let compiled_default = match default_rule {
+            Some(rule) => Some(CompiledLeafRule::compile(column, rule, entity_type, keys)?),
+            None => None,
+        };
+        Ok(Self {
+            rules: CompiledPathRules::Csv(Box::new(CompiledCsvPlan {
+                delimiter,
+                quote_char,
+                preserve_quotes,
+                index_rules: compiled_rules,
+                default_rule: compiled_default,
+            })),
+        })
     }
 
     const fn format(&self) -> SemiStructuredFormat {
         match self.rules {
             CompiledPathRules::Json(_) => SemiStructuredFormat::Json,
             CompiledPathRules::Xml(_) => SemiStructuredFormat::Xml,
+            CompiledPathRules::Html(_) => SemiStructuredFormat::Html,
+            CompiledPathRules::Csv(_) => SemiStructuredFormat::Csv,
         }
     }
+}
+
+/// Apply RFC 4180 CSV field-index masking to an Arrow `Utf8` or `LargeUtf8` array.
+///
+/// # Errors
+/// Returns [`DeidError`] if the array type is not `Utf8`/`LargeUtf8`, if a referenced key is
+/// missing, if the CSV configuration is invalid, if `entity_keys` length mismatches, or if a row
+/// fails to parse with `on_parse_error == ParseErrorFallback::FailRun`.
+#[expect(clippy::too_many_arguments)]
+pub fn mask_csv_array(
+    column: &str,
+    array: &dyn Array,
+    delimiter: char,
+    quote_char: Option<char>,
+    preserve_quotes: bool,
+    index_rules: &[CsvIndexMaskRule],
+    default_rule: Option<&ColumnRule>,
+    on_parse_error: ParseErrorFallback,
+    entity_type: &EntityType,
+    entity_keys: Option<&[Option<Sensitive<String>>]>,
+    keys: &BTreeMap<String, SecretBytes>,
+    date_ref: i32,
+    entity_links: Option<&EntityLinkMap>,
+) -> Result<ArrayRef> {
+    run_standalone_composite_string(
+        column,
+        array,
+        entity_keys,
+        date_ref,
+        entity_links,
+        || {
+            CompiledSemiStructuredPlan::compile_csv(
+                column,
+                delimiter,
+                quote_char,
+                preserve_quotes,
+                index_rules,
+                default_rule,
+                entity_type,
+                keys,
+            )
+        },
+        |compiled, exec_ctx| {
+            mask_semi_structured_array_compiled(column, array, compiled, on_parse_error, exec_ctx)
+        },
+    )
 }
 
 /// Apply path-targeted JSON or XML masking to an Arrow `Utf8` or `LargeUtf8` array.
@@ -594,8 +787,11 @@ pub(crate) fn mask_semi_structured_array_compiled<'a>(
     let op = match format {
         SemiStructuredFormat::Json => "json_mask",
         SemiStructuredFormat::Xml => "xml_mask",
+        SemiStructuredFormat::Html => "html_mask",
+        SemiStructuredFormat::Csv => "csv_mask",
     };
 
+    let byte_budget = exec_ctx.byte_budget;
     run_composite_string_array(
         column,
         array,
@@ -609,6 +805,12 @@ pub(crate) fn mask_semi_structured_array_compiled<'a>(
                     mask_json_document(raw, plan, row_ctx, &mut budget)
                 }
                 CompiledPathRules::Xml(plan) => mask_xml_document(raw, plan, row_ctx, &mut budget),
+                CompiledPathRules::Html(plan) => {
+                    mask_html_document(raw, plan, row_ctx, &mut budget, byte_budget)
+                }
+                CompiledPathRules::Csv(plan) => {
+                    mask_csv_cell(raw, plan, row_ctx, &mut budget, byte_budget)
+                }
             };
 
             match masked {
@@ -1668,12 +1870,15 @@ pub(crate) struct XmlElement<'a> {
     pub(crate) attrs: Vec<(&'a str, Cow<'a, str>)>,
     pub(crate) children: Vec<XmlNode<'a>>,
     pub(crate) self_closing: bool,
+    pub(crate) void_element: bool,
+    pub(crate) boolean_attrs: Vec<bool>,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) enum XmlNode<'a> {
     Element(XmlElement<'a>),
     Text(Cow<'a, str>),
+    RawText(&'a str),
     CData(&'a str),
     Comment(&'a str),
 }
@@ -1795,6 +2000,8 @@ impl<'a> XmlParser<'a> {
                     attrs,
                     children: Vec::new(),
                     self_closing: true,
+                    void_element: false,
+                    boolean_attrs: Vec::new(),
                 });
             }
             if self.consume_literal(">") {
@@ -1829,6 +2036,8 @@ impl<'a> XmlParser<'a> {
                     attrs,
                     children,
                     self_closing: false,
+                    void_element: false,
+                    boolean_attrs: Vec::new(),
                 });
             }
             if self.consume_literal("<!--") {
@@ -1981,6 +2190,7 @@ fn serialize_xml_element(elem: &XmlElement<'_>, out: &mut String) {
         match child {
             XmlNode::Element(e) => serialize_xml_element(e, out),
             XmlNode::Text(t) => escape_xml_text(t, out),
+            XmlNode::RawText(r) => out.push_str(r),
             XmlNode::CData(c) => {
                 out.push_str("<![CDATA[");
                 out.push_str(c);
@@ -2011,14 +2221,19 @@ pub(crate) fn element_matches_predicate(
     elem: &XmlElement<'_>,
     pred: Option<&XPathPredicate>,
     match_ordinal_1based: usize,
+    case_insensitive: bool,
 ) -> bool {
     match pred {
         None => true,
         Some(XPathPredicate::Position(pos)) => match_ordinal_1based == *pos,
-        Some(XPathPredicate::AttrEquals { name, value }) => elem
-            .attrs
-            .iter()
-            .any(|(k, v)| *k == name.as_str() && v.as_ref() == value.as_str()),
+        Some(XPathPredicate::AttrEquals { name, value }) => elem.attrs.iter().any(|(k, v)| {
+            let name_matches = if case_insensitive {
+                k.eq_ignore_ascii_case(name.as_str())
+            } else {
+                *k == name.as_str()
+            };
+            name_matches && v.as_ref() == value.as_str()
+        }),
     }
 }
 
@@ -2041,7 +2256,7 @@ fn apply_xpath_to_root<'a>(
     match first.axis {
         XPathAxis::Child => {
             if element_matches_test(root, &first.test)
-                && element_matches_predicate(root, first.predicate.as_ref(), 1)
+                && element_matches_predicate(root, first.predicate.as_ref(), 1, false)
             {
                 if rest.is_empty() {
                     return Ok(mutate_xml_element_leaf(root, rule, ctx)? == LeafMutation::Dropped);
@@ -2051,7 +2266,7 @@ fn apply_xpath_to_root<'a>(
         }
         XPathAxis::Descendant => {
             if element_matches_test(root, &first.test)
-                && element_matches_predicate(root, first.predicate.as_ref(), 1)
+                && element_matches_predicate(root, first.predicate.as_ref(), 1, false)
             {
                 if rest.is_empty() {
                     if mutate_xml_element_leaf(root, rule, ctx)? == LeafMutation::Dropped {
@@ -2083,7 +2298,7 @@ fn apply_xpath_children<'a>(
 
     match &first.test {
         XPathNodeTest::Attribute(attr_name) => {
-            mutate_xml_attributes(parent, Some(attr_name.as_str()), rule, ctx)?;
+            mutate_xml_attributes(parent, Some(attr_name.as_str()), false, rule, ctx)?;
             if first.axis == XPathAxis::Descendant {
                 for child in &mut parent.children {
                     if let XmlNode::Element(elem) = child {
@@ -2094,7 +2309,7 @@ fn apply_xpath_children<'a>(
             return Ok(());
         }
         XPathNodeTest::AnyAttribute => {
-            mutate_xml_attributes(parent, None, rule, ctx)?;
+            mutate_xml_attributes(parent, None, false, rule, ctx)?;
             if first.axis == XPathAxis::Descendant {
                 for child in &mut parent.children {
                     if let XmlNode::Element(elem) = child {
@@ -2106,9 +2321,12 @@ fn apply_xpath_children<'a>(
         }
         XPathNodeTest::Text => {
             if mutate_xml_element_leaf(parent, rule, ctx)? == LeafMutation::Dropped {
-                parent
-                    .children
-                    .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
+                parent.children.retain(|c| {
+                    !matches!(
+                        c,
+                        XmlNode::Text(_) | XmlNode::CData(_) | XmlNode::RawText(_)
+                    )
+                });
             }
             if first.axis == XPathAxis::Descendant {
                 for child in &mut parent.children {
@@ -2131,7 +2349,8 @@ fn apply_xpath_children<'a>(
                         && element_matches_test(elem, &first.test)
                     {
                         ordinal += 1;
-                        if element_matches_predicate(elem, first.predicate.as_ref(), ordinal) {
+                        if element_matches_predicate(elem, first.predicate.as_ref(), ordinal, false)
+                        {
                             return false;
                         }
                     }
@@ -2143,7 +2362,8 @@ fn apply_xpath_children<'a>(
                         && element_matches_test(elem, &first.test)
                     {
                         ordinal += 1;
-                        if element_matches_predicate(elem, first.predicate.as_ref(), ordinal) {
+                        if element_matches_predicate(elem, first.predicate.as_ref(), ordinal, false)
+                        {
                             if rest.is_empty() {
                                 let _ = mutate_xml_element_leaf(elem, rule, ctx)?;
                             } else {
@@ -2185,7 +2405,7 @@ fn apply_xpath_descendants<'a>(
             if let XmlNode::Element(elem) = child {
                 if element_matches_test(elem, &first.test) {
                     ordinal += 1;
-                    if element_matches_predicate(elem, first.predicate.as_ref(), ordinal) {
+                    if element_matches_predicate(elem, first.predicate.as_ref(), ordinal, false) {
                         return false;
                     }
                 }
@@ -2203,7 +2423,7 @@ fn apply_xpath_descendants<'a>(
             if let XmlNode::Element(elem) = child {
                 if element_matches_test(elem, &first.test) {
                     ordinal += 1;
-                    if element_matches_predicate(elem, first.predicate.as_ref(), ordinal) {
+                    if element_matches_predicate(elem, first.predicate.as_ref(), ordinal, false) {
                         if rest.is_empty() {
                             let _ = mutate_xml_element_leaf(elem, rule, ctx)?;
                         } else {
@@ -2233,37 +2453,70 @@ fn replace_cow_str(slot: &mut Cow<'_, str>, replacement: &str) {
 pub(crate) fn mutate_xml_attributes<'a>(
     elem: &mut XmlElement<'_>,
     target_attr: Option<&str>,
+    case_insensitive: bool,
     rule: &'a CompiledLeafRule,
     ctx: &mut RowTransformCtx<'a, '_>,
 ) -> Result<bool> {
+    let matches_name = |k: &str, target: Option<&str>| -> bool {
+        target.is_none_or(|t| {
+            if case_insensitive {
+                k.eq_ignore_ascii_case(t)
+            } else {
+                k == t
+            }
+        })
+    };
     if matches!(rule, CompiledLeafRule::Drop | CompiledLeafRule::Null) {
         let before_len = elem.attrs.len();
-        elem.attrs
-            .retain(|(k, _)| target_attr.is_some_and(|t| t != *k));
+        let has_bools = elem.boolean_attrs.len() == before_len;
+        let mut write_idx = 0_usize;
+        for read_idx in 0..before_len {
+            let keep = target_attr.is_some() && !matches_name(elem.attrs[read_idx].0, target_attr);
+            if keep {
+                if write_idx != read_idx {
+                    elem.attrs.swap(write_idx, read_idx);
+                    if has_bools {
+                        elem.boolean_attrs.swap(write_idx, read_idx);
+                    }
+                }
+                write_idx += 1;
+            }
+        }
+        elem.attrs.truncate(write_idx);
+        if has_bools {
+            elem.boolean_attrs.truncate(write_idx);
+        }
         return Ok(elem.attrs.len() != before_len);
     }
     let mut modified = false;
-    for (k, v) in &mut elem.attrs {
-        if target_attr.is_none_or(|t| t == *k) {
-            match apply_leaf_rule(v, rule, ctx)? {
-                LeafActionResult::Keep | LeafActionResult::Remove | LeafActionResult::Null => {}
+    let has_bools = elem.boolean_attrs.len() == elem.attrs.len();
+    for (idx, (k, v)) in elem.attrs.iter_mut().enumerate() {
+        if matches_name(k, target_attr) {
+            let replaced = match apply_leaf_rule(v, rule, ctx)? {
+                LeafActionResult::Keep | LeafActionResult::Remove | LeafActionResult::Null => false,
                 LeafActionResult::ReplaceOutBuf => {
                     replace_cow_str(v, &ctx.scratch.out_buf);
-                    modified = true;
+                    true
                 }
                 LeafActionResult::ReplaceFpeBuf => {
                     replace_cow_str(v, &ctx.scratch.fpe.out);
-                    modified = true;
+                    true
                 }
                 LeafActionResult::ReplaceScrambleBuf => {
                     replace_cow_str(v, ctx.scratch.scramble.as_str());
                     ctx.scratch.scramble.clear_output_and_zeroize();
-                    modified = true;
+                    true
                 }
                 LeafActionResult::ReplaceStr(s) => {
                     replace_cow_str(v, s);
-                    modified = true;
+                    true
                 }
+            };
+            if replaced {
+                if has_bools {
+                    elem.boolean_attrs[idx] = false;
+                }
+                modified = true;
             }
         }
     }
@@ -2272,8 +2525,12 @@ pub(crate) fn mutate_xml_attributes<'a>(
 
 fn strip_xml_text_children(elem: &mut XmlElement<'_>) -> LeafMutation {
     let before_len = elem.children.len();
-    elem.children
-        .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
+    elem.children.retain(|c| {
+        !matches!(
+            c,
+            XmlNode::Text(_) | XmlNode::CData(_) | XmlNode::RawText(_)
+        )
+    });
     if elem.children.len() == before_len {
         LeafMutation::Unmodified
     } else {
@@ -2281,7 +2538,9 @@ fn strip_xml_text_children(elem: &mut XmlElement<'_>) -> LeafMutation {
     }
 }
 
-/// Mutate an XML element's leaf text content, reporting whether it was unmodified, modified, or dropped.
+/// Mutate an XML/HTML element's leaf text content, reporting whether it was unmodified, modified,
+/// or dropped. Handles `XmlNode::Text`, `XmlNode::CData`, and `XmlNode::RawText` (`<script>` /
+/// `<style>` raw text) so sensitive raw text is never emitted unmasked.
 pub(crate) fn mutate_xml_element_leaf<'a>(
     elem: &mut XmlElement<'_>,
     rule: &'a CompiledLeafRule,
@@ -2297,7 +2556,10 @@ pub(crate) fn mutate_xml_element_leaf<'a>(
     let mut text_count = 0_usize;
     let mut single_text_idx = 0_usize;
     for (idx, child) in elem.children.iter().enumerate() {
-        if matches!(child, XmlNode::Text(_) | XmlNode::CData(_)) {
+        if matches!(
+            child,
+            XmlNode::Text(_) | XmlNode::CData(_) | XmlNode::RawText(_)
+        ) {
             text_count += 1;
             single_text_idx = idx;
         }
@@ -2309,7 +2571,7 @@ pub(crate) fn mutate_xml_element_leaf<'a>(
     let action = if text_count == 1 {
         let raw_text = match elem.children.get(single_text_idx) {
             Some(XmlNode::Text(t)) => t.as_ref(),
-            Some(XmlNode::CData(c)) => c,
+            Some(XmlNode::CData(c) | XmlNode::RawText(c)) => c,
             _ => "",
         };
         if raw_text.is_empty() {
@@ -2321,7 +2583,7 @@ pub(crate) fn mutate_xml_element_leaf<'a>(
         for child in &elem.children {
             match child {
                 XmlNode::Text(t) => text.push_str(t),
-                XmlNode::CData(c) => text.push_str(c),
+                XmlNode::CData(c) | XmlNode::RawText(c) => text.push_str(c),
                 _ => {}
             }
         }
@@ -2372,11 +2634,911 @@ pub(crate) fn mutate_xml_element_leaf<'a>(
             return Ok(LeafMutation::Unmodified);
         }
     };
-    elem.children
-        .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
+    elem.children.retain(|c| {
+        !matches!(
+            c,
+            XmlNode::Text(_) | XmlNode::CData(_) | XmlNode::RawText(_)
+        )
+    });
     elem.children.push(XmlNode::Text(Cow::Owned(owned)));
     elem.self_closing = false;
     Ok(LeafMutation::Modified)
+}
+
+// ---------------------------------------------------------------------------
+// Clean-room RFC 4180 CSV cell parser, evaluator, and serializer
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct CsvField<'a> {
+    value: Cow<'a, str>,
+    was_quoted: bool,
+    dropped: bool,
+}
+
+struct ParsedCsvRow<'a> {
+    fields: Vec<CsvField<'a>>,
+    _permit: Option<BudgetPermit>,
+}
+
+fn push_csv_field<'a>(
+    fields: &mut Vec<CsvField<'a>>,
+    field: CsvField<'a>,
+    tracker: &mut RowByteTracker<'_>,
+) -> Result<()> {
+    let owned_bytes = match &field.value {
+        Cow::Borrowed(_) => 0,
+        Cow::Owned(s) => s.capacity(),
+    };
+    tracker.reserve(std::mem::size_of::<CsvField<'_>>().saturating_add(owned_bytes))?;
+    fields.push(field);
+    Ok(())
+}
+
+fn push_trailing_empty_csv_field(
+    fields: &mut Vec<CsvField<'_>>,
+    column: &str,
+    budget: &mut TraversalBudget,
+    tracker: &mut RowByteTracker<'_>,
+) -> Result<bool> {
+    if fields.len() >= MAX_CSV_FIELDS_PER_CELL {
+        return Ok(false);
+    }
+    budget.consume_step(column)?;
+    push_csv_field(
+        fields,
+        CsvField {
+            value: Cow::Borrowed(""),
+            was_quoted: false,
+            dropped: false,
+        },
+        tracker,
+    )?;
+    Ok(true)
+}
+
+fn parse_csv_cell<'a>(
+    raw: &'a str,
+    delimiter: char,
+    quote_char: Option<char>,
+    column: &str,
+    budget: &mut TraversalBudget,
+    byte_budget: Option<&ByteBudget>,
+) -> Result<Option<ParsedCsvRow<'a>>> {
+    let mut fields = Vec::new();
+    let mut tracker = RowByteTracker::new(byte_budget);
+    let mut pos = 0_usize;
+    let len = raw.len();
+
+    loop {
+        if fields.len() >= MAX_CSV_FIELDS_PER_CELL {
+            return Ok(None);
+        }
+        budget.consume_step(column)?;
+
+        let rest = raw.get(pos..).unwrap_or("");
+        if let Some(q) = quote_char
+            && rest.starts_with(q)
+        {
+            pos = pos.saturating_add(q.len_utf8());
+            let Some((value, next_pos, had_delim)) = parse_csv_quoted_field(raw, pos, delimiter, q)
+            else {
+                return Ok(None);
+            };
+            push_csv_field(
+                &mut fields,
+                CsvField {
+                    value,
+                    was_quoted: true,
+                    dropped: false,
+                },
+                &mut tracker,
+            )?;
+            pos = next_pos;
+            if !had_delim {
+                break;
+            }
+            if pos == len {
+                if !push_trailing_empty_csv_field(&mut fields, column, budget, &mut tracker)? {
+                    return Ok(None);
+                }
+                break;
+            }
+            continue;
+        }
+
+        let start = pos;
+        let mut found_delim = false;
+        for (rel, ch) in rest.char_indices() {
+            if ch == delimiter {
+                push_csv_field(
+                    &mut fields,
+                    CsvField {
+                        value: Cow::Borrowed(
+                            raw.get(start..start.saturating_add(rel)).unwrap_or(""),
+                        ),
+                        was_quoted: false,
+                        dropped: false,
+                    },
+                    &mut tracker,
+                )?;
+                pos = start.saturating_add(rel).saturating_add(ch.len_utf8());
+                found_delim = true;
+                break;
+            }
+            if quote_char == Some(ch) {
+                // Bare quote inside an unquoted field violates RFC 4180.
+                return Ok(None);
+            }
+        }
+        if !found_delim {
+            push_csv_field(
+                &mut fields,
+                CsvField {
+                    value: Cow::Borrowed(raw.get(start..len).unwrap_or("")),
+                    was_quoted: false,
+                    dropped: false,
+                },
+                &mut tracker,
+            )?;
+            break;
+        }
+        if pos == len {
+            if !push_trailing_empty_csv_field(&mut fields, column, budget, &mut tracker)? {
+                return Ok(None);
+            }
+            break;
+        }
+    }
+
+    Ok(Some(ParsedCsvRow {
+        fields,
+        _permit: tracker.into_permit(),
+    }))
+}
+
+fn parse_csv_quoted_field(
+    raw: &str,
+    start_after_open: usize,
+    delimiter: char,
+    quote: char,
+) -> Option<(Cow<'_, str>, usize, bool)> {
+    let rest = raw.get(start_after_open..)?;
+    let mut has_escaped_quote = false;
+    let mut owned = String::new();
+    let mut chars = rest.char_indices().peekable();
+
+    while let Some((rel, ch)) = chars.next() {
+        if ch == quote {
+            if let Some(&(_, next_ch)) = chars.peek() {
+                if next_ch == quote {
+                    if !has_escaped_quote {
+                        owned.push_str(rest.get(..rel)?);
+                        has_escaped_quote = true;
+                    }
+                    owned.push(quote);
+                    let _ = chars.next();
+                    continue;
+                }
+                if next_ch == delimiter {
+                    let value = if has_escaped_quote {
+                        Cow::Owned(owned)
+                    } else {
+                        Cow::Borrowed(rest.get(..rel)?)
+                    };
+                    let after_delim =
+                        start_after_open + rel + quote.len_utf8() + delimiter.len_utf8();
+                    return Some((value, after_delim, true));
+                }
+                // Unexpected character after closing quote before delimiter.
+                return None;
+            }
+            // Closing quote at end of cell.
+            let value = if has_escaped_quote {
+                Cow::Owned(owned)
+            } else {
+                Cow::Borrowed(rest.get(..rel)?)
+            };
+            return Some((value, raw.len(), false));
+        }
+        if has_escaped_quote {
+            owned.push(ch);
+        }
+    }
+    // Unterminated quoted field.
+    None
+}
+
+fn apply_csv_leaf_to_field<'a>(
+    field: &mut CsvField<'_>,
+    rule: &'a CompiledLeafRule,
+    ctx: &mut RowTransformCtx<'a, '_>,
+) -> Result<bool> {
+    match apply_leaf_rule(field.value.as_ref(), rule, ctx)? {
+        LeafActionResult::Keep => Ok(false),
+        LeafActionResult::Remove => {
+            field.dropped = true;
+            Ok(true)
+        }
+        LeafActionResult::Null => {
+            field.value = Cow::Borrowed("");
+            field.was_quoted = false;
+            Ok(true)
+        }
+        LeafActionResult::ReplaceOutBuf => {
+            replace_cow_str(&mut field.value, &ctx.scratch.out_buf);
+            Ok(true)
+        }
+        LeafActionResult::ReplaceFpeBuf => {
+            replace_cow_str(&mut field.value, &ctx.scratch.fpe.out);
+            Ok(true)
+        }
+        LeafActionResult::ReplaceScrambleBuf => {
+            replace_cow_str(&mut field.value, ctx.scratch.scramble.as_str());
+            ctx.scratch.scramble.clear_output_and_zeroize();
+            Ok(true)
+        }
+        LeafActionResult::ReplaceStr(s) => {
+            replace_cow_str(&mut field.value, s);
+            Ok(true)
+        }
+    }
+}
+
+/// Serialize CSV fields back into an RFC 4180 delimited cell.
+///
+/// Intentionally performs strict RFC 4180 quoting without spreadsheet formula-injection
+/// neutralization (`=`, `+`, `-`, `@` prefixing) so non-spreadsheet CSV consumers preserve exact
+/// RFC 4180 round-trip fidelity on unmasked and masked fields.
+fn serialize_csv_fields_into(
+    fields: &[CsvField<'_>],
+    delimiter: char,
+    quote_char: Option<char>,
+    preserve_quotes: bool,
+    out: &mut String,
+    capacity_hint: usize,
+) {
+    out.clear();
+    out.reserve(capacity_hint);
+    let mut emitted_any = false;
+    for field in fields {
+        if field.dropped {
+            continue;
+        }
+        if emitted_any {
+            out.push(delimiter);
+        }
+        emitted_any = true;
+        if let Some(q) = quote_char {
+            let needs_quote = (preserve_quotes && field.was_quoted)
+                || field
+                    .value
+                    .chars()
+                    .any(|c| c == delimiter || c == q || c == '\r' || c == '\n');
+            if needs_quote {
+                out.push(q);
+                for ch in field.value.chars() {
+                    if ch == q {
+                        out.push(q);
+                    }
+                    out.push(ch);
+                }
+                out.push(q);
+            } else {
+                out.push_str(field.value.as_ref());
+            }
+        } else {
+            out.push_str(field.value.as_ref());
+        }
+    }
+}
+
+fn mask_csv_cell<'a>(
+    raw: &str,
+    plan: &'a CompiledCsvPlan,
+    ctx: &mut RowTransformCtx<'a, '_>,
+    budget: &mut TraversalBudget,
+    byte_budget: Option<&ByteBudget>,
+) -> Result<DocumentMaskOutcome> {
+    let Some(mut parsed) = parse_csv_cell(
+        raw,
+        plan.delimiter,
+        plan.quote_char,
+        ctx.column,
+        budget,
+        byte_budget,
+    )?
+    else {
+        return Ok(DocumentMaskOutcome::ParseError);
+    };
+
+    let mut modified = false;
+    for (field_idx, field) in parsed.fields.iter_mut().enumerate() {
+        let mut matched_index_rule = false;
+        for (target_idx, leaf) in &plan.index_rules {
+            if *target_idx == field_idx {
+                matched_index_rule = true;
+                budget.consume_step(ctx.column)?;
+                if apply_csv_leaf_to_field(field, leaf, ctx)? {
+                    modified = true;
+                }
+                if field.dropped {
+                    break;
+                }
+            }
+        }
+        if !matched_index_rule && let Some(default_leaf) = &plan.default_rule {
+            budget.consume_step(ctx.column)?;
+            if apply_csv_leaf_to_field(field, default_leaf, ctx)? {
+                modified = true;
+            }
+        }
+    }
+
+    if !modified {
+        return Ok(DocumentMaskOutcome::Unmodified);
+    }
+
+    if parsed.fields.iter().all(|f| f.dropped) {
+        return Ok(DocumentMaskOutcome::Dropped);
+    }
+
+    serialize_csv_fields_into(
+        &parsed.fields,
+        plan.delimiter,
+        plan.quote_char,
+        plan.preserve_quotes,
+        &mut ctx.scratch.serialize_buf,
+        raw.len(),
+    );
+    Ok(DocumentMaskOutcome::Masked)
+}
+
+// ---------------------------------------------------------------------------
+// Clean-room lenient HTML5 tokenizer, tree builder, and serializer
+// ---------------------------------------------------------------------------
+
+struct HtmlDocument<'a> {
+    doctype: Option<&'a str>,
+    nodes: Vec<XmlNode<'a>>,
+    _permit: Option<BudgetPermit>,
+}
+
+fn is_html_void_element(name: &str) -> bool {
+    name.eq_ignore_ascii_case("area")
+        || name.eq_ignore_ascii_case("base")
+        || name.eq_ignore_ascii_case("br")
+        || name.eq_ignore_ascii_case("col")
+        || name.eq_ignore_ascii_case("embed")
+        || name.eq_ignore_ascii_case("hr")
+        || name.eq_ignore_ascii_case("img")
+        || name.eq_ignore_ascii_case("input")
+        || name.eq_ignore_ascii_case("link")
+        || name.eq_ignore_ascii_case("meta")
+        || name.eq_ignore_ascii_case("param")
+        || name.eq_ignore_ascii_case("source")
+        || name.eq_ignore_ascii_case("track")
+        || name.eq_ignore_ascii_case("wbr")
+}
+
+fn is_html_raw_text_element(name: &str) -> bool {
+    name.eq_ignore_ascii_case("script") || name.eq_ignore_ascii_case("style")
+}
+
+fn is_html_rcdata_element(name: &str) -> bool {
+    name.eq_ignore_ascii_case("title") || name.eq_ignore_ascii_case("textarea")
+}
+
+struct HtmlParser<'a> {
+    input: &'a str,
+    pos: usize,
+}
+
+impl<'a> HtmlParser<'a> {
+    const fn new(input: &'a str) -> Self {
+        Self { input, pos: 0 }
+    }
+
+    fn rest(&self) -> &'a str {
+        self.input.get(self.pos..).unwrap_or("")
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(b) = self.input.as_bytes().get(self.pos).copied() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0C) {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn starts_with(&self, prefix: &str) -> bool {
+        self.rest().starts_with(prefix)
+    }
+
+    fn starts_with_ignore_ascii_case(&self, prefix: &str) -> bool {
+        self.rest()
+            .get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix))
+    }
+
+    fn parse_tag_name(&mut self) -> std::result::Result<&'a str, ()> {
+        let bytes = self.input.as_bytes();
+        let first = bytes.get(self.pos).copied().ok_or(())?;
+        if !first.is_ascii_alphabetic() {
+            return Err(());
+        }
+        let start = self.pos;
+        self.pos += 1;
+        while let Some(b) = bytes.get(self.pos).copied() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b':' | b'.') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+        self.input.get(start..self.pos).ok_or(())
+    }
+
+    fn parse_attr_name(&mut self) -> std::result::Result<&'a str, ()> {
+        let bytes = self.input.as_bytes();
+        let start = self.pos;
+        while let Some(b) = bytes.get(self.pos).copied() {
+            if matches!(
+                b,
+                b' ' | b'\t' | b'\r' | b'\n' | 0x0C | b'/' | b'>' | b'=' | b'<' | b'"' | b'\''
+            ) {
+                break;
+            }
+            self.pos += 1;
+        }
+        if self.pos == start {
+            return Err(());
+        }
+        self.input.get(start..self.pos).ok_or(())
+    }
+
+    fn parse_html_attr_value(
+        &mut self,
+        tracker: &mut RowByteTracker<'_>,
+    ) -> Result<Option<Cow<'a, str>>> {
+        let Some(quote) = self.input.as_bytes().get(self.pos).copied() else {
+            return Ok(None);
+        };
+        if quote == b'"' || quote == b'\'' {
+            self.pos = self.pos.saturating_add(1);
+            let quote_ch = quote as char;
+            let Some(idx) = self.rest().find(quote_ch) else {
+                return Ok(None);
+            };
+            let Some(raw_val) = self.rest().get(..idx) else {
+                return Ok(None);
+            };
+            self.pos = self.pos.saturating_add(idx).saturating_add(1);
+            return Ok(Some(decode_html_entities_budgeted(raw_val, tracker)?));
+        }
+        let start = self.pos;
+        let bytes = self.input.as_bytes();
+        while let Some(b) = bytes.get(self.pos).copied() {
+            if matches!(b, b' ' | b'\t' | b'\r' | b'\n' | 0x0C | b'>') {
+                break;
+            }
+            if b == b'/' && bytes.get(self.pos.saturating_add(1)).copied() == Some(b'>') {
+                break;
+            }
+            self.pos = self.pos.saturating_add(1);
+        }
+        let Some(raw_val) = self.input.get(start..self.pos) else {
+            return Ok(None);
+        };
+        Ok(Some(decode_html_entities_budgeted(raw_val, tracker)?))
+    }
+
+    fn parse_start_tag(
+        &mut self,
+        column: &str,
+        budget: &mut TraversalBudget,
+        tracker: &mut RowByteTracker<'_>,
+    ) -> Result<Option<XmlElement<'a>>> {
+        self.pos = self.pos.saturating_add(1); // consume '<'
+        let Ok(name) = self.parse_tag_name() else {
+            return Ok(None);
+        };
+        let mut attrs = Vec::new();
+        let mut boolean_attrs = Vec::new();
+        let mut self_closing = false;
+
+        loop {
+            self.skip_ws();
+            if self.rest().is_empty() {
+                return Ok(None);
+            }
+            if self.starts_with("/>") {
+                self.pos = self.pos.saturating_add(2);
+                self_closing = true;
+                break;
+            }
+            if self.starts_with(">") {
+                self.pos = self.pos.saturating_add(1);
+                break;
+            }
+            budget.consume_step(column)?;
+            let Ok(attr_name) = self.parse_attr_name() else {
+                return Ok(None);
+            };
+            self.skip_ws();
+            let (attr_val, is_bool) = if self.starts_with("=") {
+                self.pos = self.pos.saturating_add(1);
+                self.skip_ws();
+                let Some(val) = self.parse_html_attr_value(tracker)? else {
+                    return Ok(None);
+                };
+                (val, false)
+            } else {
+                (Cow::Borrowed(""), true)
+            };
+            tracker.reserve(
+                std::mem::size_of::<(&str, Cow<'_, str>)>()
+                    .saturating_add(std::mem::size_of::<bool>()),
+            )?;
+            attrs.push((attr_name, attr_val));
+            boolean_attrs.push(is_bool);
+        }
+
+        let void_element = is_html_void_element(name);
+        Ok(Some(XmlElement {
+            name,
+            attrs,
+            children: Vec::new(),
+            self_closing: self_closing && !void_element,
+            void_element,
+            boolean_attrs,
+        }))
+    }
+
+    fn parse_raw_text_until_close(&mut self, tag_name: &str) -> &'a str {
+        let start = self.pos;
+        let rest = self.rest();
+        let bytes = rest.as_bytes();
+        let Some(close_prefix_len) = tag_name.len().checked_add(2) else {
+            self.pos = self.input.len();
+            return self.input.get(start..).unwrap_or("");
+        };
+        let mut i = 0_usize;
+        while let Some(tag_end) = i.checked_add(close_prefix_len) {
+            if tag_end >= bytes.len() {
+                break;
+            }
+            let Some(tag_start) = i.checked_add(2) else {
+                break;
+            };
+            if bytes[i] == b'<'
+                && bytes.get(i.saturating_add(1)).copied() == Some(b'/')
+                && rest
+                    .get(tag_start..tag_end)
+                    .is_some_and(|s| s.eq_ignore_ascii_case(tag_name))
+            {
+                let after = bytes.get(tag_end).copied();
+                if matches!(after, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n' | 0x0C)) {
+                    let content = rest.get(..i).unwrap_or("");
+                    self.pos = start.saturating_add(i);
+                    return content;
+                }
+            }
+            i = i.saturating_add(1);
+        }
+        self.pos = self.input.len();
+        self.input.get(start..).unwrap_or("")
+    }
+
+    fn consume_optional_close_tag(&mut self) {
+        if self.starts_with("</") {
+            self.pos = self.pos.saturating_add(2);
+            let _ = self.parse_tag_name();
+            if let Some(end) = self.rest().find('>') {
+                self.pos = self.pos.saturating_add(end).saturating_add(1);
+            }
+        }
+    }
+}
+
+fn push_html_node<'a>(
+    stack: &mut [XmlElement<'a>],
+    roots: &mut Vec<XmlNode<'a>>,
+    node: XmlNode<'a>,
+) {
+    if let Some(parent) = stack.last_mut() {
+        parent.children.push(node);
+    } else {
+        roots.push(node);
+    }
+}
+
+fn consume_html_raw_or_rcdata<'a>(
+    parser: &mut HtmlParser<'a>,
+    elem: &mut XmlElement<'a>,
+    column: &str,
+    budget: &mut TraversalBudget,
+    tracker: &mut RowByteTracker<'_>,
+) -> Result<()> {
+    let is_rcdata = is_html_rcdata_element(elem.name);
+    let raw_text = parser.parse_raw_text_until_close(elem.name);
+    if !raw_text.is_empty() {
+        budget.consume_step(column)?;
+        tracker.reserve(std::mem::size_of::<XmlNode<'_>>())?;
+        if is_rcdata {
+            let decoded = decode_html_entities_budgeted(raw_text, tracker)?;
+            elem.children.push(XmlNode::Text(decoded));
+        } else {
+            elem.children.push(XmlNode::RawText(raw_text));
+        }
+    }
+    parser.consume_optional_close_tag();
+    Ok(())
+}
+
+fn parse_html_document<'a>(
+    raw: &'a str,
+    column: &str,
+    budget: &mut TraversalBudget,
+    byte_budget: Option<&ByteBudget>,
+) -> Result<Option<HtmlDocument<'a>>> {
+    let mut parser = HtmlParser::new(raw);
+    let mut tracker = RowByteTracker::new(byte_budget);
+    let mut doctype: Option<&str> = None;
+    let mut roots: Vec<XmlNode<'_>> = Vec::new();
+    let mut stack: Vec<XmlElement<'_>> = Vec::new();
+
+    while !parser.rest().is_empty() {
+        budget.consume_step(column)?;
+        if parser.starts_with("<!--") {
+            parser.pos = parser.pos.saturating_add(4);
+            let Some(end) = parser.rest().find("-->") else {
+                return Ok(None);
+            };
+            let Some(comment) = parser.rest().get(..end) else {
+                return Ok(None);
+            };
+            parser.pos = parser.pos.saturating_add(end).saturating_add(3);
+            tracker.reserve(std::mem::size_of::<XmlNode<'_>>())?;
+            push_html_node(&mut stack, &mut roots, XmlNode::Comment(comment));
+            continue;
+        }
+        if parser.starts_with_ignore_ascii_case("<!doctype") {
+            let Some(end) = parser.rest().find('>') else {
+                return Ok(None);
+            };
+            let Some(dt) = parser.rest().get(..=end) else {
+                return Ok(None);
+            };
+            parser.pos = parser.pos.saturating_add(end).saturating_add(1);
+            if doctype.is_none() && roots.is_empty() && stack.is_empty() {
+                doctype = Some(dt);
+            }
+            continue;
+        }
+        if parser.starts_with("</") {
+            parser.pos = parser.pos.saturating_add(2);
+            let Ok(close_name) = parser.parse_tag_name() else {
+                return Ok(None);
+            };
+            let Some(end) = parser.rest().find('>') else {
+                return Ok(None);
+            };
+            parser.pos = parser.pos.saturating_add(end).saturating_add(1);
+            if let Some(match_pos) = stack
+                .iter()
+                .rposition(|e| e.name.eq_ignore_ascii_case(close_name))
+            {
+                while stack.len() > match_pos {
+                    if let Some(closed) = stack.pop() {
+                        push_html_node(&mut stack, &mut roots, XmlNode::Element(closed));
+                    }
+                }
+            }
+            continue;
+        }
+        if parser.starts_with("<") {
+            let Some(mut elem) = parser.parse_start_tag(column, budget, &mut tracker)? else {
+                return Ok(None);
+            };
+            tracker.reserve(std::mem::size_of::<XmlNode<'_>>())?;
+            if elem.void_element || elem.self_closing {
+                push_html_node(&mut stack, &mut roots, XmlNode::Element(elem));
+                continue;
+            }
+            if is_html_raw_text_element(elem.name) || is_html_rcdata_element(elem.name) {
+                consume_html_raw_or_rcdata(&mut parser, &mut elem, column, budget, &mut tracker)?;
+                push_html_node(&mut stack, &mut roots, XmlNode::Element(elem));
+                continue;
+            }
+            if stack.len() >= MAX_XML_NESTING_DEPTH {
+                return Ok(None);
+            }
+            stack.push(elem);
+            continue;
+        }
+
+        let next_lt = parser.rest().find('<').unwrap_or(parser.rest().len());
+        let Some(raw_text) = parser.rest().get(..next_lt) else {
+            return Ok(None);
+        };
+        parser.pos = parser.pos.saturating_add(next_lt);
+        tracker.reserve(std::mem::size_of::<XmlNode<'_>>())?;
+        let decoded = decode_html_entities_budgeted(raw_text, &mut tracker)?;
+        push_html_node(&mut stack, &mut roots, XmlNode::Text(decoded));
+    }
+
+    while let Some(unclosed) = stack.pop() {
+        push_html_node(&mut stack, &mut roots, XmlNode::Element(unclosed));
+    }
+
+    Ok(Some(HtmlDocument {
+        doctype,
+        nodes: roots,
+        _permit: tracker.into_permit(),
+    }))
+}
+
+fn decode_html_entities_budgeted<'a>(
+    raw: &'a str,
+    tracker: &mut RowByteTracker<'_>,
+) -> Result<Cow<'a, str>> {
+    if !raw.contains('&') {
+        return Ok(Cow::Borrowed(raw));
+    }
+    tracker.reserve(raw.len())?;
+    let mut out = String::with_capacity(raw.len());
+    let mut rest = raw;
+    while let Some((before_amp, after_amp)) = rest.split_once('&') {
+        out.push_str(before_amp);
+        if let Some((entity, after_semi)) = after_amp.split_once(';')
+            && let Some(decoded) = decode_single_html_entity(entity)
+        {
+            out.push(decoded);
+            rest = after_semi;
+            continue;
+        }
+        out.push('&');
+        rest = after_amp;
+    }
+    out.push_str(rest);
+    Ok(Cow::Owned(out))
+}
+
+fn decode_single_html_entity(entity: &str) -> Option<char> {
+    match entity {
+        "amp" => Some('&'),
+        "lt" => Some('<'),
+        "gt" => Some('>'),
+        "quot" => Some('"'),
+        "apos" => Some('\''),
+        "nbsp" => Some('\u{00A0}'),
+        num if num.starts_with("#x") || num.starts_with("#X") => {
+            let code = u32::from_str_radix(num.get(2..)?, 16).ok()?;
+            char::from_u32(code)
+        }
+        num if num.starts_with('#') => {
+            let code = num.get(1..)?.parse::<u32>().ok()?;
+            char::from_u32(code)
+        }
+        _ => None,
+    }
+}
+
+fn serialize_html_document_into(doc: &HtmlDocument<'_>, out: &mut String, capacity_hint: usize) {
+    out.clear();
+    out.reserve(capacity_hint);
+    if let Some(dt) = doc.doctype {
+        out.push_str(dt);
+    }
+    for node in &doc.nodes {
+        serialize_html_node(node, out);
+    }
+}
+
+fn serialize_html_node(node: &XmlNode<'_>, out: &mut String) {
+    match node {
+        XmlNode::Element(e) => serialize_html_element(e, out),
+        XmlNode::Text(t) => escape_xml_text(t, out),
+        XmlNode::RawText(r) => out.push_str(r),
+        XmlNode::CData(c) => {
+            out.push_str("<![CDATA[");
+            out.push_str(c);
+            out.push_str("]]>");
+        }
+        XmlNode::Comment(c) => {
+            out.push_str("<!--");
+            out.push_str(c);
+            out.push_str("-->");
+        }
+    }
+}
+
+fn serialize_html_element(elem: &XmlElement<'_>, out: &mut String) {
+    out.push('<');
+    out.push_str(elem.name);
+    for (idx, (k, v)) in elem.attrs.iter().enumerate() {
+        out.push(' ');
+        out.push_str(k);
+        let is_bool = elem.boolean_attrs.get(idx).copied().unwrap_or(false);
+        if !is_bool {
+            out.push_str("=\"");
+            escape_xml_attr(v, out);
+            out.push('"');
+        }
+    }
+    if elem.void_element {
+        out.push('>');
+        return;
+    }
+    if elem.self_closing && elem.children.is_empty() {
+        out.push_str("/>");
+        return;
+    }
+    out.push('>');
+    for child in &elem.children {
+        serialize_html_node(child, out);
+    }
+    out.push_str("</");
+    out.push_str(elem.name);
+    out.push('>');
+}
+
+fn mask_html_document<'a>(
+    raw: &str,
+    plan: &'a CompiledXmlPlan,
+    ctx: &mut RowTransformCtx<'a, '_>,
+    budget: &mut TraversalBudget,
+    byte_budget: Option<&ByteBudget>,
+) -> Result<DocumentMaskOutcome> {
+    let Some(mut doc) = parse_html_document(raw, ctx.column, budget, byte_budget)? else {
+        return Ok(DocumentMaskOutcome::ParseError);
+    };
+
+    let mut modified = false;
+    let mut had_elements = false;
+    let mut dropped_count = 0_usize;
+    let mut write_idx = 0_usize;
+    let len = doc.nodes.len();
+
+    for read_idx in 0..len {
+        let dropped = if let XmlNode::Element(elem) = &mut doc.nodes[read_idx] {
+            had_elements = true;
+            match apply_xml_plan(elem, plan, ctx, budget)? {
+                XmlPlanOutcome::Unmodified => false,
+                XmlPlanOutcome::Modified => {
+                    modified = true;
+                    false
+                }
+                XmlPlanOutcome::RootDropped => {
+                    modified = true;
+                    dropped_count += 1;
+                    true
+                }
+            }
+        } else {
+            false
+        };
+        if !dropped {
+            if write_idx != read_idx {
+                doc.nodes.swap(write_idx, read_idx);
+            }
+            write_idx += 1;
+        }
+    }
+    doc.nodes.truncate(write_idx);
+
+    if !modified {
+        return Ok(DocumentMaskOutcome::Unmodified);
+    }
+    if had_elements && doc.nodes.is_empty() && doc.doctype.is_none() && dropped_count > 0 {
+        return Ok(DocumentMaskOutcome::Dropped);
+    }
+
+    serialize_html_document_into(&doc, &mut ctx.scratch.serialize_buf, raw.len());
+    Ok(DocumentMaskOutcome::Masked)
 }
 
 #[cfg(test)]
@@ -4202,9 +5364,11 @@ mod tests {
             attrs: vec![("code", Cow::Borrowed("REF-1234"))],
             children: vec![XmlNode::Text(Cow::Borrowed("REF-1234"))],
             self_closing: false,
+            void_element: false,
+            boolean_attrs: Vec::new(),
         };
         assert!(
-            mutate_xml_attributes(&mut xml_elem, Some("code"), &scramble, &mut ctx)
+            mutate_xml_attributes(&mut xml_elem, Some("code"), false, &scramble, &mut ctx)
                 .expect("xml attr scramble")
         );
         assert_eq!(xml_elem.attrs[0].1.as_ref(), expected_scrambled);
@@ -4224,8 +5388,10 @@ mod tests {
         let mut multi_elem = XmlElement {
             name: "item",
             attrs: vec![],
+            boolean_attrs: vec![],
             children: vec![XmlNode::Text(Cow::Borrowed("REF-")), XmlNode::CData("1234")],
             self_closing: false,
+            void_element: false,
         };
         assert_eq!(
             mutate_xml_element_leaf(&mut multi_elem, &scramble, &mut ctx).expect("xml multi elem"),
@@ -5617,5 +6783,737 @@ mod tests {
                 ..
             })
         ));
+    }
+
+    fn reparse_csv(raw: &str) -> Vec<CsvField<'_>> {
+        let mut budget =
+            TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat::Csv, 0);
+        parse_csv_cell(raw, ',', Some('"'), "billing_csv", &mut budget, None)
+            .expect("budget")
+            .expect("valid csv")
+            .fields
+    }
+
+    #[test]
+    fn csv_mask_rfc4180_quoting_escaping_and_preserve_quotes() {
+        let cell =
+            r#"INV-1042,"Elena Rostova","84920194","Note with ""quotes"", comma",2026-03-19,"#;
+        let arr = StringArray::from(vec![Some(cell), Some(cell), None]);
+        let entity_keys = vec![
+            Some(Sensitive::new("P-100".to_owned())),
+            Some(Sensitive::new("P-100".to_owned())),
+            None,
+        ];
+        let rules = vec![
+            unbak_policy::CsvIndexMaskRule {
+                index: 1,
+                rule: Box::new(ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::FullName,
+                    link_group: None,
+                    consistent_with: None,
+                }),
+            },
+            unbak_policy::CsvIndexMaskRule {
+                index: 2,
+                rule: Box::new(ColumnRule::Tokenize {
+                    key_ref: "k-tok".to_owned(),
+                    format_preserving: true,
+                }),
+            },
+        ];
+
+        // preserve_quotes = true keeps original quotes on masked fields.
+        let out_preserve = mask_csv_array(
+            "billing_csv",
+            &arr,
+            ',',
+            Some('"'),
+            true,
+            &rules,
+            None,
+            ParseErrorFallback::Null,
+            &EntityType::Patient,
+            Some(&entity_keys),
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("csv mask preserve_quotes=true");
+        let out_p = out_preserve
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        assert!(out_p.is_null(2));
+        assert_eq!(out_p.value(0), out_p.value(1));
+        assert!(out_p.value(0).starts_with("INV-1042,\""));
+        assert!(!out_p.value(0).contains("Elena Rostova"));
+        assert!(!out_p.value(0).contains("84920194"));
+        assert!(out_p.value(0).contains(r#""Note with ""quotes"", comma""#));
+        // Trailing empty field preserved.
+        assert!(out_p.value(0).ends_with(",2026-03-19,"));
+
+        // Re-parsing the masked output must yield the exact same 6 fields.
+        let reparsed = reparse_csv(out_p.value(0));
+        assert_eq!(reparsed.len(), 6);
+        assert_eq!(reparsed[0].value.as_ref(), "INV-1042");
+        assert!(reparsed[1].was_quoted);
+        assert!(reparsed[2].was_quoted);
+        assert_eq!(reparsed[2].value.len(), 8);
+        assert_eq!(reparsed[3].value.as_ref(), r#"Note with "quotes", comma"#);
+        assert_eq!(reparsed[4].value.as_ref(), "2026-03-19");
+        assert_eq!(reparsed[5].value.as_ref(), "");
+
+        // preserve_quotes = false omits unnecessary quotes on fields without special chars.
+        let out_minimal = mask_csv_array(
+            "billing_csv",
+            &arr,
+            ',',
+            Some('"'),
+            false,
+            &rules,
+            None,
+            ParseErrorFallback::Null,
+            &EntityType::Patient,
+            Some(&entity_keys),
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("csv mask preserve_quotes=false");
+        let out_m = out_minimal
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8");
+        let reparsed_m = reparse_csv(out_m.value(0));
+        assert_eq!(reparsed_m.len(), 6);
+        // Field 2 (8-digit FPE token) has no comma/quote so it is unquoted when preserve_quotes=false.
+        assert!(!reparsed_m[2].was_quoted);
+        // Field 3 still has comma and quotes, so RFC 4180 forces quoting.
+        assert!(reparsed_m[3].was_quoted);
+    }
+
+    #[test]
+    fn csv_mask_custom_delimiters_default_rule_and_drop_null() {
+        let cell = "A100|Elena Rostova|84920194|secret-tail";
+        let arr = StringArray::from(vec![Some(cell)]);
+        let rules = vec![
+            unbak_policy::CsvIndexMaskRule {
+                index: 1,
+                rule: Box::new(ColumnRule::Drop),
+            },
+            unbak_policy::CsvIndexMaskRule {
+                index: 2,
+                rule: Box::new(ColumnRule::Null),
+            },
+        ];
+        let default_rule = ColumnRule::Redact {
+            mask_char: '*',
+            keep_last: 2,
+        };
+        let out = mask_csv_array(
+            "pipe_csv",
+            &arr,
+            '|',
+            None,
+            false,
+            &rules,
+            Some(&default_rule),
+            ParseErrorFallback::Null,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("pipe csv mask");
+        let out_str = out.as_any().downcast_ref::<StringArray>().expect("utf8");
+        // index 0 redacted with keep_last=2 -> "**00"
+        // index 1 dropped -> omitted
+        // index 2 nulled -> ""
+        // index 3 redacted with keep_last=2 -> "******-**il"
+        assert_eq!(out_str.value(0), "**00||******-**il");
+    }
+
+    #[test]
+    fn csv_mask_parse_errors_and_field_count_budget() {
+        let unterminated = "a,\"unterminated";
+        let bare_quote = "a,bad\"quote,c";
+        let too_many_fields = ",".repeat(MAX_CSV_FIELDS_PER_CELL + 2);
+        let arr = StringArray::from(vec![
+            Some(unterminated),
+            Some(bare_quote),
+            Some(too_many_fields.as_str()),
+        ]);
+        let rules = vec![unbak_policy::CsvIndexMaskRule {
+            index: 0,
+            rule: Box::new(ColumnRule::Null),
+        }];
+
+        let out_null = mask_csv_array(
+            "bad_csv",
+            &arr,
+            ',',
+            Some('"'),
+            true,
+            &rules,
+            None,
+            ParseErrorFallback::Null,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("null fallback");
+        assert!(out_null.is_null(0));
+        assert!(out_null.is_null(1));
+        assert!(out_null.is_null(2));
+
+        let err = mask_csv_array(
+            "bad_csv",
+            &arr,
+            ',',
+            Some('"'),
+            true,
+            &rules,
+            None,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect_err("fail_run must error");
+        let msg = err.to_string();
+        assert!(msg.contains("bad_csv"));
+        assert!(!msg.contains("unterminated"));
+    }
+
+    #[test]
+    fn html_mask_void_elements_boolean_unquoted_attrs_and_case_insensitive() {
+        let html = concat!(
+            "<!DOCTYPE html>",
+            "<DIV class=card>",
+            "<IMG src=avatar.png alt=\"Elena Rostova\">",
+            "<BR>",
+            "<SPAN data-mrn=84920194>Elena Rostova</SPAN>",
+            "<INPUT type=text disabled value=\"123-45-6789\">",
+            "<script>if (a < b && c > d) { log(\"ok\"); }</script>",
+            "</DIV>"
+        );
+        let arr = StringArray::from(vec![Some(html)]);
+        let entity_keys = vec![Some(Sensitive::new("P-100".to_owned()))];
+        let rules = vec![
+            PathMaskRule {
+                path: "//span/@data-mrn".to_owned(),
+                rule: Box::new(ColumnRule::Tokenize {
+                    key_ref: "k-tok".to_owned(),
+                    format_preserving: true,
+                }),
+            },
+            PathMaskRule {
+                path: "//span".to_owned(),
+                rule: Box::new(ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::FullName,
+                    link_group: None,
+                    consistent_with: None,
+                }),
+            },
+            PathMaskRule {
+                path: "//img/@alt".to_owned(),
+                rule: Box::new(ColumnRule::Null),
+            },
+            PathMaskRule {
+                path: "//input/@value".to_owned(),
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 4,
+                }),
+            },
+        ];
+
+        let out = mask_semi_structured_array(
+            "portal_html",
+            &arr,
+            SemiStructuredFormat::Html,
+            &rules,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            Some(&entity_keys),
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("html mask succeeds");
+        let rendered = out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8")
+            .value(0);
+        assert!(rendered.starts_with("<!DOCTYPE html>"));
+        assert!(rendered.contains("<BR>"));
+        assert!(rendered.contains("disabled"));
+        assert!(rendered.contains("value=\"***-**-6789\""));
+        assert!(rendered.contains("<script>if (a < b && c > d) { log(\"ok\"); }</script>"));
+        assert!(!rendered.contains("Elena Rostova"));
+        assert!(!rendered.contains("84920194"));
+        assert!(!rendered.contains("123-45-6789"));
+    }
+
+    #[test]
+    fn html_mask_multi_root_fragment_and_strict_xml_unchanged() {
+        let fragment =
+            "<p>Patient: <b>Elena Rostova</b><br>Status: Active</p><p>Ref: <b>84920194</b></p>";
+        let arr = StringArray::from(vec![Some(fragment)]);
+        let rules = vec![PathMaskRule {
+            path: "//b".to_owned(),
+            rule: Box::new(ColumnRule::Redact {
+                mask_char: '*',
+                keep_last: 0,
+            }),
+        }];
+
+        let html_out = mask_semi_structured_array(
+            "notes_html",
+            &arr,
+            SemiStructuredFormat::Html,
+            &rules,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("html fragment succeeds");
+        let rendered = html_out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8")
+            .value(0);
+        assert!(!rendered.contains("Elena Rostova"));
+        assert!(!rendered.contains("84920194"));
+        assert!(rendered.contains("<br>"));
+        assert!(rendered.contains("Status: Active"));
+
+        // Strict XML must still fail on unclosed <br> / multi-root fragment.
+        let xml_err = mask_semi_structured_array(
+            "notes_xml",
+            &arr,
+            SemiStructuredFormat::Xml,
+            &rules,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        );
+        assert!(xml_err.is_err());
+    }
+
+    #[test]
+    fn html_mask_script_and_style_raw_text_all_actions() {
+        let html = concat!(
+            "<div>",
+            "<script>const p = \"Elena Rostova\";</script>",
+            "<style>.patient-card::after { content: \"84920194\"; }</style>",
+            "<p>ok</p>",
+            "</div>"
+        );
+        let arr = StringArray::from(vec![Some(html)]);
+        let keys = test_keys();
+        let actions: Vec<(&str, ColumnRule)> = vec![
+            ("null", ColumnRule::Null),
+            (
+                "redact",
+                ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 0,
+                },
+            ),
+            (
+                "fake",
+                ColumnRule::Fake {
+                    key_ref: "k-fake".to_owned(),
+                    kind: FakeKind::FullName,
+                    link_group: None,
+                    consistent_with: None,
+                },
+            ),
+            (
+                "tokenize",
+                ColumnRule::Tokenize {
+                    key_ref: "k-tok".to_owned(),
+                    format_preserving: false,
+                },
+            ),
+            (
+                "constant",
+                ColumnRule::Constant {
+                    value: "REMOVED".to_owned(),
+                    preserve_nulls: true,
+                },
+            ),
+            ("drop", ColumnRule::Drop),
+        ];
+
+        for (label, rule) in actions {
+            let rules = vec![
+                PathMaskRule {
+                    path: "//script".to_owned(),
+                    rule: Box::new(rule.clone()),
+                },
+                PathMaskRule {
+                    path: "//style".to_owned(),
+                    rule: Box::new(rule),
+                },
+            ];
+            let out = mask_semi_structured_array(
+                "page_html",
+                &arr,
+                SemiStructuredFormat::Html,
+                &rules,
+                ParseErrorFallback::FailRun,
+                &EntityType::Patient,
+                None,
+                &keys,
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            )
+            .expect("html raw text mask");
+            let rendered = out
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8")
+                .value(0);
+            assert!(
+                !rendered.contains("Elena Rostova"),
+                "action {label} leaked script raw text"
+            );
+            assert!(
+                !rendered.contains("84920194"),
+                "action {label} leaked style raw text"
+            );
+            assert!(
+                rendered.contains("<p>ok</p>"),
+                "action {label} broke sibling"
+            );
+            match label {
+                "null" => {
+                    assert!(rendered.contains("<script></script>"));
+                    assert!(rendered.contains("<style></style>"));
+                }
+                "constant" => {
+                    assert!(rendered.contains("<script>REMOVED</script>"));
+                    assert!(rendered.contains("<style>REMOVED</style>"));
+                }
+                "drop" => {
+                    assert!(!rendered.contains("<script>"));
+                    assert!(!rendered.contains("<style>"));
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[test]
+    fn html_mask_rcdata_title_and_textarea() {
+        let html = concat!(
+            "<head><title>Chart for &lt;Elena&gt; &amp; Co</title></head>",
+            "<body><textarea><b>Note: Elena Rostova</b> &amp; MRN 84920194</textarea></body>"
+        );
+        let arr = StringArray::from(vec![Some(html)]);
+        let rules = vec![
+            PathMaskRule {
+                path: "//title".to_owned(),
+                rule: Box::new(ColumnRule::Constant {
+                    value: "Chart".to_owned(),
+                    preserve_nulls: true,
+                }),
+            },
+            PathMaskRule {
+                path: "//textarea".to_owned(),
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 0,
+                }),
+            },
+        ];
+        let out = mask_semi_structured_array(
+            "rcdata_html",
+            &arr,
+            SemiStructuredFormat::Html,
+            &rules,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("html rcdata mask");
+        let rendered = out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8")
+            .value(0);
+        assert!(rendered.contains("<title>Chart</title>"));
+        assert!(!rendered.contains("Elena"));
+        assert!(!rendered.contains("84920194"));
+        // Inner `<b>` inside `<textarea>` must be treated as RCDATA text, not a child element.
+        assert!(!rendered.contains("<b>"));
+    }
+
+    #[test]
+    fn html_mask_enforces_traversal_and_byte_budgets() {
+        // 1. Flat HTML document exceeding MAX_PATH_TRAVERSAL_STEPS aborts during parse.
+        let mut flat_html = String::from("<div>");
+        for _ in 0..=MAX_PATH_TRAVERSAL_STEPS {
+            flat_html.push_str("<br>");
+        }
+        flat_html.push_str("</div>");
+        let flat_arr = StringArray::from(vec![Some(flat_html.as_str())]);
+        let html_rules = vec![PathMaskRule {
+            path: "//span".to_owned(),
+            rule: Box::new(ColumnRule::Null),
+        }];
+        let err = mask_semi_structured_array(
+            "dos_html",
+            &flat_arr,
+            SemiStructuredFormat::Html,
+            &html_rules,
+            ParseErrorFallback::Keep,
+            &EntityType::Patient,
+            None,
+            &test_keys(),
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect_err("flat html DoS must abort with TraversalBudgetExceeded");
+        assert!(matches!(
+            err,
+            DeidError::TraversalBudgetExceeded {
+                format: "html",
+                row_index: 0,
+                ..
+            }
+        ));
+
+        // 2. ByteBudget enforcement on html_mask (tight fails, generous charges & releases).
+        let sample_html =
+            StringArray::from(vec![Some("<div><span>Elena &amp; Rostova</span></div>")]);
+        let tight = ByteBudget::new(16).expect("tight budget");
+        let keys = test_keys();
+        let tight_err = run_standalone_composite_string_with_budget(
+            "budget_html",
+            &sample_html,
+            None,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+            Some(&tight),
+            || {
+                CompiledSemiStructuredPlan::compile(
+                    "budget_html",
+                    SemiStructuredFormat::Html,
+                    &html_rules,
+                    &EntityType::Patient,
+                    &keys,
+                )
+            },
+            |plan, exec_ctx| {
+                mask_semi_structured_array_compiled(
+                    "budget_html",
+                    &sample_html,
+                    plan,
+                    ParseErrorFallback::Keep,
+                    exec_ctx,
+                )
+            },
+        )
+        .expect_err("tight budget must fail html_mask");
+        assert!(matches!(
+            tight_err,
+            DeidError::Core(unbak_core::Error::BudgetExceeded { .. })
+        ));
+
+        let generous = ByteBudget::new(1024 * 1024).expect("generous budget");
+        run_standalone_composite_string_with_budget(
+            "budget_html",
+            &sample_html,
+            None,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+            Some(&generous),
+            || {
+                CompiledSemiStructuredPlan::compile(
+                    "budget_html",
+                    SemiStructuredFormat::Html,
+                    &html_rules,
+                    &EntityType::Patient,
+                    &keys,
+                )
+            },
+            |plan, exec_ctx| {
+                mask_semi_structured_array_compiled(
+                    "budget_html",
+                    &sample_html,
+                    plan,
+                    ParseErrorFallback::Null,
+                    exec_ctx,
+                )
+            },
+        )
+        .expect("generous budget succeeds html_mask");
+        let html_stats = generous.stats();
+        assert!(html_stats.peak_in_use > 0);
+        assert_eq!(html_stats.in_use, 0);
+    }
+
+    #[test]
+    fn csv_mask_enforces_byte_budget() {
+        let sample_csv = StringArray::from(vec![Some("a,b,c,d")]);
+        let csv_rules = vec![CsvIndexMaskRule {
+            index: 1,
+            rule: Box::new(ColumnRule::Null),
+        }];
+        let keys = test_keys();
+        let tight = ByteBudget::new(16).expect("tight budget");
+        let csv_tight_err = run_standalone_composite_string_with_budget(
+            "budget_csv",
+            &sample_csv,
+            None,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+            Some(&tight),
+            || {
+                CompiledSemiStructuredPlan::compile_csv(
+                    "budget_csv",
+                    ',',
+                    Some('"'),
+                    true,
+                    &csv_rules,
+                    None,
+                    &EntityType::Patient,
+                    &keys,
+                )
+            },
+            |plan, exec_ctx| {
+                mask_semi_structured_array_compiled(
+                    "budget_csv",
+                    &sample_csv,
+                    plan,
+                    ParseErrorFallback::Keep,
+                    exec_ctx,
+                )
+            },
+        )
+        .expect_err("tight budget must fail csv_mask");
+        assert!(matches!(
+            csv_tight_err,
+            DeidError::Core(unbak_core::Error::BudgetExceeded { .. })
+        ));
+
+        let csv_generous = ByteBudget::new(1024 * 1024).expect("generous csv budget");
+        run_standalone_composite_string_with_budget(
+            "budget_csv",
+            &sample_csv,
+            None,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+            Some(&csv_generous),
+            || {
+                CompiledSemiStructuredPlan::compile_csv(
+                    "budget_csv",
+                    ',',
+                    Some('"'),
+                    true,
+                    &csv_rules,
+                    None,
+                    &EntityType::Patient,
+                    &keys,
+                )
+            },
+            |plan, exec_ctx| {
+                mask_semi_structured_array_compiled(
+                    "budget_csv",
+                    &sample_csv,
+                    plan,
+                    ParseErrorFallback::Null,
+                    exec_ctx,
+                )
+            },
+        )
+        .expect("generous budget succeeds csv_mask");
+        let csv_stats = csv_generous.stats();
+        assert!(csv_stats.peak_in_use > 0);
+        assert_eq!(csv_stats.in_use, 0);
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn prop_csv_mask_roundtrips_arbitrary_rfc4180_cells(
+            fields in proptest::collection::vec("[a-zA-Z0-9 ,\"'-]{0,16}", 1..8)
+        ) {
+            let mut raw = String::new();
+            for (idx, field) in fields.iter().enumerate() {
+                if idx > 0 {
+                    raw.push(',');
+                }
+                if field.contains(',') || field.contains('"') {
+                    raw.push('"');
+                    for ch in field.chars() {
+                        if ch == '"' {
+                            raw.push('"');
+                        }
+                        raw.push(ch);
+                    }
+                    raw.push('"');
+                } else {
+                    raw.push_str(field);
+                }
+            }
+            let arr = StringArray::from(vec![Some(raw.as_str())]);
+            let rules = vec![unbak_policy::CsvIndexMaskRule {
+                index: 0,
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 0,
+                }),
+            }];
+            let out = mask_csv_array(
+                "prop_csv",
+                &arr,
+                ',',
+                Some('"'),
+                true,
+                &rules,
+                None,
+                ParseErrorFallback::FailRun,
+                &EntityType::Patient,
+                None,
+                &test_keys(),
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            )
+            .expect("valid rfc4180 cell always parses");
+            let rendered = out
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("utf8")
+                .value(0);
+            let mut budget = TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat::Csv, 0);
+            let reparsed = parse_csv_cell(rendered, ',', Some('"'), "prop_csv", &mut budget, None)
+                .expect("budget")
+                .expect("output is valid rfc4180")
+                .fields;
+            proptest::prop_assert_eq!(reparsed.len(), fields.len());
+            for (idx, expected) in fields.iter().enumerate().skip(1) {
+                proptest::prop_assert_eq!(reparsed[idx].value.as_ref(), expected.as_str());
+            }
+        }
     }
 }

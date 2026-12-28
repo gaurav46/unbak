@@ -194,10 +194,12 @@ fn build_table_ddl_with_settings(
     for field in fields {
         let logical = LogicalType::from_arrow_field(field)?;
         let is_pk = validated.primary_key_names.contains(field.name().as_str());
+        let is_cdc_system_col = matches!(mode, WriteMode::Incremental)
+            && matches!(field.name().as_str(), "_version" | "_is_deleted");
         let effective_nullable = match mode {
             WriteMode::Raw => field.is_nullable(),
             WriteMode::Lake | WriteMode::Incremental => {
-                if is_pk {
+                if is_pk || is_cdc_system_col {
                     field.is_nullable()
                 } else {
                     true
@@ -220,7 +222,14 @@ fn build_table_ddl_with_settings(
 
     let engine = match mode {
         WriteMode::Raw => "MergeTree()",
-        WriteMode::Lake | WriteMode::Incremental => "ReplacingMergeTree(`_version`)",
+        WriteMode::Lake => "ReplacingMergeTree(`_version`)",
+        WriteMode::Incremental => {
+            if validated.column_names.contains("_is_deleted") {
+                "ReplacingMergeTree(`_version`, `_is_deleted`)"
+            } else {
+                "ReplacingMergeTree(`_version`)"
+            }
+        }
     };
 
     let order_by = if quoted_pk.is_empty() {
@@ -462,6 +471,46 @@ mod tests {
         )
         .expect("stage ddl");
         assert!(stage_ddl.ends_with("\nSETTINGS non_replicated_deduplication_window = 1000"));
+    }
+
+    #[test]
+    fn build_create_table_ddl_supports_incremental_wal_cdc_delete_column() {
+        let fields = vec![
+            LogicalType::Int64
+                .to_arrow_field("order_id", false)
+                .expect("order_id"),
+            LogicalType::Utf8
+                .to_arrow_field("status", true)
+                .expect("status"),
+            LogicalType::Int64
+                .to_arrow_field("_version", false)
+                .expect("_version"),
+            LogicalType::Boolean
+                .to_arrow_field("_is_deleted", false)
+                .expect("_is_deleted"),
+        ];
+        let schema = TargetSchema {
+            table: TableId::new("public", "orders"),
+            arrow_schema: Arc::new(Schema::new(fields)),
+            primary_key: vec!["order_id".to_owned()],
+            destination_naming: None,
+        };
+
+        let ddl = build_create_table_ddl("analytics", "orders", &schema, WriteMode::Incremental)
+            .expect("wal cdc incremental ddl");
+        assert_eq!(
+            ddl,
+            concat!(
+                "CREATE TABLE IF NOT EXISTS `analytics`.`orders` (\n",
+                "    `order_id` Int64,\n",
+                "    `status` Nullable(String),\n",
+                "    `_version` Int64,\n",
+                "    `_is_deleted` Bool\n",
+                ")\n",
+                "ENGINE = ReplacingMergeTree(`_version`, `_is_deleted`)\n",
+                "ORDER BY (`order_id`)"
+            )
+        );
     }
 
     #[test]

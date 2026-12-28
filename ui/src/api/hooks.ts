@@ -74,6 +74,7 @@ import type {
   RotateSecretRequest,
   Run,
   RunLogLevel,
+  RunLogMode,
   RunLogsResponse,
   RunStatus,
   SchemaChangeSeverity,
@@ -2254,6 +2255,7 @@ export function useRunLineage(runId: string | null, enabled: boolean) {
 }
 
 export interface RunLogsFilterParams {
+  mode?: RunLogMode;
   partition_id?: string;
   attempt?: number;
   level?: RunLogLevel;
@@ -2270,19 +2272,31 @@ export function useRunLogs(
 ) {
   const connectionState = useRealtimeConnectionState();
   const trimmedQ = filters.q?.trim() || undefined;
+  const isDiagnostic = filters.mode === 'diagnostic';
   const hasFilters = Boolean(
     trimmedQ || filters.partition_id || filters.attempt !== undefined || filters.level,
   );
   return useQuery({
     queryKey: ['runs', runId, 'logs', filters],
     enabled: Boolean(runId) && enabled,
-    placeholderData: (previousData: RunLogsResponse | undefined, previousQuery) =>
-      previousQuery?.queryKey[1] === runId ? keepPreviousData(previousData) : undefined,
-    ...(hasFilters ? { gcTime: SEARCH_QUERY_GC_TIME_MS } : {}),
+    placeholderData: (previousData: RunLogsResponse | undefined, previousQuery) => {
+      if (isDiagnostic) return undefined;
+      const prevFilters = previousQuery?.queryKey[3] as RunLogsFilterParams | undefined;
+      if (previousQuery?.queryKey[1] === runId && prevFilters?.mode === filters.mode) {
+        return keepPreviousData(previousData);
+      }
+      return undefined;
+    },
+    ...(isDiagnostic
+      ? { gcTime: 0, staleTime: 0 }
+      : hasFilters
+        ? { gcTime: SEARCH_QUERY_GC_TIME_MS }
+        : {}),
     queryFn: ({ signal }) =>
       apiCall('get', '/runs/{id}/logs', {
         path: { id: runId ?? '' },
         query: {
+          mode: filters.mode,
           partition_id: filters.partition_id || undefined,
           attempt: filters.attempt,
           level: filters.level,
@@ -2305,10 +2319,18 @@ export function useRunLogs(
 
 export function useDownloadRunLogs() {
   return useMutation({
-    mutationFn: ({ runId, format = 'text' }: { runId: string; format?: 'text' | 'jsonl' }) =>
+    mutationFn: ({
+      runId,
+      format = 'text',
+      mode,
+    }: {
+      runId: string;
+      format?: 'text' | 'jsonl';
+      mode?: RunLogMode;
+    }) =>
       apiDownload('get', '/runs/{id}/logs/download', {
         path: { id: runId },
-        query: { format },
+        query: { format, ...(mode ? { mode } : {}) },
         accept: format === 'jsonl' ? 'application/x-ndjson' : 'text/plain',
       }),
   });

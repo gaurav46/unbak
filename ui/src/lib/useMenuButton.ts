@@ -1,5 +1,6 @@
 import {
   useCallback,
+  useEffect,
   useRef,
   useState,
   type Dispatch,
@@ -9,7 +10,7 @@ import {
 } from 'react';
 import { useDismissiblePopover } from './useDismissiblePopover';
 
-const ENABLED_MENU_ITEM_SELECTOR = '[role="menuitem"]:not([disabled]):not([aria-disabled="true"])';
+const FOCUSABLE_MENU_ITEM_SELECTOR = '[role="menuitem"]:not([disabled])';
 
 export interface UseMenuButtonOptions {
   /** Optional external ref callback forwarded whenever the trigger element mounts or unmounts. */
@@ -55,11 +56,32 @@ export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButton
     [onTriggerRef],
   );
 
-  const getEnabledItems = useCallback((): HTMLElement[] => {
+  const getFocusableItems = useCallback((): HTMLElement[] => {
     const menu = menuRef.current;
     if (!menu) return [];
-    return Array.from(menu.querySelectorAll<HTMLElement>(ENABLED_MENU_ITEM_SELECTOR));
+    return Array.from(menu.querySelectorAll<HTMLElement>(FOCUSABLE_MENU_ITEM_SELECTOR));
   }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const menu = menuRef.current;
+    if (!menu) return;
+
+    const handleClickCapture = (event: MouseEvent) => {
+      const target = event.target;
+      if (!(target instanceof Element)) return;
+      const disabledItem = target.closest('[role="menuitem"][aria-disabled="true"]');
+      if (disabledItem && menu.contains(disabledItem)) {
+        event.preventDefault();
+        event.stopPropagation();
+      }
+    };
+
+    menu.addEventListener('click', handleClickCapture, true);
+    return () => {
+      menu.removeEventListener('click', handleClickCapture, true);
+    };
+  }, [open]);
 
   useDismissiblePopover({
     open,
@@ -67,7 +89,7 @@ export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButton
     containerRef,
     triggerRef,
     onOpenFocus: () => {
-      const items = getEnabledItems();
+      const items = getFocusableItems();
       if (items.length > 0) {
         const target = focusTargetOnOpenRef.current === 'last' ? items.at(-1) : items[0];
         target?.focus();
@@ -88,7 +110,7 @@ export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButton
         event.preventDefault();
         focusTargetOnOpenRef.current = 'first';
         if (open) {
-          const items = getEnabledItems();
+          const items = getFocusableItems();
           if (items.length > 0) {
             items[0]?.focus();
           } else {
@@ -101,7 +123,7 @@ export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButton
         event.preventDefault();
         focusTargetOnOpenRef.current = 'last';
         if (open) {
-          const items = getEnabledItems();
+          const items = getFocusableItems();
           if (items.length > 0) {
             items.at(-1)?.focus();
           } else {
@@ -115,7 +137,7 @@ export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButton
         setOpen(false);
       }
     },
-    [open, getEnabledItems],
+    [open, getFocusableItems],
   );
 
   const handleMenuKeyDown = useCallback(
@@ -132,7 +154,7 @@ export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButton
         return;
       }
 
-      const items = getEnabledItems();
+      const items = getFocusableItems();
       if (items.length === 0) return;
       const currentIndex = items.findIndex((item) => item === document.activeElement);
 
@@ -150,7 +172,7 @@ export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButton
       } else if (event.key === 'End') {
         event.preventDefault();
         items.at(-1)?.focus();
-      } else if (event.key === ' ') {
+      } else if (event.key === 'Enter' || event.key === ' ') {
         if (
           event.defaultPrevented ||
           event.repeat ||
@@ -161,13 +183,18 @@ export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButton
           return;
         }
         const currentItem = currentIndex >= 0 ? items[currentIndex] : undefined;
-        if (currentItem && currentItem.tagName !== 'BUTTON') {
+        if (currentItem?.getAttribute('aria-disabled') === 'true') {
+          event.preventDefault();
+          event.stopPropagation();
+          return;
+        }
+        if (event.key === ' ' && currentItem && currentItem.tagName !== 'BUTTON') {
           event.preventDefault();
           currentItem.click();
         }
       }
     },
-    [getEnabledItems],
+    [getFocusableItems],
   );
 
   return {

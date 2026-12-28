@@ -31,7 +31,7 @@ use crate::models::{
     SimilarColumnMember, SuggestionStatus, TableMode, TablePrivacySummary, TransformParams,
     TransformPresetRecord,
 };
-use crate::store::is_lower_env_action_forbidden;
+use crate::store::is_lower_env_action_forbidden_with_params;
 
 /// Default minimum pairwise similarity score in `[0.0, 1.0]` required to link two columns from
 /// different tables into a [`SimilarColumnGroup`].
@@ -287,7 +287,11 @@ fn resolve_column_recommendation(
     };
 
     if matches!(environment, PolicyEnvironment::LowerEnv)
-        && crate::store::is_lower_env_action_forbidden(label, preset.action)
+        && crate::store::is_lower_env_action_forbidden_with_params(
+            label,
+            preset.action,
+            preset.transform_params.as_ref(),
+        )
     {
         return ResolvedRecommendation {
             action: fallback_action,
@@ -384,8 +388,15 @@ pub fn compute_policy_privacy_summary(
     input: &PolicyPrivacySummaryInput<'_>,
 ) -> PolicyPrivacySummaryResponse {
     // Index included table rules and execution modes by (schema_name, table_name).
-    type ColumnRuleMap<'a> =
-        BTreeMap<&'a str, (ColumnAction, Option<ClassificationLabel>, Option<String>)>;
+    type ColumnRuleMap<'a> = BTreeMap<
+        &'a str,
+        (
+            ColumnAction,
+            Option<ClassificationLabel>,
+            Option<String>,
+            Option<&'a crate::models::TransformParams>,
+        ),
+    >;
     let mut table_rules: BTreeMap<(&str, &str), (TableMode, ColumnRuleMap<'_>)> = BTreeMap::new();
     for table in &input.definition.tables {
         let mut col_map = BTreeMap::new();
@@ -393,7 +404,12 @@ pub fn compute_policy_privacy_summary(
             let comment = crate::store::normalize_policy_column_comment(col.comment.as_deref());
             col_map.insert(
                 col.column.as_str(),
-                (col.action, col.classification, comment),
+                (
+                    col.action,
+                    col.classification,
+                    comment,
+                    col.transform_params.as_ref(),
+                ),
             );
         }
         table_rules.insert(
@@ -477,8 +493,9 @@ pub fn compute_policy_privacy_summary(
 
             let best_sug = best_suggestion_by_col.get(&col.id).copied();
             let active_rule = active_table.and_then(|(_, cols)| cols.get(col.name.as_str()));
-            let current_action = active_rule.map(|(action, _, _)| *action);
-            let policy_comment = active_rule.and_then(|(_, _, comment)| comment.clone());
+            let current_action = active_rule.map(|(action, _, _, _)| *action);
+            let policy_comment = active_rule.and_then(|(_, _, comment, _)| comment.clone());
+            let active_transform_params = active_rule.and_then(|(_, _, _, params)| *params);
             let fk_inheritance = if fk_inheritance_map.is_empty() {
                 None
             } else {
@@ -508,7 +525,7 @@ pub fn compute_policy_privacy_summary(
                 (Some(lbl), "approved")
             } else if let Some(sug) = best_sug {
                 (Some(sug.suggested_label), "suggested")
-            } else if let Some((_, Some(rule_lbl), _)) = active_rule {
+            } else if let Some((_, Some(rule_lbl), _, _)) = active_rule {
                 (Some(*rule_lbl), "policy")
             } else {
                 (None, "none")
@@ -563,8 +580,13 @@ pub fn compute_policy_privacy_summary(
 
             let is_forbidden_in_lower_env =
                 matches!(input.environment, PolicyEnvironment::LowerEnv)
-                    && effective_action
-                        .is_some_and(|action| is_lower_env_action_forbidden(label, action));
+                    && effective_action.is_some_and(|action| {
+                        is_lower_env_action_forbidden_with_params(
+                            label,
+                            action,
+                            active_transform_params,
+                        )
+                    });
             let is_at_risk = emits_source_rows
                 && (matches!(effective_action, None | Some(ColumnAction::Keep))
                     || is_forbidden_in_lower_env);

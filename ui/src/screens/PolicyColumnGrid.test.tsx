@@ -218,9 +218,16 @@ describe('PolicyColumnGrid column comments and filter', () => {
       />,
     );
 
-    // phi.direct disables keep, generalize, cast, categorical; keeps tokenize & redact enabled.
+    // phi.direct disables keep, generalize, cast, find_and_replace, noise, event_timestamps; keeps tokenize, redact & DP-gated categorical enabled.
     const ssnSelect = screen.getByLabelText<HTMLSelectElement>('Action for dbo.Patients.ssn');
-    for (const action of ['keep', 'generalize', 'cast', 'categorical']) {
+    for (const action of [
+      'keep',
+      'generalize',
+      'cast',
+      'find_and_replace',
+      'noise',
+      'event_timestamps',
+    ]) {
       expect(
         within(ssnSelect).getByRole('option', { name: new RegExp(`^${action}\\b`) }),
       ).toBeDisabled();
@@ -251,13 +258,15 @@ describe('PolicyColumnGrid column comments and filter', () => {
     const summaryRow = summarySelect.closest('[role="row"]') as HTMLElement;
     expect(summaryRow).toHaveAttribute('data-lower-env-forbidden', 'true');
     const summaryAlert = within(summaryRow).getByRole('alert');
-    expect(summaryAlert).toHaveTextContent(/blocked in lower-env: resampling can leak real phi/i);
+    expect(summaryAlert).toHaveTextContent(
+      /blocked in lower-env: categorical on phi requires differential privacy/i,
+    );
     expect(summarySelect).toHaveAttribute('aria-describedby', summaryAlert.id);
 
     // Non-forbidden sensitive column links its action select to the blockedHint via aria-describedby.
     const ssnRow = ssnSelect.closest('[role="row"]') as HTMLElement;
     const ssnHint = within(ssnRow).getByText(
-      /blocked in lower-env: keep, generalize, cast, find_and_replace, noise, categorical/i,
+      /blocked in lower-env: keep, generalize, cast, find_and_replace, noise, event_timestamps/i,
     );
     expect(ssnSelect).toHaveAttribute('aria-describedby', ssnHint.id);
 
@@ -1162,7 +1171,7 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
     const actionSelect = screen.getByLabelText<HTMLSelectElement>(
       'Action for dbo.Orders.customer_id',
     );
-    fireEvent.change(actionSelect, { target: { value: 'categorical' } });
+    fireEvent.change(actionSelect, { target: { value: 'noise' } });
     expect((grid.querySelector('[data-index="0"]') as HTMLElement).style.height).toBe('96px');
 
     // Reverting restores inherited pill with formatted "Tokenize" label and 80px lower-env FK height.
