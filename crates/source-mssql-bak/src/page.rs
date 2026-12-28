@@ -4,6 +4,7 @@
 //! Guide") and clean-room analysis in `docs/formats/mssql-page-record.md`.
 
 use crate::error::{BakError, BakResult};
+use crate::le::{read_i16_le, read_i32_le, read_u16_le, read_u32_le};
 
 /// Fixed size of a SQL Server database page in bytes (8 KiB).
 pub const PAGE_SIZE: usize = 8192;
@@ -176,33 +177,34 @@ pub fn parse_page_header(page: &[u8]) -> BakResult<PageHeader> {
         });
     }
 
-    let hdr = page.get(0..PAGE_HEADER_SIZE).ok_or(BakError::InvalidPage {
+    let hdr_err = || BakError::InvalidPage {
         file_id: 0,
         page_id: 0,
         detail: "missing 96-byte page header",
-    })?;
+    };
+    let hdr = page.get(0..PAGE_HEADER_SIZE).ok_or_else(hdr_err)?;
 
     let header_version = hdr[0];
     let page_type = PageType::from(hdr[1]);
     let type_flag_bits = hdr[2];
     let level = hdr[3];
-    let flag_bits = u16::from_le_bytes([hdr[4], hdr[5]]);
-    let index_id = u16::from_le_bytes([hdr[6], hdr[7]]);
-    let prev_page_id = i32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-    let prev_file_id = i16::from_le_bytes([hdr[12], hdr[13]]);
-    let pminlen = u16::from_le_bytes([hdr[14], hdr[15]]);
-    let next_page_id = i32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
-    let next_file_id = i16::from_le_bytes([hdr[20], hdr[21]]);
-    let slot_count = u16::from_le_bytes([hdr[22], hdr[23]]);
-    let obj_id = i32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
-    let free_cnt = u16::from_le_bytes([hdr[28], hdr[29]]);
-    let free_data = u16::from_le_bytes([hdr[30], hdr[31]]);
-    let page_id = i32::from_le_bytes([hdr[32], hdr[33], hdr[34], hdr[35]]);
-    let file_id = i16::from_le_bytes([hdr[36], hdr[37]]);
+    let flag_bits = read_u16_le(hdr, 4).ok_or_else(hdr_err)?;
+    let index_id = read_u16_le(hdr, 6).ok_or_else(hdr_err)?;
+    let prev_page_id = read_i32_le(hdr, 8).ok_or_else(hdr_err)?;
+    let prev_file_id = read_i16_le(hdr, 12).ok_or_else(hdr_err)?;
+    let pminlen = read_u16_le(hdr, 14).ok_or_else(hdr_err)?;
+    let next_page_id = read_i32_le(hdr, 16).ok_or_else(hdr_err)?;
+    let next_file_id = read_i16_le(hdr, 20).ok_or_else(hdr_err)?;
+    let slot_count = read_u16_le(hdr, 22).ok_or_else(hdr_err)?;
+    let obj_id = read_i32_le(hdr, 24).ok_or_else(hdr_err)?;
+    let free_cnt = read_u16_le(hdr, 28).ok_or_else(hdr_err)?;
+    let free_data = read_u16_le(hdr, 30).ok_or_else(hdr_err)?;
+    let page_id = read_i32_le(hdr, 32).ok_or_else(hdr_err)?;
+    let file_id = read_i16_le(hdr, 36).ok_or_else(hdr_err)?;
     let lsn = PageLsn {
-        vlf_seq: u32::from_le_bytes([hdr[40], hdr[41], hdr[42], hdr[43]]),
-        block_offset: u32::from_le_bytes([hdr[44], hdr[45], hdr[46], hdr[47]]),
-        slot_number: u16::from_le_bytes([hdr[48], hdr[49]]),
+        vlf_seq: read_u32_le(hdr, 40).ok_or_else(hdr_err)?,
+        block_offset: read_u32_le(hdr, 44).ok_or_else(hdr_err)?,
+        slot_number: read_u16_le(hdr, 48).ok_or_else(hdr_err)?,
     };
 
     if usize::from(slot_count) > MAX_SLOTS_PER_PAGE {
@@ -318,15 +320,13 @@ impl<'a> Page<'a> {
                 page_id: self.header.page_id,
                 detail: "slot entry offset underflow",
             })?;
-        let pair = self
-            .bytes
-            .get(entry_pos..entry_pos + 2)
-            .ok_or(BakError::InvalidPage {
+        let offset = usize::from(read_u16_le(self.bytes, entry_pos).ok_or(
+            BakError::InvalidPage {
                 file_id: self.header.file_id,
                 page_id: self.header.page_id,
                 detail: "slot entry out of page bounds",
-            })?;
-        let offset = usize::from(u16::from_le_bytes([pair[0], pair[1]]));
+            },
+        )?);
 
         if offset == 0 {
             return Ok(None);

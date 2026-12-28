@@ -54,11 +54,19 @@ axum.workspace = true
 sink-clickhouse.workspace = true
 source-mssql-bak = { workspace = true, features = ["test-support"] }
 source-postgres = { workspace = true, features = ["test-support"] }
-unbak-deid.workspace = true
+unbak-deid = { workspace = true, features = ["test-support"] }
 unbak-keys = { workspace = true, features = ["test-support"] }
 unbak-server = { workspace = true, features = ["test-support"] }
 unbak-testkit.workspace = true
 unbak-types.workspace = true
+
+[[bench]]
+name = "aggregate_store_spilled_reads"
+harness = false
+
+[[bench]]
+name = "aggregate_transform_hot_path"
+harness = false
 
 [[bench]]
 name = "deid_pipeline_overlap"
