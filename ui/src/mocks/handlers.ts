@@ -7455,6 +7455,83 @@ export const handlers: HttpHandler[] = [
               );
             }
           }
+        } else if (effectiveColRule.action === 'algebraic') {
+          const preserveNulls = effectiveColRule.transform_params?.preserve_nulls === true;
+          if (rawVal === null && preserveNulls) {
+            outputVal = null;
+          } else {
+            const expr = effectiveColRule.transform_params?.expression ?? '';
+            const onNull = effectiveColRule.transform_params?.algebraic_on_null ?? 'propagate_null';
+            let hadNull = false;
+            const substituted = expr.replace(/\b[A-Za-z_][A-Za-z0-9_]*\b/g, (ident) => {
+              const siblingRaw = cells[ident]?.output ?? cells[ident]?.input ?? null;
+              if (siblingRaw === null) {
+                if (onNull === 'zero') return '0';
+                hadNull = true;
+                return 'NaN';
+              }
+              const parsedNum = Number(String(siblingRaw).replace(/,/g, ''));
+              return Number.isFinite(parsedNum) ? String(parsedNum) : '0';
+            });
+            if (hadNull) {
+              outputVal = null;
+            } else {
+              const tokens = substituted.match(/\d+(?:\.\d+)?|[+\-*/()]/g) ?? [];
+              let p = 0;
+              const parseAdd = (): number => {
+                let lhs = parseMul();
+                while (tokens[p] === '+' || tokens[p] === '-') {
+                  const op = tokens[p++];
+                  const rhs = parseMul();
+                  lhs = op === '+' ? lhs + rhs : lhs - rhs;
+                }
+                return lhs;
+              };
+              const parseMul = (): number => {
+                let lhs = parseUnary();
+                while (tokens[p] === '*' || tokens[p] === '/') {
+                  const op = tokens[p++];
+                  const rhs = parseUnary();
+                  lhs = op === '*' ? lhs * rhs : rhs === 0 ? Number.NaN : lhs / rhs;
+                }
+                return lhs;
+              };
+              const parseUnary = (): number => {
+                if (tokens[p] === '-') {
+                  p += 1;
+                  return -parseUnary();
+                }
+                if (tokens[p] === '+') {
+                  p += 1;
+                  return parseUnary();
+                }
+                if (tokens[p] === '(') {
+                  p += 1;
+                  const inner = parseAdd();
+                  if (tokens[p] === ')') p += 1;
+                  return inner;
+                }
+                return Number(tokens[p++] ?? 'NaN');
+              };
+              const val = tokens.length > 0 ? parseAdd() : Number.NaN;
+              outputVal = Number.isFinite(val)
+                ? Number.isInteger(val)
+                  ? String(val)
+                  : val.toFixed(2)
+                : null;
+            }
+          }
+        } else if (effectiveColRule.action === 'cross_table_sum') {
+          const onEmpty = effectiveColRule.transform_params?.on_empty_group ?? 'zero';
+          const preserveNulls = effectiveColRule.transform_params?.preserve_nulls === true;
+          if (rawVal === null && preserveNulls) {
+            outputVal = null;
+          } else if (rowIndex === 2) {
+            outputVal = onEmpty === 'null' ? null : '0.00';
+          } else {
+            const base = rowIndex === 0 ? 1284.5 : 640.0 + rowIndex * 185.25;
+            outputVal = base.toFixed(2);
+          }
         } else if (
           rawVal !== null &&
           effectiveColRule.action !== 'drop' &&
@@ -7493,9 +7570,13 @@ export const handlers: HttpHandler[] = [
       };
     });
 
-    // Synchronize template column sample pairs with row-aligned DAG outputs.
+    // Synchronize template, algebraic, and cross_table_sum sample pairs with row-aligned DAG outputs.
     for (const colResult of results) {
-      if (colResult.action === 'template') {
+      if (
+        colResult.action === 'template' ||
+        colResult.action === 'algebraic' ||
+        colResult.action === 'cross_table_sum'
+      ) {
         colResult.samples = previewRows.map((row) => ({
           input: row.cells[colResult.column]?.input ?? 'NULL',
           output: row.cells[colResult.column]?.output ?? null,
@@ -14094,7 +14175,9 @@ function mockTransformSamples(
       case 'constant': {
         return { input, output: params?.value ?? '' };
       }
-      case 'template': {
+      case 'template':
+      case 'algebraic':
+      case 'cross_table_sum': {
         return { input, output: null };
       }
       case 'categorical': {

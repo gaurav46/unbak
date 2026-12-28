@@ -380,6 +380,20 @@ pub const fn validate_regex_group_leaf_action(
                 nested_action: "template",
             })
         }
+        SemiStructuredLeafAction::Algebraic => {
+            Err(RegexMaskValidationError::NestedCompositeForbidden {
+                rule_index,
+                group_index,
+                nested_action: "algebraic",
+            })
+        }
+        SemiStructuredLeafAction::CrossTableSum => {
+            Err(RegexMaskValidationError::NestedCompositeForbidden {
+                rule_index,
+                group_index,
+                nested_action: "cross_table_sum",
+            })
+        }
         _ => Ok(()),
     }
 }

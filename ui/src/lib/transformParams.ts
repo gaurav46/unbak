@@ -104,6 +104,10 @@ export function formatColumnActionLabel(action: ColumnAction): string {
       return 'Random number';
     case 'template':
       return 'Template';
+    case 'algebraic':
+      return 'Algebraic';
+    case 'cross_table_sum':
+      return 'Cross-Table Sum';
     default: {
       const _exhaustive: never = action;
       return _exhaustive;
@@ -1017,6 +1021,44 @@ export function sanitizeTransformParamsForAction(
         clean.on_null_reference = params.on_null_reference;
       }
       break;
+    case 'algebraic':
+      if (params.expression !== undefined && params.expression !== null) {
+        clean.expression = params.expression;
+      }
+      if (params.algebraic_on_null !== undefined && params.algebraic_on_null !== null) {
+        clean.algebraic_on_null = params.algebraic_on_null;
+      }
+      if (params.on_divide_by_zero !== undefined && params.on_divide_by_zero !== null) {
+        clean.on_divide_by_zero = params.on_divide_by_zero;
+      }
+      if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+        clean.preserve_nulls = params.preserve_nulls;
+      }
+      break;
+    case 'cross_table_sum':
+      if (params.child_table !== undefined && params.child_table !== null) {
+        clean.child_table = params.child_table.trim();
+      }
+      if (params.child_column !== undefined && params.child_column !== null) {
+        clean.child_column = params.child_column.trim();
+      }
+      if (Array.isArray(params.child_key_columns) && params.child_key_columns.length > 0) {
+        clean.child_key_columns = params.child_key_columns.map((c) => c.trim()).filter(Boolean);
+      }
+      if (Array.isArray(params.parent_key_columns) && params.parent_key_columns.length > 0) {
+        clean.parent_key_columns = params.parent_key_columns.map((c) => c.trim()).filter(Boolean);
+      }
+      if (params.foreign_key_name !== undefined && params.foreign_key_name !== null) {
+        const fk = params.foreign_key_name.trim();
+        if (fk) clean.foreign_key_name = fk;
+      }
+      if (params.on_empty_group !== undefined && params.on_empty_group !== null) {
+        clean.on_empty_group = params.on_empty_group;
+      }
+      if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+        clean.preserve_nulls = params.preserve_nulls;
+      }
+      break;
     case 'sequential_integer':
       if (params.start !== undefined && params.start !== null) {
         clean.start = params.start;
@@ -1292,6 +1334,30 @@ export function seedTransformParamsForAction(
       on_null_reference: sanitized?.on_null_reference ?? 'empty',
     };
   }
+  if (
+    action === 'algebraic' &&
+    (!sanitized?.expression || sanitized.expression.trim().length === 0)
+  ) {
+    return {
+      expression: '0',
+      algebraic_on_null: sanitized?.algebraic_on_null ?? 'propagate_null',
+      on_divide_by_zero: sanitized?.on_divide_by_zero ?? 'null',
+      preserve_nulls: sanitized?.preserve_nulls ?? false,
+    };
+  }
+  if (action === 'cross_table_sum') {
+    return {
+      ...(sanitized?.child_table ? { child_table: sanitized.child_table } : {}),
+      ...(sanitized?.child_column ? { child_column: sanitized.child_column } : {}),
+      ...(sanitized?.child_key_columns ? { child_key_columns: sanitized.child_key_columns } : {}),
+      ...(sanitized?.parent_key_columns
+        ? { parent_key_columns: sanitized.parent_key_columns }
+        : {}),
+      ...(sanitized?.foreign_key_name ? { foreign_key_name: sanitized.foreign_key_name } : {}),
+      on_empty_group: sanitized?.on_empty_group ?? 'zero',
+      preserve_nulls: sanitized?.preserve_nulls ?? false,
+    };
+  }
   return sanitized;
 }
 
@@ -1523,6 +1589,31 @@ export function summarizeColumnParams(
       }
       return parts.join(' · ');
     }
+    case 'algebraic': {
+      const expr = params?.expression?.trim() ?? '';
+      const snippet = expr.length > 36 ? `${expr.slice(0, 35)}…` : expr || 'Formula';
+      const parts: string[] = [snippet];
+      if (params?.algebraic_on_null === 'zero') {
+        parts.push('null -> 0');
+      }
+      if (params?.on_divide_by_zero === 'error') {
+        parts.push('div0 -> error');
+      }
+      return parts.join(' · ');
+    }
+    case 'cross_table_sum': {
+      const child =
+        params?.child_table && params?.child_column
+          ? `Σ ${params.child_table}.${params.child_column}`
+          : 'Configure rollup';
+      const parts: string[] = [child];
+      if (params?.on_empty_group === 'null') {
+        parts.push('empty -> NULL');
+      } else {
+        parts.push('empty -> 0');
+      }
+      return parts.join(' · ');
+    }
     case 'keep':
     case 'drop':
     case 'null':
@@ -1668,6 +1759,33 @@ export function formatTransformParamsForDiff(params: TransformParams | null | un
   }
   if (params.on_null_reference !== undefined && params.on_null_reference !== null) {
     parts.push(`on_null_reference=${params.on_null_reference}`);
+  }
+  if (params.expression !== undefined && params.expression !== null) {
+    parts.push(`expression=${JSON.stringify(params.expression)}`);
+  }
+  if (params.algebraic_on_null !== undefined && params.algebraic_on_null !== null) {
+    parts.push(`algebraic_on_null=${params.algebraic_on_null}`);
+  }
+  if (params.on_divide_by_zero !== undefined && params.on_divide_by_zero !== null) {
+    parts.push(`on_divide_by_zero=${params.on_divide_by_zero}`);
+  }
+  if (params.child_table !== undefined && params.child_table !== null) {
+    parts.push(`child_table=${params.child_table}`);
+  }
+  if (params.child_column !== undefined && params.child_column !== null) {
+    parts.push(`child_column=${params.child_column}`);
+  }
+  if (params.child_key_columns && params.child_key_columns.length > 0) {
+    parts.push(`child_key_columns=[${params.child_key_columns.join(', ')}]`);
+  }
+  if (params.parent_key_columns && params.parent_key_columns.length > 0) {
+    parts.push(`parent_key_columns=[${params.parent_key_columns.join(', ')}]`);
+  }
+  if (params.foreign_key_name !== undefined && params.foreign_key_name !== null) {
+    parts.push(`foreign_key_name=${params.foreign_key_name}`);
+  }
+  if (params.on_empty_group !== undefined && params.on_empty_group !== null) {
+    parts.push(`on_empty_group=${params.on_empty_group}`);
   }
   return parts;
 }

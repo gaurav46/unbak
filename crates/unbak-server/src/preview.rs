@@ -414,6 +414,8 @@ pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
                 | ColumnAction::XmlMask
                 | ColumnAction::RegexMask
                 | ColumnAction::Template
+                | ColumnAction::Algebraic
+                | ColumnAction::CrossTableSum
         ) {
             crate::store::validate_transform_params(
                 col.action,
@@ -482,6 +484,7 @@ pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
                     | ColumnAction::XmlMask
                     | ColumnAction::RegexMask
                     | ColumnAction::Template
+                    | ColumnAction::Algebraic
             ) {
                 crate::store::validate_transform_params(
                     override_spec.action(),
@@ -594,6 +597,17 @@ pub(crate) fn collect_preview_accessed_columns(
                 columns.insert(dep.to_owned());
             }
         }
+        if col.action == ColumnAction::Algebraic
+            && let Some(raw_expr) = col
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.expression.as_deref())
+            && let Ok(compiled) = unbak_policy::CompiledAlgebraicExpr::parse(raw_expr)
+        {
+            for dep in compiled.referenced_columns_ordered() {
+                columns.insert(dep.clone());
+            }
+        }
     }
 
     for rr in &req.table_rule.rows {
@@ -625,6 +639,16 @@ pub(crate) fn collect_preview_accessed_columns(
             {
                 for dep in compiled.referenced_columns() {
                     columns.insert(dep.to_owned());
+                }
+            }
+            if override_spec.action() == ColumnAction::Algebraic
+                && let Some(raw_expr) = override_spec
+                    .transform_params()
+                    .and_then(|p| p.expression.as_deref())
+                && let Ok(compiled) = unbak_policy::CompiledAlgebraicExpr::parse(raw_expr)
+            {
+                for dep in compiled.referenced_columns_ordered() {
+                    columns.insert(dep.clone());
                 }
             }
         }
@@ -670,11 +694,14 @@ pub fn execute_policy_preview(
             .is_some_and(|cols| cols.iter().any(|name| !name.trim().is_empty()))
     });
     let has_template_target = target_columns.iter().any(|c| {
-        c.action == ColumnAction::Template
+        matches!(c.action, ColumnAction::Template | ColumnAction::Algebraic)
             || table_rule.rows.iter().any(|rr| {
-                rr.column_overrides
-                    .get(&c.column)
-                    .is_some_and(|ov| ov.action() == ColumnAction::Template)
+                rr.column_overrides.get(&c.column).is_some_and(|ov| {
+                    matches!(
+                        ov.action(),
+                        ColumnAction::Template | ColumnAction::Algebraic
+                    )
+                })
             })
     });
 
@@ -984,6 +1011,31 @@ fn execute_row_aligned_preview(
             None
         };
 
+        let base_compiled_algebraic = if let ColumnRule::Algebraic {
+            ref expression,
+            preserve_nulls,
+            on_null_reference,
+            on_divide_by_zero,
+        } = resolved.rule
+        {
+            match unbak_policy::CompiledAlgebraicExpr::parse(expression) {
+                Ok(compiled) => Some((
+                    compiled,
+                    preserve_nulls,
+                    on_null_reference,
+                    on_divide_by_zero,
+                )),
+                Err(err) => {
+                    resolved
+                        .warnings
+                        .push(format!("invalid algebraic expression: {err}"));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
         for r in 0..matched_rows {
             if let Some(ov) = per_row_overrides[r].get(&col_rule.column) {
                 cell_overridden[r] = true;
@@ -1018,6 +1070,40 @@ fn execute_row_aligned_preview(
                             },
                         )
                         .map_err(|err| ServerError::Validation(err.to_string()))?;
+                    }
+                    continue;
+                }
+                if ov.action() == ColumnAction::Algebraic {
+                    let ov_params = ov.transform_params();
+                    let raw_expr = ov_params
+                        .and_then(|p| p.expression.as_deref())
+                        .unwrap_or_default();
+                    let preserve_nulls = ov_params.and_then(|p| p.preserve_nulls).unwrap_or(true);
+                    let on_null_ref = ov_params
+                        .and_then(|p| p.algebraic_on_null)
+                        .unwrap_or_default();
+                    let on_div_zero = ov_params
+                        .and_then(|p| p.on_divide_by_zero)
+                        .unwrap_or_default();
+                    if raw_opt_inputs[r].is_none() && preserve_nulls {
+                        cell_outputs[r] = None;
+                    } else if let Ok(compiled) =
+                        unbak_policy::CompiledAlgebraicExpr::parse(raw_expr)
+                    {
+                        cell_outputs[r] = evaluate_algebraic_preview_row(
+                            &col_rule.column,
+                            r,
+                            &compiled,
+                            &resolved.logical_type,
+                            on_null_ref,
+                            on_div_zero,
+                            |dep| {
+                                evaluated_outputs
+                                    .get(dep)
+                                    .and_then(|vals| vals.get(r))
+                                    .and_then(Option::as_deref)
+                            },
+                        )?;
                     }
                     continue;
                 }
@@ -1075,6 +1161,29 @@ fn execute_row_aligned_preview(
                             },
                         )
                         .map_err(|err| ServerError::Validation(err.to_string()))?;
+                    }
+                }
+            } else if resolved.action == ColumnAction::Algebraic {
+                if let Some((ref compiled, preserve_nulls, on_null_ref, on_div_zero)) =
+                    base_compiled_algebraic
+                {
+                    if raw_opt_inputs[r].is_none() && preserve_nulls {
+                        cell_outputs[r] = None;
+                    } else {
+                        cell_outputs[r] = evaluate_algebraic_preview_row(
+                            &col_rule.column,
+                            r,
+                            compiled,
+                            &resolved.logical_type,
+                            on_null_ref,
+                            on_div_zero,
+                            |dep| {
+                                evaluated_outputs
+                                    .get(dep)
+                                    .and_then(|vals| vals.get(r))
+                                    .and_then(Option::as_deref)
+                            },
+                        )?;
                     }
                 }
             } else if let Some(ref val) = raw_opt_inputs[r] {
@@ -1348,15 +1457,40 @@ fn resolve_preview_eval_order<'a>(
                 }
             }
         }
+        if col.action == ColumnAction::Algebraic
+            && let Some(raw_expr) = col
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.expression.as_deref())
+            && let Ok(compiled) = unbak_policy::CompiledAlgebraicExpr::parse(raw_expr)
+        {
+            for dep in compiled.referenced_columns_ordered() {
+                if let Some(&(_, dep_col)) = by_name.get(dep.as_str()) {
+                    deps.insert(dep_col.column.as_str());
+                }
+            }
+        }
         for rr in &table_rule.rows {
-            if let Some(ov) = rr.column_overrides.get(&col.column)
-                && ov.action() == ColumnAction::Template
-                && let Some(raw_tpl) = ov.transform_params().and_then(|p| p.template.as_deref())
-                && let Ok(compiled) = unbak_policy::template::CompiledTemplate::parse(raw_tpl)
-            {
-                for dep in compiled.referenced_columns() {
-                    if let Some(&(_, dep_col)) = by_name.get(dep.as_str()) {
-                        deps.insert(dep_col.column.as_str());
+            if let Some(ov) = rr.column_overrides.get(&col.column) {
+                if ov.action() == ColumnAction::Template
+                    && let Some(raw_tpl) = ov.transform_params().and_then(|p| p.template.as_deref())
+                    && let Ok(compiled) = unbak_policy::template::CompiledTemplate::parse(raw_tpl)
+                {
+                    for dep in compiled.referenced_columns() {
+                        if let Some(&(_, dep_col)) = by_name.get(dep.as_str()) {
+                            deps.insert(dep_col.column.as_str());
+                        }
+                    }
+                }
+                if ov.action() == ColumnAction::Algebraic
+                    && let Some(raw_expr) =
+                        ov.transform_params().and_then(|p| p.expression.as_deref())
+                    && let Ok(compiled) = unbak_policy::CompiledAlgebraicExpr::parse(raw_expr)
+                {
+                    for dep in compiled.referenced_columns_ordered() {
+                        if let Some(&(_, dep_col)) = by_name.get(dep.as_str()) {
+                            deps.insert(dep_col.column.as_str());
+                        }
                     }
                 }
             }
@@ -2280,6 +2414,40 @@ fn to_policy_scalar_rule(
             preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
             on_null_reference: params.and_then(|p| p.on_null_reference).unwrap_or_default(),
         },
+        ColumnAction::Algebraic => ColumnRule::Algebraic {
+            expression: params
+                .and_then(|p| p.expression.clone())
+                .unwrap_or_default(),
+            preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
+            on_null_reference: params.and_then(|p| p.algebraic_on_null).unwrap_or_default(),
+            on_divide_by_zero: params.and_then(|p| p.on_divide_by_zero).unwrap_or_default(),
+        },
+        ColumnAction::CrossTableSum => {
+            let raw_child = params
+                .and_then(|p| p.child_table.as_deref())
+                .unwrap_or_default()
+                .trim();
+            let child_table = if let Some((s, t)) = raw_child.split_once('.') {
+                unbak_core::TableId::new(s.trim(), t.trim())
+            } else {
+                unbak_core::TableId::new("dbo", raw_child)
+            };
+            ColumnRule::CrossTableSum {
+                child_table,
+                child_column: params
+                    .and_then(|p| p.child_column.clone())
+                    .unwrap_or_default(),
+                child_key_columns: params
+                    .and_then(|p| p.child_key_columns.clone())
+                    .unwrap_or_default(),
+                parent_key_columns: params
+                    .and_then(|p| p.parent_key_columns.clone())
+                    .unwrap_or_default(),
+                foreign_key_name: params.and_then(|p| p.foreign_key_name.clone()),
+                on_empty_group: params.and_then(|p| p.on_empty_group).unwrap_or_default(),
+                preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
+            }
+        }
         ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::RegexMask => {
             ColumnRule::Null
         }
@@ -3247,7 +3415,160 @@ fn apply_preview_transform_with_entity_keys(
                 })
                 .collect())
         }
+        ColumnRule::Algebraic { .. } => {
+            warnings.push("algebraic preview requires row-aligned table evaluation".to_owned());
+            Ok(inputs
+                .iter()
+                .map(|input| PreviewSamplePair {
+                    input: input.clone(),
+                    output: None,
+                })
+                .collect())
+        }
+        ColumnRule::CrossTableSum { .. } => {
+            warnings.push(
+                "cross_table_sum aggregates child table rows at pipeline execution time; showing sample value"
+                    .to_owned(),
+            );
+            Ok(inputs
+                .iter()
+                .map(|input| PreviewSamplePair {
+                    input: input.clone(),
+                    output: Some(input.clone()),
+                })
+                .collect())
+        }
     }
+}
+
+fn evaluate_algebraic_preview_row<'a, F>(
+    column: &str,
+    row_index: usize,
+    compiled: &unbak_policy::CompiledAlgebraicExpr,
+    logical_type: &LogicalType,
+    on_null: unbak_policy::AlgebraicNullPolicy,
+    on_divide_by_zero: unbak_policy::DivisionByZeroBehavior,
+    get_sibling: F,
+) -> Result<Option<String>>
+where
+    F: Fn(&str) -> Option<&'a str>,
+{
+    fn eval_node<'a, F>(
+        expr: &unbak_policy::AlgebraicExpr,
+        column: &str,
+        row_index: usize,
+        on_null: unbak_policy::AlgebraicNullPolicy,
+        on_divide_by_zero: unbak_policy::DivisionByZeroBehavior,
+        get_sibling: &F,
+    ) -> Result<Option<f64>>
+    where
+        F: Fn(&str) -> Option<&'a str>,
+    {
+        match expr {
+            unbak_policy::AlgebraicExpr::Literal(lit) => Ok(Some(lit.to_f64())),
+            unbak_policy::AlgebraicExpr::Column(name) => match get_sibling(name) {
+                Some(raw) => {
+                    let parsed = raw.trim().parse::<f64>().map_err(|_| {
+                        ServerError::Validation(format!(
+                            "algebraic preview on `{column}` row {row_index}: non-numeric sibling `{name}`"
+                        ))
+                    })?;
+                    Ok(Some(parsed))
+                }
+                None => match on_null {
+                    unbak_policy::AlgebraicNullPolicy::PropagateNull => Ok(None),
+                    unbak_policy::AlgebraicNullPolicy::Zero => Ok(Some(0.0)),
+                },
+            },
+            unbak_policy::AlgebraicExpr::UnaryNeg(inner) => Ok(eval_node(
+                inner,
+                column,
+                row_index,
+                on_null,
+                on_divide_by_zero,
+                get_sibling,
+            )?
+            .map(|v| -v)),
+            unbak_policy::AlgebraicExpr::Binary { op, left, right } => {
+                let Some(lhs) = eval_node(
+                    left,
+                    column,
+                    row_index,
+                    on_null,
+                    on_divide_by_zero,
+                    get_sibling,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let Some(rhs) = eval_node(
+                    right,
+                    column,
+                    row_index,
+                    on_null,
+                    on_divide_by_zero,
+                    get_sibling,
+                )?
+                else {
+                    return Ok(None);
+                };
+                let val = match op {
+                    unbak_policy::AlgebraicOp::Add => lhs + rhs,
+                    unbak_policy::AlgebraicOp::Sub => lhs - rhs,
+                    unbak_policy::AlgebraicOp::Mul => lhs * rhs,
+                    unbak_policy::AlgebraicOp::Div => {
+                        if rhs == 0.0 {
+                            return match on_divide_by_zero {
+                                unbak_policy::DivisionByZeroBehavior::Null => Ok(None),
+                                unbak_policy::DivisionByZeroBehavior::Error => {
+                                    Err(ServerError::Validation(format!(
+                                        "division by zero during `algebraic` on column `{column}` at row {row_index}"
+                                    )))
+                                }
+                            };
+                        }
+                        lhs / rhs
+                    }
+                };
+                if !val.is_finite() {
+                    return Err(ServerError::Validation(format!(
+                        "numeric overflow during `algebraic` on column `{column}` at row {row_index}"
+                    )));
+                }
+                Ok(Some(val))
+            }
+        }
+    }
+
+    let Some(val) = eval_node(
+        compiled.expr(),
+        column,
+        row_index,
+        on_null,
+        on_divide_by_zero,
+        &get_sibling,
+    )?
+    else {
+        return Ok(None);
+    };
+
+    let formatted = match logical_type {
+        LogicalType::Int8
+        | LogicalType::Int16
+        | LogicalType::Int32
+        | LogicalType::Int64
+        | LogicalType::UInt8 => {
+            #[expect(clippy::cast_possible_truncation)]
+            let rounded = val.round() as i64;
+            rounded.to_string()
+        }
+        LogicalType::Decimal { scale, .. } if *scale >= 0 => {
+            let prec = usize::try_from(*scale).unwrap_or(2);
+            format!("{val:.prec$}")
+        }
+        _ => format!("{val}"),
+    };
+    Ok(Some(formatted))
 }
 
 fn format_decimal128(unscaled: i128, scale: i8) -> String {

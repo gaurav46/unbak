@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 #![warn(clippy::pedantic)]
 
+pub mod algebraic;
 pub mod compiler;
 pub mod constant_literal;
 pub mod error;
@@ -16,6 +17,10 @@ pub mod semi_structured;
 pub mod subset;
 pub mod template;
 
+pub use algebraic::{
+    AlgebraicExpr, AlgebraicLiteral, AlgebraicOp, AlgebraicParseError, CompiledAlgebraicExpr,
+    MAX_ALGEBRAIC_BYTES, MAX_ALGEBRAIC_DEPTH, MAX_ALGEBRAIC_TOKENS,
+};
 pub use compiler::{
     CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan,
     MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST, MAX_REDACT_KEEP_LAST, PolicyCompiler,
@@ -30,15 +35,16 @@ pub use fk_propagation::{
     propagate_fk_diagnostics,
 };
 pub use model::{
-    ClassificationLabel, ColumnPolicy, ColumnRule, CustomCategoryValue, CycleBreakEdge,
-    DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityBinding,
-    EntityType, EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode, IncrementalTableConfig,
-    IncrementalWriteStrategy, LookupTableMode, MAX_CATEGORICAL_DISTINCT_LIMIT,
-    MAX_CATEGORICAL_PARTITIONS_LIMIT, MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN, NoMatchFallback,
-    NoiseMode, NullReferenceBehavior, OutOfSubsetTableMode, ParseErrorFallback, PathMaskRule,
-    PolicySpec, PolicyState, RegexMaskRule, RowRule, SubsetTarget, SubsettingConfig, TableMode,
-    TablePolicy, VirtualForeignKey, validate_custom_categories, validate_link_group,
-    validate_max_categories, validate_max_partitions,
+    AlgebraicNullPolicy, ClassificationLabel, ColumnPolicy, ColumnRule, CustomCategoryValue,
+    CycleBreakEdge, DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS,
+    DivisionByZeroBehavior, EmptyGroupFallback, EntityBinding, EntityType, EnvironmentTag,
+    FakeKind, FiniteF64, GeneralizeMode, IncrementalTableConfig, IncrementalWriteStrategy,
+    LookupTableMode, MAX_CATEGORICAL_DISTINCT_LIMIT, MAX_CATEGORICAL_PARTITIONS_LIMIT,
+    MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN, NoMatchFallback, NoiseMode, NullReferenceBehavior,
+    OutOfSubsetTableMode, ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RegexMaskRule,
+    RowRule, SubsetTarget, SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey,
+    validate_custom_categories, validate_link_group, validate_max_categories,
+    validate_max_partitions,
 };
 pub use path::{
     JsonPath, JsonPathSegment, MAX_PATH_EXPRESSION_BYTES, MAX_PATH_RULES, MAX_PATH_SEGMENTS,
@@ -62,8 +68,8 @@ pub use semi_structured::{
     validate_semi_structured_path_rules, validate_semi_structured_path_rules_bounds,
 };
 pub use subset::{
-    CompiledPolicyPlan, ExecutionWave, ForeignKeyFilter, KeySetExport, KeySetId, SubsetTableRole,
-    TableExecutionStep,
+    AggregateExport, AggregateId, AggregateImport, CompiledPolicyPlan, ExecutionWave,
+    ForeignKeyFilter, KeySetExport, KeySetId, SubsetTableRole, TableExecutionStep,
 };
 pub use template::{
     CompiledTemplate, MAX_FILTER_ARG_BYTES, MAX_FILTER_CHAIN_DEPTH, MAX_TEMPLATE_BYTES,

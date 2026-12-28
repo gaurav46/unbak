@@ -2666,11 +2666,15 @@ pub enum ColumnAction {
     RandomNumber,
     /// DAG-ordered Liquid-subset text template generator referencing already-transformed sibling columns.
     Template,
+    /// Checked Arrow-native arithmetic formula referencing already-transformed numeric sibling columns.
+    Algebraic,
+    /// Multi-wave cross-table sum aggregating a masked numeric child column into a parent column.
+    CrossTableSum,
 }
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 22] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -2691,6 +2695,8 @@ impl ColumnAction {
         Self::SequentialInteger,
         Self::RandomNumber,
         Self::Template,
+        Self::Algebraic,
+        Self::CrossTableSum,
     ];
 
     /// Canonical snake_case wire representation.
@@ -2716,6 +2722,8 @@ impl ColumnAction {
             Self::SequentialInteger => "sequential_integer",
             Self::RandomNumber => "random_number",
             Self::Template => "template",
+            Self::Algebraic => "algebraic",
+            Self::CrossTableSum => "cross_table_sum",
         }
     }
 }
@@ -2964,6 +2972,33 @@ pub struct TransformParams {
     /// Behavior when a referenced sibling column value is `NULL` for `template` (`empty` or `propagate_null`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_null_reference: Option<NullReferenceBehavior>,
+    /// Arithmetic expression for `algebraic` (e.g. `"subtotal + tax - discount"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+    /// Behavior when a referenced sibling numeric column is `NULL` for `algebraic` (`propagate_null` or `zero`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algebraic_on_null: Option<unbak_policy::AlgebraicNullPolicy>,
+    /// Behavior when dividing by zero in `algebraic` (`null` or `error`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_divide_by_zero: Option<unbak_policy::DivisionByZeroBehavior>,
+    /// Child table (`schema.table` or `table`) aggregated by `cross_table_sum`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_table: Option<String>,
+    /// Numeric child column summed by `cross_table_sum`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_column: Option<String>,
+    /// Optional explicit child foreign-key columns for `cross_table_sum`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_key_columns: Option<Vec<String>>,
+    /// Optional explicit parent key columns for `cross_table_sum`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_key_columns: Option<Vec<String>>,
+    /// Optional explicit foreign-key constraint or virtual FK name for `cross_table_sum`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign_key_name: Option<String>,
+    /// Fallback value when a parent row has zero matching child rows in `cross_table_sum` (`zero` or `null`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_empty_group: Option<unbak_policy::EmptyGroupFallback>,
 }
 
 impl TransformParams {
@@ -3001,6 +3036,15 @@ impl TransformParams {
             && self.max_partitions.is_none()
             && self.template.is_none()
             && self.on_null_reference.is_none()
+            && self.expression.is_none()
+            && self.algebraic_on_null.is_none()
+            && self.on_divide_by_zero.is_none()
+            && self.child_table.is_none()
+            && self.child_column.is_none()
+            && self.child_key_columns.is_none()
+            && self.parent_key_columns.is_none()
+            && self.foreign_key_name.is_none()
+            && self.on_empty_group.is_none()
     }
 }
 
@@ -8307,6 +8351,8 @@ mod tests {
                 ColumnAction::SequentialInteger => 17,
                 ColumnAction::RandomNumber => 18,
                 ColumnAction::Template => 19,
+                ColumnAction::Algebraic => 20,
+                ColumnAction::CrossTableSum => 21,
             }
         }
 

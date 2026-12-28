@@ -53,10 +53,12 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'sequential_integer',
   'random_number',
   'template',
+  'algebraic',
+  'cross_table_sum',
 ];
 
 export const POLICY_ROW_OVERRIDE_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
-  (action) => action !== 'drop',
+  (action) => action !== 'drop' && action !== 'cross_table_sum',
 );
 
 export const POLICY_CLASSIFICATION_LABELS: readonly ClassificationLabel[] = [
@@ -118,6 +120,15 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'max_partitions',
   'template',
   'on_null_reference',
+  'expression',
+  'algebraic_on_null',
+  'on_divide_by_zero',
+  'child_table',
+  'child_column',
+  'child_key_columns',
+  'parent_key_columns',
+  'foreign_key_name',
+  'on_empty_group',
 ]);
 const ALLOWED_ROW_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
   'action',
@@ -714,6 +725,95 @@ function validateTransformParams(
       };
     }
     params.on_null_reference = raw.on_null_reference;
+  }
+  if (raw.expression !== undefined && raw.expression !== null) {
+    if (typeof raw.expression !== 'string' || raw.expression.trim().length === 0) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.expression for ${context}: expected a non-empty string.`,
+      };
+    }
+    params.expression = raw.expression;
+  }
+  if (raw.algebraic_on_null !== undefined && raw.algebraic_on_null !== null) {
+    if (raw.algebraic_on_null !== 'propagate_null' && raw.algebraic_on_null !== 'zero') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.algebraic_on_null "${describeValue(raw.algebraic_on_null)}" for ${context}: expected "propagate_null" or "zero".`,
+      };
+    }
+    params.algebraic_on_null = raw.algebraic_on_null;
+  }
+  if (raw.on_divide_by_zero !== undefined && raw.on_divide_by_zero !== null) {
+    if (raw.on_divide_by_zero !== 'null' && raw.on_divide_by_zero !== 'error') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.on_divide_by_zero "${describeValue(raw.on_divide_by_zero)}" for ${context}: expected "null" or "error".`,
+      };
+    }
+    params.on_divide_by_zero = raw.on_divide_by_zero;
+  }
+  if (raw.child_table !== undefined && raw.child_table !== null) {
+    if (typeof raw.child_table !== 'string' || raw.child_table.trim().length === 0) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.child_table for ${context}: expected a non-empty string.`,
+      };
+    }
+    params.child_table = raw.child_table.trim();
+  }
+  if (raw.child_column !== undefined && raw.child_column !== null) {
+    if (typeof raw.child_column !== 'string' || raw.child_column.trim().length === 0) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.child_column for ${context}: expected a non-empty string.`,
+      };
+    }
+    params.child_column = raw.child_column.trim();
+  }
+  if (raw.child_key_columns !== undefined && raw.child_key_columns !== null) {
+    if (
+      !Array.isArray(raw.child_key_columns) ||
+      raw.child_key_columns.length === 0 ||
+      !raw.child_key_columns.every((c) => typeof c === 'string' && c.trim().length > 0)
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.child_key_columns for ${context}: expected a non-empty array of column names.`,
+      };
+    }
+    params.child_key_columns = raw.child_key_columns.map((c: string) => c.trim());
+  }
+  if (raw.parent_key_columns !== undefined && raw.parent_key_columns !== null) {
+    if (
+      !Array.isArray(raw.parent_key_columns) ||
+      raw.parent_key_columns.length === 0 ||
+      !raw.parent_key_columns.every((c) => typeof c === 'string' && c.trim().length > 0)
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.parent_key_columns for ${context}: expected a non-empty array of column names.`,
+      };
+    }
+    params.parent_key_columns = raw.parent_key_columns.map((c: string) => c.trim());
+  }
+  if (raw.foreign_key_name !== undefined && raw.foreign_key_name !== null) {
+    if (typeof raw.foreign_key_name !== 'string' || raw.foreign_key_name.trim().length === 0) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.foreign_key_name for ${context}: expected a non-empty string.`,
+      };
+    }
+    params.foreign_key_name = raw.foreign_key_name.trim();
+  }
+  if (raw.on_empty_group !== undefined && raw.on_empty_group !== null) {
+    if (raw.on_empty_group !== 'zero' && raw.on_empty_group !== 'null') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.on_empty_group "${describeValue(raw.on_empty_group)}" for ${context}: expected "zero" or "null".`,
+      };
+    }
+    params.on_empty_group = raw.on_empty_group;
   }
   return { ok: true, value: Object.keys(params).length > 0 ? params : null };
 }

@@ -414,14 +414,23 @@ impl CompiledLeafRule {
                     preserve_nulls: *preserve_nulls,
                 })
             }
-            ColumnRule::Template { .. } => Err(DeidError::Policy(
-                unbak_policy::PolicyError::InvalidRule {
+            ColumnRule::Template { .. }
+            | ColumnRule::Algebraic { .. }
+            | ColumnRule::CrossTableSum { .. } => {
+                let kind = match rule {
+                    ColumnRule::Template { .. } => "template",
+                    ColumnRule::Algebraic { .. } => "algebraic",
+                    ColumnRule::CrossTableSum { .. } => "cross_table_sum",
+                    _ => "rule",
+                };
+                Err(DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
                     table: "<runtime>".to_owned(),
                     column: column.to_owned(),
-                    reason: "`template` cannot be nested inside semi-structured or regex masks"
-                        .to_owned(),
-                },
-            )),
+                    reason: format!(
+                        "`{kind}` cannot be nested inside semi-structured or regex masks"
+                    ),
+                }))
+            }
         }
     }
 

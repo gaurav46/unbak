@@ -21,6 +21,7 @@
 
 use arrow_array::Array;
 
+pub mod algebraic;
 pub mod categorical;
 pub mod character_scramble;
 mod composite_string;
@@ -41,6 +42,7 @@ pub mod template;
 pub mod tokenize;
 pub mod transform;
 
+pub use algebraic::evaluate_algebraic_array;
 pub use categorical::{
     CategoricalPartitionStats, CategoricalProfile, CategoricalProfiler, WeightedCategoryTable,
     categorical_array, categorical_array_partitioned, custom_categorical_array,

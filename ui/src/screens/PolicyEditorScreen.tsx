@@ -249,6 +249,13 @@ const TemplateEditorDrawer = lazyWithRetry(
     })),
   { id: 'template-editor-drawer' },
 );
+const NumericRuleDrawer = lazyWithRetry(
+  () =>
+    import('../components/NumericRuleDrawer').then((m) => ({
+      default: m.NumericRuleDrawer,
+    })),
+  { id: 'numeric-rule-drawer' },
+);
 const TransformPresetDrawer = lazyWithRetry(
   () =>
     import('../components/TransformPresetDrawer').then((m) => ({
@@ -5195,69 +5202,144 @@ function PolicyVersionEditor({
         </DialogErrorBoundary>
       )}
 
-      {paramRule && activeParamColumn && activeParamColumn.action !== 'template' && (
-        <DialogErrorBoundary
-          title="Unable to open Transform parameters"
-          description="Something went wrong while opening the transform parameters drawer. Your unsaved policy edits are still intact."
-          chunkDescription="The transform parameters drawer could not be loaded after a brief network interruption. Your unsaved policy edits are still intact."
-          returnFocusRef={paramTriggerRef}
-          onReset={() => {
-            TransformPresetDrawer.reset();
-          }}
-          onDismiss={() => {
-            TransformPresetDrawer.resetIfFailed();
-            handleCloseParams();
-          }}
-        >
-          <Suspense
-            fallback={
-              <LazyModalLoadingFallback
-                loadingLabel="Loading transform parameters…"
-                returnFocusRef={paramTriggerRef}
-                onClose={handleCloseParams}
-              />
-            }
+      {paramRule &&
+        activeParamColumn &&
+        (activeParamColumn.action === 'algebraic' ||
+          activeParamColumn.action === 'cross_table_sum') && (
+          <DialogErrorBoundary
+            title="Unable to open Numeric rule editor"
+            description="Something went wrong while opening the numeric rule drawer. Your unsaved policy edits are still intact."
+            chunkDescription="The numeric rule drawer could not be loaded after a brief network interruption. Your unsaved policy edits are still intact."
+            returnFocusRef={paramTriggerRef}
+            onReset={() => {
+              NumericRuleDrawer.reset();
+            }}
+            onDismiss={() => {
+              NumericRuleDrawer.resetIfFailed();
+              handleCloseParams();
+            }}
           >
-            <TransformPresetDrawer
-              key={`${policy.id}:${tableKey(paramRule)}:${activeParamColumn.column}`}
-              policyId={policy.id}
-              snapshotId={snapshot?.id ?? null}
-              environment={policy.environment}
-              tableRule={paramRule}
-              columnRule={activeParamColumn}
-              catalogColumns={catalogTableByKey
-                .get(tableKey(paramRule))
-                ?.columns.map((c) => ({ name: c.name, dataType: c.logical_type }))}
-              presets={transformPresets}
-              presetsQueryStatus={presetsQueryStatus}
-              editable={editable && paramRule.mode !== 'preserve_destination'}
-              canAuthor={canAuthor}
-              canPreview={canPreview}
-              onUpdateColumn={(patch) => {
-                if (!editable || paramRule.mode === 'preserve_destination') return;
-                const targetTableKey = tableKey(paramRule);
-                update((tables) =>
-                  tables.map((t) =>
-                    tableKey(t) === targetTableKey && t.mode !== 'preserve_destination'
-                      ? {
-                          ...t,
-                          columns: t.columns.map((c) =>
-                            c.column === activeParamColumn.column ? { ...c, ...patch } : c,
-                          ),
-                        }
-                      : t,
-                  ),
-                );
-              }}
-              onClose={handleCloseParams}
-              onManagePresets={
-                onNavigate ? () => void onNavigate({ screen: 'presets', params: {} }) : undefined
+            <Suspense
+              fallback={
+                <LazyModalLoadingFallback
+                  loadingLabel="Loading numeric rule editor…"
+                  returnFocusRef={paramTriggerRef}
+                  onClose={handleCloseParams}
+                />
               }
-              returnFocusRef={paramTriggerRef}
-            />
-          </Suspense>
-        </DialogErrorBoundary>
-      )}
+            >
+              <NumericRuleDrawer
+                key={`${policy.id}:${tableKey(paramRule)}:${activeParamColumn.column}:numeric`}
+                policyId={policy.id}
+                snapshotId={snapshot?.id ?? null}
+                environment={policy.environment}
+                tableRule={paramRule}
+                columnRule={activeParamColumn}
+                allTables={displayedDefinition.tables}
+                catalogTables={catalogTableByKey}
+                virtualForeignKeys={[
+                  ...(displayedDefinition.virtual_foreign_keys ?? []),
+                  ...(displayedDefinition.subsetting?.virtual_foreign_keys ?? []),
+                ]}
+                catalogClassifications={
+                  new Map(
+                    (catalogTableByKey.get(tableKey(paramRule))?.columns ?? [])
+                      .filter((c) => Boolean(c.classification_label))
+                      .map((c) => [c.name, c.classification_label as ClassificationLabel]),
+                  )
+                }
+                editable={editable && paramRule.mode !== 'preserve_destination'}
+                canPreview={canPreview}
+                onApply={(patch) => {
+                  if (!editable || paramRule.mode === 'preserve_destination') return;
+                  const targetTableKey = tableKey(paramRule);
+                  update((tables) =>
+                    tables.map((t) =>
+                      tableKey(t) === targetTableKey && t.mode !== 'preserve_destination'
+                        ? {
+                            ...t,
+                            columns: t.columns.map((c) =>
+                              c.column === activeParamColumn.column ? { ...c, ...patch } : c,
+                            ),
+                          }
+                        : t,
+                    ),
+                  );
+                }}
+                onClose={handleCloseParams}
+                returnFocusRef={paramTriggerRef}
+              />
+            </Suspense>
+          </DialogErrorBoundary>
+        )}
+
+      {paramRule &&
+        activeParamColumn &&
+        activeParamColumn.action !== 'template' &&
+        activeParamColumn.action !== 'algebraic' &&
+        activeParamColumn.action !== 'cross_table_sum' && (
+          <DialogErrorBoundary
+            title="Unable to open Transform parameters"
+            description="Something went wrong while opening the transform parameters drawer. Your unsaved policy edits are still intact."
+            chunkDescription="The transform parameters drawer could not be loaded after a brief network interruption. Your unsaved policy edits are still intact."
+            returnFocusRef={paramTriggerRef}
+            onReset={() => {
+              TransformPresetDrawer.reset();
+            }}
+            onDismiss={() => {
+              TransformPresetDrawer.resetIfFailed();
+              handleCloseParams();
+            }}
+          >
+            <Suspense
+              fallback={
+                <LazyModalLoadingFallback
+                  loadingLabel="Loading transform parameters…"
+                  returnFocusRef={paramTriggerRef}
+                  onClose={handleCloseParams}
+                />
+              }
+            >
+              <TransformPresetDrawer
+                key={`${policy.id}:${tableKey(paramRule)}:${activeParamColumn.column}`}
+                policyId={policy.id}
+                snapshotId={snapshot?.id ?? null}
+                environment={policy.environment}
+                tableRule={paramRule}
+                columnRule={activeParamColumn}
+                catalogColumns={catalogTableByKey
+                  .get(tableKey(paramRule))
+                  ?.columns.map((c) => ({ name: c.name, dataType: c.logical_type }))}
+                presets={transformPresets}
+                presetsQueryStatus={presetsQueryStatus}
+                editable={editable && paramRule.mode !== 'preserve_destination'}
+                canAuthor={canAuthor}
+                canPreview={canPreview}
+                onUpdateColumn={(patch) => {
+                  if (!editable || paramRule.mode === 'preserve_destination') return;
+                  const targetTableKey = tableKey(paramRule);
+                  update((tables) =>
+                    tables.map((t) =>
+                      tableKey(t) === targetTableKey && t.mode !== 'preserve_destination'
+                        ? {
+                            ...t,
+                            columns: t.columns.map((c) =>
+                              c.column === activeParamColumn.column ? { ...c, ...patch } : c,
+                            ),
+                          }
+                        : t,
+                    ),
+                  );
+                }}
+                onClose={handleCloseParams}
+                onManagePresets={
+                  onNavigate ? () => void onNavigate({ screen: 'presets', params: {} }) : undefined
+                }
+                returnFocusRef={paramTriggerRef}
+              />
+            </Suspense>
+          </DialogErrorBoundary>
+        )}
 
       {overrideTarget &&
         overrideRule &&
