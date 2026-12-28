@@ -679,28 +679,6 @@ pub const fn validate_csv_default_rule_action(
     validate_semi_structured_leaf_nesting(SemiStructuredFormat::Csv, 0, action)
 }
 
-/// Validate bounds, `JSONPath`/`XPath` syntax, and non-nesting for all entries of a `json_mask`
-/// or `xml_mask` rule in order.
-///
-/// # Errors
-/// Returns [`SemiStructuredValidationError`] on empty rules, excessive rule count, invalid path
-/// syntax, or nested `json_mask`/`xml_mask` sub-rules.
-pub fn validate_semi_structured_path_rules<'a, I>(
-    format: SemiStructuredFormat,
-    entries: I,
-) -> std::result::Result<(), SemiStructuredValidationError>
-where
-    I: IntoIterator<Item = (&'a str, SemiStructuredLeafAction)>,
-    I::IntoIter: ExactSizeIterator,
-{
-    let iter = entries.into_iter();
-    validate_semi_structured_path_rules_bounds(format, iter.len())?;
-    for (index, (path, action)) in iter.enumerate() {
-        validate_semi_structured_path_entry(format, index, path, action)?;
-    }
-    Ok(())
-}
-
 /// Validate `on_parse_error` against `lower-env` sensitivity guardrails.
 ///
 /// - `phi.direct` and `free_text_possible_phi` forbid [`ParseErrorFallback::Keep`].
@@ -914,26 +892,45 @@ mod tests {
             ),
             ("$.patient.mrn", SemiStructuredLeafAction::Tokenize),
         ];
-        assert_eq!(
-            validate_semi_structured_path_rules(SemiStructuredFormat::Json, valid_json),
-            Ok(())
-        );
+        for (index, (path, action)) in valid_json.into_iter().enumerate() {
+            assert_eq!(
+                validate_semi_structured_path_entry(
+                    SemiStructuredFormat::Json,
+                    index,
+                    path,
+                    action
+                ),
+                Ok(())
+            );
+        }
 
         let valid_xml = [
             ("/record/patient/ssn", SemiStructuredLeafAction::Null),
             ("//patient/@mrn", SemiStructuredLeafAction::Tokenize),
         ];
+        for (index, (path, action)) in valid_xml.into_iter().enumerate() {
+            assert_eq!(
+                validate_semi_structured_path_entry(SemiStructuredFormat::Xml, index, path, action),
+                Ok(())
+            );
+        }
+
         assert_eq!(
-            validate_semi_structured_path_rules(SemiStructuredFormat::Xml, valid_xml),
+            validate_semi_structured_path_entry(
+                SemiStructuredFormat::Json,
+                0,
+                "$.ok",
+                SemiStructuredLeafAction::Null
+            ),
             Ok(())
         );
-
-        let bad_json = [
-            ("$.ok", SemiStructuredLeafAction::Null),
-            ("missing_root.ssn", SemiStructuredLeafAction::Null),
-        ];
         assert!(matches!(
-            validate_semi_structured_path_rules(SemiStructuredFormat::Json, bad_json),
+            validate_semi_structured_path_entry(
+                SemiStructuredFormat::Json,
+                1,
+                "missing_root.ssn",
+                SemiStructuredLeafAction::Null
+            ),
             Err(SemiStructuredValidationError::InvalidPath {
                 format: SemiStructuredFormat::Json,
                 index: 1,
@@ -941,9 +938,13 @@ mod tests {
             })
         ));
 
-        let bad_xml = [("relative/path", SemiStructuredLeafAction::Null)];
         assert!(matches!(
-            validate_semi_structured_path_rules(SemiStructuredFormat::Xml, bad_xml),
+            validate_semi_structured_path_entry(
+                SemiStructuredFormat::Xml,
+                0,
+                "relative/path",
+                SemiStructuredLeafAction::Null
+            ),
             Err(SemiStructuredValidationError::InvalidPath {
                 format: SemiStructuredFormat::Xml,
                 index: 0,
@@ -978,7 +979,7 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                validate_semi_structured_path_rules(outer, [(path, nested_action)]),
+                validate_semi_structured_path_entry(outer, 0, path, nested_action),
                 Err(SemiStructuredValidationError::NestedMaskForbidden {
                     outer_format: outer,
                     nested_format: expected_nested,

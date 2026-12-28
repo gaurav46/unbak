@@ -12,6 +12,7 @@
 //!   output-length bomb caps (`MAX_XPRESS_CHUNK_OUTPUT`).
 
 use crate::error::{BakError, BakResult};
+use crate::le::{read_u16_le, read_u32_le};
 
 /// Number of symbols in the `[MS-XCA]` LZ77+Huffman alphabet (`0..=255` literals, `256..=511`
 /// match tokens).
@@ -415,25 +416,23 @@ impl XpressHuffmanDecoder {
                     let u16_end = pos.checked_add(2).ok_or(BakError::Overflow {
                         context: "xpress_pos_u16",
                     })?;
-                    let b2 = src.get(pos..u16_end).ok_or(BakError::UnexpectedEof {
+                    let ext16 = read_u16_le(src, pos).ok_or(BakError::UnexpectedEof {
                         context: "xpress_match_len_u16",
                         offset: pos,
                         needed: 2,
                     })?;
                     pos = u16_end;
-                    let ext16 = u16::from_le_bytes([b2[0], b2[1]]);
 
                     if ext16 == 0 {
                         let u32_end = pos.checked_add(4).ok_or(BakError::Overflow {
                             context: "xpress_pos_u32",
                         })?;
-                        let b4 = src.get(pos..u32_end).ok_or(BakError::UnexpectedEof {
+                        let ext32 = read_u32_le(src, pos).ok_or(BakError::UnexpectedEof {
                             context: "xpress_match_len_u32",
                             offset: pos,
                             needed: 4,
                         })?;
                         pos = u32_end;
-                        let ext32 = u32::from_le_bytes([b4[0], b4[1], b4[2], b4[3]]);
                         match_len = usize::try_from(ext32).map_err(|_| BakError::Overflow {
                             context: "xpress_match_len_u32_usize",
                         })?;
@@ -531,10 +530,10 @@ fn copy_match_slice(dst: &mut [u8], written: usize, offset: usize, match_len: us
 #[inline]
 fn read_u16_padded(src: &[u8], pos: &mut usize) -> u16 {
     if let Some(end) = pos.checked_add(2)
-        && let Some(pair) = src.get(*pos..end)
+        && let Some(val) = read_u16_le(src, *pos)
     {
         *pos = end;
-        u16::from_le_bytes([pair[0], pair[1]])
+        val
     } else if let Some(&lo) = src.get(*pos) {
         *pos = pos.saturating_add(1);
         u16::from(lo)

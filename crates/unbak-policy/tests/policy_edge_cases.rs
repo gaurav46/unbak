@@ -2266,11 +2266,11 @@ fn continuous_policy_compilation_and_guardrails() {
                 link_group: None,
                 partition_by: vec![],
                 max_partitions: None,
-                min: None,
-                max: None,
+                min: Some(unbak_policy::FiniteF64::new(0.0).unwrap()),
+                max: Some(unbak_policy::FiniteF64::new(100_000.0).unwrap()),
                 differential_privacy: true,
                 epsilon: Some(unbak_policy::FiniteF64::new(0.0).unwrap()),
-                min_partition_size: Some(10),
+                min_partition_size: Some(25),
                 consistent: false,
                 key_ref: None,
                 consistent_with: None,
@@ -2278,10 +2278,11 @@ fn continuous_policy_compilation_and_guardrails() {
             },
         )],
     );
-    assert!(matches!(
-        PolicyCompiler::compile(&bad_eps, &tbl, &cls_quasi).unwrap_err(),
-        PolicyError::InvalidRule { .. }
-    ));
+    let bad_eps_err = PolicyCompiler::compile(&bad_eps, &tbl, &cls_quasi).unwrap_err();
+    assert!(
+        matches!(&bad_eps_err, PolicyError::InvalidRule { reason, .. } if reason.contains("epsilon")),
+        "expected epsilon validation error, got {bad_eps_err:?}"
+    );
 
     let bad_min_part = make_policy(
         EnvironmentTag::LowerEnv,
@@ -2291,8 +2292,8 @@ fn continuous_policy_compilation_and_guardrails() {
                 link_group: None,
                 partition_by: vec![],
                 max_partitions: None,
-                min: None,
-                max: None,
+                min: Some(unbak_policy::FiniteF64::new(0.0).unwrap()),
+                max: Some(unbak_policy::FiniteF64::new(100_000.0).unwrap()),
                 differential_privacy: true,
                 epsilon: Some(unbak_policy::FiniteF64::new(1.0).unwrap()),
                 min_partition_size: Some(0),
@@ -2303,10 +2304,11 @@ fn continuous_policy_compilation_and_guardrails() {
             },
         )],
     );
-    assert!(matches!(
-        PolicyCompiler::compile(&bad_min_part, &tbl, &cls_quasi).unwrap_err(),
-        PolicyError::InvalidRule { .. }
-    ));
+    let bad_min_part_err = PolicyCompiler::compile(&bad_min_part, &tbl, &cls_quasi).unwrap_err();
+    assert!(
+        matches!(&bad_min_part_err, PolicyError::InvalidRule { reason, .. } if reason.contains("min_partition_size")),
+        "expected min_partition_size validation error, got {bad_min_part_err:?}"
+    );
 
     // Reject mismatched link_group partition_by.
     let mismatched_group = make_policy(

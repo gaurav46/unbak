@@ -4042,9 +4042,11 @@ struct StoreInner {
     partitions_by_run: BTreeMap<Uuid, BTreeSet<(String, Uuid)>>,
     partition_counts_by_run: HashMap<Uuid, RunPartitionStatusCounts>,
     latest_partition_finished_by_run: HashMap<Uuid, Timestamp>,
+    table_usage_by_run: HashMap<Uuid, Arc<RunTableUsageRollup>>,
     pending_partitions: BTreeSet<(String, Uuid)>,
     pending_by_run: BTreeMap<Uuid, BTreeSet<(String, Uuid)>>,
     delayed_retries: BTreeSet<(Timestamp, Uuid)>,
+    delayed_retries_by_run: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
     lease_expiries: BTreeSet<(Timestamp, Uuid)>,
     active_leases_by_pipeline: HashMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
     leased_partitions_by_run: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
@@ -4054,12 +4056,104 @@ struct StoreInner {
     smtp_settings: WorkspaceSmtpSettings,
 }
 
+#[derive(Debug, Default)]
+struct DeactivatedRunPartitions {
+    pending_ids: Vec<Uuid>,
+    delayed_retry_ids: Vec<Uuid>,
+    leased_ids: Vec<Uuid>,
+}
+
+impl DeactivatedRunPartitions {
+    fn all_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.pending_ids
+            .iter()
+            .chain(&self.delayed_retry_ids)
+            .chain(&self.leased_ids)
+            .copied()
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct RunPartitionStatusCounts {
     pending: u32,
     leased: u32,
     failed: u32,
     completed: u32,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TableUsageTotals {
+    rows_in: u64,
+    rows_out: u64,
+    bytes_written: u64,
+}
+
+/// Pre-aggregated per-run table usage counters keyed by `(table_schema, table_name)`.
+///
+/// Uses a two-level `BTreeMap<schema, BTreeMap<table, TableUsageTotals>>` so updates for
+/// existing tables perform zero heap allocations while preserving lexicographical
+/// `(table_schema, table_name)` iteration order and `O(1)` distinct-table counts.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct RunTableUsageRollup {
+    by_schema: BTreeMap<String, BTreeMap<String, TableUsageTotals>>,
+    table_count: usize,
+}
+
+impl RunTableUsageRollup {
+    fn len(&self) -> usize {
+        self.table_count
+    }
+
+    fn is_empty(&self) -> bool {
+        self.table_count == 0
+    }
+
+    fn record(
+        &mut self,
+        table_schema: &str,
+        table_name: &str,
+        rows_in: u64,
+        rows_out: u64,
+        bytes_written: u64,
+    ) {
+        if let Some(tables) = self.by_schema.get_mut(table_schema) {
+            if let Some(totals) = tables.get_mut(table_name) {
+                totals.rows_in = totals.rows_in.saturating_add(rows_in);
+                totals.rows_out = totals.rows_out.saturating_add(rows_out);
+                totals.bytes_written = totals.bytes_written.saturating_add(bytes_written);
+                return;
+            }
+            tables.insert(
+                table_name.to_owned(),
+                TableUsageTotals {
+                    rows_in,
+                    rows_out,
+                    bytes_written,
+                },
+            );
+            self.table_count = self.table_count.saturating_add(1);
+            return;
+        }
+        let mut tables = BTreeMap::new();
+        tables.insert(
+            table_name.to_owned(),
+            TableUsageTotals {
+                rows_in,
+                rows_out,
+                bytes_written,
+            },
+        );
+        self.by_schema.insert(table_schema.to_owned(), tables);
+        self.table_count = self.table_count.saturating_add(1);
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&str, &str, TableUsageTotals)> {
+        self.by_schema.iter().flat_map(|(schema, tables)| {
+            tables
+                .iter()
+                .map(move |(table, &totals)| (schema.as_str(), table.as_str(), totals))
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -4422,9 +4516,11 @@ impl StoreInner {
             partitions_by_run: BTreeMap::new(),
             partition_counts_by_run: HashMap::new(),
             latest_partition_finished_by_run: HashMap::new(),
+            table_usage_by_run: HashMap::new(),
             pending_partitions: BTreeSet::new(),
             pending_by_run: BTreeMap::new(),
             delayed_retries: BTreeSet::new(),
+            delayed_retries_by_run: BTreeMap::new(),
             lease_expiries: BTreeSet::new(),
             active_leases_by_pipeline: HashMap::new(),
             leased_partitions_by_run: BTreeMap::new(),
@@ -7513,6 +7609,23 @@ impl StoreInner {
             .or_insert(finished_at);
     }
 
+    fn record_partition_table_usage(
+        &mut self,
+        run_id: Uuid,
+        table_schema: &str,
+        table_name: &str,
+        manifest: &crate::models::PartitionWriteManifest,
+    ) {
+        let rollup = Arc::make_mut(self.table_usage_by_run.entry(run_id).or_default());
+        rollup.record(
+            table_schema,
+            table_name,
+            manifest.rows_in,
+            manifest.rows_out,
+            manifest.bytes_written,
+        );
+    }
+
     fn recompute_latest_partition_finished_at(&mut self, run_id: Uuid) {
         if let Some(latest) = self
             .run_partitions_iter(run_id)
@@ -7662,6 +7775,29 @@ impl StoreInner {
         }
     }
 
+    fn index_delayed_retry(&mut self, run_id: Uuid, next_attempt_at: Timestamp, part_row_id: Uuid) {
+        self.delayed_retries.insert((next_attempt_at, part_row_id));
+        self.delayed_retries_by_run
+            .entry(run_id)
+            .or_default()
+            .insert((next_attempt_at, part_row_id));
+    }
+
+    fn remove_delayed_retry(
+        &mut self,
+        run_id: Uuid,
+        next_attempt_at: Timestamp,
+        part_row_id: Uuid,
+    ) {
+        self.delayed_retries.remove(&(next_attempt_at, part_row_id));
+        if let Some(run_delayed) = self.delayed_retries_by_run.get_mut(&run_id) {
+            run_delayed.remove(&(next_attempt_at, part_row_id));
+            if run_delayed.is_empty() {
+                self.delayed_retries_by_run.remove(&run_id);
+            }
+        }
+    }
+
     fn unindex_active_lease_for_run(
         &mut self,
         run_id: Uuid,
@@ -7686,27 +7822,37 @@ impl StoreInner {
         self.index_active_lease_for_run(run_id, new_exp, part_row_id);
     }
 
-    fn deactivate_run_indexes(&mut self, run_id: Uuid) {
+    fn deactivate_run_indexes(&mut self, run_id: Uuid) -> DeactivatedRunPartitions {
+        let mut deactivated = DeactivatedRunPartitions::default();
         if let Some(run_pending) = self.pending_by_run.remove(&run_id) {
+            deactivated.pending_ids.reserve(run_pending.len());
             for key in run_pending {
+                deactivated.pending_ids.push(key.1);
                 self.pending_partitions.remove(&key);
             }
         }
+        if let Some(run_delayed) = self.delayed_retries_by_run.remove(&run_id) {
+            deactivated.delayed_retry_ids.reserve(run_delayed.len());
+            for key in run_delayed {
+                deactivated.delayed_retry_ids.push(key.1);
+                self.delayed_retries.remove(&key);
+            }
+        }
         let pipeline_id = self.pipeline_id_for_run(run_id);
-        self.leased_partitions_by_run.remove(&run_id);
-        if let Some(run_parts) = self.partitions_by_run.get(&run_id) {
-            for (_, part_row_id) in run_parts {
-                if let Some(part) = self.partitions.get(part_row_id) {
-                    if let Some(exp) = part.lease_expires_at {
-                        self.lease_expiries.remove(&(exp, *part_row_id));
-                        if let Some(pid) = pipeline_id
-                            && let Some(leases) = self.active_leases_by_pipeline.get_mut(&pid)
-                        {
-                            leases.remove(&(exp, *part_row_id));
-                        }
-                    }
-                    if let Some(next_at) = part.next_attempt_at {
-                        self.delayed_retries.remove(&(next_at, *part_row_id));
+        if let Some(run_leased) = self.leased_partitions_by_run.remove(&run_id) {
+            deactivated.leased_ids.reserve(run_leased.len());
+            for (_, part_row_id) in run_leased {
+                deactivated.leased_ids.push(part_row_id);
+                if let Some(exp) = self
+                    .partitions
+                    .get(&part_row_id)
+                    .and_then(|part| part.lease_expires_at)
+                {
+                    self.lease_expiries.remove(&(exp, part_row_id));
+                    if let Some(pid) = pipeline_id
+                        && let Some(leases) = self.active_leases_by_pipeline.get_mut(&pid)
+                    {
+                        leases.remove(&(exp, part_row_id));
                     }
                 }
             }
@@ -7719,6 +7865,7 @@ impl StoreInner {
         {
             self.active_leases_by_pipeline.remove(&pid);
         }
+        deactivated
     }
 
     fn has_leaseable_probe_job(&self, now: Timestamp) -> bool {
@@ -8205,7 +8352,7 @@ impl StoreInner {
         }
         self.index_leased_partition(part_run_id, now, part_row_id);
         if let Some(next_at) = old_next_attempt {
-            self.delayed_retries.remove(&(next_at, part_row_id));
+            self.remove_delayed_retry(part_run_id, next_at, part_row_id);
         }
         if let Some(exp) = old_exp {
             self.lease_expiries.remove(&(exp, part_row_id));
@@ -10119,6 +10266,8 @@ pub struct InMemoryStore {
     run_planning_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
     #[cfg(test)]
     pipeline_validation_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
+    #[cfg(test)]
+    usage_query_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
 }
 
 impl Default for InMemoryStore {
@@ -10178,20 +10327,47 @@ impl InMemoryStore {
         let is_active = matches!(run.status, RunStatus::Planned | RunStatus::Running);
         let mut by_run = BTreeSet::new();
         let mut leased_parts = Vec::new();
+        let mut reclaimable_lease_expiries = Vec::new();
         for part in &run.partitions {
             by_run.insert((part.partition_id.clone(), part.id));
             if part.status == PartitionStatus::Leased
                 && let Some(exp) = part.lease_expires_at
             {
                 leased_parts.push((exp, part.id));
+                if is_active && part.attempts < part.max_attempts {
+                    reclaimable_lease_expiries.push((exp, part.id));
+                }
             }
             guard.partitions.insert(part.id, part.clone());
             guard.record_partition_status_transition(run_id, None, part.status);
-            if is_active
-                && part.status == PartitionStatus::Leased
-                && let Some(started) = current_attempt_started_at(part)
-            {
-                guard.index_leased_partition(run_id, started, part.id);
+            if is_active {
+                match part.status {
+                    PartitionStatus::Pending => {
+                        if let Some(next_at) = part.next_attempt_at {
+                            guard.index_delayed_retry(run_id, next_at, part.id);
+                        } else {
+                            guard.index_pending_partition(
+                                run_id,
+                                part.partition_id.clone(),
+                                part.id,
+                            );
+                        }
+                    }
+                    PartitionStatus::Leased => {
+                        if let Some(started) = current_attempt_started_at(part) {
+                            guard.index_leased_partition(run_id, started, part.id);
+                        }
+                    }
+                    PartitionStatus::Completed | PartitionStatus::Failed => {}
+                }
+            }
+            if let Some(manifest) = &part.write_manifest {
+                guard.record_partition_table_usage(
+                    run_id,
+                    &part.table_schema,
+                    &part.table_name,
+                    manifest,
+                );
             }
             if let Some(finished_at) = part.finished_at {
                 guard.record_partition_finished_at(run_id, finished_at);
@@ -10199,6 +10375,9 @@ impl InMemoryStore {
         }
         guard.partitions_by_run.insert(run_id, by_run);
         guard.insert_run(run);
+        for (exp, part_id) in reclaimable_lease_expiries {
+            guard.lease_expiries.insert((exp, part_id));
+        }
         for (exp, part_id) in leased_parts {
             guard.index_active_lease_for_run(run_id, exp, part_id);
         }
@@ -10334,6 +10513,8 @@ impl InMemoryStore {
             run_planning_blocking_gate: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pipeline_validation_blocking_gate: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            usage_query_blocking_gate: Arc::new(StdMutex::new(None)),
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             store.spawn_audit_worker_on(&handle);
@@ -10509,6 +10690,19 @@ impl InMemoryStore {
         gate: Option<AuditVerifyBlockingGate>,
     ) {
         if let Ok(mut slot) = self.dry_run_estimate_blocking_gate.lock() {
+            *slot = gate;
+        }
+    }
+
+    /// Test helper: install `(entered, release)` barriers executed inside the
+    /// `spawn_blocking` aggregation closure of `get_usage_summary` and `list_usage_export`
+    /// to deterministically verify that `StoreInner` read lock is not held during aggregation.
+    #[cfg(test)]
+    pub(crate) fn set_usage_query_blocking_gate_for_test(
+        &self,
+        gate: Option<AuditVerifyBlockingGate>,
+    ) {
+        if let Ok(mut slot) = self.usage_query_blocking_gate.lock() {
             *slot = gate;
         }
     }
@@ -11004,6 +11198,7 @@ impl InMemoryStore {
         guard.partitions_by_run.remove(&run_id);
         guard.partition_counts_by_run.remove(&run_id);
         guard.latest_partition_finished_by_run.remove(&run_id);
+        guard.table_usage_by_run.remove(&run_id);
         guard.pending_by_run.remove(&run_id);
         Ok((count, planned.key_versions))
     }
@@ -15964,6 +16159,7 @@ fn resolve_usage_pipeline_identity(guard: &StoreInner, run: &Run) -> (String, bo
     (name, true)
 }
 
+#[cfg(test)]
 fn aggregate_run_partition_tables(
     guard: &StoreInner,
     run_id: Uuid,
@@ -15989,44 +16185,110 @@ fn aggregate_run_partition_tables(
     per_table
 }
 
-fn build_usage_summary(
+struct UsageSummaryRunSnapshot {
+    pipeline_id: Option<Uuid>,
+    pipeline_name: Arc<str>,
+    deleted: bool,
+    connection_id: Option<Uuid>,
+    sink_id: Option<Uuid>,
+    read_mode: PlannedReadMode,
+    started_at: Timestamp,
+    rows_in: u64,
+    rows_out: u64,
+    bytes_written: u64,
+    table_rollup: Option<Arc<RunTableUsageRollup>>,
+}
+
+struct UsageExportRunSnapshot {
+    run_id: Uuid,
+    pipeline_name: Arc<str>,
+    read_mode: PlannedReadMode,
+    status: RunStatus,
+    started_at: Timestamp,
+    finished_at: Option<Timestamp>,
+    rows_in: u64,
+    rows_out: u64,
+    bytes_written: u64,
+    table_rollup: Option<Arc<RunTableUsageRollup>>,
+}
+
+fn resolve_usage_pipeline_identity_cached(
+    guard: &StoreInner,
+    run: &Run,
+    active_names: &mut HashMap<Uuid, Arc<str>>,
+) -> (Arc<str>, bool) {
+    if let Some(pid) = run.pipeline_id
+        && let Some(pipeline) = guard.pipelines.get(&pid)
+    {
+        let name = active_names
+            .entry(pid)
+            .or_insert_with(|| Arc::from(pipeline.name.as_str()));
+        return (Arc::clone(name), false);
+    }
+    let (name, deleted) = resolve_usage_pipeline_identity(guard, run);
+    (Arc::from(name), deleted)
+}
+
+fn collect_usage_summary_snapshots(
     guard: &StoreInner,
     params: NormalizedUsageQueryParams,
-) -> UsageSummaryResponse {
+) -> Vec<UsageSummaryRunSnapshot> {
     let matched_runs = matching_usage_runs(guard, params);
+    let mut active_names: HashMap<Uuid, Arc<str>> = HashMap::new();
+    let mut snapshots = Vec::with_capacity(matched_runs.len());
+    for run in matched_runs {
+        let (pipeline_name, deleted) =
+            resolve_usage_pipeline_identity_cached(guard, run, &mut active_names);
+        let active_pipeline = run.pipeline_id.and_then(|pid| guard.pipelines.get(&pid));
+        let connection_id = run
+            .connection_id
+            .or_else(|| active_pipeline.map(|p| p.connection_id));
+        let sink_id = run.sink_id.or_else(|| active_pipeline.map(|p| p.sink_id));
+        let table_rollup = guard.table_usage_by_run.get(&run.id).map(Arc::clone);
+        snapshots.push(UsageSummaryRunSnapshot {
+            pipeline_id: if deleted { None } else { run.pipeline_id },
+            pipeline_name,
+            deleted,
+            connection_id,
+            sink_id,
+            read_mode: run.read_mode,
+            started_at: run.started_at,
+            rows_in: run.rows_in,
+            rows_out: run.rows_out,
+            bytes_written: run.bytes_written,
+            table_rollup,
+        });
+    }
+    snapshots
+}
+
+fn build_usage_summary_from_snapshots(
+    snapshots: &[UsageSummaryRunSnapshot],
+    params: NormalizedUsageQueryParams,
+) -> UsageSummaryResponse {
     let mut total_runs = 0u64;
     let mut total_rows_in = 0u64;
     let mut total_rows_out = 0u64;
     let mut total_bytes_written = 0u64;
 
-    let mut pipeline_map: BTreeMap<(Option<Uuid>, String), PipelineUsageRollup> = BTreeMap::new();
-    let mut table_map: BTreeMap<(String, String, PlannedReadMode), TableUsageRollup> =
-        BTreeMap::new();
+    let mut pipeline_map: BTreeMap<(Option<Uuid>, &str), PipelineUsageRollup> = BTreeMap::new();
+    let mut table_map: BTreeMap<(&str, &str, PlannedReadMode), TableUsageRollup> = BTreeMap::new();
 
-    for run in matched_runs {
+    for run in snapshots {
         total_runs = total_runs.saturating_add(1);
         total_rows_in = total_rows_in.saturating_add(run.rows_in);
         total_rows_out = total_rows_out.saturating_add(run.rows_out);
         total_bytes_written = total_bytes_written.saturating_add(run.bytes_written);
 
-        let (pipeline_name, deleted) = resolve_usage_pipeline_identity(guard, run);
-        let active_pipeline = run.pipeline_id.and_then(|pid| guard.pipelines.get(&pid));
-        let conn_id = run
-            .connection_id
-            .or_else(|| active_pipeline.map(|p| p.connection_id));
-        let sink_id = run.sink_id.or_else(|| active_pipeline.map(|p| p.sink_id));
-        let p_key = (
-            if deleted { None } else { run.pipeline_id },
-            pipeline_name.clone(),
-        );
+        let p_key = (run.pipeline_id, run.pipeline_name.as_ref());
         let p_entry = pipeline_map
             .entry(p_key)
             .or_insert_with(|| PipelineUsageRollup {
-                pipeline_id: if deleted { None } else { run.pipeline_id },
-                pipeline_name,
-                deleted,
-                connection_id: conn_id,
-                sink_id,
+                pipeline_id: run.pipeline_id,
+                pipeline_name: run.pipeline_name.as_ref().to_owned(),
+                deleted: run.deleted,
+                connection_id: run.connection_id,
+                sink_id: run.sink_id,
                 read_mode: run.read_mode,
                 run_count: 0,
                 rows_in: 0,
@@ -16044,37 +16306,37 @@ fn build_usage_summary(
         {
             p_entry.last_run_at = Some(run.started_at);
             p_entry.read_mode = run.read_mode;
-            if conn_id.is_some() {
-                p_entry.connection_id = conn_id;
+            if run.connection_id.is_some() {
+                p_entry.connection_id = run.connection_id;
             }
-            if sink_id.is_some() {
-                p_entry.sink_id = sink_id;
+            if run.sink_id.is_some() {
+                p_entry.sink_id = run.sink_id;
             }
         }
 
-        for ((schema, table), (r_in, r_out, b_written)) in
-            aggregate_run_partition_tables(guard, run.id)
-        {
-            let t_key = (schema.clone(), table.clone(), run.read_mode);
-            let t_entry = table_map.entry(t_key).or_insert_with(|| TableUsageRollup {
-                table_schema: schema,
-                table_name: table,
-                read_mode: run.read_mode,
-                run_count: 0,
-                rows_in: 0,
-                rows_out: 0,
-                bytes_written: 0,
-                last_run_at: None,
-            });
-            t_entry.run_count = t_entry.run_count.saturating_add(1);
-            t_entry.rows_in = t_entry.rows_in.saturating_add(r_in);
-            t_entry.rows_out = t_entry.rows_out.saturating_add(r_out);
-            t_entry.bytes_written = t_entry.bytes_written.saturating_add(b_written);
-            if t_entry
-                .last_run_at
-                .is_none_or(|prev| run.started_at >= prev)
-            {
-                t_entry.last_run_at = Some(run.started_at);
+        if let Some(rollup) = run.table_rollup.as_deref() {
+            for (schema, table, totals) in rollup.iter() {
+                let t_key = (schema, table, run.read_mode);
+                let t_entry = table_map.entry(t_key).or_insert_with(|| TableUsageRollup {
+                    table_schema: schema.to_owned(),
+                    table_name: table.to_owned(),
+                    read_mode: run.read_mode,
+                    run_count: 0,
+                    rows_in: 0,
+                    rows_out: 0,
+                    bytes_written: 0,
+                    last_run_at: None,
+                });
+                t_entry.run_count = t_entry.run_count.saturating_add(1);
+                t_entry.rows_in = t_entry.rows_in.saturating_add(totals.rows_in);
+                t_entry.rows_out = t_entry.rows_out.saturating_add(totals.rows_out);
+                t_entry.bytes_written = t_entry.bytes_written.saturating_add(totals.bytes_written);
+                if t_entry
+                    .last_run_at
+                    .is_none_or(|prev| run.started_at >= prev)
+                {
+                    t_entry.last_run_at = Some(run.started_at);
+                }
             }
         }
     }
@@ -16109,54 +16371,102 @@ fn build_usage_summary(
     }
 }
 
-fn build_usage_export(
+#[cfg(test)]
+fn build_usage_summary(
+    guard: &StoreInner,
+    params: NormalizedUsageQueryParams,
+) -> UsageSummaryResponse {
+    let snapshots = collect_usage_summary_snapshots(guard, params);
+    build_usage_summary_from_snapshots(&snapshots, params)
+}
+
+fn collect_usage_export_snapshots(
     guard: &StoreInner,
     params: NormalizedUsageQueryParams,
     cap: usize,
-) -> UsageExportResult {
+) -> (Vec<UsageExportRunSnapshot>, usize) {
     let matched_runs = matching_usage_runs(guard, params);
-    let mut rows = Vec::with_capacity(matched_runs.len().min(cap));
-    let mut total_matching = 0usize;
+    let mut active_names: HashMap<Uuid, Arc<str>> = HashMap::new();
+    let mut snapshots = Vec::with_capacity(matched_runs.len().min(cap));
+    let mut remaining_cap = cap;
+    let mut overflow_matching = 0usize;
 
     for run in matched_runs {
-        let (pipeline_name, _) = resolve_usage_pipeline_identity(guard, run);
-        let per_table = aggregate_run_partition_tables(guard, run.id);
-        if per_table.is_empty() {
+        let rollup_opt = guard.table_usage_by_run.get(&run.id);
+        let run_row_count = rollup_opt.map_or(1, |rollup| rollup.len().max(1));
+        if remaining_cap == 0 {
+            overflow_matching = overflow_matching.saturating_add(run_row_count);
+            continue;
+        }
+        let (pipeline_name, _) =
+            resolve_usage_pipeline_identity_cached(guard, run, &mut active_names);
+        snapshots.push(UsageExportRunSnapshot {
+            run_id: run.id,
+            pipeline_name,
+            read_mode: run.read_mode,
+            status: run.status,
+            started_at: run.started_at,
+            finished_at: run.finished_at,
+            rows_in: run.rows_in,
+            rows_out: run.rows_out,
+            bytes_written: run.bytes_written,
+            table_rollup: rollup_opt.map(Arc::clone),
+        });
+        remaining_cap = remaining_cap.saturating_sub(run_row_count);
+    }
+
+    (snapshots, overflow_matching)
+}
+
+fn build_usage_export_from_snapshots(
+    snapshots: &[UsageExportRunSnapshot],
+    overflow_matching: usize,
+    params: NormalizedUsageQueryParams,
+    cap: usize,
+) -> UsageExportResult {
+    let mut rows = Vec::with_capacity(snapshots.len().min(cap));
+    let mut total_matching = overflow_matching;
+
+    for run in snapshots {
+        let rollup_opt = run.table_rollup.as_deref().filter(|r| !r.is_empty());
+        if rows.len() == cap {
+            let run_rows = rollup_opt.map_or(1, |rollup| rollup.len().max(1));
+            total_matching = total_matching.saturating_add(run_rows);
+            continue;
+        }
+        let Some(rollup) = rollup_opt else {
             total_matching = total_matching.saturating_add(1);
-            if rows.len() < cap {
-                rows.push(UsageExportRow {
-                    run_id: run.id,
-                    pipeline_name,
-                    read_mode: run.read_mode,
-                    table_schema: String::new(),
-                    table_name: String::new(),
-                    status: run.status,
-                    started_at: run.started_at,
-                    finished_at: run.finished_at,
-                    rows_in: run.rows_in,
-                    rows_out: run.rows_out,
-                    bytes_written: run.bytes_written,
-                });
-            }
-        } else {
-            for ((table_schema, table_name), (rows_in, rows_out, bytes_written)) in per_table {
-                total_matching = total_matching.saturating_add(1);
-                if rows.len() < cap {
-                    rows.push(UsageExportRow {
-                        run_id: run.id,
-                        pipeline_name: pipeline_name.clone(),
-                        read_mode: run.read_mode,
-                        table_schema,
-                        table_name,
-                        status: run.status,
-                        started_at: run.started_at,
-                        finished_at: run.finished_at,
-                        rows_in,
-                        rows_out,
-                        bytes_written,
-                    });
-                }
-            }
+            rows.push(UsageExportRow {
+                run_id: run.run_id,
+                pipeline_name: run.pipeline_name.as_ref().to_owned(),
+                read_mode: run.read_mode,
+                table_schema: String::new(),
+                table_name: String::new(),
+                status: run.status,
+                started_at: run.started_at,
+                finished_at: run.finished_at,
+                rows_in: run.rows_in,
+                rows_out: run.rows_out,
+                bytes_written: run.bytes_written,
+            });
+            continue;
+        };
+        total_matching = total_matching.saturating_add(rollup.len());
+        let remaining = cap.saturating_sub(rows.len());
+        for (table_schema, table_name, totals) in rollup.iter().take(remaining) {
+            rows.push(UsageExportRow {
+                run_id: run.run_id,
+                pipeline_name: run.pipeline_name.as_ref().to_owned(),
+                read_mode: run.read_mode,
+                table_schema: table_schema.to_owned(),
+                table_name: table_name.to_owned(),
+                status: run.status,
+                started_at: run.started_at,
+                finished_at: run.finished_at,
+                rows_in: totals.rows_in,
+                rows_out: totals.rows_out,
+                bytes_written: totals.bytes_written,
+            });
         }
     }
 
@@ -16167,6 +16477,16 @@ fn build_usage_export(
         from: params.from,
         to: params.to,
     }
+}
+
+#[cfg(test)]
+fn build_usage_export(
+    guard: &StoreInner,
+    params: NormalizedUsageQueryParams,
+    cap: usize,
+) -> UsageExportResult {
+    let (snapshots, overflow_matching) = collect_usage_export_snapshots(guard, params, cap);
+    build_usage_export_from_snapshots(&snapshots, overflow_matching, params, cap)
 }
 
 #[async_trait]
@@ -18340,14 +18660,9 @@ impl MetadataStore for InMemoryStore {
                     run.pipeline_id
                 };
                 guard.set_run_status(run_id, RunStatus::Failed);
-                guard.deactivate_run_indexes(run_id);
+                let deactivated = guard.deactivate_run_indexes(run_id);
 
-                let part_ids: Vec<Uuid> = guard
-                    .partitions_by_run
-                    .get(&run_id)
-                    .map(|entries| entries.iter().map(|&(_, id)| id).collect())
-                    .unwrap_or_default();
-                for part_row_id in part_ids {
+                for part_row_id in deactivated.all_ids() {
                     let transition = guard.partitions.get_mut(&part_row_id).and_then(|part| {
                         if part.status == PartitionStatus::Completed
                             || part.status == PartitionStatus::Failed
@@ -18355,7 +18670,6 @@ impl MetadataStore for InMemoryStore {
                             return None;
                         }
                         let old_status = part.status;
-                        let old_exp = part.lease_expires_at;
                         if old_status == PartitionStatus::Leased {
                             close_active_attempt_interval(
                                 &mut part.attempt_history,
@@ -18371,19 +18685,15 @@ impl MetadataStore for InMemoryStore {
                         part.error_kind = Some("timeout".to_owned());
                         part.error_detail = Some(reason.clone());
                         let finished_at = *part.finished_at.get_or_insert(now);
-                        Some((old_status, old_exp, finished_at))
+                        Some((old_status, finished_at))
                     });
-                    if let Some((old_status, old_exp, finished_at)) = transition {
+                    if let Some((old_status, finished_at)) = transition {
                         guard.record_partition_status_transition(
                             run_id,
                             Some(old_status),
                             PartitionStatus::Failed,
                         );
                         guard.record_partition_finished_at(run_id, finished_at);
-                        if let Some(exp) = old_exp {
-                            guard.lease_expiries.remove(&(exp, part_row_id));
-                            guard.unindex_active_lease_for_run(run_id, exp, part_row_id);
-                        }
                     }
                 }
 
@@ -18569,7 +18879,7 @@ impl MetadataStore for InMemoryStore {
                 let mut pipeline_alert = None;
                 if will_retry {
                     if let Some(next_at) = next_attempt_at {
-                        guard.delayed_retries.insert((next_at, part_row_id));
+                        guard.index_delayed_retry(run_id, next_at, part_row_id);
                     }
                 } else {
                     let transitioned_pid = if let Some(run) = guard.runs.get_mut(&run_id) {
@@ -18586,48 +18896,39 @@ impl MetadataStore for InMemoryStore {
                     } else {
                         None
                     };
-                    let leased_siblings = guard
-                        .leased_partitions_by_run
-                        .remove(&run_id)
-                        .unwrap_or_default();
                     guard.set_run_status(run_id, RunStatus::Failed);
-                    guard.deactivate_run_indexes(run_id);
+                    let deactivated = guard.deactivate_run_indexes(run_id);
 
-                    for (_, sibling_id) in leased_siblings {
+                    for sibling_id in deactivated.leased_ids {
                         if sibling_id == part_row_id {
                             continue;
                         }
-                        let sibling_exp = guard.partitions.get_mut(&sibling_id).and_then(|part| {
-                            if part.status != PartitionStatus::Leased {
-                                return None;
-                            }
-                            let exp = part.lease_expires_at;
-                            close_active_attempt_interval(
-                                &mut part.attempt_history,
-                                now,
-                                PartitionAttemptOutcome::Failed,
-                                Some("timeout".to_owned()),
-                            );
-                            part.status = PartitionStatus::Failed;
-                            part.lease_owner = None;
-                            part.lease_expires_at = None;
-                            part.next_attempt_at = None;
-                            part.error_kind = Some("timeout".to_owned());
-                            part.error_detail = Some(reason.clone());
-                            let finished_at = *part.finished_at.get_or_insert(now);
-                            Some((exp, finished_at))
-                        });
-                        if let Some((exp, finished_at)) = sibling_exp {
+                        let sibling_finished_at =
+                            guard.partitions.get_mut(&sibling_id).and_then(|part| {
+                                if part.status != PartitionStatus::Leased {
+                                    return None;
+                                }
+                                close_active_attempt_interval(
+                                    &mut part.attempt_history,
+                                    now,
+                                    PartitionAttemptOutcome::Failed,
+                                    Some("timeout".to_owned()),
+                                );
+                                part.status = PartitionStatus::Failed;
+                                part.lease_owner = None;
+                                part.lease_expires_at = None;
+                                part.next_attempt_at = None;
+                                part.error_kind = Some("timeout".to_owned());
+                                part.error_detail = Some(reason.clone());
+                                Some(*part.finished_at.get_or_insert(now))
+                            });
+                        if let Some(finished_at) = sibling_finished_at {
                             guard.record_partition_status_transition(
                                 run_id,
                                 Some(PartitionStatus::Leased),
                                 PartitionStatus::Failed,
                             );
                             guard.record_partition_finished_at(run_id, finished_at);
-                            if let Some(exp_ts) = exp {
-                                guard.lease_expiries.remove(&(exp_ts, sibling_id));
-                                guard.unindex_active_lease_for_run(run_id, exp_ts, sibling_id);
-                            }
                         }
                     }
 
@@ -27208,30 +27509,33 @@ impl MetadataStore for InMemoryStore {
                 "abort reason must be non-empty".to_owned(),
             ));
         }
-        self.audited_write(|guard| {
-            let now = Timestamp::now();
-            {
-                let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
-                    resource: "run",
-                    id: run_id.to_string(),
-                })?;
-                if run.status == RunStatus::Committed
-                    || run.status == RunStatus::PostJob
-                    || run.data_committed
+        let mut run = self
+            .audited_write(|guard| {
+                let now = Timestamp::now();
+                let was_active = {
+                    let run = guard.runs.get_mut(&run_id).ok_or(ServerError::NotFound {
+                        resource: "run",
+                        id: run_id.to_string(),
+                    })?;
+                    if run.status == RunStatus::Committed
+                        || run.status == RunStatus::PostJob
+                        || run.data_committed
+                    {
+                        return Err(ServerError::Conflict(
+                            "cannot abort a run whose data snapshot is already committed"
+                                .to_owned(),
+                        ));
+                    }
+                    let active = matches!(run.status, RunStatus::Planned | RunStatus::Running);
+                    run.finished_at = Some(now);
+                    active
+                };
+                guard.set_run_status(run_id, RunStatus::Aborted);
+                let deactivated = guard.deactivate_run_indexes(run_id);
                 {
-                    return Err(ServerError::Conflict(
-                        "cannot abort a run whose data snapshot is already committed".to_owned(),
-                    ));
-                }
-                run.finished_at = Some(now);
-            }
-            guard.set_run_status(run_id, RunStatus::Aborted);
-            guard.deactivate_run_indexes(run_id);
-            {
-                let inner = &mut *guard;
-                if let Some(entries) = inner.partitions_by_run.get(&run_id) {
-                    for (_, part_row_id) in entries {
-                        if let Some(part) = inner.partitions.get_mut(part_row_id)
+                    let inner = &mut *guard;
+                    for part_row_id in deactivated.all_ids() {
+                        if let Some(part) = inner.partitions.get_mut(&part_row_id)
                             && part.status != PartitionStatus::Completed
                         {
                             close_active_attempt_interval(
@@ -27244,35 +27548,57 @@ impl MetadataStore for InMemoryStore {
                             part.lease_expires_at = None;
                         }
                     }
+                    if !was_active
+                        && inner
+                            .partition_counts_by_run
+                            .get(&run_id)
+                            .is_none_or(|counts| counts.leased > 0)
+                        && let Some(entries) = inner.partitions_by_run.get(&run_id)
+                    {
+                        for (_, part_row_id) in entries {
+                            if let Some(part) = inner.partitions.get_mut(part_row_id)
+                                && part.status == PartitionStatus::Leased
+                            {
+                                close_active_attempt_interval(
+                                    &mut part.attempt_history,
+                                    now,
+                                    PartitionAttemptOutcome::Failed,
+                                    Some("aborted".to_owned()),
+                                );
+                                part.lease_owner = None;
+                                part.lease_expires_at = None;
+                            }
+                        }
+                    }
                 }
-            }
 
-            let mut run = guard
-                .runs
-                .get(&run_id)
-                .cloned()
-                .ok_or(ServerError::NotFound {
-                    resource: "run",
-                    id: run_id.to_string(),
-                })?;
-            run.partitions = guard.run_partitions_for(run_id);
-            let audit_event = AuditEvent {
-                actor_id: Some(actor.id()),
-                actor_role: actor.primary_role_label(),
-                action: "run.abort".to_owned(),
-                status: AuditStatus::Failed,
-                error_message: Some(if req.reason.trim().is_empty() {
-                    "run aborted".to_owned()
-                } else {
-                    req.reason.clone()
-                }),
-                resource_kind: "run".to_owned(),
-                resource_id: run_id.to_string(),
-                metadata: json!({"reason": req.reason}),
-            };
-            Ok((run, audit_event))
-        })
-        .await
+                let run = guard
+                    .runs
+                    .get(&run_id)
+                    .cloned()
+                    .ok_or(ServerError::NotFound {
+                        resource: "run",
+                        id: run_id.to_string(),
+                    })?;
+                let audit_event = AuditEvent {
+                    actor_id: Some(actor.id()),
+                    actor_role: actor.primary_role_label(),
+                    action: "run.abort".to_owned(),
+                    status: AuditStatus::Failed,
+                    error_message: Some(if req.reason.trim().is_empty() {
+                        "run aborted".to_owned()
+                    } else {
+                        req.reason.clone()
+                    }),
+                    resource_kind: "run".to_owned(),
+                    resource_id: run_id.to_string(),
+                    metadata: json!({"reason": req.reason}),
+                };
+                Ok((run, audit_event))
+            })
+            .await?;
+        run.partitions = self.read()?.run_partitions_for(run_id);
+        Ok(run)
     }
 
     async fn retry_failed_partitions(
@@ -27493,7 +27819,7 @@ impl MetadataStore for InMemoryStore {
                     guard.unindex_active_lease_for_run(run_id, key.0, key.1);
                 }
                 for key in stale_delayed_retries {
-                    guard.delayed_retries.remove(&key);
+                    guard.remove_delayed_retry(run_id, key.0, key.1);
                 }
 
                 let pending_before = guard
@@ -27547,7 +27873,7 @@ impl MetadataStore for InMemoryStore {
                         guard.index_pending_partition(run_id, partition_id, row_id);
                     }
                     for key in delayed_to_index {
-                        guard.delayed_retries.insert(key);
+                        guard.index_delayed_retry(run_id, key.0, key.1);
                     }
                     for key in active_leases_to_index {
                         guard.lease_expiries.insert(key);
@@ -28046,7 +28372,7 @@ impl MetadataStore for InMemoryStore {
                     None
                 };
                 guard.set_run_status(run_id, RunStatus::Failed);
-                guard.deactivate_run_indexes(run_id);
+                let _ = guard.deactivate_run_indexes(run_id);
 
                 if let Some(pid) = transitioned_pipeline_id {
                     let (alert, auto_disabled_audit) =
@@ -28059,7 +28385,7 @@ impl MetadataStore for InMemoryStore {
             } else if guard.is_run_active(run_id)
                 && let Some(next_at) = next_attempt_at
             {
-                guard.delayed_retries.insert((next_at, partition_row_id));
+                guard.index_delayed_retry(run_id, next_at, partition_row_id);
             }
 
             FailPartitionOutcome {
@@ -28644,8 +28970,27 @@ impl MetadataStore for InMemoryStore {
 
     async fn get_usage_summary(&self, params: UsageQueryParams) -> Result<UsageSummaryResponse> {
         let normalized = params.normalized(Timestamp::now())?;
-        let guard = self.read()?;
-        Ok(build_usage_summary(&guard, normalized))
+        let store = self.clone();
+        #[cfg(test)]
+        let gate = self
+            .usage_query_blocking_gate
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        tokio::task::spawn_blocking(move || {
+            let snapshots = {
+                let guard = store.read()?;
+                collect_usage_summary_snapshots(&guard, normalized)
+            };
+            #[cfg(test)]
+            if let Some((entered, release)) = gate {
+                entered.wait();
+                release.wait();
+            }
+            Ok(build_usage_summary_from_snapshots(&snapshots, normalized))
+        })
+        .await
+        .map_err(|err| ServerError::Internal(format!("usage summary task failed: {err}")))?
     }
 
     async fn list_usage_export(
@@ -28655,8 +29000,32 @@ impl MetadataStore for InMemoryStore {
     ) -> Result<UsageExportResult> {
         let normalized = params.normalized(Timestamp::now())?;
         let cap = max_rows.clamp(1, MAX_USAGE_EXPORT_LIMIT);
-        let guard = self.read()?;
-        Ok(build_usage_export(&guard, normalized, cap))
+        let store = self.clone();
+        #[cfg(test)]
+        let gate = self
+            .usage_query_blocking_gate
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        tokio::task::spawn_blocking(move || {
+            let (snapshots, overflow_matching) = {
+                let guard = store.read()?;
+                collect_usage_export_snapshots(&guard, normalized, cap)
+            };
+            #[cfg(test)]
+            if let Some((entered, release)) = gate {
+                entered.wait();
+                release.wait();
+            }
+            Ok(build_usage_export_from_snapshots(
+                &snapshots,
+                overflow_matching,
+                normalized,
+                cap,
+            ))
+        })
+        .await
+        .map_err(|err| ServerError::Internal(format!("usage export task failed: {err}")))?
     }
 
     async fn verify_audit_log(&self) -> Result<AuditVerifyResponse> {
@@ -32288,7 +32657,7 @@ impl InMemoryStore {
             (part.run_id, false)
         };
 
-        let (old_exp, old_attempt_started, finished_at, completed) = {
+        let (old_exp, old_attempt_started, finished_at, had_write_manifest, completed) = {
             let part =
                 guard
                     .partitions
@@ -32299,6 +32668,7 @@ impl InMemoryStore {
                     })?;
             let old_exp = part.lease_expires_at;
             let old_attempt_started = current_attempt_started_at(part);
+            let had_write_manifest = part.write_manifest.is_some();
             part.status = PartitionStatus::Completed;
             part.write_manifest = Some(req.write_manifest.clone());
             part.lease_owner = None;
@@ -32310,7 +32680,13 @@ impl InMemoryStore {
                 PartitionAttemptOutcome::Completed,
                 None,
             );
-            (old_exp, old_attempt_started, finished_at, part.clone())
+            (
+                old_exp,
+                old_attempt_started,
+                finished_at,
+                had_write_manifest,
+                part.clone(),
+            )
         };
         guard.record_partition_status_transition(
             run_id,
@@ -32338,6 +32714,14 @@ impl InMemoryStore {
             } else {
                 None
             };
+            if !had_write_manifest {
+                guard.record_partition_table_usage(
+                    run_id,
+                    &completed.table_schema,
+                    &completed.table_name,
+                    &req.write_manifest,
+                );
+            }
 
             if let Some(pvid) = policy_version_id
                 && !req.lineage_edges.is_empty()
@@ -32368,7 +32752,7 @@ impl InMemoryStore {
                 };
                 if should_deactivate {
                     guard.set_run_status(run_id, RunStatus::Failed);
-                    guard.deactivate_run_indexes(run_id);
+                    let _ = guard.deactivate_run_indexes(run_id);
                 }
             }
         }
@@ -72769,6 +73153,1519 @@ mod tests {
             Some(pipe_id.to_string().as_str())
         );
         assert_eq!(ev4.event.kind, RealtimeEventKind::PipelineUpdated);
+    }
+
+    fn assert_active_partition_indexes_parity(store: &InMemoryStore, step: &str) {
+        let guard = store.read().expect("read lock");
+        let mut expected_pending: BTreeSet<(String, Uuid)> = BTreeSet::new();
+        let mut expected_pending_by_run: BTreeMap<Uuid, BTreeSet<(String, Uuid)>> = BTreeMap::new();
+        let mut expected_delayed: BTreeSet<(Timestamp, Uuid)> = BTreeSet::new();
+        let mut expected_delayed_by_run: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>> =
+            BTreeMap::new();
+        let mut expected_leased_by_run: BTreeMap<Uuid, BTreeSet<(Timestamp, Uuid)>> =
+            BTreeMap::new();
+        let mut expected_lease_expiries: BTreeSet<(Timestamp, Uuid)> = BTreeSet::new();
+        let mut expected_active_leases_by_pipeline: HashMap<Uuid, BTreeSet<(Timestamp, Uuid)>> =
+            HashMap::new();
+
+        for (&run_id, run) in &guard.runs {
+            if !matches!(run.status, RunStatus::Planned | RunStatus::Running) {
+                continue;
+            }
+            if let Some(entries) = guard.partitions_by_run.get(&run_id) {
+                for (_, row_id) in entries {
+                    let part = guard
+                        .partitions
+                        .get(row_id)
+                        .expect("indexed partition must exist");
+                    match part.status {
+                        PartitionStatus::Pending => {
+                            if let Some(next_at) = part.next_attempt_at {
+                                expected_delayed.insert((next_at, *row_id));
+                                expected_delayed_by_run
+                                    .entry(run_id)
+                                    .or_default()
+                                    .insert((next_at, *row_id));
+                            } else {
+                                expected_pending.insert((part.partition_id.clone(), *row_id));
+                                expected_pending_by_run
+                                    .entry(run_id)
+                                    .or_default()
+                                    .insert((part.partition_id.clone(), *row_id));
+                            }
+                        }
+                        PartitionStatus::Leased => {
+                            if let Some(started) = current_attempt_started_at(part) {
+                                expected_leased_by_run
+                                    .entry(run_id)
+                                    .or_default()
+                                    .insert((started, *row_id));
+                            }
+                            if let Some(exp) = part.lease_expires_at {
+                                if part.attempts < part.max_attempts {
+                                    expected_lease_expiries.insert((exp, *row_id));
+                                }
+                                if let Some(pid) = run.pipeline_id {
+                                    expected_active_leases_by_pipeline
+                                        .entry(pid)
+                                        .or_default()
+                                        .insert((exp, *row_id));
+                                }
+                            }
+                        }
+                        PartitionStatus::Completed | PartitionStatus::Failed => {}
+                    }
+                }
+            }
+        }
+
+        for (run_id, set) in &guard.pending_by_run {
+            assert!(
+                !set.is_empty(),
+                "pending_by_run has empty inner set for run {run_id} at step `{step}`"
+            );
+        }
+        for (run_id, set) in &guard.delayed_retries_by_run {
+            assert!(
+                !set.is_empty(),
+                "delayed_retries_by_run has empty inner set for run {run_id} at step `{step}`"
+            );
+        }
+        for (run_id, set) in &guard.leased_partitions_by_run {
+            assert!(
+                !set.is_empty(),
+                "leased_partitions_by_run has empty inner set for run {run_id} at step `{step}`"
+            );
+        }
+        for (pid, set) in &guard.active_leases_by_pipeline {
+            assert!(
+                !set.is_empty(),
+                "active_leases_by_pipeline has empty inner set for pipeline {pid} at step `{step}`"
+            );
+        }
+
+        assert_eq!(
+            guard.pending_partitions, expected_pending,
+            "pending_partitions drifted at step `{step}`"
+        );
+        assert_eq!(
+            guard.pending_by_run, expected_pending_by_run,
+            "pending_by_run drifted at step `{step}`"
+        );
+        assert_eq!(
+            guard.delayed_retries, expected_delayed,
+            "delayed_retries drifted at step `{step}`"
+        );
+        assert_eq!(
+            guard.delayed_retries_by_run, expected_delayed_by_run,
+            "delayed_retries_by_run drifted at step `{step}`"
+        );
+        assert_eq!(
+            guard.leased_partitions_by_run, expected_leased_by_run,
+            "leased_partitions_by_run drifted at step `{step}`"
+        );
+        assert_eq!(
+            guard.lease_expiries, expected_lease_expiries,
+            "lease_expiries drifted at step `{step}`"
+        );
+        assert_eq!(
+            guard.active_leases_by_pipeline, expected_active_leases_by_pipeline,
+            "active_leases_by_pipeline drifted at step `{step}`"
+        );
+    }
+
+    #[tokio::test]
+    async fn active_partition_indexes_clean_after_all_deactivation_and_retry_paths() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-deact", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-deact", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "deact").await;
+
+        store
+            .update_pipeline(
+                &op,
+                pipe_id,
+                UpdatePipelineRequest {
+                    retry_max_attempts: Some(2),
+                    retry_initial_delay_secs: Some(60),
+                    run_timeout_secs: Some(Some(300)),
+                    partition_timeout_secs: Some(Some(45)),
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect("configure pipeline");
+
+        // --- Path 1: Run timeout with completed + leased + delayed-retry + pending partitions ---
+        let run1 = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(4),
+                    selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
+                },
+            )
+            .await
+            .expect("start run1");
+        let t1 = run1.started_at;
+        let r1p0 = store
+            .lease_next_partition(lease_req("w1", run1.id, 600), t1)
+            .await
+            .expect("lease r1p0")
+            .expect("r1p0");
+        let r1p1 = store
+            .lease_next_partition(lease_req("w2", run1.id, 600), t1)
+            .await
+            .expect("lease r1p1")
+            .expect("r1p1");
+        let _r1p2 = store
+            .lease_next_partition(lease_req("w3", run1.id, 600), t1)
+            .await
+            .expect("lease r1p2")
+            .expect("r1p2");
+        // Complete r1p0, retryable-fail r1p1 (moves to delayed_retries_by_run), leave r1p2 leased, r1p3 pending.
+        store
+            .complete_partition_at(
+                r1p0.id,
+                CompletePartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    write_manifest: crate::models::PartitionWriteManifest {
+                        partition_id: r1p0.partition_id.clone(),
+                        rows_in: 5,
+                        rows_out: 5,
+                        bytes_written: 32,
+                        artifact_ids: vec!["a1".to_owned()],
+                    },
+                    lineage_edges: Vec::new(),
+                    log_entries: Vec::new(),
+                },
+                t1 + SignedDuration::from_secs(1),
+            )
+            .await
+            .expect("complete r1p0");
+        store
+            .fail_partition_at(
+                r1p1.id,
+                FailPartitionRequest {
+                    worker_id: "w2".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "retry me".to_owned(),
+                    retryable: true,
+                    failure_origin: None,
+                    error_category: None,
+                    log_entries: Vec::new(),
+                },
+                t1 + SignedDuration::from_secs(2),
+            )
+            .await
+            .expect("retryable fail r1p1");
+        assert_active_partition_indexes_parity(&store, "run1 before run timeout");
+
+        let outcomes = store
+            .reap_timed_out_executions(t1 + SignedDuration::from_secs(301))
+            .await
+            .expect("run1 timeout");
+        assert_eq!(outcomes.len(), 1);
+        assert!(matches!(
+            &outcomes[0],
+            TimeoutWatchdogOutcome::RunTimedOut { run, .. } if run.id == run1.id
+        ));
+        assert_active_partition_indexes_parity(&store, "run1 after run timeout");
+        assert_partition_counts_match_recount(&store, run1.id, "run1 after run timeout");
+        let run1_after = store.get_run(run1.id).await.expect("get run1");
+        assert_eq!(
+            run1_after
+                .partitions
+                .iter()
+                .filter(|p| p.status == PartitionStatus::Completed)
+                .count(),
+            1
+        );
+        assert_eq!(
+            run1_after
+                .partitions
+                .iter()
+                .filter(|p| p.status == PartitionStatus::Failed)
+                .count(),
+            3
+        );
+
+        // --- Path 2: Terminal partition timeout with leased sibling + delayed retry + pending ---
+        let run2 = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(4),
+                    selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
+                },
+            )
+            .await
+            .expect("start run2");
+        let t2 = run2.started_at;
+        let r2p0 = store
+            .lease_next_partition(lease_req("w1", run2.id, 600), t2)
+            .await
+            .expect("lease r2p0")
+            .expect("r2p0");
+        let r2p1 = store
+            .lease_next_partition(lease_req("w2", run2.id, 600), t2)
+            .await
+            .expect("lease r2p1")
+            .expect("r2p1");
+        // Fail r2p0 once (moves to delayed retry), then re-lease once due so attempts == max_attempts (2).
+        let r2p0_fail1 = store
+            .fail_partition_at(
+                r2p0.id,
+                FailPartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "first fail".to_owned(),
+                    retryable: true,
+                    failure_origin: None,
+                    error_category: None,
+                    log_entries: Vec::new(),
+                },
+                t2 + SignedDuration::from_secs(1),
+            )
+            .await
+            .expect("first fail r2p0");
+        let r2p0_due_at = r2p0_fail1
+            .partition
+            .next_attempt_at
+            .expect("r2p0 next_attempt_at");
+        // Fail r2p1 later so it remains in delayed_retries_by_run while r2p0 times out terminally.
+        store
+            .fail_partition_at(
+                r2p1.id,
+                FailPartitionRequest {
+                    worker_id: "w2".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "delayed sibling".to_owned(),
+                    retryable: true,
+                    failure_origin: None,
+                    error_category: None,
+                    log_entries: Vec::new(),
+                },
+                t2 + SignedDuration::from_secs(20),
+            )
+            .await
+            .expect("delayed fail r2p1");
+        // Complete r2p3 before r2p0 is due, then re-lease r2p0 at r2p0_due_at, then lease sibling r2p2
+        // at r2p0_due_at + 20s so only r2p0 exceeds partition_timeout_secs (45s) at r2p0_due_at + 46s.
+        let r2p3 = store
+            .lease_next_partition(
+                lease_req("w4", run2.id, 600),
+                t2 + SignedDuration::from_secs(2),
+            )
+            .await
+            .expect("lease r2p3")
+            .expect("r2p3");
+        store
+            .complete_partition_at(
+                r2p3.id,
+                CompletePartitionRequest {
+                    worker_id: "w4".to_owned(),
+                    write_manifest: crate::models::PartitionWriteManifest {
+                        partition_id: r2p3.partition_id.clone(),
+                        rows_in: 1,
+                        rows_out: 1,
+                        bytes_written: 8,
+                        artifact_ids: vec!["a2".to_owned()],
+                    },
+                    lineage_edges: Vec::new(),
+                    log_entries: Vec::new(),
+                },
+                t2 + SignedDuration::from_secs(3),
+            )
+            .await
+            .expect("complete r2p3");
+        let r2p0_att2 = store
+            .lease_next_partition(lease_req("w1", run2.id, 600), r2p0_due_at)
+            .await
+            .expect("re-lease r2p0")
+            .expect("r2p0 att2");
+        assert_eq!(r2p0_att2.id, r2p0.id);
+        assert_eq!(r2p0_att2.attempts, 2);
+        let r2p2 = store
+            .lease_next_partition(
+                lease_req("w3", run2.id, 600),
+                r2p0_due_at + SignedDuration::from_secs(20),
+            )
+            .await
+            .expect("lease r2p2")
+            .expect("r2p2");
+        assert_active_partition_indexes_parity(&store, "run2 before terminal partition timeout");
+
+        // Advance past partition_timeout_secs (45s) for r2p0_att2 (started at r2p0_due_at).
+        let pt_outcomes = store
+            .reap_timed_out_executions(r2p0_due_at + SignedDuration::from_secs(46))
+            .await
+            .expect("run2 terminal partition timeout");
+        assert_eq!(pt_outcomes.len(), 1);
+        assert!(matches!(
+            &pt_outcomes[0],
+            TimeoutWatchdogOutcome::PartitionTimedOut {
+                will_retry: false,
+                ..
+            }
+        ));
+        assert_active_partition_indexes_parity(&store, "run2 after terminal partition timeout");
+        assert_partition_counts_match_recount(&store, run2.id, "run2 after partition timeout");
+        let run2_after = store.get_run(run2.id).await.expect("get run2");
+        assert_eq!(run2_after.status, RunStatus::Failed);
+        let r2p2_after = run2_after
+            .partitions
+            .iter()
+            .find(|p| p.id == r2p2.id)
+            .expect("r2p2");
+        assert_eq!(r2p2_after.status, PartitionStatus::Failed);
+        assert!(r2p2_after.lease_expires_at.is_none());
+
+        // --- Path 3 & 4: Terminal fail_partition_at -> retry_failed_partitions -> abort_run ---
+        let run3 = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(4),
+                    selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
+                },
+            )
+            .await
+            .expect("start run3");
+        let t3 = run3.started_at;
+        let r3p0 = store
+            .lease_next_partition(lease_req("w1", run3.id, 600), t3)
+            .await
+            .expect("lease r3p0")
+            .expect("r3p0");
+        let r3p1 = store
+            .lease_next_partition(lease_req("w2", run3.id, 600), t3)
+            .await
+            .expect("lease r3p1")
+            .expect("r3p1");
+        let r3p2 = store
+            .lease_next_partition(lease_req("w3", run3.id, 600), t3)
+            .await
+            .expect("lease r3p2")
+            .expect("r3p2");
+        // Put r3p1 into delayed_retries_by_run, leave r3p2 leased and r3p3 pending.
+        store
+            .fail_partition_at(
+                r3p1.id,
+                FailPartitionRequest {
+                    worker_id: "w2".to_owned(),
+                    error_kind: "transient".to_owned(),
+                    error_detail: "delayed retry".to_owned(),
+                    retryable: true,
+                    failure_origin: None,
+                    error_category: None,
+                    log_entries: Vec::new(),
+                },
+                t3 + SignedDuration::from_secs(1),
+            )
+            .await
+            .expect("retryable fail r3p1");
+        assert_active_partition_indexes_parity(&store, "run3 before terminal fail_partition_at");
+
+        // Fail r3p0 non-retryably (terminal failure while r3p1 is delayed, r3p2 leased, r3p3 pending).
+        store
+            .fail_partition_at(
+                r3p0.id,
+                FailPartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    error_kind: "fatal".to_owned(),
+                    error_detail: "terminal".to_owned(),
+                    retryable: false,
+                    failure_origin: None,
+                    error_category: None,
+                    log_entries: Vec::new(),
+                },
+                t3 + SignedDuration::from_secs(2),
+            )
+            .await
+            .expect("terminal fail r3p0");
+        assert_active_partition_indexes_parity(&store, "run3 after terminal fail_partition_at");
+
+        // Reactivate failed run3 via retry_failed_partitions: must re-index delayed retry r3p1
+        // and still-leased sibling r3p2.
+        store
+            .retry_failed_partitions(
+                &op,
+                run3.id,
+                RetryFailedPartitionsRequest {
+                    partition_ids: Some(vec![r3p0.partition_id.clone()]),
+                    additional_attempts: Some(1),
+                    reset_checkpoint: false,
+                },
+            )
+            .await
+            .expect("retry_failed_partitions run3");
+        assert_active_partition_indexes_parity(&store, "run3 after retry_failed_partitions");
+
+        // Abort active run3 and verify hydrated partitions + clean indexes.
+        let aborted3 = store
+            .abort_run(
+                &op,
+                run3.id,
+                AbortRunRequest {
+                    reason: "operator abort after retry".to_owned(),
+                },
+            )
+            .await
+            .expect("abort run3");
+        assert_eq!(aborted3.status, RunStatus::Aborted);
+        assert_eq!(aborted3.partitions.len(), 4);
+        assert_active_partition_indexes_parity(&store, "run3 after abort_run");
+        let r3p2_aborted = aborted3
+            .partitions
+            .iter()
+            .find(|p| p.id == r3p2.id)
+            .expect("r3p2");
+        assert!(r3p2_aborted.lease_owner.is_none());
+        assert!(r3p2_aborted.lease_expires_at.is_none());
+        assert_eq!(
+            r3p2_aborted
+                .attempt_history
+                .last()
+                .expect("attempt")
+                .error_kind
+                .as_deref(),
+            Some("aborted")
+        );
+
+        // --- Path 5: complete_partition_at failing a run after another partition failed ---
+        let run4 = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                    selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
+                },
+            )
+            .await
+            .expect("start run4");
+        let t4 = run4.started_at;
+        let r4p0 = store
+            .lease_next_partition(lease_req("w1", run4.id, 600), t4)
+            .await
+            .expect("lease r4p0")
+            .expect("r4p0");
+        let r4p1 = store
+            .lease_next_partition(lease_req("w2", run4.id, 600), t4)
+            .await
+            .expect("lease r4p1")
+            .expect("r4p1");
+        // Mark r4p0 terminally failed while keeping run4 Running via retry_failed_partitions?
+        // Actually set r4p0 to Failed directly under write lock (simulating a partial-retry run
+        // where only one failed partition was retried while another remained Failed).
+        {
+            let mut guard = store.write().expect("write lock");
+            let p0 = guard.partitions.get_mut(&r4p0.id).expect("r4p0");
+            let exp = p0.lease_expires_at;
+            let started = current_attempt_started_at(p0);
+            p0.status = PartitionStatus::Failed;
+            p0.lease_owner = None;
+            p0.lease_expires_at = None;
+            p0.finished_at = Some(t4 + SignedDuration::from_secs(1));
+            guard.record_partition_status_transition(
+                run4.id,
+                Some(PartitionStatus::Leased),
+                PartitionStatus::Failed,
+            );
+            if let Some(s) = started {
+                guard.remove_leased_partition(run4.id, s, r4p0.id);
+            }
+            if let Some(e) = exp {
+                guard.lease_expiries.remove(&(e, r4p0.id));
+                guard.unindex_active_lease_for_run(run4.id, e, r4p0.id);
+            }
+        }
+        assert_active_partition_indexes_parity(&store, "run4 before complete_partition_at failure");
+        store
+            .complete_partition_at(
+                r4p1.id,
+                CompletePartitionRequest {
+                    worker_id: "w2".to_owned(),
+                    write_manifest: crate::models::PartitionWriteManifest {
+                        partition_id: r4p1.partition_id.clone(),
+                        rows_in: 10,
+                        rows_out: 10,
+                        bytes_written: 64,
+                        artifact_ids: vec!["a4".to_owned()],
+                    },
+                    lineage_edges: Vec::new(),
+                    log_entries: Vec::new(),
+                },
+                t4 + SignedDuration::from_secs(2),
+            )
+            .await
+            .expect("complete r4p1");
+        let run4_after = store.get_run(run4.id).await.expect("get run4");
+        assert_eq!(run4_after.status, RunStatus::Failed);
+        assert_active_partition_indexes_parity(&store, "run4 after complete_partition_at failure");
+
+        // --- Path 6: abort_run on an already-Failed run with a still-leased sibling ---
+        let run5 = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                    selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
+                },
+            )
+            .await
+            .expect("start run5");
+        let t5 = run5.started_at;
+        let r5p0 = store
+            .lease_next_partition(lease_req("w1", run5.id, 600), t5)
+            .await
+            .expect("lease r5p0")
+            .expect("r5p0");
+        let r5p1 = store
+            .lease_next_partition(lease_req("w2", run5.id, 600), t5)
+            .await
+            .expect("lease r5p1")
+            .expect("r5p1");
+        // Fail r5p0 terminally while r5p1 stays Leased.
+        store
+            .fail_partition_at(
+                r5p0.id,
+                FailPartitionRequest {
+                    worker_id: "w1".to_owned(),
+                    error_kind: "fatal".to_owned(),
+                    error_detail: "terminal".to_owned(),
+                    retryable: false,
+                    failure_origin: None,
+                    error_category: None,
+                    log_entries: Vec::new(),
+                },
+                t5 + SignedDuration::from_secs(1),
+            )
+            .await
+            .expect("terminal fail r5p0");
+        assert_active_partition_indexes_parity(&store, "run5 after fail before abort");
+
+        let aborted5 = store
+            .abort_run(
+                &op,
+                run5.id,
+                AbortRunRequest {
+                    reason: "abort failed run with leased sibling".to_owned(),
+                },
+            )
+            .await
+            .expect("abort failed run5");
+        assert_eq!(aborted5.status, RunStatus::Aborted);
+        let r5p1_after = aborted5
+            .partitions
+            .iter()
+            .find(|p| p.id == r5p1.id)
+            .expect("r5p1");
+        assert!(r5p1_after.lease_owner.is_none());
+        assert!(r5p1_after.lease_expires_at.is_none());
+        assert_eq!(
+            r5p1_after
+                .attempt_history
+                .last()
+                .expect("attempt")
+                .error_kind
+                .as_deref(),
+            Some("aborted")
+        );
+        assert_active_partition_indexes_parity(&store, "run5 after abort_run on failed run");
+    }
+
+    fn rollup_to_btree(
+        rollup: Option<&Arc<RunTableUsageRollup>>,
+    ) -> BTreeMap<(String, String), (u64, u64, u64)> {
+        let Some(rollup) = rollup else {
+            return BTreeMap::new();
+        };
+        rollup
+            .iter()
+            .map(|(s, t, totals)| {
+                (
+                    (s.to_owned(), t.to_owned()),
+                    (totals.rows_in, totals.rows_out, totals.bytes_written),
+                )
+            })
+            .collect()
+    }
+
+    async fn setup_multi_table_usage_pipeline(
+        store: &InMemoryStore,
+        op: &AuthUser,
+        approver: &AuthUser,
+    ) -> Uuid {
+        use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule};
+
+        let conn = store
+            .create_connection(
+                op,
+                CreateConnectionRequest {
+                    name: "usage-rollup-src".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "pg-synth.local", "database": "synth"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("conn");
+        let sink = store
+            .create_sink(
+                op,
+                CreateSinkRequest {
+                    name: "usage-rollup-sink".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({"host": "ch-synth.local", "database": "synth"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("sink");
+        let policy = store
+            .create_policy(
+                op,
+                CreatePolicyRequest {
+                    name: "usage-rollup-policy".to_owned(),
+                    description: "synthetic usage rollup policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("policy");
+        let tables = [
+            ("dbo", "orders"),
+            ("dbo", "accounts"),
+            ("analytics", "events"),
+        ]
+        .into_iter()
+        .map(|(schema, name)| PolicyTableRule {
+            mode: crate::models::TableMode::DeIdentify,
+            incremental: None,
+            schema_name: schema.to_owned(),
+            table_name: name.to_owned(),
+            entity_type: None,
+            entity_key_column: None,
+            columns: vec![PolicyColumnRule {
+                column: "id".to_owned(),
+                classification: Some(ClassificationLabel::Public),
+                action: ColumnAction::Keep,
+                entity_type: None,
+                key_name: None,
+                transform_params: None,
+                preset_id: None,
+                comment: None,
+                fk_override: false,
+            }],
+            rows: Vec::new(),
+        })
+        .collect();
+        let pv = store
+            .create_policy_version(
+                op,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        subsetting: None,
+                        tables,
+                        virtual_foreign_keys: Vec::new(),
+                    },
+                },
+            )
+            .await
+            .expect("pv");
+        store
+            .submit_policy_version(op, policy.id, pv.version)
+            .await
+            .expect("submit");
+        store
+            .approve_policy_version(
+                approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved for synthetic usage rollup test".to_owned(),
+                },
+            )
+            .await
+            .expect("approve");
+        let pipe = store
+            .create_pipeline(
+                op,
+                CreatePipelineRequest {
+                    name: "usage-rollup-pipe".to_owned(),
+                    connection_id: conn.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    sink_id: sink.id,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                    memory_limit_bytes: None,
+                },
+            )
+            .await
+            .expect("pipe");
+        pipe.id
+    }
+
+    async fn complete_all_run_partitions_and_verify_rollup(
+        store: &InMemoryStore,
+        run_id: Uuid,
+        t0: Timestamp,
+    ) -> Vec<(Uuid, crate::models::PartitionWriteManifest)> {
+        use crate::models::{CompletePartitionRequest, PartitionWriteManifest};
+
+        let mut completed_parts = Vec::new();
+        let mut idx = 0u64;
+        while let Some(part) = store
+            .lease_next_partition(lease_req("worker-usage", run_id, 120), t0)
+            .await
+            .expect("lease")
+        {
+            idx += 1;
+            let manifest = PartitionWriteManifest {
+                partition_id: part.partition_id.clone(),
+                rows_in: idx * 100,
+                rows_out: idx * 90,
+                bytes_written: idx * 1024,
+                artifact_ids: vec![format!("art-{idx}")],
+            };
+            store
+                .complete_partition_at(
+                    part.id,
+                    CompletePartitionRequest {
+                        worker_id: "worker-usage".to_owned(),
+                        write_manifest: manifest.clone(),
+                        lineage_edges: Vec::new(),
+                        log_entries: Vec::new(),
+                    },
+                    t0 + SignedDuration::from_secs(idx.cast_signed()),
+                )
+                .await
+                .expect("complete");
+            completed_parts.push((part.id, manifest));
+
+            let guard = store.read().expect("read");
+            assert_eq!(
+                rollup_to_btree(guard.table_usage_by_run.get(&run_id)),
+                aggregate_run_partition_tables(&guard, run_id),
+            );
+        }
+        completed_parts
+    }
+
+    #[tokio::test]
+    async fn table_usage_by_run_matches_partition_scan_across_completions_replays_and_multi_table_runs()
+     {
+        use crate::models::CompletePartitionRequest;
+
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(
+            &store,
+            "op-usage-rollup",
+            vec![Role::DataSteward, Role::Operator],
+        )
+        .await;
+        let approver = mk_fast_user(&store, "app-usage-rollup", vec![Role::Approver]).await;
+        let pipe_id = setup_multi_table_usage_pipeline(&store, &op, &approver).await;
+
+        // Run 1: no completed partitions -> empty rollup matching scan.
+        let run_empty = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                    selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
+                },
+            )
+            .await
+            .expect("start run_empty");
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                rollup_to_btree(guard.table_usage_by_run.get(&run_empty.id)),
+                aggregate_run_partition_tables(&guard, run_empty.id),
+            );
+            assert!(!guard.table_usage_by_run.contains_key(&run_empty.id));
+        }
+
+        // Run 2: multi-table, multi-partition run with idempotent replay and conflicting replay.
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                    selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
+                },
+            )
+            .await
+            .expect("start run");
+        let completed_parts =
+            complete_all_run_partitions_and_verify_rollup(&store, run.id, run.started_at).await;
+        assert_eq!(completed_parts.len(), 6);
+
+        // Idempotent replay must not double-count.
+        let (first_id, first_manifest) = completed_parts[0].clone();
+        store
+            .complete_partition_at(
+                first_id,
+                CompletePartitionRequest {
+                    worker_id: "worker-usage".to_owned(),
+                    write_manifest: first_manifest.clone(),
+                    lineage_edges: Vec::new(),
+                    log_entries: Vec::new(),
+                },
+                run.started_at + SignedDuration::from_secs(99),
+            )
+            .await
+            .expect("idempotent replay");
+
+        // Conflicting replay with a different manifest must fail and leave rollup intact.
+        let mut altered = first_manifest;
+        altered.rows_in += 1;
+        assert!(
+            store
+                .complete_partition_at(
+                    first_id,
+                    CompletePartitionRequest {
+                        worker_id: "worker-usage".to_owned(),
+                        write_manifest: altered,
+                        lineage_edges: Vec::new(),
+                        log_entries: Vec::new(),
+                    },
+                    run.started_at + SignedDuration::from_secs(100),
+                )
+                .await
+                .is_err()
+        );
+
+        let expected_from_scan = {
+            let guard = store.read().expect("read");
+            let from_scan = aggregate_run_partition_tables(&guard, run.id);
+            assert_eq!(
+                rollup_to_btree(guard.table_usage_by_run.get(&run.id)),
+                from_scan,
+            );
+            from_scan
+        };
+        assert_eq!(expected_from_scan.len(), 3);
+
+        // Clear partitions_by_run to prove build_usage_summary and build_usage_export do not scan it.
+        let query = UsageQueryParams {
+            include_non_committed: true,
+            ..Default::default()
+        };
+        let summary_before = store
+            .get_usage_summary(query.clone())
+            .await
+            .expect("summary before");
+        let export_before = store
+            .list_usage_export(query.clone(), 100)
+            .await
+            .expect("export before");
+        {
+            let mut guard = store.write().expect("write");
+            guard.partitions_by_run.clear();
+        }
+        let summary_after = store
+            .get_usage_summary(query.clone())
+            .await
+            .expect("summary after");
+        let export_after = store
+            .list_usage_export(query, 100)
+            .await
+            .expect("export after");
+        assert_eq!(summary_before.tables, summary_after.tables);
+        assert_eq!(summary_before.pipelines, summary_after.pipelines);
+        assert_eq!(export_before.rows.len(), export_after.rows.len());
+        assert_eq!(export_before.total_matching, export_after.total_matching);
+        assert_eq!(export_before.total_matching, 4); // 1 empty run + 3 tables in run 2
+    }
+
+    fn legacy_build_usage_summary(
+        guard: &StoreInner,
+        params: NormalizedUsageQueryParams,
+    ) -> UsageSummaryResponse {
+        let matched_runs = matching_usage_runs(guard, params);
+        let mut total_runs = 0u64;
+        let mut total_rows_in = 0u64;
+        let mut total_rows_out = 0u64;
+        let mut total_bytes_written = 0u64;
+        let mut pipeline_map: BTreeMap<(Option<Uuid>, String), PipelineUsageRollup> =
+            BTreeMap::new();
+        let mut table_map: BTreeMap<(String, String, PlannedReadMode), TableUsageRollup> =
+            BTreeMap::new();
+
+        for run in matched_runs {
+            total_runs = total_runs.saturating_add(1);
+            total_rows_in = total_rows_in.saturating_add(run.rows_in);
+            total_rows_out = total_rows_out.saturating_add(run.rows_out);
+            total_bytes_written = total_bytes_written.saturating_add(run.bytes_written);
+            let (pipeline_name, deleted) = resolve_usage_pipeline_identity(guard, run);
+            let active_pipeline = run.pipeline_id.and_then(|pid| guard.pipelines.get(&pid));
+            let conn_id = run
+                .connection_id
+                .or_else(|| active_pipeline.map(|p| p.connection_id));
+            let sink_id = run.sink_id.or_else(|| active_pipeline.map(|p| p.sink_id));
+            let p_key = (
+                if deleted { None } else { run.pipeline_id },
+                pipeline_name.clone(),
+            );
+            let p_entry = pipeline_map
+                .entry(p_key)
+                .or_insert_with(|| PipelineUsageRollup {
+                    pipeline_id: if deleted { None } else { run.pipeline_id },
+                    pipeline_name,
+                    deleted,
+                    connection_id: conn_id,
+                    sink_id,
+                    read_mode: run.read_mode,
+                    run_count: 0,
+                    rows_in: 0,
+                    rows_out: 0,
+                    bytes_written: 0,
+                    last_run_at: None,
+                });
+            p_entry.run_count = p_entry.run_count.saturating_add(1);
+            p_entry.rows_in = p_entry.rows_in.saturating_add(run.rows_in);
+            p_entry.rows_out = p_entry.rows_out.saturating_add(run.rows_out);
+            p_entry.bytes_written = p_entry.bytes_written.saturating_add(run.bytes_written);
+            if p_entry
+                .last_run_at
+                .is_none_or(|prev| run.started_at >= prev)
+            {
+                p_entry.last_run_at = Some(run.started_at);
+                p_entry.read_mode = run.read_mode;
+                if conn_id.is_some() {
+                    p_entry.connection_id = conn_id;
+                }
+                if sink_id.is_some() {
+                    p_entry.sink_id = sink_id;
+                }
+            }
+            for ((schema, table), (r_in, r_out, b_written)) in
+                aggregate_run_partition_tables(guard, run.id)
+            {
+                let t_key = (schema.clone(), table.clone(), run.read_mode);
+                let t_entry = table_map.entry(t_key).or_insert_with(|| TableUsageRollup {
+                    table_schema: schema,
+                    table_name: table,
+                    read_mode: run.read_mode,
+                    run_count: 0,
+                    rows_in: 0,
+                    rows_out: 0,
+                    bytes_written: 0,
+                    last_run_at: None,
+                });
+                t_entry.run_count = t_entry.run_count.saturating_add(1);
+                t_entry.rows_in = t_entry.rows_in.saturating_add(r_in);
+                t_entry.rows_out = t_entry.rows_out.saturating_add(r_out);
+                t_entry.bytes_written = t_entry.bytes_written.saturating_add(b_written);
+                if t_entry
+                    .last_run_at
+                    .is_none_or(|prev| run.started_at >= prev)
+                {
+                    t_entry.last_run_at = Some(run.started_at);
+                }
+            }
+        }
+        let mut pipelines: Vec<PipelineUsageRollup> = pipeline_map.into_values().collect();
+        pipelines.sort_by(|a, b| {
+            b.bytes_written
+                .cmp(&a.bytes_written)
+                .then_with(|| b.rows_out.cmp(&a.rows_out))
+                .then_with(|| a.pipeline_name.cmp(&b.pipeline_name))
+        });
+        let mut tables: Vec<TableUsageRollup> = table_map.into_values().collect();
+        tables.sort_by(|a, b| {
+            b.bytes_written
+                .cmp(&a.bytes_written)
+                .then_with(|| b.rows_out.cmp(&a.rows_out))
+                .then_with(|| a.table_schema.cmp(&b.table_schema))
+                .then_with(|| a.table_name.cmp(&b.table_name))
+        });
+        UsageSummaryResponse {
+            from: params.from,
+            to: params.to,
+            include_non_committed: params.include_non_committed,
+            total_runs,
+            rows_in: total_rows_in,
+            rows_out: total_rows_out,
+            bytes_written: total_bytes_written,
+            pipelines,
+            tables,
+        }
+    }
+
+    fn legacy_build_usage_export(
+        guard: &StoreInner,
+        params: NormalizedUsageQueryParams,
+        cap: usize,
+    ) -> UsageExportResult {
+        let matched_runs = matching_usage_runs(guard, params);
+        let mut rows = Vec::with_capacity(matched_runs.len().min(cap));
+        let mut total_matching = 0usize;
+        for run in matched_runs {
+            let (pipeline_name, _) = resolve_usage_pipeline_identity(guard, run);
+            let per_table = aggregate_run_partition_tables(guard, run.id);
+            if per_table.is_empty() {
+                total_matching = total_matching.saturating_add(1);
+                if rows.len() < cap {
+                    rows.push(UsageExportRow {
+                        run_id: run.id,
+                        pipeline_name,
+                        read_mode: run.read_mode,
+                        table_schema: String::new(),
+                        table_name: String::new(),
+                        status: run.status,
+                        started_at: run.started_at,
+                        finished_at: run.finished_at,
+                        rows_in: run.rows_in,
+                        rows_out: run.rows_out,
+                        bytes_written: run.bytes_written,
+                    });
+                }
+            } else {
+                for ((table_schema, table_name), (rows_in, rows_out, bytes_written)) in per_table {
+                    total_matching = total_matching.saturating_add(1);
+                    if rows.len() < cap {
+                        rows.push(UsageExportRow {
+                            run_id: run.id,
+                            pipeline_name: pipeline_name.clone(),
+                            read_mode: run.read_mode,
+                            table_schema,
+                            table_name,
+                            status: run.status,
+                            started_at: run.started_at,
+                            finished_at: run.finished_at,
+                            rows_in,
+                            rows_out,
+                            bytes_written,
+                        });
+                    }
+                }
+            }
+        }
+        UsageExportResult {
+            truncated: total_matching > rows.len(),
+            total_matching,
+            rows,
+            from: params.from,
+            to: params.to,
+        }
+    }
+
+    fn seed_usage_benchmark_history(
+        store: &InMemoryStore,
+        pipe_id: Uuid,
+        actor_id: Uuid,
+        num_runs: usize,
+        partitions_per_run: usize,
+    ) {
+        use crate::models::PartitionWriteManifest;
+
+        let tables = [
+            ("dbo", "orders"),
+            ("dbo", "accounts"),
+            ("dbo", "invoices"),
+            ("analytics", "events"),
+            ("analytics", "sessions"),
+        ];
+        let t0 = Timestamp::now() - SignedDuration::from_hours(24);
+        let mut guard = store.write().expect("write");
+        for r in 0..num_runs {
+            let run_id = Uuid::new_v4();
+            let started_at = t0 + SignedDuration::from_secs(i64::try_from(r).expect("i64"));
+            let mut by_run = BTreeSet::new();
+            let mut run_rows_in = 0u64;
+            let mut run_rows_out = 0u64;
+            let mut run_bytes = 0u64;
+            for p in 0..partitions_per_run {
+                let (schema, table) = tables[p % tables.len()];
+                let part_id = Uuid::new_v4();
+                let part_key = format!("{schema}.{table}:p{p:04}");
+                let manifest = PartitionWriteManifest {
+                    partition_id: part_key.clone(),
+                    rows_in: 100,
+                    rows_out: 95,
+                    bytes_written: 4096,
+                    artifact_ids: Vec::new(),
+                };
+                run_rows_in += manifest.rows_in;
+                run_rows_out += manifest.rows_out;
+                run_bytes += manifest.bytes_written;
+                guard.record_partition_table_usage(run_id, schema, table, &manifest);
+                by_run.insert((part_key.clone(), part_id));
+                guard.partitions.insert(
+                    part_id,
+                    RunPartition {
+                        id: part_id,
+                        run_id,
+                        partition_id: part_key,
+                        table_schema: schema.to_owned(),
+                        table_name: table.to_owned(),
+                        spec: json!({}),
+                        status: PartitionStatus::Completed,
+                        lease_owner: None,
+                        lease_expires_at: None,
+                        next_attempt_at: None,
+                        attempts: 1,
+                        max_attempts: DEFAULT_MAX_ATTEMPTS,
+                        checkpoint: None,
+                        write_manifest: Some(manifest),
+                        error_kind: None,
+                        error_detail: None,
+                        failure_origin: None,
+                        error_category: None,
+                        started_at: Some(started_at),
+                        finished_at: Some(started_at + SignedDuration::from_secs(1)),
+                        wave_index: None,
+                        attempt_history: Vec::new(),
+                        memory_limit_bytes: None,
+                    },
+                );
+            }
+            guard.partitions_by_run.insert(run_id, by_run);
+            guard.insert_run(Run {
+                id: run_id,
+                pipeline_id: Some(pipe_id),
+                pipeline_name: Some("bench-pipe".to_owned()),
+                connection_id: None,
+                sink_id: None,
+                policy_id: None,
+                snapshot_id: None,
+                policy_version_id: Uuid::new_v4(),
+                status: RunStatus::Committed,
+                read_mode: PlannedReadMode::Selective,
+                stage_id: None,
+                commit_id: None,
+                key_versions: BTreeMap::new(),
+                rows_in: run_rows_in,
+                rows_out: run_rows_out,
+                bytes_written: run_bytes,
+                triggered_by: actor_id,
+                started_at,
+                finished_at: Some(started_at + SignedDuration::from_secs(2)),
+                commit_started_at: None,
+                commit_finished_at: None,
+                post_job_started_at: None,
+                wave_order: Vec::new(),
+                partitions_total: u32::try_from(partitions_per_run).unwrap_or(u32::MAX),
+                partitions_completed: u32::try_from(partitions_per_run).unwrap_or(u32::MAX),
+                data_committed: true,
+                post_job_results: Vec::new(),
+                partitions: Vec::new(),
+                destination_namespace_mode: None,
+                destination_namespace_format: None,
+                destination_table_prefix: None,
+                destination_targets: Vec::new(),
+                selected_tables: None,
+                policy_tables_total: None,
+                clear_only: false,
+                failure_reason: None,
+                diagnostic_logging: false,
+                diagnostic_expires_at: None,
+                diagnostic_reason: None,
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_table_rollups_outperform_partition_scan_for_summary_and_export() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(
+            &store,
+            "op-usage-bench",
+            vec![Role::DataSteward, Role::Operator],
+        )
+        .await;
+        let approver = mk_fast_user(&store, "app-usage-bench", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "ubench").await;
+
+        let (num_runs, partitions_per_run) = if cfg!(debug_assertions) {
+            (2_000usize, 100usize)
+        } else {
+            (2_000usize, 200usize)
+        };
+        seed_usage_benchmark_history(&store, pipe_id, op.id(), num_runs, partitions_per_run);
+
+        let params = UsageQueryParams::default();
+        let normalized = params.normalized(Timestamp::now()).expect("normalize");
+        let export_cap = 500usize;
+
+        // Baseline (legacy partition scan holding StoreInner read lock across full aggregation)
+        let t_legacy_summary = std::time::Instant::now();
+        let legacy_summary = {
+            let guard = store.read().expect("read");
+            legacy_build_usage_summary(&guard, normalized)
+        };
+        let legacy_summary_dur = t_legacy_summary.elapsed();
+
+        let t_legacy_export = std::time::Instant::now();
+        let legacy_export = {
+            let guard = store.read().expect("read");
+            legacy_build_usage_export(&guard, normalized, export_cap)
+        };
+        let legacy_export_dur = t_legacy_export.elapsed();
+
+        // Optimized: measure short read-lock hold time + full async query latency
+        let t_opt_summary_lock = std::time::Instant::now();
+        let summary_snaps = {
+            let guard = store.read().expect("read");
+            collect_usage_summary_snapshots(&guard, normalized)
+        };
+        let opt_summary_lock_dur = t_opt_summary_lock.elapsed();
+        drop(summary_snaps);
+
+        let t_opt_summary = std::time::Instant::now();
+        let opt_summary = store
+            .get_usage_summary(params.clone())
+            .await
+            .expect("opt summary");
+        let opt_summary_dur = t_opt_summary.elapsed();
+
+        let t_opt_export_lock = std::time::Instant::now();
+        let export_snaps = {
+            let guard = store.read().expect("read");
+            collect_usage_export_snapshots(&guard, normalized, export_cap)
+        };
+        let opt_export_lock_dur = t_opt_export_lock.elapsed();
+        drop(export_snaps);
+
+        let t_opt_export = std::time::Instant::now();
+        let opt_export = store
+            .list_usage_export(params, export_cap)
+            .await
+            .expect("opt export");
+        let opt_export_dur = t_opt_export.elapsed();
+
+        // Also verify synchronous build_usage_summary helper matches.
+        let sync_summary = {
+            let guard = store.read().expect("read");
+            build_usage_summary(&guard, normalized)
+        };
+
+        assert_eq!(opt_summary.total_runs, legacy_summary.total_runs);
+        assert_eq!(opt_summary.rows_in, legacy_summary.rows_in);
+        assert_eq!(opt_summary.rows_out, legacy_summary.rows_out);
+        assert_eq!(opt_summary.bytes_written, legacy_summary.bytes_written);
+        assert_eq!(opt_summary.pipelines, legacy_summary.pipelines);
+        assert_eq!(opt_summary.tables, legacy_summary.tables);
+        assert_eq!(sync_summary.tables, legacy_summary.tables);
+
+        assert_eq!(opt_export.total_matching, legacy_export.total_matching);
+        assert_eq!(opt_export.truncated, legacy_export.truncated);
+        assert_eq!(opt_export.rows.len(), legacy_export.rows.len());
+        assert_eq!(opt_export.total_matching, num_runs * 5);
+
+        eprintln!(
+            "usage benchmark ({num_runs} runs x {partitions_per_run} parts = {} total parts): \
+             summary legacy={legacy_summary_dur:?} vs opt={opt_summary_dur:?} (lock={opt_summary_lock_dur:?}); \
+             export(cap={export_cap}) legacy={legacy_export_dur:?} vs opt={opt_export_dur:?} (lock={opt_export_lock_dur:?})",
+            num_runs * partitions_per_run,
+        );
+    }
+
+    #[tokio::test]
+    async fn build_usage_export_preserves_exact_total_matching_and_truncated_when_exceeding_cap() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(
+            &store,
+            "op-exp-cap",
+            vec![Role::DataSteward, Role::Operator],
+        )
+        .await;
+        let approver = mk_fast_user(&store, "app-exp-cap", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "expcap").await;
+
+        let t0 = Timestamp::now() - SignedDuration::from_hours(1);
+        {
+            let mut guard = store.write().expect("write");
+            for i in 0..8u64 {
+                let run_id = Uuid::new_v4();
+                let started_at =
+                    t0 + SignedDuration::from_secs(i64::try_from(i * 10).expect("i64"));
+                let mut run = Run {
+                    id: run_id,
+                    pipeline_id: Some(pipe_id),
+                    pipeline_name: Some("expcap".to_owned()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
+                    snapshot_id: None,
+                    policy_version_id: Uuid::new_v4(),
+                    status: RunStatus::Committed,
+                    read_mode: PlannedReadMode::Selective,
+                    stage_id: None,
+                    commit_id: None,
+                    key_versions: BTreeMap::new(),
+                    rows_in: 100,
+                    rows_out: 100,
+                    bytes_written: 1024,
+                    triggered_by: op.id(),
+                    started_at,
+                    finished_at: Some(started_at + SignedDuration::from_secs(5)),
+                    commit_started_at: None,
+                    commit_finished_at: None,
+                    post_job_started_at: None,
+                    wave_order: Vec::new(),
+                    partitions_total: 3,
+                    partitions_completed: 3,
+                    data_committed: true,
+                    post_job_results: Vec::new(),
+                    partitions: Vec::new(),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
+                    selected_tables: None,
+                    policy_tables_total: None,
+                    clear_only: false,
+                    failure_reason: None,
+                    diagnostic_logging: false,
+                    diagnostic_expires_at: None,
+                    diagnostic_reason: None,
+                };
+                // Even runs have 3 distinct tables (3 export rows each); odd runs have 0 completed
+                // partitions (1 fallback export row each). Total = 4*3 + 4*1 = 16 rows.
+                if i % 2 == 0 {
+                    let mut rollup = RunTableUsageRollup::default();
+                    rollup.record("analytics", "events", 10, 10, 100);
+                    rollup.record("dbo", "accounts", 20, 20, 200);
+                    rollup.record("dbo", "orders", 30, 30, 300);
+                    guard.table_usage_by_run.insert(run_id, Arc::new(rollup));
+                } else {
+                    run.partitions_completed = 0;
+                }
+                guard.insert_run(run);
+            }
+        }
+
+        let normalized = UsageQueryParams::default()
+            .normalized(Timestamp::now())
+            .expect("normalize");
+        let full = {
+            let guard = store.read().expect("read");
+            build_usage_export(&guard, normalized, 100)
+        };
+        assert_eq!(full.total_matching, 16);
+        assert_eq!(full.rows.len(), 16);
+        assert!(!full.truncated);
+
+        // Test cap values including splitting a 3-table run mid-way (cap = 2, 5), exact boundary (16),
+        // and cap = 1.
+        for cap in [1usize, 2, 4, 5, 15, 16, 17] {
+            let res = store
+                .list_usage_export(UsageQueryParams::default(), cap)
+                .await
+                .expect("export");
+            assert_eq!(res.total_matching, 16, "cap={cap}");
+            assert_eq!(res.rows.len(), cap.min(16), "cap={cap}");
+            assert_eq!(res.truncated, cap < 16, "cap={cap}");
+            for (actual, expected) in res.rows.iter().zip(full.rows.iter()) {
+                assert_eq!(actual.run_id, expected.run_id, "cap={cap}");
+                assert_eq!(actual.table_schema, expected.table_schema, "cap={cap}");
+                assert_eq!(actual.table_name, expected.table_name, "cap={cap}");
+                assert_eq!(actual.bytes_written, expected.bytes_written, "cap={cap}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn usage_queries_release_store_lock_before_off_lock_aggregation() {
+        let store = InMemoryStore::new();
+
+        for is_export in [false, true] {
+            let entered = Arc::new(std::sync::Barrier::new(2));
+            let release = Arc::new(std::sync::Barrier::new(2));
+            store.set_usage_query_blocking_gate_for_test(Some((
+                Arc::clone(&entered),
+                Arc::clone(&release),
+            )));
+
+            let store_task = store.clone();
+            let handle = tokio::spawn(async move {
+                if is_export {
+                    store_task
+                        .list_usage_export(UsageQueryParams::default(), 100)
+                        .await
+                        .map(|_| ())
+                } else {
+                    store_task
+                        .get_usage_summary(UsageQueryParams::default())
+                        .await
+                        .map(|_| ())
+                }
+            });
+
+            tokio::task::spawn_blocking(move || entered.wait())
+                .await
+                .expect("entered wait");
+
+            // While aggregation runs inside spawn_blocking, StoreInner write lock must be unblocked.
+            assert!(
+                store.inner.try_write().is_ok(),
+                "StoreInner write lock must not be held during off-lock usage aggregation (is_export={is_export})"
+            );
+
+            store.set_usage_query_blocking_gate_for_test(None);
+            tokio::task::spawn_blocking(move || release.wait())
+                .await
+                .expect("release wait");
+            handle.await.expect("join").expect("query ok");
+        }
     }
 }
 

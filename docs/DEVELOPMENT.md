@@ -516,6 +516,7 @@ cargo bench -p unbak-server --bench openapi_latency
 cargo bench -p unbak-server --bench pipeline_mutation_contention
 cargo bench -p unbak-server --bench policy_mutation_contention
 cargo bench -p unbak-server --bench retry_failed_partitions_latency
+cargo bench -p unbak-server --bench run_deactivation_contention
 cargo bench -p unbak-server --bench run_logs_contention
 cargo bench -p unbak-server --bench run_planning_secret_lookup
 cargo bench -p unbak-server --bench scheduled_pipeline_batch_latency
@@ -525,6 +526,8 @@ cargo bench -p unbak-server --bench complete_discovery_contention
 cargo bench -p unbak-server --bench complete_partition_contention
 cargo bench -p unbak-server --bench timeout_watchdog_latency
 cargo bench -p unbak-server --bench transform_preset_usage_latency
+cargo bench -p unbak-worker --bench aggregate_store_spilled_reads
+cargo bench -p unbak-worker --bench aggregate_transform_hot_path
 cargo bench -p unbak-worker --bench deid_pipeline_overlap
 cargo bench -p unbak-worker --bench discovery_table_concurrency
 cargo bench -p unbak-worker --bench kept_key_store_spilled_reads

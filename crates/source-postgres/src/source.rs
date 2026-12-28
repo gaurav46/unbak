@@ -60,8 +60,6 @@ use crate::copy_binary::{
 use crate::error::{PgResult, PgSourceError};
 #[cfg(any(test, feature = "test-support"))]
 use crate::query::BoundParsedPredicate;
-#[cfg(test)]
-use crate::query::build_copy_query;
 use crate::query::{
     CopyQuery, CtidFilter, KeyRangeFilter, ParsedPredicate, build_copy_query_with_ctid,
 };
@@ -2116,13 +2114,6 @@ impl InMemoryPostgresBackend {
         }
     }
 
-    /// Clear simulated `ctid` invalidation for `table`.
-    pub fn clear_ctid_invalidation(&self, table: &TableId) {
-        if let Ok(mut guard) = self.invalidated_ctid_tables.lock() {
-            guard.remove(table);
-        }
-    }
-
     /// Override the wire chunk size emitted by [`PostgresBackend::copy_to_stdout_stream`].
     #[must_use]
     pub fn with_chunk_bytes(mut self, chunk_bytes: usize) -> Self {
@@ -2546,7 +2537,7 @@ async fn stream_filtered_in_memory_pgcopy(
         let slice = raw_bytes.get(pos..end).unwrap_or_default();
         pos = end;
 
-        decoder.push_chunk(slice, &mut decoded_batches)?;
+        decoder.push_chunk_cancellable(slice, &mut decoded_batches, cancel)?;
         for batch in decoded_batches.drain(..) {
             if !emit_filtered_batch(
                 &batch,
@@ -3434,13 +3425,15 @@ mod tests {
             backend.key_bounds(&ctx, &meta.id, "label").await,
             Err(PgSourceError::InvalidPartition { .. })
         ));
-        let (dummy_query, _) = build_copy_query(
+        let (dummy_query, _) = build_copy_query_with_ctid(
             &meta,
             &Selection::new(
                 meta.id.clone(),
                 Projection::new(vec!["id".to_owned()]).expect("proj"),
             ),
             None,
+            None,
+            false,
             None,
             None,
         )

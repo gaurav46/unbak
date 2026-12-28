@@ -2180,68 +2180,12 @@ impl LazyLobPageFetcher for WindowBackedLazyLob<'_, '_, '_> {
 }
 
 impl LazyLobResolver<'_> {
-    fn fetch_page_with_window(
-        &mut self,
+    fn validate_lob_page(
+        &self,
+        raw_slice: &[u8],
         addr: LobAddress,
-        active_window: Option<ActiveWindowSlice<'_>>,
-    ) -> BakResult<&[u8]> {
-        if self.cancel.is_cancelled() {
-            return Err(BakError::Core(CoreError::Cancelled));
-        }
-        let key = (addr.file_id, addr.page_id);
-        if self.cache.contains_key(key) {
-            self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
-            return self.cache.get(key).ok_or(BakError::InvalidLob {
-                file_id: addr.file_id,
-                page_id: addr.page_id,
-                slot: addr.slot,
-                detail: "referenced LOB/TextMix/TextTree page not found in store",
-            });
-        }
-
-        let pid = PageId::new(addr.file_id, addr.page_id);
-        let Some(loc) = self.meta.lob_page_location(pid) else {
-            return Err(BakError::InvalidLob {
-                file_id: addr.file_id,
-                page_id: addr.page_id,
-                slot: addr.slot,
-                detail: "referenced LOB/TextMix/TextTree page not found in store",
-            });
-        };
-        if !self.allowed_lob_aus.contains(&loc.au_id) {
-            return Err(BakError::InvalidLob {
-                file_id: addr.file_id,
-                page_id: addr.page_id,
-                slot: addr.slot,
-                detail: "referenced LOB/TextMix/TextTree page not found in store",
-            });
-        }
-
-        let mut page_buf = [0u8; PAGE_SIZE];
-        let raw_slice: &[u8] = if let Some(in_win) =
-            active_window.and_then(|w| w.slice_page(loc.mtf_offset))
-        {
-            in_win
-        } else {
-            match self.meta.container.format {
-                ContainerFormat::MtfUncompressed => {
-                    if self.cancel.is_cancelled() {
-                        return Err(BakError::Core(CoreError::Cancelled));
-                    }
-                    self.reader.read_range_checked(
-                        loc.mtf_offset,
-                        &mut page_buf,
-                        "lazy_lob_uncompressed_page",
-                    )?;
-                    self.stats.bytes_read = self.stats.bytes_read.saturating_add(PAGE_SIZE as u64);
-                }
-                ContainerFormat::MssqlBakV2 { .. } => {
-                    self.read_v2_lob_page(loc.mtf_offset, addr, &mut page_buf)?;
-                }
-            }
-            &page_buf
-        };
-
+        key: (i16, i32),
+    ) -> BakResult<()> {
         if is_zeroed_page(raw_slice) {
             return Err(BakError::InvalidLob {
                 file_id: addr.file_id,
@@ -2263,9 +2207,67 @@ impl LazyLobResolver<'_> {
                 detail: "referenced LOB/TextMix/TextTree page header mismatch",
             });
         }
+        Ok(())
+    }
 
+    fn fetch_page_with_window<'a>(
+        &'a mut self,
+        addr: LobAddress,
+        active_window: Option<ActiveWindowSlice<'a>>,
+    ) -> BakResult<&'a [u8]> {
+        if self.cancel.is_cancelled() {
+            return Err(BakError::Core(CoreError::Cancelled));
+        }
+        let key = (addr.file_id, addr.page_id);
+        if let Some(idx) = self.cache.get_index(key) {
+            self.stats.cache_hits = self.stats.cache_hits.saturating_add(1);
+            return Ok(self.cache.page_by_index(idx));
+        }
+
+        let pid = PageId::new(addr.file_id, addr.page_id);
+        let Some(loc) = self.meta.lob_page_location(pid) else {
+            return Err(BakError::InvalidLob {
+                file_id: addr.file_id,
+                page_id: addr.page_id,
+                slot: addr.slot,
+                detail: "referenced LOB/TextMix/TextTree page not found in store",
+            });
+        };
+        if !self.allowed_lob_aus.contains(&loc.au_id) {
+            return Err(BakError::InvalidLob {
+                file_id: addr.file_id,
+                page_id: addr.page_id,
+                slot: addr.slot,
+                detail: "referenced LOB/TextMix/TextTree page not found in store",
+            });
+        }
+
+        if let Some(in_win) = active_window.and_then(|w| w.slice_page(loc.mtf_offset)) {
+            self.validate_lob_page(in_win, addr, key)?;
+            return Ok(in_win);
+        }
+
+        let mut page_buf = [0u8; PAGE_SIZE];
+        match self.meta.container.format {
+            ContainerFormat::MtfUncompressed => {
+                if self.cancel.is_cancelled() {
+                    return Err(BakError::Core(CoreError::Cancelled));
+                }
+                self.reader.read_range_checked(
+                    loc.mtf_offset,
+                    &mut page_buf,
+                    "lazy_lob_uncompressed_page",
+                )?;
+                self.stats.bytes_read = self.stats.bytes_read.saturating_add(PAGE_SIZE as u64);
+            }
+            ContainerFormat::MssqlBakV2 { .. } => {
+                self.read_v2_lob_page(loc.mtf_offset, addr, &mut page_buf)?;
+            }
+        }
+
+        self.validate_lob_page(&page_buf, addr, key)?;
         self.stats.pages_read = self.stats.pages_read.saturating_add(1);
-        Ok(self.cache.insert(key, raw_slice))
+        Ok(self.cache.insert(key, &page_buf))
     }
 }
 
@@ -12414,6 +12416,215 @@ mod tests {
             drop(resolver);
             assert_eq!(budget.stats().in_use, 0);
         }
+    }
+
+    #[tokio::test]
+    async fn lazy_lob_in_window_fetch_is_zero_copy_preserves_lru_and_skips_pages_read() {
+        let (obj_id, hobt_id, inrow_au_obj, own_lob_au_obj) =
+            (845_i32, 845_000_u64, 845_i32, 846_i32);
+        let inrow_auid = u64::from(inrow_au_obj.cast_unsigned()) << 16;
+        let own_lob_auid = u64::from(own_lob_au_obj.cast_unsigned()) << 16;
+
+        let lob_page_300 = build_test_lob_page_raw(300, own_lob_au_obj, "out-of-window-lob");
+        let lob_page_301 = build_test_lob_page_raw(301, own_lob_au_obj, "in-window-lob");
+        let mut pages = build_four_mode_catalog_pages(obj_id, hobt_id, inrow_auid, own_lob_auid);
+        pages.extend_from_slice(&[lob_page_300, lob_page_301]);
+        let (mtf, v2) = test_wrap_pages_in_mtf_and_v2(&pages);
+        let addr_300 = LobAddress {
+            file_id: 1,
+            page_id: 300,
+            slot: 0,
+        };
+        let addr_301 = LobAddress {
+            file_id: 1,
+            page_id: 301,
+            slot: 0,
+        };
+
+        for (label, raw) in [("uncompressed", mtf), ("v2", v2)] {
+            let source = MssqlBakSource::from_bytes(raw.clone());
+            let budget = Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget"));
+            let ctx = Ctx::new(
+                RunId::new("lob-in-window-zero-copy"),
+                Arc::clone(&budget),
+                CancellationToken::new(),
+            );
+            let meta = source.ensure_metadata(&ctx).await.expect("meta");
+            let loc_301 = meta
+                .lob_page_location(PageId::new(1, 301))
+                .expect("lob 301 indexed");
+
+            let reader = BakReader::from_bytes(Arc::from(raw.as_slice()));
+            let allowed = Arc::new(HashSet::from([own_lob_auid]));
+            // 1-page LRU cache so any accidental insert of an in-window page evicts page 300.
+            let permit_bytes = PAGE_SIZE.saturating_add(meta.v2_lob_decomp_scratch_bytes());
+            let permit = budget.try_acquire(permit_bytes).expect("acq").expect("p");
+            let mut resolver = LazyLobResolver::new(
+                &reader,
+                &meta,
+                allowed,
+                CancellationToken::new(),
+                PAGE_SIZE,
+                MAX_TOTAL_UNCOMPRESSED_BYTES,
+                permit,
+            );
+
+            // 1. Fetch page 300 out-of-window so it populates the 1-page LRU cache.
+            let fetched_300 = resolver
+                .fetch_page_with_window(addr_300, None)
+                .expect("fetch out-of-window lob 300");
+            assert_eq!(fetched_300, lob_page_300.as_slice(), "{label}");
+            assert_eq!(resolver.stats.pages_read, 1, "{label}");
+            assert_eq!(resolver.stats.cache_hits, 0, "{label}");
+            let bytes_read_after_300 = resolver.stats.bytes_read;
+            assert!(resolver.cache.contains_key((1, 300)), "{label}");
+
+            // 2. Fetch page 301 from active_window: zero-copy, no pages_read increment, no eviction.
+            let window_buf = lob_page_301;
+            let window = ActiveWindowSlice::Buffer {
+                base_off: loc_301.mtf_offset,
+                buf: &window_buf,
+            };
+            let fetched_301 = resolver
+                .fetch_page_with_window(addr_301, Some(window))
+                .expect("fetch in-window lob 301");
+            assert_eq!(fetched_301, lob_page_301.as_slice(), "{label}");
+            assert!(
+                std::ptr::eq(fetched_301.as_ptr(), window_buf.as_ptr()),
+                "{label}: in-window LOB page must be returned zero-copy from active_window"
+            );
+            assert_eq!(resolver.stats.pages_read, 1, "{label}");
+            assert_eq!(resolver.stats.bytes_read, bytes_read_after_300, "{label}");
+            assert_eq!(resolver.stats.cache_hits, 0, "{label}");
+            assert!(resolver.cache.contains_key((1, 300)), "{label}");
+            assert!(!resolver.cache.contains_key((1, 301)), "{label}");
+            assert_eq!(resolver.cache.len(), 1, "{label}");
+
+            // 3. Subsequent fetch of page 300 hits the LRU cache via single-probe lookup.
+            let hit_300 = resolver
+                .fetch_page_with_window(addr_300, Some(window))
+                .expect("cache hit for lob 300");
+            assert_eq!(hit_300, lob_page_300.as_slice(), "{label}");
+            assert_eq!(resolver.stats.cache_hits, 1, "{label}");
+            assert_eq!(resolver.stats.pages_read, 1, "{label}");
+
+            drop(resolver);
+            assert_eq!(budget.stats().in_use, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn lazy_lob_in_window_fetch_still_rejects_zeroed_and_foreign_au_pages() {
+        let obj_id = 847_i32;
+        let hobt_id = 847_000_u64;
+        let inrow_au_obj = 847_i32;
+        let inrow_auid = u64::from(inrow_au_obj.cast_unsigned()) << 16;
+        let own_lob_au_obj = 848_i32;
+        let own_lob_auid = u64::from(own_lob_au_obj.cast_unsigned()) << 16;
+        let foreign_lob_au_obj = 849_i32;
+
+        let lob_page_300 = build_test_lob_page_raw(300, own_lob_au_obj, "own-lob");
+        let mut pages = build_four_mode_catalog_pages(obj_id, hobt_id, inrow_auid, own_lob_auid);
+        pages.push(lob_page_300);
+        let (mtf, _v2) = test_wrap_pages_in_mtf_and_v2(&pages);
+
+        let source = MssqlBakSource::from_bytes(mtf.clone());
+        let budget = Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(
+            RunId::new("lob-in-window-validation"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let meta = source.ensure_metadata(&ctx).await.expect("meta");
+        let loc_300 = meta
+            .lob_page_location(PageId::new(1, 300))
+            .expect("lob 300 indexed");
+
+        let reader = BakReader::from_bytes(Arc::from(mtf.as_slice()));
+        let allowed: Arc<HashSet<u64>> = Arc::new(HashSet::from([own_lob_auid]));
+        let lob_cache_bytes = PAGE_SIZE;
+        let permit = budget
+            .try_acquire(lob_cache_bytes)
+            .expect("acq")
+            .expect("p");
+        let mut resolver = LazyLobResolver::new(
+            &reader,
+            &meta,
+            allowed,
+            CancellationToken::new(),
+            lob_cache_bytes,
+            MAX_TOTAL_UNCOMPRESSED_BYTES,
+            permit,
+        );
+        let addr_300 = LobAddress {
+            file_id: 1,
+            page_id: 300,
+            slot: 0,
+        };
+
+        // Zeroed in-window page must be rejected.
+        let zeroed_page = [0u8; PAGE_SIZE];
+        let err_zeroed = resolver
+            .fetch_page_with_window(
+                addr_300,
+                Some(ActiveWindowSlice::Buffer {
+                    base_off: loc_300.mtf_offset,
+                    buf: &zeroed_page,
+                }),
+            )
+            .expect_err("zeroed in-window page must fail");
+        assert!(matches!(
+            err_zeroed,
+            BakError::InvalidLob {
+                detail: "referenced LOB/TextMix/TextTree page is zeroed",
+                ..
+            }
+        ));
+
+        // Foreign-AU in-window page (even when metadata index offset matches) must be rejected.
+        let foreign_au_page = build_test_lob_page_raw(300, foreign_lob_au_obj, "foreign-hdr");
+        let err_foreign = resolver
+            .fetch_page_with_window(
+                addr_300,
+                Some(ActiveWindowSlice::Buffer {
+                    base_off: loc_300.mtf_offset,
+                    buf: &foreign_au_page,
+                }),
+            )
+            .expect_err("foreign-AU in-window page must fail");
+        assert!(matches!(
+            err_foreign,
+            BakError::InvalidLob {
+                detail: "referenced LOB/TextMix/TextTree page header mismatch",
+                ..
+            }
+        ));
+
+        // Wrong page_id in-window page must be rejected.
+        let wrong_pid_page = build_test_lob_page_raw(999, own_lob_au_obj, "wrong-pid");
+        let err_pid = resolver
+            .fetch_page_with_window(
+                addr_300,
+                Some(ActiveWindowSlice::Buffer {
+                    base_off: loc_300.mtf_offset,
+                    buf: &wrong_pid_page,
+                }),
+            )
+            .expect_err("wrong page_id in-window page must fail");
+        assert!(matches!(
+            err_pid,
+            BakError::InvalidLob {
+                detail: "referenced LOB/TextMix/TextTree page header mismatch",
+                ..
+            }
+        ));
+
+        assert_eq!(resolver.stats.pages_read, 0);
+        assert_eq!(resolver.stats.bytes_read, 0);
+        assert_eq!(resolver.cache.len(), 0);
+
+        drop(resolver);
+        assert_eq!(budget.stats().in_use, 0);
     }
 
     #[test]

@@ -379,9 +379,7 @@ impl FileKekProvider {
                     reason: "empty kek_id on key line".to_owned(),
                 });
             }
-            if first_id.is_none() {
-                first_id = Some(id.to_owned());
-            }
+            first_id.get_or_insert_with(|| id.to_owned());
             let mat = decode_key_material(val, id, path_display)?;
             map.insert(id.to_owned(), mat.0);
         }

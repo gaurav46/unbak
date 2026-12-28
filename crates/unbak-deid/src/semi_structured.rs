@@ -999,13 +999,10 @@ pub(crate) fn apply_leaf_rule<'a>(
             Ok(LeafActionResult::ReplaceStr(value.as_str()))
         }
         CompiledLeafRule::FindAndReplace(plan) => {
-            match plan.try_apply_str(ctx.column, 0, raw_value)? {
-                std::borrow::Cow::Borrowed(_) => Ok(LeafActionResult::Keep),
-                std::borrow::Cow::Owned(replaced) => {
-                    ctx.scratch.out_buf.clear();
-                    ctx.scratch.out_buf.push_str(&replaced);
-                    Ok(LeafActionResult::ReplaceOutBuf)
-                }
+            if plan.try_apply_into(ctx.column, 0, raw_value, &mut ctx.scratch.out_buf)? {
+                Ok(LeafActionResult::ReplaceOutBuf)
+            } else {
+                Ok(LeafActionResult::Keep)
             }
         }
         CompiledLeafRule::CustomCategorical {

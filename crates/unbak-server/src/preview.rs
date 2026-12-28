@@ -4484,8 +4484,13 @@ fn apply_preview_transform_with_entity_keys(
             preserve_nulls,
             ..
         } => {
+            let group_label = link_group
+                .as_deref()
+                .map(str::trim)
+                .filter(|g| !g.is_empty())
+                .unwrap_or(column);
             let key =
-                derive_optional_preview_key(policy_id, table_ref, column, key_ref.as_deref())?;
+                derive_optional_preview_key(policy_id, table_ref, group_label, key_ref.as_deref())?;
             let arr = build_typed_array_best_effort(inputs, logical_type);
             let bounds = vec![(min.map(FiniteF64::get), max.map(FiniteF64::get))];
             let mut profiler = ContinuousProfiler::new(ContinuousProfilerConfig {
@@ -4509,9 +4514,8 @@ fn apply_preview_transform_with_entity_keys(
                     return Ok(pair_inputs_with_null_outputs(inputs));
                 }
             };
-            let label = link_group.as_deref().unwrap_or(column);
             match continuous_arrays_partitioned(
-                label,
+                group_label,
                 &arr_refs,
                 &profile,
                 &[],

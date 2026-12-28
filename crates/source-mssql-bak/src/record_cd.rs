@@ -10,6 +10,7 @@
 //! - Zero raw row values embedded in error messages or logs.
 
 use crate::error::{BakError, BakResult};
+use crate::le::read_u16_le;
 use crate::record::VarColumnSlice;
 use crate::values::{
     decode_cp1252_into_scratch, decode_date, decode_datetime_us, decode_datetime2_ns,
@@ -473,15 +474,13 @@ fn parse_cd_record_into_scratch<'a>(
         let lc_end = short_data_end.checked_add(2).ok_or(BakError::Overflow {
             context: "cd_long_count_end",
         })?;
-        let lc_bytes = record_bytes
-            .get(short_data_end..lc_end)
-            .ok_or(BakError::InvalidRecord {
+        long_col_count =
+            read_u16_le(record_bytes, short_data_end).ok_or(BakError::InvalidRecord {
                 file_id,
                 page_id,
                 slot,
                 detail: "CD long data region missing column count",
             })?;
-        long_col_count = u16::from_le_bytes([lc_bytes[0], lc_bytes[1]]);
         let lc_usize = usize::from(long_col_count);
         if lc_usize > MAX_CD_COLUMNS {
             return Err(BakError::InvalidRecord {
@@ -741,19 +740,15 @@ impl<'a> ParsedCdRecordRef<'a, '_> {
         let pos = idx.checked_mul(2).ok_or(BakError::Overflow {
             context: "cd_long_offset_pos",
         })?;
-        let end = pos.checked_add(2).ok_or(BakError::Overflow {
+        let _end = pos.checked_add(2).ok_or(BakError::Overflow {
             context: "cd_long_offset_end",
         })?;
-        let pair = self
-            .long_offsets_bytes
-            .get(pos..end)
-            .ok_or(BakError::InvalidRecord {
-                file_id: self.file_id,
-                page_id: self.page_id,
-                slot: self.slot,
-                detail: "CD long offset entry out of bounds",
-            })?;
-        Ok(u16::from_le_bytes([pair[0], pair[1]]))
+        read_u16_le(self.long_offsets_bytes, pos).ok_or(BakError::InvalidRecord {
+            file_id: self.file_id,
+            page_id: self.page_id,
+            slot: self.slot,
+            detail: "CD long offset entry out of bounds",
+        })
     }
 }
 
@@ -799,7 +794,7 @@ pub fn decode_cd_signed_int(raw: &[u8], column: &str, sql_type: &str) -> BakResu
             "CD signed integer payload exceeds 8 bytes",
         ));
     }
-    let first_signed = i8::from_ne_bytes([raw[0] ^ 0x80]);
+    let first_signed = (raw[0] ^ 0x80).cast_signed();
     let mut acc = i64::from(first_signed);
     for &b in &raw[1..] {
         acc = (acc << 8) | i64::from(b);
