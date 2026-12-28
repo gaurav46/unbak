@@ -5176,6 +5176,9 @@ function PolicyVersionEditor({
               canAuthor={canAuthor}
               rule={activeRule}
               catalog={activeCatalog}
+              allTables={displayedDefinition.tables}
+              catalogTables={catalogTableByKey}
+              virtualForeignKeys={effectiveVirtualFks}
               unresolvedChanges={unresolvedDriftByTable.get(activeKey) ?? []}
               environment={policy.environment}
               editable={editable}
@@ -5334,6 +5337,9 @@ function PolicyVersionEditor({
                 .get(tableKey(paramRule))
                 ?.columns.map((c) => ({ name: c.name, dataType: c.logical_type }))}
               catalogClassifications={paramCatalogClassifications}
+              allTables={displayedDefinition.tables}
+              catalogTables={catalogTableByKey}
+              virtualForeignKeys={effectiveVirtualFks}
               presets={transformPresets}
               presetsQueryStatus={presetsQueryStatus}
               editable={editable && paramRule.mode !== 'preserve_destination'}
@@ -5374,6 +5380,9 @@ function PolicyVersionEditor({
                 .get(tableKey(overrideRule))
                 ?.columns.map((c) => ({ name: c.name, dataType: c.logical_type }))}
               catalogClassifications={overrideCatalogClassifications}
+              allTables={displayedDefinition.tables}
+              catalogTables={catalogTableByKey}
+              virtualForeignKeys={effectiveVirtualFks}
               presets={transformPresets}
               presetsQueryStatus={presetsQueryStatus}
               editable={editable && overrideRule.mode !== 'preserve_destination'}
@@ -5539,6 +5548,9 @@ interface TableRuleEditorProps {
   canAuthor: boolean;
   rule: PolicyTableRule;
   catalog: CatalogTable | undefined;
+  allTables?: readonly PolicyTableRule[];
+  catalogTables?: ReadonlyMap<string, CatalogTable>;
+  virtualForeignKeys?: readonly PolicyVirtualForeignKey[];
   unresolvedChanges: readonly SchemaChange[];
   environment: PolicyEnvironment;
   editable: boolean;
@@ -6038,6 +6050,9 @@ function TableRuleEditor({
   canAuthor,
   rule,
   catalog,
+  allTables,
+  catalogTables,
+  virtualForeignKeys,
   unresolvedChanges,
   environment,
   editable,
@@ -6107,6 +6122,16 @@ function TableRuleEditor({
   const rows = useMemo(
     () => buildColumnRows(catalog?.columns, rule.columns),
     [catalog, rule.columns],
+  );
+
+  const previewCatalogColumns = useMemo(
+    () => catalog?.columns.map((c) => ({ name: c.name, dataType: c.logical_type })),
+    [catalog],
+  );
+
+  const previewCatalogClassifications = useMemo(
+    () => buildCatalogClassificationsMap(catalog),
+    [catalog],
   );
 
   const isRowAtRisk = useCallback(
@@ -6524,10 +6549,11 @@ function TableRuleEditor({
                 snapshotId={snapshotId}
                 environment={environment}
                 tableRule={rule}
-                catalogColumns={catalog?.columns.map((c) => ({
-                  name: c.name,
-                  dataType: c.logical_type,
-                }))}
+                catalogColumns={previewCatalogColumns}
+                catalogClassifications={previewCatalogClassifications}
+                allTables={allTables}
+                catalogTables={catalogTables}
+                virtualForeignKeys={virtualForeignKeys}
                 presets={transformPresets}
                 presetsQueryStatus={presetsQueryStatus}
                 editable={rulesEditable}
