@@ -1059,4 +1059,81 @@ describe('GuidedPipelineSetupWizard', () => {
     await user.click(within(banner).getByRole('button', { name: /back to tables & policy/i }));
     expect(await within(wizard).findByTestId('wizard-step-3')).toBeInTheDocument();
   });
+
+  it('returns an empty matchingPolicies list on Step 3 when source or sink endpoints are unset', async () => {
+    window.history.replaceState(null, '', '/pipelines?wizard=setup&step=3');
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByTestId('wizard-step-3')).toBeInTheDocument();
+    expect(
+      within(wizard).getByRole('button', { name: /existing policy \(0\)/i }),
+    ).toBeInTheDocument();
+    expect(
+      within(wizard).getByText(
+        /select both a source connection and a target sink to view matching policies/i,
+      ),
+    ).toBeInTheDocument();
+    expect(within(wizard).queryByRole('radio', { name: /lower-env clinical de-id/i })).toBeNull();
+  });
+
+  it('surfaces Step 5 fetch-error state instead of mismatch banner when policies fail to load, and recovers on Retry', async () => {
+    const user = userEvent.setup();
+    let failPolicies = true;
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => {
+        if (failPolicies) {
+          return HttpResponse.json({ error: 'Policies backend unavailable' }, { status: 503 });
+        }
+        return HttpResponse.json([
+          {
+            id: POLICY_CLINICAL,
+            name: 'Lower-Env Clinical De-ID',
+            description: 'Approved clinical policy',
+            environment: 'lower-env',
+            target_mode: 'lake',
+            connection_id: CONN_CLINICAL,
+            sink_id: SINK_CH,
+            latest_version: 1,
+            latest_version_state: 'approved',
+            latest_approved_version: 1,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-01T00:00:00Z',
+          },
+        ]);
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=5&connectionId=${CONN_CLINICAL}&sinkId=${SINK_CH}&policyId=${POLICY_CLINICAL}&version=1`,
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByTestId('wizard-step-5')).toBeInTheDocument();
+
+    const errorBanner = await within(wizard).findByTestId('step-5-endpoints-error-banner');
+    expect(errorBanner).toHaveAttribute('role', 'alert');
+    expect(errorBanner).toHaveTextContent(
+      /unable to verify source, sink, and policy configuration/i,
+    );
+    expect(errorBanner).toHaveTextContent(/cannot reach unbak-server/i);
+    expect(within(wizard).queryByTestId('step-5-policy-mismatch-banner')).toBeNull();
+
+    const createBtn = within(wizard).getByRole('button', { name: /create pipeline/i });
+    expect(createBtn).toHaveAttribute('aria-disabled', 'true');
+
+    // Recover when Retry succeeds
+    failPolicies = false;
+    await user.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+
+    await waitFor(() => {
+      expect(within(wizard).queryByTestId('step-5-endpoints-error-banner')).toBeNull();
+      expect(within(wizard).queryByTestId('step-5-policy-mismatch-banner')).toBeNull();
+    });
+  });
 });

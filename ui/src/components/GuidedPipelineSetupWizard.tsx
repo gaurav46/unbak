@@ -379,7 +379,7 @@ export function GuidedPipelineSetupWizard({
     [sinks, wizardState.sinkId],
   );
   const matchingPolicies = useMemo(() => {
-    if (!selectedConnection || !selectedSink) return policies;
+    if (!selectedConnection || !selectedSink) return [];
     return policies.filter(
       (p) => p.connection_id === selectedConnection.id && p.sink_id === selectedSink.id,
     );
@@ -396,7 +396,13 @@ export function GuidedPipelineSetupWizard({
     selectedPolicy.sink_id === selectedSink.id;
   const isStep5EndpointsLoading =
     connectionsQuery.isLoading || sinksQuery.isLoading || policiesQuery.isLoading;
-  const hasStep5PolicyMismatch = !isStep5EndpointsLoading && !isPolicyEndpointConsistent;
+  const step5EndpointsError =
+    connectionsQuery.error ?? sinksQuery.error ?? policiesQuery.error ?? null;
+  const hasStep5EndpointsError = step5EndpointsError !== null;
+  const isStep5EndpointsRetrying =
+    connectionsQuery.isFetching || sinksQuery.isFetching || policiesQuery.isFetching;
+  const hasStep5PolicyMismatch =
+    !isStep5EndpointsLoading && !hasStep5EndpointsError && !isPolicyEndpointConsistent;
 
   // Step 1 queries & inline source form
   const snapshotsQuery = useSnapshots(canReadCatalog ? (selectedConnection?.id ?? null) : null, {
@@ -484,7 +490,8 @@ export function GuidedPipelineSetupWizard({
 
   const [policyModeOverride, setPolicyModeOverride] = useState<'existing' | 'create' | null>(null);
   const policyMode: 'existing' | 'create' =
-    policyModeOverride ?? (matchingPolicies.length > 0 ? 'existing' : 'create');
+    policyModeOverride ??
+    (!selectedConnection || !selectedSink || matchingPolicies.length > 0 ? 'existing' : 'create');
 
   // Deny-by-default: start with no tables selected when switching snapshots; users explicitly opt in.
   const [selectedTableKeys, setSelectedTableKeys] = useState<Set<string>>(() => new Set());
@@ -596,37 +603,72 @@ export function GuidedPipelineSetupWizard({
   const [pipelineCreateError, setPipelineCreateError] = useState<string | null>(null);
   const createPipeline = useCreatePipeline();
 
-  // Keep state transitions centralized; persistence and URL sync happen in useEffect above.
+  // Reset dependent in-memory Step 3–5 state whenever the selected source or sink changes.
+  const endpointPairKey = `${wizardState.connectionId ?? ''}|${wizardState.sinkId ?? ''}`;
+  const [lastEndpointPairKey, setLastEndpointPairKey] = useState(endpointPairKey);
+  if (lastEndpointPairKey !== endpointPairKey) {
+    setLastEndpointPairKey(endpointPairKey);
+    setPipelineNameTouched(false);
+    setPipelineNameInput('');
+    setPolicyModeOverride(null);
+    setNamingModeOverride(null);
+    setApprovalActionError(null);
+    setPipelineCreateError(null);
+  }
+
+  // Announce endpoint-triggered policy resets from committed state transitions without reading
+  // outer wizardState inside commitState.
+  const prevWizardEndpointsRef = useRef({
+    connectionId: wizardState.connectionId,
+    sinkId: wizardState.sinkId,
+    policyId: wizardState.policyId,
+  });
+  const pendingEndpointAnnouncementRef = useRef<{
+    announcementPrefix?: string;
+    suppressPolicyResetAnnouncement?: boolean;
+  } | null>(null);
+
+  useEffect(() => {
+    const prev = prevWizardEndpointsRef.current;
+    const endpointChanged =
+      wizardState.connectionId !== prev.connectionId || wizardState.sinkId !== prev.sinkId;
+    const clearedSelectedPolicy =
+      endpointChanged && prev.policyId !== null && wizardState.policyId === null;
+
+    prevWizardEndpointsRef.current = {
+      connectionId: wizardState.connectionId,
+      sinkId: wizardState.sinkId,
+      policyId: wizardState.policyId,
+    };
+
+    const pending = pendingEndpointAnnouncementRef.current;
+    pendingEndpointAnnouncementRef.current = null;
+
+    if (pending?.announcementPrefix) {
+      announce(
+        clearedSelectedPolicy
+          ? `${pending.announcementPrefix} Policy selection cleared for the new endpoint pair.`
+          : pending.announcementPrefix,
+      );
+    } else if (clearedSelectedPolicy && !pending?.suppressPolicyResetAnnouncement) {
+      announce(
+        'Policy selection cleared for the new endpoint pair. Select or create a matching policy on Step 3.',
+      );
+    }
+  }, [wizardState, announce]);
+
+  // Keep state transitions centralized; persistence, URL sync, and announcements happen in effects above.
   const commitState = useCallback(
     (
       patch: Partial<PipelineWizardPersistedState>,
-      options?: { suppressPolicyResetAnnouncement?: boolean },
+      options?: { announcementPrefix?: string; suppressPolicyResetAnnouncement?: boolean },
     ) => {
-      const prev = wizardState;
-      const next = applyWizardStateTransition(prev, patch);
-      const endpointChanged =
-        next.connectionId !== prev.connectionId || next.sinkId !== prev.sinkId;
-      const clearedSelectedPolicy =
-        endpointChanged && prev.policyId !== null && next.policyId === null;
-
+      if (options) {
+        pendingEndpointAnnouncementRef.current = options;
+      }
       setWizardState((current) => applyWizardStateTransition(current, patch));
-
-      if (endpointChanged) {
-        setPipelineNameTouched(false);
-        setPipelineNameInput('');
-        setPolicyModeOverride(null);
-        setNamingModeOverride(null);
-        setApprovalActionError(null);
-        setPipelineCreateError(null);
-      }
-
-      if (clearedSelectedPolicy && !options?.suppressPolicyResetAnnouncement) {
-        announce(
-          'Policy selection cleared for the new endpoint pair. Select or create a matching policy on Step 3.',
-        );
-      }
     },
-    [wizardState, announce],
+    [],
   );
 
   const effectiveNamingMode = namingModeOverride ?? defaultNamespaceModeForSink(selectedSink);
@@ -914,16 +956,12 @@ export function GuidedPipelineSetupWizard({
       },
       {
         onSuccess: (created) => {
-          const clearedPolicy =
-            wizardState.policyId !== null && created.id !== wizardState.connectionId;
           setShowNewSourceForm(false);
           setSourceForm(emptyConnectionForm());
           setSourceTestResult(null);
-          commitState({ connectionId: created.id }, { suppressPolicyResetAnnouncement: true });
-          announce(
-            clearedPolicy
-              ? `Registered source ${created.name}. Policy selection cleared for the new endpoint pair.`
-              : `Registered source ${created.name}.`,
+          commitState(
+            { connectionId: created.id },
+            { announcementPrefix: `Registered source ${created.name}.` },
           );
         },
         onError: (err) => setSourceFormError(errorMessage(err)),
@@ -983,15 +1021,12 @@ export function GuidedPipelineSetupWizard({
       },
       {
         onSuccess: (created) => {
-          const clearedPolicy = wizardState.policyId !== null && created.id !== wizardState.sinkId;
           setShowNewSinkForm(false);
           setSinkForm(emptySinkForm());
           setSinkTestResult(null);
-          commitState({ sinkId: created.id }, { suppressPolicyResetAnnouncement: true });
-          announce(
-            clearedPolicy
-              ? `Registered sink ${created.name}. Policy selection cleared for the new endpoint pair.`
-              : `Registered sink ${created.name}.`,
+          commitState(
+            { sinkId: created.id },
+            { announcementPrefix: `Registered sink ${created.name}.` },
           );
         },
         onError: (err) => setSinkFormError(errorMessage(err)),
@@ -1157,6 +1192,15 @@ export function GuidedPipelineSetupWizard({
 
   const handleCreatePipeline = (e: SubmitEvent<HTMLFormElement>) => {
     e.preventDefault();
+    if (hasStep5EndpointsError) {
+      setPipelineCreateError(
+        `Unable to verify source, sink, and policy configuration: ${errorMessage(step5EndpointsError)}`,
+      );
+      return;
+    }
+    if (isStep5EndpointsLoading) {
+      return;
+    }
     if (!isPolicyEndpointConsistent) {
       setPipelineCreateError(
         'Selected policy does not match the chosen source and target sink. Return to Step 3 to select or create a matching approved policy.',
@@ -1796,9 +1840,19 @@ export function GuidedPipelineSetupWizard({
                 {matchingPolicies.length === 0 ? (
                   <div className="rounded-lg border border-dashed border-slate-300 p-5 text-center text-xs text-slate-600 space-y-2">
                     <p className="font-medium text-slate-800">
-                      No existing policies match this source and sink pair.
+                      {!selectedConnection || !selectedSink
+                        ? 'Select both a source connection and a target sink to view matching policies.'
+                        : 'No existing policies match this source and sink pair.'}
                     </p>
-                    {canAuthorPolicies ? (
+                    {!selectedConnection ? (
+                      <OutlinedButton size="sm" onClick={() => commitState({ activeStep: 1 })}>
+                        Back to Source
+                      </OutlinedButton>
+                    ) : !selectedSink ? (
+                      <OutlinedButton size="sm" onClick={() => commitState({ activeStep: 2 })}>
+                        Back to Target Sink
+                      </OutlinedButton>
+                    ) : canAuthorPolicies ? (
                       <ActionButton size="sm" onClick={() => setPolicyModeOverride('create')}>
                         Create deny-by-default policy draft
                       </ActionButton>
@@ -2506,6 +2560,42 @@ export function GuidedPipelineSetupWizard({
               </p>
             </div>
 
+            {hasStep5EndpointsError && (
+              <div
+                role="alert"
+                data-testid="step-5-endpoints-error-banner"
+                className="rounded-lg border border-rose-200 bg-rose-50 p-4 text-xs text-rose-900 flex flex-wrap items-center justify-between gap-3"
+              >
+                <div className="flex items-start gap-2">
+                  <TriangleExclamationPoint
+                    className="h-4 w-4 text-rose-600 shrink-0 mt-0.5"
+                    aria-hidden="true"
+                  />
+                  <div className="space-y-0.5">
+                    <p className="font-semibold text-rose-900">
+                      Unable to verify source, sink, and policy configuration
+                    </p>
+                    <p className="text-rose-800">{errorMessage(step5EndpointsError)}</p>
+                  </div>
+                </div>
+                <OutlinedButton
+                  size="sm"
+                  disabled={isStep5EndpointsRetrying}
+                  onClick={() => {
+                    if (connectionsQuery.error) void connectionsQuery.refetch();
+                    if (sinksQuery.error) void sinksQuery.refetch();
+                    if (policiesQuery.error) void policiesQuery.refetch();
+                  }}
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${isStep5EndpointsRetrying ? 'animate-spin' : ''}`}
+                    aria-hidden="true"
+                  />
+                  {isStep5EndpointsRetrying ? 'Retrying…' : 'Retry'}
+                </OutlinedButton>
+              </div>
+            )}
+
             {hasStep5PolicyMismatch && (
               <div
                 role="alert"
@@ -2847,6 +2937,8 @@ export function GuidedPipelineSetupWizard({
               form="wizard-step-5-form"
               disabled={
                 !canManagePipelines ||
+                isStep5EndpointsLoading ||
+                hasStep5EndpointsError ||
                 !isPolicyEndpointConsistent ||
                 !isSelectedVersionApproved ||
                 hasInvalidSchedule ||
@@ -2855,9 +2947,11 @@ export function GuidedPipelineSetupWizard({
               disabledReason={
                 !canManagePipelines
                   ? formatRbacRequirement('pipelines:manage', 'create pipelines')
-                  : !isPolicyEndpointConsistent
-                    ? 'Select an approved policy matching the chosen source and target sink on Step 3.'
-                    : undefined
+                  : hasStep5EndpointsError
+                    ? 'Unable to verify source, sink, and policy configuration. Retry loading before creating a pipeline.'
+                    : !isPolicyEndpointConsistent
+                      ? 'Select an approved policy matching the chosen source and target sink on Step 3.'
+                      : undefined
               }
               pending={createPipeline.isPending}
               pendingLabel="Creating…"
