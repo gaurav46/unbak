@@ -2280,6 +2280,11 @@ fn to_policy_scalar_rule(
             preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
             on_null_reference: params.and_then(|p| p.on_null_reference).unwrap_or_default(),
         },
+        ColumnAction::FindAndReplace => ColumnRule::FindAndReplace {
+            find: params.and_then(|p| p.find.clone()).unwrap_or_default(),
+            replace: params.and_then(|p| p.replace.clone()).unwrap_or_default(),
+            use_regex: params.and_then(|p| p.use_regex).unwrap_or(false),
+        },
         ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::RegexMask => {
             ColumnRule::Null
         }
@@ -3090,6 +3095,26 @@ fn apply_preview_transform_with_entity_keys(
                 }
                 Err(err) => {
                     warnings.push(format!("preview regex_mask failed: {err}"));
+                    Ok(pair_inputs_with_null_outputs(inputs))
+                }
+            }
+        }
+        ColumnRule::FindAndReplace {
+            find,
+            replace,
+            use_regex,
+        } => {
+            let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
+            match unbak_deid::find_and_replace_array(
+                column,
+                arr.as_ref(),
+                find,
+                replace,
+                *use_regex,
+            ) {
+                Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
+                Err(err) => {
+                    warnings.push(format!("preview find_and_replace failed: {err}"));
                     Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
@@ -5096,6 +5121,89 @@ mod tests {
             assert!(out.starts_with("ProductId:"), "got: {out}");
             assert!(out.ends_with("-BuyerId:***"), "got: {out}");
         }
+    }
+
+    #[test]
+    fn preview_executes_find_and_replace_rule() {
+        let mut far_ctx = sample_context(PolicyEnvironment::LowerEnv);
+        far_ctx.catalog_columns.insert(
+            "webhook_url".to_owned(),
+            CatalogColumnDto {
+                id: Uuid::new_v4(),
+                ordinal: 4,
+                name: "webhook_url".to_owned(),
+                native_type: "varchar(255)".to_owned(),
+                logical_type: "utf8".to_owned(),
+                nullable: true,
+                is_primary_key: false,
+                unsupported_reason: None,
+                classification_label: Some("confidential".to_owned()),
+                description: None,
+            },
+        );
+        far_ctx
+            .catalog_classifications
+            .insert("webhook_url".to_owned(), ClassificationLabel::Confidential);
+        far_ctx.column_samples.insert(
+            "webhook_url".to_owned(),
+            ColumnCachedSamples {
+                source: PreviewSampleSource::CatalogMasked,
+                values: Sensitive::new(Zeroizing::new(vec![
+                    "https://prod.example.test/hooks".to_owned(),
+                    "https://partner.example.org/events".to_owned(),
+                ])),
+            },
+        );
+        let far_req = PolicyPreviewRequest {
+            snapshot_id: far_ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![PolicyColumnRule {
+                    column: "webhook_url".to_owned(),
+                    classification: Some(ClassificationLabel::Confidential),
+                    action: ColumnAction::FindAndReplace,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        find: Some("prod.example.test".to_owned()),
+                        replace: Some("staging.example.test".to_owned()),
+                        use_regex: Some(false),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                    comment: None,
+                    fk_override: false,
+                }],
+                rows: Vec::new(),
+            },
+            column: Some("webhook_url".to_owned()),
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+        let far_resp =
+            execute_policy_preview(&far_req, &far_ctx).expect("find_and_replace preview succeeds");
+        let far_col = &far_resp.columns[0];
+        assert!(
+            far_col.warnings.is_empty(),
+            "warnings: {:?}",
+            far_col.warnings
+        );
+        assert_eq!(far_col.samples.len(), 2);
+        assert_eq!(
+            far_col.samples[0].output.as_deref(),
+            Some("https://staging.example.test/hooks")
+        );
+        assert_eq!(
+            far_col.samples[1].output.as_deref(),
+            Some("https://partner.example.org/events")
+        );
     }
 
     fn wide_table_preview_fixture() -> (PolicyPreviewRequest, PolicyPreviewContext) {

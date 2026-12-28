@@ -3993,6 +3993,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
                 | ColumnAction::Generalize
                 | ColumnAction::Categorical
                 | ColumnAction::Noise
+                | ColumnAction::FindAndReplace
         ),
         ClassificationLabel::Secret => matches!(
             action,
@@ -4002,6 +4003,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
                 | ColumnAction::Generalize
                 | ColumnAction::Categorical
                 | ColumnAction::Noise
+                | ColumnAction::FindAndReplace
         ),
         ClassificationLabel::PhiQuasi
         | ClassificationLabel::Pii
@@ -4257,6 +4259,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     "column `{table_key}.{}` action `regex_mask` requires `transform_params.regex_rules` with at least one regex rule",
                     col.column
                 )));
+            } else if col.action == ColumnAction::FindAndReplace {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `find_and_replace` requires non-empty `transform_params.find`",
+                    col.column
+                )));
             } else if col.action == ColumnAction::CustomCategorical {
                 return Err(ServerError::Validation(format!(
                     "column `{table_key}.{}` action `custom_categorical` requires `transform_params.values` with at least one category value",
@@ -4344,6 +4351,10 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 } else if override_action == ColumnAction::RegexMask {
                     return Err(ServerError::Validation(format!(
                         "row rule override `{table_key}.{col_name}` action `regex_mask` requires `transform_params.regex_rules` with at least one regex rule"
+                    )));
+                } else if override_action == ColumnAction::FindAndReplace {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override `{table_key}.{col_name}` action `find_and_replace` requires non-empty `transform_params.find`"
                     )));
                 } else if override_action == ColumnAction::CustomCategorical {
                     return Err(ServerError::Validation(format!(
@@ -4701,6 +4712,7 @@ pub fn validate_transform_params(
         SemiStructured,
         CharacterScramble,
         RegexMask,
+        FindAndReplace,
         Noise,
         Constant,
         Categorical,
@@ -4721,6 +4733,7 @@ pub fn validate_transform_params(
         ColumnAction::JsonMask | ColumnAction::XmlMask => Some(ParamGroup::SemiStructured),
         ColumnAction::CharacterScramble => Some(ParamGroup::CharacterScramble),
         ColumnAction::RegexMask => Some(ParamGroup::RegexMask),
+        ColumnAction::FindAndReplace => Some(ParamGroup::FindAndReplace),
         ColumnAction::Noise => Some(ParamGroup::Noise),
         ColumnAction::Constant => Some(ParamGroup::Constant),
         ColumnAction::Categorical => Some(ParamGroup::Categorical),
@@ -4736,7 +4749,7 @@ pub fn validate_transform_params(
         (false, true) => Some("link_group"),
         (false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 15] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 16] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -4778,6 +4791,11 @@ pub fn validate_transform_params(
                 || params.replace_all.is_some()
                 || params.on_no_match.is_some())
             .then_some("regex_rules/replace_all/on_no_match"),
+        ),
+        (
+            ParamGroup::FindAndReplace,
+            (params.find.is_some() || params.replace.is_some() || params.use_regex.is_some())
+                .then_some("find/replace/use_regex"),
         ),
         (
             ParamGroup::Noise,
@@ -5109,6 +5127,10 @@ pub fn validate_transform_params(
                 return Err(ServerError::Validation(format!(
                     "{sub_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
                 )));
+            } else if sub.action == ColumnAction::FindAndReplace {
+                return Err(ServerError::Validation(format!(
+                    "{sub_desc} `find_and_replace` requires non-empty `transform_params.find`"
+                )));
             }
         }
     }
@@ -5187,9 +5209,24 @@ pub fn validate_transform_params(
                     return Err(ServerError::Validation(format!(
                         "{sub_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
                     )));
+                } else if group.action == ColumnAction::FindAndReplace {
+                    return Err(ServerError::Validation(format!(
+                        "{sub_desc} `find_and_replace` requires non-empty `transform_params.find`"
+                    )));
                 }
             }
         }
+    }
+
+    if action == ColumnAction::FindAndReplace {
+        let Some(find) = params.find.as_deref() else {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `find_and_replace` requires non-empty `find`"
+            )));
+        };
+        let use_regex = params.use_regex.unwrap_or(false);
+        unbak_policy::validate_find_and_replace_params(find, use_regex)
+            .map_err(|reason| ServerError::Validation(format!("{target_desc} {reason}")))?;
     }
 
     Ok(())
@@ -5226,6 +5263,7 @@ const fn semi_structured_leaf_action(
         ColumnAction::XmlMask => SemiStructuredLeafAction::XmlMask,
         ColumnAction::CharacterScramble => SemiStructuredLeafAction::CharacterScramble,
         ColumnAction::RegexMask => SemiStructuredLeafAction::RegexMask,
+        ColumnAction::FindAndReplace => SemiStructuredLeafAction::FindAndReplace,
         ColumnAction::Noise => SemiStructuredLeafAction::Noise,
         ColumnAction::Constant => SemiStructuredLeafAction::Constant,
         ColumnAction::Categorical => SemiStructuredLeafAction::Categorical,
@@ -7507,6 +7545,11 @@ pub fn validate_custom_transform_preset(
     } else if action == ColumnAction::RegexMask {
         return Err(ServerError::Validation(
             "transform preset action `regex_mask` requires `transform_params.regex_rules` with at least one regex rule".to_owned(),
+        ));
+    } else if action == ColumnAction::FindAndReplace {
+        return Err(ServerError::Validation(
+            "transform preset action `find_and_replace` requires non-empty `transform_params.find`"
+                .to_owned(),
         ));
     } else if action == ColumnAction::CustomCategorical {
         return Err(ServerError::Validation(
@@ -10407,6 +10450,9 @@ mod tests {
             regex_rules: None,
             replace_all: None,
             on_no_match: None,
+            find: None,
+            replace: None,
+            use_regex: None,
             noise_mode: None,
             scale: None,
             min: None,
@@ -10622,6 +10668,78 @@ mod tests {
             )
             .is_ok()
         );
+
+        // find_and_replace: requires non-empty find, validates regex when use_regex is true,
+        // allows empty replace, and is forbidden on sensitive labels in lower-env.
+        assert!(
+            validate_custom_transform_preset(
+                "FindAndReplace Missing Params",
+                "desc",
+                ColumnAction::FindAndReplace,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_custom_transform_preset(
+                "FindAndReplace Empty Find",
+                "desc",
+                ColumnAction::FindAndReplace,
+                None,
+                Some(&TransformParams {
+                    find: Some(String::new()),
+                    replace: Some("staging".to_owned()),
+                    use_regex: Some(false),
+                    ..Default::default()
+                }),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_custom_transform_preset(
+                "FindAndReplace Invalid Regex",
+                "desc",
+                ColumnAction::FindAndReplace,
+                None,
+                Some(&TransformParams {
+                    find: Some("[unclosed".to_owned()),
+                    replace: Some("staging".to_owned()),
+                    use_regex: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_custom_transform_preset(
+                "FindAndReplace Valid Literal",
+                "desc",
+                ColumnAction::FindAndReplace,
+                None,
+                Some(&TransformParams {
+                    find: Some("prod.example.test".to_owned()),
+                    replace: Some(String::new()),
+                    use_regex: Some(false),
+                    ..Default::default()
+                }),
+            )
+            .is_ok()
+        );
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+            ClassificationLabel::Secret,
+        ] {
+            assert!(is_lower_env_action_forbidden(
+                label,
+                ColumnAction::FindAndReplace
+            ));
+        }
+        assert!(!is_lower_env_action_forbidden(
+            ClassificationLabel::Confidential,
+            ColumnAction::FindAndReplace
+        ));
 
         // lower-env rejects on_no_match: keep on phi.direct.
         let mut unsafe_fallback = valid_regex_params.clone();

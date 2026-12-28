@@ -4118,7 +4118,7 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "character_scramble", "regex_mask", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template"] }),
     );
     add(
         "NoiseMode",
@@ -4295,84 +4295,96 @@ fn build_schemas() -> Value {
         "NullReferenceBehavior",
         json!({ "type": "string", "enum": ["empty", "propagate_null"] }),
     );
-    add(
-        "TransformParams",
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "mask_char": { "type": ["string", "null"] },
-                "keep_last": { "type": ["integer", "null"], "minimum": 0, "maximum": 8 },
-                "format_preserving": { "type": ["boolean", "null"] },
-                "kind": { "oneOf": [ref_schema("FakeKind"), { "type": "null" }] },
-                "link_group": { "type": ["string", "null"], "minLength": 1, "maxLength": 64 },
-                "max_days": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
-                "generalize_over_89": { "type": ["boolean", "null"] },
-                "mode": { "oneOf": [ref_schema("GeneralizeMode"), { "type": "null" }] },
-                "target_type": { "oneOf": [ref_schema("LogicalTypeParam"), { "type": "null" }] },
-                "path_rules": {
-                    "oneOf": [
-                        {
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": 64,
-                            "items": ref_schema("PathRuleParam")
-                        },
-                        { "type": "null" }
-                    ]
-                },
-                "on_parse_error": { "oneOf": [ref_schema("ParseErrorFallback"), { "type": "null" }] },
-                "preserve_case": { "type": ["boolean", "null"] },
-                "consistent": { "type": ["boolean", "null"] },
-                "consistent_with": { "type": ["string", "null"], "minLength": 1 },
-                "regex_rules": {
-                    "oneOf": [
-                        {
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": 32,
-                            "items": ref_schema("RegexRuleParam")
-                        },
-                        { "type": "null" }
-                    ]
-                },
-                "replace_all": { "type": ["boolean", "null"] },
-                "on_no_match": { "oneOf": [ref_schema("NoMatchFallback"), { "type": "null" }] },
-                "noise_mode": { "oneOf": [ref_schema("NoiseMode"), { "type": "null" }] },
-                "scale": { "type": ["number", "null"], "exclusiveMinimum": 0 },
-                "min": { "type": ["number", "null"] },
-                "max": { "type": ["number", "null"] },
-                "value": { "type": ["string", "null"] },
-                "preserve_nulls": { "type": ["boolean", "null"] },
-                "values": {
-                    "oneOf": [
-                        {
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": 1024,
-                            "items": ref_schema("CustomCategoryValue")
-                        },
-                        { "type": "null" }
-                    ]
-                },
-                "max_categories": { "type": ["integer", "null"], "minimum": 1, "maximum": 100000 },
-                "start": { "type": ["integer", "null"], "format": "int64" },
-                "step": { "type": ["integer", "null"], "format": "int64", "minimum": 1 },
-                "partition_by": {
-                    "oneOf": [
-                        {
-                            "type": "array",
-                            "items": { "type": "string", "minLength": 1 }
-                        },
-                        { "type": "null" }
-                    ]
-                },
-                "max_partitions": { "type": ["integer", "null"], "minimum": 1, "maximum": 10000 },
-                "template": { "type": ["string", "null"], "maxLength": 4096 },
-                "on_null_reference": { "oneOf": [ref_schema("NullReferenceBehavior"), { "type": "null" }] }
-            }
-        }),
-    );
+    let mut transform_params_schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "mask_char": { "type": ["string", "null"] },
+            "keep_last": { "type": ["integer", "null"], "minimum": 0, "maximum": 8 },
+            "format_preserving": { "type": ["boolean", "null"] },
+            "kind": { "oneOf": [ref_schema("FakeKind"), { "type": "null" }] },
+            "link_group": { "type": ["string", "null"], "minLength": 1, "maxLength": 64 },
+            "max_days": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
+            "generalize_over_89": { "type": ["boolean", "null"] },
+            "mode": { "oneOf": [ref_schema("GeneralizeMode"), { "type": "null" }] },
+            "target_type": { "oneOf": [ref_schema("LogicalTypeParam"), { "type": "null" }] },
+            "path_rules": {
+                "oneOf": [
+                    {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "items": ref_schema("PathRuleParam")
+                    },
+                    { "type": "null" }
+                ]
+            },
+            "on_parse_error": { "oneOf": [ref_schema("ParseErrorFallback"), { "type": "null" }] },
+            "preserve_case": { "type": ["boolean", "null"] },
+            "consistent": { "type": ["boolean", "null"] },
+            "consistent_with": { "type": ["string", "null"], "minLength": 1 },
+            "regex_rules": {
+                "oneOf": [
+                    {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 32,
+                        "items": ref_schema("RegexRuleParam")
+                    },
+                    { "type": "null" }
+                ]
+            },
+            "replace_all": { "type": ["boolean", "null"] },
+            "on_no_match": { "oneOf": [ref_schema("NoMatchFallback"), { "type": "null" }] },
+            "noise_mode": { "oneOf": [ref_schema("NoiseMode"), { "type": "null" }] },
+            "scale": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+            "min": { "type": ["number", "null"] },
+            "max": { "type": ["number", "null"] },
+            "value": { "type": ["string", "null"] },
+            "preserve_nulls": { "type": ["boolean", "null"] },
+            "values": {
+                "oneOf": [
+                    {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 1024,
+                        "items": ref_schema("CustomCategoryValue")
+                    },
+                    { "type": "null" }
+                ]
+            },
+            "max_categories": { "type": ["integer", "null"], "minimum": 1, "maximum": 100000 },
+            "start": { "type": ["integer", "null"], "format": "int64" },
+            "step": { "type": ["integer", "null"], "format": "int64", "minimum": 1 },
+            "partition_by": {
+                "oneOf": [
+                    {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 }
+                    },
+                    { "type": "null" }
+                ]
+            },
+            "max_partitions": { "type": ["integer", "null"], "minimum": 1, "maximum": 10000 },
+            "template": { "type": ["string", "null"], "maxLength": 4096 },
+            "on_null_reference": { "oneOf": [ref_schema("NullReferenceBehavior"), { "type": "null" }] }
+        }
+    });
+    if let Some(props) = transform_params_schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        props.insert(
+            "find".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1 }),
+        );
+        props.insert("replace".to_owned(), json!({ "type": ["string", "null"] }));
+        props.insert(
+            "use_regex".to_owned(),
+            json!({ "type": ["boolean", "null"] }),
+        );
+    }
+    add("TransformParams", transform_params_schema);
     add(
         "TransformPresetRecord",
         json!({

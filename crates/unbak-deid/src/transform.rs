@@ -201,6 +201,8 @@ pub struct DeidTransform {
     conditional_semi_structured: Vec<Option<CompiledSemiStructuredPlan>>,
     base_regex_mask: Vec<Option<CompiledRegexMaskPlan>>,
     conditional_regex_mask: Vec<Option<CompiledRegexMaskPlan>>,
+    base_find_and_replace: Vec<Option<crate::find_and_replace::CompiledFindAndReplacePlan>>,
+    conditional_find_and_replace: Vec<Option<crate::find_and_replace::CompiledFindAndReplacePlan>>,
     base_custom_categorical: Vec<Option<WeightedCategoryTable>>,
     conditional_custom_categorical: Vec<Option<WeightedCategoryTable>>,
     base_constant: Vec<Option<ParsedConstant>>,
@@ -269,6 +271,7 @@ impl DeidTransform {
             output_col_indices,
             base_semi_structured,
             base_regex_mask,
+            base_find_and_replace,
             base_custom_categorical,
             base_constant,
             base_tokenize,
@@ -281,6 +284,7 @@ impl DeidTransform {
             conditional_rules_by_column,
             conditional_semi_structured,
             conditional_regex_mask,
+            conditional_find_and_replace,
             conditional_custom_categorical,
             conditional_constant,
             conditional_tokenize,
@@ -309,6 +313,8 @@ impl DeidTransform {
             conditional_semi_structured,
             base_regex_mask,
             conditional_regex_mask,
+            base_find_and_replace,
+            conditional_find_and_replace,
             base_custom_categorical,
             conditional_custom_categorical,
             base_constant,
@@ -620,6 +626,9 @@ impl DeidTransform {
                 self.conditional_regex_mask
                     .get(cond_idx)
                     .and_then(Option::as_ref),
+                self.conditional_find_and_replace
+                    .get(cond_idx)
+                    .and_then(Option::as_ref),
                 self.conditional_custom_categorical
                     .get(cond_idx)
                     .and_then(Option::as_ref),
@@ -655,6 +664,9 @@ impl DeidTransform {
                     .get(col_idx)
                     .and_then(Option::as_ref),
                 self.base_regex_mask.get(col_idx).and_then(Option::as_ref),
+                self.base_find_and_replace
+                    .get(col_idx)
+                    .and_then(Option::as_ref),
                 self.base_custom_categorical
                     .get(col_idx)
                     .and_then(Option::as_ref),
@@ -1047,6 +1059,7 @@ impl DeidTransform {
         rule: &'a ColumnRule,
         compiled_semi: Option<&'a CompiledSemiStructuredPlan>,
         compiled_regex: Option<&'a CompiledRegexMaskPlan>,
+        compiled_find_and_replace: Option<&'a crate::find_and_replace::CompiledFindAndReplacePlan>,
         compiled_custom_categorical: Option<&'a WeightedCategoryTable>,
         compiled_constant: Option<&'a ParsedConstant>,
         compiled_tokenize: Option<&'a CompiledTokenizePlan>,
@@ -1297,6 +1310,27 @@ impl DeidTransform {
                         )
                     },
                 )
+            }
+            ColumnRule::FindAndReplace {
+                find,
+                replace,
+                use_regex,
+            } => {
+                if let Some(plan) = compiled_find_and_replace {
+                    crate::find_and_replace::find_and_replace_array_compiled(
+                        &col_plan.name,
+                        src_arr.as_ref(),
+                        plan,
+                    )
+                } else {
+                    crate::find_and_replace::find_and_replace_array(
+                        &col_plan.name,
+                        src_arr.as_ref(),
+                        find,
+                        replace,
+                        *use_regex,
+                    )
+                }
             }
             ColumnRule::Noise {
                 mode,
@@ -1791,6 +1825,23 @@ fn compile_regex_mask_for_rule(
     }
 }
 
+fn compile_find_and_replace_for_rule(
+    column: &str,
+    rule: &ColumnRule,
+) -> Result<Option<crate::find_and_replace::CompiledFindAndReplacePlan>> {
+    match rule {
+        ColumnRule::FindAndReplace {
+            find,
+            replace,
+            use_regex,
+        } => crate::find_and_replace::CompiledFindAndReplacePlan::compile(
+            column, find, replace, *use_regex,
+        )
+        .map(Some),
+        _ => Ok(None),
+    }
+}
+
 fn compile_custom_categorical_for_rule(
     table_name: &str,
     column: &str,
@@ -2062,6 +2113,7 @@ type CompiledBasePlans<'a> = (
     HashMap<&'a str, usize>,
     Vec<Option<CompiledSemiStructuredPlan>>,
     Vec<Option<CompiledRegexMaskPlan>>,
+    Vec<Option<crate::find_and_replace::CompiledFindAndReplacePlan>>,
     Vec<Option<WeightedCategoryTable>>,
     Vec<Option<ParsedConstant>>,
     Vec<Option<CompiledTokenizePlan>>,
@@ -2080,6 +2132,7 @@ fn compile_base_column_plans<'a>(
         HashMap::with_capacity(plan.output_columns.len());
     let mut base_semi_structured = Vec::with_capacity(plan.output_columns.len());
     let mut base_regex_mask = Vec::with_capacity(plan.output_columns.len());
+    let mut base_find_and_replace = Vec::with_capacity(plan.output_columns.len());
     let mut base_custom_categorical = Vec::with_capacity(plan.output_columns.len());
     let mut base_constant = Vec::with_capacity(plan.output_columns.len());
     let mut base_tokenize = Vec::with_capacity(plan.output_columns.len());
@@ -2106,6 +2159,10 @@ fn compile_base_column_plans<'a>(
             &col_plan.rule,
             ent,
             keys,
+        )?);
+        base_find_and_replace.push(compile_find_and_replace_for_rule(
+            &col_plan.name,
+            &col_plan.rule,
         )?);
         base_custom_categorical.push(compile_custom_categorical_for_rule(
             table_name,
@@ -2142,6 +2199,7 @@ fn compile_base_column_plans<'a>(
         output_col_indices,
         base_semi_structured,
         base_regex_mask,
+        base_find_and_replace,
         base_custom_categorical,
         base_constant,
         base_tokenize,
@@ -2155,6 +2213,7 @@ type CompiledConditionalPlans = (
     Vec<Vec<usize>>,
     Vec<Option<CompiledSemiStructuredPlan>>,
     Vec<Option<CompiledRegexMaskPlan>>,
+    Vec<Option<crate::find_and_replace::CompiledFindAndReplacePlan>>,
     Vec<Option<WeightedCategoryTable>>,
     Vec<Option<ParsedConstant>>,
     Vec<Option<CompiledTokenizePlan>>,
@@ -2174,6 +2233,7 @@ fn compile_conditional_rules(
         vec![Vec::new(); plan.output_columns.len()];
     let mut conditional_semi_structured = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_regex_mask = Vec::with_capacity(plan.conditional_rules.len());
+    let mut conditional_find_and_replace = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_custom_categorical = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_constant = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_tokenize = Vec::with_capacity(plan.conditional_rules.len());
@@ -2209,6 +2269,8 @@ fn compile_conditional_rules(
             ent,
             keys,
         )?);
+        conditional_find_and_replace
+            .push(compile_find_and_replace_for_rule(&cond.column, &cond.rule)?);
         conditional_custom_categorical.push(compile_custom_categorical_for_rule(
             table_name,
             &cond.column,
@@ -2245,6 +2307,7 @@ fn compile_conditional_rules(
         conditional_rules_by_column,
         conditional_semi_structured,
         conditional_regex_mask,
+        conditional_find_and_replace,
         conditional_custom_categorical,
         conditional_constant,
         conditional_tokenize,

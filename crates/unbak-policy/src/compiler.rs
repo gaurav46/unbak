@@ -967,7 +967,8 @@ fn enforce_lower_env_rule(
             | ColumnRule::Cast(_)
             | ColumnRule::Generalize { .. }
             | ColumnRule::Categorical { .. }
-            | ColumnRule::Noise { .. } => true,
+            | ColumnRule::Noise { .. }
+            | ColumnRule::FindAndReplace { .. } => true,
             ColumnRule::Redact { keep_last, .. } => *keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST,
             ColumnRule::JsonMask {
                 path_rules,
@@ -994,7 +995,8 @@ fn enforce_lower_env_rule(
             | ColumnRule::Redact { .. }
             | ColumnRule::Generalize { .. }
             | ColumnRule::Categorical { .. }
-            | ColumnRule::Noise { .. } => true,
+            | ColumnRule::Noise { .. }
+            | ColumnRule::FindAndReplace { .. } => true,
             ColumnRule::JsonMask {
                 path_rules,
                 on_parse_error,
@@ -1593,6 +1595,31 @@ fn validate_column_rule(
             entity_keys,
             required_key_refs,
         ),
+        ColumnRule::FindAndReplace {
+            find, use_regex, ..
+        } => {
+            if !matches!(
+                col_meta.logical_type,
+                LogicalType::Utf8 | LogicalType::LargeUtf8
+            ) {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`find_and_replace` requires a UTF-8 string column, got `{}`",
+                        col_meta.logical_type
+                    ),
+                });
+            }
+            crate::regex_mask::validate_find_and_replace_params(find, *use_regex).map_err(
+                |reason| PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason,
+                },
+            )?;
+            Ok(plain_rule(col_meta.logical_type.clone(), col_meta.nullable))
+        }
         ColumnRule::Noise {
             scale,
             min,
@@ -2260,6 +2287,17 @@ fn validate_composite_leaf_rule(
             unreachable!("nested composite masks are rejected before leaf validation")
         }
         ColumnRule::Keep | ColumnRule::Drop | ColumnRule::Null | ColumnRule::Constant { .. } => {}
+        ColumnRule::FindAndReplace {
+            find, use_regex, ..
+        } => {
+            crate::regex_mask::validate_find_and_replace_params(find, *use_regex).map_err(
+                |reason| PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_name.to_owned(),
+                    reason: format!("{reason} at {location}"),
+                },
+            )?;
+        }
         ColumnRule::Redact { keep_last, .. } => {
             if *keep_last > MAX_REDACT_KEEP_LAST {
                 return Err(PolicyError::InvalidRule {

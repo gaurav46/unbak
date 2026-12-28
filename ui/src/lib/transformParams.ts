@@ -52,6 +52,7 @@ export const LEAF_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'generalize',
   'cast',
   'character_scramble',
+  'find_and_replace',
   'noise',
   'constant',
   'custom_categorical',
@@ -90,6 +91,8 @@ export function formatColumnActionLabel(action: ColumnAction): string {
       return 'Character scramble';
     case 'regex_mask':
       return 'Regex mask';
+    case 'find_and_replace':
+      return 'Find and Replace';
     case 'noise':
       return 'Noise';
     case 'constant':
@@ -178,11 +181,18 @@ export function isLowerEnvLeafActionBlocked(
       action === 'cast' ||
       action === 'redact' ||
       action === 'generalize' ||
-      action === 'noise'
+      action === 'noise' ||
+      action === 'find_and_replace'
     );
   }
   if (label === 'phi.direct' || label === 'free_text_possible_phi') {
-    return action === 'keep' || action === 'cast' || action === 'generalize' || action === 'noise';
+    return (
+      action === 'keep' ||
+      action === 'cast' ||
+      action === 'generalize' ||
+      action === 'noise' ||
+      action === 'find_and_replace'
+    );
   }
   return false;
 }
@@ -974,6 +984,17 @@ export function sanitizeTransformParamsForAction(
       }
       break;
     }
+    case 'find_and_replace':
+      if (params.find !== undefined && params.find !== null) {
+        clean.find = params.find;
+      }
+      if (params.replace !== undefined && params.replace !== null) {
+        clean.replace = params.replace;
+      }
+      if (params.use_regex !== undefined && params.use_regex !== null) {
+        clean.use_regex = params.use_regex;
+      }
+      break;
     case 'categorical':
       copyConsistentParams(clean, params, { requireConsistentFlag: true });
       if (params.max_categories !== undefined && params.max_categories !== null) {
@@ -1229,6 +1250,13 @@ export function seedTransformParamsForAction(
       on_no_match: sanitized?.on_no_match ?? 'null',
     };
   }
+  if (action === 'find_and_replace' && (sanitized?.find === undefined || sanitized.find === null)) {
+    return {
+      find: '',
+      replace: sanitized?.replace ?? '',
+      use_regex: sanitized?.use_regex ?? false,
+    };
+  }
   if (action === 'noise' && (sanitized?.scale === undefined || sanitized.scale === null)) {
     return {
       noise_mode: sanitized?.noise_mode ?? 'additive',
@@ -1418,6 +1446,12 @@ export function summarizeColumnParams(
       const fallback = params?.on_no_match ?? 'null';
       const ruleLabel = `${count} ${count === 1 ? 'rule' : 'rules'}`;
       return `${ruleLabel} · fallback: ${fallback}`;
+    }
+    case 'find_and_replace': {
+      const find = params?.find ?? '';
+      const replace = params?.replace ?? '';
+      const modeLabel = params?.use_regex ? 'regex' : 'literal';
+      return `${JSON.stringify(find)} → ${JSON.stringify(replace)} · ${modeLabel}`;
     }
     case 'noise': {
       const mode = params?.noise_mode ?? 'additive';

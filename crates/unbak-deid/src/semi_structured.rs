@@ -204,6 +204,7 @@ pub(crate) enum CompiledLeafRule {
         value: String,
         preserve_nulls: bool,
     },
+    FindAndReplace(crate::find_and_replace::CompiledFindAndReplacePlan),
     CustomCategorical {
         table: WeightedCategoryTable,
         consistent_prefix: Option<FramedHmacPrefix>,
@@ -344,6 +345,15 @@ impl CompiledLeafRule {
                 value: value.clone(),
                 preserve_nulls: *preserve_nulls,
             }),
+            ColumnRule::FindAndReplace {
+                find,
+                replace,
+                use_regex,
+            } => Ok(Self::FindAndReplace(
+                crate::find_and_replace::CompiledFindAndReplacePlan::compile(
+                    column, find, replace, *use_regex,
+                )?,
+            )),
             ColumnRule::JsonMask { .. }
             | ColumnRule::XmlMask { .. }
             | ColumnRule::RegexMask { .. }
@@ -777,6 +787,14 @@ pub(crate) fn apply_leaf_rule<'a>(
         CompiledLeafRule::Constant { value, .. } => {
             Ok(LeafActionResult::ReplaceStr(value.as_str()))
         }
+        CompiledLeafRule::FindAndReplace(plan) => match plan.apply_str(raw_value) {
+            std::borrow::Cow::Borrowed(_) => Ok(LeafActionResult::Keep),
+            std::borrow::Cow::Owned(replaced) => {
+                ctx.scratch.out_buf.clear();
+                ctx.scratch.out_buf.push_str(&replaced);
+                Ok(LeafActionResult::ReplaceOutBuf)
+            }
+        },
         CompiledLeafRule::CustomCategorical {
             table,
             consistent_prefix,

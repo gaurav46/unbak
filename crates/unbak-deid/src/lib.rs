@@ -30,6 +30,7 @@ pub mod date_shift;
 pub mod entity;
 pub mod error;
 pub mod fake;
+pub mod find_and_replace;
 pub mod noise;
 mod path_automaton;
 pub mod random_number;
@@ -62,6 +63,9 @@ pub use error::{DeidError, Result};
 pub use fake::fake_array_with_link_group;
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::{generate_fake, generate_fake_opt};
+pub use find_and_replace::{
+    CompiledFindAndReplacePlan, find_and_replace_array, find_and_replace_array_compiled,
+};
 pub use noise::noise_array;
 pub use random_number::random_number_array;
 pub use redact::{
