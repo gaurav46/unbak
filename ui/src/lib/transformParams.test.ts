@@ -24,7 +24,9 @@ import {
   defaultRegexRules,
   FAKE_KINDS,
   formatColumnActionLabel,
+  formatCsvRuleActionForDiff,
   formatFakeKind,
+  formatRowOverrideSummary,
   formatTransformParamsForDiff,
   getConsistentWithFromParams,
   getFindAndReplaceValidationError,
@@ -2162,6 +2164,25 @@ describe('policyJson and policyDiff with transform_params', () => {
       },
       on_parse_error: 'redact',
     });
+
+    const sanitizedTsvUnquoted = sanitizeTransformParamsForAction('csv_mask', {
+      delimiter: '\t',
+      quote_char: '',
+      preserve_quotes: true,
+      index_rules: [
+        { index: 0, action: 'redact', transform_params: { mask_char: '*', keep_last: 4 } },
+      ],
+      on_parse_error: 'null',
+    });
+    expect(sanitizedTsvUnquoted?.delimiter).toBe('\t');
+    expect(sanitizedTsvUnquoted?.quote_char).toBe('');
+    expect(
+      summarizeColumnParams({
+        column: 'billing_tsv',
+        action: 'csv_mask',
+        transform_params: sanitizedTsvUnquoted,
+      }),
+    ).toContain('delim TAB');
   });
 
   it('summarizes, sanitizes, formats, and validates event_timestamps rules', () => {
@@ -2318,5 +2339,188 @@ describe('policyJson and policyDiff with transform_params', () => {
         'dbo.Patients.home_lat',
       ),
     ).toMatch(/geo_group/);
+  });
+
+  it('formats csv_mask, find_and_replace, and continuous DP params in formatTransformParamsForDiff including falsy literals', () => {
+    expect(
+      formatCsvRuleActionForDiff({
+        index: 0,
+        action: 'tokenize',
+        key_name: '  csv-key  ',
+        transform_params: { format_preserving: true },
+      }),
+    ).toBe('tokenize(key=csv-key, fpe=true)');
+
+    expect(
+      formatCsvRuleActionForDiff({
+        action: 'find_and_replace',
+        transform_params: { find: '  foo, bar  ', replace: '', use_regex: false },
+      }),
+    ).toBe('find_and_replace(find="  foo, bar  ", replace="", use_regex=false)');
+
+    expect(formatCsvRuleActionForDiff({ action: 'null' })).toBe('null');
+
+    expect(
+      formatTransformParamsForDiff({
+        delimiter: '\t',
+        quote_char: '"',
+        preserve_quotes: false,
+        index_rules: [
+          {
+            index: 0,
+            action: 'redact',
+            transform_params: { mask_char: '*', keep_last: 0 },
+          },
+          {
+            index: 2,
+            action: 'find_and_replace',
+            transform_params: { find: 'secret', replace: '', use_regex: false },
+          },
+        ],
+        default_rule: {
+          action: 'tokenize',
+          key_name: 'fallback-key',
+          transform_params: { format_preserving: false },
+        },
+        on_parse_error: 'null',
+      }),
+    ).toEqual([
+      'delimiter="\\t"',
+      'quote_char="\\""',
+      'preserve_quotes=false',
+      'index_rules=[0:redact(mask_char=*, keep_last=0), 2:find_and_replace(find="secret", replace="", use_regex=false)]',
+      'default_rule=tokenize(key=fallback-key, fpe=false)',
+      'on_parse_error=null',
+    ]);
+
+    expect(
+      formatTransformParamsForDiff({
+        find: 'SSN:\\d+',
+        replace: '',
+        use_regex: true,
+        preserve_nulls: false,
+      }),
+    ).toEqual(['find="SSN:\\\\d+"', 'replace=""', 'use_regex=true', 'preserve_nulls=false']);
+
+    expect(
+      formatTransformParamsForDiff({
+        differential_privacy: true,
+        epsilon: 1.5,
+        min_partition_size: 25,
+      }),
+    ).toEqual(['differential_privacy=true', 'epsilon=1.5', 'min_partition_size=25']);
+
+    expect(
+      formatRowOverrideSummary({
+        action: 'find_and_replace',
+        transform_params: { find: 'old', replace: '', use_regex: false },
+      }),
+    ).toBe('find_and_replace (find="old", replace="", use_regex=false)');
+
+    expect(
+      formatRowOverrideSummary({
+        action: 'csv_mask',
+        transform_params: {
+          delimiter: '|',
+          preserve_quotes: false,
+          index_rules: [{ index: 0, action: 'null' }],
+          default_rule: { action: 'keep' },
+        },
+      }),
+    ).toBe(
+      'csv_mask (delimiter="|", preserve_quotes=false, index_rules=[0:null], default_rule=keep)',
+    );
+  });
+
+  it('detects and strips consistent_with and partition_by recursively inside csv_mask index_rules and default_rule without mutating input', () => {
+    expect(
+      getConsistentWithFromParams({
+        delimiter: ',',
+        index_rules: [
+          { index: 0, action: 'redact', transform_params: { keep_last: 4 } },
+          {
+            index: 1,
+            action: 'date_shift',
+            transform_params: { max_days: 30, consistent_with: '  patient_id  ' },
+          },
+        ],
+      }),
+    ).toBe('patient_id');
+
+    expect(
+      getConsistentWithFromParams({
+        delimiter: ',',
+        index_rules: [{ index: 0, action: 'null' }],
+        default_rule: {
+          action: 'fake',
+          transform_params: { kind: 'full_name', consistent_with: 'member_id' },
+        },
+      }),
+    ).toBe('member_id');
+
+    expect(
+      getConsistentWithFromParams({
+        delimiter: ',',
+        index_rules: [{ index: 0, action: 'redact', transform_params: { keep_last: 2 } }],
+        default_rule: { action: 'null' },
+      }),
+    ).toBeNull();
+
+    const csvInput: TransformParams = {
+      delimiter: ';',
+      quote_char: "'",
+      preserve_quotes: false,
+      index_rules: [
+        {
+          index: 0,
+          action: 'date_shift',
+          transform_params: { max_days: 45, consistent_with: 'patient_id' },
+        },
+        {
+          index: 1,
+          action: 'date_shift',
+          transform_params: { consistent_with: 'account_id' },
+        },
+        {
+          index: 2,
+          action: 'categorical',
+          transform_params: { max_categories: 64, partition_by: ['department', 'region'] },
+        },
+      ],
+      default_rule: {
+        action: 'categorical',
+        transform_params: { partition_by: ['site_id'] },
+      },
+    };
+    const snapshot = structuredClone(csvInput);
+
+    const stripped = stripConsistentWithFromParams(csvInput);
+
+    expect(stripped).toEqual({
+      delimiter: ';',
+      quote_char: "'",
+      preserve_quotes: false,
+      index_rules: [
+        {
+          index: 0,
+          action: 'date_shift',
+          transform_params: { max_days: 45 },
+        },
+        {
+          index: 1,
+          action: 'date_shift',
+        },
+        {
+          index: 2,
+          action: 'categorical',
+          transform_params: { max_categories: 64 },
+        },
+      ],
+      default_rule: {
+        action: 'categorical',
+      },
+    });
+    expect(csvInput).toEqual(snapshot);
+    expect(getConsistentWithFromParams(stripped)).toBeNull();
   });
 });

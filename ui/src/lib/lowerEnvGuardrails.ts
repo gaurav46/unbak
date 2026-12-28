@@ -407,3 +407,56 @@ export function getPresetLowerEnvBlockReason(
   }
   return null;
 }
+
+export interface EventTimestampsPartitionColumnMeta {
+  name: string;
+  action?: ColumnAction;
+  classification?: ClassificationLabel | null;
+}
+
+/**
+ * Return a concise block reason if `columnName` cannot be used in `event_timestamps`
+ * `partition_by`, mirroring `validate_table_event_timestamps` in
+ * `crates/unbak-server/src/store.rs` and `validate_event_timestamps_partition_by` /
+ * `validate_event_timestamp_sequences` in `crates/unbak-policy/src/compiler.rs`.
+ *
+ * Returns `null` when the column is eligible. Unlike `categorical`, `event_timestamps`
+ * forbids omitted/hidden source columns (`action === undefined`) and unconditionally
+ * forbids `phi.direct`, `free_text_possible_phi`, and `secret` columns in `lower-env`
+ * regardless of Differential Privacy settings on a sibling `categorical` column.
+ */
+export function getEventTimestampsPartitionColumnBlockReason(options: {
+  columnName: string;
+  column: EventTimestampsPartitionColumnMeta | undefined;
+  currentColumnName?: string;
+  environment?: PolicyEnvironment;
+}): string | null {
+  const { columnName, column, currentColumnName, environment } = options;
+  const trimmed = columnName.trim();
+  if (!trimmed) {
+    return 'Partition column name cannot be empty. Remove this entry before saving.';
+  }
+  if (currentColumnName && trimmed === currentColumnName) {
+    return `Column "${trimmed}" cannot partition itself. Remove it before saving.`;
+  }
+  if (!column) {
+    return `Column "${trimmed}" is unknown or not listed in this table. Remove it before saving.`;
+  }
+  if (column.action === undefined) {
+    return `Column "${trimmed}" is hidden (not included in the policy). Include it with keep or categorical, or remove it.`;
+  }
+  if (column.action === 'drop') {
+    return `Column "${trimmed}" is dropped. Change it to keep or categorical, or remove it.`;
+  }
+  if (column.action !== 'keep' && column.action !== 'categorical') {
+    return `Column "${trimmed}" uses ${column.action}; event_timestamps partition_by requires keep or categorical. Update or remove it.`;
+  }
+  if (
+    environment === 'lower-env' &&
+    column.classification &&
+    isSensitiveLowerEnvLabel(column.classification)
+  ) {
+    return `Blocked in lower-env: "${trimmed}" is classified as ${column.classification} and cannot be used in event_timestamps partition_by. Remove it before saving.`;
+  }
+  return null;
+}

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import type { ClassificationLabel, ColumnAction } from '../api/types';
 import {
   formatLowerEnvBlockedHint,
+  getEventTimestampsPartitionColumnBlockReason,
   getLowerEnvForbiddenActionReason,
   getLowerEnvForbiddenActions,
   getLowerEnvRecommendedSafeAction,
@@ -454,5 +455,120 @@ describe('lowerEnvGuardrails', () => {
     expect(publicFirst).toBe(prodFirst);
     expect(publicFirst).toBe(nullFirst);
     expect(Object.isFrozen(publicFirst)).toBe(true);
+  });
+
+  describe('getEventTimestampsPartitionColumnBlockReason', () => {
+    it('rejects empty, self-referencing, unknown, hidden, dropped, and non-keep/categorical columns', () => {
+      expect(
+        getEventTimestampsPartitionColumnBlockReason({
+          columnName: '   ',
+          column: undefined,
+          currentColumnName: 'admitted_at',
+          environment: 'prod-analytics',
+        }),
+      ).toMatch(/cannot be empty/i);
+
+      expect(
+        getEventTimestampsPartitionColumnBlockReason({
+          columnName: 'admitted_at',
+          column: { name: 'admitted_at', action: 'event_timestamps' },
+          currentColumnName: 'admitted_at',
+          environment: 'prod-analytics',
+        }),
+      ).toMatch(/cannot partition itself/i);
+
+      expect(
+        getEventTimestampsPartitionColumnBlockReason({
+          columnName: 'missing_col',
+          column: undefined,
+          currentColumnName: 'admitted_at',
+          environment: 'prod-analytics',
+        }),
+      ).toMatch(/unknown or not listed/i);
+
+      expect(
+        getEventTimestampsPartitionColumnBlockReason({
+          columnName: 'hidden_dept',
+          column: { name: 'hidden_dept' },
+          currentColumnName: 'admitted_at',
+          environment: 'prod-analytics',
+        }),
+      ).toMatch(/hidden/i);
+
+      expect(
+        getEventTimestampsPartitionColumnBlockReason({
+          columnName: 'dropped_dept',
+          column: { name: 'dropped_dept', action: 'drop' },
+          currentColumnName: 'admitted_at',
+          environment: 'prod-analytics',
+        }),
+      ).toMatch(/dropped/i);
+
+      for (const action of ['redact', 'tokenize', 'null', 'fake', 'event_timestamps'] as const) {
+        expect(
+          getEventTimestampsPartitionColumnBlockReason({
+            columnName: 'sibling_col',
+            column: { name: 'sibling_col', action },
+            currentColumnName: 'admitted_at',
+            environment: 'prod-analytics',
+          }),
+        ).toMatch(new RegExp(`uses ${action}.*requires keep or categorical`, 'i'));
+      }
+    });
+
+    it('rejects phi.direct, free_text_possible_phi, and secret in lower-env for both keep and categorical', () => {
+      for (const label of ['phi.direct', 'free_text_possible_phi', 'secret'] as const) {
+        for (const action of ['keep', 'categorical'] as const) {
+          expect(
+            getEventTimestampsPartitionColumnBlockReason({
+              columnName: 'sensitive_col',
+              column: { name: 'sensitive_col', action, classification: label },
+              currentColumnName: 'admitted_at',
+              environment: 'lower-env',
+            }),
+          ).toMatch(new RegExp(`Blocked in lower-env.*sensitive_col.*${label}`, 'i'));
+        }
+      }
+    });
+
+    it('allows non-sensitive keep and categorical columns in lower-env', () => {
+      const safeLabels: Array<ClassificationLabel | null | undefined> = [
+        'phi.quasi',
+        'pii',
+        'confidential',
+        'public',
+        null,
+        undefined,
+      ];
+      for (const label of safeLabels) {
+        for (const action of ['keep', 'categorical'] as const) {
+          expect(
+            getEventTimestampsPartitionColumnBlockReason({
+              columnName: 'department',
+              column: { name: 'department', action, classification: label },
+              currentColumnName: 'admitted_at',
+              environment: 'lower-env',
+            }),
+          ).toBeNull();
+        }
+      }
+    });
+
+    it('allows included keep and categorical columns regardless of classification in prod-analytics or omitted environment', () => {
+      for (const env of ['prod-analytics', undefined] as const) {
+        for (const label of ['phi.direct', 'free_text_possible_phi', 'secret', 'public'] as const) {
+          for (const action of ['keep', 'categorical'] as const) {
+            expect(
+              getEventTimestampsPartitionColumnBlockReason({
+                columnName: 'diagnosis_code',
+                column: { name: 'diagnosis_code', action, classification: label },
+                currentColumnName: 'admitted_at',
+                environment: env,
+              }),
+            ).toBeNull();
+          }
+        }
+      }
+    });
   });
 });

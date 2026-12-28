@@ -1,6 +1,7 @@
 import type {
   ClassificationLabel,
   ColumnAction,
+  CsvDefaultRuleParam,
   CsvIndexRuleParam,
   CustomCategoryValue,
   FakeKind,
@@ -1505,76 +1506,136 @@ export function actionSupportsConsistentWith(
 }
 
 /**
- * Extract the trimmed non-empty `consistent_with` column name from `params` (or nested rules),
- * or `null` if none is set.
+ * Visit `params` and every nested sub-rule's `transform_params` across `path_rules`,
+ * `index_rules`, `default_rule`, and `regex_rules`, returning the first non-null result
+ * produced by `visitor`, or `null` if none matched.
  */
-export function getConsistentWithFromParams(
+function findInNestedTransformParams<T>(
   params: TransformParams | null | undefined,
-): string | null {
+  visitor: (current: TransformParams) => T | null,
+): T | null {
   if (!params) return null;
-  const direct = params.consistent_with?.trim();
-  if (direct) return direct;
+  const direct = visitor(params);
+  if (direct !== null) return direct;
   if (Array.isArray(params.path_rules)) {
     for (const rule of params.path_rules) {
-      const nested = getConsistentWithFromParams(rule.transform_params);
-      if (nested) return nested;
+      const nested = findInNestedTransformParams(rule.transform_params, visitor);
+      if (nested !== null) return nested;
     }
+  }
+  if (Array.isArray(params.index_rules)) {
+    for (const rule of params.index_rules) {
+      const nested = findInNestedTransformParams(rule.transform_params, visitor);
+      if (nested !== null) return nested;
+    }
+  }
+  if (params.default_rule) {
+    const nested = findInNestedTransformParams(params.default_rule.transform_params, visitor);
+    if (nested !== null) return nested;
   }
   if (Array.isArray(params.regex_rules)) {
     for (const rule of params.regex_rules) {
       for (const group of rule.groups) {
-        const nested = getConsistentWithFromParams(group.transform_params);
-        if (nested) return nested;
+        const nested = findInNestedTransformParams(group.transform_params, visitor);
+        if (nested !== null) return nested;
       }
     }
   }
   return null;
 }
 
-/**
- * Deep-clone `params` with any top-level or nested `consistent_with` column bindings removed,
- * returning `null` if no parameters remain.
- */
-export function stripConsistentWithFromParams(
-  params: TransformParams | null | undefined,
+function mapSubRuleTransformParams<R extends { transform_params?: TransformParams | null }>(
+  rule: R,
+  mapper: (nested: TransformParams) => TransformParams | null,
+): R {
+  if (!rule.transform_params) return rule;
+  const mapped = mapper(rule.transform_params);
+  const nextRule = { ...rule };
+  if (mapped) {
+    nextRule.transform_params = mapped;
+  } else {
+    delete nextRule.transform_params;
+  }
+  return nextRule;
+}
+
+function mapClonedNestedTransformParams(
+  cloned: TransformParams,
+  transform: (current: TransformParams) => void,
 ): TransformParams | null {
-  if (!params) return null;
-  const cloned = structuredClone(params);
-  delete cloned.consistent_with;
-  delete cloned.partition_by;
+  transform(cloned);
   if (Array.isArray(cloned.path_rules)) {
-    cloned.path_rules = cloned.path_rules.map((rule) => {
-      if (!rule.transform_params) return rule;
-      const stripped = stripConsistentWithFromParams(rule.transform_params);
-      const nextRule = { ...rule };
-      if (stripped) {
-        nextRule.transform_params = stripped;
-      } else {
-        delete nextRule.transform_params;
-      }
-      return nextRule;
-    });
+    cloned.path_rules = cloned.path_rules.map((rule) =>
+      mapSubRuleTransformParams(rule, (nested) =>
+        mapClonedNestedTransformParams(nested, transform),
+      ),
+    );
+  }
+  if (Array.isArray(cloned.index_rules)) {
+    cloned.index_rules = cloned.index_rules.map((rule) =>
+      mapSubRuleTransformParams(rule, (nested) =>
+        mapClonedNestedTransformParams(nested, transform),
+      ),
+    );
+  }
+  if (cloned.default_rule) {
+    cloned.default_rule = mapSubRuleTransformParams(cloned.default_rule, (nested) =>
+      mapClonedNestedTransformParams(nested, transform),
+    );
   }
   if (Array.isArray(cloned.regex_rules)) {
     cloned.regex_rules = cloned.regex_rules.map((rule) => ({
       ...rule,
-      groups: rule.groups.map((group) => {
-        if (!group.transform_params) return group;
-        const stripped = stripConsistentWithFromParams(group.transform_params);
-        const nextGroup = { ...group };
-        if (stripped) {
-          nextGroup.transform_params = stripped;
-        } else {
-          delete nextGroup.transform_params;
-        }
-        return nextGroup;
-      }),
+      groups: rule.groups.map((group) =>
+        mapSubRuleTransformParams(group, (nested) =>
+          mapClonedNestedTransformParams(nested, transform),
+        ),
+      ),
     }));
   }
   const hasRemainingKeys = Object.entries(cloned).some(
     ([, value]) => value !== undefined && value !== null,
   );
   return hasRemainingKeys ? cloned : null;
+}
+
+/**
+ * Deep-clone `params` and recursively apply `transform` across top-level and nested
+ * `path_rules`, `index_rules`, `default_rule`, and `regex_rules` transform parameters,
+ * returning `null` if no non-nullish parameters remain.
+ */
+function mapNestedTransformParams(
+  params: TransformParams | null | undefined,
+  transform: (current: TransformParams) => void,
+): TransformParams | null {
+  if (!params) return null;
+  return mapClonedNestedTransformParams(structuredClone(params), transform);
+}
+
+/**
+ * Extract the trimmed non-empty `consistent_with` column name from `params` (or nested rules),
+ * or `null` if none is set.
+ */
+export function getConsistentWithFromParams(
+  params: TransformParams | null | undefined,
+): string | null {
+  return findInNestedTransformParams(params, (current) => {
+    const direct = current.consistent_with?.trim();
+    return direct ? direct : null;
+  });
+}
+
+/**
+ * Deep-clone `params` with any top-level or nested `consistent_with` and `partition_by`
+ * column bindings removed, returning `null` if no parameters remain.
+ */
+export function stripConsistentWithFromParams(
+  params: TransformParams | null | undefined,
+): TransformParams | null {
+  return mapNestedTransformParams(params, (cloned) => {
+    delete cloned.consistent_with;
+    delete cloned.partition_by;
+  });
 }
 
 /**
@@ -2158,187 +2219,160 @@ export function formatPathRuleActionForDiff(rule: PathRuleParam): string {
 }
 
 /**
+ * Human-readable description of a single CSV field index rule or default rule's
+ * action, optional key_name, and nested transform_params for approval diffs.
+ */
+export function formatCsvRuleActionForDiff(rule: CsvIndexRuleParam | CsvDefaultRuleParam): string {
+  const details: string[] = [];
+  const trimmedKey = rule.key_name?.trim();
+  if (trimmedKey) {
+    details.push(`key=${trimmedKey}`);
+  }
+  details.push(...formatTransformParamsForDiff(rule.transform_params));
+  return details.length > 0 ? `${rule.action}(${details.join(', ')})` : rule.action;
+}
+
+type TransformParamDiffFormatter<K extends keyof TransformParams> = (
+  value: NonNullable<TransformParams[K]>,
+  params: TransformParams,
+) => string | null;
+
+type TransformParamDiffFormatterMap = {
+  [K in keyof TransformParams]-?: TransformParamDiffFormatter<K>;
+};
+
+const TRANSFORM_PARAM_DIFF_FORMATTERS: TransformParamDiffFormatterMap = {
+  mask_char: (value) => `mask_char=${value}`,
+  keep_last: (value) => `keep_last=${value}`,
+  format_preserving: (value) => `fpe=${value}`,
+  kind: (value) => `kind=${value}`,
+  link_group: (value) => {
+    const trimmed = value.trim();
+    return trimmed ? `link_group=${trimmed}` : null;
+  },
+  max_days: (value) => `max_days=${value}`,
+  generalize_over_89: (value) => `over_89=${value}`,
+  mode: (value) => `mode=${formatGeneralizeMode(value)}`,
+  target_type: (value) => `target_type=${formatLogicalTypeParam(value)}`,
+  path_rules: (value) =>
+    value.length > 0
+      ? `paths=[${value.map((r) => `${r.path}:${formatPathRuleActionForDiff(r)}`).join(', ')}]`
+      : null,
+  delimiter: (value) => `delimiter=${JSON.stringify(value)}`,
+  quote_char: (value) => `quote_char=${JSON.stringify(value)}`,
+  preserve_quotes: (value) => `preserve_quotes=${value}`,
+  index_rules: (value) =>
+    value.length > 0
+      ? `index_rules=[${value.map((r) => `${r.index}:${formatCsvRuleActionForDiff(r)}`).join(', ')}]`
+      : null,
+  default_rule: (value) => `default_rule=${formatCsvRuleActionForDiff(value)}`,
+  on_parse_error: (value) => `on_parse_error=${value}`,
+  preserve_case: (value) => `preserve_case=${value}`,
+  consistent: (value) => `consistent=${value}`,
+  consistent_with: (value) => {
+    const trimmed = value.trim();
+    return trimmed ? `consistent_with=${trimmed}` : null;
+  },
+  regex_rules: (value) =>
+    value.length > 0
+      ? `regex_rules=[${value
+          .map(
+            (r) =>
+              `/${r.pattern}/:[${r.groups
+                .map((g) => {
+                  const details: string[] = [];
+                  if (g.key_name?.trim()) details.push(`key=${g.key_name.trim()}`);
+                  details.push(...formatTransformParamsForDiff(g.transform_params));
+                  return details.length > 0 ? `${g.action}(${details.join(', ')})` : g.action;
+                })
+                .join(', ')}]`,
+          )
+          .join(', ')}]`
+      : null,
+  replace_all: (value) => `replace_all=${value}`,
+  on_no_match: (value) => `on_no_match=${value}`,
+  find: (value) => `find=${JSON.stringify(value)}`,
+  replace: (value) => `replace=${JSON.stringify(value)}`,
+  use_regex: (value) => `use_regex=${value}`,
+  noise_mode: (value) => `noise_mode=${value}`,
+  scale: (value) => `scale=${value}`,
+  min: (value) => `min=${value}`,
+  max: (value) => `max=${value}`,
+  value: (value) => `value=${JSON.stringify(value)}`,
+  preserve_nulls: (value) => `preserve_nulls=${value}`,
+  values: (value) =>
+    value.length > 0
+      ? `values=[${value
+          .map((v) =>
+            v.weight !== undefined && v.weight !== null ? `${v.value}:${v.weight}` : v.value,
+          )
+          .join(', ')}]`
+      : null,
+  max_categories: (value) => `max_categories=${value}`,
+  start: (value) => `start=${value}`,
+  step: (value) => `step=${value}`,
+  partition_by: (value) => (value.length > 0 ? `partition_by=[${value.join(', ')}]` : null),
+  max_partitions: (value) => `max_partitions=${value}`,
+  sequence_group: (value) => {
+    const trimmed = value.trim();
+    return trimmed ? `sequence_group=${trimmed}` : null;
+  },
+  sequence_order: (value) => `sequence_order=${value}`,
+  role: (value) => `role=${value}`,
+  geo_group: (value) => {
+    const trimmed = value.trim();
+    return trimmed ? `geo_group=${trimmed}` : null;
+  },
+  grid_size_km: (value) => `grid_size_km=${value}`,
+  min_cell_count: (value) => `min_cell_count=${value}`,
+  differential_privacy: (value) => (value === true ? 'differential_privacy=true' : null),
+  dp_epsilon: (value, params) =>
+    params.differential_privacy === true ? `dp_epsilon=${value}` : null,
+  dp_min_category_count: (value, params) =>
+    params.differential_privacy === true ? `dp_min_category_count=${value}` : null,
+  epsilon: (value, params) => (params.differential_privacy === true ? `epsilon=${value}` : null),
+  min_partition_size: (value, params) =>
+    params.differential_privacy === true ? `min_partition_size=${value}` : null,
+  template: (value) => `template=${JSON.stringify(value)}`,
+  on_null_reference: (value) => `on_null_reference=${value}`,
+  expression: (value) => `expression=${JSON.stringify(value)}`,
+  algebraic_on_null: (value) => `algebraic_on_null=${value}`,
+  on_divide_by_zero: (value) => `on_divide_by_zero=${value}`,
+  child_table: (value) => `child_table=${value}`,
+  child_column: (value) => `child_column=${value}`,
+  child_key_columns: (value) =>
+    value.length > 0 ? `child_key_columns=[${value.join(', ')}]` : null,
+  parent_key_columns: (value) =>
+    value.length > 0 ? `parent_key_columns=[${value.join(', ')}]` : null,
+  foreign_key_name: (value) => `foreign_key_name=${value}`,
+  on_empty_group: (value) => `on_empty_group=${value}`,
+};
+
+const TRANSFORM_PARAM_DIFF_FORMATTER_KEYS = Object.keys(TRANSFORM_PARAM_DIFF_FORMATTERS) as Array<
+  keyof TransformParams
+>;
+
+function formatTransformParamForDiff<K extends keyof TransformParams>(
+  key: K,
+  params: TransformParams,
+): string | null {
+  const value = params[key];
+  if (value === undefined || value === null) return null;
+  const formatter = TRANSFORM_PARAM_DIFF_FORMATTERS[key] as TransformParamDiffFormatter<K>;
+  return formatter(value, params);
+}
+
+/**
  * Human-readable description of explicit `transform_params` for approval diffs.
  */
 export function formatTransformParamsForDiff(params: TransformParams | null | undefined): string[] {
   if (!params) return [];
   const parts: string[] = [];
-  if (params.mask_char !== undefined && params.mask_char !== null) {
-    parts.push(`mask_char=${params.mask_char}`);
-  }
-  if (params.keep_last !== undefined && params.keep_last !== null) {
-    parts.push(`keep_last=${params.keep_last}`);
-  }
-  if (params.format_preserving !== undefined && params.format_preserving !== null) {
-    parts.push(`fpe=${params.format_preserving}`);
-  }
-  if (params.kind !== undefined && params.kind !== null) {
-    parts.push(`kind=${params.kind}`);
-  }
-  if (params.link_group !== undefined && params.link_group !== null && params.link_group.trim()) {
-    parts.push(`link_group=${params.link_group.trim()}`);
-  }
-  if (params.max_days !== undefined && params.max_days !== null) {
-    parts.push(`max_days=${params.max_days}`);
-  }
-  if (params.generalize_over_89 !== undefined && params.generalize_over_89 !== null) {
-    parts.push(`over_89=${params.generalize_over_89}`);
-  }
-  if (params.mode !== undefined && params.mode !== null) {
-    parts.push(`mode=${formatGeneralizeMode(params.mode)}`);
-  }
-  if (params.target_type !== undefined && params.target_type !== null) {
-    parts.push(`target_type=${formatLogicalTypeParam(params.target_type)}`);
-  }
-  if (params.path_rules && params.path_rules.length > 0) {
-    parts.push(
-      `paths=[${params.path_rules.map((r) => `${r.path}:${formatPathRuleActionForDiff(r)}`).join(', ')}]`,
-    );
-  }
-  if (params.on_parse_error !== undefined && params.on_parse_error !== null) {
-    parts.push(`on_parse_error=${params.on_parse_error}`);
-  }
-  if (params.preserve_case !== undefined && params.preserve_case !== null) {
-    parts.push(`preserve_case=${params.preserve_case}`);
-  }
-  if (params.consistent !== undefined && params.consistent !== null) {
-    parts.push(`consistent=${params.consistent}`);
-  }
-  if (
-    params.consistent_with !== undefined &&
-    params.consistent_with !== null &&
-    params.consistent_with.trim()
-  ) {
-    parts.push(`consistent_with=${params.consistent_with.trim()}`);
-  }
-  if (params.regex_rules && params.regex_rules.length > 0) {
-    parts.push(
-      `regex_rules=[${params.regex_rules
-        .map(
-          (r) =>
-            `/${r.pattern}/:[${r.groups
-              .map((g) => {
-                const details: string[] = [];
-                if (g.key_name?.trim()) details.push(`key=${g.key_name.trim()}`);
-                details.push(...formatTransformParamsForDiff(g.transform_params));
-                return details.length > 0 ? `${g.action}(${details.join(', ')})` : g.action;
-              })
-              .join(', ')}]`,
-        )
-        .join(', ')}]`,
-    );
-  }
-  if (params.replace_all !== undefined && params.replace_all !== null) {
-    parts.push(`replace_all=${params.replace_all}`);
-  }
-  if (params.on_no_match !== undefined && params.on_no_match !== null) {
-    parts.push(`on_no_match=${params.on_no_match}`);
-  }
-  if (params.noise_mode !== undefined && params.noise_mode !== null) {
-    parts.push(`noise_mode=${params.noise_mode}`);
-  }
-  if (params.scale !== undefined && params.scale !== null) {
-    parts.push(`scale=${params.scale}`);
-  }
-  if (params.min !== undefined && params.min !== null) {
-    parts.push(`min=${params.min}`);
-  }
-  if (params.max !== undefined && params.max !== null) {
-    parts.push(`max=${params.max}`);
-  }
-  if (params.value !== undefined && params.value !== null) {
-    parts.push(`value=${JSON.stringify(params.value)}`);
-  }
-  if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
-    parts.push(`preserve_nulls=${params.preserve_nulls}`);
-  }
-  if (params.values && params.values.length > 0) {
-    parts.push(
-      `values=[${params.values
-        .map((v) =>
-          v.weight !== undefined && v.weight !== null ? `${v.value}:${v.weight}` : v.value,
-        )
-        .join(', ')}]`,
-    );
-  }
-  if (params.max_categories !== undefined && params.max_categories !== null) {
-    parts.push(`max_categories=${params.max_categories}`);
-  }
-  if (params.start !== undefined && params.start !== null) {
-    parts.push(`start=${params.start}`);
-  }
-  if (params.step !== undefined && params.step !== null) {
-    parts.push(`step=${params.step}`);
-  }
-  if (params.partition_by && params.partition_by.length > 0) {
-    parts.push(`partition_by=[${params.partition_by.join(', ')}]`);
-  }
-  if (params.max_partitions !== undefined && params.max_partitions !== null) {
-    parts.push(`max_partitions=${params.max_partitions}`);
-  }
-  if (
-    params.sequence_group !== undefined &&
-    params.sequence_group !== null &&
-    params.sequence_group.trim()
-  ) {
-    parts.push(`sequence_group=${params.sequence_group.trim()}`);
-  }
-  if (params.sequence_order !== undefined && params.sequence_order !== null) {
-    parts.push(`sequence_order=${params.sequence_order}`);
-  }
-  if (params.role !== undefined && params.role !== null) {
-    parts.push(`role=${params.role}`);
-  }
-  if (params.geo_group !== undefined && params.geo_group !== null && params.geo_group.trim()) {
-    parts.push(`geo_group=${params.geo_group.trim()}`);
-  }
-  if (params.grid_size_km !== undefined && params.grid_size_km !== null) {
-    parts.push(`grid_size_km=${params.grid_size_km}`);
-  }
-  if (params.min_cell_count !== undefined && params.min_cell_count !== null) {
-    parts.push(`min_cell_count=${params.min_cell_count}`);
-  }
-  if (params.differential_privacy === true) {
-    parts.push('differential_privacy=true');
-    if (params.dp_epsilon !== undefined && params.dp_epsilon !== null) {
-      parts.push(`dp_epsilon=${params.dp_epsilon}`);
+  for (const key of TRANSFORM_PARAM_DIFF_FORMATTER_KEYS) {
+    const formatted = formatTransformParamForDiff(key, params);
+    if (formatted !== null) {
+      parts.push(formatted);
     }
-    if (params.dp_min_category_count !== undefined && params.dp_min_category_count !== null) {
-      parts.push(`dp_min_category_count=${params.dp_min_category_count}`);
-    }
-  }
-  if (params.template !== undefined && params.template !== null) {
-    parts.push(`template=${JSON.stringify(params.template)}`);
-  }
-  if (params.on_null_reference !== undefined && params.on_null_reference !== null) {
-    parts.push(`on_null_reference=${params.on_null_reference}`);
-  }
-  if (params.expression !== undefined && params.expression !== null) {
-    parts.push(`expression=${JSON.stringify(params.expression)}`);
-  }
-  if (params.algebraic_on_null !== undefined && params.algebraic_on_null !== null) {
-    parts.push(`algebraic_on_null=${params.algebraic_on_null}`);
-  }
-  if (params.on_divide_by_zero !== undefined && params.on_divide_by_zero !== null) {
-    parts.push(`on_divide_by_zero=${params.on_divide_by_zero}`);
-  }
-  if (params.child_table !== undefined && params.child_table !== null) {
-    parts.push(`child_table=${params.child_table}`);
-  }
-  if (params.child_column !== undefined && params.child_column !== null) {
-    parts.push(`child_column=${params.child_column}`);
-  }
-  if (params.child_key_columns && params.child_key_columns.length > 0) {
-    parts.push(`child_key_columns=[${params.child_key_columns.join(', ')}]`);
-  }
-  if (params.parent_key_columns && params.parent_key_columns.length > 0) {
-    parts.push(`parent_key_columns=[${params.parent_key_columns.join(', ')}]`);
-  }
-  if (params.foreign_key_name !== undefined && params.foreign_key_name !== null) {
-    parts.push(`foreign_key_name=${params.foreign_key_name}`);
-  }
-  if (params.on_empty_group !== undefined && params.on_empty_group !== null) {
-    parts.push(`on_empty_group=${params.on_empty_group}`);
   }
   return parts;
 }

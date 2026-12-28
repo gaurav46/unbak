@@ -5377,9 +5377,11 @@ function PolicyVersionEditor({
               environment={policy.environment}
               tableRule={paramRule}
               columnRule={activeParamColumn}
-              catalogColumns={catalogTableByKey
-                .get(tableKey(paramRule))
-                ?.columns.map((c) => ({ name: c.name, dataType: c.logical_type }))}
+              catalogColumns={catalogTableByKey.get(tableKey(paramRule))?.columns.map((c) => ({
+                name: c.name,
+                dataType: c.logical_type,
+                classification: (c.classification_label as ClassificationLabel | null) ?? null,
+              }))}
               catalogClassifications={paramCatalogClassifications}
               allTables={displayedDefinition.tables}
               catalogTables={catalogTableByKey}
@@ -5420,9 +5422,11 @@ function PolicyVersionEditor({
               environment={policy.environment}
               tableRule={overrideRule}
               columnRule={activeOverrideColumn}
-              catalogColumns={catalogTableByKey
-                .get(tableKey(overrideRule))
-                ?.columns.map((c) => ({ name: c.name, dataType: c.logical_type }))}
+              catalogColumns={catalogTableByKey.get(tableKey(overrideRule))?.columns.map((c) => ({
+                name: c.name,
+                dataType: c.logical_type,
+                classification: (c.classification_label as ClassificationLabel | null) ?? null,
+              }))}
               catalogClassifications={overrideCatalogClassifications}
               allTables={displayedDefinition.tables}
               catalogTables={catalogTableByKey}
@@ -6165,7 +6169,12 @@ function TableRuleEditor({
   );
 
   const previewCatalogColumns = useMemo(
-    () => catalog?.columns.map((c) => ({ name: c.name, dataType: c.logical_type })),
+    () =>
+      catalog?.columns.map((c) => ({
+        name: c.name,
+        dataType: c.logical_type,
+        classification: (c.classification_label as ClassificationLabel | null) ?? null,
+      })),
     [catalog],
   );
 
