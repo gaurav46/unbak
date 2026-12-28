@@ -9,7 +9,6 @@ import {
   useRef,
   useState,
   type Dispatch,
-  type ReactNode,
   type RefObject,
   type SetStateAction,
   type SubmitEvent,
@@ -138,7 +137,6 @@ import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import { DialogErrorBoundary } from '../components/DialogErrorBoundary';
 import { EmptyState } from '../components/EmptyState';
-import { ErrorBoundary } from '../components/ErrorBoundary';
 import {
   ActionButton,
   Checkbox,
@@ -155,6 +153,7 @@ import {
 } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
+import { LazyInlineSection } from '../components/LazyInlineSection';
 import { LazyModalLoadingFallback } from '../components/LazyModalLoadingFallback';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
@@ -238,7 +237,7 @@ import { buildAbsoluteRouteUrl, type AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
-import { lazyWithRetry, type ResettableLazyHandle } from '../lib/lazyWithRetry';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { useLiveClock } from '../lib/useLiveClock';
 
 const PipelineSyncStatusPanel = lazyWithRetry(
@@ -280,50 +279,6 @@ const PostJobScriptsEditor = lazyWithRetry(
     })),
   { id: 'post-job-scripts-editor' },
 );
-
-function LazyInlineSection({
-  loader,
-  title,
-  loadingLabel,
-  headingLevel = 'h3',
-  children,
-}: {
-  loader: ResettableLazyHandle;
-  title: string;
-  loadingLabel: string;
-  headingLevel?: 'h3' | 'h4';
-  children: ReactNode;
-}) {
-  useEffect(() => {
-    return () => {
-      loader.resetIfFailed();
-    };
-  }, [loader]);
-
-  return (
-    <ErrorBoundary
-      inline
-      headingLevel={headingLevel}
-      title={title}
-      chunkDescription="This section could not be loaded after a brief network interruption. Your current screen and unsaved changes are still intact."
-      description="Something went wrong while displaying this section. Your current screen and unsaved changes are still intact."
-      onReset={() => {
-        loader.reset();
-      }}
-    >
-      <Suspense
-        fallback={
-          <LoadingStatus className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3 text-xs font-medium text-slate-600">
-            <LoaderCircle className="h-3.5 w-3.5 animate-spin text-indigo-600" aria-hidden="true" />
-            <span>{loadingLabel}</span>
-          </LoadingStatus>
-        }
-      >
-        {children}
-      </Suspense>
-    </ErrorBoundary>
-  );
-}
 
 const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
   'planned',
