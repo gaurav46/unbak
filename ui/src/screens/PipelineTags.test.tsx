@@ -162,16 +162,19 @@ describe('Pipeline tags and multi-tag filtering', () => {
 
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
 
-    // Inline + Tag button is disabled with explanatory title
+    // Inline + Tag button is soft-disabled with explanatory aria-describedby
     const addTagBtn = screen.getByTestId(`pipeline-add-tag-${PIPELINE_CLINICAL}`);
-    expect(addTagBtn).toBeDisabled();
+    expect(addTagBtn).not.toBeDisabled();
+    expect(addTagBtn).toHaveAttribute('aria-disabled', 'true');
     expect(addTagBtn).toHaveAttribute('title', expect.stringMatching(/operator or admin/i));
+    expect(addTagBtn).toHaveAccessibleDescription(/operator or admin/i);
 
-    // Filter popover still works for read-only users, while Manage tags is disabled
+    // Filter popover still works for read-only users, while Manage tags is soft-disabled
     await user.click(screen.getByTestId('pipeline-filters-trigger'));
     const popover = screen.getByTestId('pipeline-filters-popover');
     const manageBtn = within(popover).getByRole('button', { name: /manage tags/i });
-    expect(manageBtn).toBeDisabled();
+    expect(manageBtn).not.toBeDisabled();
+    expect(manageBtn).toHaveAttribute('aria-disabled', 'true');
     expect(manageBtn).toHaveAttribute('title', expect.stringMatching(/operator or admin/i));
 
     await user.click(within(popover).getByLabelText(/claims/i));
@@ -302,10 +305,11 @@ describe('Pipeline tags and multi-tag filtering', () => {
     expect(within(tagGroup).getByRole('checkbox', { name: /tag-1/i })).toBeInTheDocument();
     expect(within(tagGroup).getByRole('checkbox', { name: /tag-2/i })).toBeInTheDocument();
 
-    // Disabled Manage tags button exposes its reason via title and aria-describedby (WCAG 2.2 SC 4.1.2 / ARIA1)
+    // Disabled Manage tags button exposes its reason via aria-disabled, title, and aria-describedby (WCAG 2.2 SC 4.1.2 / ARIA1)
     const disabledReason = 'Managing workspace tags requires the Operator or Admin role.';
     const manageBtn = within(popover).getByRole('button', { name: /manage tags/i });
-    expect(manageBtn).toBeDisabled();
+    expect(manageBtn).not.toBeDisabled();
+    expect(manageBtn).toHaveAttribute('aria-disabled', 'true');
     expect(manageBtn).toHaveAttribute('title', disabledReason);
     expect(manageBtn).toHaveAttribute('aria-describedby');
     expect(manageBtn).toHaveAccessibleDescription(disabledReason);
