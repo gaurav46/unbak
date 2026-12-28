@@ -1,9 +1,11 @@
-import { fireEvent, screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { App } from '../App';
 import { API_BASE } from '../api/client';
 import { defaultWizardState, loadWizardState, saveWizardState } from '../lib/pipelineSetupWizard';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
@@ -1058,5 +1060,423 @@ describe('GuidedPipelineSetupWizard', () => {
     // Recovery action navigates directly back to Step 3
     await user.click(within(banner).getByRole('button', { name: /back to tables & policy/i }));
     expect(await within(wizard).findByTestId('wizard-step-3')).toBeInTheDocument();
+  });
+
+  it('keeps Discover Snapshots focusable with aria-disabled and disabledReason while a discovery scan is active', async () => {
+    const user = userEvent.setup();
+    let activeJob: Record<string, unknown> | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () =>
+        HttpResponse.json(activeJob ? [activeJob] : []),
+      ),
+      http.post(`${API_BASE}/connections/${CONN_CLINICAL}/discover`, () => {
+        activeJob = {
+          id: '00000000-0000-4000-8010-000000000101',
+          connection_id: CONN_CLINICAL,
+          status: 'pending',
+          started_at: '2026-12-20T00:00:00Z',
+          completed_at: null,
+          error_message: null,
+          created_at: '2026-12-20T00:00:00Z',
+        };
+        return HttpResponse.json(activeJob, { status: 202 });
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=1&connectionId=${CONN_CLINICAL}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const discoverBtn = await within(wizard).findByRole('button', {
+      name: /discover snapshots/i,
+    });
+    discoverBtn.focus();
+    expect(discoverBtn).toHaveFocus();
+
+    await user.click(discoverBtn);
+
+    await waitFor(() => {
+      expect(discoverBtn).toHaveTextContent(/discovery in progress/i);
+    });
+    expect(discoverBtn).not.toBeDisabled();
+    expect(discoverBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(discoverBtn).toHaveFocus();
+
+    const describedById = discoverBtn.getAttribute('aria-describedby');
+    expect(describedById).toBeTruthy();
+    const reasonEl = document.getElementById(describedById!);
+    expect(reasonEl).toHaveTextContent(/snapshot discovery scan is already running/i);
+  });
+
+  it('renders pending classifications inside a keyboard-focusable ScrollableRegion even for read-only users', async () => {
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: SNAP_CLINICAL,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'clinical-2026-12-20.bak',
+            database_name: 'clinical',
+            discovered_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/catalog`, () =>
+        HttpResponse.json({
+          snapshot_id: SNAP_CLINICAL,
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'patients',
+              columns: [{ name: 'ssn', data_type: 'varchar', nullable: false }],
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/classifications`, () =>
+        HttpResponse.json({
+          items: [
+            {
+              id: '00000000-0000-4000-8007-000000000901',
+              snapshot_id: SNAP_CLINICAL,
+              table_ref: 'dbo.patients',
+              column_name: 'ssn',
+              suggested_label: 'PHI.SSN',
+              confidence: 0.99,
+              detector: 'regex',
+              evidence: {},
+              masked_samples: [],
+              recommended_action: 'drop',
+              status: 'pending',
+            },
+          ],
+          total: 1,
+          snapshot_total: 1,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+          has_reviewed: false,
+          tables: ['dbo.patients'],
+        }),
+      ),
+    );
+
+    const baseSession = issueMockSession('casey.admin');
+    const readOnlyReviewerSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        permissions: baseSession.user.permissions.filter((p) => p !== 'classifications:review'),
+      },
+    };
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=3&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}`,
+    );
+    render(<App initialScreen="pipelines" initialSession={readOnlyReviewerSession} />);
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByText(/dbo\.patients\.ssn/i)).toBeInTheDocument();
+    expect(within(wizard).queryByRole('button', { name: /^accept$/i })).not.toBeInTheDocument();
+
+    const scrollRegion = within(wizard).getByRole('region', {
+      name: /detected phi & secret classifications \(1 pending review\)/i,
+    });
+    expect(scrollRegion).toHaveAttribute('tabindex', '0');
+    const labelledById = scrollRegion.getAttribute('aria-labelledby');
+    expect(labelledById).toBeTruthy();
+    expect(document.getElementById(labelledById!)).toHaveTextContent(
+      /detected phi & secret classifications \(1 pending review\)/i,
+    );
+  });
+
+  it('preserves focus during classification review mutations, hands off focus on removal, and keeps focus on failure', async () => {
+    const user = userEvent.setup();
+    const SUGGESTION_1 = '00000000-0000-4000-8007-000000000911';
+    const SUGGESTION_2 = '00000000-0000-4000-8007-000000000912';
+
+    let items = [
+      {
+        id: SUGGESTION_1,
+        snapshot_id: SNAP_CLINICAL,
+        table_ref: 'dbo.patients',
+        column_name: 'ssn',
+        suggested_label: 'PHI.SSN',
+        confidence: 0.99,
+        detector: 'regex',
+        evidence: {},
+        masked_samples: [],
+        recommended_action: 'drop',
+        status: 'pending',
+      },
+      {
+        id: SUGGESTION_2,
+        snapshot_id: SNAP_CLINICAL,
+        table_ref: 'dbo.patients',
+        column_name: 'email',
+        suggested_label: 'PII.EMAIL',
+        confidence: 0.95,
+        detector: 'regex',
+        evidence: {},
+        masked_samples: [],
+        recommended_action: 'hash',
+        status: 'pending',
+      },
+    ];
+
+    let releaseFirstMutation: (() => void) | null = null;
+    let shouldFailNext = false;
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: SNAP_CLINICAL,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'clinical-2026-12-20.bak',
+            database_name: 'clinical',
+            discovered_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/catalog`, () =>
+        HttpResponse.json({
+          snapshot_id: SNAP_CLINICAL,
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'patients',
+              columns: [
+                { name: 'ssn', data_type: 'varchar', nullable: false },
+                { name: 'email', data_type: 'varchar', nullable: true },
+              ],
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/classifications`, () =>
+        HttpResponse.json({
+          items,
+          total: items.length,
+          snapshot_total: items.length,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+          has_reviewed: true,
+          tables: ['dbo.patients'],
+        }),
+      ),
+      http.post(`${API_BASE}/classifications/:id/review`, async ({ params }) => {
+        if (params.id === SUGGESTION_1 && releaseFirstMutation === null) {
+          await new Promise<void>((resolve) => {
+            releaseFirstMutation = resolve;
+          });
+        }
+        if (shouldFailNext) {
+          shouldFailNext = false;
+          return HttpResponse.json({ error: 'simulated failure' }, { status: 500 });
+        }
+        let updated: (typeof items)[number] | undefined;
+        items = items.map((item) => {
+          if (item.id === params.id) {
+            updated = { ...item, status: 'accepted' };
+            return updated;
+          }
+          return item;
+        });
+        return HttpResponse.json(updated ?? { id: params.id, status: 'accepted' });
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=3&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByText(/dbo\.patients\.ssn/i)).toBeInTheDocument();
+
+    const acceptButtons = within(wizard).getAllByRole('button', { name: /^accept$/i });
+    expect(acceptButtons).toHaveLength(2);
+    const firstAccept = acceptButtons[0]!;
+    firstAccept.focus();
+    await user.click(firstAccept);
+
+    // While mutation is in flight, Accept stays focusable via soft-disable pending state
+    await waitFor(() => {
+      expect(firstAccept).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(firstAccept).not.toBeDisabled();
+    expect(firstAccept).toHaveAttribute('aria-disabled', 'true');
+    expect(firstAccept).toHaveFocus();
+
+    // Complete first mutation -> focus transfers to the surviving row's Accept button
+    releaseFirstMutation!();
+    await waitFor(() => {
+      expect(within(wizard).queryByText(/dbo\.patients\.ssn/i)).not.toBeInTheDocument();
+    });
+    const survivingAccept = within(wizard).getByRole('button', { name: /^accept$/i });
+    expect(survivingAccept).toHaveFocus();
+
+    // Failed mutation keeps focus on the activated Reject button without jumping
+    shouldFailNext = true;
+    const rejectBtn = within(wizard).getByRole('button', { name: /^reject$/i });
+    rejectBtn.focus();
+    await user.click(rejectBtn);
+    await waitFor(() => {
+      expect(rejectBtn).not.toHaveAttribute('aria-busy', 'true');
+    });
+    expect(within(wizard).getByText(/dbo\.patients\.email/i)).toBeInTheDocument();
+    expect(rejectBtn).toHaveFocus();
+
+    // Succeeding on the last pending item transfers focus to Select all
+    await user.click(rejectBtn);
+    await waitFor(() => {
+      expect(within(wizard).queryByText(/dbo\.patients\.email/i)).not.toBeInTheDocument();
+    });
+    const selectAllBtn = within(wizard).getByRole('button', { name: /select all/i });
+    expect(selectAllBtn).toHaveFocus();
+  });
+
+  it('groups allow-list checkboxes in CheckboxGroup, announces empty warning via LiveStatusRegion, and restores focus from Clear to Select all', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: SNAP_CLINICAL,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'clinical-2026-12-20.bak',
+            database_name: 'clinical',
+            discovered_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/catalog`, () =>
+        HttpResponse.json({
+          snapshot_id: SNAP_CLINICAL,
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'patients',
+              columns: [{ name: 'id', data_type: 'int', nullable: false }],
+            },
+            {
+              schema_name: 'dbo',
+              table_name: 'visits',
+              columns: [{ name: 'id', data_type: 'int', nullable: false }],
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/classifications`, () =>
+        HttpResponse.json({
+          items: [],
+          total: 0,
+          snapshot_total: 0,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+          has_reviewed: false,
+          tables: ['dbo.patients', 'dbo.visits'],
+        }),
+      ),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=3&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const allowListGroup = await within(wizard).findByRole('group', {
+      name: /tables to allow-list \(0 of 2\)/i,
+    });
+    expect(allowListGroup.tagName).toBe('FIELDSET');
+
+    // Empty-selection warning is linked via aria-describedby to a persistent role="status" node
+    const warningId = allowListGroup.getAttribute('aria-describedby');
+    expect(warningId).toBeTruthy();
+    const warningNode = document.getElementById(warningId!);
+    expect(warningNode).toHaveAttribute('role', 'status');
+    expect(warningNode).toHaveAttribute('aria-live', 'polite');
+    expect(warningNode).toHaveTextContent(
+      /select at least one table to explicitly allow-list in this deny-by-default draft/i,
+    );
+
+    // Untouched checkboxes are not marked aria-invalid
+    const checkboxes = within(allowListGroup).getAllByRole('checkbox');
+    expect(checkboxes).toHaveLength(2);
+    for (const checkbox of checkboxes) {
+      expect(checkbox).not.toHaveAttribute('aria-invalid', 'true');
+    }
+
+    // Select all hides the warning text while keeping the status node mounted
+    const selectAllBtn = within(allowListGroup).getByRole('button', { name: /select all/i });
+    await user.click(selectAllBtn);
+    expect(allowListGroup).not.toHaveAttribute('aria-describedby');
+    expect(document.getElementById(warningId!)).toBeInTheDocument();
+    expect(document.getElementById(warningId!)).toHaveTextContent('');
+
+    // Activating Clear unmounts Clear, restores focus to Select all, and re-announces the warning
+    const clearBtn = within(allowListGroup).getByRole('button', { name: /^clear$/i });
+    clearBtn.focus();
+    await user.click(clearBtn);
+
+    expect(
+      within(allowListGroup).queryByRole('button', { name: /^clear$/i }),
+    ).not.toBeInTheDocument();
+    expect(selectAllBtn).toHaveFocus();
+    expect(allowListGroup).toHaveAttribute('aria-describedby', warningId);
+    expect(document.getElementById(warningId!)).toHaveTextContent(
+      /select at least one table to explicitly allow-list in this deny-by-default draft/i,
+    );
+  });
+
+  it('restores focus to a surviving Remove button or Add schedule when removing Step 5 schedule rows', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=5&connectionId=${CONN_CLINICAL}&sinkId=${SINK_CH}&policyId=${POLICY_CLINICAL}&version=1`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const step5 = await within(wizard).findByTestId('wizard-step-5');
+    const addScheduleBtn = within(step5).getByRole('button', { name: /add schedule/i });
+
+    // Add two additional schedules (3 total)
+    await user.click(addScheduleBtn);
+    await user.click(addScheduleBtn);
+
+    // Removing schedule 2 transfers focus to the next surviving Remove button (now Schedule 2)
+    const remove2 = within(step5).getByRole('button', { name: /remove schedule 2/i });
+    remove2.focus();
+    await user.click(remove2);
+
+    const remainingRemove2 = within(step5).getByRole('button', { name: /remove schedule 2/i });
+    expect(remainingRemove2).toHaveFocus();
+
+    // Removing the second of two schedules hides all Remove buttons and falls back to Add schedule
+    await user.click(remainingRemove2);
+    expect(
+      within(step5).queryByRole('button', { name: /remove schedule/i }),
+    ).not.toBeInTheDocument();
+    expect(addScheduleBtn).toHaveFocus();
   });
 });

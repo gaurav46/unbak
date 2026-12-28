@@ -3,6 +3,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useId,
   useMemo,
   useRef,
   useState,
@@ -109,10 +110,12 @@ import { lazyWithRetry, type ResettableLazyHandle } from '../lib/lazyWithRetry';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { buildAbsoluteRouteUrl, type AppRoute, type PipelineWizardStepParam } from '../lib/router';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
+import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { ErrorBoundary } from './ErrorBoundary';
 import {
   ActionButton,
   Checkbox,
+  CheckboxGroup,
   FormErrorSummary,
   FormField,
   Heading,
@@ -120,8 +123,9 @@ import {
   Select,
   TextInput,
 } from './FormControls';
-import { LoadingStatus } from './LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { PermissionNotice } from './PermissionNotice';
+import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
 import { TestResultBox } from './TestResultBox';
 
@@ -1225,6 +1229,30 @@ export function GuidedPipelineSetupWizard({
     [classifications],
   );
 
+  const pendingClassificationsHeadingId = useId();
+  const allowListWarningId = useId();
+  const selectAllTablesRef = useRef<HTMLButtonElement | null>(null);
+  const createPolicyDraftButtonRef = useRef<HTMLButtonElement | null>(null);
+  const addScheduleButtonRef = useRef<HTMLButtonElement | null>(null);
+
+  const { armRemovalFocus: armClassificationRemovalFocus, getItemRef: getClassificationItemRef } =
+    useListRemovalFocus({
+      itemCount: pendingClassifications.length,
+      fallbackRef: selectAllTablesRef,
+      fallbackRefs: [createPolicyDraftButtonRef],
+    });
+
+  const armClearTablesFocusRestore = useDismissFocusRestore({
+    isVisible: selectedTableKeys.size > 0,
+    returnFocusRef: selectAllTablesRef,
+  });
+
+  const { armRemovalFocus: armScheduleRemovalFocus, getItemRef: getScheduleRemoveRef } =
+    useListRemovalFocus({
+      itemCount: scheduleRows.length,
+      fallbackRef: addScheduleButtonRef,
+    });
+
   const policyStatusLabel = selectedPolicy
     ? `${selectedPolicy.name}${selectedVersionNumber !== null ? ` v${selectedVersionNumber}` : ''}`
     : 'Not configured';
@@ -1553,6 +1581,11 @@ export function GuidedPipelineSetupWizard({
                       pending={triggerDiscovery.isPending}
                       pendingLabel="Scanning…"
                       disabled={Boolean(activeDiscoveryJob)}
+                      disabledReason={
+                        activeDiscoveryJob
+                          ? 'A snapshot discovery scan is already running for this source.'
+                          : undefined
+                      }
                       onClick={() => triggerDiscovery.mutate()}
                       icon={<RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />}
                     >
@@ -1982,7 +2015,10 @@ export function GuidedPipelineSetupWizard({
                     {pendingClassifications.length > 0 && (
                       <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3.5 space-y-2.5">
                         <div className="flex flex-wrap items-center justify-between gap-2">
-                          <div className="font-semibold text-amber-900">
+                          <div
+                            id={pendingClassificationsHeadingId}
+                            className="font-semibold text-amber-900"
+                          >
                             Detected PHI &amp; secret classifications (
                             {pendingClassifications.length} pending review)
                           </div>
@@ -1995,56 +2031,65 @@ export function GuidedPipelineSetupWizard({
                             </span>
                           )}
                         </div>
-                        <ul className="space-y-1.5 max-h-40 overflow-y-auto">
-                          {pendingClassifications.slice(0, 8).map((item) => (
-                            <li
-                              key={item.id}
-                              className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200/80 bg-white px-2.5 py-1.5"
-                            >
-                              <div className="flex items-center gap-2 min-w-0">
-                                <span className="font-mono text-slate-900 truncate">
-                                  {item.table_ref}.{item.column_name}
-                                </span>
-                                <ClassificationBadge label={item.suggested_label} />
-                              </div>
-                              {canReviewClassifications && (
-                                <div className="flex items-center gap-1.5">
-                                  <OutlinedButton
-                                    size="sm"
-                                    disabled={reviewClassifications.isPending}
-                                    onClick={() =>
-                                      reviewClassifications.mutate([
-                                        {
-                                          suggestionId: item.id,
-                                          body: {
-                                            decision: 'accept',
-                                            label: item.suggested_label,
-                                          },
-                                        },
-                                      ])
-                                    }
-                                  >
-                                    Accept
-                                  </OutlinedButton>
-                                  <OutlinedButton
-                                    size="sm"
-                                    disabled={reviewClassifications.isPending}
-                                    onClick={() =>
-                                      reviewClassifications.mutate([
-                                        {
-                                          suggestionId: item.id,
-                                          body: { decision: 'reject' },
-                                        },
-                                      ])
-                                    }
-                                  >
-                                    Reject
-                                  </OutlinedButton>
+                        <ScrollableRegion
+                          axis="y"
+                          ariaLabelledBy={pendingClassificationsHeadingId}
+                          className="max-h-40"
+                        >
+                          <ul className="space-y-1.5">
+                            {pendingClassifications.slice(0, 8).map((item, itemIndex) => (
+                              <li
+                                key={item.id}
+                                className="flex flex-wrap items-center justify-between gap-2 rounded-md border border-amber-200/80 bg-white px-2.5 py-1.5"
+                              >
+                                <div className="flex items-center gap-2 min-w-0">
+                                  <span className="font-mono text-slate-900 truncate">
+                                    {item.table_ref}.{item.column_name}
+                                  </span>
+                                  <ClassificationBadge label={item.suggested_label} />
                                 </div>
-                              )}
-                            </li>
-                          ))}
-                        </ul>
+                                {canReviewClassifications && (
+                                  <div className="flex items-center gap-1.5">
+                                    <OutlinedButton
+                                      ref={getClassificationItemRef(itemIndex)}
+                                      size="sm"
+                                      pending={reviewClassifications.isPending}
+                                      onClick={() => {
+                                        armClassificationRemovalFocus(itemIndex);
+                                        reviewClassifications.mutate([
+                                          {
+                                            suggestionId: item.id,
+                                            body: {
+                                              decision: 'accept',
+                                              label: item.suggested_label,
+                                            },
+                                          },
+                                        ]);
+                                      }}
+                                    >
+                                      Accept
+                                    </OutlinedButton>
+                                    <OutlinedButton
+                                      size="sm"
+                                      pending={reviewClassifications.isPending}
+                                      onClick={() => {
+                                        armClassificationRemovalFocus(itemIndex);
+                                        reviewClassifications.mutate([
+                                          {
+                                            suggestionId: item.id,
+                                            body: { decision: 'reject' },
+                                          },
+                                        ]);
+                                      }}
+                                    >
+                                      Reject
+                                    </OutlinedButton>
+                                  </div>
+                                )}
+                              </li>
+                            ))}
+                          </ul>
+                        </ScrollableRegion>
                         {pendingClassifications.length > 8 && (
                           <p className="text-[11px] text-amber-900">
                             +{pendingClassifications.length - 8} more pending classifications (all{' '}
@@ -2056,57 +2101,73 @@ export function GuidedPipelineSetupWizard({
                     )}
 
                     {/* Discovered tables allow-list */}
-                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-2">
-                      <div className="flex flex-wrap items-center justify-between gap-2">
-                        <span className="font-semibold text-slate-900">
-                          Tables to allow-list ({selectedTableKeys.size} of {catalogTables.length})
-                        </span>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <span className="text-[11px] text-slate-500">
-                            Deny-by-default: unselected tables are never decoded or emitted.
-                          </span>
-                          {catalogTables.length > 0 && (
-                            <div className="inline-flex items-center gap-1.5">
-                              <OutlinedButton
-                                size="sm"
-                                onClick={() =>
-                                  setSelectedTableKeys(
-                                    new Set(
-                                      catalogTables.map((t) =>
-                                        tableKey(t.schema_name, t.table_name),
-                                      ),
-                                    ),
-                                  )
-                                }
-                              >
-                                Select all
-                              </OutlinedButton>
-                              {selectedTableKeys.size > 0 && (
+                    <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5">
+                      <CheckboxGroup
+                        legend={`Tables to allow-list (${selectedTableKeys.size} of ${catalogTables.length})`}
+                        legendClassName="font-semibold text-slate-900"
+                        aria-describedby={
+                          catalogTables.length > 0 && selectedTableKeys.size === 0
+                            ? allowListWarningId
+                            : undefined
+                        }
+                        className="space-y-2"
+                        header={
+                          <div className="flex flex-wrap items-center justify-between gap-2">
+                            <span className="text-[11px] text-slate-500">
+                              Deny-by-default: unselected tables are never decoded or emitted.
+                            </span>
+                            {catalogTables.length > 0 && (
+                              <div className="inline-flex items-center gap-1.5">
                                 <OutlinedButton
+                                  ref={selectAllTablesRef}
                                   size="sm"
-                                  onClick={() => setSelectedTableKeys(new Set())}
+                                  onClick={() =>
+                                    setSelectedTableKeys(
+                                      new Set(
+                                        catalogTables.map((t) =>
+                                          tableKey(t.schema_name, t.table_name),
+                                        ),
+                                      ),
+                                    )
+                                  }
                                 >
-                                  Clear
+                                  Select all
                                 </OutlinedButton>
-                              )}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                      {catalogTables.length === 0 ? (
-                        <p className="text-[11px] text-slate-600">
-                          No discovered tables loaded for this snapshot yet. Creating a draft now
-                          saves an empty deny-by-default policy skeleton that you can refine before
-                          approval.
-                        </p>
-                      ) : (
-                        <>
-                          {selectedTableKeys.size === 0 && (
-                            <p className="text-[11px] text-amber-800">
-                              Select at least one table to explicitly allow-list in this
-                              deny-by-default draft.
-                            </p>
-                          )}
+                                {selectedTableKeys.size > 0 && (
+                                  <OutlinedButton
+                                    size="sm"
+                                    onClick={() => {
+                                      armClearTablesFocusRestore();
+                                      setSelectedTableKeys(new Set());
+                                    }}
+                                  >
+                                    Clear
+                                  </OutlinedButton>
+                                )}
+                              </div>
+                            )}
+                          </div>
+                        }
+                      >
+                        <LiveStatusRegion
+                          id={allowListWarningId}
+                          tone="warning"
+                          variant="inline"
+                          message={
+                            catalogTables.length > 0 && selectedTableKeys.size === 0
+                              ? 'Select at least one table to explicitly allow-list in this deny-by-default draft.'
+                              : null
+                          }
+                          fallbackToMainContent={false}
+                          className="text-[11px] text-amber-800"
+                        />
+                        {catalogTables.length === 0 ? (
+                          <p className="text-[11px] text-slate-600">
+                            No discovered tables loaded for this snapshot yet. Creating a draft now
+                            saves an empty deny-by-default policy skeleton that you can refine
+                            before approval.
+                          </p>
+                        ) : (
                           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto">
                             {catalogTables.map((table) => {
                               const key = tableKey(table.schema_name, table.table_name);
@@ -2135,13 +2196,14 @@ export function GuidedPipelineSetupWizard({
                               );
                             })}
                           </div>
-                        </>
-                      )}
+                        )}
+                      </CheckboxGroup>
                     </div>
 
                     <FormErrorSummary error={policyCreateError} />
 
                     <ActionButton
+                      ref={createPolicyDraftButtonRef}
                       type="submit"
                       disabled={
                         classificationsIncomplete ||
@@ -2641,6 +2703,7 @@ export function GuidedPipelineSetupWizard({
                   </p>
                 </div>
                 <OutlinedButton
+                  ref={addScheduleButtonRef}
                   size="sm"
                   onClick={() =>
                     setScheduleRows((prev) => [
@@ -2752,11 +2815,13 @@ export function GuidedPipelineSetupWizard({
                       {multiRow && (
                         <div className="flex justify-end">
                           <OutlinedButton
+                            ref={getScheduleRemoveRef(rowIndex)}
                             size="sm"
                             aria-label={`Remove schedule ${rowNumber}`}
-                            onClick={() =>
-                              setScheduleRows((prev) => prev.filter((r) => r.id !== row.id))
-                            }
+                            onClick={() => {
+                              armScheduleRemovalFocus(rowIndex);
+                              setScheduleRows((prev) => prev.filter((r) => r.id !== row.id));
+                            }}
                           >
                             <Trash className="h-3.5 w-3.5" aria-hidden="true" />
                             Remove
