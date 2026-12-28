@@ -130,7 +130,9 @@ Arrow `RecordBatch`es with 17 de-identification techniques:
 17. **Multivariate Continuous Gaussian Synthesis** (`continuous.rs`): two-pass
     `ContinuousProfiler` / `ContinuousProfile` and `continuous_arrays_partitioned` accumulate
     online Welford means, variances, and pairwise co-moments per partition (`O(d^2)` memory) with
-    optional approximate `(ε, δ)`-Differential Privacy clipping, Laplace noise, and small-partition
+    optional approximate `(ε, δ)`-Differential Privacy clipping (requiring explicit finite
+    `min < max` clip bounds with finite `(max - min)^2` sensitivity span when
+    `differential_privacy: true`), Laplace noise, and small-partition
     suppression, then sample correlated Gaussian vectors via Cholesky factorization (`L`) using
     unkeyed CSPRNG or keyed HMAC-SHA256 (`DOMAIN_CONTINUOUS` / `DOMAIN_CONTINUOUS_LINKED` /
     `DOMAIN_CONTINUOUS_REF` / `DOMAIN_CONTINUOUS_LINKED_REF`, optionally seeded by

@@ -19,7 +19,7 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `ColumnRule::FindAndReplace`, `ColumnRule::Noise`, `ColumnRule::Constant`,
   `ColumnRule::Categorical { partition_by, max_partitions, differential_privacy, dp_epsilon, dp_min_category_count, .. }`,
   `ColumnRule::CustomCategorical`, `ColumnRule::SequentialInteger`, `ColumnRule::RandomNumber`,
-  `ColumnRule::Continuous { partition_by, max_partitions, link_group, differential_privacy, epsilon, min_partition_size, .. }`,
+  `ColumnRule::Continuous { partition_by, max_partitions, link_group, min, max, differential_privacy, epsilon, min_partition_size, .. }`,
   `ColumnRule::Template`, `ColumnRule::Algebraic` (`AlgebraicNullPolicy`,
   `DivisionByZeroBehavior`), `ColumnRule::CrossTableSum` (`EmptyGroupFallback`), and
   `ColumnRule::EventTimestamps`, `NullReferenceBehavior`, `PathMaskRule`, `ParseErrorFallback`,
@@ -97,7 +97,8 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `PhiDirect` and `FreeTextPossiblePhi` only when `is_lower_env_continuous_dp_allowed` passes
   (`differential_privacy: true`, `min_partition_size >= 25` /
   `MIN_LOWER_ENV_CONTINUOUS_PARTITION_SIZE`, and `epsilon <= 2.0` /
-  `MAX_LOWER_ENV_CONTINUOUS_EPSILON`). On `ClassificationLabel::Secret` columns,
+  `MAX_LOWER_ENV_CONTINUOUS_EPSILON`, with `validate_continuous_dp_params` also requiring explicit
+  finite `min < max` clip bounds with finite `(max - min)^2` whenever `differential_privacy: true`). On `ClassificationLabel::Secret` columns,
   `enforce_lower_env_rule` unconditionally rejects `ColumnRule::Keep`, `ColumnRule::Cast(_)`,
   `ColumnRule::Redact { .. }`, `ColumnRule::Generalize { .. }`, `ColumnRule::Categorical { .. }`
   (even with differential privacy enabled), `ColumnRule::Continuous { .. }` (even with differential
