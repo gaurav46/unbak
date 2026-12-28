@@ -1722,6 +1722,32 @@ fn build_paths() -> Value {
                 "200",
                 ref_schema("TableWatermark"),
             ),
+            "put": op(
+                "setPipelineTableWatermark",
+                "pipelines",
+                "Manually set or override a table's committed incremental watermark cursor without forcing a full reload (pipelines:manage)",
+                true,
+                json!([
+                    id_param.clone(),
+                    {
+                        "name": "schema",
+                        "in": "path",
+                        "required": true,
+                        "description": "Source schema name",
+                        "schema": { "type": "string" }
+                    },
+                    {
+                        "name": "table",
+                        "in": "path",
+                        "required": true,
+                        "description": "Source table name",
+                        "schema": { "type": "string" }
+                    }
+                ]),
+                Some(req_body("SetTableWatermarkRequest")),
+                "200",
+                ref_schema("TableWatermark"),
+            ),
             "delete": op(
                 "resetPipelineTableWatermark",
                 "pipelines",
@@ -5251,6 +5277,26 @@ fn build_schemas() -> Value {
                 "table_name": { "type": "string" },
                 "cleared": { "type": "boolean" },
                 "reset_at": { "type": "string", "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "SetTableWatermarkRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["watermark_value"],
+            "properties": {
+                "watermark_value": {
+                    "type": "string",
+                    "minLength": 1,
+                    "description": "New source watermark cursor value in integer, ISO-8601 date, or RFC 3339 timestamp format"
+                },
+                "reason": {
+                    "type": ["string", "null"],
+                    "maxLength": 500,
+                    "description": "Optional operator-supplied reason recorded in the audit log"
+                }
             }
         }),
     );
