@@ -1066,6 +1066,7 @@ fn map_regex_mask_error(
     }
 }
 
+#[expect(clippy::too_many_lines)]
 pub(crate) fn enforce_lower_env_rule(
     environment: EnvironmentTag,
     table_name: &str,
@@ -5780,6 +5781,7 @@ mod semi_structured_tests {
             &classifications,
         )
         .expect("keyless WAL CDC tombstone + append_only must compile");
+    }
 
     #[test]
     #[expect(clippy::too_many_lines)]
@@ -6043,7 +6045,7 @@ mod semi_structured_tests {
             );
             PolicyCompiler::compile(&prod_policy, &meta, &sensitive_classes)
                 .expect("EventTimestamps must still be permitted in prod-analytics");
-
+        }
     }
 
     fn categorical_dp_test_meta() -> TableMeta {

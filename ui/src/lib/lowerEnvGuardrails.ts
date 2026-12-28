@@ -183,7 +183,12 @@ export function getLowerEnvForbiddenActionReason(
   action: ColumnAction,
   label: ClassificationLabel | null | undefined,
 ): string {
-  if (action === 'categorical' || action === 'event_timestamps') {
+  if (action === 'event_timestamps') {
+    return label === 'secret'
+      ? 'Blocked in lower-env: resampling can leak real secrets'
+      : 'Blocked in lower-env: resampling can leak real PHI';
+  }
+  if (action === 'categorical') {
     return label === 'secret'
       ? 'Blocked in lower-env: resampling can leak real secrets'
       : 'Blocked in lower-env: categorical on PHI requires Differential Privacy (min category count ≥ 15, ε ≤ 2.0)';

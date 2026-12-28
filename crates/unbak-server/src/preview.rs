@@ -40,11 +40,11 @@ use crate::error::{Result, ServerError};
 use crate::models::{
     CatalogColumnDto, CategoricalDpPreviewSummary, CategoricalPartitionPreviewSummary,
     ClassificationLabel, ColumnAction, ColumnPreviewResult, CsvDefaultRuleParam, CsvIndexRuleParam,
-    MAX_PREVIEW_COLUMNS,
-    MAX_PREVIEW_IDENTIFIER_BYTES, MAX_PREVIEW_REASON_BYTES, MAX_PREVIEW_ROW_FILTER_BYTES,
-    MAX_PREVIEW_ROWS, MAX_PREVIEW_SAMPLES, PathRuleParam, PolicyColumnRule, PolicyEnvironment,
-    PolicyPreviewRequest, PolicyPreviewResponse, PolicyTableRule, PreviewRow, PreviewRowCell,
-    PreviewSamplePair, PreviewSampleSource, RegexRuleParam, RowColumnOverride, TransformParams,
+    MAX_PREVIEW_COLUMNS, MAX_PREVIEW_IDENTIFIER_BYTES, MAX_PREVIEW_REASON_BYTES,
+    MAX_PREVIEW_ROW_FILTER_BYTES, MAX_PREVIEW_ROWS, MAX_PREVIEW_SAMPLES, PathRuleParam,
+    PolicyColumnRule, PolicyEnvironment, PolicyPreviewRequest, PolicyPreviewResponse,
+    PolicyTableRule, PreviewRow, PreviewRowCell, PreviewSamplePair, PreviewSampleSource,
+    RegexRuleParam, RowColumnOverride, TransformParams,
 };
 
 /// Default ephemeral key reference name when a keyed action has no explicit `key_name`.
@@ -1030,6 +1030,7 @@ fn execute_row_aligned_preview(
                         dropped: false,
                         warnings: resolved.warnings,
                         partition_summary,
+                        dp_summary: None,
                     },
                 );
             }
@@ -1841,8 +1842,6 @@ fn apply_partitioned_event_timestamps_preview(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-
 fn push_categorical_dp_warnings(
     column: &str,
     stats: CategoricalDpStats,
@@ -1877,8 +1876,7 @@ fn build_categorical_dp_summary(
 }
 
 #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
-
-fn apply_partitioned_categorical_preview(
+fn apply_categorical_preview(
     policy_id: Uuid,
     table_ref: &str,
     column: &str,
@@ -3089,7 +3087,6 @@ fn to_policy_scalar_rule(
                 consistent_with: if consistent { consistent_with } else { None },
                 preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
             }
-        }
         }
         ColumnAction::JsonMask
         | ColumnAction::XmlMask
@@ -8972,7 +8969,6 @@ mod tests {
         }
         // Row 3 has null triage_at and preserve_nulls: true -> remains null.
         assert!(resp.rows[3].cells["triage_at"].output.is_none());
-
     }
 
     #[test]

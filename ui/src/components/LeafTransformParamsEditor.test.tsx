@@ -785,6 +785,8 @@ describe('LeafTransformParamsEditor', () => {
         replace: 'bar',
         use_regex: true,
       });
+    });
+  });
 
   describe('event_timestamps sequence linking, ordered chain, partitioning, and determinism', () => {
     it('renders sequence linking controls, ordered chain, partitioning summary, and determinism toggles', async () => {

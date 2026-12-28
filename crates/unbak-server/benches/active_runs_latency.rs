@@ -95,6 +95,9 @@ fn make_run(
         clear_only: false,
         failure_reason: None,
         partitions: Vec::new(),
+        diagnostic_logging: false,
+        diagnostic_expires_at: None,
+        diagnostic_reason: None,
     }
 }
 

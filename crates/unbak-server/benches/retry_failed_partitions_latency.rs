@@ -105,6 +105,9 @@ fn build_failed_run(
         policy_tables_total: None,
         clear_only: false,
         failure_reason: None,
+        diagnostic_logging: false,
+        diagnostic_expires_at: None,
+        diagnostic_reason: None,
         partitions: stored_parts,
     };
     (run, keys)
@@ -127,6 +130,8 @@ async fn run_benchmark() {
                 snapshot_id: None,
                 partition_count: Some(1),
                 selected_tables: None,
+                diagnostic_logging: false,
+                diagnostic_reason: None,
             },
         )
         .await

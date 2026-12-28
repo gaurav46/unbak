@@ -8044,32 +8044,13 @@ export const handlers: HttpHandler[] = [
       if (!hasPartition && !dpEnabled) {
         return colRes;
       }
-      const maxPartitions =
-        colRule.transform_params?.max_partitions ??
-        (colRule.action === 'event_timestamps' ? 1000 : 1024);
-      const counts = new Map<string, number>();
-      if (hasPartition && partitionBy && !dpEnabled) {
-        for (const row of sourceRows) {
-          const keyParts = partitionBy.map((partCol) => {
-            const val = row[partCol];
-            return val === undefined || val === null ? '\0NULL' : `\x01${val.length}:${val}`;
-          });
-          const tupleKey = keyParts.join('|');
-          counts.set(tupleKey, (counts.get(tupleKey) ?? 0) + 1);
-        }
-      }
-      let largest = 0;
-      let smallest = counts.size > 0 ? Number.MAX_SAFE_INTEGER : 0;
-      for (const count of counts.values()) {
-        if (count > largest) largest = count;
-        if (count < smallest) smallest = count;
-      }
-      const observedPartitions = counts.size;
       const warnings = [...colRes.warnings];
       let nextCol: ColumnPreviewResult = colRes;
 
-      if (hasPartition && partitionBy) {
-        const maxPartitions = colRule.transform_params?.max_partitions ?? 1024;
+      if (hasPartition && partitionBy && !dpEnabled) {
+        const maxPartitions =
+          colRule.transform_params?.max_partitions ??
+          (colRule.action === 'event_timestamps' ? 1000 : 1024);
         const counts = new Map<string, number>();
         for (const row of sourceRows) {
           const keyParts = partitionBy.map((partCol) => {

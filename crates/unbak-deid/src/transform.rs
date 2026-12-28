@@ -680,6 +680,9 @@ impl DeidTransform {
     }
 
     /// Alias for [`Self::finalize_categorical_profiles`].
+    ///
+    /// # Errors
+    /// Propagates any error returned by [`Self::finalize_categorical_profiles`].
     pub fn finalize_profiles(&mut self) -> Result<()> {
         self.finalize_categorical_profiles()
     }

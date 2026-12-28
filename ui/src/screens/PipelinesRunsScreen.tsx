@@ -140,12 +140,12 @@ import type {
 import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
-import { GuidedPipelineSetupWizard } from '../components/GuidedPipelineSetupWizard';
-import type { RegisterDirtyGuard, RequestNavigation } from '../components/WorkspaceDirtyGuard';
-import type {
-  PipelineWizardParamsUpdate,
-  PipelineWizardRouteParams,
-} from '../lib/router';
+import {
+  GuidedPipelineSetupWizard,
+  type PipelineWizardParamsUpdate,
+} from '../components/GuidedPipelineSetupWizard';
+import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
+import type { PipelineWizardRouteParams } from '../lib/pipelineSetupWizard';
 import { DialogErrorBoundary } from '../components/DialogErrorBoundary';
 import { EmptyState } from '../components/EmptyState';
 import { ErrorBoundary } from '../components/ErrorBoundary';
@@ -1303,675 +1303,679 @@ export function PipelinesRunsScreen({
         />
       ) : (
         <>
-      <WorkerOfflineBanner
-        workflowContext="pipeline runs"
-        onOpenSystemStatus={
-          onNavigate ? () => onNavigate({ screen: 'system', params: {} }) : undefined
-        }
-      />
-      {accessNotice && (
-        <PermissionNotice
-          title={accessNotice.title}
-          badge={accessNotice.badge}
-          className="print:hidden"
-        >
-          {accessNotice.body}
-        </PermissionNotice>
-      )}
-      <section aria-labelledby="pipelines-heading" className="space-y-3 print:hidden">
-        <InlineDisclosure open={showCreate} onOpenChange={handleCreateOpenChange}>
-          {({ open, triggerProps, panelProps, toggle }) => (
-            <>
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-2">
-                  <Heading level="section" id="pipelines-heading">
-                    Pipelines
-                  </Heading>
-                  <span
-                    data-testid="workspace-health-total"
-                    className="font-mono text-xs text-slate-600 tabular-nums"
-                  >
-                    (
-                    {healthQueryState === 'error' && !healthSummaryQuery.data?.counts
-                      ? '–'
-                      : healthQueryState === 'loading' || !healthSummaryQuery.data?.counts
-                        ? '…'
-                        : healthSummaryQuery.data.counts.total}
-                    )
-                  </span>
-                </div>
-              </div>
-
-              <div
-                data-testid="pipelines-toolbar"
-                className="rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-xs space-y-2"
-              >
-                <WorkspaceHealthAlert
-                  counts={healthSummaryQuery.data?.counts}
-                  queryState={healthQueryState}
-                  error={healthSummaryQuery.error}
-                  isFetching={healthSummaryQuery.isFetching}
-                  onRetry={() => void healthSummaryQuery.refetch()}
-                />
-
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    <div className="relative">
-                      <Search
-                        className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
-                        aria-hidden="true"
-                      />
-                      <TextInput
-                        ref={pipelineSearchRef}
-                        type="search"
-                        value={pipelineSearch}
-                        onChange={(e) => setPipelineSearch(e.target.value)}
-                        placeholder="Search pipelines…"
-                        aria-label="Search pipelines"
-                        className="w-44 sm:w-52 rounded-full pl-8 pr-3 py-1.5 text-xs"
-                      />
+          <WorkerOfflineBanner
+            workflowContext="pipeline runs"
+            onOpenSystemStatus={
+              onNavigate ? () => onNavigate({ screen: 'system', params: {} }) : undefined
+            }
+          />
+          {accessNotice && (
+            <PermissionNotice
+              title={accessNotice.title}
+              badge={accessNotice.badge}
+              className="print:hidden"
+            >
+              {accessNotice.body}
+            </PermissionNotice>
+          )}
+          <section aria-labelledby="pipelines-heading" className="space-y-3 print:hidden">
+            <InlineDisclosure open={showCreate} onOpenChange={handleCreateOpenChange}>
+              {({ open, triggerProps, panelProps, toggle }) => (
+                <>
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2">
+                      <Heading level="section" id="pipelines-heading">
+                        Pipelines
+                      </Heading>
+                      <span
+                        data-testid="workspace-health-total"
+                        className="font-mono text-xs text-slate-600 tabular-nums"
+                      >
+                        (
+                        {healthQueryState === 'error' && !healthSummaryQuery.data?.counts
+                          ? '–'
+                          : healthQueryState === 'loading' || !healthSummaryQuery.data?.counts
+                            ? '…'
+                            : healthSummaryQuery.data.counts.total}
+                        )
+                      </span>
                     </div>
-                    <HealthStatusFilterChips
+                  </div>
+
+                  <div
+                    data-testid="pipelines-toolbar"
+                    className="rounded-xl border border-slate-200 bg-white px-3.5 py-2.5 shadow-xs space-y-2"
+                  >
+                    <WorkspaceHealthAlert
                       counts={healthSummaryQuery.data?.counts}
                       queryState={healthQueryState}
-                      activeStatus={healthStatusFilter}
-                      onSelectStatus={setHealthStatusFilter}
+                      error={healthSummaryQuery.error}
+                      isFetching={healthSummaryQuery.isFetching}
+                      onRetry={() => void healthSummaryQuery.refetch()}
                     />
-                    <PipelineFiltersPopover
-                      connections={connections}
-                      sinks={sinks}
-                      connectionFilter={effectiveConnectionFilter}
-                      sinkFilter={effectiveSinkFilter}
-                      scheduleFilter={pipelineScheduleFilter}
-                      tags={workspaceTags}
-                      selectedTagIds={effectiveSelectedTagIds}
-                      tagUsageCounts={tagUsageCounts}
-                      canManageTags={canCreate}
-                      onConnectionChange={setConnectionFilter}
-                      onSinkChange={setSinkFilter}
-                      onScheduleChange={setPipelineScheduleFilter}
-                      onToggleTag={handleToggleTagFilter}
-                      onClearTags={() => setSelectedTagIds([])}
-                      onResetPopoverFilters={() => {
-                        setConnectionFilter('');
-                        setSinkFilter('');
-                        setPipelineScheduleFilter('');
-                        setSelectedTagIds([]);
-                      }}
-                      onOpenManageTags={handleOpenManageTags}
-                    />
-                    {hasPipelineFilters && filteredPipelines.length > 0 && (
-                      <button
-                        type="button"
-                        data-testid="clear-pipeline-filters-btn"
-                        onClick={() => {
-                          armFilterClearFocus();
-                          handleClearPipelineFilters();
-                        }}
-                        className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-full transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 cursor-pointer"
-                      >
-                        Clear filters
-                      </button>
-                    )}
-                  </div>
-                  <div className="flex flex-wrap items-center gap-2 min-w-0">
-                    {onNavigate && (
-                      <OutlinedButton
-                        data-testid="pipelines-usage-report-btn"
-                        onClick={() => {
-                          const params: Record<string, string> = {};
-                          if (routePipelineId) params.pipelineId = routePipelineId;
-                          if (effectiveConnectionFilter) {
-                            params.connectionId = effectiveConnectionFilter;
-                          }
-                          if (effectiveSinkFilter) params.sinkId = effectiveSinkFilter;
-                          onNavigate({ screen: 'usage', params });
-                        }}
-                        className="whitespace-nowrap shrink-0"
-                      >
-                        <ChartColumn className="h-3.5 w-3.5" aria-hidden="true" />
-                        Usage report
-                      </OutlinedButton>
-                    )}
-                    <OutlinedButton
-                      onClick={handleOpenWizard}
-                      className="whitespace-nowrap shrink-0"
-                    >
-                      <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                      Guided Setup
-                    </OutlinedButton>
-                    <OutlinedButton
-                      ref={importJsonButtonRef}
-                      disabled={!canCreate}
-                      disabledReason="Importing pipelines requires the Operator or Admin role."
-                      onClick={() => {
-                        setActionError(null);
-                        ImportPipelineModal.resetIfFailed();
-                        setImportModalOpen(true);
-                      }}
-                      className="whitespace-nowrap shrink-0"
-                    >
-                      <Upload className="h-3.5 w-3.5" aria-hidden="true" />
-                      Import JSON
-                    </OutlinedButton>
-                    <ActionButton
-                      {...(isEmptyWorkspace ? {} : triggerProps)}
-                      disabled={!canCreate}
-                      disabledReason="Creating pipelines requires the Operator or Admin role."
-                      onClick={() => {
-                        if (isEmptyWorkspace) {
-                          handleOpenWizard();
-                        } else {
-                          toggle();
-                        }
-                      }}
-                      icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
-                      className="whitespace-nowrap shrink-0"
-                    >
-                      New Pipeline
-                    </ActionButton>
-                  </div>
-                </div>
-              </div>
 
-              {isBulkScheduleBarVisible && (
-                <div
-                  role="region"
-                  aria-label="Bulk schedule actions"
-                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-3.5 py-2.5 text-xs"
-                >
-                  <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
-                    <span className="font-semibold text-indigo-950">
-                      {visibleSelectedPipelineIds.size}{' '}
-                      {visibleSelectedPipelineIds.size === 1 ? 'pipeline' : 'pipelines'} selected
-                    </span>
-                    <span className="text-indigo-900/80">Scoped to visible pipelines</span>
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        <div className="relative">
+                          <Search
+                            className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+                            aria-hidden="true"
+                          />
+                          <TextInput
+                            ref={pipelineSearchRef}
+                            type="search"
+                            value={pipelineSearch}
+                            onChange={(e) => setPipelineSearch(e.target.value)}
+                            placeholder="Search pipelines…"
+                            aria-label="Search pipelines"
+                            className="w-44 sm:w-52 rounded-full pl-8 pr-3 py-1.5 text-xs"
+                          />
+                        </div>
+                        <HealthStatusFilterChips
+                          counts={healthSummaryQuery.data?.counts}
+                          queryState={healthQueryState}
+                          activeStatus={healthStatusFilter}
+                          onSelectStatus={setHealthStatusFilter}
+                        />
+                        <PipelineFiltersPopover
+                          connections={connections}
+                          sinks={sinks}
+                          connectionFilter={effectiveConnectionFilter}
+                          sinkFilter={effectiveSinkFilter}
+                          scheduleFilter={pipelineScheduleFilter}
+                          tags={workspaceTags}
+                          selectedTagIds={effectiveSelectedTagIds}
+                          tagUsageCounts={tagUsageCounts}
+                          canManageTags={canCreate}
+                          onConnectionChange={setConnectionFilter}
+                          onSinkChange={setSinkFilter}
+                          onScheduleChange={setPipelineScheduleFilter}
+                          onToggleTag={handleToggleTagFilter}
+                          onClearTags={() => setSelectedTagIds([])}
+                          onResetPopoverFilters={() => {
+                            setConnectionFilter('');
+                            setSinkFilter('');
+                            setPipelineScheduleFilter('');
+                            setSelectedTagIds([]);
+                          }}
+                          onOpenManageTags={handleOpenManageTags}
+                        />
+                        {hasPipelineFilters && filteredPipelines.length > 0 && (
+                          <button
+                            type="button"
+                            data-testid="clear-pipeline-filters-btn"
+                            onClick={() => {
+                              armFilterClearFocus();
+                              handleClearPipelineFilters();
+                            }}
+                            className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-full transition-colors focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 cursor-pointer"
+                          >
+                            Clear filters
+                          </button>
+                        )}
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2 min-w-0">
+                        {onNavigate && (
+                          <OutlinedButton
+                            data-testid="pipelines-usage-report-btn"
+                            onClick={() => {
+                              const params: Record<string, string> = {};
+                              if (routePipelineId) params.pipelineId = routePipelineId;
+                              if (effectiveConnectionFilter) {
+                                params.connectionId = effectiveConnectionFilter;
+                              }
+                              if (effectiveSinkFilter) params.sinkId = effectiveSinkFilter;
+                              onNavigate({ screen: 'usage', params });
+                            }}
+                            className="whitespace-nowrap shrink-0"
+                          >
+                            <ChartColumn className="h-3.5 w-3.5" aria-hidden="true" />
+                            Usage report
+                          </OutlinedButton>
+                        )}
+                        <OutlinedButton
+                          onClick={handleOpenWizard}
+                          className="whitespace-nowrap shrink-0"
+                        >
+                          <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                          Guided Setup
+                        </OutlinedButton>
+                        <OutlinedButton
+                          ref={importJsonButtonRef}
+                          disabled={!canCreate}
+                          disabledReason="Importing pipelines requires the Operator or Admin role."
+                          onClick={() => {
+                            setActionError(null);
+                            ImportPipelineModal.resetIfFailed();
+                            setImportModalOpen(true);
+                          }}
+                          className="whitespace-nowrap shrink-0"
+                        >
+                          <Upload className="h-3.5 w-3.5" aria-hidden="true" />
+                          Import JSON
+                        </OutlinedButton>
+                        <ActionButton
+                          {...(isEmptyWorkspace ? {} : triggerProps)}
+                          disabled={!canCreate}
+                          disabledReason="Creating pipelines requires the Operator or Admin role."
+                          onClick={() => {
+                            if (isEmptyWorkspace) {
+                              handleOpenWizard();
+                            } else {
+                              toggle();
+                            }
+                          }}
+                          icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
+                          className="whitespace-nowrap shrink-0"
+                        >
+                          New Pipeline
+                        </ActionButton>
+                      </div>
+                    </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <OutlinedButton
-                      onClick={handleSelectAllVisible}
-                      disabled={filteredPipelines.length === 0 || bulkSchedule.isPending}
-                      size="sm"
-                    >
-                      Select All Visible
-                    </OutlinedButton>
-                    <ActionButton
-                      tone="outlined"
-                      pending={bulkSchedule.isPending && pendingBulkAction === 'pause'}
-                      pendingLabel="Pausing…"
-                      disabled={bulkSchedule.isPending && pendingBulkAction !== 'pause'}
-                      onClick={() => handleBulkSchedule(false)}
-                      icon={<Pause className="h-3.5 w-3.5" aria-hidden="true" />}
-                      size="sm"
-                    >
-                      Pause Selected
-                    </ActionButton>
-                    <ActionButton
-                      pending={bulkSchedule.isPending && pendingBulkAction === 'resume'}
-                      pendingLabel="Resuming…"
-                      disabled={bulkSchedule.isPending && pendingBulkAction !== 'resume'}
-                      onClick={() => handleBulkSchedule(true)}
-                      icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
-                      size="sm"
-                    >
-                      Resume Selected
-                    </ActionButton>
-                    <OutlinedButton
-                      onClick={handleClearSelection}
-                      disabled={bulkSchedule.isPending}
-                      size="sm"
-                    >
-                      Clear Selection
-                    </OutlinedButton>
-                  </div>
-                </div>
-              )}
 
-              {open && (
-                <div {...panelProps}>
-                  <CreatePipelineForm
-                    initialPolicyId={selectedPolicyId}
-                    hasApprover={governanceReadiness.hasApprover}
-                    workspaceTags={workspaceTags}
-                    workspaceTagsReady={pipelineTagsQuery.isSuccess}
-                    onOpenManageTags={canCreate ? handleOpenManageTags : undefined}
-                    onOpenWizard={handleOpenWizard}
-                    onNavigate={onNavigate}
-                    onSelectScreen={onSelectScreen}
-                    onDone={() => handleCreateOpenChange(false)}
-                  />
-                </div>
-              )}
-            </>
-          )}
-        </InlineDisclosure>
-
-        {bulkScheduleResult &&
-          (() => {
-            const hasErrors = bulkScheduleResult.response.errors.length > 0;
-            const retainedFailedCount = hasErrors
-              ? bulkScheduleResult.response.errors.filter((err) =>
-                  visibleSelectedPipelineIds.has(err.pipeline_id),
-                ).length
-              : 0;
-            return (
-              <div
-                role={hasErrors ? 'alert' : 'status'}
-                className={`flex items-start justify-between gap-3 rounded-lg border px-4 py-3 text-xs ${
-                  hasErrors
-                    ? 'border-rose-200 bg-rose-50 text-rose-900'
-                    : 'border-indigo-200 bg-indigo-50 text-indigo-950'
-                }`}
-              >
-                <div className="flex items-start gap-2.5">
-                  {hasErrors && (
-                    <TriangleExclamationPoint
-                      className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
-                      aria-hidden="true"
-                    />
+                  {isBulkScheduleBarVisible && (
+                    <div
+                      role="region"
+                      aria-label="Bulk schedule actions"
+                      className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-indigo-200 bg-indigo-50/70 px-3.5 py-2.5 text-xs"
+                    >
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-0.5">
+                        <span className="font-semibold text-indigo-950">
+                          {visibleSelectedPipelineIds.size}{' '}
+                          {visibleSelectedPipelineIds.size === 1 ? 'pipeline' : 'pipelines'}{' '}
+                          selected
+                        </span>
+                        <span className="text-indigo-900/80">Scoped to visible pipelines</span>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <OutlinedButton
+                          onClick={handleSelectAllVisible}
+                          disabled={filteredPipelines.length === 0 || bulkSchedule.isPending}
+                          size="sm"
+                        >
+                          Select All Visible
+                        </OutlinedButton>
+                        <ActionButton
+                          tone="outlined"
+                          pending={bulkSchedule.isPending && pendingBulkAction === 'pause'}
+                          pendingLabel="Pausing…"
+                          disabled={bulkSchedule.isPending && pendingBulkAction !== 'pause'}
+                          onClick={() => handleBulkSchedule(false)}
+                          icon={<Pause className="h-3.5 w-3.5" aria-hidden="true" />}
+                          size="sm"
+                        >
+                          Pause Selected
+                        </ActionButton>
+                        <ActionButton
+                          pending={bulkSchedule.isPending && pendingBulkAction === 'resume'}
+                          pendingLabel="Resuming…"
+                          disabled={bulkSchedule.isPending && pendingBulkAction !== 'resume'}
+                          onClick={() => handleBulkSchedule(true)}
+                          icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
+                          size="sm"
+                        >
+                          Resume Selected
+                        </ActionButton>
+                        <OutlinedButton
+                          onClick={handleClearSelection}
+                          disabled={bulkSchedule.isPending}
+                          size="sm"
+                        >
+                          Clear Selection
+                        </OutlinedButton>
+                      </div>
+                    </div>
                   )}
-                  <div className="space-y-1">
-                    <p className="font-semibold">
-                      {bulkScheduleResult.action === 'pause' ? 'Bulk pause' : 'Bulk resume'}{' '}
-                      complete: {bulkScheduleResult.response.updated.length} updated
-                      {bulkScheduleResult.response.skipped.length > 0
-                        ? `, ${bulkScheduleResult.response.skipped.length} skipped`
-                        : ''}
-                      {hasErrors ? `, ${bulkScheduleResult.response.errors.length} failed` : ''}.
-                    </p>
-                    {bulkScheduleResult.response.skipped.length > 0 && (
-                      <p className={hasErrors ? 'text-rose-800' : 'text-slate-700'}>
-                        Skipped:{' '}
-                        {bulkScheduleResult.response.skipped
-                          .map((s) => `${lookupName(pipelinesById, s.pipeline_id)} (${s.reason})`)
-                          .join('; ')}
-                      </p>
-                    )}
-                    {hasErrors && (
-                      <p className="text-rose-800">
-                        Errors:{' '}
-                        {bulkScheduleResult.response.errors.map((e, idx) => (
-                          <Fragment key={`${e.pipeline_id}-${e.code}`}>
-                            {idx > 0 ? '; ' : ''}
-                            <span className="font-mono">
-                              {lookupName(pipelinesById, e.pipeline_id)}
-                            </span>
-                            : {e.message}
-                          </Fragment>
-                        ))}
-                      </p>
-                    )}
-                    {retainedFailedCount > 0 && (
-                      <p className="text-rose-800">
-                        {retainedFailedCount} failed{' '}
-                        {retainedFailedCount === 1 ? 'pipeline remains' : 'pipelines remain'}{' '}
-                        selected for retry.
-                      </p>
-                    )}
-                  </div>
-                </div>
-                <button
-                  type="button"
-                  aria-label="Dismiss bulk schedule summary"
-                  onClick={() => {
-                    armBulkSummaryFocusRestore();
-                    setBulkScheduleResult(null);
-                  }}
-                  className={`rounded p-1 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 ${
-                    hasErrors
-                      ? 'text-rose-700 hover:bg-rose-100 focus-visible:outline-rose-600'
-                      : 'text-slate-600 hover:bg-indigo-100 focus-visible:outline-indigo-600'
-                  }`}
-                >
-                  <X className="h-3.5 w-3.5" aria-hidden="true" />
-                </button>
-              </div>
-            );
-          })()}
 
-        {actionError && (
-          <div
-            role="alert"
-            className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
-          >
-            {actionError}
-          </div>
-        )}
-        <AsyncSection
-          isLoading={filteredPipelinesQuery.isLoading}
-          error={filteredPipelinesQuery.error}
-          isEmpty={filteredPipelines.length === 0}
-          onRetry={() => void filteredPipelinesQuery.refetch()}
-          isRetrying={filteredPipelinesQuery.isFetching}
-          loadingLabel="Loading pipelines…"
-          loadingVariant="cards"
-          loadingCount={4}
-          errorTitle="Unable to load pipelines."
-          empty={
-            hasPipelineFilters ? (
-              <EmptyState
-                icon={Search}
-                title="No matching pipelines"
-                description="No pipelines match the current health status, source connection, destination sink, schedule status, search text, or tag filters."
-                action={{
-                  label: 'Clear Filters',
-                  onClick: () => {
-                    armFilterClearFocus();
-                    handleClearPipelineFilters();
-                  },
-                  variant: 'outlined',
-                }}
-                className="shadow-xs"
+                  {open && (
+                    <div {...panelProps}>
+                      <CreatePipelineForm
+                        initialPolicyId={selectedPolicyId}
+                        hasApprover={governanceReadiness.hasApprover}
+                        workspaceTags={workspaceTags}
+                        workspaceTagsReady={pipelineTagsQuery.isSuccess}
+                        onOpenManageTags={canCreate ? handleOpenManageTags : undefined}
+                        onOpenWizard={handleOpenWizard}
+                        onNavigate={onNavigate}
+                        onSelectScreen={onSelectScreen}
+                        onDone={() => handleCreateOpenChange(false)}
+                      />
+                    </div>
+                  )}
+                </>
+              )}
+            </InlineDisclosure>
+
+            {bulkScheduleResult &&
+              (() => {
+                const hasErrors = bulkScheduleResult.response.errors.length > 0;
+                const retainedFailedCount = hasErrors
+                  ? bulkScheduleResult.response.errors.filter((err) =>
+                      visibleSelectedPipelineIds.has(err.pipeline_id),
+                    ).length
+                  : 0;
+                return (
+                  <div
+                    role={hasErrors ? 'alert' : 'status'}
+                    className={`flex items-start justify-between gap-3 rounded-lg border px-4 py-3 text-xs ${
+                      hasErrors
+                        ? 'border-rose-200 bg-rose-50 text-rose-900'
+                        : 'border-indigo-200 bg-indigo-50 text-indigo-950'
+                    }`}
+                  >
+                    <div className="flex items-start gap-2.5">
+                      {hasErrors && (
+                        <TriangleExclamationPoint
+                          className="mt-0.5 h-4 w-4 shrink-0 text-rose-700"
+                          aria-hidden="true"
+                        />
+                      )}
+                      <div className="space-y-1">
+                        <p className="font-semibold">
+                          {bulkScheduleResult.action === 'pause' ? 'Bulk pause' : 'Bulk resume'}{' '}
+                          complete: {bulkScheduleResult.response.updated.length} updated
+                          {bulkScheduleResult.response.skipped.length > 0
+                            ? `, ${bulkScheduleResult.response.skipped.length} skipped`
+                            : ''}
+                          {hasErrors ? `, ${bulkScheduleResult.response.errors.length} failed` : ''}
+                          .
+                        </p>
+                        {bulkScheduleResult.response.skipped.length > 0 && (
+                          <p className={hasErrors ? 'text-rose-800' : 'text-slate-700'}>
+                            Skipped:{' '}
+                            {bulkScheduleResult.response.skipped
+                              .map(
+                                (s) => `${lookupName(pipelinesById, s.pipeline_id)} (${s.reason})`,
+                              )
+                              .join('; ')}
+                          </p>
+                        )}
+                        {hasErrors && (
+                          <p className="text-rose-800">
+                            Errors:{' '}
+                            {bulkScheduleResult.response.errors.map((e, idx) => (
+                              <Fragment key={`${e.pipeline_id}-${e.code}`}>
+                                {idx > 0 ? '; ' : ''}
+                                <span className="font-mono">
+                                  {lookupName(pipelinesById, e.pipeline_id)}
+                                </span>
+                                : {e.message}
+                              </Fragment>
+                            ))}
+                          </p>
+                        )}
+                        {retainedFailedCount > 0 && (
+                          <p className="text-rose-800">
+                            {retainedFailedCount} failed{' '}
+                            {retainedFailedCount === 1 ? 'pipeline remains' : 'pipelines remain'}{' '}
+                            selected for retry.
+                          </p>
+                        )}
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      aria-label="Dismiss bulk schedule summary"
+                      onClick={() => {
+                        armBulkSummaryFocusRestore();
+                        setBulkScheduleResult(null);
+                      }}
+                      className={`rounded p-1 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 ${
+                        hasErrors
+                          ? 'text-rose-700 hover:bg-rose-100 focus-visible:outline-rose-600'
+                          : 'text-slate-600 hover:bg-indigo-100 focus-visible:outline-indigo-600'
+                      }`}
+                    >
+                      <X className="h-3.5 w-3.5" aria-hidden="true" />
+                    </button>
+                  </div>
+                );
+              })()}
+
+            {actionError && (
+              <div
+                role="alert"
+                className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm text-rose-800"
+              >
+                {actionError}
+              </div>
+            )}
+            <AsyncSection
+              isLoading={filteredPipelinesQuery.isLoading}
+              error={filteredPipelinesQuery.error}
+              isEmpty={filteredPipelines.length === 0}
+              onRetry={() => void filteredPipelinesQuery.refetch()}
+              isRetrying={filteredPipelinesQuery.isFetching}
+              loadingLabel="Loading pipelines…"
+              loadingVariant="cards"
+              loadingCount={4}
+              errorTitle="Unable to load pipelines."
+              empty={
+                hasPipelineFilters ? (
+                  <EmptyState
+                    icon={Search}
+                    title="No matching pipelines"
+                    description="No pipelines match the current health status, source connection, destination sink, schedule status, search text, or tag filters."
+                    action={{
+                      label: 'Clear Filters',
+                      onClick: () => {
+                        armFilterClearFocus();
+                        handleClearPipelineFilters();
+                      },
+                      variant: 'outlined',
+                    }}
+                    className="shadow-xs"
+                  />
+                ) : policiesQuery.error ? (
+                  <QueryErrorBanner
+                    error={policiesQuery.error}
+                    title="Unable to load policies."
+                    onRetry={() => void policiesQuery.refetch()}
+                    isRetrying={policiesQuery.isFetching}
+                  />
+                ) : (
+                  <EmptyState
+                    icon={CirclePlay}
+                    title="No pipelines yet"
+                    description={
+                      !policiesQuery.isLoading && policies.length === 0
+                        ? canAuthorPolicies
+                          ? 'Create and approve a de-identification policy before configuring your first pipeline.'
+                          : 'An approved de-identification policy is required before a pipeline can be configured.'
+                        : canCreate
+                          ? 'Create a pipeline to link a source connection, approved policy, and target sink.'
+                          : 'Pipelines link a source connection, approved policy, and target sink.'
+                    }
+                    note={
+                      policiesQuery.isLoading
+                        ? undefined
+                        : policies.length === 0
+                          ? !canAuthorPolicies
+                            ? formatRbacRequirement('policies:author', 'author policies')
+                            : !canCreate
+                              ? formatRbacRequirement('pipelines:manage', 'create pipelines')
+                              : undefined
+                          : !canCreate
+                            ? formatRbacRequirement('pipelines:manage', 'create pipelines')
+                            : undefined
+                    }
+                    action={
+                      policiesQuery.isLoading
+                        ? undefined
+                        : policies.length === 0
+                          ? canAuthorPolicies && onSelectScreen
+                            ? {
+                                label: 'Open Policy Editor',
+                                onClick: () => onSelectScreen('policies'),
+                                variant: 'primary',
+                              }
+                            : undefined
+                          : canCreate
+                            ? {
+                                label: 'Create First Pipeline',
+                                onClick: () => setShowCreate(true),
+                                variant: 'primary',
+                              }
+                            : undefined
+                    }
+                    className="shadow-xs"
+                  />
+                )
+              }
+            >
+              <VirtualizedPipelinesGrid
+                pipelines={filteredPipelines}
+                connectionsById={connectionsById}
+                policiesById={policiesById}
+                sinksById={sinksById}
+                scheduleSummaryByPipelineId={scheduleSummaryByPipelineId}
+                healthByPipelineId={healthByPipelineId}
+                healthQueryState={healthQueryState}
+                workspaceTags={workspaceTags}
+                workspaceTagsReady={pipelineTagsQuery.isSuccess}
+                canReadCatalog={canReadCatalog}
+                canCreate={canCreate}
+                canDryRun={canDryRun}
+                canStart={canStart}
+                visibleSelectedPipelineIds={visibleSelectedPipelineIds}
+                pendingDryRunIds={pendingDryRunIds}
+                pendingStartIds={pendingStartIds}
+                pendingClearIds={pendingClearIds}
+                pendingScheduleIds={pendingScheduleIds}
+                pendingTagPipelineIds={pendingTagPipelineIds}
+                exportingPipelineIds={exportingPipelines.pendingIds}
+                editingPipelineId={editingPipelineId}
+                editingScheduleId={editingScheduleId}
+                expandedStatusPipelineIds={expandedStatusPipelineIds}
+                activeRunId={activeRunId}
+                layoutSyncKey={`${showCreate ? 1 : 0}:${actionError ? 1 : 0}:${isBulkScheduleBarVisible ? 1 : 0}:${bulkScheduleResult ? 1 : 0}:${editingPipelineId ?? ''}:${editingScheduleId ?? ''}:${expandedStatusPipelineIds.size}`}
+                onToggleSelection={togglePipelineSelection}
+                onToggleStatusPanel={togglePipelineStatusPanel}
+                onEditOpenChange={handleEditOpenChange}
+                onScheduleOpenChange={handleScheduleOpenChange}
+                onCloseEdit={handleCloseEdit}
+                onCloseSchedule={handleCloseSchedule}
+                onExport={handleExportPipeline}
+                onClone={handleClonePipeline}
+                onDelete={handleDeletePipeline}
+                onDryRun={handleDryRun}
+                onStart={handleStartPipeline}
+                onOpenRunOptions={handleOpenRunOptionsForPipeline}
+                onOpenClearDestination={handleOpenClearDestinationForPipeline}
+                onToggleSchedule={handleToggleSchedule}
+                onResetAndResume={handleResetAndResume}
+                onSavePipelineTags={handleSavePipelineTags}
+                onOpenManageTags={handleOpenManageTags}
+                onSelectRunFromSummary={selectRunFromSummary}
               />
-            ) : policiesQuery.error ? (
-              <QueryErrorBanner
-                error={policiesQuery.error}
-                title="Unable to load policies."
-                onRetry={() => void policiesQuery.refetch()}
-                isRetrying={policiesQuery.isFetching}
-              />
-            ) : (
-              <EmptyState
-                icon={CirclePlay}
-                title="No pipelines yet"
-                description={
-                  !policiesQuery.isLoading && policies.length === 0
-                    ? canAuthorPolicies
-                      ? 'Create and approve a de-identification policy before configuring your first pipeline.'
-                      : 'An approved de-identification policy is required before a pipeline can be configured.'
-                    : canCreate
-                      ? 'Create a pipeline to link a source connection, approved policy, and target sink.'
-                      : 'Pipelines link a source connection, approved policy, and target sink.'
-                }
-                note={
-                  policiesQuery.isLoading
-                    ? undefined
-                    : policies.length === 0
-                      ? !canAuthorPolicies
-                        ? formatRbacRequirement('policies:author', 'author policies')
-                        : !canCreate
-                          ? formatRbacRequirement('pipelines:manage', 'create pipelines')
-                          : undefined
-                      : !canCreate
-                        ? formatRbacRequirement('pipelines:manage', 'create pipelines')
-                        : undefined
-                }
-                action={
-                  policiesQuery.isLoading
-                    ? undefined
-                    : policies.length === 0
-                      ? canAuthorPolicies && onSelectScreen
-                        ? {
-                            label: 'Open Policy Editor',
-                            onClick: () => onSelectScreen('policies'),
-                            variant: 'primary',
-                          }
-                        : undefined
-                      : canCreate
-                        ? {
-                            label: 'Create First Pipeline',
-                            onClick: () => setShowCreate(true),
-                            variant: 'primary',
-                          }
-                        : undefined
-                }
-                className="shadow-xs"
-              />
-            )
-          }
-        >
-          <VirtualizedPipelinesGrid
-            pipelines={filteredPipelines}
-            connectionsById={connectionsById}
-            policiesById={policiesById}
-            sinksById={sinksById}
-            scheduleSummaryByPipelineId={scheduleSummaryByPipelineId}
-            healthByPipelineId={healthByPipelineId}
-            healthQueryState={healthQueryState}
+            </AsyncSection>
+          </section>
+
+          {plan && (
+            <section
+              aria-label="Dry-run execution plan"
+              className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-4 sm:p-5 space-y-2"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h3 className="text-sm font-semibold text-indigo-950">
+                  Dry-run plan · {lookupName(pipelinesById, plan.pipeline_id)}
+                </h3>
+                <span
+                  data-testid="dry-run-provenance"
+                  className="rounded-full border border-indigo-200 bg-white px-2.5 py-0.5 text-[11px] font-medium text-indigo-900"
+                >
+                  {plan.provenance === 'run_calibrated'
+                    ? 'Calibrated from last run'
+                    : 'Catalog heuristic'}
+                </span>
+              </div>
+              <div className="text-xs text-slate-700 flex flex-wrap gap-x-5 gap-y-1">
+                <span>
+                  Read mode: <strong>{formatReadMode(plan.read_mode)}</strong>
+                </span>
+                <span>
+                  Partitions: <strong>{plan.partition_count}</strong>
+                </span>
+                <span>
+                  Estimated rows: <strong>{formatNumber(plan.estimated_rows)}</strong>
+                </span>
+                <span>
+                  Estimated bytes: <strong>{formatBytes(plan.estimated_bytes)}</strong>
+                </span>
+              </div>
+              <div className="text-[11px] font-mono text-slate-600 break-all sm:break-normal">
+                {plan.partition_ids.join(' · ')}
+              </div>
+              {(plan.caveats ?? []).map((caveat) => (
+                <div key={caveat} data-testid="dry-run-caveat" className="text-xs text-amber-900">
+                  Note: {caveat}
+                </div>
+              ))}
+              {plan.warnings.map((w) => (
+                <div key={w} className="text-xs text-amber-900">
+                  ⚠ {w}
+                </div>
+              ))}
+            </section>
+          )}
+
+          <RunsHistorySection
+            canReadCatalog={canReadCatalog}
+            canStart={canStart}
+            canDiagnosticLogs={canDiagnosticLogs}
+            pipelines={pipelines}
+            pipelinesById={pipelinesById}
+            connections={connections}
+            sinks={sinks}
+            policies={policies}
+            pipelineFilter={pipelineFilter}
+            onChangePipelineFilter={updatePipelineFilter}
+            effectiveSelectedRunId={effectiveSelectedRunId}
+            onSelectRun={selectRun}
+            externalRunSelection={externalRunSelection}
+            onActiveRunIdChange={setActiveRunId}
+            onNavigate={onNavigate}
+            onOpenRunOptions={handleOpenRunOptionsFromDetail}
+            onOpenClearDestination={handleOpenClearDestinationFromDetail}
+          />
+
+          <DeleteResourceDialog
+            key={deleteTarget?.id ?? 'closed'}
+            open={deleteTarget !== null}
+            resourceLabel="pipeline"
+            resourceName={deleteTarget?.name ?? ''}
+            description={
+              deleteTarget ? (
+                <>
+                  This will permanently remove pipeline{' '}
+                  <strong className="font-mono text-slate-900">{deleteTarget.name}</strong>.
+                  Deletion is blocked while any run is active. Historical runs, compliance reports,
+                  and column lineage records remain preserved.
+                </>
+              ) : undefined
+            }
+            deleting={deletePipeline.isPending}
+            error={deleteError}
+            onCancel={() => {
+              setDeleteTarget(null);
+              setDeleteError(null);
+            }}
+            onConfirm={handleConfirmDeletePipeline}
+          />
+
+          <ClonePipelineModal
+            key={cloneSource ? `clone-${cloneSource.id}` : 'clone-closed'}
+            source={cloneSource}
             workspaceTags={workspaceTags}
             workspaceTagsReady={pipelineTagsQuery.isSuccess}
-            canReadCatalog={canReadCatalog}
-            canCreate={canCreate}
-            canDryRun={canDryRun}
-            canStart={canStart}
-            visibleSelectedPipelineIds={visibleSelectedPipelineIds}
-            pendingDryRunIds={pendingDryRunIds}
-            pendingStartIds={pendingStartIds}
-            pendingClearIds={pendingClearIds}
-            pendingScheduleIds={pendingScheduleIds}
-            pendingTagPipelineIds={pendingTagPipelineIds}
-            exportingPipelineIds={exportingPipelines.pendingIds}
-            editingPipelineId={editingPipelineId}
-            editingScheduleId={editingScheduleId}
-            expandedStatusPipelineIds={expandedStatusPipelineIds}
-            activeRunId={activeRunId}
-            layoutSyncKey={`${showCreate ? 1 : 0}:${actionError ? 1 : 0}:${isBulkScheduleBarVisible ? 1 : 0}:${bulkScheduleResult ? 1 : 0}:${editingPipelineId ?? ''}:${editingScheduleId ?? ''}:${expandedStatusPipelineIds.size}`}
-            onToggleSelection={togglePipelineSelection}
-            onToggleStatusPanel={togglePipelineStatusPanel}
-            onEditOpenChange={handleEditOpenChange}
-            onScheduleOpenChange={handleScheduleOpenChange}
-            onCloseEdit={handleCloseEdit}
-            onCloseSchedule={handleCloseSchedule}
-            onExport={handleExportPipeline}
-            onClone={handleClonePipeline}
-            onDelete={handleDeletePipeline}
-            onDryRun={handleDryRun}
-            onStart={handleStartPipeline}
-            onOpenRunOptions={handleOpenRunOptionsForPipeline}
-            onOpenClearDestination={handleOpenClearDestinationForPipeline}
-            onToggleSchedule={handleToggleSchedule}
-            onResetAndResume={handleResetAndResume}
-            onSavePipelineTags={handleSavePipelineTags}
-            onOpenManageTags={handleOpenManageTags}
-            onSelectRunFromSummary={selectRunFromSummary}
+            onOpenManageTags={canCreate ? handleOpenManageTags : undefined}
+            onClose={() => setCloneSource(null)}
+            onCloned={(created) => {
+              setCloneSource(null);
+              announce(`Cloned pipeline "${created.name}".`);
+            }}
           />
-        </AsyncSection>
-      </section>
 
-      {plan && (
-        <section
-          aria-label="Dry-run execution plan"
-          className="rounded-xl border border-indigo-200 bg-indigo-50/50 p-4 sm:p-5 space-y-2"
-        >
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <h3 className="text-sm font-semibold text-indigo-950">
-              Dry-run plan · {lookupName(pipelinesById, plan.pipeline_id)}
-            </h3>
-            <span
-              data-testid="dry-run-provenance"
-              className="rounded-full border border-indigo-200 bg-white px-2.5 py-0.5 text-[11px] font-medium text-indigo-900"
-            >
-              {plan.provenance === 'run_calibrated'
-                ? 'Calibrated from last run'
-                : 'Catalog heuristic'}
-            </span>
-          </div>
-          <div className="text-xs text-slate-700 flex flex-wrap gap-x-5 gap-y-1">
-            <span>
-              Read mode: <strong>{formatReadMode(plan.read_mode)}</strong>
-            </span>
-            <span>
-              Partitions: <strong>{plan.partition_count}</strong>
-            </span>
-            <span>
-              Estimated rows: <strong>{formatNumber(plan.estimated_rows)}</strong>
-            </span>
-            <span>
-              Estimated bytes: <strong>{formatBytes(plan.estimated_bytes)}</strong>
-            </span>
-          </div>
-          <div className="text-[11px] font-mono text-slate-600 break-all sm:break-normal">
-            {plan.partition_ids.join(' · ')}
-          </div>
-          {(plan.caveats ?? []).map((caveat) => (
-            <div key={caveat} data-testid="dry-run-caveat" className="text-xs text-amber-900">
-              Note: {caveat}
-            </div>
-          ))}
-          {plan.warnings.map((w) => (
-            <div key={w} className="text-xs text-amber-900">
-              ⚠ {w}
-            </div>
-          ))}
-        </section>
-      )}
-
-      <RunsHistorySection
-        canReadCatalog={canReadCatalog}
-        canStart={canStart}
-        canDiagnosticLogs={canDiagnosticLogs}
-        pipelines={pipelines}
-        pipelinesById={pipelinesById}
-        connections={connections}
-        sinks={sinks}
-        policies={policies}
-        pipelineFilter={pipelineFilter}
-        onChangePipelineFilter={updatePipelineFilter}
-        effectiveSelectedRunId={effectiveSelectedRunId}
-        onSelectRun={selectRun}
-        externalRunSelection={externalRunSelection}
-        onActiveRunIdChange={setActiveRunId}
-        onNavigate={onNavigate}
-        onOpenRunOptions={handleOpenRunOptionsFromDetail}
-        onOpenClearDestination={handleOpenClearDestinationFromDetail}
-      />
-
-      <DeleteResourceDialog
-        key={deleteTarget?.id ?? 'closed'}
-        open={deleteTarget !== null}
-        resourceLabel="pipeline"
-        resourceName={deleteTarget?.name ?? ''}
-        description={
-          deleteTarget ? (
-            <>
-              This will permanently remove pipeline{' '}
-              <strong className="font-mono text-slate-900">{deleteTarget.name}</strong>. Deletion is
-              blocked while any run is active. Historical runs, compliance reports, and column
-              lineage records remain preserved.
-            </>
-          ) : undefined
-        }
-        deleting={deletePipeline.isPending}
-        error={deleteError}
-        onCancel={() => {
-          setDeleteTarget(null);
-          setDeleteError(null);
-        }}
-        onConfirm={handleConfirmDeletePipeline}
-      />
-
-      <ClonePipelineModal
-        key={cloneSource ? `clone-${cloneSource.id}` : 'clone-closed'}
-        source={cloneSource}
-        workspaceTags={workspaceTags}
-        workspaceTagsReady={pipelineTagsQuery.isSuccess}
-        onOpenManageTags={canCreate ? handleOpenManageTags : undefined}
-        onClose={() => setCloneSource(null)}
-        onCloned={(created) => {
-          setCloneSource(null);
-          announce(`Cloned pipeline "${created.name}".`);
-        }}
-      />
-
-      {importModalOpen && (
-        <DialogErrorBoundary
-          title="Unable to open Import Pipeline JSON"
-          chunkDescription="This dialog could not be loaded after a brief network interruption. Your current screen and session are still intact."
-          description="Something went wrong while opening this dialog. Your current screen and session are still intact."
-          dismissLabel="Close"
-          returnFocusRef={importJsonButtonRef}
-          onReset={() => {
-            ImportPipelineModal.reset();
-          }}
-          onDismiss={() => {
-            ImportPipelineModal.resetIfFailed();
-            setImportModalOpen(false);
-          }}
-        >
-          <Suspense
-            fallback={
-              <LazyModalLoadingFallback
-                title="Import Pipeline JSON"
-                loadingLabel="Loading Import Pipeline JSON…"
-                returnFocusRef={importJsonButtonRef}
-                onClose={() => {
-                  ImportPipelineModal.resetIfFailed();
-                  setImportModalOpen(false);
-                }}
-              />
-            }
-          >
-            <ImportPipelineModal
-              open={true}
-              pipelines={pipelines}
-              workspaceTags={workspaceTags}
+          {importModalOpen && (
+            <DialogErrorBoundary
+              title="Unable to open Import Pipeline JSON"
+              chunkDescription="This dialog could not be loaded after a brief network interruption. Your current screen and session are still intact."
+              description="Something went wrong while opening this dialog. Your current screen and session are still intact."
+              dismissLabel="Close"
               returnFocusRef={importJsonButtonRef}
-              onClose={() => setImportModalOpen(false)}
-              onImported={(imported, mode) => {
-                setImportModalOpen(false);
-                announce(
-                  mode === 'create'
-                    ? `Imported pipeline "${imported.name}".`
-                    : `Updated pipeline "${imported.name}" from JSON import.`,
-                );
+              onReset={() => {
+                ImportPipelineModal.reset();
               }}
-            />
-          </Suspense>
-        </DialogErrorBoundary>
-      )}
+              onDismiss={() => {
+                ImportPipelineModal.resetIfFailed();
+                setImportModalOpen(false);
+              }}
+            >
+              <Suspense
+                fallback={
+                  <LazyModalLoadingFallback
+                    title="Import Pipeline JSON"
+                    loadingLabel="Loading Import Pipeline JSON…"
+                    returnFocusRef={importJsonButtonRef}
+                    onClose={() => {
+                      ImportPipelineModal.resetIfFailed();
+                      setImportModalOpen(false);
+                    }}
+                  />
+                }
+              >
+                <ImportPipelineModal
+                  open={true}
+                  pipelines={pipelines}
+                  workspaceTags={workspaceTags}
+                  returnFocusRef={importJsonButtonRef}
+                  onClose={() => setImportModalOpen(false)}
+                  onImported={(imported, mode) => {
+                    setImportModalOpen(false);
+                    announce(
+                      mode === 'create'
+                        ? `Imported pipeline "${imported.name}".`
+                        : `Updated pipeline "${imported.name}" from JSON import.`,
+                    );
+                  }}
+                />
+              </Suspense>
+            </DialogErrorBoundary>
+          )}
 
-      <ManagePipelineTagsModal
-        open={manageTagsOpen}
-        tags={workspaceTags}
-        usageCounts={tagUsageCounts}
-        returnFocusRef={manageTagsReturnFocusRef}
-        onClose={() => setManageTagsOpen(false)}
-      />
+          <ManagePipelineTagsModal
+            open={manageTagsOpen}
+            tags={workspaceTags}
+            usageCounts={tagUsageCounts}
+            returnFocusRef={manageTagsReturnFocusRef}
+            onClose={() => setManageTagsOpen(false)}
+          />
 
-      <RunOptionsModal
-        key={
-          runOptionsTarget
-            ? `run-options-${runOptionsTarget.pipeline.id}-${runOptionsTarget.initialSnapshotId ?? 'latest'}-${runOptionsTarget.initialSelectedTables?.join(',') ?? 'all'}`
-            : 'run-options-closed'
-        }
-        pipeline={runOptionsTarget?.pipeline ?? null}
-        initialSelectedTables={runOptionsTarget?.initialSelectedTables}
-        initialSnapshotId={runOptionsTarget?.initialSnapshotId}
-        canEnableDiagnosticLogs={canDiagnosticLogs}
-        isSubmitting={
-          runOptionsTarget !== null && pendingStartIds.has(runOptionsTarget.pipeline.id)
-        }
-        onClose={() => setRunOptionsTarget(null)}
-        onSubmit={(pipeline, body, onError) => {
-          handleStart(pipeline, body, {
-            onSuccess: () => {
-              setRunOptionsTarget(null);
-            },
-            onError,
-          });
-        }}
-      />
+          <RunOptionsModal
+            key={
+              runOptionsTarget
+                ? `run-options-${runOptionsTarget.pipeline.id}-${runOptionsTarget.initialSnapshotId ?? 'latest'}-${runOptionsTarget.initialSelectedTables?.join(',') ?? 'all'}`
+                : 'run-options-closed'
+            }
+            pipeline={runOptionsTarget?.pipeline ?? null}
+            initialSelectedTables={runOptionsTarget?.initialSelectedTables}
+            initialSnapshotId={runOptionsTarget?.initialSnapshotId}
+            canEnableDiagnosticLogs={canDiagnosticLogs}
+            isSubmitting={
+              runOptionsTarget !== null && pendingStartIds.has(runOptionsTarget.pipeline.id)
+            }
+            onClose={() => setRunOptionsTarget(null)}
+            onSubmit={(pipeline, body, onError) => {
+              handleStart(pipeline, body, {
+                onSuccess: () => {
+                  setRunOptionsTarget(null);
+                },
+                onError,
+              });
+            }}
+          />
 
-      <ClearDestinationModal
-        key={
-          clearTarget
-            ? `clear-destination-${clearTarget.pipeline.id}-${clearTarget.initialSelectedTables?.join(',') ?? 'all'}`
-            : 'clear-destination-closed'
-        }
-        pipeline={clearTarget?.pipeline ?? null}
-        sinkName={clearTarget ? lookupName(sinksById, clearTarget.pipeline.sink_id) : ''}
-        initialSelectedTables={clearTarget?.initialSelectedTables}
-        isSubmitting={clearTarget !== null && pendingClearIds.has(clearTarget.pipeline.id)}
-        onClose={() => setClearTarget(null)}
-        onSubmit={(pipeline, body, onError) => {
-          handleClear(pipeline, body, {
-            onSuccess: () => {
-              setClearTarget(null);
-            },
-            onError,
-          });
-        }}
-      />
+          <ClearDestinationModal
+            key={
+              clearTarget
+                ? `clear-destination-${clearTarget.pipeline.id}-${clearTarget.initialSelectedTables?.join(',') ?? 'all'}`
+                : 'clear-destination-closed'
+            }
+            pipeline={clearTarget?.pipeline ?? null}
+            sinkName={clearTarget ? lookupName(sinksById, clearTarget.pipeline.sink_id) : ''}
+            initialSelectedTables={clearTarget?.initialSelectedTables}
+            isSubmitting={clearTarget !== null && pendingClearIds.has(clearTarget.pipeline.id)}
+            onClose={() => setClearTarget(null)}
+            onSubmit={(pipeline, body, onError) => {
+              handleClear(pipeline, body, {
+                onSuccess: () => {
+                  setClearTarget(null);
+                },
+                onError,
+              });
+            }}
+          />
         </>
       )}
     </div>

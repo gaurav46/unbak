@@ -966,6 +966,7 @@ export function LeafTransformParamsEditor({
             if (parsed !== null && parsed >= 1 && parsed <= 65535) {
               nextParams = { ...nextParams, sequence_order: parsed };
             }
+          }
         }
       }
       if (

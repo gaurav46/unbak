@@ -1920,6 +1920,7 @@ describe('policyJson and policyDiff with transform_params', () => {
       },
       on_parse_error: 'redact',
     });
+  });
 
   it('summarizes, sanitizes, formats, and validates event_timestamps rules', () => {
     expect(formatColumnActionLabel('event_timestamps')).toBe('Event Timestamps');

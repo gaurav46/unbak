@@ -2677,6 +2677,12 @@ export interface components {
             schema_name: string;
             table_name: string;
         };
+        CategoricalDpPreviewSummary: {
+            effective_threshold: number;
+            min_category_count: number;
+            surviving_categories: number;
+            unsuitable: boolean;
+        };
         CategoricalPartitionPreviewSummary: {
             largest_group_size: number;
             max_partitions: number;
@@ -2804,7 +2810,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "template" | "algebraic" | "cross_table_sum";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "template" | "algebraic" | "cross_table_sum" | "event_timestamps";
         ColumnFkInheritanceDto: {
             conflict_reason?: string | null;
             constraint_name: string;
@@ -2822,6 +2828,7 @@ export interface components {
             action: components["schemas"]["ColumnAction"];
             classification: components["schemas"]["ClassificationLabel"] | null;
             column: string;
+            dp_summary?: components["schemas"]["CategoricalDpPreviewSummary"] | null;
             dropped: boolean;
             key_name: string | null;
             logical_type: string;
@@ -3121,6 +3128,17 @@ export interface components {
             pqc_encrypted_password?: components["schemas"]["PqcEncryptedEnvelope"] | null;
             roles: string[];
             username: string;
+        };
+        CsvDefaultRuleParam: {
+            action: components["schemas"]["ColumnAction"];
+            key_name?: string | null;
+            transform_params?: components["schemas"]["TransformParams"] | null;
+        };
+        CsvIndexRuleParam: {
+            action: components["schemas"]["ColumnAction"];
+            index: number;
+            key_name?: string | null;
+            transform_params?: components["schemas"]["TransformParams"] | null;
         };
         CustomCategoryValue: {
             value: string;
@@ -4967,11 +4985,17 @@ export interface components {
             child_table?: string | null;
             consistent?: boolean | null;
             consistent_with?: string | null;
+            default_rule?: components["schemas"]["CsvDefaultRuleParam"] | null;
+            delimiter?: string | null;
+            differential_privacy?: boolean | null;
+            dp_epsilon?: number | null;
+            dp_min_category_count?: number | null;
             expression?: string | null;
             find?: string | null;
             foreign_key_name?: string | null;
             format_preserving?: boolean | null;
             generalize_over_89?: boolean | null;
+            index_rules?: components["schemas"]["CsvIndexRuleParam"][] | null;
             keep_last?: number | null;
             kind?: components["schemas"]["FakeKind"] | null;
             link_group?: string | null;
@@ -4993,10 +5017,14 @@ export interface components {
             path_rules?: components["schemas"]["PathRuleParam"][] | null;
             preserve_case?: boolean | null;
             preserve_nulls?: boolean | null;
+            preserve_quotes?: boolean | null;
+            quote_char?: string | null;
             regex_rules?: components["schemas"]["RegexRuleParam"][] | null;
             replace?: string | null;
             replace_all?: boolean | null;
             scale?: number | null;
+            sequence_group?: string | null;
+            sequence_order?: number | null;
             /** Format: int64 */
             start?: number | null;
             /** Format: int64 */

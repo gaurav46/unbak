@@ -580,7 +580,7 @@ describe('GuidedPipelineSetupWizard', () => {
     // Deny-by-default: tables start unselected (0 of 1) and Create Policy Draft is disabled
     expect(within(wizard).getByText(/tables to allow-list \(0 of 1\)/i)).toBeInTheDocument();
     const createDraftBtn = within(wizard).getByRole('button', { name: /create policy draft/i });
-    expect(createDraftBtn).toBeDisabled();
+    expect(createDraftBtn).toHaveAttribute('aria-disabled', 'true');
 
     // Explicitly opt in to dbo.patients
     await user.click(within(wizard).getByRole('checkbox', { name: /dbo\.patients/i }));

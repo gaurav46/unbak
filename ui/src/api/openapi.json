@@ -786,6 +786,33 @@
         ],
         "type": "object"
       },
+      "CategoricalDpPreviewSummary": {
+        "properties": {
+          "effective_threshold": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_category_count": {
+            "maximum": 10000,
+            "minimum": 2,
+            "type": "integer"
+          },
+          "surviving_categories": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unsuitable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "surviving_categories",
+          "min_category_count",
+          "effective_threshold",
+          "unsuitable"
+        ],
+        "type": "object"
+      },
       "CategoricalPartitionPreviewSummary": {
         "properties": {
           "largest_group_size": {
@@ -1317,6 +1344,8 @@
           "cast",
           "json_mask",
           "xml_mask",
+          "html_mask",
+          "csv_mask",
           "character_scramble",
           "regex_mask",
           "find_and_replace",
@@ -1328,7 +1357,8 @@
           "random_number",
           "template",
           "algebraic",
-          "cross_table_sum"
+          "cross_table_sum",
+          "event_timestamps"
         ],
         "type": "string"
       },
@@ -1410,6 +1440,16 @@
           },
           "column": {
             "type": "string"
+          },
+          "dp_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CategoricalDpPreviewSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "dropped": {
             "type": "boolean"
@@ -2717,6 +2757,68 @@
           "username",
           "display_name",
           "roles"
+        ],
+        "type": "object"
+      },
+      "CsvDefaultRuleParam": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "CsvIndexRuleParam": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "index": {
+            "maximum": 1023,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "index",
+          "action"
         ],
         "type": "object"
       },
@@ -10563,6 +10665,46 @@
               "null"
             ]
           },
+          "default_rule": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CsvDefaultRuleParam"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "delimiter": {
+            "maxLength": 1,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "differential_privacy": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "dp_epsilon": {
+            "maximum": 10.0,
+            "minimum": 0.1,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "dp_min_category_count": {
+            "maximum": 10000,
+            "minimum": 2,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "expression": {
             "maxLength": 4096,
             "type": [
@@ -10595,6 +10737,20 @@
             "type": [
               "boolean",
               "null"
+            ]
+          },
+          "index_rules": {
+            "oneOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/CsvIndexRuleParam"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "keep_last": {
@@ -10791,6 +10947,19 @@
               "null"
             ]
           },
+          "preserve_quotes": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "quote_char": {
+            "maxLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "regex_rules": {
             "oneOf": [
               {
@@ -10823,6 +10992,22 @@
             "exclusiveMinimum": 0,
             "type": [
               "number",
+              "null"
+            ]
+          },
+          "sequence_group": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sequence_order": {
+            "maximum": 65535,
+            "minimum": 1,
+            "type": [
+              "integer",
               "null"
             ]
           },

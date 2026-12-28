@@ -190,6 +190,8 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
                 snapshot_id: None,
                 partition_count: Some(partitions),
                 selected_tables: None,
+                diagnostic_logging: false,
+                diagnostic_reason: None,
             },
         )
         .await

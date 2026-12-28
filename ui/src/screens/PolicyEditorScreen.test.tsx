@@ -5363,7 +5363,7 @@ describe('PolicyEditorScreen', () => {
     }
     expect(within(bulkActionSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
     const bulkHint = within(bulkBar).getByText(
-      /blocked in lower-env: keep, generalize, cast, find_and_replace, noise, categorical/i,
+      /blocked in lower-env: keep, generalize, cast, find_and_replace, noise, event_timestamps/i,
     );
     expect(bulkHint).toBeInTheDocument();
     expect(bulkActionSelect).toHaveAttribute('aria-describedby', bulkHint.id);
@@ -5380,7 +5380,7 @@ describe('PolicyEditorScreen', () => {
     }
     expect(within(overrideActionSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
     const overrideHint = within(rowRulesSection).getByText(
-      /blocked in lower-env: keep, generalize, cast, find_and_replace, noise, categorical/i,
+      /blocked in lower-env: keep, generalize, cast, find_and_replace, noise, event_timestamps/i,
     );
     expect(overrideHint).toBeInTheDocument();
     expect(overrideActionSelect).toHaveAttribute('aria-describedby', overrideHint.id);

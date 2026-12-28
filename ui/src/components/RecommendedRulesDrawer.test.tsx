@@ -1148,7 +1148,9 @@ describe('RecommendedRulesDrawer', () => {
         within(select).getByRole('option', { name: 'Categorical (blocked in lower-env)' }),
       ).toBeDisabled();
       expect(screen.getByTestId(`recommendation-blocked-hint-${colRef}`)).toHaveTextContent(
-        /Blocked in lower-env:.*noise.*categorical/,
+        colRef === 'dbo.Secrets.api_key'
+          ? /Blocked in lower-env:.*noise.*categorical/
+          : /Blocked in lower-env:.*noise.*event_timestamps/,
       );
     }
   });

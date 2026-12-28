@@ -4493,7 +4493,7 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 if override_action == ColumnAction::CrossTableSum {
                     return Err(ServerError::Validation(format!(
                         "row rule override on `{table_key}.{col_name}` cannot use `cross_table_sum`; configure it on the column rule"
-                    ));
+                    )));
                 }
                 if override_action == ColumnAction::EventTimestamps {
                     return Err(ServerError::Validation(format!(
@@ -5196,12 +5196,10 @@ pub fn validate_transform_params(
         (
             ParamGroup::Categorical,
             (params.max_categories.is_some()
-                || params.partition_by.is_some()
-                || params.max_partitions.is_some()
                 || params.differential_privacy.is_some()
                 || params.dp_epsilon.is_some()
                 || params.dp_min_category_count.is_some())
-            .then_some("max_categories/partition_by/max_partitions/differential_privacy"),
+            .then_some("max_categories/differential_privacy"),
         ),
         (
             ParamGroup::CustomCategorical,
