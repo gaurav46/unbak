@@ -3537,6 +3537,18 @@ fn cast_column(src_arr: &ArrayRef, target_type: &LogicalType) -> Result<ArrayRef
     cast_array(src_arr.as_ref(), target_type)
 }
 
+impl DeidTransform {
+    /// Return `(source_column, output_column)` lineage pairs for every emitted output column.
+    #[must_use]
+    pub fn column_lineage_mapping(&self) -> Vec<(String, String)> {
+        self.plan
+            .output_columns
+            .iter()
+            .map(|col| (col.name.clone(), col.output_name.clone()))
+            .collect()
+    }
+}
+
 impl Transform for DeidTransform {
     fn name(&self) -> &'static str {
         "deid"
@@ -3550,16 +3562,6 @@ impl Transform for DeidTransform {
 
     fn apply(&self, batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
         self.apply_inner(&batch).map_err(unbak_core::Error::from)
-    }
-
-    fn column_lineage_mapping(&self) -> Option<Vec<(String, String)>> {
-        Some(
-            self.plan
-                .output_columns
-                .iter()
-                .map(|col| (col.name.clone(), col.output_name.clone()))
-                .collect(),
-        )
     }
 }
 
@@ -10062,6 +10064,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn output_name_renames_output_batch_schema_and_reports_lineage_mapping() {
         let meta = TableMeta {
             id: TableId::new("dbo", "Patients"),
@@ -10126,10 +10129,10 @@ mod tests {
         // Lineage mapping emits only non-hidden output columns with their aliases.
         assert_eq!(
             transform.column_lineage_mapping(),
-            Some(vec![
+            vec![
                 ("PatID".to_owned(), "patient_id".to_owned()),
                 ("DOB_Dt".to_owned(), "birth_date".to_owned()),
-            ])
+            ]
         );
 
         let batch = RecordBatch::try_new(
@@ -10155,5 +10158,21 @@ mod tests {
             .map(|f| f.name().as_str())
             .collect();
         assert_eq!(out_fields, vec!["patient_id", "birth_date"]);
+        assert_eq!(
+            out_schema
+                .field(0)
+                .metadata()
+                .get(unbak_types::SOURCE_COLUMN_METADATA_KEY)
+                .map(String::as_str),
+            Some("PatID")
+        );
+        assert_eq!(
+            out_schema
+                .field(1)
+                .metadata()
+                .get(unbak_types::SOURCE_COLUMN_METADATA_KEY)
+                .map(String::as_str),
+            Some("DOB_Dt")
+        );
     }
 }

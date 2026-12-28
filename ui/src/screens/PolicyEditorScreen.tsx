@@ -6181,12 +6181,13 @@ function TableRuleEditor({
       if (c.action === 'drop') continue;
       const trimmed = c.output_name?.trim();
       const resolved = trimmed && trimmed.length > 0 ? trimmed : c.column;
-      counts.set(resolved, (counts.get(resolved) ?? 0) + 1);
+      const lower = resolved.toLowerCase();
+      counts.set(lower, (counts.get(lower) ?? 0) + 1);
       resolvedByCol.set(c.column, resolved);
     }
     const conflicts = new Map<string, string>();
     for (const [colName, resolved] of resolvedByCol) {
-      if ((counts.get(resolved) ?? 0) > 1) {
+      if ((counts.get(resolved.toLowerCase()) ?? 0) > 1) {
         conflicts.set(colName, `Duplicate output name "${resolved}"`);
       }
     }

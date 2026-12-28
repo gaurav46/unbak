@@ -1379,6 +1379,10 @@ pub struct EntityBinding {
 /// Maximum length (in bytes) allowed for an optional output column alias (`output_name`).
 pub const MAX_OUTPUT_COLUMN_NAME_LEN: usize = 128;
 
+/// Reserved prefix for unbak-managed destination metadata columns (for example `_unbak_run_id`
+/// and `_unbak_extracted_at`).
+pub const RESERVED_OUTPUT_COLUMN_PREFIX: &str = "_unbak_";
+
 /// Returns `true` if `name` is a valid destination column identifier (`1..=128` ASCII bytes,
 /// starting with an ASCII letter or `_` and containing only ASCII alphanumerics or `_`).
 #[must_use]
@@ -1394,6 +1398,14 @@ pub fn is_valid_output_column_name(name: &str) -> bool {
     bytes
         .iter()
         .all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// Returns `true` if `name` uses the reserved unbak destination metadata column prefix
+/// (`_unbak_`, matched ASCII case-insensitively).
+#[must_use]
+pub fn is_reserved_output_column_name(name: &str) -> bool {
+    let prefix = RESERVED_OUTPUT_COLUMN_PREFIX.as_bytes();
+    name.len() >= prefix.len() && name.as_bytes()[..prefix.len()].eq_ignore_ascii_case(prefix)
 }
 
 /// Policy entry for a single allow-listed column.

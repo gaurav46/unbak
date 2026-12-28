@@ -157,10 +157,18 @@ impl CompiledTablePlan {
     pub fn output_schema(&self) -> Result<SchemaRef> {
         let mut fields: Vec<Field> = Vec::with_capacity(self.output_columns.len());
         for col in &self.output_columns {
-            fields.push(
-                col.output_type
-                    .to_arrow_field(&col.output_name, col.nullable)?,
-            );
+            let mut field = col
+                .output_type
+                .to_arrow_field(&col.output_name, col.nullable)?;
+            if col.output_name != col.name {
+                let mut metadata = field.metadata().clone();
+                metadata.insert(
+                    unbak_types::SOURCE_COLUMN_METADATA_KEY.to_owned(),
+                    col.name.clone(),
+                );
+                field = field.with_metadata(metadata);
+            }
+            fields.push(field);
         }
         Ok(Arc::new(Schema::new(fields)))
     }
@@ -437,11 +445,21 @@ impl PolicyCompiler {
                             ),
                         });
                     }
+                    if crate::model::is_reserved_output_column_name(trimmed) {
+                        return Err(PolicyError::InvalidRule {
+                            table: table_name,
+                            column: col_pol.name.clone(),
+                            reason: format!(
+                                "output_name `{trimmed}` cannot use the reserved `{}` metadata column prefix",
+                                crate::model::RESERVED_OUTPUT_COLUMN_PREFIX
+                            ),
+                        });
+                    }
                     trimmed.to_owned()
                 }
                 None => col_pol.name.clone(),
             };
-            if !seen_output_names.insert(output_name.clone()) {
+            if !seen_output_names.insert(output_name.to_ascii_lowercase()) {
                 return Err(PolicyError::DuplicateColumn {
                     table: table_name,
                     column: output_name,
@@ -6534,6 +6552,7 @@ mod semi_structured_tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn output_name_alias_compilation_schema_and_primary_key_remapping() {
         let meta = TableMeta {
             id: TableId::new("dbo", "Patients"),
@@ -6630,6 +6649,28 @@ mod semi_structured_tests {
             .collect();
         assert_eq!(field_names, vec!["patient_id", "patient_mrn", "Status"]);
         assert_eq!(
+            out_schema
+                .field(0)
+                .metadata()
+                .get(unbak_types::SOURCE_COLUMN_METADATA_KEY)
+                .map(String::as_str),
+            Some("PatID")
+        );
+        assert_eq!(
+            out_schema
+                .field(1)
+                .metadata()
+                .get(unbak_types::SOURCE_COLUMN_METADATA_KEY)
+                .map(String::as_str),
+            Some("PatMRN")
+        );
+        assert!(
+            !out_schema
+                .field(2)
+                .metadata()
+                .contains_key(unbak_types::SOURCE_COLUMN_METADATA_KEY)
+        );
+        assert_eq!(
             plan.selection.projection.columns(),
             &["PatID", "PatMRN", "Status"]
         );
@@ -6643,6 +6684,7 @@ mod semi_structured_tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn output_name_rejects_duplicates_collisions_and_invalid_identifiers() {
         let meta = TableMeta {
             id: TableId::new("dbo", "Patients"),
@@ -6710,18 +6752,37 @@ mod semi_structured_tests {
             Err(PolicyError::DuplicateColumn { ref column, .. }) if column == "id"
         ));
 
-        // Alias colliding with an unrenamed allowed column -> DuplicateColumn.
+        // Case-insensitive alias collision (PatientID vs patientid) -> DuplicateColumn.
+        let case_dup_alias = make_policy(vec![
+            ColumnPolicy::new("PatID", ColumnRule::Keep).with_output_name("PatientID"),
+            ColumnPolicy::new("PatMRN", ColumnRule::Keep).with_output_name("patientid"),
+        ]);
+        assert!(matches!(
+            PolicyCompiler::compile(&case_dup_alias, &meta, &cls),
+            Err(PolicyError::DuplicateColumn { ref column, .. }) if column == "patientid"
+        ));
+
+        // Alias colliding case-insensitively with an unrenamed allowed column -> DuplicateColumn.
         let collide_source = make_policy(vec![
             ColumnPolicy::new("PatID", ColumnRule::Keep),
-            ColumnPolicy::new("PatMRN", ColumnRule::Keep).with_output_name("PatID"),
+            ColumnPolicy::new("PatMRN", ColumnRule::Keep).with_output_name("patid"),
         ]);
         assert!(matches!(
             PolicyCompiler::compile(&collide_source, &meta, &cls),
-            Err(PolicyError::DuplicateColumn { ref column, .. }) if column == "PatID"
+            Err(PolicyError::DuplicateColumn { ref column, .. }) if column == "patid"
         ));
 
-        // Blank and invalid identifiers -> InvalidRule.
-        for bad in ["", "   ", "1bad", "bad-name", "bad name"] {
+        // Blank, invalid, and reserved `_unbak_` prefix identifiers -> InvalidRule.
+        for bad in [
+            "",
+            "   ",
+            "1bad",
+            "bad-name",
+            "bad name",
+            "_unbak_run_id",
+            "_unbak_extracted_at",
+            "_UNBAK_custom",
+        ] {
             let mut col = ColumnPolicy::new("PatID", ColumnRule::Keep);
             col.output_name = Some(bad.to_owned());
             let bad_pol = make_policy(vec![col]);

@@ -397,6 +397,24 @@ const GRID_LAYOUTS = {
   },
 } as const;
 
+const OUTPUT_COLUMN_NAME_REGEX = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const MAX_OUTPUT_COLUMN_NAME_LEN = 128;
+const RESERVED_OUTPUT_COLUMN_PREFIX = '_unbak_';
+
+function validateOutputColumnNameFormat(trimmed: string): string | undefined {
+  if (!trimmed) return undefined;
+  if (trimmed.length > MAX_OUTPUT_COLUMN_NAME_LEN) {
+    return `Must be at most ${MAX_OUTPUT_COLUMN_NAME_LEN} characters`;
+  }
+  if (!OUTPUT_COLUMN_NAME_REGEX.test(trimmed)) {
+    return 'Use ASCII letters, digits, or _ (start with letter or _)';
+  }
+  if (trimmed.toLowerCase().startsWith(RESERVED_OUTPUT_COLUMN_PREFIX)) {
+    return 'Cannot start with reserved prefix _unbak_';
+  }
+  return undefined;
+}
+
 interface OutputNameCellProps {
   tableKey: string;
   sourceName: string;
@@ -428,6 +446,8 @@ function OutputNameCell({
   const displayedValue = focused ? draft : propValue;
   const trimmedDisplayed = displayedValue.trim();
   const isRenamed = trimmedDisplayed.length > 0 && trimmedDisplayed !== sourceName;
+  const formatError = isRenamed ? validateOutputColumnNameFormat(trimmedDisplayed) : undefined;
+  const errorMessage = formatError ?? conflictMessage;
 
   if (!allowed) {
     return (
@@ -450,8 +470,8 @@ function OutputNameCell({
           placeholder={sourceName}
           disabled={!editable}
           aria-label={`Output name for ${ariaLabelName}`}
-          aria-invalid={conflictMessage ? true : undefined}
-          title={conflictMessage ?? (!editable ? readOnlyTitle : undefined)}
+          aria-invalid={errorMessage ? true : undefined}
+          title={errorMessage ?? (!editable ? readOnlyTitle : undefined)}
           onFocus={() => {
             setDraft(propValue);
             setFocused(true);
@@ -470,7 +490,7 @@ function OutputNameCell({
           className={`w-full h-7 rounded-md border pl-2 ${
             editable && isRenamed ? 'pr-6' : 'pr-2'
           } font-mono text-[11px] transition-colors focus:outline-hidden focus:ring-2 ${
-            conflictMessage
+            errorMessage
               ? 'border-rose-400 bg-rose-50/70 text-rose-950 focus:border-rose-500 focus:ring-rose-500/25'
               : !editable
                 ? 'border-slate-200 bg-slate-50 text-slate-600 placeholder:text-slate-400 cursor-not-allowed'
@@ -494,15 +514,15 @@ function OutputNameCell({
           </button>
         )}
       </div>
-      {conflictMessage && (
+      {errorMessage && (
         <span
           role="alert"
           data-testid={`output-name-conflict-${tableKey}-${sourceName}`}
           className="inline-flex items-center gap-1 text-[10px] font-medium leading-tight text-rose-700 truncate"
-          title={conflictMessage}
+          title={errorMessage}
         >
           <TriangleExclamationPoint className="h-2.5 w-2.5 shrink-0" aria-hidden="true" />
-          <span className="truncate">{conflictMessage}</span>
+          <span className="truncate">{errorMessage}</span>
         </span>
       )}
     </div>
@@ -813,7 +833,7 @@ export function PolicyColumnGrid({
       if (!row || !row.rule || row.rule.action === 'drop') continue;
       const trimmed = row.rule.output_name?.trim();
       const resolved = trimmed && trimmed.length > 0 ? trimmed : row.name;
-      const key = `${row.tableKey}\0${resolved}`;
+      const key = `${row.tableKey}\0${resolved.toLowerCase()}`;
       counts.set(key, (counts.get(key) ?? 0) + 1);
       rowResolved.set(row.rowKey, resolved);
     }
@@ -823,7 +843,7 @@ export function PolicyColumnGrid({
       if (!row) continue;
       const resolved = rowResolved.get(row.rowKey);
       if (!resolved) continue;
-      if ((counts.get(`${row.tableKey}\0${resolved}`) ?? 0) > 1) {
+      if ((counts.get(`${row.tableKey}\0${resolved.toLowerCase()}`) ?? 0) > 1) {
         conflicts.set(row.rowKey, `Duplicate output name "${resolved}"`);
       }
     }
@@ -836,8 +856,16 @@ export function PolicyColumnGrid({
       const row = getRowRule ? undefined : getRow(index);
       const col = getRowRule ? getRowRule(index) : row?.rule;
       const fkInheritance = getRowFkInheritance ? getRowFkInheritance(index) : row?.fkInheritance;
+      const hasFormatError = Boolean(
+        col &&
+        col.action !== 'drop' &&
+        col.output_name &&
+        validateOutputColumnNameFormat(col.output_name.trim()),
+      );
       const hasConflict = Boolean(
-        row?.outputNameConflict || (row && visibleDuplicateOutputNames.has(row.rowKey)),
+        hasFormatError ||
+        row?.outputNameConflict ||
+        (row && visibleDuplicateOutputNames.has(row.rowKey)),
       );
       return computePolicyColumnRowHeight(
         estimateRowHeight,

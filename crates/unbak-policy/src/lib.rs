@@ -50,9 +50,10 @@ pub use model::{
     MIN_CONTINUOUS_EPSILON, MIN_CONTINUOUS_PARTITION_SIZE,
     MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT, MIN_LOWER_ENV_CONTINUOUS_PARTITION_SIZE,
     NoMatchFallback, NoiseMode, NullReferenceBehavior, OutOfSubsetTableMode, ParseErrorFallback,
-    PathMaskRule, PolicySpec, PolicyState, RegexMaskRule, RowRule, SubsetTarget, SubsettingConfig,
-    TableMode, TablePolicy, VirtualForeignKey, WalDeleteMode, is_categorical_dp_lower_env_safe,
-    is_lower_env_continuous_dp_allowed, is_valid_output_column_name, validate_categorical_dp,
+    PathMaskRule, PolicySpec, PolicyState, RESERVED_OUTPUT_COLUMN_PREFIX, RegexMaskRule, RowRule,
+    SubsetTarget, SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey, WalDeleteMode,
+    is_categorical_dp_lower_env_safe, is_lower_env_continuous_dp_allowed,
+    is_reserved_output_column_name, is_valid_output_column_name, validate_categorical_dp,
     validate_continuous_dp_params, validate_custom_categories, validate_link_group,
     validate_max_categories, validate_max_partitions, validate_sequence_group,
 };

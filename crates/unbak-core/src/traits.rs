@@ -136,13 +136,4 @@ pub trait Transform: Send + Sync {
 
     /// Transform a single Arrow [`RecordBatch`].
     fn apply(&self, batch: RecordBatch) -> Result<RecordBatch>;
-
-    /// Optional source-to-destination column name mapping for lineage reporting.
-    ///
-    /// Returns `Some(pairs)` where each `(source_column, dest_column)` pair records an emitted
-    /// output column produced by this transform. Transforms that preserve column names 1:1 return
-    /// `None` (the default).
-    fn column_lineage_mapping(&self) -> Option<Vec<(String, String)>> {
-        None
-    }
 }

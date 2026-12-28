@@ -1282,25 +1282,39 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
     expect(balInput).toHaveAttribute('placeholder', 'AcctBalAmt');
     expect(ssnInput).toBeDisabled();
 
-    // Typing a colliding alias on AcctBalAmt triggers onPatchColumn and renders inline duplicate alerts on both rows.
-    fireEvent.change(balInput, { target: { value: 'patient_id' } });
+    // Typing a case-insensitive colliding alias on AcctBalAmt triggers onPatchColumn and renders inline duplicate alerts on both rows.
+    fireEvent.change(balInput, { target: { value: 'PATIENT_ID' } });
     expect(patchSpy).toHaveBeenCalledWith('dbo.Patients', 'AcctBalAmt', {
-      output_name: 'patient_id',
+      output_name: 'PATIENT_ID',
     });
     expect(screen.getByTestId('output-name-conflict-dbo.Patients-PatID')).toHaveTextContent(
       'Duplicate output name "patient_id"',
     );
     expect(screen.getByTestId('output-name-conflict-dbo.Patients-AcctBalAmt')).toHaveTextContent(
-      'Duplicate output name "patient_id"',
+      'Duplicate output name "PATIENT_ID"',
     );
     expect(balInput).toHaveAttribute('aria-invalid', 'true');
 
-    // Clicking the inline reset button clears the alias back to undefined and clears the conflict.
+    // Inline identifier format and reserved `_unbak_` prefix feedback renders before save.
+    fireEvent.change(balInput, { target: { value: '1bad-name' } });
+    expect(screen.getByTestId('output-name-conflict-dbo.Patients-AcctBalAmt')).toHaveTextContent(
+      'Use ASCII letters, digits, or _ (start with letter or _)',
+    );
+    expect(balInput).toHaveAttribute('aria-invalid', 'true');
+
+    fireEvent.change(balInput, { target: { value: '_UNBAK_run_id' } });
+    expect(screen.getByTestId('output-name-conflict-dbo.Patients-AcctBalAmt')).toHaveTextContent(
+      'Cannot start with reserved prefix _unbak_',
+    );
+    expect(balInput).toHaveAttribute('aria-invalid', 'true');
+
+    // Clicking the inline reset button clears the alias back to undefined and clears the alert.
     await user.click(screen.getByRole('button', { name: 'Reset output name for AcctBalAmt' }));
     expect(patchSpy).toHaveBeenCalledWith('dbo.Patients', 'AcctBalAmt', {
       output_name: undefined,
     });
     expect(screen.queryByTestId('output-name-conflict-dbo.Patients-PatID')).toBeNull();
+    expect(screen.queryByTestId('output-name-conflict-dbo.Patients-AcctBalAmt')).toBeNull();
     expect(balInput.value).toBe('');
 
     // Entering the source column name normalizes output_name to undefined.

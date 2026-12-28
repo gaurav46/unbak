@@ -173,12 +173,13 @@ use crate::store::{
     is_allowed_tls_client_secret_purpose, is_allowed_webhook_secret_purpose,
     is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_builtin_transform_preset_name,
     is_selectable_connector_secret_purpose, is_server_generated_secret_purpose,
-    parse_ssh_tunnel_config, policy_definition_references_change, reject_credential_keys_in_config,
-    render_duckdb_views_sql, sanitize_client_ip, sanitize_error_detail,
-    sanitize_text_bounded_bytes, strip_consistent_with_from_params, summarize_user_agent,
-    target_endpoint_changed, transform_preset_config_matches, validate_api_token_request,
-    validate_api_token_scopes, validate_connection_config, validate_custom_rule_pack,
-    validate_custom_transform_preset, validate_email_address, validate_notification_channel_name,
+    normalize_policy_definition_output_names, parse_ssh_tunnel_config,
+    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
+    sanitize_client_ip, sanitize_error_detail, sanitize_text_bounded_bytes,
+    strip_consistent_with_from_params, summarize_user_agent, target_endpoint_changed,
+    transform_preset_config_matches, validate_api_token_request, validate_api_token_scopes,
+    validate_connection_config, validate_custom_rule_pack, validate_custom_transform_preset,
+    validate_email_address, validate_notification_channel_name,
     validate_notification_custom_headers, validate_notification_email_recipients,
     validate_notification_environments, validate_notification_events,
     validate_notification_payload_properties, validate_notification_pipeline_ids,
@@ -13248,6 +13249,7 @@ fn precompute_preset_propagation(
                     .flatten()
             },
         )?;
+        normalize_policy_definition_output_names(&mut next_def);
 
         let definition_hash = hash_policy_definition(&next_def)?;
         let target_index = PolicyTargetIndex::from_definition(&next_def);
@@ -14216,9 +14218,9 @@ impl InMemoryStore {
                     ),
                 ))
             },
-            |(definition, connection_id, environment, lower_env_for_blocking)| {
-                // Phase 2: Run validation, SHA-256 JSON hashing, and PolicyTargetIndex
-                // construction off-lock.
+            |(mut definition, connection_id, environment, lower_env_for_blocking)| {
+                // Phase 2: Run validation, normalization, SHA-256 JSON hashing, and
+                // PolicyTargetIndex construction off-lock.
                 validate_policy_definition_with_lookup(
                     environment,
                     &definition,
@@ -14232,6 +14234,7 @@ impl InMemoryStore {
                         )
                     },
                 )?;
+                normalize_policy_definition_output_names(&mut definition);
                 let definition_hash = hash_policy_definition(&definition)?;
                 let target_index = PolicyTargetIndex::from_definition(&definition);
                 let response_definition = definition.clone();
@@ -14965,6 +14968,7 @@ impl InMemoryStore {
                     )
                 },
             )?;
+            normalize_policy_definition_output_names(&mut definition);
 
             let definition_hash = hash_policy_definition(&definition)?;
             let target_index = PolicyTargetIndex::from_definition(&definition);
@@ -15333,7 +15337,7 @@ impl InMemoryStore {
             snapshot: ClonePolicySnapshot,
         ) -> Result<PrecomputedClonePolicy> {
             let copied_source = match snapshot.source_definition {
-                Some((ver, def)) => {
+                Some((ver, mut def)) => {
                     validate_policy_definition_with_lookup(
                         snapshot.target_environment,
                         &def,
@@ -15347,6 +15351,7 @@ impl InMemoryStore {
                             )
                         },
                     )?;
+                    normalize_policy_definition_output_names(&mut def);
                     let definition_hash = hash_policy_definition(&def)?;
                     let target_index = PolicyTargetIndex::from_definition(&def);
                     Some((ver, def, definition_hash, target_index))

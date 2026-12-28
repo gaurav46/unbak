@@ -203,8 +203,9 @@ fn run_blocking_transform_worker(
     parent_cancel: &CancellationToken,
     tx: &mpsc::Sender<unbak_core::Result<BudgetedBatch>>,
     tracker: &CheckpointTracker,
-) -> Result<PartitionStats> {
+) -> Result<(PartitionStats, Option<arrow_schema::SchemaRef>)> {
     let mut stats = PartitionStats::default();
+    let mut observed_output_schema: Option<arrow_schema::SchemaRef> = None;
 
     loop {
         let item = match handle.block_on(recv_cancellable(&mut raw_rx, worker_cancel)) {
@@ -251,6 +252,10 @@ fn run_blocking_transform_worker(
         // FIFO hold-and-wait deadlocks on a shared ByteBudget.
         drop(raw_permit);
 
+        if observed_output_schema.is_none() {
+            observed_output_schema = Some(current.schema());
+        }
+
         let batch_bytes = current.get_array_memory_size().max(1);
         stats.peak_batch_bytes = stats.peak_batch_bytes.max(batch_bytes);
         let permit = match handle.block_on(budget.acquire_cancellable(batch_bytes, worker_cancel)) {
@@ -288,7 +293,7 @@ fn run_blocking_transform_worker(
         }
     }
 
-    Ok(stats)
+    Ok((stats, observed_output_schema))
 }
 
 fn spawn_transformed_producer(
@@ -299,7 +304,7 @@ fn spawn_transformed_producer(
     tx: mpsc::Sender<unbak_core::Result<BudgetedBatch>>,
     channel_capacity: usize,
     tracker: Arc<CheckpointTracker>,
-) -> CancelAndAbortOnDrop<Result<PartitionStats>> {
+) -> CancelAndAbortOnDrop<Result<(PartitionStats, Option<arrow_schema::SchemaRef>)>> {
     let worker_cancel = cancel.child_token();
     let worker_cancel_for_guard = worker_cancel.clone();
 
@@ -691,7 +696,7 @@ impl WorkerRunner {
                     }
                 }
                 drop(tx);
-                Ok(stats)
+                Ok((stats, None))
             }));
             tokio::join!(producer_handle, sink_fut)
         } else {
@@ -709,8 +714,8 @@ impl WorkerRunner {
         };
         let producer_res =
             producer_join_res.map_err(|join_err| WorkerError::TaskJoin(join_err.to_string()))?;
-        let (mut stats, write) = match (producer_res, sink_res) {
-            (Ok(stats), Ok(write)) => (stats, write),
+        let ((mut stats, observed_output_schema), write) = match (producer_res, sink_res) {
+            (Ok(res), Ok(write)) => (res, write),
             (
                 Err(WorkerError::Core(Error::Transient {
                     context: "worker_pipeline",
@@ -737,29 +742,29 @@ impl WorkerRunner {
 
         let src_table = partition.selection.table.to_string();
         let dst_table = stage.target_table.to_string();
-        let mut column_edges: Vec<(String, String)> = partition
-            .selection
-            .projection
-            .columns()
-            .iter()
-            .map(|col| (col.clone(), col.clone()))
-            .collect();
-        for transform in transforms {
-            if let Some(mapping) = transform.column_lineage_mapping() {
-                let by_input: std::collections::BTreeMap<&str, &str> = mapping
-                    .iter()
-                    .map(|(src, dst)| (src.as_str(), dst.as_str()))
-                    .collect();
-                column_edges = column_edges
-                    .into_iter()
-                    .filter_map(|(orig_src, current_col)| {
-                        by_input
-                            .get(current_col.as_str())
-                            .map(|&next_col| (orig_src, next_col.to_owned()))
-                    })
-                    .collect();
-            }
-        }
+        let column_edges: Vec<(String, String)> = if let Some(schema) = observed_output_schema {
+            schema
+                .fields()
+                .iter()
+                .map(|field| {
+                    let dest_col = field.name().clone();
+                    let source_col = field
+                        .metadata()
+                        .get(unbak_types::SOURCE_COLUMN_METADATA_KEY)
+                        .cloned()
+                        .unwrap_or_else(|| dest_col.clone());
+                    (source_col, dest_col)
+                })
+                .collect()
+        } else {
+            partition
+                .selection
+                .projection
+                .columns()
+                .iter()
+                .map(|col| (col.clone(), col.clone()))
+                .collect()
+        };
         let lineage = column_edges
             .into_iter()
             .map(|(source_column, dest_column)| ReportedLineageEdge {
@@ -3479,9 +3484,20 @@ mod tests {
                 &self,
                 _input: &arrow_schema::SchemaRef,
             ) -> unbak_core::Result<arrow_schema::SchemaRef> {
+                use std::collections::HashMap;
                 Ok(Arc::new(Schema::new(vec![
-                    Field::new("patient_id", DataType::Int64, false),
-                    Field::new("patient_mrn", DataType::Utf8, false),
+                    Field::new("patient_id", DataType::Int64, false).with_metadata(HashMap::from(
+                        [(
+                            unbak_types::SOURCE_COLUMN_METADATA_KEY.to_owned(),
+                            "PatID".to_owned(),
+                        )],
+                    )),
+                    Field::new("patient_mrn", DataType::Utf8, false).with_metadata(HashMap::from(
+                        [(
+                            unbak_types::SOURCE_COLUMN_METADATA_KEY.to_owned(),
+                            "PatMRN".to_owned(),
+                        )],
+                    )),
                 ])))
             }
 
@@ -3492,13 +3508,6 @@ mod tests {
                     vec![batch.column(0).clone(), batch.column(1).clone()],
                 )
                 .map_err(|e| unbak_core::Error::data("rename_apply", e.to_string()))
-            }
-
-            fn column_lineage_mapping(&self) -> Option<Vec<(String, String)>> {
-                Some(vec![
-                    ("PatID".to_owned(), "patient_id".to_owned()),
-                    ("PatMRN".to_owned(), "patient_mrn".to_owned()),
-                ])
             }
         }
 
@@ -3642,7 +3651,7 @@ mod tests {
             PartitionSpec::Range {
                 ordinal: 0,
                 start_offset: 0,
-                end_offset: 1,
+                end_offset: 2,
             },
             Some(1),
         );
@@ -3660,6 +3669,7 @@ mod tests {
             .await
             .expect("execute_partition");
 
+        assert_eq!(report.stats.rows_out, 1);
         assert_eq!(report.lineage.len(), 2);
         assert_eq!(report.lineage[0].source_column, "PatID");
         assert_eq!(report.lineage[0].dest_column, "patient_id");

@@ -3770,10 +3770,18 @@ impl PreparedTableCompilerInput {
             }
             policy_columns.push(ColumnPolicy {
                 name: col_rule.column.clone(),
-                output_name: crate::store::normalize_policy_column_output_name(
-                    &col_rule.column,
-                    col_rule.output_name.as_deref(),
-                ),
+                output_name: if col_rule.action == ColumnAction::Drop {
+                    None
+                } else {
+                    col_rule.output_name.as_deref().and_then(|raw| {
+                        let trimmed = raw.trim();
+                        if trimmed == col_rule.column {
+                            None
+                        } else {
+                            Some(trimmed.to_owned())
+                        }
+                    })
+                },
                 rule,
                 entity_override: col_rule
                     .entity_type

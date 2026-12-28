@@ -4254,6 +4254,22 @@ pub fn normalize_policy_column_output_name(
         .map(str::to_owned)
 }
 
+/// Normalize `output_name` on every column in `definition` in place before persisting:
+/// - clears `output_name` on `Drop` columns (which are never emitted);
+/// - trims whitespace and collapses blank or source-identical aliases to `None` on emitted columns.
+pub fn normalize_policy_definition_output_names(definition: &mut PolicyDefinition) {
+    for table in &mut definition.tables {
+        for col in &mut table.columns {
+            if col.action == ColumnAction::Drop {
+                col.output_name = None;
+            } else {
+                col.output_name =
+                    normalize_policy_column_output_name(&col.column, col.output_name.as_deref());
+            }
+        }
+    }
+}
+
 /// Validate a declarative [`PolicyDefinition`] using a borrowed-key lookup closure for reviewed
 /// catalog classifications.
 ///
@@ -4345,30 +4361,39 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     col.column
                 )));
             }
-            let resolved_output_name = match col.output_name.as_deref() {
-                Some(raw) => {
-                    let trimmed = raw.trim();
-                    if trimmed.is_empty() {
-                        return Err(ServerError::Validation(format!(
-                            "column `{table_key}.{}` output_name must not be blank",
-                            col.column
-                        )));
+            if col.action != ColumnAction::Drop {
+                let resolved_output_name = match col.output_name.as_deref() {
+                    Some(raw) => {
+                        let trimmed = raw.trim();
+                        if trimmed.is_empty() {
+                            return Err(ServerError::Validation(format!(
+                                "column `{table_key}.{}` output_name must not be blank",
+                                col.column
+                            )));
+                        }
+                        if !unbak_policy::is_valid_output_column_name(trimmed) {
+                            return Err(ServerError::Validation(format!(
+                                "column `{table_key}.{}` output_name `{trimmed}` must be a valid identifier (1..={} ASCII letters, digits, or `_`, starting with a letter or `_`)",
+                                col.column,
+                                unbak_policy::MAX_OUTPUT_COLUMN_NAME_LEN
+                            )));
+                        }
+                        if unbak_policy::is_reserved_output_column_name(trimmed) {
+                            return Err(ServerError::Validation(format!(
+                                "column `{table_key}.{}` output_name `{trimmed}` cannot use the reserved `{}` metadata column prefix",
+                                col.column,
+                                unbak_policy::RESERVED_OUTPUT_COLUMN_PREFIX
+                            )));
+                        }
+                        trimmed
                     }
-                    if !unbak_policy::is_valid_output_column_name(trimmed) {
-                        return Err(ServerError::Validation(format!(
-                            "column `{table_key}.{}` output_name `{trimmed}` must be a valid identifier (1..={} ASCII letters, digits, or `_`, starting with a letter or `_`)",
-                            col.column,
-                            unbak_policy::MAX_OUTPUT_COLUMN_NAME_LEN
-                        )));
-                    }
-                    trimmed
+                    None => col.column.as_str(),
+                };
+                if !seen_output_names.insert(resolved_output_name.to_ascii_lowercase()) {
+                    return Err(ServerError::Validation(format!(
+                        "duplicate output column name `{resolved_output_name}` in table `{table_key}`"
+                    )));
                 }
-                None => col.column.as_str(),
-            };
-            if col.action != ColumnAction::Drop && !seen_output_names.insert(resolved_output_name) {
-                return Err(ServerError::Validation(format!(
-                    "duplicate output column name `{resolved_output_name}` in table `{table_key}`"
-                )));
             }
             if let Some(comment) = col.comment.as_deref()
                 && comment.chars().count() > MAX_POLICY_COLUMN_COMMENT_LEN
@@ -13365,36 +13390,57 @@ mod tests {
             assert!(err.contains("must be a valid identifier"), "{err}");
         }
 
-        // Duplicate aliased output names rejected.
+        // Reserved `_unbak_` prefix rejected (case-insensitively).
+        for reserved in ["_unbak_run_id", "_unbak_extracted_at", "_UNBAK_custom"] {
+            let bad = make_def(vec![make_col("PatID", ColumnAction::Keep, Some(reserved))]);
+            let err = validate_policy_definition(PolicyEnvironment::LowerEnv, &bad)
+                .expect_err("reserved _unbak_ prefix must fail")
+                .to_string();
+            assert!(err.contains("reserved `_unbak_`"), "{err}");
+        }
+
+        // Duplicate aliased output names rejected (including case-insensitive collisions).
         let dup_alias = make_def(vec![
-            make_col("PatID", ColumnAction::Keep, Some("id")),
-            make_col("PatMRN", ColumnAction::Keep, Some("id")),
+            make_col("PatID", ColumnAction::Keep, Some("PatientID")),
+            make_col("PatMRN", ColumnAction::Keep, Some("patientid")),
         ]);
         let err = validate_policy_definition(PolicyEnvironment::LowerEnv, &dup_alias)
-            .expect_err("duplicate output_name must fail")
-            .to_string();
-        assert!(err.contains("duplicate output column name `id`"), "{err}");
-
-        // Alias colliding with an unrenamed column's source name rejected.
-        let collide = make_def(vec![
-            make_col("PatID", ColumnAction::Keep, None),
-            make_col("PatMRN", ColumnAction::Keep, Some("PatID")),
-        ]);
-        let err = validate_policy_definition(PolicyEnvironment::LowerEnv, &collide)
-            .expect_err("collision with unrenamed column must fail")
+            .expect_err("case-insensitive duplicate output_name must fail")
             .to_string();
         assert!(
-            err.contains("duplicate output column name `PatID`"),
+            err.contains("duplicate output column name `patientid`"),
             "{err}"
         );
 
-        // Dropped column's source name can be reused by another column's output_name.
-        let reuse_dropped = make_def(vec![
-            make_col("PatID", ColumnAction::Keep, Some("LegacyID")),
-            make_col("LegacyID", ColumnAction::Drop, None),
+        // Alias colliding case-insensitively with an unrenamed column's source name rejected.
+        let collide = make_def(vec![
+            make_col("PatID", ColumnAction::Keep, None),
+            make_col("PatMRN", ColumnAction::Keep, Some("patid")),
+        ]);
+        let err = validate_policy_definition(PolicyEnvironment::LowerEnv, &collide)
+            .expect_err("case-insensitive collision with unrenamed column must fail")
+            .to_string();
+        assert!(
+            err.contains("duplicate output column name `patid`"),
+            "{err}"
+        );
+
+        // Dropped column skips output_name validation (consistent with PolicyCompiler) and its
+        // source name can be reused by another column's output_name.
+        let mut reuse_dropped = make_def(vec![
+            make_col("PatID", ColumnAction::Keep, Some("  LegacyID  ")),
+            make_col("LegacyID", ColumnAction::Drop, Some("   ")),
+            make_col("Status", ColumnAction::Keep, Some("Status")),
         ]);
         validate_policy_definition(PolicyEnvironment::LowerEnv, &reuse_dropped)
-            .expect("reusing dropped column name must pass");
+            .expect("reusing dropped column name and skipping Drop output_name must pass");
+        normalize_policy_definition_output_names(&mut reuse_dropped);
+        assert_eq!(
+            reuse_dropped.tables[0].columns[0].output_name.as_deref(),
+            Some("LegacyID")
+        );
+        assert_eq!(reuse_dropped.tables[0].columns[1].output_name, None);
+        assert_eq!(reuse_dropped.tables[0].columns[2].output_name, None);
     }
 
     fn build_composite_leaf_case(
