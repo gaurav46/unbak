@@ -234,6 +234,10 @@ function setValidatedParam(
     if (VALID_PIPELINE_WIZARD_STEPS.has(raw as PipelineWizardStepParam)) {
       params.step = raw as PipelineWizardStepParam;
     }
+  } else if (key === 'version') {
+    if (/^[1-9]\d*$/.test(raw)) {
+      params.version = raw;
+    }
   } else {
     params[key] = raw;
   }

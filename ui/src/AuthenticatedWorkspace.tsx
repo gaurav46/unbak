@@ -961,6 +961,8 @@ function AuthenticatedWorkspaceContent({
                 version: route.params.version ?? null,
               }}
               onUpdateWizardParams={handleUpdatePipelineWizardParams}
+              onRegisterDirtyGuard={registerDirtyGuard}
+              onRequestNavigation={requestNavigation}
               onSelectRun={handleSelectRun}
               onSelectPipeline={handleSelectPipeline}
               onClearPolicy={handleClearPipelinePolicy}

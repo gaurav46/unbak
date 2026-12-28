@@ -141,6 +141,7 @@ import {
   GuidedPipelineSetupWizard,
   type PipelineWizardParamsUpdate,
 } from '../components/GuidedPipelineSetupWizard';
+import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import type { PipelineWizardRouteParams } from '../lib/pipelineSetupWizard';
 import {
   ActionButton,
@@ -402,6 +403,8 @@ export interface PipelinesRunsScreenProps {
   wizardActive?: boolean;
   wizardRouteParams?: PipelineWizardRouteParams;
   onUpdateWizardParams?: (patch: PipelineWizardParamsUpdate & { wizard?: 'setup' | null }) => void;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
   onSelectRun?: (runId: string | null) => void;
   onSelectPipeline?: (pipelineId: string | null) => void;
   onClearPolicy?: () => void;
@@ -471,6 +474,8 @@ export function PipelinesRunsScreen({
   wizardActive = false,
   wizardRouteParams,
   onUpdateWizardParams,
+  onRegisterDirtyGuard,
+  onRequestNavigation,
   onSelectRun,
   onSelectPipeline,
   onClearPolicy,
@@ -703,6 +708,13 @@ export function PipelinesRunsScreen({
       setLocalWizardOpen(true);
     }
   }, [onUpdateWizardParams, onNavigate]);
+
+  const handleUpdateWizardRouteParams = useCallback(
+    (patch: PipelineWizardParamsUpdate) => {
+      onUpdateWizardParams?.({ wizard: 'setup', ...patch });
+    },
+    [onUpdateWizardParams],
+  );
 
   const handleCloseWizard = useCallback(() => {
     setLocalWizardOpen(false);
@@ -1334,11 +1346,9 @@ export function PipelinesRunsScreen({
         <GuidedPipelineSetupWizard
           routeParams={wizardRouteParams ?? {}}
           hasApprover={governanceReadiness.hasApprover}
-          onUpdateRouteParams={
-            onUpdateWizardParams
-              ? (patch) => onUpdateWizardParams({ wizard: 'setup', ...patch })
-              : undefined
-          }
+          onUpdateRouteParams={onUpdateWizardParams ? handleUpdateWizardRouteParams : undefined}
+          onRegisterDirtyGuard={onRegisterDirtyGuard}
+          onRequestNavigation={onRequestNavigation}
           onNavigate={onNavigate}
           onExit={handleCloseWizard}
           onCreated={(created) => {
@@ -1482,7 +1492,7 @@ export function PipelinesRunsScreen({
                           Import JSON
                         </OutlinedButton>
                         <ActionButton
-                          {...triggerProps}
+                          {...(isEmptyWorkspace ? {} : triggerProps)}
                           disabled={!canCreate}
                           disabledReason="Creating pipelines requires the Operator or Admin role."
                           onClick={() => {

@@ -1,10 +1,13 @@
 import {
   Fragment,
+  Suspense,
   useCallback,
   useEffect,
   useMemo,
   useRef,
   useState,
+  type KeyboardEvent,
+  type ReactNode,
   type SubmitEvent,
 } from 'react';
 import {
@@ -90,23 +93,22 @@ import {
   type PipelineWizardRouteParams,
   type WizardStepNumber,
 } from '../lib/pipelineSetupWizard';
-import { formatRbacRequirement } from '../lib/rbacGuidance';
-import { buildAbsoluteRouteUrl, type AppRoute, type PipelineWizardStepParam } from '../lib/router';
-import { useCopyFeedback } from '../lib/useCopyFeedback';
 import {
-  ConnectionStructuredFields,
   emptyConnectionForm,
   emptySinkForm,
-  SinkStructuredFields,
-  TestResultBox,
   validateAndBuildConnectionPayload,
   validateAndBuildSinkPayload,
   type ConnectionFieldErrors,
   type ConnectionFormState,
   type SinkFieldErrors,
   type SinkFormState,
-} from './ConnectorFormFields';
-import { DestinationNamingSection } from './DestinationNamingSection';
+} from '../lib/connectorFormState';
+import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
+import { lazyWithRetry, type ResettableLazyHandle } from '../lib/lazyWithRetry';
+import { formatRbacRequirement } from '../lib/rbacGuidance';
+import { buildAbsoluteRouteUrl, type AppRoute, type PipelineWizardStepParam } from '../lib/router';
+import { useCopyFeedback } from '../lib/useCopyFeedback';
+import { ErrorBoundary } from './ErrorBoundary';
 import {
   ActionButton,
   Checkbox,
@@ -117,7 +119,104 @@ import {
   Select,
   TextInput,
 } from './FormControls';
+import { LoadingStatus } from './LiveStatusRegion';
+import { PermissionNotice } from './PermissionNotice';
 import { ClassificationBadge } from './StatusBadge';
+import { TestResultBox } from './TestResultBox';
+
+const ConnectionStructuredFields = lazyWithRetry(
+  () =>
+    import('./ConnectorFormFields').then((m) => ({
+      default: m.ConnectionStructuredFields,
+    })),
+  { id: 'wizard-connection-structured-fields' },
+);
+
+const SinkStructuredFields = lazyWithRetry(
+  () =>
+    import('./ConnectorFormFields').then((m) => ({
+      default: m.SinkStructuredFields,
+    })),
+  { id: 'wizard-sink-structured-fields' },
+);
+
+const DestinationNamingSection = lazyWithRetry(
+  () =>
+    import('./DestinationNamingSection').then((m) => ({
+      default: m.DestinationNamingSection,
+    })),
+  { id: 'wizard-destination-naming-section' },
+);
+
+function LazyWizardFormFields({
+  loader,
+  title,
+  loadingLabel,
+  children,
+}: {
+  loader: ResettableLazyHandle;
+  title: string;
+  loadingLabel: string;
+  children: ReactNode;
+}) {
+  useEffect(() => {
+    return () => {
+      loader.resetIfFailed();
+    };
+  }, [loader]);
+
+  return (
+    <ErrorBoundary
+      inline
+      headingLevel="h4"
+      title={title}
+      chunkDescription="This section could not be loaded after a brief network interruption. Your wizard progress is still intact."
+      description="Something went wrong while displaying this section. Your wizard progress is still intact."
+      onReset={() => {
+        loader.reset();
+      }}
+    >
+      <Suspense
+        fallback={
+          <LoadingStatus className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3 text-xs font-medium text-slate-600">
+            <LoaderCircle className="h-3.5 w-3.5 animate-spin text-indigo-600" aria-hidden="true" />
+            <span>{loadingLabel}</span>
+          </LoadingStatus>
+        }
+      >
+        {children}
+      </Suspense>
+    </ErrorBoundary>
+  );
+}
+
+function handleRadioGroupKeyDown<T>(
+  e: KeyboardEvent<HTMLButtonElement>,
+  items: readonly T[],
+  currentIndex: number,
+  onSelect: (item: T) => void,
+): void {
+  if (items.length === 0) return;
+  let nextIndex: number | null = null;
+  if (e.key === 'ArrowDown' || e.key === 'ArrowRight') {
+    nextIndex = (currentIndex + 1) % items.length;
+  } else if (e.key === 'ArrowUp' || e.key === 'ArrowLeft') {
+    nextIndex = (currentIndex - 1 + items.length) % items.length;
+  } else if (e.key === 'Home') {
+    nextIndex = 0;
+  } else if (e.key === 'End') {
+    nextIndex = items.length - 1;
+  }
+  if (nextIndex === null) return;
+  e.preventDefault();
+  const nextItem = items[nextIndex];
+  if (nextItem !== undefined) {
+    onSelect(nextItem);
+  }
+  const group = e.currentTarget.closest('[role="radiogroup"]');
+  const radios = group?.querySelectorAll<HTMLButtonElement>('[role="radio"]');
+  radios?.[nextIndex]?.focus();
+}
 
 export interface PipelineWizardParamsUpdate {
   step?: PipelineWizardStepParam | null;
@@ -132,6 +231,8 @@ export interface GuidedPipelineSetupWizardProps {
   routeParams: PipelineWizardRouteParams;
   hasApprover: boolean | undefined;
   onUpdateRouteParams?: (patch: PipelineWizardParamsUpdate) => void;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
   onNavigate?: (route: AppRoute) => void;
   onExit: () => void;
   onCreated: (pipeline: Pipeline) => void;
@@ -188,6 +289,8 @@ export function GuidedPipelineSetupWizard({
   routeParams,
   hasApprover,
   onUpdateRouteParams,
+  onRegisterDirtyGuard,
+  onRequestNavigation,
   onNavigate,
   onExit,
   onCreated,
@@ -198,6 +301,7 @@ export function GuidedPipelineSetupWizard({
   const announce = useLiveAnnounce();
   const realtimeState = useRealtimeConnectionState();
 
+  const canReadCatalog = hasPermission('catalog:read');
   const canManageConnections = hasPermission('connections:manage');
   const canReviewClassifications = hasPermission('classifications:review');
   const canAuthorPolicies = hasPermission('policies:author');
@@ -210,6 +314,15 @@ export function GuidedPipelineSetupWizard({
   const [wizardState, setWizardState] = useState<PipelineWizardPersistedState>(() =>
     resolveInitialWizardState(userId, routeParams),
   );
+
+  const stepHeadingRef = useRef<HTMLHeadingElement | null>(null);
+  const prevStepRef = useRef<WizardStepNumber>(wizardState.activeStep);
+  useEffect(() => {
+    if (prevStepRef.current !== wizardState.activeStep) {
+      prevStepRef.current = wizardState.activeStep;
+      stepHeadingRef.current?.focus();
+    }
+  }, [wizardState.activeStep]);
 
   // Keep state transitions pure; persistence and URL sync happen in useEffect below.
   const commitState = useCallback(
@@ -257,11 +370,11 @@ export function GuidedPipelineSetupWizard({
     });
   }, [userId, wizardState, onUpdateRouteParams]);
 
-  // Core workspace queries
-  const connectionsQuery = useConnections();
-  const sinksQuery = useSinks();
-  const policiesQuery = usePolicies();
-  const pipelinesQuery = usePipelines();
+  // Core workspace queries (gated on catalog:read to avoid 403s for restricted roles)
+  const connectionsQuery = useConnections({ enabled: canReadCatalog });
+  const sinksQuery = useSinks({ enabled: canReadCatalog });
+  const policiesQuery = usePolicies(canReadCatalog);
+  const pipelinesQuery = usePipelines(canReadCatalog);
   const keysQuery = useKeys(canReadKeys);
 
   const connections = useMemo(() => connectionsQuery.data ?? [], [connectionsQuery.data]);
@@ -284,9 +397,14 @@ export function GuidedPipelineSetupWizard({
   );
 
   // Step 1 queries & inline source form
-  const snapshotsQuery = useSnapshots(selectedConnection?.id ?? null);
+  const snapshotsQuery = useSnapshots(canReadCatalog ? (selectedConnection?.id ?? null) : null, {
+    enabled: canReadCatalog,
+  });
   const snapshots = useMemo(() => snapshotsQuery.data ?? [], [snapshotsQuery.data]);
-  const discoveryJobsQuery = useDiscoveryJobs(selectedConnection?.id ?? null);
+  const discoveryJobsQuery = useDiscoveryJobs(
+    canReadCatalog ? (selectedConnection?.id ?? null) : null,
+    { enabled: canReadCatalog },
+  );
   const discoveryJobs = useMemo(() => discoveryJobsQuery.data ?? [], [discoveryJobsQuery.data]);
   const activeDiscoveryJob = discoveryJobs.find(
     (j) => j.status === 'pending' || j.status === 'leased',
@@ -319,13 +437,47 @@ export function GuidedPipelineSetupWizard({
   const createSink = useCreateSink();
 
   // Step 3 catalog, classifications & inline policy draft creation
-  const catalogQuery = useCatalog(effectiveSnapshot?.id ?? null);
+  const catalogQuery = useCatalog(canReadCatalog ? (effectiveSnapshot?.id ?? null) : null);
   const catalogTables = useMemo(() => catalogQuery.data?.tables ?? [], [catalogQuery.data?.tables]);
-  const classificationsQuery = useClassifications(effectiveSnapshot?.id ?? null, { limit: 100 });
+  const classificationsQuery = useClassifications(
+    canReadCatalog ? (effectiveSnapshot?.id ?? null) : null,
+    { limit: 100 },
+  );
   const classifications = useMemo(
     () => classificationsQuery.data?.pages.flatMap((page) => page.items) ?? [],
     [classificationsQuery.data?.pages],
   );
+  const fetchNextClassificationsPage = classificationsQuery.fetchNextPage;
+  const hasMoreClassifications = Boolean(classificationsQuery.hasNextPage);
+  const isFetchingMoreClassifications = classificationsQuery.isFetchingNextPage;
+  const classificationsFailed = classificationsQuery.isError;
+  useEffect(() => {
+    if (
+      wizardState.activeStep !== 3 ||
+      !canReadCatalog ||
+      !effectiveSnapshot?.id ||
+      !hasMoreClassifications ||
+      isFetchingMoreClassifications ||
+      classificationsFailed
+    ) {
+      return;
+    }
+    void fetchNextClassificationsPage();
+  }, [
+    wizardState.activeStep,
+    canReadCatalog,
+    effectiveSnapshot?.id,
+    hasMoreClassifications,
+    isFetchingMoreClassifications,
+    classificationsFailed,
+    fetchNextClassificationsPage,
+  ]);
+  const classificationsIncomplete =
+    Boolean(effectiveSnapshot?.id) &&
+    (classificationsQuery.isLoading ||
+      isFetchingMoreClassifications ||
+      hasMoreClassifications ||
+      classificationsFailed);
   const reviewClassifications = useReviewClassifications(effectiveSnapshot?.id ?? null);
 
   const matchingPolicies = useMemo(() => {
@@ -339,17 +491,14 @@ export function GuidedPipelineSetupWizard({
   const policyMode: 'existing' | 'create' =
     policyModeOverride ?? (matchingPolicies.length > 0 ? 'existing' : 'create');
 
+  // Deny-by-default: start with no tables selected when switching snapshots; users explicitly opt in.
   const [selectedTableKeys, setSelectedTableKeys] = useState<Set<string>>(() => new Set());
   const [tableSelectionInitializedFor, setTableSelectionInitializedFor] = useState<string | null>(
     null,
   );
-  if (
-    effectiveSnapshot?.id &&
-    catalogTables.length > 0 &&
-    tableSelectionInitializedFor !== effectiveSnapshot.id
-  ) {
+  if (effectiveSnapshot?.id && tableSelectionInitializedFor !== effectiveSnapshot.id) {
     setTableSelectionInitializedFor(effectiveSnapshot.id);
-    setSelectedTableKeys(new Set(catalogTables.map((t) => tableKey(t.schema_name, t.table_name))));
+    setSelectedTableKeys(new Set());
   }
 
   const [draftPolicyName, setDraftPolicyName] = useState('');
@@ -357,10 +506,17 @@ export function GuidedPipelineSetupWizard({
   const [draftPolicyTargetMode, setDraftPolicyTargetMode] = useState<TargetMode>('lake');
   const [policyCreateError, setPolicyCreateError] = useState<string | null>(null);
   const [creatingPolicyDraft, setCreatingPolicyDraft] = useState(false);
+  const pendingDraftPolicyRef = useRef<{
+    id: string;
+    name: string;
+    fingerprint: string;
+  } | null>(null);
   const createPolicy = useCreatePolicy();
 
   // Step 4 policy versions & approval tracking
-  const allVersionsQuery = usePolicyVersionSummaries(selectedPolicy?.id ?? null);
+  const allVersionsQuery = usePolicyVersionSummaries(
+    canReadCatalog ? (selectedPolicy?.id ?? null) : null,
+  );
   const allVersions = useMemo(() => allVersionsQuery.data ?? [], [allVersionsQuery.data]);
   const selectedVersionSummary = useMemo(() => {
     if (allVersions.length === 0) return null;
@@ -456,7 +612,7 @@ export function GuidedPipelineSetupWizard({
   );
 
   const policyVersionDetailQuery = usePolicyVersion(
-    selectedPolicy?.id ?? null,
+    canReadCatalog ? (selectedPolicy?.id ?? null) : null,
     isSelectedVersionApproved ? selectedVersionNumber : null,
   );
   const policyTables: readonly SourceTableRef[] = useMemo(() => {
@@ -532,6 +688,122 @@ export function GuidedPipelineSetupWizard({
     },
     [announce],
   );
+
+  const emptySourceJson = useMemo(() => JSON.stringify(emptyConnectionForm()), []);
+  const emptySinkJson = useMemo(() => JSON.stringify(emptySinkForm()), []);
+  const hasUnsavedInMemoryEdits = useMemo(() => {
+    if (showNewSourceForm && JSON.stringify(sourceForm) !== emptySourceJson) return true;
+    if (showNewSinkForm && JSON.stringify(sinkForm) !== emptySinkJson) return true;
+    if (
+      policyMode === 'create' &&
+      (draftPolicyName.trim().length > 0 ||
+        selectedTableKeys.size > 0 ||
+        draftPolicyEnv !== 'lower-env' ||
+        draftPolicyTargetMode !== 'lake')
+    ) {
+      return true;
+    }
+    if (approvalComment.trim().length > 0) return true;
+    if (
+      driftPolicy !== '' ||
+      namingModeOverride !== null ||
+      namingFormat.trim().length > 0 ||
+      tablePrefix.trim().length > 0 ||
+      scheduleRows.length > 1 ||
+      scheduleRows[0]?.mode === 'scheduled'
+    ) {
+      return true;
+    }
+    return false;
+  }, [
+    showNewSourceForm,
+    sourceForm,
+    emptySourceJson,
+    showNewSinkForm,
+    sinkForm,
+    emptySinkJson,
+    policyMode,
+    draftPolicyName,
+    selectedTableKeys,
+    draftPolicyEnv,
+    draftPolicyTargetMode,
+    approvalComment,
+    driftPolicy,
+    namingModeOverride,
+    namingFormat,
+    tablePrefix,
+    scheduleRows,
+  ]);
+
+  const discardInMemoryEdits = useCallback(() => {
+    setShowNewSourceForm(false);
+    setSourceForm(emptyConnectionForm());
+    setSourceFieldErrors({});
+    setSourceFormError(null);
+    setSourceTestResult(null);
+    setShowNewSinkForm(false);
+    setSinkForm(emptySinkForm());
+    setSinkFieldErrors({});
+    setSinkFormError(null);
+    setSinkTestResult(null);
+    setDraftPolicyName('');
+    setDraftPolicyEnv('lower-env');
+    setDraftPolicyTargetMode('lake');
+    setSelectedTableKeys(new Set());
+    setPolicyCreateError(null);
+    setApprovalComment('');
+    setApprovalActionError(null);
+    setDriftPolicy('');
+    setNamingModeOverride(null);
+    setNamingFormat('');
+    setTablePrefix('');
+    setScheduleRows([
+      {
+        id: 'row-1',
+        label: 'Primary sync',
+        mode: 'manual',
+        cron: DEFAULT_PRESET_CRON,
+        timezone: 'UTC',
+        enabled: true,
+      },
+    ]);
+    setPipelineCreateError(null);
+  }, []);
+
+  useEffect(() => {
+    if (onRegisterDirtyGuard) {
+      if (!hasUnsavedInMemoryEdits) {
+        onRegisterDirtyGuard(null);
+        return undefined;
+      }
+      onRegisterDirtyGuard({
+        title: 'Unsaved wizard inputs',
+        description:
+          'You have unsaved form inputs in Guided Pipeline Setup that are not stored in sessionStorage. Discard them or stay on the wizard?',
+        discardLabel: 'Discard inputs',
+        canSave: false,
+        saveDisabledReason: 'Submit the active wizard form to save these inputs.',
+        discard: discardInMemoryEdits,
+        save: () => Promise.resolve(),
+      });
+      return () => onRegisterDirtyGuard(null);
+    }
+    if (!hasUnsavedInMemoryEdits) return undefined;
+    const handleBeforeUnload = (event: BeforeUnloadEvent) => {
+      event.preventDefault();
+      event.returnValue = '';
+    };
+    window.addEventListener('beforeunload', handleBeforeUnload);
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload);
+  }, [hasUnsavedInMemoryEdits, onRegisterDirtyGuard, discardInMemoryEdits]);
+
+  const handleRequestExit = useCallback(() => {
+    if (hasUnsavedInMemoryEdits && onRequestNavigation) {
+      onRequestNavigation(onExit);
+      return;
+    }
+    onExit();
+  }, [hasUnsavedInMemoryEdits, onRequestNavigation, onExit]);
 
   // Step completion flags
   const step1Complete = Boolean(selectedConnection);
@@ -702,19 +974,53 @@ export function GuidedPipelineSetupWizard({
       setPolicyCreateError('Select a source and target sink first.');
       return;
     }
+    if (classificationsIncomplete) {
+      setPolicyCreateError(
+        classificationsFailed
+          ? 'Classification suggestions failed to load. Retry loading classifications before generating a deny-by-default draft.'
+          : 'Wait for all classification suggestions to finish loading before generating a deny-by-default draft.',
+      );
+      return;
+    }
+    if (catalogTables.length > 0 && selectedTableKeys.size === 0) {
+      setPolicyCreateError('Select at least one table to allow-list before creating a draft.');
+      return;
+    }
     const trimmedName =
       draftPolicyName.trim() || `${selectedConnection.name} to ${selectedSink.name} De-ID`;
+    const fingerprint = [
+      trimmedName,
+      draftPolicyEnv,
+      draftPolicyTargetMode,
+      selectedConnection.id,
+      selectedSink.id,
+    ].join('|');
+
     setPolicyCreateError(null);
     setCreatingPolicyDraft(true);
+    let targetPolicyId: string | null = null;
+    let targetPolicyName: string;
     try {
-      const createdPolicy = await createPolicy.mutateAsync({
-        name: trimmedName,
-        description: `Guided setup deny-by-default policy for ${selectedConnection.name} -> ${selectedSink.name}`,
-        environment: draftPolicyEnv,
-        target_mode: draftPolicyTargetMode,
-        connection_id: selectedConnection.id,
-        sink_id: selectedSink.id,
-      });
+      if (pendingDraftPolicyRef.current?.fingerprint === fingerprint) {
+        targetPolicyId = pendingDraftPolicyRef.current.id;
+        targetPolicyName = pendingDraftPolicyRef.current.name;
+      } else {
+        const createdPolicy = await createPolicy.mutateAsync({
+          name: trimmedName,
+          description: `Guided setup deny-by-default policy for ${selectedConnection.name} -> ${selectedSink.name}`,
+          environment: draftPolicyEnv,
+          target_mode: draftPolicyTargetMode,
+          connection_id: selectedConnection.id,
+          sink_id: selectedSink.id,
+        });
+        targetPolicyId = createdPolicy.id;
+        targetPolicyName = createdPolicy.name;
+        pendingDraftPolicyRef.current = {
+          id: createdPolicy.id,
+          name: createdPolicy.name,
+          fingerprint,
+        };
+      }
 
       const definition = buildDenyByDefaultPolicyDefinition({
         tables: catalogTables,
@@ -724,24 +1030,30 @@ export function GuidedPipelineSetupWizard({
       });
 
       const createdVersion = await apiCall('post', '/policies/{id}/versions', {
-        path: { id: createdPolicy.id },
+        path: { id: targetPolicyId },
         body: { definition },
       });
 
+      pendingDraftPolicyRef.current = null;
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: ['policies'], exact: true }),
         queryClient.invalidateQueries({
-          queryKey: ['policies', createdPolicy.id, 'versions-list'],
+          queryKey: ['policies', targetPolicyId, 'versions-list'],
         }),
       ]);
 
+      setDraftPolicyName('');
+      setSelectedTableKeys(new Set());
       commitState({
-        policyId: createdPolicy.id,
+        policyId: targetPolicyId,
         policyVersion: createdVersion.version,
         activeStep: 4,
       });
-      announce(`Created deny-by-default policy ${createdPolicy.name} v${createdVersion.version}.`);
+      announce(`Created deny-by-default policy ${targetPolicyName} v${createdVersion.version}.`);
     } catch (err) {
+      if (targetPolicyId) {
+        void queryClient.invalidateQueries({ queryKey: ['policies'], exact: true });
+      }
       setPolicyCreateError(errorMessage(err));
     } finally {
       setCreatingPolicyDraft(false);
@@ -883,7 +1195,7 @@ export function GuidedPipelineSetupWizard({
       {/* Card Header */}
       <div className="px-6 py-4 border-b border-slate-200 flex items-center justify-between gap-4">
         <Heading level="section">Guided Pipeline Setup</Heading>
-        <OutlinedButton size="sm" onClick={onExit}>
+        <OutlinedButton size="sm" onClick={handleRequestExit}>
           Exit wizard
         </OutlinedButton>
       </div>
@@ -939,7 +1251,10 @@ export function GuidedPipelineSetupWizard({
                           {step.number}
                         </span>
                       )}
-                      <span>{step.label}</span>
+                      <span>
+                        {step.label}
+                        {completed && <span className="sr-only"> (completed)</span>}
+                      </span>
                     </button>
                   ) : (
                     <>
@@ -958,6 +1273,13 @@ export function GuidedPipelineSetupWizard({
 
       {/* Body */}
       <div className="p-6 space-y-5">
+        {!canReadCatalog && (
+          <PermissionNotice title="Catalog read permission required" badge="Restricted">
+            Browsing workspace sources, sinks, policies, and pipelines requires{' '}
+            <code className="font-mono">catalog:read</code> permission.
+          </PermissionNotice>
+        )}
+
         {/* Compact Configured Resource Summary Strip (Steps 2-5) */}
         {wizardState.activeStep > 1 && (
           <div
@@ -1015,7 +1337,11 @@ export function GuidedPipelineSetupWizard({
           <div className="space-y-4" data-testid="wizard-step-1">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-base font-semibold text-slate-900">
+                <h3
+                  ref={stepHeadingRef}
+                  tabIndex={-1}
+                  className="text-base font-semibold text-slate-900 focus-ring-visible"
+                >
                   1. Select or register a source
                 </h3>
                 <p className="text-xs text-slate-600 mt-0.5">
@@ -1067,15 +1393,21 @@ export function GuidedPipelineSetupWizard({
                 aria-label="Register new source"
                 className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-4 text-xs"
               >
-                <ConnectionStructuredFields
-                  idPrefix="wizard-source"
-                  value={sourceForm}
-                  onChange={setSourceForm}
-                  fieldErrors={sourceFieldErrors}
-                  canReadKeys={canReadKeys}
-                  canManageKeys={canManageKeys}
-                  keys={keys}
-                />
+                <LazyWizardFormFields
+                  loader={ConnectionStructuredFields}
+                  title="Unable to load connection editor."
+                  loadingLabel="Loading connection fields…"
+                >
+                  <ConnectionStructuredFields
+                    idPrefix="wizard-source"
+                    value={sourceForm}
+                    onChange={setSourceForm}
+                    fieldErrors={sourceFieldErrors}
+                    canReadKeys={canReadKeys}
+                    canManageKeys={canManageKeys}
+                    keys={keys}
+                  />
+                </LazyWizardFormFields>
                 {sourceTestResult && (
                   <TestResultBox
                     result={sourceTestResult}
@@ -1121,15 +1453,22 @@ export function GuidedPipelineSetupWizard({
                 role="radiogroup"
                 aria-label="Source connections"
               >
-                {connections.map((conn) => {
+                {connections.map((conn, index) => {
                   const selected = conn.id === wizardState.connectionId;
+                  const hasSelected = connections.some((c) => c.id === wizardState.connectionId);
                   return (
                     <button
                       key={conn.id}
                       type="button"
                       role="radio"
                       aria-checked={selected}
+                      tabIndex={selected || (!hasSelected && index === 0) ? 0 : -1}
                       onClick={() => commitState({ connectionId: conn.id, snapshotId: null })}
+                      onKeyDown={(e) =>
+                        handleRadioGroupKeyDown(e, connections, index, (next) =>
+                          commitState({ connectionId: next.id, snapshotId: null }),
+                        )
+                      }
                       className={`text-left rounded-lg border p-3.5 text-xs transition-colors cursor-pointer ${
                         selected
                           ? 'border-indigo-600 bg-indigo-50/70 text-slate-900'
@@ -1209,7 +1548,11 @@ export function GuidedPipelineSetupWizard({
           <div className="space-y-4" data-testid="wizard-step-2">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-base font-semibold text-slate-900">
+                <h3
+                  ref={stepHeadingRef}
+                  tabIndex={-1}
+                  className="text-base font-semibold text-slate-900 focus-ring-visible"
+                >
                   2. Select or register a target sink
                 </h3>
                 <p className="text-xs text-slate-600 mt-0.5">
@@ -1256,15 +1599,21 @@ export function GuidedPipelineSetupWizard({
                 aria-label="Register new sink"
                 className="rounded-xl border border-slate-200 bg-slate-50 p-4 space-y-4 text-xs"
               >
-                <SinkStructuredFields
-                  idPrefix="wizard-sink"
-                  value={sinkForm}
-                  onChange={setSinkForm}
-                  fieldErrors={sinkFieldErrors}
-                  canReadKeys={canReadKeys}
-                  canManageKeys={canManageKeys}
-                  keys={keys}
-                />
+                <LazyWizardFormFields
+                  loader={SinkStructuredFields}
+                  title="Unable to load sink editor."
+                  loadingLabel="Loading sink fields…"
+                >
+                  <SinkStructuredFields
+                    idPrefix="wizard-sink"
+                    value={sinkForm}
+                    onChange={setSinkForm}
+                    fieldErrors={sinkFieldErrors}
+                    canReadKeys={canReadKeys}
+                    canManageKeys={canManageKeys}
+                    keys={keys}
+                  />
+                </LazyWizardFormFields>
                 {sinkTestResult && (
                   <TestResultBox
                     result={sinkTestResult}
@@ -1309,15 +1658,22 @@ export function GuidedPipelineSetupWizard({
                 role="radiogroup"
                 aria-label="Target sinks"
               >
-                {sinks.map((sink) => {
+                {sinks.map((sink, index) => {
                   const selected = sink.id === wizardState.sinkId;
+                  const hasSelected = sinks.some((s) => s.id === wizardState.sinkId);
                   return (
                     <button
                       key={sink.id}
                       type="button"
                       role="radio"
                       aria-checked={selected}
+                      tabIndex={selected || (!hasSelected && index === 0) ? 0 : -1}
                       onClick={() => commitState({ sinkId: sink.id })}
+                      onKeyDown={(e) =>
+                        handleRadioGroupKeyDown(e, sinks, index, (next) =>
+                          commitState({ sinkId: next.id }),
+                        )
+                      }
                       className={`text-left rounded-lg border p-3.5 text-xs transition-colors cursor-pointer ${
                         selected
                           ? 'border-indigo-600 bg-indigo-50/70 text-slate-900'
@@ -1346,7 +1702,11 @@ export function GuidedPipelineSetupWizard({
           <div className="space-y-4" data-testid="wizard-step-3">
             <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h3 className="text-base font-semibold text-slate-900">
+                <h3
+                  ref={stepHeadingRef}
+                  tabIndex={-1}
+                  className="text-base font-semibold text-slate-900 focus-ring-visible"
+                >
                   3. Tables &amp; de-identification policy
                 </h3>
                 <p className="text-xs text-slate-600 mt-0.5">
@@ -1354,9 +1714,14 @@ export function GuidedPipelineSetupWizard({
                   classifications and create a deny-by-default draft inline.
                 </p>
               </div>
-              <div className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs">
+              <div
+                role="group"
+                aria-label="Policy mode"
+                className="inline-flex rounded-lg border border-slate-200 bg-slate-50 p-0.5 text-xs"
+              >
                 <button
                   type="button"
+                  aria-pressed={policyMode === 'existing'}
                   onClick={() => setPolicyModeOverride('existing')}
                   className={`px-3 py-1 rounded-md font-medium transition-colors cursor-pointer ${
                     policyMode === 'existing'
@@ -1368,6 +1733,7 @@ export function GuidedPipelineSetupWizard({
                 </button>
                 <button
                   type="button"
+                  aria-pressed={policyMode === 'create'}
                   onClick={() => setPolicyModeOverride('create')}
                   className={`px-3 py-1 rounded-md font-medium transition-colors cursor-pointer ${
                     policyMode === 'create'
@@ -1399,8 +1765,11 @@ export function GuidedPipelineSetupWizard({
                   </div>
                 ) : (
                   <div className="space-y-2" role="radiogroup" aria-label="Matching policies">
-                    {matchingPolicies.map((pol) => {
+                    {matchingPolicies.map((pol, index) => {
                       const selected = pol.id === wizardState.policyId;
+                      const hasSelected = matchingPolicies.some(
+                        (p) => p.id === wizardState.policyId,
+                      );
                       const hasApproved = pol.latest_approved_version != null;
                       return (
                         <button
@@ -1408,7 +1777,16 @@ export function GuidedPipelineSetupWizard({
                           type="button"
                           role="radio"
                           aria-checked={selected}
+                          tabIndex={selected || (!hasSelected && index === 0) ? 0 : -1}
                           onClick={() => handleSelectExistingPolicy(pol)}
+                          onKeyDown={(e) =>
+                            handleRadioGroupKeyDown(
+                              e,
+                              matchingPolicies,
+                              index,
+                              handleSelectExistingPolicy,
+                            )
+                          }
                           className={`w-full text-left rounded-lg border p-3.5 text-xs transition-colors cursor-pointer ${
                             selected
                               ? 'border-indigo-600 bg-indigo-50/70'
@@ -1520,6 +1898,41 @@ export function GuidedPipelineSetupWizard({
                       </label>
                     </div>
 
+                    {/* Classification completeness status (prevents PHI leak on >100 suggestions) */}
+                    {effectiveSnapshot?.id && classificationsFailed && (
+                      <div
+                        role="alert"
+                        className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900 flex flex-wrap items-center justify-between gap-2"
+                      >
+                        <span>
+                          Unable to load all classification suggestions. Retry before generating a
+                          deny-by-default policy draft so detected PHI/secrets are never missed.
+                        </span>
+                        <OutlinedButton
+                          size="sm"
+                          onClick={() => void classificationsQuery.refetch()}
+                        >
+                          Retry classifications
+                        </OutlinedButton>
+                      </div>
+                    )}
+                    {effectiveSnapshot?.id &&
+                      !classificationsFailed &&
+                      (classificationsQuery.isLoading ||
+                        isFetchingMoreClassifications ||
+                        hasMoreClassifications) && (
+                        <LoadingStatus className="flex items-center gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs text-slate-700">
+                          <LoaderCircle
+                            className="h-3.5 w-3.5 animate-spin text-indigo-600"
+                            aria-hidden="true"
+                          />
+                          <span>
+                            Loading all classification suggestions ({classifications.length} loaded
+                            so far)…
+                          </span>
+                        </LoadingStatus>
+                      )}
+
                     {/* Inline PHI / Secret classification review */}
                     {pendingClassifications.length > 0 && (
                       <div className="rounded-lg border border-amber-200 bg-amber-50/70 p-3.5 space-y-2.5">
@@ -1587,18 +2000,53 @@ export function GuidedPipelineSetupWizard({
                             </li>
                           ))}
                         </ul>
+                        {pendingClassifications.length > 8 && (
+                          <p className="text-[11px] text-amber-900">
+                            +{pendingClassifications.length - 8} more pending classifications (all{' '}
+                            {classifications.length} loaded classifications are applied to the
+                            deny-by-default draft).
+                          </p>
+                        )}
                       </div>
                     )}
 
                     {/* Discovered tables allow-list */}
                     <div className="rounded-lg border border-slate-200 bg-slate-50 p-3.5 space-y-2">
-                      <div className="flex items-center justify-between gap-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
                         <span className="font-semibold text-slate-900">
                           Tables to allow-list ({selectedTableKeys.size} of {catalogTables.length})
                         </span>
-                        <span className="text-[11px] text-slate-500">
-                          Deny-by-default: unselected tables are never decoded or emitted.
-                        </span>
+                        <div className="flex flex-wrap items-center gap-2">
+                          <span className="text-[11px] text-slate-500">
+                            Deny-by-default: unselected tables are never decoded or emitted.
+                          </span>
+                          {catalogTables.length > 0 && (
+                            <div className="inline-flex items-center gap-1.5">
+                              <OutlinedButton
+                                size="sm"
+                                onClick={() =>
+                                  setSelectedTableKeys(
+                                    new Set(
+                                      catalogTables.map((t) =>
+                                        tableKey(t.schema_name, t.table_name),
+                                      ),
+                                    ),
+                                  )
+                                }
+                              >
+                                Select all
+                              </OutlinedButton>
+                              {selectedTableKeys.size > 0 && (
+                                <OutlinedButton
+                                  size="sm"
+                                  onClick={() => setSelectedTableKeys(new Set())}
+                                >
+                                  Clear
+                                </OutlinedButton>
+                              )}
+                            </div>
+                          )}
+                        </div>
                       </div>
                       {catalogTables.length === 0 ? (
                         <p className="text-[11px] text-slate-600">
@@ -1607,34 +2055,42 @@ export function GuidedPipelineSetupWizard({
                           approval.
                         </p>
                       ) : (
-                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto">
-                          {catalogTables.map((table) => {
-                            const key = tableKey(table.schema_name, table.table_name);
-                            const checked = selectedTableKeys.has(key);
-                            return (
-                              <label
-                                key={key}
-                                className="flex items-center gap-2 rounded-md border border-slate-200 bg-white px-2.5 py-2 cursor-pointer"
-                              >
-                                <Checkbox
-                                  checked={checked}
-                                  onChange={() => {
-                                    setSelectedTableKeys((prev) => {
-                                      const next = new Set(prev);
-                                      if (next.has(key)) next.delete(key);
-                                      else next.add(key);
-                                      return next;
-                                    });
-                                  }}
-                                />
-                                <span className="font-mono text-slate-900 truncate">{key}</span>
-                                <span className="ml-auto text-[11px] text-slate-500">
-                                  {table.columns.length} cols
-                                </span>
-                              </label>
-                            );
-                          })}
-                        </div>
+                        <>
+                          {selectedTableKeys.size === 0 && (
+                            <p className="text-[11px] text-amber-800">
+                              Select at least one table to explicitly allow-list in this
+                              deny-by-default draft.
+                            </p>
+                          )}
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 max-h-48 overflow-y-auto">
+                            {catalogTables.map((table) => {
+                              const key = tableKey(table.schema_name, table.table_name);
+                              const checked = selectedTableKeys.has(key);
+                              return (
+                                <label
+                                  key={key}
+                                  className="flex items-center gap-2 rounded-md border border-slate-200 bg-white px-2.5 py-2 cursor-pointer"
+                                >
+                                  <Checkbox
+                                    checked={checked}
+                                    onChange={() => {
+                                      setSelectedTableKeys((prev) => {
+                                        const next = new Set(prev);
+                                        if (next.has(key)) next.delete(key);
+                                        else next.add(key);
+                                        return next;
+                                      });
+                                    }}
+                                  />
+                                  <span className="font-mono text-slate-900 truncate">{key}</span>
+                                  <span className="ml-auto text-[11px] text-slate-500">
+                                    {table.columns.length} cols
+                                  </span>
+                                </label>
+                              );
+                            })}
+                          </div>
+                        </>
                       )}
                     </div>
 
@@ -1642,6 +2098,19 @@ export function GuidedPipelineSetupWizard({
 
                     <ActionButton
                       type="submit"
+                      disabled={
+                        classificationsIncomplete ||
+                        (catalogTables.length > 0 && selectedTableKeys.size === 0)
+                      }
+                      disabledReason={
+                        classificationsIncomplete
+                          ? classificationsFailed
+                            ? 'Retry loading classifications before creating a deny-by-default draft.'
+                            : 'Wait for all classification suggestions to finish loading.'
+                          : catalogTables.length > 0 && selectedTableKeys.size === 0
+                            ? 'Select at least one table to allow-list.'
+                            : undefined
+                      }
                       pending={creatingPolicyDraft}
                       pendingLabel="Creating policy draft…"
                       icon={<ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />}
@@ -1670,7 +2139,11 @@ export function GuidedPipelineSetupWizard({
               >
                 <div className="flex items-center gap-2 text-emerald-900">
                   <CircleCheck className="h-5 w-5 text-emerald-700 shrink-0" aria-hidden="true" />
-                  <h3 className="text-base font-semibold">
+                  <h3
+                    ref={stepHeadingRef}
+                    tabIndex={-1}
+                    className="text-base font-semibold focus-ring-visible"
+                  >
                     Policy version approved — ready for schedule
                   </h3>
                 </div>
@@ -1689,7 +2162,13 @@ export function GuidedPipelineSetupWizard({
                     className="h-5 w-5 text-rose-700 shrink-0"
                     aria-hidden="true"
                   />
-                  <h3 className="text-base font-semibold">Policy version was rejected</h3>
+                  <h3
+                    ref={stepHeadingRef}
+                    tabIndex={-1}
+                    className="text-base font-semibold focus-ring-visible"
+                  >
+                    Policy version was rejected
+                  </h3>
                 </div>
                 <p className="text-xs text-rose-900/90">
                   Return to Step 3 to create a revised policy draft or select an already approved
@@ -1707,7 +2186,11 @@ export function GuidedPipelineSetupWizard({
                 <div className="space-y-1.5">
                   <div className="flex items-center gap-2">
                     <ShieldCheck className="h-5 w-5 text-indigo-700 shrink-0" aria-hidden="true" />
-                    <h3 className="text-base font-semibold text-slate-900">
+                    <h3
+                      ref={stepHeadingRef}
+                      tabIndex={-1}
+                      className="text-base font-semibold text-slate-900 focus-ring-visible"
+                    >
                       Submit draft for peer approval
                     </h3>
                   </div>
@@ -1749,7 +2232,7 @@ export function GuidedPipelineSetupWizard({
                   </div>
                 )}
               </div>
-            ) : (
+            ) : selectedVersionSummary?.state === 'in_review' ? (
               /* Pending four-eyes approval — exact Stitch mockup layout */
               <div
                 data-testid="peer-approval-status-card"
@@ -1759,7 +2242,11 @@ export function GuidedPipelineSetupWizard({
                   <div className="space-y-1.5 max-w-2xl">
                     <div className="flex items-center gap-2">
                       <Clock className="h-5 w-5 text-indigo-700 shrink-0" aria-hidden="true" />
-                      <h3 className="text-base font-semibold text-slate-900">
+                      <h3
+                        ref={stepHeadingRef}
+                        tabIndex={-1}
+                        className="text-base font-semibold text-slate-900 focus-ring-visible"
+                      >
                         Waiting for peer approval
                       </h3>
                     </div>
@@ -1845,7 +2332,7 @@ export function GuidedPipelineSetupWizard({
 
                 {/* Inline peer approval for a second user holding policies:approve */}
                 {canApprovePolicies &&
-                  selectedVersionSummary &&
+                  selectedVersionSummary.state === 'in_review' &&
                   selectedVersionSummary.author_id !== user?.id && (
                     <div className="pt-3 border-t border-indigo-200/80 space-y-2.5 text-xs">
                       <p className="font-medium text-slate-800">
@@ -1872,6 +2359,59 @@ export function GuidedPipelineSetupWizard({
                       <FormErrorSummary error={approvalActionError} />
                     </div>
                   )}
+              </div>
+            ) : selectedVersionSummary?.state === 'retired' ? (
+              <div
+                data-testid="approval-retired-card"
+                className="rounded-xl bg-slate-50 border border-slate-200 p-6 space-y-3"
+              >
+                <div className="flex items-center gap-2 text-slate-900">
+                  <TriangleExclamationPoint
+                    className="h-5 w-5 text-slate-600 shrink-0"
+                    aria-hidden="true"
+                  />
+                  <h3
+                    ref={stepHeadingRef}
+                    tabIndex={-1}
+                    className="text-base font-semibold focus-ring-visible"
+                  >
+                    Policy version is retired
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  {selectedPolicy?.name} v{selectedVersionNumber} has been retired and can no longer
+                  be approved or used for a new pipeline. Return to Step 3 to pick an active
+                  approved version or author a new draft.
+                </p>
+                <OutlinedButton size="sm" onClick={() => commitState({ activeStep: 3 })}>
+                  Back to Tables &amp; Policy
+                </OutlinedButton>
+              </div>
+            ) : (
+              <div
+                data-testid="approval-unavailable-card"
+                className="rounded-xl bg-slate-50 border border-slate-200 p-6 space-y-3"
+              >
+                <div className="flex items-center gap-2 text-slate-900">
+                  <TriangleExclamationPoint
+                    className="h-5 w-5 text-slate-600 shrink-0"
+                    aria-hidden="true"
+                  />
+                  <h3
+                    ref={stepHeadingRef}
+                    tabIndex={-1}
+                    className="text-base font-semibold focus-ring-visible"
+                  >
+                    Policy version status unavailable
+                  </h3>
+                </div>
+                <p className="text-xs text-slate-600 leading-relaxed">
+                  No active policy version was found for approval. Return to Step 3 to select an
+                  existing policy or create a new deny-by-default draft.
+                </p>
+                <OutlinedButton size="sm" onClick={() => commitState({ activeStep: 3 })}>
+                  Back to Tables &amp; Policy
+                </OutlinedButton>
               </div>
             )}
 
@@ -1909,7 +2449,11 @@ export function GuidedPipelineSetupWizard({
             data-testid="wizard-step-5"
           >
             <div>
-              <h3 className="text-base font-semibold text-slate-900">
+              <h3
+                ref={stepHeadingRef}
+                tabIndex={-1}
+                className="text-base font-semibold text-slate-900 focus-ring-visible"
+              >
                 5. Schedule &amp; pipeline configuration
               </h3>
               <p className="text-xs text-slate-600 mt-0.5">
@@ -1973,40 +2517,46 @@ export function GuidedPipelineSetupWizard({
             </div>
 
             {/* Destination Naming */}
-            <DestinationNamingSection
-              idPrefix="wizard-pipeline"
-              sink={selectedSink}
-              expectedSinkId={selectedSink?.id ?? null}
-              isSinkLoading={sinksQuery.isLoading}
-              sinkError={sinksQuery.error}
-              tables={policyTables}
-              draft={namingDraft}
-              onChange={(next) => {
-                setNamingModeOverride(next.mode);
-                setNamingFormat(next.format);
-                setTablePrefix(next.tablePrefix);
-                setPipelineCreateError(null);
-              }}
-              otherPipelines={allPipelines}
-              isPipelinesLoading={pipelinesQuery.isLoading}
-              pipelinesError={pipelinesQuery.error}
-              policyTablesByKey={siblingPolicyTables.policyTablesByKey}
-              isTablesLoading={policyVersionDetailQuery.isLoading}
-              tablesError={policyVersionDetailQuery.error}
-              isSiblingTablesLoading={siblingPolicyTables.isLoading}
-              siblingTablesError={siblingPolicyTables.error}
-              onRetry={() => {
-                if (sinksQuery.error) void sinksQuery.refetch();
-                if (pipelinesQuery.error) void pipelinesQuery.refetch();
-                if (policyVersionDetailQuery.error) void policyVersionDetailQuery.refetch();
-              }}
-              isRetrying={
-                sinksQuery.isFetching ||
-                pipelinesQuery.isFetching ||
-                policyVersionDetailQuery.isFetching
-              }
-              disabled={createPipeline.isPending}
-            />
+            <LazyWizardFormFields
+              loader={DestinationNamingSection}
+              title="Unable to load destination naming options."
+              loadingLabel="Loading destination naming…"
+            >
+              <DestinationNamingSection
+                idPrefix="wizard-pipeline"
+                sink={selectedSink}
+                expectedSinkId={selectedSink?.id ?? null}
+                isSinkLoading={sinksQuery.isLoading}
+                sinkError={sinksQuery.error}
+                tables={policyTables}
+                draft={namingDraft}
+                onChange={(next) => {
+                  setNamingModeOverride(next.mode);
+                  setNamingFormat(next.format);
+                  setTablePrefix(next.tablePrefix);
+                  setPipelineCreateError(null);
+                }}
+                otherPipelines={allPipelines}
+                isPipelinesLoading={pipelinesQuery.isLoading}
+                pipelinesError={pipelinesQuery.error}
+                policyTablesByKey={siblingPolicyTables.policyTablesByKey}
+                isTablesLoading={policyVersionDetailQuery.isLoading}
+                tablesError={policyVersionDetailQuery.error}
+                isSiblingTablesLoading={siblingPolicyTables.isLoading}
+                siblingTablesError={siblingPolicyTables.error}
+                onRetry={() => {
+                  if (sinksQuery.error) void sinksQuery.refetch();
+                  if (pipelinesQuery.error) void pipelinesQuery.refetch();
+                  if (policyVersionDetailQuery.error) void policyVersionDetailQuery.refetch();
+                }}
+                isRetrying={
+                  sinksQuery.isFetching ||
+                  pipelinesQuery.isFetching ||
+                  policyVersionDetailQuery.isFetching
+                }
+                disabled={createPipeline.isPending}
+              />
+            </LazyWizardFormFields>
 
             {/* Schedule rows */}
             <div className="rounded-lg border border-slate-200 bg-slate-50 p-4 space-y-3">
@@ -2039,15 +2589,20 @@ export function GuidedPipelineSetupWizard({
               </div>
 
               <div className="space-y-2.5">
-                {scheduleRows.map((row) => {
+                {scheduleRows.map((row, rowIndex) => {
                   const rowErr = scheduleErrors[row.id];
+                  const rowErrorId = `wizard-schedule-cron-error-${row.id}`;
+                  const rowNumber = rowIndex + 1;
+                  const multiRow = scheduleRows.length > 1;
                   return (
                     <div
                       key={row.id}
                       className="rounded-lg border border-slate-200 bg-white p-3 grid grid-cols-1 sm:grid-cols-4 gap-2.5 items-end"
                     >
                       <label className="block">
-                        <span className="font-medium text-slate-700">Mode</span>
+                        <span className="font-medium text-slate-700">
+                          {multiRow ? `Schedule ${rowNumber} mode` : 'Mode'}
+                        </span>
                         <Select
                           value={row.mode}
                           onChange={(e) =>
@@ -2069,9 +2624,15 @@ export function GuidedPipelineSetupWizard({
                       {row.mode === 'scheduled' && (
                         <>
                           <label className="block">
-                            <span className="font-medium text-slate-700">Cron expression</span>
+                            <span className="font-medium text-slate-700">
+                              {multiRow
+                                ? `Schedule ${rowNumber} cron expression`
+                                : 'Cron expression'}
+                            </span>
                             <TextInput
                               value={row.cron}
+                              aria-invalid={rowErr ? true : undefined}
+                              aria-describedby={rowErr ? rowErrorId : undefined}
                               onChange={(e) =>
                                 setScheduleRows((prev) =>
                                   prev.map((r) =>
@@ -2091,7 +2652,9 @@ export function GuidedPipelineSetupWizard({
                             </datalist>
                           </label>
                           <label className="block">
-                            <span className="font-medium text-slate-700">Timezone</span>
+                            <span className="font-medium text-slate-700">
+                              {multiRow ? `Schedule ${rowNumber} timezone` : 'Timezone'}
+                            </span>
                             <Select
                               value={row.timezone}
                               onChange={(e) =>
@@ -2113,11 +2676,11 @@ export function GuidedPipelineSetupWizard({
                         </>
                       )}
 
-                      {scheduleRows.length > 1 && (
+                      {multiRow && (
                         <div className="flex justify-end">
                           <OutlinedButton
                             size="sm"
-                            aria-label="Remove schedule"
+                            aria-label={`Remove schedule ${rowNumber}`}
                             onClick={() =>
                               setScheduleRows((prev) => prev.filter((r) => r.id !== row.id))
                             }
@@ -2129,7 +2692,11 @@ export function GuidedPipelineSetupWizard({
                       )}
 
                       {rowErr && (
-                        <p role="alert" className="sm:col-span-4 text-[11px] text-rose-700">
+                        <p
+                          id={rowErrorId}
+                          role="alert"
+                          className="sm:col-span-4 text-[11px] text-rose-700"
+                        >
                           {rowErr}
                         </p>
                       )}
@@ -2218,13 +2785,7 @@ export function GuidedPipelineSetupWizard({
               }
               pending={createPipeline.isPending}
               pendingLabel="Creating…"
-              icon={
-                createPipeline.isPending ? (
-                  <LoaderCircle className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
-                ) : (
-                  <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
-                )
-              }
+              icon={<Sparkles className="h-3.5 w-3.5" aria-hidden="true" />}
             >
               Create Pipeline
             </ActionButton>

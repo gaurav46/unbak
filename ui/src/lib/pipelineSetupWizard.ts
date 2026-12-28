@@ -162,20 +162,42 @@ export function resolveInitialWizardState(
     return stored;
   }
 
+  const urlConnectionId = normalizeOptionalId(routeParams.connectionId);
+  const urlSnapshotId = normalizeOptionalId(routeParams.snapshotId);
+  const urlSinkId = normalizeOptionalId(routeParams.sinkId);
+  const urlPolicyId = normalizeOptionalId(routeParams.policyId);
+  const urlVersion = parsePositiveVersion(routeParams.version);
+
+  const connectionChanged = urlConnectionId !== null && urlConnectionId !== stored.connectionId;
+  const sinkChanged = urlSinkId !== null && urlSinkId !== stored.sinkId;
+  const policyChanged = urlPolicyId !== null && urlPolicyId !== stored.policyId;
+
   return {
     activeStep: routeParams.step ? parseWizardStep(routeParams.step) : stored.activeStep,
-    connectionId: normalizeOptionalId(routeParams.connectionId) ?? stored.connectionId,
-    snapshotId: normalizeOptionalId(routeParams.snapshotId) ?? stored.snapshotId,
-    sinkId: normalizeOptionalId(routeParams.sinkId) ?? stored.sinkId,
-    policyId: normalizeOptionalId(routeParams.policyId) ?? stored.policyId,
-    policyVersion: parsePositiveVersion(routeParams.version) ?? stored.policyVersion,
-    pipelineName: stored.pipelineName,
+    connectionId: urlConnectionId ?? stored.connectionId,
+    snapshotId: urlSnapshotId ?? (connectionChanged ? null : stored.snapshotId),
+    sinkId: urlSinkId ?? stored.sinkId,
+    policyId: urlPolicyId ?? (connectionChanged || sinkChanged ? null : stored.policyId),
+    policyVersion:
+      urlVersion ??
+      (connectionChanged || sinkChanged || policyChanged ? null : stored.policyVersion),
+    pipelineName: connectionChanged || sinkChanged ? '' : stored.pipelineName,
   };
 }
 
 export function tableKey(schemaName: string, tableName: string): string {
   return `${schemaName}.${tableName}`;
 }
+
+const CLASSIFICATION_LABEL_SEVERITY: Record<ClassificationLabel, number> = {
+  secret: 5,
+  free_text_possible_phi: 4,
+  'phi.direct': 3,
+  pii: 2,
+  'phi.quasi': 2,
+  confidential: 2,
+  public: 1,
+};
 
 function resolveDefaultColumnAction(
   environment: PolicyEnvironment,
@@ -187,9 +209,9 @@ function resolveDefaultColumnAction(
   if (environment === 'lower-env' && isLowerEnvActionForbidden(environment, label, 'keep')) {
     return getLowerEnvRecommendedSafeAction(label);
   }
-  if (label === 'phi.direct') return 'tokenize';
   if (label === 'secret' || label === 'free_text_possible_phi') return 'drop';
-  if (label === 'pii' || label === 'phi.quasi') return 'redact';
+  if (label === 'phi.direct') return 'tokenize';
+  if (label === 'pii' || label === 'phi.quasi' || label === 'confidential') return 'redact';
   return 'keep';
 }
 
@@ -212,12 +234,10 @@ export function buildDenyByDefaultPolicyDefinition(input: {
     const key = `${suggestion.table_ref}.${suggestion.column_name}`;
     const existing = labelByColumnKey.get(key);
     const label = suggestion.suggested_label;
-    // Prefer higher-risk labels (secret / phi.direct / free_text_possible_phi) if multiple exist.
+    // Prefer strictly higher-severity labels (secret / free_text_possible_phi > phi.direct > pii / phi.quasi / confidential > public).
     if (
       !existing ||
-      label === 'secret' ||
-      label === 'phi.direct' ||
-      label === 'free_text_possible_phi'
+      CLASSIFICATION_LABEL_SEVERITY[label] > CLASSIFICATION_LABEL_SEVERITY[existing]
     ) {
       labelByColumnKey.set(key, label);
     }

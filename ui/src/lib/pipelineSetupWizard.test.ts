@@ -63,6 +63,37 @@ describe('pipelineSetupWizard helpers', () => {
     expect(resolved.policyId).toBe('pol-override');
     expect(resolved.policyVersion).toBe(5);
 
+    // Overriding policyId without version clears stale policyVersion
+    const policyOverrideOnly = resolveInitialWizardState('user-a', {
+      policyId: 'pol-other',
+    });
+    expect(policyOverrideOnly.policyId).toBe('pol-other');
+    expect(policyOverrideOnly.policyVersion).toBeNull();
+    expect(policyOverrideOnly.connectionId).toBe('conn-1');
+    expect(policyOverrideOnly.snapshotId).toBe('snap-1');
+
+    // Overriding connectionId clears stale dependent snapshotId, policyId, policyVersion, and pipelineName
+    const connectionOverride = resolveInitialWizardState('user-a', {
+      connectionId: 'conn-2',
+    });
+    expect(connectionOverride.connectionId).toBe('conn-2');
+    expect(connectionOverride.snapshotId).toBeNull();
+    expect(connectionOverride.sinkId).toBe('sink-1');
+    expect(connectionOverride.policyId).toBeNull();
+    expect(connectionOverride.policyVersion).toBeNull();
+    expect(connectionOverride.pipelineName).toBe('');
+
+    // Overriding sinkId clears stale policyId, policyVersion, and pipelineName while keeping connection/snapshot
+    const sinkOverride = resolveInitialWizardState('user-a', {
+      sinkId: 'sink-2',
+    });
+    expect(sinkOverride.connectionId).toBe('conn-1');
+    expect(sinkOverride.snapshotId).toBe('snap-1');
+    expect(sinkOverride.sinkId).toBe('sink-2');
+    expect(sinkOverride.policyId).toBeNull();
+    expect(sinkOverride.policyVersion).toBeNull();
+    expect(sinkOverride.pipelineName).toBe('');
+
     clearWizardState('user-a');
     expect(loadWizardState('user-a')).toBeNull();
   });
@@ -149,7 +180,11 @@ describe('pipelineSetupWizard helpers', () => {
     const classifications: ClassificationSuggestion[] = [
       makeSuggestion('c1', 'col-2', 'ssn', 'phi.direct', 'accepted'),
       makeSuggestion('c2', 'col-3', 'api_token', 'secret', 'pending'),
+      // Lower-severity phi.direct arriving after secret must NOT downgrade secret (drop) to tokenize
+      makeSuggestion('c2b', 'col-3', 'api_token', 'phi.direct', 'pending'),
       makeSuggestion('c3', 'col-4', 'clinical_notes', 'free_text_possible_phi', 'pending'),
+      // Lower-severity phi.direct arriving after free_text_possible_phi must NOT downgrade drop to tokenize
+      makeSuggestion('c3b', 'col-4', 'clinical_notes', 'phi.direct', 'pending'),
       makeSuggestion('c4', 'col-5', 'zip_code', 'phi.quasi', 'pending'),
       makeSuggestion('c5', 'col-1', 'patient_id', 'phi.direct', 'rejected'),
     ];
