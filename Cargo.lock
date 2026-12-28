@@ -3681,6 +3681,7 @@ dependencies = [
  "unbak-server",
  "unbak-testkit",
  "unbak-types",
+ "unbak-worker",
  "uuid",
  "webpki-root-certs",
  "zeroize",

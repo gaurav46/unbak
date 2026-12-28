@@ -51,8 +51,8 @@ fn populate_spilled_store(store: &AggregateStore, agg_id: &AggregateId) {
             );
         }
         store
-            .insert_local_map(agg_id, local)
-            .expect("insert_local_map");
+            .insert_sorted_entries(agg_id, local.into_iter().collect())
+            .expect("insert_sorted_entries");
     }
 }
 
