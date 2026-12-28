@@ -27,7 +27,7 @@ import {
 } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
-import { setJobLogRenderObserver } from './PipelinesRunsScreen';
+import { setJobLogRenderObserver, setPipelineCardRenderObserver } from './PipelinesRunsScreen';
 
 function runListPage(
   runs: unknown[],
@@ -44,6 +44,7 @@ describe('PipelinesRunsScreen', () => {
   beforeEach(() => setRunPollIntervalMs(20));
   afterEach(() => {
     setJobLogRenderObserver(null);
+    setPipelineCardRenderObserver(null);
     setRunPollIntervalMs(2000);
   });
 
@@ -15771,5 +15772,125 @@ describe('PipelinesRunsScreen', () => {
     await waitFor(() => expect(screen.queryByRole('dialog')).not.toBeInTheDocument());
     expect(capturedSameSinkBody).toHaveProperty('destination_namespace_mode', 'source_defined');
     expect(capturedSameSinkBody).toHaveProperty('destination_table_prefix', 'ch_');
+  });
+
+  it('does not re-render PipelineCard or recompute schedule summaries when typing in #run-lookup or changing statusFilter', async () => {
+    const user = userEvent.setup();
+    const cardRenders: string[] = [];
+    const scheduleComputations: string[] = [];
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    const lookupInput = await screen.findByLabelText(/open run by id/i);
+
+    setPipelineCardRenderObserver((event) => {
+      if (event.type === 'PipelineCard') {
+        cardRenders.push(event.pipelineId);
+      } else {
+        scheduleComputations.push(event.pipelineId);
+      }
+    });
+
+    await user.type(lookupInput, '0123456789');
+    expect(lookupInput).toHaveValue('0123456789');
+
+    const statusSelect = screen.getByLabelText(/filter by status/i);
+    await user.selectOptions(statusSelect, 'failed');
+    await waitFor(() => expect(statusSelect).toHaveValue('failed'));
+
+    expect(cardRenders).toEqual([]);
+    expect(scheduleComputations).toEqual([]);
+  });
+
+  it('re-renders only the toggled PipelineCard and skips schedule summary recomputation when toggling pipeline selection', async () => {
+    const user = userEvent.setup();
+    const cardRenders: string[] = [];
+    const scheduleComputations: string[] = [];
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
+
+    setPipelineCardRenderObserver((event) => {
+      if (event.type === 'PipelineCard') {
+        cardRenders.push(event.pipelineId);
+      } else {
+        scheduleComputations.push(event.pipelineId);
+      }
+    });
+
+    const clinicalCheckbox = screen.getByRole('checkbox', {
+      name: /select pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    await user.click(clinicalCheckbox);
+    expect(clinicalCheckbox).toBeChecked();
+
+    expect(cardRenders).toEqual([PIPELINE_CLINICAL]);
+    expect(scheduleComputations).toEqual([]);
+    expect(cardRenders).not.toContain(PIPELINE_CLAIMS);
+  });
+
+  it('virtualizes large pipeline lists and expands a card to a full-width row without overlapping subsequent rows', async () => {
+    const user = userEvent.setup();
+    const baseState = createInitialMockState();
+    const templatePipeline = baseState.pipelines.find((p) => p.id === PIPELINE_CLINICAL)!;
+    const totalPipelines = 120;
+    const manyPipelines: Pipeline[] = Array.from({ length: totalPipelines }, (_, index) => ({
+      ...templatePipeline,
+      id: `00000000-0000-4000-8099-${String(index + 1).padStart(12, '0')}`,
+      name: `pipeline-virtual-${String(index + 1).padStart(3, '0')}`,
+    }));
+
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(manyPipelines)));
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'pipeline-virtual-001' });
+
+    const renderedCards = document.querySelectorAll('[data-testid^="pipeline-card-"]');
+    expect(renderedCards.length).toBeGreaterThan(0);
+    expect(renderedCards.length).toBeLessThan(totalPipelines);
+
+    const grid = screen.getByTestId('virtualized-pipelines-grid');
+    const initialRowZero = grid.querySelector(
+      '[data-row-index="0"][data-col-index="0"]',
+    ) as HTMLElement;
+    const initialRowOne = grid.querySelector(
+      '[data-row-index="1"][data-col-index="0"]',
+    ) as HTMLElement;
+    expect(initialRowZero).toHaveAttribute('data-row-kind', 'pair');
+    expect(initialRowOne).not.toBeNull();
+
+    const extractTranslateY = (el: HTMLElement): number => {
+      const match = /translateY\((-?\d+(?:\.\d+)?)px\)/.exec(el.style.transform);
+      return match ? Number(match[1]) : Number.NaN;
+    };
+    const initialRowOneTop = extractTranslateY(initialRowOne);
+    expect(Number.isFinite(initialRowOneTop)).toBe(true);
+
+    // Expand the first card's Status & History disclosure; it must occupy a full-width row and push row 1 down.
+    const firstCard = screen.getByTestId(`pipeline-card-${manyPipelines[0]!.id}`);
+    await user.click(
+      within(firstCard).getByTestId(`pipeline-status-toggle-${manyPipelines[0]!.id}`),
+    );
+
+    await waitFor(() => {
+      const expandedWrapper = grid.querySelector<HTMLElement>(
+        '[data-row-index="0"][data-row-kind="full"]',
+      );
+      expect(expandedWrapper).not.toBeNull();
+      expect(expandedWrapper!.style.width).toBe('100%');
+    });
+
+    const expandedRowZero = grid.querySelector(
+      '[data-row-index="0"][data-col-index="0"]',
+    ) as HTMLElement;
+    const shiftedRowOne = grid.querySelector(
+      '[data-row-index="1"][data-col-index="0"]',
+    ) as HTMLElement;
+    expect(shiftedRowOne).not.toBeNull();
+    const expandedRowZeroTop = extractTranslateY(expandedRowZero);
+    const shiftedRowOneTop = extractTranslateY(shiftedRowOne);
+    expect(shiftedRowOneTop).toBeGreaterThan(initialRowOneTop);
+    expect(shiftedRowOneTop).toBeGreaterThan(expandedRowZeroTop);
   });
 });

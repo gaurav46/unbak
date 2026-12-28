@@ -101,6 +101,13 @@
         ],
         "type": "object"
       },
+      "AlgebraicNullPolicy": {
+        "enum": [
+          "propagate_null",
+          "zero"
+        ],
+        "type": "string"
+      },
       "ApiTokenStatus": {
         "enum": [
           "active",
@@ -1312,13 +1319,16 @@
           "xml_mask",
           "character_scramble",
           "regex_mask",
+          "find_and_replace",
           "noise",
           "constant",
           "categorical",
           "custom_categorical",
           "sequential_integer",
           "random_number",
-          "template"
+          "template",
+          "algebraic",
+          "cross_table_sum"
         ],
         "type": "string"
       },
@@ -3042,6 +3052,13 @@
         ],
         "type": "string"
       },
+      "DivisionByZeroBehavior": {
+        "enum": [
+          "null",
+          "error"
+        ],
+        "type": "string"
+      },
       "DocEntry": {
         "properties": {
           "description": {
@@ -3244,6 +3261,13 @@
           "caveats"
         ],
         "type": "object"
+      },
+      "EmptyGroupFallback": {
+        "enum": [
+          "zero",
+          "null"
+        ],
+        "type": "string"
       },
       "ErrorBody": {
         "properties": {
@@ -5741,6 +5765,80 @@
           "limit",
           "offset",
           "has_more"
+        ],
+        "type": "object"
+      },
+      "PipelineUsageRollup": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes_written": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "connection_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "deleted": {
+            "type": "boolean"
+          },
+          "last_run_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pipeline_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "pipeline_name": {
+            "type": "string"
+          },
+          "read_mode": {
+            "$ref": "#/components/schemas/PlannedReadMode"
+          },
+          "rows_in": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows_out": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "sink_id": {
+            "format": "uuid",
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "pipeline_id",
+          "pipeline_name",
+          "deleted",
+          "read_mode",
+          "run_count",
+          "rows_in",
+          "rows_out",
+          "bytes_written",
+          "last_run_at"
         ],
         "type": "object"
       },
@@ -9885,6 +9983,58 @@
         ],
         "type": "string"
       },
+      "TableUsageRollup": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes_written": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "last_run_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "read_mode": {
+            "$ref": "#/components/schemas/PlannedReadMode"
+          },
+          "rows_in": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows_out": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "run_count": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "table_name": {
+            "type": "string"
+          },
+          "table_schema": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "table_schema",
+          "table_name",
+          "read_mode",
+          "run_count",
+          "rows_in",
+          "rows_out",
+          "bytes_written",
+          "last_run_at"
+        ],
+        "type": "object"
+      },
       "TableWatermark": {
         "properties": {
           "last_delta_rows": {
@@ -10262,6 +10412,45 @@
       "TransformParams": {
         "additionalProperties": false,
         "properties": {
+          "algebraic_on_null": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/AlgebraicNullPolicy"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "child_column": {
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "child_key_columns": {
+            "oneOf": [
+              {
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "child_table": {
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "consistent": {
             "type": [
               "boolean",
@@ -10269,6 +10458,28 @@
             ]
           },
           "consistent_with": {
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "expression": {
+            "maxLength": 4096,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "find": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "foreign_key_name": {
             "minLength": 1,
             "type": [
               "string",
@@ -10375,6 +10586,26 @@
               }
             ]
           },
+          "on_divide_by_zero": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/DivisionByZeroBehavior"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "on_empty_group": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/EmptyGroupFallback"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "on_no_match": {
             "oneOf": [
               {
@@ -10399,6 +10630,21 @@
             "oneOf": [
               {
                 "$ref": "#/components/schemas/ParseErrorFallback"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "parent_key_columns": {
+            "oneOf": [
+              {
+                "items": {
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "minItems": 1,
+                "type": "array"
               },
               {
                 "type": "null"
@@ -10461,6 +10707,13 @@
               }
             ]
           },
+          "replace": {
+            "maxLength": 4096,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "replace_all": {
             "type": [
               "boolean",
@@ -10503,6 +10756,12 @@
             "maxLength": 4096,
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "use_regex": {
+            "type": [
+              "boolean",
               "null"
             ]
           },
@@ -11493,6 +11752,66 @@
           "object_kind",
           "object_ref",
           "description"
+        ],
+        "type": "object"
+      },
+      "UsageSummaryResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "bytes_written": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "from": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "include_non_committed": {
+            "type": "boolean"
+          },
+          "pipelines": {
+            "items": {
+              "$ref": "#/components/schemas/PipelineUsageRollup"
+            },
+            "type": "array"
+          },
+          "rows_in": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "rows_out": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          },
+          "tables": {
+            "items": {
+              "$ref": "#/components/schemas/TableUsageRollup"
+            },
+            "type": "array"
+          },
+          "to": {
+            "format": "date-time",
+            "type": "string"
+          },
+          "total_runs": {
+            "format": "uint64",
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "from",
+          "to",
+          "include_non_committed",
+          "total_runs",
+          "rows_in",
+          "rows_out",
+          "bytes_written",
+          "pipelines",
+          "tables"
         ],
         "type": "object"
       },
@@ -26178,6 +26497,291 @@
         "summary": "Propagate a transform preset into draft versions for selected policies without mutating approved versions (policies:author)",
         "tags": [
           "policies"
+        ]
+      }
+    },
+    "/api/usage/export": {
+      "get": {
+        "operationId": "exportUsageReport",
+        "parameters": [
+          {
+            "description": "Inclusive ISO-8601 UTC start timestamp (defaults to 30 days before `to`)",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inclusive ISO-8601 UTC end timestamp (defaults to now)",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional active pipeline UUID filter",
+            "in": "query",
+            "name": "pipeline_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional source connection UUID filter",
+            "in": "query",
+            "name": "connection_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional target sink UUID filter",
+            "in": "query",
+            "name": "sink_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Whether to include non-committed runs in addition to committed runs (defaults to false)",
+            "in": "query",
+            "name": "include_non_committed",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "text/csv": {
+                "schema": {
+                  "type": "string"
+                }
+              }
+            },
+            "description": "Usage report CSV attachment (bounded to 10,000 rows and 16 MiB)",
+            "headers": {
+              "Content-Disposition": {
+                "description": "Attachment filename (`unbak-usage-report.csv`)",
+                "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Usage-Export-Truncated": {
+                "description": "Set to `true` when additional matching rows were omitted due to row or byte bounds",
+                "schema": {
+                  "enum": [
+                    "true",
+                    "false"
+                  ],
+                  "type": "string"
+                }
+              }
+            }
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Authentication required"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Insufficient permissions (requires catalog:read)"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Invalid query parameter or inverted date range (from > to)"
+          },
+          "429": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Too many concurrent audit verifications; retry shortly"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Download workspace usage report as formula-sanitized RFC 4180 CSV (catalog:read; records usage.export audit event)",
+        "tags": [
+          "usage"
+        ]
+      }
+    },
+    "/api/usage/summary": {
+      "get": {
+        "operationId": "getUsageSummary",
+        "parameters": [
+          {
+            "description": "Inclusive ISO-8601 UTC start timestamp (defaults to 30 days before `to`)",
+            "in": "query",
+            "name": "from",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Inclusive ISO-8601 UTC end timestamp (defaults to now)",
+            "in": "query",
+            "name": "to",
+            "required": false,
+            "schema": {
+              "format": "date-time",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional active pipeline UUID filter",
+            "in": "query",
+            "name": "pipeline_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional source connection UUID filter",
+            "in": "query",
+            "name": "connection_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Optional target sink UUID filter",
+            "in": "query",
+            "name": "sink_id",
+            "required": false,
+            "schema": {
+              "format": "uuid",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Whether to include non-committed runs in addition to committed runs (defaults to false)",
+            "in": "query",
+            "name": "include_non_committed",
+            "required": false,
+            "schema": {
+              "type": "boolean"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/UsageSummaryResponse"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Aggregate workspace row and byte usage on demand across runs and partition manifests (catalog:read)",
+        "tags": [
+          "usage"
         ]
       }
     },

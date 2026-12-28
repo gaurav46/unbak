@@ -15,11 +15,13 @@ use arrow_select::zip::zip;
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use unbak_core::{KeyProvider, SecretBytes, Transform};
 use unbak_policy::{
-    BoundPredicate, ColumnRule, CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan,
-    CompiledTemplate, DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS,
-    EntityType, ParsedConstant, RowPredicate, TableMode,
+    BoundPredicate, ColumnRule, CompiledAlgebraicExpr, CompiledColumnPlan, CompiledConditionalRule,
+    CompiledTablePlan, CompiledTemplate, DEFAULT_MAX_CATEGORICAL_DISTINCT,
+    DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityType, ParsedConstant, RowPredicate, TableMode,
 };
 use unbak_types::LogicalType;
+
+use crate::algebraic::evaluate_algebraic_array;
 
 use crate::categorical::{
     CategoricalProfile, CategoricalProfiler, CompiledCategoricalPrefixes, EncodedPartitionKeys,
@@ -251,6 +253,8 @@ pub struct DeidTransform {
     conditional_semi_structured: Vec<Option<CompiledSemiStructuredPlan>>,
     base_regex_mask: Vec<Option<CompiledRegexMaskPlan>>,
     conditional_regex_mask: Vec<Option<CompiledRegexMaskPlan>>,
+    base_find_and_replace: Vec<Option<crate::find_and_replace::CompiledFindAndReplacePlan>>,
+    conditional_find_and_replace: Vec<Option<crate::find_and_replace::CompiledFindAndReplacePlan>>,
     base_custom_categorical: Vec<Option<WeightedCategoryTable>>,
     conditional_custom_categorical: Vec<Option<WeightedCategoryTable>>,
     base_constant: Vec<Option<ParsedConstant>>,
@@ -266,6 +270,8 @@ pub struct DeidTransform {
     conditional_sequential_counters: Vec<Option<SequentialCounter>>,
     base_template: Vec<Option<CompiledTemplatePlan>>,
     conditional_template: Vec<Option<CompiledTemplatePlan>>,
+    base_algebraic: Vec<Option<CompiledAlgebraicExpr>>,
+    conditional_algebraic: Vec<Option<CompiledAlgebraicExpr>>,
     output_col_indices: BTreeMap<String, usize>,
     conditional_rules_by_column: Vec<Vec<usize>>,
     bound_schema: RwLock<Option<Arc<BoundSchemaCache>>>,
@@ -319,24 +325,28 @@ impl DeidTransform {
             output_col_indices,
             base_semi_structured,
             base_regex_mask,
+            base_find_and_replace,
             base_custom_categorical,
             base_constant,
             base_tokenize,
             base_column_hmac,
             base_sequential_counters,
             base_template,
+            base_algebraic,
         ) = compile_base_column_plans(&plan, &table_name, &keys, &mut categorical_profilers)?;
 
         let (
             conditional_rules_by_column,
             conditional_semi_structured,
             conditional_regex_mask,
+            conditional_find_and_replace,
             conditional_custom_categorical,
             conditional_constant,
             conditional_tokenize,
             conditional_column_hmac,
             conditional_sequential_counters,
             conditional_template,
+            conditional_algebraic,
         ) = compile_conditional_rules(
             &plan,
             &table_name,
@@ -359,6 +369,8 @@ impl DeidTransform {
             conditional_semi_structured,
             base_regex_mask,
             conditional_regex_mask,
+            base_find_and_replace,
+            conditional_find_and_replace,
             base_custom_categorical,
             conditional_custom_categorical,
             base_constant,
@@ -371,6 +383,8 @@ impl DeidTransform {
             conditional_sequential_counters,
             base_template,
             conditional_template,
+            base_algebraic,
+            conditional_algebraic,
             output_col_indices: owned_output_col_indices,
             conditional_rules_by_column,
             bound_schema: RwLock::new(None),
@@ -720,6 +734,9 @@ impl DeidTransform {
                 self.conditional_regex_mask
                     .get(cond_idx)
                     .and_then(Option::as_ref),
+                self.conditional_find_and_replace
+                    .get(cond_idx)
+                    .and_then(Option::as_ref),
                 self.conditional_custom_categorical
                     .get(cond_idx)
                     .and_then(Option::as_ref),
@@ -736,6 +753,9 @@ impl DeidTransform {
                     .get(cond_idx)
                     .and_then(Option::as_ref),
                 self.conditional_template
+                    .get(cond_idx)
+                    .and_then(Option::as_ref),
+                self.conditional_algebraic
                     .get(cond_idx)
                     .and_then(Option::as_ref),
                 cond.entity_type.as_ref().or(col_plan.entity_type.as_ref()),
@@ -755,6 +775,9 @@ impl DeidTransform {
                     .get(col_idx)
                     .and_then(Option::as_ref),
                 self.base_regex_mask.get(col_idx).and_then(Option::as_ref),
+                self.base_find_and_replace
+                    .get(col_idx)
+                    .and_then(Option::as_ref),
                 self.base_custom_categorical
                     .get(col_idx)
                     .and_then(Option::as_ref),
@@ -765,6 +788,7 @@ impl DeidTransform {
                     .get(col_idx)
                     .and_then(Option::as_ref),
                 self.base_template.get(col_idx).and_then(Option::as_ref),
+                self.base_algebraic.get(col_idx).and_then(Option::as_ref),
                 col_plan.entity_type.as_ref(),
                 col_plan.entity_key_column.as_deref(),
                 col_plan.consistency_key_column.as_deref(),
@@ -1147,12 +1171,14 @@ impl DeidTransform {
         rule: &'a ColumnRule,
         compiled_semi: Option<&'a CompiledSemiStructuredPlan>,
         compiled_regex: Option<&'a CompiledRegexMaskPlan>,
+        compiled_find_and_replace: Option<&'a crate::find_and_replace::CompiledFindAndReplacePlan>,
         compiled_custom_categorical: Option<&'a WeightedCategoryTable>,
         compiled_constant: Option<&'a ParsedConstant>,
         compiled_tokenize: Option<&'a CompiledTokenizePlan>,
         compiled_column_hmac: Option<&'a CompiledColumnRuleHmac>,
         compiled_sequential_counter: Option<&'a SequentialCounter>,
         compiled_template: Option<&'a CompiledTemplatePlan>,
+        compiled_algebraic: Option<&'a CompiledAlgebraicExpr>,
         entity_type: Option<&'a EntityType>,
         entity_key_column: Option<&'a str>,
         consistency_key_column: Option<&'a str>,
@@ -1161,6 +1187,32 @@ impl DeidTransform {
     ) -> Result<ArrayRef> {
         match rule {
             ColumnRule::Keep => Ok(Arc::clone(src_arr)),
+            ColumnRule::CrossTableSum { .. } => {
+                if src_arr.is_empty() {
+                    return Ok(Arc::clone(src_arr));
+                }
+                let injected = ctx
+                    .batch
+                    .schema()
+                    .field_with_name(&col_plan.name)
+                    .is_ok_and(|field| {
+                        field
+                            .metadata()
+                            .get(unbak_policy::AGGREGATE_INJECTED_METADATA_KEY)
+                            .map(String::as_str)
+                            == Some("true")
+                    });
+                if !injected {
+                    return Err(DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
+                        table: "<runtime>".to_owned(),
+                        column: col_plan.name.clone(),
+                        reason:
+                            "`cross_table_sum` requires prior aggregate injection via WorkerRunner"
+                                .to_owned(),
+                    }));
+                }
+                Ok(Arc::clone(src_arr))
+            }
             ColumnRule::Drop | ColumnRule::Null => Ok(null_array(src_arr.as_ref())),
             ColumnRule::Redact {
                 mask_char,
@@ -1390,6 +1442,27 @@ impl DeidTransform {
                         )
                     },
                 )
+            }
+            ColumnRule::FindAndReplace {
+                find,
+                replace,
+                use_regex,
+            } => {
+                if let Some(plan) = compiled_find_and_replace {
+                    crate::find_and_replace::find_and_replace_array_compiled(
+                        &col_plan.name,
+                        src_arr.as_ref(),
+                        plan,
+                    )
+                } else {
+                    crate::find_and_replace::find_and_replace_array(
+                        &col_plan.name,
+                        src_arr.as_ref(),
+                        find,
+                        replace,
+                        *use_regex,
+                    )
+                }
             }
             ColumnRule::Noise {
                 mode,
@@ -1725,6 +1798,52 @@ impl DeidTransform {
                     )
                 }
             }
+            ColumnRule::Algebraic {
+                expression,
+                preserve_nulls,
+                on_null_reference,
+                on_divide_by_zero,
+            } => {
+                let owned_compiled;
+                let compiled = if let Some(c) = compiled_algebraic {
+                    c
+                } else {
+                    owned_compiled = CompiledAlgebraicExpr::parse(expression).map_err(|err| {
+                        DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
+                            table: self.plan.table.to_string(),
+                            column: col_plan.name.clone(),
+                            reason: format!("invalid `algebraic` expression: {err}"),
+                        })
+                    })?;
+                    &owned_compiled
+                };
+                let mut sibling_arrays: BTreeMap<&str, &ArrayRef> = BTreeMap::new();
+                for ref_col in compiled.referenced_columns_ordered() {
+                    let ref_idx =
+                        *self
+                            .output_col_indices
+                            .get(ref_col.as_str())
+                            .ok_or_else(|| DeidError::MissingColumn {
+                                column: ref_col.clone(),
+                            })?;
+                    let arr = ctx.out_slots[ref_idx].as_ref().ok_or_else(|| {
+                        DeidError::MissingColumn {
+                            column: ref_col.clone(),
+                        }
+                    })?;
+                    sibling_arrays.insert(ref_col.as_str(), arr);
+                }
+                evaluate_algebraic_array(
+                    &col_plan.name,
+                    compiled,
+                    src_arr.as_ref(),
+                    &sibling_arrays,
+                    *preserve_nulls,
+                    *on_null_reference,
+                    *on_divide_by_zero,
+                    row_indices,
+                )
+            }
         }
     }
 
@@ -1913,6 +2032,23 @@ fn compile_regex_mask_for_rule(
     }
 }
 
+fn compile_find_and_replace_for_rule(
+    column: &str,
+    rule: &ColumnRule,
+) -> Result<Option<crate::find_and_replace::CompiledFindAndReplacePlan>> {
+    match rule {
+        ColumnRule::FindAndReplace {
+            find,
+            replace,
+            use_regex,
+        } => crate::find_and_replace::CompiledFindAndReplacePlan::compile(
+            column, find, replace, *use_regex,
+        )
+        .map(Some),
+        _ => Ok(None),
+    }
+}
+
 fn compile_custom_categorical_for_rule(
     table_name: &str,
     column: &str,
@@ -2020,6 +2156,19 @@ fn compute_column_eval_order(
         ColumnRule::Template { template, .. } => {
             if let Ok(compiled) = CompiledTemplate::parse(template) {
                 for dep_col in compiled.referenced_columns() {
+                    if let Some(&dep_idx) = output_col_indices.get(dep_col.as_str())
+                        && dep_idx != idx
+                        && !deps[idx].contains(&dep_idx)
+                    {
+                        deps[idx].push(dep_idx);
+                        has_any_dep = true;
+                    }
+                }
+            }
+        }
+        ColumnRule::Algebraic { expression, .. } => {
+            if let Ok(compiled) = CompiledAlgebraicExpr::parse(expression) {
+                for dep_col in compiled.referenced_columns_ordered() {
                     if let Some(&dep_idx) = output_col_indices.get(dep_col.as_str())
                         && dep_idx != idx
                         && !deps[idx].contains(&dep_idx)
@@ -2191,16 +2340,36 @@ fn compile_template_for_rule(
     }))
 }
 
+fn compile_algebraic_for_rule(
+    table_name: &str,
+    column: &str,
+    rule: &ColumnRule,
+) -> Result<Option<CompiledAlgebraicExpr>> {
+    let ColumnRule::Algebraic { expression, .. } = rule else {
+        return Ok(None);
+    };
+    let compiled = CompiledAlgebraicExpr::parse(expression).map_err(|err| {
+        DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: column.to_owned(),
+            reason: format!("invalid `algebraic` expression: {err}"),
+        })
+    })?;
+    Ok(Some(compiled))
+}
+
 type CompiledBasePlans<'a> = (
     HashMap<&'a str, usize>,
     Vec<Option<CompiledSemiStructuredPlan>>,
     Vec<Option<CompiledRegexMaskPlan>>,
+    Vec<Option<crate::find_and_replace::CompiledFindAndReplacePlan>>,
     Vec<Option<WeightedCategoryTable>>,
     Vec<Option<ParsedConstant>>,
     Vec<Option<CompiledTokenizePlan>>,
     Vec<Option<CompiledColumnRuleHmac>>,
     Vec<Option<SequentialCounter>>,
     Vec<Option<CompiledTemplatePlan>>,
+    Vec<Option<CompiledAlgebraicExpr>>,
 );
 
 fn compile_base_column_plans<'a>(
@@ -2218,12 +2387,14 @@ fn compile_base_column_plans<'a>(
     }
     let mut base_semi_structured = Vec::with_capacity(plan.output_columns.len());
     let mut base_regex_mask = Vec::with_capacity(plan.output_columns.len());
+    let mut base_find_and_replace = Vec::with_capacity(plan.output_columns.len());
     let mut base_custom_categorical = Vec::with_capacity(plan.output_columns.len());
     let mut base_constant = Vec::with_capacity(plan.output_columns.len());
     let mut base_tokenize = Vec::with_capacity(plan.output_columns.len());
     let mut base_column_hmac = Vec::with_capacity(plan.output_columns.len());
     let mut base_sequential_counters = Vec::with_capacity(plan.output_columns.len());
     let mut base_template = Vec::with_capacity(plan.output_columns.len());
+    let mut base_algebraic = Vec::with_capacity(plan.output_columns.len());
 
     for col_plan in &plan.output_columns {
         let ent = col_plan
@@ -2241,6 +2412,10 @@ fn compile_base_column_plans<'a>(
             &col_plan.rule,
             ent,
             keys,
+        )?);
+        base_find_and_replace.push(compile_find_and_replace_for_rule(
+            &col_plan.name,
+            &col_plan.rule,
         )?);
         base_custom_categorical.push(compile_custom_categorical_for_rule(
             table_name,
@@ -2271,6 +2446,11 @@ fn compile_base_column_plans<'a>(
             &col_plan.rule,
             &output_col_indices,
         )?);
+        base_algebraic.push(compile_algebraic_for_rule(
+            table_name,
+            &col_plan.name,
+            &col_plan.rule,
+        )?);
         register_categorical_profiler(categorical_profilers, &col_plan.name, &col_plan.rule);
     }
 
@@ -2278,12 +2458,14 @@ fn compile_base_column_plans<'a>(
         output_col_indices,
         base_semi_structured,
         base_regex_mask,
+        base_find_and_replace,
         base_custom_categorical,
         base_constant,
         base_tokenize,
         base_column_hmac,
         base_sequential_counters,
         base_template,
+        base_algebraic,
     ))
 }
 
@@ -2291,12 +2473,14 @@ type CompiledConditionalPlans = (
     Vec<Vec<usize>>,
     Vec<Option<CompiledSemiStructuredPlan>>,
     Vec<Option<CompiledRegexMaskPlan>>,
+    Vec<Option<crate::find_and_replace::CompiledFindAndReplacePlan>>,
     Vec<Option<WeightedCategoryTable>>,
     Vec<Option<ParsedConstant>>,
     Vec<Option<CompiledTokenizePlan>>,
     Vec<Option<CompiledColumnRuleHmac>>,
     Vec<Option<SequentialCounter>>,
     Vec<Option<CompiledTemplatePlan>>,
+    Vec<Option<CompiledAlgebraicExpr>>,
 );
 
 fn compile_conditional_rules(
@@ -2310,12 +2494,14 @@ fn compile_conditional_rules(
         vec![Vec::new(); plan.output_columns.len()];
     let mut conditional_semi_structured = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_regex_mask = Vec::with_capacity(plan.conditional_rules.len());
+    let mut conditional_find_and_replace = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_custom_categorical = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_constant = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_tokenize = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_column_hmac = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_sequential_counters = Vec::with_capacity(plan.conditional_rules.len());
     let mut conditional_template = Vec::with_capacity(plan.conditional_rules.len());
+    let mut conditional_algebraic = Vec::with_capacity(plan.conditional_rules.len());
 
     for (cond_idx, cond) in plan.conditional_rules.iter().enumerate() {
         let base_col = output_col_indices
@@ -2345,6 +2531,8 @@ fn compile_conditional_rules(
             ent,
             keys,
         )?);
+        conditional_find_and_replace
+            .push(compile_find_and_replace_for_rule(&cond.column, &cond.rule)?);
         conditional_custom_categorical.push(compile_custom_categorical_for_rule(
             table_name,
             &cond.column,
@@ -2375,6 +2563,11 @@ fn compile_conditional_rules(
             &cond.rule,
             output_col_indices,
         )?);
+        conditional_algebraic.push(compile_algebraic_for_rule(
+            table_name,
+            &cond.column,
+            &cond.rule,
+        )?);
         register_categorical_profiler(categorical_profilers, &cond.column, &cond.rule);
     }
 
@@ -2382,12 +2575,14 @@ fn compile_conditional_rules(
         conditional_rules_by_column,
         conditional_semi_structured,
         conditional_regex_mask,
+        conditional_find_and_replace,
         conditional_custom_categorical,
         conditional_constant,
         conditional_tokenize,
         conditional_column_hmac,
         conditional_sequential_counters,
         conditional_template,
+        conditional_algebraic,
     ))
 }
 

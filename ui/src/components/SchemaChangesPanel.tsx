@@ -580,14 +580,6 @@ export function SchemaChangesPanel({
     notifyFilterChange(mode);
   };
 
-  const handleClearFilters = () => {
-    applyFilterChange({
-      searchTerm: '',
-      statusFilter: 'all',
-      severityFilter: 'all',
-    });
-  };
-
   const allVisibleSelected =
     triageableFilteredChanges.length > 0 &&
     activeSelectedIds.length === triageableFilteredChanges.length;
@@ -610,6 +602,19 @@ export function SchemaChangesPanel({
     isVisible: Boolean(prunedSelectionNotice),
     returnFocusRef: filterInputRef,
   });
+  const armFilterClearFocus = useDismissFocusRestore({
+    isVisible: hasActiveFilters,
+    returnFocusRef: filterInputRef,
+  });
+
+  const handleClearFilters = () => {
+    armFilterClearFocus();
+    applyFilterChange({
+      searchTerm: '',
+      statusFilter: 'all',
+      severityFilter: 'all',
+    });
+  };
 
   useEffect(() => {
     const prevRow = prevTriagingRowRef.current;

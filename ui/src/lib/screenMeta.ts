@@ -6,6 +6,7 @@ export type ScreenId =
   | 'presets'
   | 'approvals'
   | 'pipelines'
+  | 'usage'
   | 'keys'
   | 'users'
   | 'alerts'
@@ -93,6 +94,13 @@ export const NAV_SCREEN_META: readonly NavScreenMeta[] = [
     label: 'Pipelines & Runs',
     shortLabel: 'Pipelines',
     description: 'Dry-run plan, run progress, compliance reports, and lineage',
+  },
+  {
+    id: 'usage',
+    group: 'administration',
+    label: 'Data Usage',
+    shortLabel: 'Usage',
+    description: 'Workspace row and byte volume across committed pipeline runs',
   },
   {
     id: 'keys',
