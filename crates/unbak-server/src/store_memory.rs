@@ -95,35 +95,36 @@ use crate::models::{
     PipelineHealthStatus, PipelineImportMode, PipelineScheduleEntry, PipelineScheduleEntryInput,
     PipelineScheduleStatus, PipelineSyncRunPoint, PipelineSyncSummaryResponse,
     PipelineTableFreshness, PipelineTag, PipelineTimelineCategory, PipelineTimelineItem,
-    PipelineTimelineResponse, PlannedReadMode, Policy, PolicyColumnRule, PolicyDecisionResponse,
-    PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyExportSummary, PolicyRowRule,
-    PolicyTableRef, PolicyTableRule, PolicyVersion, PolicyVersionState, PolicyVersionSummary,
-    PostJobFailurePolicy, PostJobScript, PostJobScriptExecution, PostJobScriptInput,
-    PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope, PqcKeyPurpose, PqcKeySummary,
-    PqcPublicKeysResponse, PresetImportConflictMode, PreviewSchemaChangesForDraftRequest,
-    PreviewSchemaChangesForDraftResponse, ProbeJob, ProbeJobStatus, ProbeJobTargetKind,
-    ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus, PropagatePolicyDraftOutcome,
-    PropagatePolicyDraftResult, PropagateTransformPresetRequest, PropagateTransformPresetResponse,
-    PushPartitionLogItem, PushPartitionLogsRequest, PushPartitionLogsResponse,
-    RecordPostJobResultRequest, ReportProbeProgressRequest, ReportedLineageEdge,
-    ResetTableWatermarkResponse, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
-    ReviewClassificationRequest, ReviewDecision, RevokeApiTokenResponse, RevokeSessionResponse,
-    RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest, RotateSecretRequest,
-    RowColumnOverride, RulePack, Run, RunDestinationTarget, RunListResponse, RunLogEntry,
-    RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
-    SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef, SecretUsageRef,
-    SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
-    StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode, TableSyncStatus,
-    TableWatermark, TableWatermarkListResponse, TargetMode, TimeoutWatchdogOutcome,
-    TransformParams, TransformPresetExportBundle, TransformPresetOccurrence, TransformPresetRecord,
+    PipelineTimelineResponse, PipelineUsageRollup, PlannedReadMode, Policy, PolicyColumnRule,
+    PolicyDecisionResponse, PolicyDefinition, PolicyEnvironment, PolicyExport, PolicyExportSummary,
+    PolicyRowRule, PolicyTableRef, PolicyTableRule, PolicyVersion, PolicyVersionState,
+    PolicyVersionSummary, PostJobFailurePolicy, PostJobScript, PostJobScriptExecution,
+    PostJobScriptInput, PostJobScriptStatus, PqcChallengeResponse, PqcEncryptedEnvelope,
+    PqcKeyPurpose, PqcKeySummary, PqcPublicKeysResponse, PresetImportConflictMode,
+    PreviewSchemaChangesForDraftRequest, PreviewSchemaChangesForDraftResponse, ProbeJob,
+    ProbeJobStatus, ProbeJobTargetKind, ProbeJobTargetSpec, ProbeStepResult, ProbeStepStatus,
+    PropagatePolicyDraftOutcome, PropagatePolicyDraftResult, PropagateTransformPresetRequest,
+    PropagateTransformPresetResponse, PushPartitionLogItem, PushPartitionLogsRequest,
+    PushPartitionLogsResponse, RecordPostJobResultRequest, ReportProbeProgressRequest,
+    ReportedLineageEdge, ResetTableWatermarkResponse, ResolveSchemaChangeRequest,
+    RetryFailedPartitionsRequest, ReviewClassificationRequest, ReviewDecision,
+    RevokeApiTokenResponse, RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord,
+    RotatePqcKeysRequest, RotateSecretRequest, RowColumnOverride, RulePack, Run,
+    RunDestinationTarget, RunListResponse, RunLogEntry, RunLogsResponse, RunPartition, RunStatus,
+    ScheduledTickOutcome, SchemaChange, SchemaChangeKind, SchemaChangeSeverity, SchemaChangeStatus,
+    SchemaChangesSummary, SecretRef, SecretUsageRef, SeedSampleDatasetResponse,
+    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    SuggestionStatus, TableMode, TableSyncStatus, TableUsageRollup, TableWatermark,
+    TableWatermarkListResponse, TargetMode, TimeoutWatchdogOutcome, TransformParams,
+    TransformPresetExportBundle, TransformPresetOccurrence, TransformPresetRecord,
     TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
     UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
     UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
     UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
     UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
-    UpsertDocRequest, UserInvitation, UserProfile, ValidateInvitationResponse,
-    ValidatePasswordResetResponse, WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary,
-    WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
+    UpsertDocRequest, UsageExportResult, UsageExportRow, UsageSummaryResponse, UserInvitation,
+    UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
+    WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
     WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
@@ -149,27 +150,27 @@ use crate::store::{
     MAX_RUN_LOG_BATCH_BYTES, MAX_RUN_LOG_BATCH_ENTRIES, MAX_RUN_LOG_BYTES_PER_RUN,
     MAX_RUN_LOGS_PAGE_LIMIT, MAX_RUN_LOGS_PER_RUN, MAX_RUNS_PAGE_LIMIT,
     MAX_SCHEMA_CHANGES_PAGE_LIMIT, MAX_TRACKED_WORKERS, MAX_TRANSFORM_PRESET_NAME_LEN,
-    MetadataStore, NewUser, NotificationRoutingSnapshot, NotificationRoutingSubscription,
-    PasswordChangeRevocations, PipelineListParams, PipelineTimelineParams, RunListParams,
-    RunLogListParams, SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams,
-    SchemaChangesSummaryParams, SecretTargetBinding, SessionClientMetadata,
-    TransformPresetUsageParams, WORKER_EVICTION_TTL_SECS, WORKER_ONLINE_THRESHOLD_SECS,
-    WORKER_STALE_THRESHOLD_SECS, allowed_credential_secret_purposes_for_target,
-    apply_preset_params_preserving_consistent_with, builtin_classification_rule_packs,
-    builtin_transform_presets, compute_schema_drift, connector_supports_ssh_tunnel,
-    extract_secret_target_binding, extract_tls_client_secret_id, forbidden_actions_for_column,
-    format_schema_drift_warning, has_full_admin_permissions, hash_policy_definition,
-    is_allowed_credential_secret_purpose_for_target, is_allowed_smtp_secret_purpose,
-    is_allowed_ssh_tunnel_secret_purpose, is_allowed_tls_client_secret_purpose,
-    is_allowed_webhook_secret_purpose, is_builtin_rule_pack_id, is_builtin_transform_preset_id,
-    is_builtin_transform_preset_name, is_selectable_connector_secret_purpose,
-    is_server_generated_secret_purpose, parse_ssh_tunnel_config,
-    policy_definition_references_change, reject_credential_keys_in_config, render_duckdb_views_sql,
-    sanitize_client_ip, sanitize_error_detail, sanitize_text_bounded_bytes,
-    strip_consistent_with_from_params, summarize_user_agent, target_endpoint_changed,
-    transform_preset_config_matches, validate_api_token_request, validate_api_token_scopes,
-    validate_connection_config, validate_custom_rule_pack, validate_custom_transform_preset,
-    validate_email_address, validate_notification_channel_name,
+    MAX_USAGE_EXPORT_LIMIT, MetadataStore, NewUser, NormalizedUsageQueryParams,
+    NotificationRoutingSnapshot, NotificationRoutingSubscription, PasswordChangeRevocations,
+    PipelineListParams, PipelineTimelineParams, RunListParams, RunLogListParams,
+    SESSION_LAST_SEEN_THROTTLE_SECS, SchemaChangeListParams, SchemaChangesSummaryParams,
+    SecretTargetBinding, SessionClientMetadata, TransformPresetUsageParams, UsageQueryParams,
+    WORKER_EVICTION_TTL_SECS, WORKER_ONLINE_THRESHOLD_SECS, WORKER_STALE_THRESHOLD_SECS,
+    allowed_credential_secret_purposes_for_target, apply_preset_params_preserving_consistent_with,
+    builtin_classification_rule_packs, builtin_transform_presets, compute_schema_drift,
+    connector_supports_ssh_tunnel, extract_secret_target_binding, extract_tls_client_secret_id,
+    forbidden_actions_for_column, format_schema_drift_warning, has_full_admin_permissions,
+    hash_policy_definition, is_allowed_credential_secret_purpose_for_target,
+    is_allowed_smtp_secret_purpose, is_allowed_ssh_tunnel_secret_purpose,
+    is_allowed_tls_client_secret_purpose, is_allowed_webhook_secret_purpose,
+    is_builtin_rule_pack_id, is_builtin_transform_preset_id, is_builtin_transform_preset_name,
+    is_selectable_connector_secret_purpose, is_server_generated_secret_purpose,
+    parse_ssh_tunnel_config, policy_definition_references_change, reject_credential_keys_in_config,
+    render_duckdb_views_sql, sanitize_client_ip, sanitize_error_detail,
+    sanitize_text_bounded_bytes, strip_consistent_with_from_params, summarize_user_agent,
+    target_endpoint_changed, transform_preset_config_matches, validate_api_token_request,
+    validate_api_token_scopes, validate_connection_config, validate_custom_rule_pack,
+    validate_custom_transform_preset, validate_email_address, validate_notification_channel_name,
     validate_notification_custom_headers, validate_notification_email_recipients,
     validate_notification_environments, validate_notification_events,
     validate_notification_payload_properties, validate_notification_pipeline_ids,
@@ -15059,6 +15060,270 @@ impl InMemoryStore {
     }
 }
 
+fn matching_usage_runs(guard: &StoreInner, params: NormalizedUsageQueryParams) -> Vec<&Run> {
+    let range = (params.from, Uuid::nil())..=(params.to, Uuid::max());
+    let candidate_ids: Vec<Uuid> = if let Some(pid) = params.pipeline_id {
+        guard
+            .runs_by_pipeline
+            .get(&pid)
+            .map(|bucket| bucket.range(range).map(|(_, id)| *id).collect())
+            .unwrap_or_default()
+    } else {
+        guard
+            .runs_by_started_at
+            .range(range)
+            .map(|(_, id)| *id)
+            .collect()
+    };
+
+    let mut matched = Vec::with_capacity(candidate_ids.len());
+    for run_id in candidate_ids {
+        let Some(run) = guard.runs.get(&run_id) else {
+            continue;
+        };
+        if !params.include_non_committed && run.status != RunStatus::Committed {
+            continue;
+        }
+        let active_pipeline = run.pipeline_id.and_then(|pid| guard.pipelines.get(&pid));
+        if let Some(req_conn) = params.connection_id {
+            let run_conn = run
+                .connection_id
+                .or_else(|| active_pipeline.map(|p| p.connection_id));
+            if run_conn != Some(req_conn) {
+                continue;
+            }
+        }
+        if let Some(req_sink) = params.sink_id {
+            let run_sink = run.sink_id.or_else(|| active_pipeline.map(|p| p.sink_id));
+            if run_sink != Some(req_sink) {
+                continue;
+            }
+        }
+        matched.push(run);
+    }
+    matched
+}
+
+fn resolve_usage_pipeline_identity(guard: &StoreInner, run: &Run) -> (String, bool) {
+    if let Some(pid) = run.pipeline_id
+        && let Some(pipeline) = guard.pipelines.get(&pid)
+    {
+        return (pipeline.name.clone(), false);
+    }
+    let name = run
+        .pipeline_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map_or_else(|| "Deleted pipeline".to_owned(), str::to_owned);
+    (name, true)
+}
+
+fn aggregate_run_partition_tables(
+    guard: &StoreInner,
+    run_id: Uuid,
+) -> BTreeMap<(String, String), (u64, u64, u64)> {
+    let mut per_table: BTreeMap<(String, String), (u64, u64, u64)> = BTreeMap::new();
+    let Some(part_keys) = guard.partitions_by_run.get(&run_id) else {
+        return per_table;
+    };
+    for (_, part_row_id) in part_keys {
+        let Some(part) = guard.partitions.get(part_row_id) else {
+            continue;
+        };
+        let Some(manifest) = part.write_manifest.as_ref() else {
+            continue;
+        };
+        let entry = per_table
+            .entry((part.table_schema.clone(), part.table_name.clone()))
+            .or_insert((0, 0, 0));
+        entry.0 = entry.0.saturating_add(manifest.rows_in);
+        entry.1 = entry.1.saturating_add(manifest.rows_out);
+        entry.2 = entry.2.saturating_add(manifest.bytes_written);
+    }
+    per_table
+}
+
+fn build_usage_summary(
+    guard: &StoreInner,
+    params: NormalizedUsageQueryParams,
+) -> UsageSummaryResponse {
+    let matched_runs = matching_usage_runs(guard, params);
+    let mut total_runs = 0u64;
+    let mut total_rows_in = 0u64;
+    let mut total_rows_out = 0u64;
+    let mut total_bytes_written = 0u64;
+
+    let mut pipeline_map: BTreeMap<(Option<Uuid>, String), PipelineUsageRollup> = BTreeMap::new();
+    let mut table_map: BTreeMap<(String, String, PlannedReadMode), TableUsageRollup> =
+        BTreeMap::new();
+
+    for run in matched_runs {
+        total_runs = total_runs.saturating_add(1);
+        total_rows_in = total_rows_in.saturating_add(run.rows_in);
+        total_rows_out = total_rows_out.saturating_add(run.rows_out);
+        total_bytes_written = total_bytes_written.saturating_add(run.bytes_written);
+
+        let (pipeline_name, deleted) = resolve_usage_pipeline_identity(guard, run);
+        let active_pipeline = run.pipeline_id.and_then(|pid| guard.pipelines.get(&pid));
+        let conn_id = run
+            .connection_id
+            .or_else(|| active_pipeline.map(|p| p.connection_id));
+        let sink_id = run.sink_id.or_else(|| active_pipeline.map(|p| p.sink_id));
+        let p_key = (
+            if deleted { None } else { run.pipeline_id },
+            pipeline_name.clone(),
+        );
+        let p_entry = pipeline_map
+            .entry(p_key)
+            .or_insert_with(|| PipelineUsageRollup {
+                pipeline_id: if deleted { None } else { run.pipeline_id },
+                pipeline_name,
+                deleted,
+                connection_id: conn_id,
+                sink_id,
+                read_mode: run.read_mode,
+                run_count: 0,
+                rows_in: 0,
+                rows_out: 0,
+                bytes_written: 0,
+                last_run_at: None,
+            });
+        p_entry.run_count = p_entry.run_count.saturating_add(1);
+        p_entry.rows_in = p_entry.rows_in.saturating_add(run.rows_in);
+        p_entry.rows_out = p_entry.rows_out.saturating_add(run.rows_out);
+        p_entry.bytes_written = p_entry.bytes_written.saturating_add(run.bytes_written);
+        if p_entry
+            .last_run_at
+            .is_none_or(|prev| run.started_at >= prev)
+        {
+            p_entry.last_run_at = Some(run.started_at);
+            p_entry.read_mode = run.read_mode;
+            if conn_id.is_some() {
+                p_entry.connection_id = conn_id;
+            }
+            if sink_id.is_some() {
+                p_entry.sink_id = sink_id;
+            }
+        }
+
+        for ((schema, table), (r_in, r_out, b_written)) in
+            aggregate_run_partition_tables(guard, run.id)
+        {
+            let t_key = (schema.clone(), table.clone(), run.read_mode);
+            let t_entry = table_map.entry(t_key).or_insert_with(|| TableUsageRollup {
+                table_schema: schema,
+                table_name: table,
+                read_mode: run.read_mode,
+                run_count: 0,
+                rows_in: 0,
+                rows_out: 0,
+                bytes_written: 0,
+                last_run_at: None,
+            });
+            t_entry.run_count = t_entry.run_count.saturating_add(1);
+            t_entry.rows_in = t_entry.rows_in.saturating_add(r_in);
+            t_entry.rows_out = t_entry.rows_out.saturating_add(r_out);
+            t_entry.bytes_written = t_entry.bytes_written.saturating_add(b_written);
+            if t_entry
+                .last_run_at
+                .is_none_or(|prev| run.started_at >= prev)
+            {
+                t_entry.last_run_at = Some(run.started_at);
+            }
+        }
+    }
+
+    let mut pipelines: Vec<PipelineUsageRollup> = pipeline_map.into_values().collect();
+    pipelines.sort_by(|a, b| {
+        b.bytes_written
+            .cmp(&a.bytes_written)
+            .then_with(|| b.rows_out.cmp(&a.rows_out))
+            .then_with(|| a.pipeline_name.cmp(&b.pipeline_name))
+    });
+
+    let mut tables: Vec<TableUsageRollup> = table_map.into_values().collect();
+    tables.sort_by(|a, b| {
+        b.bytes_written
+            .cmp(&a.bytes_written)
+            .then_with(|| b.rows_out.cmp(&a.rows_out))
+            .then_with(|| a.table_schema.cmp(&b.table_schema))
+            .then_with(|| a.table_name.cmp(&b.table_name))
+    });
+
+    UsageSummaryResponse {
+        from: params.from,
+        to: params.to,
+        include_non_committed: params.include_non_committed,
+        total_runs,
+        rows_in: total_rows_in,
+        rows_out: total_rows_out,
+        bytes_written: total_bytes_written,
+        pipelines,
+        tables,
+    }
+}
+
+fn build_usage_export(
+    guard: &StoreInner,
+    params: NormalizedUsageQueryParams,
+    cap: usize,
+) -> UsageExportResult {
+    let matched_runs = matching_usage_runs(guard, params);
+    let mut rows = Vec::with_capacity(matched_runs.len().min(cap));
+    let mut total_matching = 0usize;
+
+    for run in matched_runs {
+        let (pipeline_name, _) = resolve_usage_pipeline_identity(guard, run);
+        let per_table = aggregate_run_partition_tables(guard, run.id);
+        if per_table.is_empty() {
+            total_matching = total_matching.saturating_add(1);
+            if rows.len() < cap {
+                rows.push(UsageExportRow {
+                    run_id: run.id,
+                    pipeline_name,
+                    read_mode: run.read_mode,
+                    table_schema: String::new(),
+                    table_name: String::new(),
+                    status: run.status,
+                    started_at: run.started_at,
+                    finished_at: run.finished_at,
+                    rows_in: run.rows_in,
+                    rows_out: run.rows_out,
+                    bytes_written: run.bytes_written,
+                });
+            }
+        } else {
+            for ((table_schema, table_name), (rows_in, rows_out, bytes_written)) in per_table {
+                total_matching = total_matching.saturating_add(1);
+                if rows.len() < cap {
+                    rows.push(UsageExportRow {
+                        run_id: run.id,
+                        pipeline_name: pipeline_name.clone(),
+                        read_mode: run.read_mode,
+                        table_schema,
+                        table_name,
+                        status: run.status,
+                        started_at: run.started_at,
+                        finished_at: run.finished_at,
+                        rows_in,
+                        rows_out,
+                        bytes_written,
+                    });
+                }
+            }
+        }
+    }
+
+    UsageExportResult {
+        truncated: total_matching > rows.len(),
+        total_matching,
+        rows,
+        from: params.from,
+        to: params.to,
+    }
+}
+
 #[async_trait]
 impl MetadataStore for InMemoryStore {
     fn allowed_backup_dir(&self) -> Option<&std::path::Path> {
@@ -26990,6 +27255,23 @@ impl MetadataStore for InMemoryStore {
             total_matching: u64::try_from(total_matching).unwrap_or(u64::MAX),
             entries,
         })
+    }
+
+    async fn get_usage_summary(&self, params: UsageQueryParams) -> Result<UsageSummaryResponse> {
+        let normalized = params.normalized(Timestamp::now())?;
+        let guard = self.read()?;
+        Ok(build_usage_summary(&guard, normalized))
+    }
+
+    async fn list_usage_export(
+        &self,
+        params: UsageQueryParams,
+        max_rows: usize,
+    ) -> Result<UsageExportResult> {
+        let normalized = params.normalized(Timestamp::now())?;
+        let cap = max_rows.clamp(1, MAX_USAGE_EXPORT_LIMIT);
+        let guard = self.read()?;
+        Ok(build_usage_export(&guard, normalized, cap))
     }
 
     async fn verify_audit_log(&self) -> Result<AuditVerifyResponse> {

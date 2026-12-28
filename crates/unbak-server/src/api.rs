@@ -85,9 +85,9 @@ use crate::models::{
     UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
     UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
     UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserProfile, ValidateInvitationResponse,
-    ValidatePasswordResetResponse, WorkerActivityKind, WorkerStatus,
-    WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportRow, UsageSummaryResponse,
+    UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
+    WorkerStatus, WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
@@ -105,9 +105,10 @@ use crate::sample_dataset::{SAMPLE_CONNECTION_ID, SAMPLE_SINK_ID};
 use crate::scheduler::publish_worker_fleet_transition;
 use crate::store::{
     AuditListParams, AuditSortOrder, ClassificationListParams, ConnectionsOverviewParams,
-    MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MAX_RUN_LOG_BYTES_PER_RUN, MetadataStore,
-    PipelineListParams, PipelineTimelineParams, RunListParams, RunLogListParams,
-    SchemaChangeListParams, SchemaChangesSummaryParams, SessionClientMetadata,
+    MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MAX_RUN_LOG_BYTES_PER_RUN,
+    MAX_USAGE_EXPORT_BYTES, MAX_USAGE_EXPORT_LIMIT, MetadataStore, PipelineListParams,
+    PipelineTimelineParams, RunListParams, RunLogListParams, SchemaChangeListParams,
+    SchemaChangesSummaryParams, SessionClientMetadata, UsageQueryParams,
     extract_secret_target_binding, extract_tls_client_secret_id, parse_ssh_tunnel_config,
     validate_password_strength,
 };
@@ -196,6 +197,9 @@ pub struct AppState {
     audit_export_semaphore: Arc<Semaphore>,
     /// Maximum serialized payload size (bytes) returned by `GET /api/audit/export`.
     pub audit_export_max_bytes: usize,
+    usage_export_semaphore: Arc<Semaphore>,
+    /// Maximum serialized payload size (bytes) returned by `GET /api/usage/export`.
+    pub usage_export_max_bytes: usize,
     /// End-to-end request timeout enforced on `POST /api/auth/login`.
     pub login_request_timeout: Duration,
     /// End-to-end request timeout enforced on non-WebSocket HTTP routes.
@@ -241,6 +245,10 @@ impl AppState {
                 DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT,
             )),
             audit_export_max_bytes: MAX_AUDIT_EXPORT_BYTES,
+            usage_export_semaphore: Arc::new(Semaphore::new(
+                DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT,
+            )),
+            usage_export_max_bytes: MAX_USAGE_EXPORT_BYTES,
             login_request_timeout: DEFAULT_LOGIN_REQUEST_TIMEOUT,
             request_timeout: DEFAULT_HTTP_REQUEST_TIMEOUT,
             argon2_limiter: Argon2Limiter::default(),
@@ -846,6 +854,8 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/runs/{id}/lineage", get(get_run_lineage))
         .route("/api/runs/{id}/logs", get(list_run_logs))
         .route("/api/runs/{id}/logs/download", get(download_run_logs))
+        .route("/api/usage/summary", get(get_usage_summary))
+        .route("/api/usage/export", get(export_usage))
         .route("/api/worker/work/lease", post(lease_work))
         .route("/api/worker/lease", post(lease_partition))
         .route(
@@ -6279,6 +6289,188 @@ async fn export_audit(
         .into_response())
 }
 
+const USAGE_CSV_HEADER: &str = "run_id,pipeline_name,read_mode,table_schema,table_name,status,started_at,finished_at,rows_in,rows_out,bytes_written\r\n";
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct UsageQuery {
+    from: Option<Timestamp>,
+    to: Option<Timestamp>,
+    pipeline_id: Option<Uuid>,
+    connection_id: Option<Uuid>,
+    sink_id: Option<Uuid>,
+    #[serde(default)]
+    include_non_committed: bool,
+}
+
+impl From<UsageQuery> for UsageQueryParams {
+    fn from(query: UsageQuery) -> Self {
+        Self {
+            from: query.from,
+            to: query.to,
+            pipeline_id: query.pipeline_id,
+            connection_id: query.connection_id,
+            sink_id: query.sink_id,
+            include_non_committed: query.include_non_committed,
+        }
+    }
+}
+
+/// Render workspace usage rows as RFC 4180 CSV while respecting `max_bytes`.
+///
+/// Returns `(csv_body, emitted_count, truncated_by_bytes)`.
+fn render_usage_csv(rows: &[UsageExportRow], max_bytes: usize) -> (String, usize, bool) {
+    const ESTIMATED_USAGE_ROW_BYTES: usize = 192;
+    let initial_capacity = USAGE_CSV_HEADER
+        .len()
+        .saturating_add(rows.len().saturating_mul(ESTIMATED_USAGE_ROW_BYTES))
+        .min(max_bytes)
+        .max(USAGE_CSV_HEADER.len());
+    let mut out = String::with_capacity(initial_capacity);
+    out.push_str(USAGE_CSV_HEADER);
+    let mut line = String::with_capacity(ESTIMATED_USAGE_ROW_BYTES.min(max_bytes));
+    let mut emitted = 0usize;
+    let mut truncated_by_bytes = false;
+
+    for item in rows {
+        let run_id = item.run_id.to_string();
+        let started_at = item.started_at.to_string();
+        let finished_at = item
+            .finished_at
+            .map(|ts| ts.to_string())
+            .unwrap_or_default();
+        let rows_in = item.rows_in.to_string();
+        let rows_out = item.rows_out.to_string();
+        let bytes_written = item.bytes_written.to_string();
+        let fields = [
+            run_id.as_str(),
+            item.pipeline_name.as_str(),
+            item.read_mode.as_str(),
+            item.table_schema.as_str(),
+            item.table_name.as_str(),
+            item.status.as_str(),
+            started_at.as_str(),
+            finished_at.as_str(),
+            rows_in.as_str(),
+            rows_out.as_str(),
+            bytes_written.as_str(),
+        ];
+        line.clear();
+        for (idx, field) in fields.iter().enumerate() {
+            if idx > 0 {
+                line.push(',');
+            }
+            push_sanitized_csv_cell(&mut line, field);
+        }
+        line.push_str("\r\n");
+
+        if emitted > 0 && out.len().saturating_add(line.len()) > max_bytes {
+            truncated_by_bytes = true;
+            break;
+        }
+        out.push_str(&line);
+        emitted = emitted.saturating_add(1);
+    }
+
+    (out, emitted, truncated_by_bytes)
+}
+
+async fn get_usage_summary(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<UsageQuery>,
+) -> Result<Json<UsageSummaryResponse>> {
+    user.require_permission(Permission::CatalogRead)?;
+    let params = UsageQueryParams::from(query);
+    Ok(Json(state.store.get_usage_summary(params).await?))
+}
+
+async fn export_usage(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiQuery(query): ApiQuery<UsageQuery>,
+) -> Result<Response> {
+    user.require_permission(Permission::CatalogRead)?;
+    let params = UsageQueryParams::from(query);
+
+    let export_permit = state
+        .usage_export_semaphore
+        .clone()
+        .try_acquire_owned()
+        .map_err(|_| {
+            ServerError::TooManyRequests(
+                "usage export concurrency limit reached; retry shortly".to_owned(),
+            )
+        })?;
+
+    let exported = state
+        .store
+        .list_usage_export(params.clone(), MAX_USAGE_EXPORT_LIMIT)
+        .await?;
+
+    let max_bytes = state.usage_export_max_bytes;
+    let rows = exported.rows;
+    let (body, emitted_count, bytes_truncated) = tokio::task::spawn_blocking(move || {
+        let _permit = export_permit;
+        render_usage_csv(&rows, max_bytes)
+    })
+    .await
+    .map_err(|err| ServerError::Internal(format!("usage export task failed: {err}")))?;
+    let truncated = exported.truncated || bytes_truncated;
+
+    state
+        .store
+        .append_audit(AuditEvent {
+            actor_id: Some(user.id()),
+            actor_role: user.primary_role_label(),
+            action: "usage.export".to_owned(),
+            resource_kind: "usage_report".to_owned(),
+            resource_id: "csv".to_owned(),
+            metadata: json!({
+                "format": "csv",
+                "exported_count": emitted_count,
+                "exported_bytes": body.len(),
+                "total_matching": exported.total_matching,
+                "truncated": truncated,
+                "from": exported.from.to_string(),
+                "to": exported.to.to_string(),
+                "pipeline_id": params.pipeline_id,
+                "connection_id": params.connection_id,
+                "sink_id": params.sink_id,
+                "include_non_committed": params.include_non_committed,
+            }),
+            ..Default::default()
+        })
+        .await?;
+
+    let truncated_header = if truncated {
+        HeaderValue::from_static("true")
+    } else {
+        HeaderValue::from_static("false")
+    };
+
+    Ok((
+        StatusCode::OK,
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_static("text/csv; charset=utf-8"),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                HeaderValue::from_static("attachment; filename=\"unbak-usage-report.csv\""),
+            ),
+            (header::CACHE_CONTROL, HeaderValue::from_static("no-store")),
+            (
+                header::HeaderName::from_static("x-usage-export-truncated"),
+                truncated_header,
+            ),
+        ],
+        body,
+    )
+        .into_response())
+}
+
 async fn verify_audit(
     user: AuthUser,
     State(state): State<AppState>,
@@ -8363,5 +8555,570 @@ mod draft_probe_mtls_binding_tests {
             .expect("unauth req");
         let unauth_resp = app.clone().oneshot(unauth_req).await.expect("unauth resp");
         assert_eq!(unauth_resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    async fn setup_usage_test_fixture(
+        app: &Router,
+        admin_token: &str,
+        approver_token: &str,
+    ) -> (uuid::Uuid, uuid::Uuid, uuid::Uuid) {
+        use uuid::Uuid;
+        let (st, conn) = send_json(
+            app,
+            Method::POST,
+            "/api/connections",
+            admin_token,
+            json!({
+                "name": "usage-conn",
+                "kind": "mssql_bak",
+                "config": { "path": "/tmp/usage.bak" }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{conn}");
+        let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+        let (st, sink) = send_json(
+            app,
+            Method::POST,
+            "/api/sinks",
+            admin_token,
+            json!({
+                "name": "usage-sink",
+                "kind": "clickhouse",
+                "config": { "endpoint": "http://127.0.0.1:8123", "database": "lake" }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{sink}");
+        let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink id");
+
+        let (st, policy) = send_json(
+            app,
+            Method::POST,
+            "/api/policies",
+            admin_token,
+            json!({
+                "name": "usage-policy",
+                "description": "Synthetic usage policy",
+                "environment": "lower-env",
+                "target_mode": "raw",
+                "connection_id": conn_id,
+                "sink_id": sink_id
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{policy}");
+        let policy_id: Uuid = serde_json::from_value(policy["id"].clone()).expect("policy id");
+
+        let (st, ver) = send_json(
+            app,
+            Method::POST,
+            &format!("/api/policies/{policy_id}/versions"),
+            admin_token,
+            json!({
+                "definition": {
+                    "tables": [{
+                        "schema_name": "dbo",
+                        "table_name": "orders",
+                        "columns": [{ "column": "id", "action": "keep", "classification": "public" }],
+                        "row_rules": []
+                    }]
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{ver}");
+
+        let sub_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("/api/policies/{policy_id}/versions/1/submit"))
+            .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+            .body(Body::empty())
+            .expect("submit req");
+        assert_eq!(
+            app.clone().oneshot(sub_req).await.expect("submit").status(),
+            StatusCode::OK
+        );
+
+        let (app_st, app_val) = send_json(
+            app,
+            Method::POST,
+            &format!("/api/policies/{policy_id}/versions/1/approve"),
+            approver_token,
+            json!({ "comment": "approved for usage tests" }),
+        )
+        .await;
+        assert_eq!(app_st, StatusCode::OK, "{app_val}");
+
+        (conn_id, sink_id, policy_id)
+    }
+
+    async fn run_and_commit_pipeline(
+        app: &Router,
+        admin_token: &str,
+        pipeline_id: uuid::Uuid,
+        rows_in: u64,
+        rows_out: u64,
+        bytes_written: u64,
+    ) -> uuid::Uuid {
+        use uuid::Uuid;
+        let (st, run_val) = send_json(
+            app,
+            Method::POST,
+            &format!("/api/pipelines/{pipeline_id}/runs"),
+            admin_token,
+            json!({}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED, "{run_val}");
+        let run_id: Uuid = serde_json::from_value(run_val["id"].clone()).expect("run id");
+
+        let mut remaining = (rows_in, rows_out, bytes_written);
+        loop {
+            let (lease_st, lease_val) = send_json(
+                app,
+                Method::POST,
+                "/api/worker/lease",
+                admin_token,
+                json!({ "worker_id": "usage-worker-1", "lease_ttl_secs": 60 }),
+            )
+            .await;
+            assert_eq!(lease_st, StatusCode::OK, "{lease_val}");
+            if lease_val["partition"].is_null() {
+                break;
+            }
+            let part_row_id: Uuid =
+                serde_json::from_value(lease_val["partition"]["id"].clone()).expect("part id");
+            let part_hex = lease_val["partition"]["partition_id"]
+                .as_str()
+                .expect("part hex")
+                .to_owned();
+            let (part_in, part_out, part_bytes) = remaining;
+            remaining = (0, 0, 0);
+
+            let (comp_st, comp_val) = send_json(
+                app,
+                Method::POST,
+                &format!("/api/worker/partitions/{part_row_id}/complete"),
+                admin_token,
+                json!({
+                    "worker_id": "usage-worker-1",
+                    "write_manifest": {
+                        "partition_id": part_hex,
+                        "rows_in": part_in,
+                        "rows_out": part_out,
+                        "bytes_written": part_bytes,
+                        "artifact_ids": [format!("part-{part_row_id}.parquet")]
+                    },
+                    "lineage": []
+                }),
+            )
+            .await;
+            assert_eq!(comp_st, StatusCode::OK, "{comp_val}");
+        }
+
+        let (commit_st, commit_val) = send_json(
+            app,
+            Method::POST,
+            &format!("/api/runs/{run_id}/commit"),
+            admin_token,
+            json!({ "commit_id": format!("commit-{run_id}"), "leak_scan_passed": true }),
+        )
+        .await;
+        assert_eq!(commit_st, StatusCode::OK, "{commit_val}");
+        run_id
+    }
+
+    #[tokio::test]
+    async fn usage_summary_empty_workspace_validation_and_rbac() {
+        use crate::models::UsageSummaryResponse;
+        use uuid::Uuid;
+        let store: Arc<dyn MetadataStore> = Arc::new(InMemoryStore::new());
+        let pass = format!("Synth!UsageRbac{}#9", Uuid::new_v4());
+        let hash = hash_password(&secret_string(&pass)).expect("hash");
+        store
+            .create_user(NewUser {
+                username: "usage.admin".to_owned(),
+                display_name: "Usage Admin".to_owned(),
+                password_hash: hash.clone(),
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("create admin");
+        let no_catalog_user = store
+            .create_user(NewUser {
+                username: "usage.nocat".to_owned(),
+                display_name: "No Catalog".to_owned(),
+                password_hash: hash,
+                roles: vec![],
+            })
+            .await
+            .expect("create no-catalog user");
+        let app = build_router(AppState::new(store.clone()));
+
+        let login = |username: &str| {
+            let app = app.clone();
+            let username = username.to_owned();
+            let pass = pass.clone();
+            async move {
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "username": username, "password": pass }).to_string(),
+                    ))
+                    .expect("login req");
+                let resp = app.oneshot(req).await.expect("login resp");
+                assert_eq!(resp.status(), StatusCode::OK);
+                let val: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                        .await
+                        .expect("body"),
+                )
+                .expect("json");
+                val["access_token"].as_str().expect("token").to_owned()
+            }
+        };
+
+        let admin_token = login("usage.admin").await;
+        let nocat_token = login(&no_catalog_user.username).await;
+
+        // Empty workspace returns zeroed totals
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/usage/summary")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let summary: UsageSummaryResponse = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("summary");
+        assert_eq!(summary.total_runs, 0);
+        assert_eq!(summary.rows_in, 0);
+        assert_eq!(summary.rows_out, 0);
+        assert_eq!(summary.bytes_written, 0);
+        assert!(summary.pipelines.is_empty());
+        assert!(summary.tables.is_empty());
+
+        // Inverted date range returns 422
+        let bad_range = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/usage/summary?from=2026-12-20T00:00:00Z&to=2026-12-10T00:00:00Z")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(bad_range.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        // User without catalog:read receives 403 from both endpoints
+        for uri in ["/api/usage/summary", "/api/usage/export"] {
+            let forbidden = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method(Method::GET)
+                        .uri(uri)
+                        .header(header::AUTHORIZATION, format!("Bearer {nocat_token}"))
+                        .body(Body::empty())
+                        .expect("req"),
+                )
+                .await
+                .expect("resp");
+            assert_eq!(forbidden.status(), StatusCode::FORBIDDEN, "uri={uri}");
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_summary_and_export_deleted_pipeline_date_filter_and_csv_sanitization() {
+        use crate::api::USAGE_CSV_HEADER;
+        use crate::models::UsageSummaryResponse;
+        use crate::store::AuditListParams;
+        use uuid::Uuid;
+        let store: Arc<dyn MetadataStore> = Arc::new(InMemoryStore::new());
+        let pass = format!("Synth!UsageAgg{}#9", Uuid::new_v4());
+        let hash = hash_password(&secret_string(&pass)).expect("hash");
+        store
+            .create_user(NewUser {
+                username: "uagg.admin".to_owned(),
+                display_name: "Uagg Admin".to_owned(),
+                password_hash: hash.clone(),
+                roles: vec![Role::Admin],
+            })
+            .await
+            .expect("admin");
+        store
+            .create_user(NewUser {
+                username: "uagg.approver".to_owned(),
+                display_name: "Uagg Approver".to_owned(),
+                password_hash: hash,
+                roles: vec![Role::Approver],
+            })
+            .await
+            .expect("approver");
+        let app = build_router(AppState::new(store.clone()));
+
+        let login = |username: &str| {
+            let app = app.clone();
+            let username = username.to_owned();
+            let pass = pass.clone();
+            async move {
+                let req = Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        json!({ "username": username, "password": pass }).to_string(),
+                    ))
+                    .expect("login req");
+                let resp = app.oneshot(req).await.expect("login resp");
+                let val: Value = serde_json::from_slice(
+                    &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                        .await
+                        .expect("body"),
+                )
+                .expect("json");
+                val["access_token"].as_str().expect("token").to_owned()
+            }
+        };
+
+        let admin_token = login("uagg.admin").await;
+        let approver_token = login("uagg.approver").await;
+        let (conn_id, sink_id, policy_id) =
+            setup_usage_test_fixture(&app, &admin_token, &approver_token).await;
+
+        let (st1, p1) = send_json(
+            &app,
+            Method::POST,
+            "/api/pipelines",
+            &admin_token,
+            json!({
+                "name": "Orders Sync",
+                "connection_id": conn_id,
+                "policy_id": policy_id,
+                "policy_version": 1,
+                "sink_id": sink_id,
+                "target_mode": "raw"
+            }),
+        )
+        .await;
+        assert_eq!(st1, StatusCode::CREATED, "{p1}");
+        let p1_id: Uuid = serde_json::from_value(p1["id"].clone()).expect("p1 id");
+
+        let (st2, p2) = send_json(
+            &app,
+            Method::POST,
+            "/api/pipelines",
+            &admin_token,
+            json!({
+                "name": "=CMD|' /C calc'!A0",
+                "connection_id": conn_id,
+                "policy_id": policy_id,
+                "policy_version": 1,
+                "sink_id": sink_id,
+                "target_mode": "raw"
+            }),
+        )
+        .await;
+        assert_eq!(st2, StatusCode::CREATED, "{p2}");
+        let p2_id: Uuid = serde_json::from_value(p2["id"].clone()).expect("p2 id");
+
+        let _ = run_and_commit_pipeline(&app, &admin_token, p1_id, 1000, 950, 4096).await;
+        let _ = run_and_commit_pipeline(&app, &admin_token, p2_id, 500, 500, 2048).await;
+
+        // Start a non-committed run on p1 (left in Planned status)
+        let (st, _) = send_json(
+            &app,
+            Method::POST,
+            &format!("/api/pipelines/{p1_id}/runs"),
+            &admin_token,
+            json!({}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::CREATED);
+
+        // Delete p2 — its committed run must still appear via snapshotted pipeline_name
+        let (del_st, _) = send_json(
+            &app,
+            Method::DELETE,
+            &format!("/api/pipelines/{p2_id}"),
+            &admin_token,
+            json!({}),
+        )
+        .await;
+        assert_eq!(del_st, StatusCode::OK);
+
+        // Summary default excludes non-committed run and includes deleted pipeline
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/usage/summary")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        assert_eq!(resp.status(), StatusCode::OK);
+        let summary: UsageSummaryResponse = serde_json::from_slice(
+            &axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("summary");
+        assert_eq!(summary.total_runs, 2);
+        assert_eq!(summary.rows_in, 1500);
+        assert_eq!(summary.rows_out, 1450);
+        assert_eq!(summary.bytes_written, 6144);
+        assert_eq!(summary.pipelines.len(), 2);
+        assert!(summary.pipelines.iter().any(|p| p.deleted
+            && p.pipeline_id.is_none()
+            && p.pipeline_name == "=CMD|' /C calc'!A0"));
+        assert_eq!(summary.tables.len(), 1);
+        assert_eq!(summary.tables[0].table_schema, "dbo");
+        assert_eq!(summary.tables[0].table_name, "orders");
+        assert_eq!(summary.tables[0].run_count, 2);
+        assert_eq!(summary.tables[0].bytes_written, 6144);
+
+        // include_non_committed=true includes the planned run
+        let resp_all = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/usage/summary?include_non_committed=true")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        let summary_all: UsageSummaryResponse = serde_json::from_slice(
+            &axum::body::to_bytes(resp_all.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("summary_all");
+        assert_eq!(summary_all.total_runs, 3);
+
+        // Future date filter excludes all runs
+        let resp_empty = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/usage/summary?from=2099-01-01T00:00:00Z&to=2099-01-31T00:00:00Z")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("resp");
+        let summary_future: UsageSummaryResponse = serde_json::from_slice(
+            &axum::body::to_bytes(resp_empty.into_body(), usize::MAX)
+                .await
+                .expect("body"),
+        )
+        .expect("summary_future");
+        assert_eq!(summary_future.total_runs, 0);
+
+        // Export CSV neutralizes formula injection and records usage.export audit event
+        let csv_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri("/api/usage/export")
+                    .header(header::AUTHORIZATION, format!("Bearer {admin_token}"))
+                    .body(Body::empty())
+                    .expect("req"),
+            )
+            .await
+            .expect("csv resp");
+        assert_eq!(csv_resp.status(), StatusCode::OK);
+        assert_eq!(
+            csv_resp.headers().get(header::CONTENT_TYPE).unwrap(),
+            "text/csv; charset=utf-8"
+        );
+        assert_eq!(
+            csv_resp.headers().get(header::CONTENT_DISPOSITION).unwrap(),
+            "attachment; filename=\"unbak-usage-report.csv\""
+        );
+        assert_eq!(
+            csv_resp.headers().get("x-usage-export-truncated").unwrap(),
+            "false"
+        );
+        let csv_text = String::from_utf8(
+            axum::body::to_bytes(csv_resp.into_body(), usize::MAX)
+                .await
+                .expect("body")
+                .to_vec(),
+        )
+        .expect("utf8");
+        assert!(csv_text.starts_with(USAGE_CSV_HEADER));
+        assert!(
+            csv_text.contains("'=CMD|' /C calc'!A0"),
+            "formula-injection pipeline name must be neutralized with leading single quote: {csv_text}"
+        );
+
+        let audit = store
+            .list_audit(AuditListParams {
+                action: Some("usage.export".to_owned()),
+                ..Default::default()
+            })
+            .await
+            .expect("list audit");
+        assert_eq!(audit.total, 1);
+        assert_eq!(audit.entries[0].resource_kind, "usage_report");
+    }
+
+    #[test]
+    fn render_usage_csv_truncates_at_max_bytes_and_sanitizes_cells() {
+        use crate::api::render_usage_csv;
+        use crate::models::{PlannedReadMode, RunStatus, UsageExportRow};
+        use jiff::Timestamp;
+        use uuid::Uuid;
+        let now = Timestamp::now();
+        let rows: Vec<UsageExportRow> = (0..5)
+            .map(|idx| UsageExportRow {
+                run_id: Uuid::new_v4(),
+                pipeline_name: if idx == 0 {
+                    "+SUM(1,2)".to_owned()
+                } else {
+                    format!("Pipeline {idx}")
+                },
+                read_mode: PlannedReadMode::Selective,
+                table_schema: "dbo".to_owned(),
+                table_name: format!("table_{idx}"),
+                status: RunStatus::Committed,
+                started_at: now,
+                finished_at: Some(now),
+                rows_in: 100,
+                rows_out: 100,
+                bytes_written: 1024,
+            })
+            .collect();
+        let (csv, emitted, truncated) = render_usage_csv(&rows, 320);
+        assert!(truncated, "expected byte cap truncation");
+        assert!(emitted >= 1 && emitted < rows.len());
+        assert!(csv.contains("'+SUM(1,2)"));
     }
 }

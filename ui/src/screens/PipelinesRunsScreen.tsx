@@ -1388,6 +1388,24 @@ export function PipelinesRunsScreen({
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    {onNavigate && (
+                      <OutlinedButton
+                        data-testid="pipelines-usage-report-btn"
+                        onClick={() => {
+                          const params: Record<string, string> = {};
+                          if (routePipelineId) params.pipelineId = routePipelineId;
+                          if (effectiveConnectionFilter) {
+                            params.connectionId = effectiveConnectionFilter;
+                          }
+                          if (effectiveSinkFilter) params.sinkId = effectiveSinkFilter;
+                          onNavigate({ screen: 'usage', params });
+                        }}
+                        className="whitespace-nowrap shrink-0"
+                      >
+                        <ChartColumn className="h-3.5 w-3.5" aria-hidden="true" />
+                        Usage report
+                      </OutlinedButton>
+                    )}
                     <OutlinedButton
                       ref={importJsonButtonRef}
                       disabled={!canCreate}

@@ -316,7 +316,7 @@ describe('AppShell', () => {
     // Only one Primary navigation landmark is exposed while the drawer is open.
     expect(screen.getAllByRole('navigation')).toHaveLength(1);
     const drawerNav = within(drawer).getByRole('navigation', { name: 'Primary navigation' });
-    expect(within(drawerNav).getAllByRole('link')).toHaveLength(12);
+    expect(within(drawerNav).getAllByRole('link')).toHaveLength(13);
 
     // Escape closes the drawer and restores focus to the trigger button.
     await user.keyboard('{Escape}');

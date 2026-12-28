@@ -259,3 +259,7 @@ export type RealtimeEventKind = Schemas['RealtimeEventKind'];
 export type EventSeverity = Schemas['EventSeverity'];
 export type RealtimeEventRouteContext = Schemas['RealtimeEventRouteContext'];
 export type RealtimeEvent = Schemas['RealtimeEvent'];
+
+export type PipelineUsageRollup = Schemas['PipelineUsageRollup'];
+export type TableUsageRollup = Schemas['TableUsageRollup'];
+export type UsageSummaryResponse = Schemas['UsageSummaryResponse'];

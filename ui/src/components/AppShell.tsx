@@ -1,5 +1,6 @@
 import {
   Bell,
+  ChartColumn,
   ChevronDown,
   CirclePlay,
   Database,
@@ -106,6 +107,7 @@ const NAV_ICONS: Record<Exclude<ScreenId, 'account'>, typeof Database> = {
   users: UserCog,
   alerts: Bell,
   security: RotateCcwClock,
+  usage: ChartColumn,
   system: Server,
 };
 

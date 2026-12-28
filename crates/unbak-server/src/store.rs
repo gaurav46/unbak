@@ -8,7 +8,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64, STANDARD_NO_PAD as B64_NO_PAD};
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use unbak_core::SecretBytes;
@@ -77,10 +77,11 @@ use crate::models::{
     UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
     UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
     UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation, UserProfile,
-    ValidateInvitationResponse, ValidatePasswordResetResponse, WebhookCustomHeader,
-    WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
-    WorkerStatus, WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportResult, UsageSummaryResponse,
+    UserInvitation, UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse,
+    WebhookCustomHeader, WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary,
+    WorkerFleetTransition, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
+    WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -1128,6 +1129,15 @@ pub const MAX_AUDIT_EXPORT_LIMIT: usize = 10_000;
 /// serialized response body prevents excessive per-request memory allocation alongside the
 /// per-server export concurrency semaphore.
 pub const MAX_AUDIT_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of CSV rows returned by a single `GET /api/usage/export` request.
+pub const MAX_USAGE_EXPORT_LIMIT: usize = 10_000;
+
+/// Maximum response payload size (16 MiB) returned by a single `GET /api/usage/export` request.
+pub const MAX_USAGE_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default lookback window (in days) when `from` is omitted from usage report queries.
+pub const DEFAULT_USAGE_RANGE_DAYS: i64 = 30;
 
 /// Maximum character length of a personal API token name.
 pub const MAX_API_TOKEN_NAME_LEN: usize = 80;
@@ -2291,6 +2301,72 @@ pub struct PipelineListParams {
     pub sink_id: Option<Uuid>,
 }
 
+/// Filter parameters for [`MetadataStore::get_usage_summary`] and
+/// [`MetadataStore::list_usage_export`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageQueryParams {
+    /// Optional inclusive UTC start timestamp (defaults to 30 days before `to`).
+    pub from: Option<Timestamp>,
+    /// Optional inclusive UTC end timestamp (defaults to now).
+    pub to: Option<Timestamp>,
+    /// Optional active pipeline UUID filter.
+    pub pipeline_id: Option<Uuid>,
+    /// Optional source connection UUID filter.
+    pub connection_id: Option<Uuid>,
+    /// Optional target sink UUID filter.
+    pub sink_id: Option<Uuid>,
+    /// Whether to include non-committed runs in addition to committed runs (defaults to `false`).
+    pub include_non_committed: bool,
+}
+
+/// Validated, normalized filter parameters for workspace usage queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NormalizedUsageQueryParams {
+    /// Inclusive UTC start timestamp.
+    pub from: Timestamp,
+    /// Inclusive UTC end timestamp.
+    pub to: Timestamp,
+    /// Optional active pipeline UUID filter.
+    pub pipeline_id: Option<Uuid>,
+    /// Optional source connection UUID filter.
+    pub connection_id: Option<Uuid>,
+    /// Optional target sink UUID filter.
+    pub sink_id: Option<Uuid>,
+    /// Whether non-committed runs are included.
+    pub include_non_committed: bool,
+}
+
+impl UsageQueryParams {
+    /// Resolve default date bounds relative to `now` and reject inverted ranges (`from > to`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Validation`] if `from > to` or if timestamp arithmetic overflows.
+    pub fn normalized(&self, now: Timestamp) -> Result<NormalizedUsageQueryParams> {
+        let to = self.to.unwrap_or(now);
+        let from = match self.from {
+            Some(ts) => ts,
+            None => to
+                .checked_sub(SignedDuration::from_hours(DEFAULT_USAGE_RANGE_DAYS * 24))
+                .map_err(|err| {
+                    ServerError::Validation(format!("invalid usage report date range: {err}"))
+                })?,
+        };
+        if from > to {
+            return Err(ServerError::Validation(
+                "`from` must be less than or equal to `to`".to_owned(),
+            ));
+        }
+        Ok(NormalizedUsageQueryParams {
+            from,
+            to,
+            pipeline_id: self.pipeline_id,
+            connection_id: self.connection_id,
+            sink_id: self.sink_id,
+            include_non_committed: self.include_non_committed,
+        })
+    }
+}
+
 /// Query filters for [`MetadataStore::list_transform_preset_usage`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TransformPresetUsageParams {
@@ -3439,6 +3515,18 @@ pub trait MetadataStore: Send + Sync {
         params: AuditListParams,
         max_rows: usize,
     ) -> Result<AuditExportResult>;
+
+    /// Aggregate workspace row and byte usage on demand across runs and partition manifests for
+    /// `GET /api/usage/summary`.
+    async fn get_usage_summary(&self, params: UsageQueryParams) -> Result<UsageSummaryResponse>;
+
+    /// Return up to `max_rows` (capped at [`MAX_USAGE_EXPORT_LIMIT`]) flat run/table usage rows
+    /// for `GET /api/usage/export`.
+    async fn list_usage_export(
+        &self,
+        params: UsageQueryParams,
+        max_rows: usize,
+    ) -> Result<UsageExportResult>;
 
     /// Perform full SHA-256 hash-chain + NIST FIPS 204 `ML-DSA-65` signature verification across
     /// the audit log.

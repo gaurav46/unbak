@@ -328,7 +328,8 @@ export async function apiDownload<R extends ApiRoute, M extends MethodOf<R>>(
     contentType: response.headers.get('Content-Type') ?? 'application/octet-stream',
     truncated:
       response.headers.get('X-Audit-Export-Truncated')?.toLowerCase() === 'true' ||
-      response.headers.get('X-Run-Logs-Truncated')?.toLowerCase() === 'true',
+      response.headers.get('X-Run-Logs-Truncated')?.toLowerCase() === 'true' ||
+      response.headers.get('X-Usage-Export-Truncated')?.toLowerCase() === 'true',
   };
 }
 
