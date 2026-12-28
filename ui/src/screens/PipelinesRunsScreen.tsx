@@ -5026,11 +5026,12 @@ function RunOptionsModal({
           </div>
         </div>
 
-        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
           <div className="flex items-start gap-2.5">
             <Checkbox
               id="run-options-diagnostic-checkbox"
               data-testid="run-options-diagnostic-checkbox"
+              aria-describedby="run-options-diagnostic-helper"
               checked={canEnableDiagnosticLogs && diagnosticLogging}
               disabled={!canEnableDiagnosticLogs || isSubmitting}
               onChange={(e) => {
@@ -5048,7 +5049,7 @@ function RunOptionsModal({
               >
                 Enable diagnostic logging
               </label>
-              <p className="text-[11px] text-slate-600">
+              <p id="run-options-diagnostic-helper" className="text-[11px] text-slate-600">
                 {canEnableDiagnosticLogs
                   ? 'Retains unredacted data values in envelope-encrypted storage for 24 hours. Credentials stay scrubbed and every diagnostic view or download is audited.'
                   : 'Requires the runs:diagnostic_logs permission to capture unredacted diagnostic logs.'}
@@ -5057,8 +5058,12 @@ function RunOptionsModal({
           </div>
 
           {canEnableDiagnosticLogs && diagnosticLogging && (
-            <div className="space-y-2 pl-6">
-              <FormField id="run-options-diagnostic-reason" label="Diagnostic reason (optional)">
+            <div className="mt-2.5 pl-6">
+              <FormField
+                id="run-options-diagnostic-reason"
+                label="Diagnostic reason (optional)"
+                extraDescribedBy="run-options-diagnostic-expiry"
+              >
                 {(fieldProps) => (
                   <TextInput
                     {...fieldProps}
@@ -5072,18 +5077,26 @@ function RunOptionsModal({
                   />
                 )}
               </FormField>
-              <div className="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-950">
-                <TriangleExclamationPoint
-                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
-                  aria-hidden="true"
-                />
-                <span>
-                  Diagnostic logs expire automatically after 24 hours and are purged while standard
-                  redacted logs remain available.
-                </span>
-              </div>
             </div>
           )}
+
+          <LiveStatusRegion
+            id="run-options-diagnostic-expiry"
+            tone="warning"
+            variant="compact"
+            icon={
+              <TriangleExclamationPoint
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                aria-hidden="true"
+              />
+            }
+            className="mt-2 ml-6 max-w-[calc(100%-1.5rem)] rounded-md px-2.5 py-1.5 text-[11px] font-normal"
+            message={
+              canEnableDiagnosticLogs && diagnosticLogging
+                ? 'Diagnostic logs expire automatically after 24 hours and are purged while standard redacted logs remain available.'
+                : null
+            }
+          />
         </div>
 
         {submitError && (

@@ -161,6 +161,75 @@ describe('PipelinesRunsScreen diagnostic run logs', () => {
     });
   });
 
+  it('links diagnostic logging helper text and announces 24-hour expiry via persistent status region for operator', async () => {
+    const user = userEvent.setup();
+
+    renderAppAs('riley.operator', 'pipelines');
+    await user.click(
+      await screen.findByRole('button', {
+        name: /run with options clinical-lowerenv-to-clickhouse/i,
+      }),
+    );
+
+    const checkbox = await screen.findByTestId('run-options-diagnostic-checkbox');
+    expect(checkbox).toHaveAttribute('aria-describedby', 'run-options-diagnostic-helper');
+
+    const helper = document.getElementById('run-options-diagnostic-helper');
+    expect(helper).not.toBeNull();
+    expect(helper).toHaveTextContent(
+      /Retains unredacted data values in envelope-encrypted storage for 24 hours/i,
+    );
+
+    const expiryStatus = document.getElementById('run-options-diagnostic-expiry');
+    expect(expiryStatus).not.toBeNull();
+    expect(expiryStatus).toHaveAttribute('role', 'status');
+    expect(expiryStatus).toHaveAttribute('aria-live', 'polite');
+    expect(expiryStatus).toHaveAttribute('aria-atomic', 'true');
+    expect(expiryStatus).toHaveTextContent('');
+    expect(screen.queryByTestId('run-options-diagnostic-reason')).not.toBeInTheDocument();
+
+    await user.click(checkbox);
+
+    expect(checkbox).toHaveAttribute('aria-describedby', 'run-options-diagnostic-helper');
+    expect(expiryStatus).toHaveTextContent(
+      'Diagnostic logs expire automatically after 24 hours and are purged while standard redacted logs remain available.',
+    );
+
+    const reasonInput = await screen.findByTestId('run-options-diagnostic-reason');
+    expect(reasonInput).toHaveAttribute('aria-describedby', 'run-options-diagnostic-expiry');
+
+    await user.click(checkbox);
+
+    expect(screen.queryByTestId('run-options-diagnostic-reason')).not.toBeInTheDocument();
+    expect(expiryStatus).toHaveTextContent('');
+  });
+
+  it('links disabled diagnostic checkbox to RBAC helper text for admin without runs:diagnostic_logs', async () => {
+    const user = userEvent.setup();
+
+    renderAppAs('casey.admin', 'pipelines');
+    await user.click(
+      await screen.findByRole('button', {
+        name: /run with options clinical-lowerenv-to-clickhouse/i,
+      }),
+    );
+
+    const checkbox = await screen.findByTestId('run-options-diagnostic-checkbox');
+    expect(checkbox).toBeDisabled();
+    expect(checkbox).toHaveAttribute('aria-describedby', 'run-options-diagnostic-helper');
+
+    const helper = document.getElementById('run-options-diagnostic-helper');
+    expect(helper).not.toBeNull();
+    expect(helper).toHaveTextContent(
+      /Requires the runs:diagnostic_logs permission to capture unredacted diagnostic logs/i,
+    );
+
+    const expiryStatus = document.getElementById('run-options-diagnostic-expiry');
+    expect(expiryStatus).not.toBeNull();
+    expect(expiryStatus).toHaveAttribute('role', 'status');
+    expect(expiryStatus).toHaveTextContent('');
+  });
+
   it('switches between Redacted and Diagnostic logs, shows audit/expiry banner, supports split downloads, and evicts diagnostic cache', async () => {
     const user = userEvent.setup();
     const run = makeDiagnosticFailedRun();
