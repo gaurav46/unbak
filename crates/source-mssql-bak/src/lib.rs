@@ -37,6 +37,7 @@ pub mod columnstore;
 pub mod container;
 pub mod error;
 pub mod fuzzy;
+mod le;
 pub mod lob;
 pub mod mtf;
 pub mod page;

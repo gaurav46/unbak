@@ -68,9 +68,8 @@ fn sample_unit_signed(
 ) -> Result<f64> {
     let bits = if let Some(prefix) = consistent_prefix {
         let digest = Zeroizing::new(prefix.finalize_with(&[canonical_value_bytes]));
-        u64::from_be_bytes([
-            digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-        ])
+        let (chunks, _) = digest.as_chunks::<8>();
+        u64::from_be_bytes(chunks[0])
     } else {
         scratch.next_u64(column)?
     };
