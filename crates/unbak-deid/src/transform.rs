@@ -22,8 +22,8 @@ use unbak_policy::{
 use unbak_types::LogicalType;
 
 use crate::categorical::{
-    CategoricalProfile, CategoricalProfiler, CompiledCategoricalPrefixes, WeightedCategoryTable,
-    categorical_array_with_profile, custom_categorical_array_with_table,
+    CategoricalProfile, CategoricalProfiler, CompiledCategoricalPrefixes, EncodedPartitionKeys,
+    WeightedCategoryTable, categorical_array_with_profile, custom_categorical_array_with_table,
 };
 use crate::character_scramble::{
     CompiledCharacterScramblePrefixes, ScrambleScratch, character_scramble_array_with_ref,
@@ -80,6 +80,7 @@ struct BatchDeidStats {
     column_hmac_runtime_rebuilds: usize,
     categorical_rng_seeds: usize,
     scramble_rng_seeds: usize,
+    partition_key_encodes: usize,
 }
 
 #[derive(Debug)]
@@ -156,6 +157,7 @@ struct BatchDeidContext<'a> {
     evaluated_outputs: BTreeMap<&'a str, ArrayRef>,
     date_offsets: BTreeMap<DateOffsetCacheKey<'a>, DateOffsetCache>,
     linked_fake_seeds: BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>,
+    partition_keys: BTreeMap<Vec<(&'a str, bool)>, EncodedPartitionKeys>,
     categorical_rng: CsprngStream,
     noise_rng: NoiseScratch,
     scramble_scratch: ScrambleScratch,
@@ -172,11 +174,54 @@ impl<'a> BatchDeidContext<'a> {
             evaluated_outputs: BTreeMap::new(),
             date_offsets: BTreeMap::new(),
             linked_fake_seeds: BTreeMap::new(),
+            partition_keys: BTreeMap::new(),
             categorical_rng: CsprngStream::default(),
             noise_rng: NoiseScratch::default(),
             scramble_scratch: ScrambleScratch::default(),
             #[cfg(test)]
             stats: BatchDeidStats::default(),
+        }
+    }
+}
+
+fn resolve_encoded_partition_keys<'a, 'b>(
+    cache: &'b mut BTreeMap<Vec<(&'a str, bool)>, EncodedPartitionKeys>,
+    batch: &RecordBatch,
+    evaluated_outputs: &BTreeMap<&'a str, ArrayRef>,
+    column: &str,
+    partition_by: &'a [String],
+    use_evaluated: bool,
+    #[cfg(test)] encode_counter: &mut usize,
+) -> Result<&'b EncodedPartitionKeys> {
+    let cache_key: Vec<(&'a str, bool)> = partition_by
+        .iter()
+        .map(|part_col| {
+            let is_eval = use_evaluated && evaluated_outputs.contains_key(part_col.as_str());
+            (part_col.as_str(), is_eval)
+        })
+        .collect();
+    match cache.entry(cache_key) {
+        Entry::Occupied(occ) => Ok(occ.into_mut()),
+        Entry::Vacant(vac) => {
+            let mut partition_arrays: Vec<&dyn Array> = Vec::with_capacity(partition_by.len());
+            for part_col in partition_by {
+                if use_evaluated && let Some(evaluated) = evaluated_outputs.get(part_col.as_str()) {
+                    partition_arrays.push(evaluated.as_ref());
+                } else if let Some(col_arr) = batch.column_by_name(part_col) {
+                    partition_arrays.push(col_arr.as_ref());
+                } else {
+                    return Err(DeidError::MissingColumn {
+                        column: part_col.clone(),
+                    });
+                }
+            }
+            let encoded =
+                EncodedPartitionKeys::encode(column, &partition_arrays, batch.num_rows())?;
+            #[cfg(test)]
+            {
+                *encode_counter += 1;
+            }
+            Ok(vac.insert(encoded))
         }
     }
 }
@@ -375,6 +420,25 @@ impl DeidTransform {
     /// distinct value limit, or [`DeidError::MissingColumn`] / [`DeidError::UnsupportedType`] if
     /// the batch schema does not match the compiled plan.
     pub fn profile_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        self.profile_batch_impl(
+            batch,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    fn profile_batch_with_stats(&mut self, batch: &RecordBatch) -> Result<BatchDeidStats> {
+        let mut stats = BatchDeidStats::default();
+        self.profile_batch_impl(batch, Some(&mut stats))?;
+        Ok(stats)
+    }
+
+    fn profile_batch_impl(
+        &mut self,
+        batch: &RecordBatch,
+        #[cfg(test)] stats_out: Option<&mut BatchDeidStats>,
+    ) -> Result<()> {
         if self.categorical_profilers.is_empty() {
             return Ok(());
         }
@@ -388,17 +452,22 @@ impl DeidTransform {
         }
 
         #[cfg(test)]
-        let mut exclusion_stats = BatchDeidStats::default();
+        let mut stats = BatchDeidStats::default();
         let filtered = self.apply_exclusions(
             batch,
             #[cfg(test)]
-            &mut exclusion_stats,
+            &mut stats,
         )?;
         if filtered.num_rows() == 0 {
+            #[cfg(test)]
+            if let Some(slot) = stats_out {
+                *slot = stats;
+            }
             return Ok(());
         }
 
         let filtered_index = index_schema_fields(filtered.schema_ref().as_ref());
+        let mut encoded_partitions_cache: HashMap<&[String], EncodedPartitionKeys> = HashMap::new();
         for (col_name, entry) in &mut self.categorical_profilers {
             let col_idx = filtered_index
                 .get(col_name.as_str())
@@ -406,22 +475,48 @@ impl DeidTransform {
                 .ok_or_else(|| DeidError::MissingColumn {
                     column: col_name.clone(),
                 })?;
-            let mut partition_arrays: Vec<&dyn Array> =
-                Vec::with_capacity(entry.partition_by.len());
-            for part_col in &entry.partition_by {
-                let part_idx = filtered_index
-                    .get(part_col.as_str())
-                    .copied()
-                    .ok_or_else(|| DeidError::MissingColumn {
-                        column: part_col.clone(),
-                    })?;
-                partition_arrays.push(filtered.column(part_idx).as_ref());
+            if entry.partition_by.is_empty() {
+                entry
+                    .profiler
+                    .observe_array(col_name, filtered.column(col_idx).as_ref())?;
+                continue;
             }
-            entry.profiler.observe_array_with_partitions(
+            let encoded = match encoded_partitions_cache.entry(entry.partition_by.as_slice()) {
+                std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    let mut partition_arrays: Vec<&dyn Array> =
+                        Vec::with_capacity(entry.partition_by.len());
+                    for part_col in &entry.partition_by {
+                        let part_idx =
+                            filtered_index
+                                .get(part_col.as_str())
+                                .copied()
+                                .ok_or_else(|| DeidError::MissingColumn {
+                                    column: part_col.clone(),
+                                })?;
+                        partition_arrays.push(filtered.column(part_idx).as_ref());
+                    }
+                    let encoded = EncodedPartitionKeys::encode(
+                        col_name,
+                        &partition_arrays,
+                        filtered.num_rows(),
+                    )?;
+                    #[cfg(test)]
+                    {
+                        stats.partition_key_encodes += 1;
+                    }
+                    vac.insert(encoded)
+                }
+            };
+            entry.profiler.observe_array_with_encoded_partitions(
                 col_name,
                 filtered.column(col_idx).as_ref(),
-                &partition_arrays,
+                encoded,
             )?;
+        }
+        #[cfg(test)]
+        if let Some(slot) = stats_out {
+            *slot = stats;
         }
         Ok(())
     }
@@ -1376,18 +1471,6 @@ impl DeidTransform {
                     ctx.batch,
                     &mut ctx.entity_keys,
                 )?;
-                let mut partition_arrays: Vec<&dyn Array> = Vec::with_capacity(partition_by.len());
-                for part_col in partition_by {
-                    if let Some(evaluated) = ctx.evaluated_outputs.get(part_col.as_str()) {
-                        partition_arrays.push(evaluated.as_ref());
-                    } else if let Some(col_arr) = ctx.batch.column_by_name(part_col) {
-                        partition_arrays.push(col_arr.as_ref());
-                    } else {
-                        return Err(DeidError::MissingColumn {
-                            column: part_col.clone(),
-                        });
-                    }
-                }
                 let owned_profile;
                 let profile = if let Some(profile) = self.categorical_profiles.get(&col_plan.name) {
                     profile
@@ -1395,21 +1478,25 @@ impl DeidTransform {
                     let cap = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
                     let max_parts = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
                     let mut profiler = CategoricalProfiler::new_partitioned(cap, max_parts);
-                    let mut src_part_arrays: Vec<&dyn Array> =
-                        Vec::with_capacity(partition_by.len());
-                    for part_col in partition_by {
-                        let col_arr = ctx.batch.column_by_name(part_col).ok_or_else(|| {
-                            DeidError::MissingColumn {
-                                column: part_col.clone(),
-                            }
-                        })?;
-                        src_part_arrays.push(col_arr.as_ref());
+                    if partition_by.is_empty() {
+                        profiler.observe_array(&col_plan.name, src_arr.as_ref())?;
+                    } else {
+                        let encoded_raw = resolve_encoded_partition_keys(
+                            &mut ctx.partition_keys,
+                            ctx.batch,
+                            &ctx.evaluated_outputs,
+                            &col_plan.name,
+                            partition_by,
+                            false,
+                            #[cfg(test)]
+                            &mut ctx.stats.partition_key_encodes,
+                        )?;
+                        profiler.observe_array_with_encoded_partitions(
+                            &col_plan.name,
+                            src_arr.as_ref(),
+                            encoded_raw,
+                        )?;
                     }
-                    profiler.observe_array_with_partitions(
-                        &col_plan.name,
-                        src_arr.as_ref(),
-                        &src_part_arrays,
-                    )?;
                     owned_profile = profiler.finish();
                     &owned_profile
                 };
@@ -1421,11 +1508,26 @@ impl DeidTransform {
                 if *consistent && precompiled.is_none() {
                     ctx.stats.column_hmac_runtime_rebuilds += 1;
                 }
+                let encoded_partitions = if partition_by.is_empty() {
+                    None
+                } else {
+                    Some(resolve_encoded_partition_keys(
+                        &mut ctx.partition_keys,
+                        ctx.batch,
+                        &ctx.evaluated_outputs,
+                        &col_plan.name,
+                        partition_by,
+                        true,
+                        #[cfg(test)]
+                        &mut ctx.stats.partition_key_encodes,
+                    )?)
+                };
                 categorical_array_with_profile(
                     &col_plan.name,
                     src_arr.as_ref(),
                     profile,
-                    &partition_arrays,
+                    &[],
+                    encoded_partitions,
                     key_ctx.entity_type,
                     key_ctx.entity_keys,
                     row_indices,
@@ -8140,5 +8242,254 @@ mod tests {
             format!(".{}@example.test", lasts.value(2).to_lowercase())
         );
         assert!(summaries.is_null(2));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn partitioned_categorical_reuses_encoded_keys_across_columns_and_conditionals() {
+        let table = TableId::new("dbo", "SharedPartitionEncounters");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col_meta(0, "region", LogicalType::Utf8, false),
+                col_meta(1, "dept", LogicalType::Utf8, false),
+                col_meta(2, "flag", LogicalType::Utf8, false),
+                col_meta(3, "cat_a", LogicalType::Utf8, true),
+                col_meta(4, "cat_b", LogicalType::Utf8, true),
+                col_meta(5, "cat_c", LogicalType::Utf8, true),
+                col_meta(6, "cat_region_only", LogicalType::Utf8, true),
+            ],
+            primary_key: Vec::new(),
+            foreign_keys: Vec::new(),
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let shared_rule = || ColumnRule::Categorical {
+            max_categories: Some(64),
+            consistent: true,
+            key_ref: Some("k-fake".into()),
+            consistent_with: None,
+            partition_by: vec!["region".into(), "dept".into()],
+            max_partitions: Some(32),
+        };
+        let spec = PolicySpec {
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            id: "shared-partition-cache".into(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table,
+                columns: vec![
+                    ColumnPolicy::new("region", ColumnRule::Keep),
+                    ColumnPolicy::new("dept", ColumnRule::Keep),
+                    ColumnPolicy::new("flag", ColumnRule::Keep),
+                    ColumnPolicy::new("cat_a", shared_rule()),
+                    ColumnPolicy::new("cat_b", shared_rule()),
+                    ColumnPolicy::new("cat_c", shared_rule()),
+                    ColumnPolicy::new(
+                        "cat_region_only",
+                        ColumnRule::Categorical {
+                            max_categories: Some(64),
+                            consistent: true,
+                            key_ref: Some("k-fake".into()),
+                            consistent_with: None,
+                            partition_by: vec!["region".into()],
+                            max_partitions: Some(32),
+                        },
+                    ),
+                ],
+                row_rules: vec![RowRule::ConditionalColumn {
+                    when: RowPredicate::parse("flag = 'special'").expect("pred"),
+                    column: "cat_a".into(),
+                    rule: ColumnRule::Categorical {
+                        max_categories: Some(64),
+                        consistent: false,
+                        key_ref: None,
+                        consistent_with: None,
+                        partition_by: vec!["region".into(), "dept".into()],
+                        max_partitions: Some(32),
+                    },
+                }],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                incremental: None,
+            }],
+        };
+
+        let cls = BTreeMap::from([
+            ("region".to_owned(), ClassificationLabel::Public),
+            ("dept".to_owned(), ClassificationLabel::Public),
+            ("flag".to_owned(), ClassificationLabel::Public),
+            ("cat_a".to_owned(), ClassificationLabel::PhiQuasi),
+            ("cat_b".to_owned(), ClassificationLabel::PhiQuasi),
+            ("cat_c".to_owned(), ClassificationLabel::PhiQuasi),
+            ("cat_region_only".to_owned(), ClassificationLabel::PhiQuasi),
+        ]);
+        let table_plan = PolicyCompiler::compile(&spec, &meta, &cls).expect("compile");
+        let keys = test_keys().await;
+        let mut transform = DeidTransform::from_plan(table_plan, &keys).await.unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("region", DataType::Utf8, false),
+            Field::new("dept", DataType::Utf8, false),
+            Field::new("flag", DataType::Utf8, false),
+            Field::new("cat_a", DataType::Utf8, true),
+            Field::new("cat_b", DataType::Utf8, true),
+            Field::new("cat_c", DataType::Utf8, true),
+            Field::new("cat_region_only", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["East", "East", "West", "West"])),
+                Arc::new(StringArray::from(vec!["Cardio", "Cardio", "Onc", "Onc"])),
+                Arc::new(StringArray::from(vec![
+                    "normal", "special", "normal", "special",
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("A1"),
+                    Some("A2"),
+                    Some("A3"),
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("B1"),
+                    None,
+                    Some("B2"),
+                    Some("B3"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("C1"),
+                    Some("C2"),
+                    Some("C3"),
+                    Some("C4"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("R1"),
+                    Some("R2"),
+                    Some("R3"),
+                    Some("R4"),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let pass1_stats = transform.profile_batch_with_stats(&batch).expect("profile");
+        assert_eq!(
+            pass1_stats.partition_key_encodes, 2,
+            "Pass 1 must encode once per unique partition_by tuple (2 groups across 4 columns)"
+        );
+        transform.finalize_categorical_profiles();
+
+        let (out, pass2_stats) = transform.apply_inner_with_stats(&batch).expect("apply");
+        assert_eq!(
+            pass2_stats.partition_key_encodes, 2,
+            "Pass 2 must encode once per unique partition_by tuple across all columns and conditional slices"
+        );
+        assert_eq!(out.num_rows(), 4);
+        assert!(out.column(3).is_null(3));
+        assert!(out.column(4).is_null(1));
+    }
+
+    #[tokio::test]
+    async fn partitioned_categorical_single_pass_fallback_separates_raw_and_evaluated_keys() {
+        let table = TableId::new("dbo", "FallbackPartitionEncounters");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col_meta(0, "dept", LogicalType::Utf8, false),
+                col_meta(1, "diag", LogicalType::Utf8, true),
+            ],
+            primary_key: Vec::new(),
+            foreign_keys: Vec::new(),
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let spec = PolicySpec {
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            id: "fallback-partition-separation".into(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table,
+                columns: vec![
+                    ColumnPolicy::new(
+                        "dept",
+                        ColumnRule::Categorical {
+                            max_categories: Some(64),
+                            consistent: true,
+                            key_ref: Some("k-fake".into()),
+                            consistent_with: None,
+                            partition_by: Vec::new(),
+                            max_partitions: None,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "diag",
+                        ColumnRule::Categorical {
+                            max_categories: Some(64),
+                            consistent: true,
+                            key_ref: Some("k-fake".into()),
+                            consistent_with: None,
+                            partition_by: vec!["dept".into()],
+                            max_partitions: Some(16),
+                        },
+                    ),
+                ],
+                row_rules: Vec::new(),
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                incremental: None,
+            }],
+        };
+        let cls = BTreeMap::from([
+            ("dept".to_owned(), ClassificationLabel::PhiQuasi),
+            ("diag".to_owned(), ClassificationLabel::PhiQuasi),
+        ]);
+        let table_plan = PolicyCompiler::compile(&spec, &meta, &cls).expect("compile");
+        let keys = test_keys().await;
+        // Intentionally skip profile_batch / finalize_categorical_profiles to exercise single-pass fallback.
+        let transform = DeidTransform::from_plan(table_plan, &keys).await.unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("dept", DataType::Utf8, false),
+            Field::new("diag", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["Cardio", "Onc"])),
+                Arc::new(StringArray::from(vec![Some("I10"), Some("C50")])),
+            ],
+        )
+        .unwrap();
+
+        let (out, stats) = transform.apply_inner_with_stats(&batch).expect("apply");
+        // Single-pass fallback encodes raw ("dept", false) for profiling and evaluated ("dept", true) for resampling.
+        assert_eq!(stats.partition_key_encodes, 2);
+        let out_dept = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let out_diag = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        // Each row's diagnosis must come from the partition bucket matching its evaluated department.
+        for row in 0..out.num_rows() {
+            match out_dept.value(row) {
+                "Cardio" => assert_eq!(out_diag.value(row), "I10"),
+                "Onc" => assert_eq!(out_diag.value(row), "C50"),
+                other => panic!("unexpected evaluated dept {other}"),
+            }
+        }
     }
 }
