@@ -536,7 +536,8 @@ export function GuidedPipelineSetupWizard({
 
   const isSelectedVersionApproved =
     selectedVersionSummary?.state === 'approved' ||
-    (selectedPolicy !== null &&
+    (selectedVersionSummary === null &&
+      selectedPolicy !== null &&
       selectedPolicy.latest_approved_version != null &&
       (selectedVersionNumber === null ||
         selectedPolicy.latest_approved_version === selectedVersionNumber));
@@ -2130,7 +2131,13 @@ export function GuidedPipelineSetupWizard({
             {allVersionsQuery.isLoading && !selectedVersionSummary && !isSelectedVersionApproved ? (
               <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-6 text-xs text-slate-600 flex items-center gap-2">
                 <RefreshCw className="h-4 w-4 animate-spin text-indigo-700" aria-hidden="true" />
-                <span>Loading policy approval status…</span>
+                <h3
+                  ref={stepHeadingRef}
+                  tabIndex={-1}
+                  className="text-xs font-medium text-slate-600 focus-ring-visible"
+                >
+                  Loading policy approval status…
+                </h3>
               </div>
             ) : isSelectedVersionApproved ? (
               <div
