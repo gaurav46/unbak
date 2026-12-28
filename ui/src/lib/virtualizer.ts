@@ -1,4 +1,41 @@
-import type { Key, Rect, Virtualizer } from '@tanstack/react-virtual';
+import {
+  defaultRangeExtractor,
+  type Key,
+  type Range,
+  type Rect,
+  type Virtualizer,
+} from '@tanstack/react-virtual';
+
+/**
+ * Returns a `@tanstack/react-virtual` `rangeExtractor` that delegates to
+ * `defaultRangeExtractor` and ensures the currently pinned index (if valid)
+ * remains included in ascending order without duplicates.
+ */
+export function createFocusPinnedRangeExtractor(
+  getPinnedIndex: () => number | null,
+): (range: Range) => number[] {
+  return (range) => {
+    if (range.count <= 0) {
+      return [];
+    }
+    const indexes = defaultRangeExtractor(range);
+    const pinnedIndex = getPinnedIndex();
+    if (
+      pinnedIndex === null ||
+      !Number.isInteger(pinnedIndex) ||
+      pinnedIndex < 0 ||
+      pinnedIndex >= range.count
+    ) {
+      return indexes;
+    }
+    if (indexes.includes(pinnedIndex)) {
+      return indexes;
+    }
+    const next = [...indexes, pinnedIndex];
+    next.sort((a, b) => a - b);
+    return next;
+  };
+}
 
 /**
  * Observes a virtualizer scroll element's bounding box, falling back per axis
@@ -55,4 +92,18 @@ export function observeWindowRectWithFallback<TItemElement extends Element, TKey
   emit();
   win.addEventListener('resize', emit, { passive: true });
   return () => win.removeEventListener('resize', emit);
+}
+
+/**
+ * Computes an element's vertical offset relative to the document by walking its
+ * `offsetParent` chain and summing each `offsetTop`.
+ */
+export function measureDocumentOffsetTop(node: HTMLElement): number {
+  let top = node.offsetTop;
+  let parent = node.offsetParent;
+  while (parent instanceof HTMLElement) {
+    top += parent.offsetTop;
+    parent = parent.offsetParent;
+  }
+  return top;
 }

@@ -1,6 +1,11 @@
-import { describe, expect, it } from 'vitest';
-import { inferDefaultConnectionCredentialFormat } from '../lib/connectionCredentialFormat';
+import { render, screen, within } from '@testing-library/react';
+import { describe, expect, it, vi } from 'vitest';
 import {
+  inferDefaultConnectionCredentialFormat,
+  resolveDatabaseUsernameGuidance,
+} from '../lib/connectionCredentialFormat';
+import {
+  ConnectionCredentialFields,
   connectionCredentialFieldId,
   createEmptyConnectionCredential,
   validateAndSerializeConnectionCredential,
@@ -44,6 +49,122 @@ describe('inferDefaultConnectionCredentialFormat', () => {
     );
     expect(inferDefaultConnectionCredentialFormat('mssql-bak', 'gs://bucket/prefix')).toBe('raw');
     expect(inferDefaultConnectionCredentialFormat('mssql-bak', '')).toBe('raw');
+  });
+});
+
+describe('resolveDatabaseUsernameGuidance', () => {
+  it('returns ClickHouse username guidance with unbak_writer and default user hint', () => {
+    expect(resolveDatabaseUsernameGuidance('clickhouse')).toEqual({
+      placeholder: 'e.g. unbak_writer',
+      hint: 'Leave blank to use the ClickHouse default user.',
+    });
+    expect(resolveDatabaseUsernameGuidance('  ClickHouse  ')).toEqual({
+      placeholder: 'e.g. unbak_writer',
+      hint: 'Leave blank to use the ClickHouse default user.',
+    });
+  });
+
+  it('returns PostgreSQL username guidance with unbak_ro and postgres default hint', () => {
+    expect(resolveDatabaseUsernameGuidance('postgres')).toEqual({
+      placeholder: 'e.g. unbak_ro',
+      hint: 'Leave blank to default to postgres.',
+    });
+    expect(resolveDatabaseUsernameGuidance('  POSTGRES  ')).toEqual({
+      placeholder: 'e.g. unbak_ro',
+      hint: 'Leave blank to default to postgres.',
+    });
+  });
+
+  it('returns neutral guidance when connector kind is absent or unrecognized', () => {
+    const expected = {
+      placeholder: 'e.g. unbak_writer or unbak_ro',
+      hint: 'Leave blank to use the engine default (postgres for PostgreSQL, default for ClickHouse).',
+    };
+    expect(resolveDatabaseUsernameGuidance()).toEqual(expected);
+    expect(resolveDatabaseUsernameGuidance(null)).toEqual(expected);
+    expect(resolveDatabaseUsernameGuidance('')).toEqual(expected);
+    expect(resolveDatabaseUsernameGuidance('mssql-bak')).toEqual(expected);
+  });
+});
+
+describe('ConnectionCredentialFields rendering', () => {
+  it('renders connector-tailored database username placeholder and hint without pre-filling value', () => {
+    const { rerender } = render(
+      <ConnectionCredentialFields
+        idPrefix="test-cred"
+        variant="create"
+        value={createEmptyConnectionCredential('database')}
+        onChange={vi.fn()}
+        connectorKind="clickhouse"
+      />,
+    );
+
+    const usernameInput = screen.getByLabelText(/username \(optional\)/i);
+    expect(usernameInput).toHaveValue('');
+    expect(usernameInput).toHaveAttribute('placeholder', 'e.g. unbak_writer');
+    expect(screen.getByText('Leave blank to use the ClickHouse default user.')).toBeInTheDocument();
+    expect(document.body.textContent).not.toMatch(/postgres|unbak_reader/i);
+
+    rerender(
+      <ConnectionCredentialFields
+        idPrefix="test-cred"
+        variant="create"
+        value={createEmptyConnectionCredential('database')}
+        onChange={vi.fn()}
+        connectorKind="postgres"
+      />,
+    );
+    expect(usernameInput).toHaveAttribute('placeholder', 'e.g. unbak_ro');
+    expect(screen.getByText('Leave blank to default to postgres.')).toBeInTheDocument();
+
+    rerender(
+      <ConnectionCredentialFields
+        idPrefix="test-cred"
+        variant="edit"
+        value={createEmptyConnectionCredential('database')}
+        onChange={vi.fn()}
+      />,
+    );
+    expect(usernameInput).toHaveAttribute('placeholder', 'e.g. unbak_writer or unbak_ro');
+    expect(
+      screen.getByText(
+        'Leave blank to use the engine default (postgres for PostgreSQL, default for ClickHouse).',
+      ),
+    ).toBeInTheDocument();
+  });
+
+  it('applies sm:border-l only to index 2 in the credential format picker to avoid doubled left border on mobile', () => {
+    render(
+      <ConnectionCredentialFields
+        idPrefix="test-cred"
+        variant="create"
+        value={createEmptyConnectionCredential('database')}
+        onChange={vi.fn()}
+      />,
+    );
+
+    const formatGroup = screen.getByRole('group', { name: /credential format/i });
+    const buttons = within(formatGroup).getAllByRole('button');
+    expect(buttons).toHaveLength(4);
+
+    // Index 0: no left border
+    expect(buttons[0]!.className.split(/\s+/)).not.toContain('border-l');
+    expect(buttons[0]!.className.split(/\s+/)).not.toContain('sm:border-l');
+
+    // Index 1: unconditional left border
+    expect(buttons[1]!.className.split(/\s+/)).toContain('border-l');
+    expect(buttons[1]!.className.split(/\s+/)).toContain('border-outline');
+
+    // Index 2 (Database Credentials): sm:border-l only (no unconditional border-l)
+    const idx2Classes = buttons[2]!.className.split(/\s+/);
+    expect(idx2Classes).not.toContain('border-l');
+    expect(idx2Classes).toContain('sm:border-l');
+    expect(idx2Classes).toContain('sm:border-outline');
+    expect(idx2Classes).toContain('border-t');
+
+    // Index 3: unconditional left border
+    expect(buttons[3]!.className.split(/\s+/)).toContain('border-l');
+    expect(buttons[3]!.className.split(/\s+/)).toContain('border-outline');
   });
 });
 

@@ -1,4 +1,4 @@
-import { memo, useCallback, useId, useMemo, useRef, useState } from 'react';
+import { memo, useCallback, useId, useMemo, useRef, useState, type RefObject } from 'react';
 import {
   CircleMinus,
   CirclePlus,
@@ -28,7 +28,7 @@ import {
   formatColumnAction,
 } from '../lib/presentation';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
-import { ActionButton, OutlinedButton, Select, Heading } from './FormControls';
+import { ActionButton, FormField, OutlinedButton, Select, Heading } from './FormControls';
 import { LoadingStatus } from './LiveStatusRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { VirtualizedList } from './VirtualizedList';
@@ -255,13 +255,23 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
               : 'Removes stale column rule from the staged draft policy.'}
         </p>
       ) : row.editable ? (
-        <div className="space-y-1.5 pl-5">
-          <div className="flex items-center justify-between gap-3">
-            <label htmlFor={actionSelectId} className="text-xs text-slate-600">
-              {labelText}
-            </label>
+        <FormField
+          id={actionSelectId}
+          layout="row"
+          className="space-y-1.5 pl-5"
+          label={labelText}
+          hint={
+            row.forbidden_actions.length > 0
+              ? `Blocked in lower-env: ${row.forbidden_actions.map(formatColumnAction).join(', ')}`
+              : environment === 'lower-env' && isSensitiveLabel(row.classification)
+                ? 'All transforms allowed in lower-env'
+                : undefined
+          }
+          hintTestId={`apply-drift-blocked-note-${row.column_name ?? row.table_name}`}
+        >
+          {(controlProps) => (
             <Select
-              id={actionSelectId}
+              {...controlProps}
               aria-label={`${labelText} for ${identifier}`}
               value={currentValue}
               disabled={disabled}
@@ -274,27 +284,8 @@ const ApplyDriftPreviewRow = memo(function ApplyDriftPreviewRow({
                 </option>
               ))}
             </Select>
-          </div>
-
-          {row.forbidden_actions.length > 0 ? (
-            <p
-              data-testid={`apply-drift-blocked-note-${row.column_name ?? row.table_name}`}
-              className="text-[11px] text-slate-600"
-            >
-              Blocked in lower-env: {row.forbidden_actions.map(formatColumnAction).join(', ')}
-            </p>
-          ) : (
-            environment === 'lower-env' &&
-            isSensitiveLabel(row.classification) && (
-              <p
-                data-testid={`apply-drift-blocked-note-${row.column_name ?? row.table_name}`}
-                className="text-[11px] text-slate-600"
-              >
-                All transforms allowed in lower-env
-              </p>
-            )
           )}
-        </div>
+        </FormField>
       ) : (
         <p className="pl-5 text-xs text-slate-600">
           Preserves existing policy rule in the staged draft.
@@ -310,6 +301,7 @@ export interface ApplyDriftToDraftDrawerProps {
   changes: readonly SchemaChange[];
   candidatePolicies: readonly Policy[];
   defaultPolicyId: string | null;
+  returnFocusRef?: RefObject<HTMLElement | null>;
   onClose: () => void;
   onStaged: (result: ApplySchemaChangesToDraftResponse, firstTableKey: string | undefined) => void;
 }
@@ -320,6 +312,7 @@ export function ApplyDriftToDraftDrawer({
   changes,
   candidatePolicies,
   defaultPolicyId,
+  returnFocusRef,
   onClose,
   onStaged,
 }: ApplyDriftToDraftDrawerProps) {
@@ -331,6 +324,7 @@ export function ApplyDriftToDraftDrawer({
       changes={changes}
       candidatePolicies={candidatePolicies}
       defaultPolicyId={defaultPolicyId}
+      returnFocusRef={returnFocusRef}
       onClose={onClose}
       onStaged={onStaged}
     />
@@ -341,6 +335,7 @@ function ApplyDriftToDraftDrawerContent({
   changes,
   candidatePolicies,
   defaultPolicyId,
+  returnFocusRef,
   onClose,
   onStaged,
 }: Omit<ApplyDriftToDraftDrawerProps, 'open' | 'openKey'>) {
@@ -475,6 +470,7 @@ function ApplyDriftToDraftDrawerContent({
       onClose={applyMutation.isPending ? () => {} : onClose}
       labelledBy={titleId}
       initialFocusRef={closeBtnRef}
+      returnFocusRef={returnFocusRef}
       widthClassName="max-w-[440px]"
       bodyClassName="px-5 py-4 space-y-4"
       header={

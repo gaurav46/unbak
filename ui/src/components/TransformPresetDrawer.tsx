@@ -90,6 +90,7 @@ import {
   formatNoMatchFallback,
   formatParseErrorFallback,
   getConsistentWithFromParams,
+  getFindAndReplaceValidationError,
   inspectRegexPattern,
   isLowerEnvLeafActionBlocked,
   LEAF_COLUMN_ACTIONS,
@@ -915,10 +916,17 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     );
   };
 
+  const findAndReplaceValidationError = getFindAndReplaceValidationError(
+    effectiveRule.action,
+    params,
+  );
+  const hasInvalidFindAndReplace = findAndReplaceValidationError !== null;
+
   const isApplyOverrideDisabled =
     !draftPredicate.trim() ||
     hasActiveLinkGroupError ||
     hasInvalidTemplate ||
+    hasInvalidFindAndReplace ||
     (!isTemplateAction && canPreview && (Boolean(previewError) || isPreviewLoading));
 
   const handleApplyOverride = () => {
@@ -937,6 +945,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       return;
     }
     if (hasInvalidTemplate) {
+      return;
+    }
+    if (hasInvalidFindAndReplace) {
+      setPredicateError(null);
+      setOverrideError(findAndReplaceValidationError);
       return;
     }
     if (!isTemplateAction && canPreview && (Boolean(previewError) || isPreviewLoading)) {
@@ -995,6 +1008,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (hasActiveLinkGroupError) {
       setPresetNameError(null);
       setPresetError(INVALID_LINK_GROUP_PRESET_ERROR);
+      return;
+    }
+    if (hasInvalidFindAndReplace) {
+      setPresetNameError(null);
+      setPresetError(findAndReplaceValidationError);
       return;
     }
     const resolvedParams = resolvePendingNumericParams();
@@ -2519,7 +2537,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
               </OutlinedButton>
               <ActionButton
                 type="submit"
-                disabled={hasActiveLinkGroupError || hasInvalidTemplate}
+                disabled={hasActiveLinkGroupError || hasInvalidTemplate || hasInvalidFindAndReplace}
                 pending={createPreset.isPending || updatePreset.isPending}
                 pendingLabel="Saving…"
                 preserveFocusWhenPending

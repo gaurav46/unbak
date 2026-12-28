@@ -27,6 +27,7 @@ import {
   formatFakeKind,
   formatTransformParamsForDiff,
   getConsistentWithFromParams,
+  getFindAndReplaceValidationError,
   inspectRegexPattern,
   isLowerEnvLeafActionBlocked,
   isRegexGroupActionBlockedInLowerEnv,
@@ -35,6 +36,7 @@ import {
   seedTransformParamsForAction,
   stripConsistentWithFromParams,
   summarizeColumnParams,
+  validateFindAndReplaceParams,
   validateLinkGroupName,
   validateRustRegexPattern,
 } from './transformParams';
@@ -1851,6 +1853,246 @@ describe('policyJson and policyDiff with transform_params', () => {
       stripped.regex_rules[0].groups[0].transform_params.max_days = 999;
     }
     expect(input).toEqual(snapshot);
+  });
+
+  describe('validateFindAndReplaceParams and mock parity', () => {
+    it('requires non-empty find while allowing empty replace for text deletion', () => {
+      const emptyLiteral = validateFindAndReplaceParams({
+        find: '',
+        replace: '',
+        use_regex: false,
+      });
+      expect(emptyLiteral.valid).toBe(false);
+      expect(emptyLiteral.findError).toMatch(/find text is required/i);
+      expect(emptyLiteral.replaceError).toBeNull();
+
+      const emptyRegex = validateFindAndReplaceParams({
+        find: '',
+        replace: '',
+        use_regex: true,
+      });
+      expect(emptyRegex.valid).toBe(false);
+      expect(emptyRegex.findError).toMatch(/regular expression pattern is required/i);
+      expect(emptyRegex.replaceError).toBeNull();
+
+      const deleteMatch = validateFindAndReplaceParams({
+        find: 'prod.example.test',
+        replace: '',
+        use_regex: false,
+      });
+      expect(deleteMatch).toEqual({ findError: null, replaceError: null, valid: true });
+    });
+
+    it('accepts Rust inline flags and named captures while rejecting lookarounds and backreferences', () => {
+      expect(
+        validateFindAndReplaceParams({
+          find: '(?i)prod\\.(?P<env>[a-z]+)\\.example',
+          replace: 'staging.example',
+          use_regex: true,
+        }),
+      ).toEqual({ findError: null, replaceError: null, valid: true });
+
+      const lookahead = validateFindAndReplaceParams({
+        find: '(?=prod)prod\\.example',
+        replace: 'staging.example',
+        use_regex: true,
+      });
+      expect(lookahead.valid).toBe(false);
+      expect(lookahead.findError).toMatch(/lookahead/i);
+
+      const lookbehind = validateFindAndReplaceParams({
+        find: '(?<=https://)prod\\.example',
+        replace: 'staging.example',
+        use_regex: true,
+      });
+      expect(lookbehind.valid).toBe(false);
+      expect(lookbehind.findError).toMatch(/lookbehind/i);
+
+      const numericBackref = validateFindAndReplaceParams({
+        find: '(prod)\\1',
+        replace: 'staging',
+        use_regex: true,
+      });
+      expect(numericBackref.valid).toBe(false);
+      expect(numericBackref.findError).toMatch(/backreferences/i);
+
+      const namedBackref = validateFindAndReplaceParams({
+        find: '(?P<word>prod)\\k<word>',
+        replace: 'staging',
+        use_regex: true,
+      });
+      expect(namedBackref.valid).toBe(false);
+      expect(namedBackref.findError).toMatch(/backreferences/i);
+    });
+
+    it('enforces UTF-8 byte limits for literal find (4096), regex find (1024), and replace (4096)', () => {
+      // 'é' is 2 UTF-8 bytes (1 UTF-16 code unit): 2048 * 2 = 4096 bytes.
+      const literalAtLimit = 'é'.repeat(2048);
+      const literalOverLimit = `${literalAtLimit}a`;
+      expect(
+        validateFindAndReplaceParams({
+          find: literalAtLimit,
+          replace: literalAtLimit,
+          use_regex: false,
+        }),
+      ).toEqual({ findError: null, replaceError: null, valid: true });
+
+      const literalTooLong = validateFindAndReplaceParams({
+        find: literalOverLimit,
+        replace: literalOverLimit,
+        use_regex: false,
+      });
+      expect(literalTooLong.valid).toBe(false);
+      expect(literalTooLong.findError).toMatch(/4096 bytes/i);
+      expect(literalTooLong.replaceError).toMatch(/4096 bytes/i);
+
+      // 'é' * 512 = 1024 UTF-8 bytes (exact regex limit); +1 ASCII char = 1025 bytes.
+      const regexAtLimit = 'é'.repeat(512);
+      const regexOverLimit = `${regexAtLimit}a`;
+      expect(
+        validateFindAndReplaceParams({
+          find: regexAtLimit,
+          replace: '',
+          use_regex: true,
+        }),
+      ).toEqual({ findError: null, replaceError: null, valid: true });
+
+      const regexTooLong = validateFindAndReplaceParams({
+        find: regexOverLimit,
+        replace: '',
+        use_regex: true,
+      });
+      expect(regexTooLong.valid).toBe(false);
+      expect(regexTooLong.findError).toMatch(/1024 bytes/i);
+    });
+
+    it('detects invalid top-level and nested find_and_replace sub-rules via getFindAndReplaceValidationError', () => {
+      expect(
+        getFindAndReplaceValidationError('find_and_replace', {
+          find: '',
+          replace: '',
+          use_regex: false,
+        }),
+      ).toMatch(/find text is required/i);
+
+      expect(
+        getFindAndReplaceValidationError('json_mask', {
+          path_rules: [
+            {
+              path: '$.host',
+              action: 'find_and_replace',
+              transform_params: { find: '(?=bad)', replace: 'x', use_regex: true },
+            },
+          ],
+          on_parse_error: 'null',
+        }),
+      ).toMatch(/lookahead/i);
+
+      expect(
+        getFindAndReplaceValidationError('html_mask', {
+          path_rules: [
+            {
+              path: '//span/@data-host',
+              action: 'find_and_replace',
+              transform_params: { find: '(?=bad)', replace: 'x', use_regex: true },
+            },
+          ],
+          on_parse_error: 'null',
+        }),
+      ).toMatch(/lookahead/i);
+
+      expect(
+        getFindAndReplaceValidationError('csv_mask', {
+          index_rules: [
+            {
+              index: 0,
+              action: 'find_and_replace',
+              transform_params: { find: '', replace: 'x', use_regex: false },
+            },
+          ],
+          on_parse_error: 'null',
+        }),
+      ).toMatch(/find text is required/i);
+
+      expect(
+        getFindAndReplaceValidationError('csv_mask', {
+          index_rules: [],
+          default_rule: {
+            action: 'find_and_replace',
+            transform_params: { find: 'a', replace: 'x'.repeat(4097), use_regex: false },
+          },
+          on_parse_error: 'null',
+        }),
+      ).toMatch(/4096 bytes/i);
+
+      expect(
+        getFindAndReplaceValidationError('regex_mask', {
+          regex_rules: [
+            {
+              pattern: 'host=([a-z]+)',
+              groups: [
+                {
+                  action: 'find_and_replace',
+                  transform_params: { find: 'a', replace: 'x'.repeat(4097), use_regex: false },
+                },
+              ],
+            },
+          ],
+          replace_all: true,
+          on_no_match: 'null',
+        }),
+      ).toMatch(/4096 bytes/i);
+
+      expect(
+        getFindAndReplaceValidationError('find_and_replace', {
+          find: '(?i)prod',
+          replace: 'staging',
+          use_regex: true,
+        }),
+      ).toBeNull();
+    });
+
+    it('keeps mock validateTransformParams aligned with Rust regex and 4096-byte limits', () => {
+      expect(
+        validateTransformParams(
+          'find_and_replace',
+          'prod-analytics',
+          'public',
+          { find: '(?i)prod', replace: 'staging', use_regex: true },
+          'dbo.hosts.url',
+        ),
+      ).toBeNull();
+
+      expect(
+        validateTransformParams(
+          'find_and_replace',
+          'prod-analytics',
+          'public',
+          { find: '(?=prod)prod', replace: 'staging', use_regex: true },
+          'dbo.hosts.url',
+        ),
+      ).toMatch(/lookahead/i);
+
+      expect(
+        validateTransformParams(
+          'find_and_replace',
+          'prod-analytics',
+          'public',
+          { find: 'é'.repeat(2049), replace: 'x', use_regex: false },
+          'dbo.hosts.url',
+        ),
+      ).toMatch(/literal `find` exceeds maximum of 4096 bytes/i);
+
+      expect(
+        validateTransformParams(
+          'find_and_replace',
+          'prod-analytics',
+          'public',
+          { find: 'prod', replace: 'é'.repeat(2049), use_regex: false },
+          'dbo.hosts.url',
+        ),
+      ).toMatch(/`replace` exceeds maximum of 4096 bytes/i);
+    });
   });
 
   it('seeds, sanitizes, and summarizes csv_mask and html_mask transform params', () => {
