@@ -49,6 +49,7 @@ export function createPinnedRangeExtractor(
  * Returns a `@tanstack/react-virtual` `rangeExtractor` that delegates to
  * `defaultRangeExtractor` and ensures the currently pinned index (if valid)
  * remains included in ascending order without duplicates.
+ * @testOnly
  */
 export function createFocusPinnedRangeExtractor(
   getPinnedIndex: () => number | null,
