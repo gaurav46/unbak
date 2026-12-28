@@ -427,20 +427,31 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const availableTableColumns = useMemo<TableColumnOption[]>(() => {
     const byName = new Map<string, TableColumnOption>();
     for (const col of catalogColumns ?? []) {
-      byName.set(col.name, { name: col.name, dataType: col.dataType });
+      const classification = col.classification ?? catalogClassifications?.get(col.name) ?? null;
+      byName.set(col.name, {
+        name: col.name,
+        dataType: col.dataType,
+        ...(classification ? { classification } : {}),
+      });
     }
     for (const col of tableRule.columns) {
       const existing = byName.get(col.column);
+      const classification =
+        col.classification ??
+        existing?.classification ??
+        catalogClassifications?.get(col.column) ??
+        null;
       byName.set(col.column, {
         name: col.column,
         ...(existing?.dataType ? { dataType: existing.dataType } : {}),
+        ...(classification ? { classification } : {}),
         action: col.action,
         sequence_group: col.transform_params?.sequence_group ?? null,
         sequence_order: col.transform_params?.sequence_order ?? null,
       });
     }
     return Array.from(byName.values());
-  }, [catalogColumns, tableRule.columns]);
+  }, [catalogColumns, catalogClassifications, tableRule.columns]);
 
   const availableActions = isOverrideMode ? POLICY_ROW_OVERRIDE_ACTIONS : POLICY_COLUMN_ACTIONS;
   const lowerEnvForbiddenActions = useMemo(
@@ -2932,6 +2943,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           editable={editable}
           maxKeepLast={maxKeepLast}
           isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+          environment={environment}
           draftSourceKey={draftSourceKey}
           onChange={updateParams}
           flushRef={flushTopLevelDraftsRef}
@@ -3334,6 +3346,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                     editable={editable}
                     maxKeepLast={maxKeepLast}
                     isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+                    environment={environment}
                     draftSourceKey={`${draftSourceKey}:path-${idx}`}
                     compact
                     onChange={(nextSubParams) =>
@@ -3698,6 +3711,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                     editable={editable}
                     maxKeepLast={maxKeepLast}
                     isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+                    environment={environment}
                     draftSourceKey={`${draftSourceKey}:csv-${idx}`}
                     compact
                     onChange={(nextSubParams) =>
@@ -3823,6 +3837,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                   editable={editable}
                   maxKeepLast={maxKeepLast}
                   isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+                  environment={environment}
                   draftSourceKey={`${draftSourceKey}:csv-default`}
                   compact
                   onChange={(nextSubParams) =>
@@ -4070,6 +4085,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                                 editable={editable}
                                 maxKeepLast={maxKeepLast}
                                 isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+                                environment={environment}
                                 draftSourceKey={`${draftSourceKey}:regex-${idx}-group-${gIdx}`}
                                 compact
                                 onChange={(nextGrpParams) =>

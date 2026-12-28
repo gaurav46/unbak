@@ -6910,4 +6910,78 @@ describe('TransformPresetDrawer', () => {
       },
     });
   });
+
+  it('passes sibling classifications and policy environment to event_timestamps partition_by picker and flags invalid chips in lower-env', () => {
+    const queryClient = createQueryClient();
+    const session = issueMockSession('alex.steward');
+    const colRule: PolicyColumnRule = {
+      column: 'admitted_at',
+      action: 'event_timestamps',
+      classification: 'public',
+      transform_params: {
+        partition_by: ['department', 'phi_cat', 'hidden_ward'],
+      },
+    };
+    const tableRule: PolicyTableRule = {
+      schema_name: 'clinical',
+      table_name: 'encounters',
+      columns: [
+        colRule,
+        { column: 'department', action: 'keep', classification: 'public' },
+        {
+          column: 'phi_cat',
+          action: 'categorical',
+          classification: 'phi.direct',
+          transform_params: {
+            differential_privacy: true,
+            dp_epsilon: 1.0,
+            dp_min_category_count: 15,
+          },
+        },
+        { column: 'secret_cat', action: 'categorical', classification: 'secret' },
+        { column: 'care_unit', action: 'categorical', classification: 'phi.quasi' },
+      ],
+      rows: [],
+    };
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <LiveAnnouncerProvider>
+          <SessionProvider initialSession={session}>
+            <TransformPresetDrawer
+              policyId={POLICY_CLINICAL}
+              snapshotId={SNAP_CLINICAL_FULL}
+              environment="lower-env"
+              tableRule={tableRule}
+              columnRule={colRule}
+              catalogColumns={[
+                { name: 'admitted_at', dataType: 'Timestamp' },
+                { name: 'department', dataType: 'Utf8', classification: 'public' },
+                { name: 'phi_cat', dataType: 'Utf8', classification: 'phi.direct' },
+                { name: 'secret_cat', dataType: 'Utf8', classification: 'secret' },
+                { name: 'care_unit', dataType: 'Utf8', classification: 'phi.quasi' },
+                { name: 'hidden_ward', dataType: 'Utf8', classification: 'public' },
+              ]}
+              presets={[]}
+              editable
+              canAuthor
+              canPreview={false}
+              onUpdateColumn={vi.fn()}
+              onClose={vi.fn()}
+            />
+          </SessionProvider>
+        </LiveAnnouncerProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog');
+    const select = within(dialog).getByLabelText<HTMLSelectElement>('Add partition column');
+    const optionValues = Array.from(select.options).map((o) => o.value);
+    // Only unselected eligible column (`care_unit`) appears; `secret_cat` and `hidden_ward` are filtered out
+    expect(optionValues).toEqual(['', 'care_unit']);
+
+    const alert = within(dialog).getByTestId('event-timestamps-partition-by-error');
+    expect(alert).toHaveTextContent(/phi_cat.*phi\.direct/i);
+    expect(alert).toHaveTextContent(/hidden_ward.*hidden/i);
+  });
 });

@@ -1312,5 +1312,214 @@ describe('LeafTransformParamsEditor', () => {
       await user.type(orderInput, '65536');
       expect(screen.getByRole('alert')).toHaveTextContent(/between 1 and 65535/i);
     });
+
+    it('filters hidden, non-keep/categorical, and lower-env sensitive columns out of event_timestamps partition_by picker without (hidden) suffix', () => {
+      const columns: readonly TableColumnOption[] = [
+        { name: 'admitted_at', dataType: 'timestamp', action: 'event_timestamps' },
+        { name: 'department', dataType: 'utf8', action: 'keep', classification: 'public' },
+        { name: 'care_unit', dataType: 'utf8', action: 'categorical', classification: 'phi.quasi' },
+        { name: 'hidden_ward', dataType: 'utf8', classification: 'public' },
+        { name: 'dropped_flag', dataType: 'utf8', action: 'drop', classification: 'public' },
+        { name: 'patient_ssn', dataType: 'utf8', action: 'redact', classification: 'phi.direct' },
+        {
+          name: 'direct_phi_cat',
+          dataType: 'utf8',
+          action: 'categorical',
+          classification: 'phi.direct',
+        },
+        {
+          name: 'notes_cat',
+          dataType: 'utf8',
+          action: 'categorical',
+          classification: 'free_text_possible_phi',
+        },
+        {
+          name: 'api_secret_cat',
+          dataType: 'utf8',
+          action: 'categorical',
+          classification: 'secret',
+        },
+      ];
+
+      render(
+        <LeafTransformParamsEditor
+          action="event_timestamps"
+          params={{}}
+          editable
+          maxKeepLast={4}
+          environment="lower-env"
+          draftSourceKey="event-ts-lower-env-filter"
+          tableColumns={columns}
+          currentColumnName="admitted_at"
+          onChange={vi.fn()}
+        />,
+      );
+
+      const select = screen.getByLabelText<HTMLSelectElement>('Add partition column');
+      const optionValues = Array.from(select.options).map((o) => o.value);
+      const optionLabels = Array.from(select.options).map((o) => o.textContent ?? '');
+
+      expect(optionValues).toEqual(['', 'department', 'care_unit']);
+      expect(optionLabels.some((label) => label.includes('(hidden)'))).toBe(false);
+      expect(screen.getByTestId('event-timestamps-partition-by-hint')).toHaveTextContent(
+        /Only included keep or categorical columns are eligible; sensitive columns are excluded in lower-env/i,
+      );
+    });
+
+    it('keeps included keep and categorical columns selectable in prod-analytics regardless of classification', () => {
+      const columns: readonly TableColumnOption[] = [
+        { name: 'admitted_at', dataType: 'timestamp', action: 'event_timestamps' },
+        { name: 'department', dataType: 'utf8', action: 'keep', classification: 'phi.direct' },
+        {
+          name: 'notes_cat',
+          dataType: 'utf8',
+          action: 'categorical',
+          classification: 'free_text_possible_phi',
+        },
+        {
+          name: 'api_secret_cat',
+          dataType: 'utf8',
+          action: 'categorical',
+          classification: 'secret',
+        },
+        { name: 'hidden_ward', dataType: 'utf8', classification: 'public' },
+      ];
+
+      render(
+        <LeafTransformParamsEditor
+          action="event_timestamps"
+          params={{}}
+          editable
+          maxKeepLast={4}
+          environment="prod-analytics"
+          draftSourceKey="event-ts-prod-filter"
+          tableColumns={columns}
+          currentColumnName="admitted_at"
+          onChange={vi.fn()}
+        />,
+      );
+
+      const select = screen.getByLabelText<HTMLSelectElement>('Add partition column');
+      const optionValues = Array.from(select.options).map((o) => o.value);
+
+      expect(optionValues).toEqual(['', 'department', 'notes_cat', 'api_secret_cat']);
+    });
+
+    it('hides the exclusion helper note when all sibling columns are eligible', () => {
+      const columns: readonly TableColumnOption[] = [
+        { name: 'admitted_at', dataType: 'timestamp', action: 'event_timestamps' },
+        { name: 'department', dataType: 'utf8', action: 'keep', classification: 'public' },
+        { name: 'care_unit', dataType: 'utf8', action: 'categorical', classification: 'public' },
+      ];
+
+      render(
+        <LeafTransformParamsEditor
+          action="event_timestamps"
+          params={{}}
+          editable
+          maxKeepLast={4}
+          environment="lower-env"
+          draftSourceKey="event-ts-no-exclusions"
+          tableColumns={columns}
+          currentColumnName="admitted_at"
+          onChange={vi.fn()}
+        />,
+      );
+
+      expect(screen.queryByTestId('event-timestamps-partition-by-hint')).not.toBeInTheDocument();
+    });
+
+    it('flags pre-existing invalid partition_by chips inline with rose styling, alert text, working removal, and focus restoration', async () => {
+      const user = userEvent.setup();
+      const columns: readonly TableColumnOption[] = [
+        { name: 'admitted_at', dataType: 'timestamp', action: 'event_timestamps' },
+        { name: 'department', dataType: 'utf8', action: 'keep', classification: 'public' },
+        { name: 'hidden_ward', dataType: 'utf8', classification: 'public' },
+        { name: 'dropped_col', dataType: 'utf8', action: 'drop', classification: 'public' },
+        { name: 'redacted_col', dataType: 'utf8', action: 'redact', classification: 'public' },
+        {
+          name: 'direct_phi_cat',
+          dataType: 'utf8',
+          action: 'categorical',
+          classification: 'phi.direct',
+        },
+      ];
+
+      function ControlledHarness() {
+        const [params, setParams] = useState<TransformParams | null>({
+          partition_by: [
+            'department',
+            'hidden_ward',
+            'dropped_col',
+            'redacted_col',
+            'direct_phi_cat',
+            'ghost_col',
+          ],
+        });
+        return (
+          <LeafTransformParamsEditor
+            action="event_timestamps"
+            params={params}
+            editable
+            maxKeepLast={4}
+            environment="lower-env"
+            draftSourceKey="event-ts-invalid-chips"
+            tableColumns={columns}
+            currentColumnName="admitted_at"
+            onChange={setParams}
+          />
+        );
+      }
+
+      render(<ControlledHarness />);
+
+      const list = screen.getByRole('list', { name: 'Selected partition columns' });
+      const items = within(list).getAllByRole('listitem');
+      expect(items).toHaveLength(6);
+
+      // Valid chip uses indigo styling and no data-invalid attribute
+      expect(items[0]).not.toHaveAttribute('data-invalid');
+      expect(items[0]?.className).toContain('border-indigo-200');
+
+      // Invalid chips use rose styling and data-invalid="true"
+      for (const invalidItem of items.slice(1)) {
+        expect(invalidItem).toHaveAttribute('data-invalid', 'true');
+        expect(invalidItem.className).toContain('border-rose-300');
+      }
+
+      const alert = screen.getByTestId('event-timestamps-partition-by-error');
+      expect(alert).toHaveAttribute('role', 'alert');
+      expect(alert).toHaveTextContent(/hidden_ward.*hidden/i);
+      expect(alert).toHaveTextContent(/dropped_col.*dropped/i);
+      expect(alert).toHaveTextContent(/redacted_col.*uses redact/i);
+      expect(alert).toHaveTextContent(/direct_phi_cat.*phi\.direct/i);
+      expect(alert).toHaveTextContent(/ghost_col.*unknown or not listed/i);
+
+      // Removing an invalid chip removes it and moves focus to the next chip's remove button
+      const removeHiddenBtn = screen.getByRole('button', {
+        name: 'Remove partition column hidden_ward',
+      });
+      await user.click(removeHiddenBtn);
+
+      expect(
+        screen.queryByRole('button', { name: 'Remove partition column hidden_ward' }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: 'Remove partition column dropped_col' }),
+      ).toHaveFocus();
+
+      // Remove remaining invalid chips; alert clears once only valid `department` remains
+      await user.click(screen.getByRole('button', { name: 'Remove partition column dropped_col' }));
+      await user.click(
+        screen.getByRole('button', { name: 'Remove partition column redacted_col' }),
+      );
+      await user.click(
+        screen.getByRole('button', { name: 'Remove partition column direct_phi_cat' }),
+      );
+      await user.click(screen.getByRole('button', { name: 'Remove partition column ghost_col' }));
+
+      expect(screen.queryByTestId('event-timestamps-partition-by-error')).not.toBeInTheDocument();
+      expect(within(list).getAllByRole('listitem')).toHaveLength(1);
+    });
   });
 });
