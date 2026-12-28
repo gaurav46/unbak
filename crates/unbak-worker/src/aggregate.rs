@@ -1126,8 +1126,8 @@ impl Transform for AggregateAccumulatingTransform {
     }
 }
 
-/// Parent-table transform inserted immediately before [`DeidTransform`] that replaces each
-/// [`ColumnRule::CrossTableSum`] target column with the exact sealed sum from [`AggregateStore`],
+/// Parent-table transform inserted immediately before `DeidTransform` that replaces each
+/// [`unbak_policy::ColumnRule::CrossTableSum`] target column with the exact sealed sum from [`AggregateStore`],
 /// keyed by source parent key columns.
 pub struct AggregateInjectTransform {
     imports: Vec<AggregateImport>,
