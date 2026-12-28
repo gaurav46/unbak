@@ -164,7 +164,6 @@ export function DataUsageScreen({
     error: unknown;
   } | null>(null);
   const [retryingPipelinesError, setRetryingPipelinesError] = useState<unknown>(null);
-  const [retryRequested, setRetryRequested] = useState(false);
   const [filterAnnouncement, setFilterAnnouncement] = useState<string | null>(null);
   const [filterAnnounceSeq, setFilterAnnounceSeq] = useState(0);
   const pendingFilterAnnounceRef = useRef<FilterAnnounceMode | null>(null);
@@ -418,6 +417,86 @@ export function DataUsageScreen({
     return sortDirection === 'asc' ? 'ascending' : 'descending';
   };
 
+  const activeRowsCount =
+    breakdownMode === 'pipeline' ? filteredPipelines.length : filteredTables.length;
+
+  const selectedPipelineName = useMemo(() => {
+    if (!activePipelineId) return null;
+    return pipelinesQuery.data?.find((p) => p.id === activePipelineId)?.name ?? 'selected pipeline';
+  }, [activePipelineId, pipelinesQuery.data]);
+
+  const trimmedSearch = searchQuery.trim();
+
+  useEffect(() => {
+    if (!canReadCatalog) {
+      return;
+    }
+    const mode = pendingFilterAnnounceRef.current;
+    if (!mode) {
+      return;
+    }
+    if (customRangeInvalid) {
+      pendingFilterAnnounceRef.current = null;
+      return;
+    }
+    if (usageQuery.isPending || usageQuery.isFetching) {
+      return;
+    }
+    if (usageQuery.isError) {
+      pendingFilterAnnounceRef.current = null;
+      return;
+    }
+
+    const emit = () => {
+      pendingFilterAnnounceRef.current = null;
+      const singularNoun = breakdownMode === 'pipeline' ? 'pipeline' : 'table';
+      const pluralNoun = breakdownMode === 'pipeline' ? 'pipelines' : 'tables';
+      const rangeLabel = dateRangeSummaryLabel(datePreset, fromDate, toDate);
+      const searchPart = trimmedSearch ? ` matching "${trimmedSearch}"` : '';
+      const pipelinePart = selectedPipelineName ? ` in ${selectedPipelineName}` : '';
+
+      if (activeRowsCount === 0) {
+        if (trimmedSearch || activePipelineId) {
+          setFilterAnnouncement(`No ${pluralNoun}${searchPart}${pipelinePart} for ${rangeLabel}.`);
+        } else {
+          const groupingLabel = breakdownMode === 'pipeline' ? 'by pipeline' : 'by table';
+          setFilterAnnouncement(`No committed runs (${groupingLabel}) for ${rangeLabel}.`);
+        }
+        return;
+      }
+
+      const noun = activeRowsCount === 1 ? singularNoun : pluralNoun;
+      setFilterAnnouncement(
+        `Showing ${activeRowsCount} ${noun}${searchPart}${pipelinePart} for ${rangeLabel}.`,
+      );
+    };
+
+    if (mode === 'immediate') {
+      emit();
+      return;
+    }
+
+    const timer = window.setTimeout(emit, FILTER_ANNOUNCE_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    activePipelineId,
+    activeRowsCount,
+    breakdownMode,
+    canReadCatalog,
+    customRangeInvalid,
+    datePreset,
+    filterAnnounceSeq,
+    fromDate,
+    selectedPipelineName,
+    toDate,
+    trimmedSearch,
+    usageQuery.isError,
+    usageQuery.isFetching,
+    usageQuery.isPending,
+  ]);
+
   if (!canReadCatalog) {
     return (
       <PermissionGateNotice
@@ -431,11 +510,16 @@ export function DataUsageScreen({
     );
   }
 
-  const activeRowsCount =
-    breakdownMode === 'pipeline' ? filteredPipelines.length : filteredTables.length;
   const hasActiveFilters = Boolean(activeSearch || activePipelineId || connectionId || sinkId);
 
-  const usageQueryScope = JSON.stringify(queryFilters);
+  const usageQueryScope = JSON.stringify({
+    datePreset,
+    fromDate,
+    toDate,
+    activePipelineId,
+    connectionId: connectionId ?? '',
+    sinkId: sinkId ?? '',
+  });
   const activeRetryingUsageError =
     retryingUsageError?.scope === usageQueryScope ? retryingUsageError.error : null;
   const usageBannerError =
@@ -506,14 +590,21 @@ export function DataUsageScreen({
           <EmptyState
             icon={ChartColumn}
             title={
-              activeSearch || pipelineId
+              hasActiveFilters
                 ? 'No matching usage records'
                 : 'No committed runs in this date range'
             }
             description={
-              activeSearch || pipelineId
-                ? 'Try clearing your search or selecting a broader date range.'
+              hasActiveFilters
+                ? 'Try clearing your filters or selecting a broader date range.'
                 : 'Once pipelines commit runs in the selected period, row and byte volume totals will appear here.'
+            }
+            action={
+              hasActiveFilters ? (
+                <ActionButton tone="outlined" onClick={handleClearFilters}>
+                  Clear filters
+                </ActionButton>
+              ) : undefined
             }
           />
         );
@@ -725,85 +816,6 @@ export function DataUsageScreen({
     }
   };
 
-  const selectedPipelineName = useMemo(() => {
-    if (!pipelineId) return null;
-    return pipelinesQuery.data?.find((p) => p.id === activePipelineId)?.name ?? 'selected pipeline';
-  }, [activePipelineId, pipelinesQuery.data]);
-
-  const trimmedSearch = searchQuery.trim();
-
-  useEffect(() => {
-    const mode = pendingFilterAnnounceRef.current;
-    if (!mode) {
-      return;
-    }
-    if (customRangeInvalid) {
-      pendingFilterAnnounceRef.current = null;
-      return;
-    }
-    if (usageQuery.isPending || usageQuery.isFetching) {
-      return;
-    }
-    if (usageQuery.isError) {
-      pendingFilterAnnounceRef.current = null;
-      return;
-    }
-
-    const emit = () => {
-      pendingFilterAnnounceRef.current = null;
-      const singularNoun = breakdownMode === 'pipeline' ? 'pipeline' : 'table';
-      const pluralNoun = breakdownMode === 'pipeline' ? 'pipelines' : 'tables';
-      const rangeLabel = dateRangeSummaryLabel(datePreset, fromDate, toDate);
-      const searchPart = trimmedSearch ? ` matching "${trimmedSearch}"` : '';
-      const pipelinePart = selectedPipelineName ? ` in ${selectedPipelineName}` : '';
-
-      if (activeRowsCount === 0) {
-        if (trimmedSearch || pipelineId) {
-          setFilterAnnouncement(`No ${pluralNoun}${searchPart}${pipelinePart} for ${rangeLabel}.`);
-        } else {
-          const groupingLabel = breakdownMode === 'pipeline' ? 'by pipeline' : 'by table';
-          setFilterAnnouncement(`No committed runs (${groupingLabel}) for ${rangeLabel}.`);
-        }
-        return;
-      }
-
-      const noun = activeRowsCount === 1 ? singularNoun : pluralNoun;
-      setFilterAnnouncement(
-        `Showing ${activeRowsCount} ${noun}${searchPart}${pipelinePart} for ${rangeLabel}.`,
-      );
-    };
-
-    if (mode === 'immediate') {
-      emit();
-      return;
-    }
-
-    const timer = window.setTimeout(emit, FILTER_ANNOUNCE_DEBOUNCE_MS);
-    return () => {
-      window.clearTimeout(timer);
-    };
-  }, [
-    activeRowsCount,
-    breakdownMode,
-    customRangeInvalid,
-    datePreset,
-    filterAnnounceSeq,
-    fromDate,
-    pipelineId,
-    selectedPipelineName,
-    toDate,
-    trimmedSearch,
-    usageQuery.isError,
-    usageQuery.isFetching,
-    usageQuery.isPending,
-  ]);
-
-  const displayedQueryError = usageQuery.isError
-    ? usageQuery.error
-    : usageQuery.isFetching
-      ? retryingError
-      : null;
-
   return (
     <div className="space-y-4">
       <div>
@@ -814,51 +826,39 @@ export function DataUsageScreen({
               Workspace row and byte volume across committed pipeline runs
             </p>
           </div>
-          <ActionButton
-            ref={downloadButtonRef}
-            pending={exportUsage.isPending}
-            pendingLabel="Exporting…"
-            disabled={customRangeInvalid}
-            disabledReason="Fix the custom date range before downloading."
-            onClick={() => void handleDownloadCsv()}
-            icon={<Download className="h-4 w-4" aria-hidden="true" />}
-            data-testid="usage-download-csv-btn"
-          >
-            Download CSV
-          </ActionButton>
-        </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <span
-            className="text-xs font-medium text-slate-600"
-            title={formatTimestamp(new Date(windowAnchorMs).toISOString())}
-            data-testid="usage-window-anchor-label"
-          >
-            Updated {formatAnchorTime(windowAnchorMs)}
-          </span>
-          <ActionButton
-            tone="outlined"
-            pending={usageQuery.isFetching}
-            pendingLabel="Refreshing…"
-            disabled={customRangeInvalid}
-            disabledReason="Fix the custom date range before refreshing."
-            onClick={handleRefresh}
-            icon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
-            data-testid="usage-refresh-btn"
-          >
-            Refresh
-          </ActionButton>
-          <ActionButton
-            ref={downloadButtonRef}
-            pending={exportUsage.isPending}
-            pendingLabel="Exporting…"
-            disabled={customRangeInvalid}
-            disabledReason="Fix the custom date range before downloading."
-            onClick={() => void handleDownloadCsv()}
-            icon={<Download className="h-4 w-4" aria-hidden="true" />}
-            data-testid="usage-download-csv-btn"
-          >
-            Download CSV
-          </ActionButton>
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className="text-xs font-medium text-slate-600"
+              title={formatTimestamp(new Date(windowAnchorMs).toISOString())}
+              data-testid="usage-window-anchor-label"
+            >
+              Updated {formatAnchorTime(windowAnchorMs)}
+            </span>
+            <ActionButton
+              tone="outlined"
+              pending={usageQuery.isFetching}
+              pendingLabel="Refreshing…"
+              disabled={customRangeInvalid}
+              disabledReason="Fix the custom date range before refreshing."
+              onClick={handleRefresh}
+              icon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
+              data-testid="usage-refresh-btn"
+            >
+              Refresh
+            </ActionButton>
+            <ActionButton
+              ref={downloadButtonRef}
+              pending={exportUsage.isPending}
+              pendingLabel="Exporting…"
+              disabled={customRangeInvalid}
+              disabledReason="Fix the custom date range before downloading."
+              onClick={() => void handleDownloadCsv()}
+              icon={<Download className="h-4 w-4" aria-hidden="true" />}
+              data-testid="usage-download-csv-btn"
+            >
+              Download CSV
+            </ActionButton>
+          </div>
         </div>
 
         <LiveStatusRegion
@@ -888,14 +888,12 @@ export function DataUsageScreen({
           fallback="The usage aggregation service did not respond."
           onRetry={() => {
             const retryScope = usageQueryScope;
+            setRetryingUsageError({ scope: retryScope, error: usageBannerError });
             const now = Date.now();
             const willChangePresetWindow = datePreset !== 'custom' && now !== windowAnchorMs;
             setWindowAnchorMs(now);
             if (!willChangePresetWindow) {
-              setRetryRequested(true);
-              setRetryingUsageError({ scope: retryScope, error: usageBannerError });
               void usageQuery.refetch().finally(() => {
-                setRetryRequested(false);
                 setRetryingUsageError((prev) => (prev?.scope === retryScope ? null : prev));
               });
             }

@@ -1,13 +1,10 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { previewPolicyColumns } from '../api/hooks';
-import type { CatalogTable, PolicyPreviewResponse, PolicyTableRule } from '../api/types';
-
-import { fireEvent, render, screen, within } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
 import type {
   CatalogTable,
   PolicyColumnRule,
+  PolicyPreviewResponse,
   PolicyTableRule,
   PolicyVirtualForeignKey,
 } from '../api/types';
@@ -283,188 +280,6 @@ describe('NumericRuleDrawer', () => {
       }),
     );
 
-  it('filters out excluded, truncate, and preserve_destination child tables and non-allow-listed/non-numeric child columns for new rules', () => {
-    const truncatedOrders: PolicyTableRule = {
-      schema_name: 'dbo',
-      table_name: 'orders',
-      mode: 'truncate',
-      columns: [
-        { column: 'order_id', action: 'keep' },
-        { column: 'customer_id', action: 'keep' },
-        { column: 'order_total', action: 'noise' },
-      ],
-    };
-    const preservedInvoices: PolicyTableRule = {
-      schema_name: 'dbo',
-      table_name: 'invoices',
-      mode: 'preserve_destination',
-      columns: [
-        { column: 'invoice_id', action: 'keep' },
-        { column: 'customer_id', action: 'keep' },
-        { column: 'invoice_total', action: 'noise' },
-      ],
-    };
-    const txWithExtraRules: PolicyTableRule = {
-      schema_name: 'dbo',
-      table_name: 'transactions',
-      columns: [
-        { column: 'tx_id', action: 'keep' },
-        { column: 'customer_id', action: 'keep' },
-        { column: 'amount', action: 'noise' },
-        { column: 'dropped_fee', action: 'drop' },
-        { column: 'cast_to_text', action: 'cast', transform_params: { target_type: 'utf8' } },
-        { column: 'text_cast_to_num', action: 'cast', transform_params: { target_type: 'int64' } },
-      ],
-    };
-
-    const extendedCatalog = new Map<string, CatalogTable>(catalogTables);
-    extendedCatalog.set('dbo.transactions', {
-      ...catalogTables.get('dbo.transactions')!,
-      columns: [
-        ...catalogTables.get('dbo.transactions')!.columns,
-        {
-          id: 't4',
-          ordinal: 3,
-          name: 'unlisted_amount',
-          logical_type: 'Decimal(12,2)',
-          native_type: 'DECIMAL(12,2)',
-          nullable: false,
-          is_primary_key: false,
-        },
-        {
-          id: 't5',
-          ordinal: 4,
-          name: 'dropped_fee',
-          logical_type: 'Decimal(12,2)',
-          native_type: 'DECIMAL(12,2)',
-          nullable: false,
-          is_primary_key: false,
-        },
-        {
-          id: 't6',
-          ordinal: 5,
-          name: 'cast_to_text',
-          logical_type: 'Decimal(12,2)',
-          native_type: 'DECIMAL(12,2)',
-          nullable: false,
-          is_primary_key: false,
-        },
-        {
-          id: 't7',
-          ordinal: 6,
-          name: 'text_cast_to_num',
-          logical_type: 'Utf8',
-          native_type: 'VARCHAR(32)',
-          nullable: false,
-          is_primary_key: false,
-        },
-      ],
-    });
-    extendedCatalog.set('dbo.excluded_ledger', {
-      id: 'tbl-excl',
-      schema_name: 'dbo',
-      table_name: 'excluded_ledger',
-      primary_key: ['ledger_id'],
-      foreign_keys: [
-        {
-          constraint_name: 'fk_excl_customers',
-          columns: ['customer_id'],
-          referenced_schema: 'dbo',
-          referenced_table: 'customers',
-          referenced_columns: ['customer_id'],
-        },
-      ],
-      columns: [
-        {
-          id: 'e1',
-          ordinal: 0,
-          name: 'ledger_id',
-          logical_type: 'Int64',
-          native_type: 'BIGINT',
-          nullable: false,
-          is_primary_key: true,
-        },
-        {
-          id: 'e2',
-          ordinal: 1,
-          name: 'customer_id',
-          logical_type: 'Int64',
-          native_type: 'BIGINT',
-          nullable: false,
-          is_primary_key: false,
-        },
-        {
-          id: 'e3',
-          ordinal: 2,
-          name: 'ledger_amount',
-          logical_type: 'Decimal(12,2)',
-          native_type: 'DECIMAL(12,2)',
-          nullable: false,
-          is_primary_key: false,
-        },
-      ],
-    });
-    extendedCatalog.set('dbo.orders', {
-      id: 'tbl-ord',
-      schema_name: 'dbo',
-      table_name: 'orders',
-      primary_key: ['order_id'],
-      foreign_keys: [
-        {
-          constraint_name: 'fk_ord_customers',
-          columns: ['customer_id'],
-          referenced_schema: 'dbo',
-          referenced_table: 'customers',
-          referenced_columns: ['customer_id'],
-        },
-      ],
-      columns: [
-        {
-          id: 'o1',
-          ordinal: 0,
-          name: 'order_id',
-          logical_type: 'Int64',
-          native_type: 'BIGINT',
-          nullable: false,
-          is_primary_key: true,
-        },
-        {
-          id: 'o2',
-          ordinal: 1,
-          name: 'customer_id',
-          logical_type: 'Int64',
-          native_type: 'BIGINT',
-          nullable: false,
-          is_primary_key: false,
-        },
-        {
-          id: 'o3',
-          ordinal: 2,
-          name: 'order_total',
-          logical_type: 'Decimal(12,2)',
-          native_type: 'DECIMAL(12,2)',
-          nullable: false,
-          is_primary_key: false,
-        },
-      ],
-    });
-
-    const vfkToPreserved: PolicyVirtualForeignKey = {
-      name: 'vfk_inv_customers',
-      child_schema: 'dbo',
-      child_table: 'invoices',
-      child_columns: ['customer_id'],
-      parent_schema: 'dbo',
-      parent_table: 'customers',
-      parent_columns: ['customer_id'],
-    };
-
-    const newRuleCol: PolicyColumnRule = {
-      column: 'total_sales',
-      action: 'cross_table_sum',
-      classification: 'pii',
-    };
-
     render(
       <NumericRuleDrawer
         policyId="pol-1"
@@ -476,13 +291,6 @@ describe('NumericRuleDrawer', () => {
         catalogTables={catalogTables}
         editable
         canPreview
-
-        columnRule={newRuleCol}
-        allTables={[customersTable, txWithExtraRules, truncatedOrders, preservedInvoices]}
-        catalogTables={extendedCatalog}
-        virtualForeignKeys={[vfkToPreserved]}
-        editable
-        canPreview={false}
         onApply={vi.fn()}
         onClose={vi.fn()}
       />,
@@ -511,43 +319,6 @@ describe('NumericRuleDrawer', () => {
 
   it('shows permission empty state in both modes and keeps refresh disabled when canPreview is false', () => {
     render(
-
-    const childTableSelect = screen.getByLabelText<HTMLSelectElement>('Child table');
-    const childTableValues = within(childTableSelect)
-      .getAllByRole<HTMLOptionElement>('option')
-      .map((opt) => opt.value);
-    expect(childTableValues).toEqual(['dbo.transactions']);
-
-    const childColSelect = screen.getByLabelText<HTMLSelectElement>('Child numeric column');
-    const childColValues = within(childColSelect)
-      .getAllByRole<HTMLOptionElement>('option')
-      .map((opt) => opt.value);
-    expect(childColValues).toContain('amount');
-    expect(childColValues).toContain('text_cast_to_num');
-    expect(childColValues).not.toContain('unlisted_amount');
-    expect(childColValues).not.toContain('dropped_fee');
-    expect(childColValues).not.toContain('cast_to_text');
-  });
-
-  it('preserves saved invalid child table/column selections, shows errors, and disables Apply', () => {
-    const savedBrokenCol: PolicyColumnRule = {
-      column: 'total_sales',
-      action: 'cross_table_sum',
-      classification: 'pii',
-      transform_params: {
-        child_table: 'dbo.transactions',
-        child_column: 'amount',
-        child_key_columns: ['customer_id'],
-        parent_key_columns: ['customer_id'],
-        foreign_key_name: 'fk_tx_customers',
-        on_empty_group: 'zero',
-      },
-    };
-
-    // Child table was set to truncate after rule was saved
-    const truncatedTx: PolicyTableRule = { ...transactionsTable, mode: 'truncate' };
-
-    const { unmount } = render(
       <NumericRuleDrawer
         policyId="pol-1"
         snapshotId="snap-1"
@@ -555,9 +326,6 @@ describe('NumericRuleDrawer', () => {
         tableRule={customersTable}
         columnRule={customersTable.columns[3]!}
         allTables={[customersTable, transactionsTable]}
-
-        columnRule={savedBrokenCol}
-        allTables={[customersTable, truncatedTx]}
         catalogTables={catalogTables}
         editable
         canPreview={false}
@@ -747,6 +515,257 @@ describe('NumericRuleDrawer', () => {
       expect(screen.getByText('No sample rows returned.')).toBeTruthy();
     });
     expect(screen.getByText('Catalog unmasked · lower-env')).toBeTruthy();
+  });
+
+  it('filters out excluded, truncate, and preserve_destination child tables and non-allow-listed/non-numeric child columns for new rules', () => {
+    const truncatedOrders: PolicyTableRule = {
+      schema_name: 'dbo',
+      table_name: 'orders',
+      mode: 'truncate',
+      columns: [
+        { column: 'order_id', action: 'keep' },
+        { column: 'customer_id', action: 'keep' },
+        { column: 'order_total', action: 'noise' },
+      ],
+    };
+    const preservedInvoices: PolicyTableRule = {
+      schema_name: 'dbo',
+      table_name: 'invoices',
+      mode: 'preserve_destination',
+      columns: [
+        { column: 'invoice_id', action: 'keep' },
+        { column: 'customer_id', action: 'keep' },
+        { column: 'invoice_total', action: 'noise' },
+      ],
+    };
+    const txWithExtraRules: PolicyTableRule = {
+      schema_name: 'dbo',
+      table_name: 'transactions',
+      columns: [
+        { column: 'tx_id', action: 'keep' },
+        { column: 'customer_id', action: 'keep' },
+        { column: 'amount', action: 'noise' },
+        { column: 'dropped_fee', action: 'drop' },
+        { column: 'cast_to_text', action: 'cast', transform_params: { target_type: 'utf8' } },
+        { column: 'text_cast_to_num', action: 'cast', transform_params: { target_type: 'int64' } },
+      ],
+    };
+
+    const extendedCatalog = new Map<string, CatalogTable>(catalogTables);
+    extendedCatalog.set('dbo.transactions', {
+      ...catalogTables.get('dbo.transactions')!,
+      columns: [
+        ...catalogTables.get('dbo.transactions')!.columns,
+        {
+          id: 't4',
+          ordinal: 3,
+          name: 'unlisted_amount',
+          logical_type: 'Decimal(12,2)',
+          native_type: 'DECIMAL(12,2)',
+          nullable: false,
+          is_primary_key: false,
+        },
+        {
+          id: 't5',
+          ordinal: 4,
+          name: 'dropped_fee',
+          logical_type: 'Decimal(12,2)',
+          native_type: 'DECIMAL(12,2)',
+          nullable: false,
+          is_primary_key: false,
+        },
+        {
+          id: 't6',
+          ordinal: 5,
+          name: 'cast_to_text',
+          logical_type: 'Decimal(12,2)',
+          native_type: 'DECIMAL(12,2)',
+          nullable: false,
+          is_primary_key: false,
+        },
+        {
+          id: 't7',
+          ordinal: 6,
+          name: 'text_cast_to_num',
+          logical_type: 'Utf8',
+          native_type: 'VARCHAR(32)',
+          nullable: false,
+          is_primary_key: false,
+        },
+      ],
+    });
+    extendedCatalog.set('dbo.excluded_ledger', {
+      id: 'tbl-excl',
+      schema_name: 'dbo',
+      table_name: 'excluded_ledger',
+      primary_key: ['ledger_id'],
+      foreign_keys: [
+        {
+          constraint_name: 'fk_excl_customers',
+          columns: ['customer_id'],
+          referenced_schema: 'dbo',
+          referenced_table: 'customers',
+          referenced_columns: ['customer_id'],
+        },
+      ],
+      columns: [
+        {
+          id: 'e1',
+          ordinal: 0,
+          name: 'ledger_id',
+          logical_type: 'Int64',
+          native_type: 'BIGINT',
+          nullable: false,
+          is_primary_key: true,
+        },
+        {
+          id: 'e2',
+          ordinal: 1,
+          name: 'customer_id',
+          logical_type: 'Int64',
+          native_type: 'BIGINT',
+          nullable: false,
+          is_primary_key: false,
+        },
+        {
+          id: 'e3',
+          ordinal: 2,
+          name: 'ledger_amount',
+          logical_type: 'Decimal(12,2)',
+          native_type: 'DECIMAL(12,2)',
+          nullable: false,
+          is_primary_key: false,
+        },
+      ],
+    });
+    extendedCatalog.set('dbo.orders', {
+      id: 'tbl-ord',
+      schema_name: 'dbo',
+      table_name: 'orders',
+      primary_key: ['order_id'],
+      foreign_keys: [
+        {
+          constraint_name: 'fk_ord_customers',
+          columns: ['customer_id'],
+          referenced_schema: 'dbo',
+          referenced_table: 'customers',
+          referenced_columns: ['customer_id'],
+        },
+      ],
+      columns: [
+        {
+          id: 'o1',
+          ordinal: 0,
+          name: 'order_id',
+          logical_type: 'Int64',
+          native_type: 'BIGINT',
+          nullable: false,
+          is_primary_key: true,
+        },
+        {
+          id: 'o2',
+          ordinal: 1,
+          name: 'customer_id',
+          logical_type: 'Int64',
+          native_type: 'BIGINT',
+          nullable: false,
+          is_primary_key: false,
+        },
+        {
+          id: 'o3',
+          ordinal: 2,
+          name: 'order_total',
+          logical_type: 'Decimal(12,2)',
+          native_type: 'DECIMAL(12,2)',
+          nullable: false,
+          is_primary_key: false,
+        },
+      ],
+    });
+
+    const vfkToPreserved: PolicyVirtualForeignKey = {
+      name: 'vfk_inv_customers',
+      child_schema: 'dbo',
+      child_table: 'invoices',
+      child_columns: ['customer_id'],
+      parent_schema: 'dbo',
+      parent_table: 'customers',
+      parent_columns: ['customer_id'],
+    };
+
+    const newRuleCol: PolicyColumnRule = {
+      column: 'total_sales',
+      action: 'cross_table_sum',
+      classification: 'pii',
+    };
+
+    render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="prod-analytics"
+        tableRule={customersTable}
+        columnRule={newRuleCol}
+        allTables={[customersTable, txWithExtraRules, truncatedOrders, preservedInvoices]}
+        catalogTables={extendedCatalog}
+        virtualForeignKeys={[vfkToPreserved]}
+        editable
+        canPreview={false}
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const childTableSelect = screen.getByLabelText<HTMLSelectElement>('Child table');
+    const childTableValues = within(childTableSelect)
+      .getAllByRole<HTMLOptionElement>('option')
+      .map((opt) => opt.value);
+    expect(childTableValues).toEqual(['dbo.transactions']);
+
+    const childColSelect = screen.getByLabelText<HTMLSelectElement>('Child numeric column');
+    const childColValues = within(childColSelect)
+      .getAllByRole<HTMLOptionElement>('option')
+      .map((opt) => opt.value);
+    expect(childColValues).toContain('amount');
+    expect(childColValues).toContain('text_cast_to_num');
+    expect(childColValues).not.toContain('unlisted_amount');
+    expect(childColValues).not.toContain('dropped_fee');
+    expect(childColValues).not.toContain('cast_to_text');
+  });
+
+  it('preserves saved invalid child table/column selections, shows errors, and disables Apply', () => {
+    const savedBrokenCol: PolicyColumnRule = {
+      column: 'total_sales',
+      action: 'cross_table_sum',
+      classification: 'pii',
+      transform_params: {
+        child_table: 'dbo.transactions',
+        child_column: 'amount',
+        child_key_columns: ['customer_id'],
+        parent_key_columns: ['customer_id'],
+        foreign_key_name: 'fk_tx_customers',
+        on_empty_group: 'zero',
+      },
+    };
+
+    // Child table was set to truncate after rule was saved
+    const truncatedTx: PolicyTableRule = { ...transactionsTable, mode: 'truncate' };
+
+    const { unmount } = render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="prod-analytics"
+        tableRule={customersTable}
+        columnRule={savedBrokenCol}
+        allTables={[customersTable, truncatedTx]}
+        catalogTables={catalogTables}
+        editable
+        canPreview={false}
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
 
     const childTableSelect = screen.getByLabelText<HTMLSelectElement>('Child table');
     expect(childTableSelect.value).toBe('dbo.transactions');

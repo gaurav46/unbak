@@ -7,6 +7,7 @@ import { API_BASE } from '../api/client';
 import type { UsageSummaryResponse } from '../api/types';
 import { App } from '../App';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
+import { SessionProvider } from '../context/SessionContext';
 import * as exportLib from '../lib/export';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
@@ -31,11 +32,14 @@ function renderStandaloneUsage(props: DataUsageScreenProps) {
       queries: { retry: false },
     },
   });
+  const initialSession = issueMockSession('casey.admin');
   const result = render(
     <QueryClientProvider client={queryClient}>
-      <LiveAnnouncerProvider>
-        <DataUsageScreen {...props} />
-      </LiveAnnouncerProvider>
+      <SessionProvider initialSession={initialSession}>
+        <LiveAnnouncerProvider>
+          <DataUsageScreen {...props} />
+        </LiveAnnouncerProvider>
+      </SessionProvider>
     </QueryClientProvider>,
   );
   return {
@@ -43,9 +47,11 @@ function renderStandaloneUsage(props: DataUsageScreenProps) {
     rerenderProps: (nextProps: DataUsageScreenProps) =>
       result.rerender(
         <QueryClientProvider client={queryClient}>
-          <LiveAnnouncerProvider>
-            <DataUsageScreen {...nextProps} />
-          </LiveAnnouncerProvider>
+          <SessionProvider initialSession={initialSession}>
+            <LiveAnnouncerProvider>
+              <DataUsageScreen {...nextProps} />
+            </LiveAnnouncerProvider>
+          </SessionProvider>
         </QueryClientProvider>,
       ),
   };
@@ -114,7 +120,6 @@ const SAMPLE_SUMMARY: UsageSummaryResponse = {
 describe('DataUsageScreen', () => {
   afterEach(() => {
     vi.restoreAllMocks();
-    window.history.replaceState(null, '', '/');
   });
 
   it('renders summary metrics, supports By pipeline / By table toggle, search, and sorting', async () => {
@@ -246,85 +251,6 @@ describe('DataUsageScreen', () => {
       }),
       http.get(`${API_BASE}/pipelines`, () => {
         pipelinesRequests += 1;
-
-  it('displays resolved connection and sink filter chips, dismisses individually with focus restore, and omits requests when inactive', async () => {
-    const user = userEvent.setup();
-    const requestedUsageUrls: string[] = [];
-    let connectionsFetched = 0;
-    let sinksFetched = 0;
-
-    server.use(
-      http.get(`${API_BASE}/usage/summary`, ({ request }) => {
-        requestedUsageUrls.push(request.url);
-        return HttpResponse.json(SAMPLE_SUMMARY);
-      }),
-      http.get(`${API_BASE}/connections`, () => {
-        connectionsFetched += 1;
-        return HttpResponse.json([{ id: 'conn-east', name: 'prod-postgres-east' }]);
-      }),
-      http.get(`${API_BASE}/sinks`, () => {
-        sinksFetched += 1;
-        return HttpResponse.json([{ id: 'sink-snow', name: 'snowflake-analytics' }]);
-      }),
-    );
-
-    window.history.replaceState(null, '', '/usage?connectionId=conn-east&sinkId=sink-snow');
-    renderAppAs('casey.admin');
-
-    expect(await screen.findByTestId('usage-active-filters-strip')).toBeVisible();
-    await waitFor(() => {
-      expect(screen.getByTestId('usage-filter-chip-connection')).toHaveTextContent(
-        'Connection: prod-postgres-east',
-      );
-      expect(screen.getByTestId('usage-filter-chip-sink')).toHaveTextContent(
-        'Sink: snowflake-analytics',
-      );
-    });
-    expect(connectionsFetched).toBeGreaterThanOrEqual(1);
-    expect(sinksFetched).toBeGreaterThanOrEqual(1);
-
-    const firstUrl = new URL(requestedUsageUrls[0] ?? 'http://localhost');
-    expect(firstUrl.searchParams.get('connection_id')).toBe('conn-east');
-    expect(firstUrl.searchParams.get('sink_id')).toBe('sink-snow');
-
-    // Dismiss Connection chip -> URL drops connectionId, focus moves to surviving Sink dismiss button.
-    const removeConnBtn = screen.getByTestId('usage-filter-chip-connection-remove');
-    removeConnBtn.focus();
-    await user.click(removeConnBtn);
-
-    await waitFor(() => {
-      expect(screen.queryByTestId('usage-filter-chip-connection')).not.toBeInTheDocument();
-    });
-    expect(window.location.search).toBe('?sinkId=sink-snow');
-    expect(screen.getByTestId('usage-filter-chip-sink-remove')).toHaveFocus();
-
-    await waitFor(() => {
-      const latestUrl = new URL(requestedUsageUrls.at(-1) ?? 'http://localhost');
-      expect(latestUrl.searchParams.get('connection_id')).toBeNull();
-      expect(latestUrl.searchParams.get('sink_id')).toBe('sink-snow');
-    });
-
-    // Dismiss Sink chip -> strip unmounts and focus restores to the pipeline selector.
-    await user.click(screen.getByTestId('usage-filter-chip-sink-remove'));
-
-    await waitFor(() => {
-      expect(screen.queryByTestId('usage-active-filters-strip')).not.toBeInTheDocument();
-    });
-    expect(window.location.search).toBe('');
-    expect(screen.getByTestId('usage-pipeline-filter')).toHaveFocus();
-  });
-
-  it('does not fetch connections or sinks and hides active filter strip when no connectionId or sinkId is present', async () => {
-    let connectionsFetched = 0;
-    let sinksFetched = 0;
-    server.use(
-      http.get(`${API_BASE}/usage/summary`, () => HttpResponse.json(SAMPLE_SUMMARY)),
-      http.get(`${API_BASE}/connections`, () => {
-        connectionsFetched += 1;
-        return HttpResponse.json([]);
-      }),
-      http.get(`${API_BASE}/sinks`, () => {
-        sinksFetched += 1;
         return HttpResponse.json([]);
       }),
     );
@@ -471,6 +397,115 @@ describe('DataUsageScreen', () => {
             name: 'prod-orders-nightly',
           },
         ]);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'usage');
+
+    expect(await screen.findByTestId('usage-metric-rows-in')).toHaveTextContent('12,450,000');
+    expect(screen.getByText('prod-orders-nightly')).toBeVisible();
+
+    const warningBanner = await screen.findByTestId(
+      'usage-pipelines-query-error',
+      {},
+      { timeout: 5000 },
+    );
+    expect(warningBanner).toBeVisible();
+    expect(within(warningBanner).getByText(/unable to load pipeline filter list/i)).toBeVisible();
+
+    shouldFailPipelines = false;
+    await user.click(within(warningBanner).getByRole('button', { name: /retry/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('usage-pipelines-query-error')).not.toBeInTheDocument();
+    });
+    const pipelineFilter = screen.getByTestId('usage-pipeline-filter');
+    expect(
+      within(pipelineFilter).getByRole('option', { name: 'prod-orders-nightly' }),
+    ).toBeTruthy();
+  });
+
+  it('displays resolved connection and sink filter chips, dismisses individually with focus restore, and omits requests when inactive', async () => {
+    const user = userEvent.setup();
+    const requestedUsageUrls: string[] = [];
+    let connectionsFetched = 0;
+    let sinksFetched = 0;
+
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, ({ request }) => {
+        requestedUsageUrls.push(request.url);
+        return HttpResponse.json(SAMPLE_SUMMARY);
+      }),
+      http.get(`${API_BASE}/connections`, () => {
+        connectionsFetched += 1;
+        return HttpResponse.json([{ id: 'conn-east', name: 'prod-postgres-east' }]);
+      }),
+      http.get(`${API_BASE}/sinks`, () => {
+        sinksFetched += 1;
+        return HttpResponse.json([{ id: 'sink-snow', name: 'snowflake-analytics' }]);
+      }),
+    );
+
+    window.history.replaceState(null, '', '/usage?connectionId=conn-east&sinkId=sink-snow');
+    renderAppAs('casey.admin');
+
+    expect(await screen.findByTestId('usage-active-filters-strip')).toBeVisible();
+    await waitFor(() => {
+      expect(screen.getByTestId('usage-filter-chip-connection')).toHaveTextContent(
+        'Connection: prod-postgres-east',
+      );
+      expect(screen.getByTestId('usage-filter-chip-sink')).toHaveTextContent(
+        'Sink: snowflake-analytics',
+      );
+    });
+    expect(connectionsFetched).toBeGreaterThanOrEqual(1);
+    expect(sinksFetched).toBeGreaterThanOrEqual(1);
+
+    const firstUrl = new URL(requestedUsageUrls[0] ?? 'http://localhost');
+    expect(firstUrl.searchParams.get('connection_id')).toBe('conn-east');
+    expect(firstUrl.searchParams.get('sink_id')).toBe('sink-snow');
+
+    // Dismiss Connection chip -> URL drops connectionId, focus moves to surviving Sink dismiss button.
+    const removeConnBtn = screen.getByTestId('usage-filter-chip-connection-remove');
+    removeConnBtn.focus();
+    await user.click(removeConnBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('usage-filter-chip-connection')).not.toBeInTheDocument();
+    });
+    expect(window.location.search).toBe('?sinkId=sink-snow');
+    expect(screen.getByTestId('usage-filter-chip-sink-remove')).toHaveFocus();
+
+    await waitFor(() => {
+      const latestUrl = new URL(requestedUsageUrls.at(-1) ?? 'http://localhost');
+      expect(latestUrl.searchParams.get('connection_id')).toBeNull();
+      expect(latestUrl.searchParams.get('sink_id')).toBe('sink-snow');
+    });
+
+    // Dismiss Sink chip -> strip unmounts and focus restores to the pipeline selector.
+    await user.click(screen.getByTestId('usage-filter-chip-sink-remove'));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('usage-active-filters-strip')).not.toBeInTheDocument();
+    });
+    expect(window.location.search).toBe('');
+    expect(screen.getByTestId('usage-pipeline-filter')).toHaveFocus();
+  });
+
+  it('does not fetch connections or sinks and hides active filter strip when no connectionId or sinkId is present', async () => {
+    let connectionsFetched = 0;
+    let sinksFetched = 0;
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, () => HttpResponse.json(SAMPLE_SUMMARY)),
+      http.get(`${API_BASE}/connections`, () => {
+        connectionsFetched += 1;
+        return HttpResponse.json([]);
+      }),
+      http.get(`${API_BASE}/sinks`, () => {
+        sinksFetched += 1;
+        return HttpResponse.json([]);
+      }),
+    );
 
     renderAppAs('casey.admin', 'usage');
     await screen.findByTestId('usage-metric-total-runs');
@@ -649,14 +684,6 @@ describe('DataUsageScreen', () => {
       http.get(`${API_BASE}/usage/export`, ({ request }) => {
         const url = new URL(request.url);
         exportToParams.push(url.searchParams.get('to') ?? '');
-
-  it('mounts persistent live status regions before export and links custom date inputs via aria-invalid and aria-describedby', async () => {
-    const user = userEvent.setup();
-    const downloadSpy = vi.spyOn(exportLib, 'triggerBlobDownload').mockImplementation(() => {});
-
-    server.use(
-      http.get(`${API_BASE}/usage/summary`, () => HttpResponse.json(SAMPLE_SUMMARY)),
-      http.get(`${API_BASE}/usage/export`, () => {
         return new HttpResponse('run_id,pipeline_name\n1,prod-orders-nightly\n', {
           status: 200,
           headers: {
@@ -668,29 +695,6 @@ describe('DataUsageScreen', () => {
     );
 
     renderAppAs('casey.admin', 'usage');
-
-    expect(await screen.findByTestId('usage-metric-rows-in')).toHaveTextContent('12,450,000');
-    expect(screen.getByText('prod-orders-nightly')).toBeVisible();
-
-    const warningBanner = await screen.findByTestId(
-      'usage-pipelines-query-error',
-      {},
-      { timeout: 5000 },
-    );
-    expect(warningBanner).toBeVisible();
-    expect(within(warningBanner).getByText(/unable to load pipeline filter list/i)).toBeVisible();
-
-    shouldFailPipelines = false;
-    await user.click(within(warningBanner).getByRole('button', { name: /retry/i }));
-
-    await waitFor(() => {
-      expect(screen.queryByTestId('usage-pipelines-query-error')).not.toBeInTheDocument();
-    });
-    const pipelineFilter = screen.getByTestId('usage-pipeline-filter');
-    expect(
-      within(pipelineFilter).getByRole('option', { name: 'prod-orders-nightly' }),
-    ).toBeTruthy();
-
     await screen.findByTestId('usage-metric-total-runs');
 
     const initialTo = '2026-12-28T10:00:00.000Z';
@@ -715,22 +719,6 @@ describe('DataUsageScreen', () => {
 
     // Download CSV uses the exact same windowAnchorMs even if wall-clock time advances further.
     currentNowMs = Date.parse('2026-12-28T10:20:00.000Z');
-
-    await screen.findByTestId('usage-metric-total-runs');
-
-    // All three polite live status regions are mounted and empty before user actions.
-    const exportStatus = screen.getByTestId('usage-export-status');
-    const customRangeStatus = screen.getByTestId('usage-custom-range-error');
-    const filterStatus = screen.getByTestId('usage-filter-status');
-
-    for (const region of [exportStatus, customRangeStatus, filterStatus]) {
-      expect(region).toHaveAttribute('role', 'status');
-      expect(region).toHaveAttribute('aria-live', 'polite');
-      expect(region).toHaveAttribute('aria-atomic', 'true');
-      expect(region).toBeEmptyDOMElement();
-    }
-
-    // Export populates the existing persistent export status node.
     await user.click(screen.getByTestId('usage-download-csv-btn'));
     await waitFor(() => {
       expect(downloadSpy).toHaveBeenCalledTimes(1);
@@ -760,7 +748,45 @@ describe('DataUsageScreen', () => {
       'title',
       '2026-12-28 10:42:00 UTC',
     );
+  });
 
+  it('mounts persistent live status regions before export and links custom date inputs via aria-invalid and aria-describedby', async () => {
+    const user = userEvent.setup();
+    const downloadSpy = vi.spyOn(exportLib, 'triggerBlobDownload').mockImplementation(() => {});
+
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, () => HttpResponse.json(SAMPLE_SUMMARY)),
+      http.get(`${API_BASE}/usage/export`, () => {
+        return new HttpResponse('run_id,pipeline_name\n1,prod-orders-nightly\n', {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="unbak-usage-report.csv"',
+          },
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'usage');
+    await screen.findByTestId('usage-metric-total-runs');
+
+    // All three polite live status regions are mounted and empty before user actions.
+    const exportStatus = screen.getByTestId('usage-export-status');
+    const customRangeStatus = screen.getByTestId('usage-custom-range-error');
+    const filterStatus = screen.getByTestId('usage-filter-status');
+
+    for (const region of [exportStatus, customRangeStatus, filterStatus]) {
+      expect(region).toHaveAttribute('role', 'status');
+      expect(region).toHaveAttribute('aria-live', 'polite');
+      expect(region).toHaveAttribute('aria-atomic', 'true');
+      expect(region).toBeEmptyDOMElement();
+    }
+
+    // Export populates the existing persistent export status node.
+    await user.click(screen.getByTestId('usage-download-csv-btn'));
+    await waitFor(() => {
+      expect(downloadSpy).toHaveBeenCalledTimes(1);
+    });
     expect(screen.getByTestId('usage-export-status')).toBe(exportStatus);
     expect(exportStatus).toHaveTextContent(/downloaded unbak-usage-report\.csv/i);
 
