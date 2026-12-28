@@ -832,6 +832,9 @@ fn register_helpers_and_rewrite_rule(
             key_ref,
             max_categories,
             max_partitions,
+            differential_privacy,
+            dp_epsilon,
+            dp_min_category_count,
             ..
         } => ColumnRule::Categorical {
             consistent: *consistent,
@@ -840,6 +843,9 @@ fn register_helpers_and_rewrite_rule(
             consistent_with: consistency_key_column.map(str::to_owned),
             partition_by: partition_by_columns,
             max_partitions: *max_partitions,
+            differential_privacy: *differential_privacy,
+            dp_epsilon: *dp_epsilon,
+            dp_min_category_count: *dp_min_category_count,
         },
         ColumnRule::EventTimestamps {
             sequence_group,
@@ -1075,10 +1081,19 @@ pub(crate) fn enforce_lower_env_rule(
             ColumnRule::Keep
             | ColumnRule::Cast(_)
             | ColumnRule::Generalize { .. }
-            | ColumnRule::Categorical { .. }
             | ColumnRule::EventTimestamps { .. }
             | ColumnRule::Noise { .. }
             | ColumnRule::FindAndReplace { .. } => true,
+            ColumnRule::Categorical {
+                differential_privacy,
+                dp_epsilon,
+                dp_min_category_count,
+                ..
+            } => !crate::model::is_categorical_dp_lower_env_safe(
+                *differential_privacy,
+                *dp_epsilon,
+                *dp_min_category_count,
+            ),
             ColumnRule::Redact { keep_last, .. } => *keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST,
             ColumnRule::JsonMask {
                 path_rules,
@@ -2074,6 +2089,9 @@ fn validate_column_rule(
             consistent_with,
             partition_by,
             max_partitions,
+            differential_privacy,
+            dp_epsilon,
+            dp_min_category_count,
         } => {
             require_utf8(table_name, col_meta, "categorical")?;
             validate_max_categories(*max_categories).map_err(|reason| {
@@ -2089,6 +2107,16 @@ fn validate_column_rule(
                     column: col_meta.name.clone(),
                     reason,
                 }
+            })?;
+            crate::model::validate_categorical_dp(
+                *differential_privacy,
+                *dp_epsilon,
+                *dp_min_category_count,
+            )
+            .map_err(|reason| PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_meta.name.clone(),
+                reason,
             })?;
             let partition_by_columns = validate_categorical_partition_by(
                 table_name,
@@ -4805,6 +4833,9 @@ mod semi_structured_tests {
                     max_categories: None,
                     partition_by: Vec::new(),
                     max_partitions: None,
+                    differential_privacy: false,
+                    dp_epsilon: None,
+                    dp_min_category_count: None,
                 },
             ),
             ColumnPolicy::new(
@@ -6012,6 +6043,145 @@ mod semi_structured_tests {
             );
             PolicyCompiler::compile(&prod_policy, &meta, &sensitive_classes)
                 .expect("EventTimestamps must still be permitted in prod-analytics");
+
+    }
+
+    fn categorical_dp_test_meta() -> TableMeta {
+        TableMeta {
+            id: TableId::new("dbo", "patients"),
+            columns: vec![
+                ColumnMeta {
+                    name: "patient_id".to_owned(),
+                    native_type: NativeType::new("bigint"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                    is_primary_key: true,
+                    ordinal: 0,
+                },
+                ColumnMeta {
+                    name: "diagnosis_category".to_owned(),
+                    native_type: NativeType::new("nvarchar"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                    is_primary_key: false,
+                    ordinal: 1,
+                },
+            ],
+            primary_key: vec!["patient_id".to_owned()],
+            foreign_keys: Vec::new(),
+            estimated_rows: Some(100),
+            estimated_bytes: None,
+        }
+    }
+
+    fn categorical_dp_test_policy(env: EnvironmentTag, rule: ColumnRule) -> PolicySpec {
+        PolicySpec {
+            id: "pol-dp".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: env,
+            tables: vec![TablePolicy {
+                table: TableId::new("dbo", "patients"),
+                mode: TableMode::default(),
+                incremental: None,
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                columns: vec![
+                    ColumnPolicy::new("patient_id", ColumnRule::Keep),
+                    ColumnPolicy::new("diagnosis_category", rule),
+                ],
+                row_rules: Vec::new(),
+            }],
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+        }
+    }
+
+    fn categorical_dp_test_rule(
+        dp: bool,
+        eps: Option<f64>,
+        min_count: Option<usize>,
+    ) -> ColumnRule {
+        ColumnRule::Categorical {
+            consistent: false,
+            key_ref: None,
+            max_categories: None,
+            consistent_with: None,
+            partition_by: Vec::new(),
+            max_partitions: None,
+            differential_privacy: dp,
+            dp_epsilon: eps.map(|v| crate::FiniteF64::new(v).expect("finite")),
+            dp_min_category_count: min_count,
+        }
+    }
+
+    #[test]
+    fn categorical_dp_lower_env_guardrails() {
+        let meta = categorical_dp_test_meta();
+
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+        ] {
+            let mut cls = BTreeMap::new();
+            cls.insert("patient_id".to_owned(), ClassificationLabel::Public);
+            cls.insert("diagnosis_category".to_owned(), label);
+
+            for (eps, min_count) in [(Some(1.0), Some(15)), (Some(2.0), Some(15))] {
+                let pol = categorical_dp_test_policy(
+                    EnvironmentTag::LowerEnv,
+                    categorical_dp_test_rule(true, eps, min_count),
+                );
+                PolicyCompiler::compile(&pol, &meta, &cls)
+                    .expect("safe DP categorical must compile in lower-env");
+            }
+
+            for bad_rule in [
+                categorical_dp_test_rule(false, None, None),
+                categorical_dp_test_rule(true, Some(2.5), Some(15)),
+                categorical_dp_test_rule(true, Some(1.0), Some(14)),
+            ] {
+                let pol = categorical_dp_test_policy(EnvironmentTag::LowerEnv, bad_rule);
+                assert!(matches!(
+                    PolicyCompiler::compile(&pol, &meta, &cls),
+                    Err(PolicyError::LowerEnvKeepForbidden { .. })
+                ));
+            }
+        }
+
+        // Secret columns remain unconditionally blocked in lower-env even with DP enabled.
+        let mut secret_cls = BTreeMap::new();
+        secret_cls.insert("patient_id".to_owned(), ClassificationLabel::Public);
+        secret_cls.insert("diagnosis_category".to_owned(), ClassificationLabel::Secret);
+        let secret_dp = categorical_dp_test_policy(
+            EnvironmentTag::LowerEnv,
+            categorical_dp_test_rule(true, Some(1.0), Some(15)),
+        );
+        assert!(matches!(
+            PolicyCompiler::compile(&secret_dp, &meta, &secret_cls),
+            Err(PolicyError::LowerEnvKeepForbidden { .. })
+        ));
+    }
+
+    #[test]
+    fn categorical_dp_param_validation() {
+        let meta = categorical_dp_test_meta();
+        let mut public_cls = BTreeMap::new();
+        public_cls.insert("patient_id".to_owned(), ClassificationLabel::Public);
+        public_cls.insert("diagnosis_category".to_owned(), ClassificationLabel::Public);
+        for invalid in [
+            categorical_dp_test_rule(false, Some(1.0), None),
+            categorical_dp_test_rule(false, None, Some(15)),
+            categorical_dp_test_rule(true, Some(0.05), Some(15)),
+            categorical_dp_test_rule(true, Some(10.5), Some(15)),
+            categorical_dp_test_rule(true, Some(1.0), Some(1)),
+            categorical_dp_test_rule(true, Some(1.0), Some(10_001)),
+        ] {
+            let pol = categorical_dp_test_policy(EnvironmentTag::ProdAnalytics, invalid);
+            assert!(matches!(
+                PolicyCompiler::compile(&pol, &meta, &public_cls),
+                Err(PolicyError::InvalidRule { .. })
+            ));
         }
     }
 }

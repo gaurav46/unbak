@@ -36,16 +36,21 @@ pub use fk_propagation::{
 };
 pub use model::{
     AlgebraicNullPolicy, ClassificationLabel, ColumnPolicy, ColumnRule, CsvIndexMaskRule,
-    CustomCategoryValue, CycleBreakEdge, DEFAULT_EVENT_TIMESTAMP_BINS,
+    CustomCategoryValue, CycleBreakEdge, DEFAULT_CATEGORICAL_DP_EPSILON,
+    DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT, DEFAULT_EVENT_TIMESTAMP_BINS,
     DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS, DivisionByZeroBehavior,
     EmptyGroupFallback, EntityBinding, EntityType, EnvironmentTag, FakeKind, FiniteF64,
     GeneralizeMode, IncrementalReplicationMethod, IncrementalTableConfig, IncrementalWriteStrategy,
-    LookupTableMode, MAX_CATEGORICAL_DISTINCT_LIMIT, MAX_CATEGORICAL_PARTITIONS_LIMIT,
-    MAX_CSV_FIELD_INDEX, MAX_CSV_INDEX_RULES, MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN,
+    LookupTableMode, MAX_CATEGORICAL_DISTINCT_LIMIT, MAX_CATEGORICAL_DP_EPSILON,
+    MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT, MAX_CATEGORICAL_PARTITIONS_LIMIT, MAX_CSV_FIELD_INDEX,
+    MAX_CSV_INDEX_RULES, MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN,
+    MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON, MIN_CATEGORICAL_DP_EPSILON,
+    MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT, MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
     NoMatchFallback, NoiseMode, NullReferenceBehavior, OutOfSubsetTableMode, ParseErrorFallback,
     PathMaskRule, PolicySpec, PolicyState, RegexMaskRule, RowRule, SubsetTarget, SubsettingConfig,
-    TableMode, TablePolicy, VirtualForeignKey, WalDeleteMode, validate_custom_categories,
-    validate_link_group, validate_max_categories, validate_max_partitions, validate_sequence_group,
+    TableMode, TablePolicy, VirtualForeignKey, WalDeleteMode, is_categorical_dp_lower_env_safe,
+    validate_categorical_dp, validate_custom_categories, validate_link_group,
+    validate_max_categories, validate_max_partitions, validate_sequence_group,
 };
 pub use path::{
     JsonPath, JsonPathSegment, MAX_PATH_EXPRESSION_BYTES, MAX_PATH_RULES, MAX_PATH_SEGMENTS,

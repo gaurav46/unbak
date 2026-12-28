@@ -579,6 +579,69 @@ describe('LeafTransformParamsEditor', () => {
       expect(onChange).toHaveBeenLastCalledWith({ max_partitions: 20 });
     });
 
+    it('toggles Differential privacy, validates epsilon/min_category_count, and renders DP suitability preview', async () => {
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+
+      const { rerender } = render(
+        <LeafTransformParamsEditor
+          action="categorical"
+          params={null}
+          editable
+          maxKeepLast={4}
+          isLowerEnvPhiDirect
+          draftSourceKey="cat-dp-test"
+          onChange={onChange}
+        />,
+      );
+
+      const dpSwitch = screen.getByRole('switch', { name: 'Differential privacy' });
+      expect(dpSwitch).toHaveAttribute('aria-checked', 'false');
+      await user.click(dpSwitch);
+      expect(onChange).toHaveBeenLastCalledWith({
+        differential_privacy: true,
+        dp_epsilon: 1.0,
+        dp_min_category_count: 15,
+      });
+
+      rerender(
+        <LeafTransformParamsEditor
+          action="categorical"
+          params={{
+            differential_privacy: true,
+            dp_epsilon: 1.0,
+            dp_min_category_count: 15,
+          }}
+          editable
+          maxKeepLast={4}
+          isLowerEnvPhiDirect
+          draftSourceKey="cat-dp-test"
+          dpSummary={{
+            surviving_categories: 1,
+            min_category_count: 15,
+            effective_threshold: 15,
+            unsuitable: true,
+          }}
+          onChange={onChange}
+        />,
+      );
+
+      const dpCard = screen.getByTestId('dp-suitability-preview');
+      expect(dpCard).toHaveTextContent('1 surviving (low utility)');
+      expect(dpCard).toHaveTextContent('≥ 15');
+      expect(dpCard).toHaveTextContent(/tokenize, fake, or custom_categorical/i);
+
+      // Lower-env PHI rejects epsilon > 2.0 inline.
+      const epsInput = screen.getByLabelText('Privacy budget (epsilon)');
+      await user.clear(epsInput);
+      await user.type(epsInput, '3.0');
+      expect(screen.getByRole('alert')).toHaveTextContent(/Lower-env PHI requires epsilon ≤ 2/i);
+
+      // Toggling DP off clears all DP params.
+      await user.click(screen.getByRole('switch', { name: 'Differential privacy' }));
+      expect(onChange).toHaveBeenLastCalledWith(null);
+    });
+
     it('restores focus to the next chip, previous chip, or Add partition column select on removal', async () => {
       const user = userEvent.setup();
       const columns: readonly TableColumnOption[] = [

@@ -9,6 +9,7 @@ import {
   type RefObject,
 } from 'react';
 import type {
+  CategoricalDpPreviewSummary,
   CategoricalPartitionPreviewSummary,
   ColumnAction,
   CustomCategoryValue,
@@ -26,8 +27,18 @@ import {
   SIMPLE_CAST_TYPES,
   validateSequenceGroupName,
 } from '../lib/transformParams';
+import {
+  DEFAULT_CATEGORICAL_DP_EPSILON,
+  DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+  MAX_CATEGORICAL_DP_EPSILON,
+  MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+  MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON,
+  MIN_CATEGORICAL_DP_EPSILON,
+  MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+  MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+} from '../lib/lowerEnvGuardrails';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
-import { Checkbox, FieldError, FormField, Select, TextInput } from './FormControls';
+import { Checkbox, FieldError, FormField, Select, Switch, TextInput } from './FormControls';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 
 type TemporalGeneralizeModeKey =
@@ -262,6 +273,8 @@ export interface LeafTransformParamsEditorProps {
   currentColumnName?: string;
   /** Live scrubbed partition cardinality summary from preview response when `categorical` has `partition_by`. */
   partitionSummary?: CategoricalPartitionPreviewSummary | null;
+  /** Live scrubbed Differential Privacy suppression summary from preview response when `categorical` has `differential_privacy: true`. */
+  dpSummary?: CategoricalDpPreviewSummary | null;
 }
 
 const MAX_SHIFT_DAYS = 3650;
@@ -549,6 +562,7 @@ export function LeafTransformParamsEditor({
   tableColumns = [],
   currentColumnName,
   partitionSummary = null,
+  dpSummary = null,
 }: LeafTransformParamsEditorProps) {
   const [keepLastDraft, setKeepLastDraft] = useState<NumericDraft | null>(null);
   const [maxDaysDraft, setMaxDaysDraft] = useState<NumericDraft | null>(null);
@@ -561,6 +575,8 @@ export function LeafTransformParamsEditor({
   const [noiseMaxDraft, setNoiseMaxDraft] = useState<NumericDraft | null>(null);
   const [maxCategoriesDraft, setMaxCategoriesDraft] = useState<NumericDraft | null>(null);
   const [maxPartitionsDraft, setMaxPartitionsDraft] = useState<NumericDraft | null>(null);
+  const [dpEpsilonDraft, setDpEpsilonDraft] = useState<NumericDraft | null>(null);
+  const [dpMinCategoryCountDraft, setDpMinCategoryCountDraft] = useState<NumericDraft | null>(null);
   const [categoryWeightDrafts, setCategoryWeightDrafts] = useState<IndexedDraftMap | null>(null);
   const [seqStartDraft, setSeqStartDraft] = useState<NumericDraft | null>(null);
   const [seqStepDraft, setSeqStepDraft] = useState<NumericDraft | null>(null);
@@ -679,6 +695,18 @@ export function LeafTransformParamsEditor({
       ? maxPartitionsDraft.value
       : params?.max_partitions !== undefined && params?.max_partitions !== null
         ? String(params.max_partitions)
+        : '';
+  const displayedDpEpsilon =
+    dpEpsilonDraft && dpEpsilonDraft.source === fullDraftSourceKey
+      ? dpEpsilonDraft.value
+      : params?.dp_epsilon !== undefined && params?.dp_epsilon !== null
+        ? String(params.dp_epsilon)
+        : '';
+  const displayedDpMinCategoryCount =
+    dpMinCategoryCountDraft && dpMinCategoryCountDraft.source === fullDraftSourceKey
+      ? dpMinCategoryCountDraft.value
+      : params?.dp_min_category_count !== undefined && params?.dp_min_category_count !== null
+        ? String(params.dp_min_category_count)
         : '';
   const activeCategoryWeightDrafts =
     categoryWeightDrafts && categoryWeightDrafts.source === fullDraftSourceKey
@@ -938,6 +966,50 @@ export function LeafTransformParamsEditor({
             if (parsed !== null && parsed >= 1 && parsed <= 65535) {
               nextParams = { ...nextParams, sequence_order: parsed };
             }
+        }
+      }
+      if (
+        action === 'categorical' &&
+        dpEpsilonDraft &&
+        dpEpsilonDraft.source === fullDraftSourceKey &&
+        nextParams?.differential_privacy === true
+      ) {
+        const trimmed = dpEpsilonDraft.value.trim();
+        if (!trimmed) {
+          const copy: TransformParams = { ...nextParams };
+          delete copy.dp_epsilon;
+          nextParams = Object.keys(copy).length > 0 ? copy : null;
+        } else {
+          const parsed = Number(trimmed);
+          if (
+            Number.isFinite(parsed) &&
+            parsed >= MIN_CATEGORICAL_DP_EPSILON &&
+            parsed <= MAX_CATEGORICAL_DP_EPSILON
+          ) {
+            nextParams = { ...nextParams, dp_epsilon: parsed };
+          }
+        }
+      }
+
+      if (
+        action === 'categorical' &&
+        dpMinCategoryCountDraft &&
+        dpMinCategoryCountDraft.source === fullDraftSourceKey &&
+        nextParams?.differential_privacy === true
+      ) {
+        const trimmed = dpMinCategoryCountDraft.value.trim();
+        if (!trimmed) {
+          const copy: TransformParams = { ...nextParams };
+          delete copy.dp_min_category_count;
+          nextParams = Object.keys(copy).length > 0 ? copy : null;
+        } else {
+          const parsed = parseIntegerDraft(trimmed);
+          if (
+            parsed !== null &&
+            parsed >= MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT &&
+            parsed <= MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT
+          ) {
+            nextParams = { ...nextParams, dp_min_category_count: parsed };
           }
         }
       }
@@ -953,6 +1025,8 @@ export function LeafTransformParamsEditor({
       setNoiseMaxDraft(null);
       setMaxCategoriesDraft(null);
       setMaxPartitionsDraft(null);
+      setDpEpsilonDraft(null);
+      setDpMinCategoryCountDraft(null);
       setCategoryWeightDrafts(null);
       setSeqStartDraft(null);
       setSeqStepDraft(null);
@@ -995,6 +1069,8 @@ export function LeafTransformParamsEditor({
     maxPartitionsDraft,
     sequenceGroupDraft,
     sequenceOrderDraft,
+    dpEpsilonDraft,
+    dpMinCategoryCountDraft,
   ]);
 
   const inputClass = compact
@@ -2103,6 +2179,63 @@ export function LeafTransformParamsEditor({
     const isNearPartitionCap = partitionSummary !== null && partitionRatio >= 0.8;
     const partitionPercent = Math.min(100, Math.round(partitionRatio * 100));
 
+    const dpEnabled = params?.differential_privacy === true;
+    const dpSwitchId = `${editorIdPrefix}-dp-toggle`;
+    const dpEpsilonErrorId = `${editorIdPrefix}-dp-epsilon-error`;
+    const dpMinCountErrorId = `${editorIdPrefix}-dp-min-count-error`;
+
+    const trimmedDpEpsilon = displayedDpEpsilon.trim();
+    const parsedDpEpsilon = trimmedDpEpsilon === '' ? null : Number(trimmedDpEpsilon);
+    const dpEpsilonError = !dpEnabled
+      ? null
+      : trimmedDpEpsilon !== '' &&
+          (parsedDpEpsilon === null ||
+            !Number.isFinite(parsedDpEpsilon) ||
+            parsedDpEpsilon < MIN_CATEGORICAL_DP_EPSILON ||
+            parsedDpEpsilon > MAX_CATEGORICAL_DP_EPSILON)
+        ? `Privacy budget (epsilon) must be between ${MIN_CATEGORICAL_DP_EPSILON} and ${MAX_CATEGORICAL_DP_EPSILON}.`
+        : isLowerEnvPhiDirect &&
+            (parsedDpEpsilon ?? DEFAULT_CATEGORICAL_DP_EPSILON) >
+              MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON
+          ? `Lower-env PHI requires epsilon ≤ ${MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON}.`
+          : null;
+
+    const trimmedDpMinCount = displayedDpMinCategoryCount.trim();
+    const parsedDpMinCount = parseIntegerDraft(displayedDpMinCategoryCount);
+    const dpMinCountError = !dpEnabled
+      ? null
+      : trimmedDpMinCount !== '' &&
+          (parsedDpMinCount === null ||
+            parsedDpMinCount < MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT ||
+            parsedDpMinCount > MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT)
+        ? `Min category count must be a whole number between ${MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT} and ${MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT}.`
+        : isLowerEnvPhiDirect &&
+            (parsedDpMinCount ?? DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT) <
+              MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT
+          ? `Lower-env PHI requires min category count ≥ ${MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT}.`
+          : null;
+
+    const handleToggleDp = () => {
+      if (!editable) return;
+      setDpEpsilonDraft(null);
+      setDpMinCategoryCountDraft(null);
+      if (dpEnabled) {
+        const next: TransformParams = { ...params };
+        delete next.differential_privacy;
+        delete next.dp_epsilon;
+        delete next.dp_min_category_count;
+        onChange(Object.keys(next).length > 0 ? next : null);
+      } else {
+        onChange({
+          ...params,
+          differential_privacy: true,
+          dp_epsilon: params?.dp_epsilon ?? DEFAULT_CATEGORICAL_DP_EPSILON,
+          dp_min_category_count:
+            params?.dp_min_category_count ?? DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+        });
+      }
+    };
+
     return (
       <div className={compact ? 'space-y-2' : 'space-y-3'}>
         <ConsistentControlSection
@@ -2116,6 +2249,231 @@ export function LeafTransformParamsEditor({
           editable={editable}
           onChange={onChange}
         />
+
+        <div className="rounded-md border border-slate-200 bg-slate-50/60 p-2.5 space-y-2.5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <label
+                htmlFor={dpSwitchId}
+                className="block text-xs font-semibold text-slate-800 cursor-pointer"
+              >
+                Differential privacy
+              </label>
+              <p className="mt-0.5 text-[11px] leading-snug text-slate-500">
+                Suppress rare categories and add calibrated Laplace frequency noise.
+              </p>
+            </div>
+            <Switch
+              id={dpSwitchId}
+              size="sm"
+              checked={dpEnabled}
+              disabled={!editable}
+              onClick={handleToggleDp}
+            />
+          </div>
+
+          {dpEnabled && (
+            <div className={compact ? 'space-y-2' : 'grid grid-cols-1 gap-3 sm:grid-cols-2'}>
+              <div>
+                <label className={labelClass}>
+                  Privacy budget (epsilon)
+                  <TextInput
+                    disabled={!editable}
+                    invalid={Boolean(dpEpsilonError)}
+                    aria-describedby={dpEpsilonError ? dpEpsilonErrorId : undefined}
+                    type="number"
+                    step="0.1"
+                    min={MIN_CATEGORICAL_DP_EPSILON}
+                    max={MAX_CATEGORICAL_DP_EPSILON}
+                    placeholder={String(DEFAULT_CATEGORICAL_DP_EPSILON)}
+                    value={displayedDpEpsilon}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setDpEpsilonDraft({ source: fullDraftSourceKey, value: raw });
+                      const trimmed = raw.trim();
+                      if (!trimmed) {
+                        const next: TransformParams = { ...params };
+                        delete next.dp_epsilon;
+                        onChange(Object.keys(next).length > 0 ? next : null);
+                        return;
+                      }
+                      const parsed = Number(trimmed);
+                      if (
+                        Number.isFinite(parsed) &&
+                        parsed >= MIN_CATEGORICAL_DP_EPSILON &&
+                        parsed <= MAX_CATEGORICAL_DP_EPSILON
+                      ) {
+                        onChange({
+                          ...params,
+                          differential_privacy: true,
+                          dp_epsilon: parsed,
+                        });
+                      }
+                    }}
+                    onBlur={() => {
+                      const trimmed = displayedDpEpsilon.trim();
+                      if (!trimmed) {
+                        setDpEpsilonDraft(null);
+                        return;
+                      }
+                      const parsed = Number(trimmed);
+                      if (
+                        Number.isFinite(parsed) &&
+                        parsed >= MIN_CATEGORICAL_DP_EPSILON &&
+                        parsed <= MAX_CATEGORICAL_DP_EPSILON
+                      ) {
+                        setDpEpsilonDraft(null);
+                        if (parsed !== params?.dp_epsilon) {
+                          onChange({
+                            ...params,
+                            differential_privacy: true,
+                            dp_epsilon: parsed,
+                          });
+                        }
+                      }
+                    }}
+                    className={inputClass}
+                  />
+                </label>
+                {dpEpsilonError && (
+                  <p
+                    id={dpEpsilonErrorId}
+                    role="alert"
+                    className="mt-1 text-[11px] font-medium text-rose-700"
+                  >
+                    {dpEpsilonError}
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label className={labelClass}>
+                  Min category count
+                  <TextInput
+                    disabled={!editable}
+                    invalid={Boolean(dpMinCountError)}
+                    aria-describedby={dpMinCountError ? dpMinCountErrorId : undefined}
+                    type="number"
+                    min={MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT}
+                    max={MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT}
+                    placeholder={String(DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT)}
+                    value={displayedDpMinCategoryCount}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setDpMinCategoryCountDraft({ source: fullDraftSourceKey, value: raw });
+                      const trimmed = raw.trim();
+                      if (!trimmed) {
+                        const next: TransformParams = { ...params };
+                        delete next.dp_min_category_count;
+                        onChange(Object.keys(next).length > 0 ? next : null);
+                        return;
+                      }
+                      const parsed = parseIntegerDraft(trimmed);
+                      if (
+                        parsed !== null &&
+                        parsed >= MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT &&
+                        parsed <= MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT
+                      ) {
+                        onChange({
+                          ...params,
+                          differential_privacy: true,
+                          dp_min_category_count: parsed,
+                        });
+                      }
+                    }}
+                    onBlur={() => {
+                      const trimmed = displayedDpMinCategoryCount.trim();
+                      if (!trimmed) {
+                        setDpMinCategoryCountDraft(null);
+                        return;
+                      }
+                      const parsed = parseIntegerDraft(trimmed);
+                      if (
+                        parsed !== null &&
+                        parsed >= MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT &&
+                        parsed <= MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT
+                      ) {
+                        setDpMinCategoryCountDraft(null);
+                        if (parsed !== params?.dp_min_category_count) {
+                          onChange({
+                            ...params,
+                            differential_privacy: true,
+                            dp_min_category_count: parsed,
+                          });
+                        }
+                      }
+                    }}
+                    className={inputClass}
+                  />
+                </label>
+                {dpMinCountError && (
+                  <p
+                    id={dpMinCountErrorId}
+                    role="alert"
+                    className="mt-1 text-[11px] font-medium text-rose-700"
+                  >
+                    {dpMinCountError}
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {dpEnabled && dpSummary && (
+            <div
+              data-testid="dp-suitability-preview"
+              className={`rounded-md border p-2.5 text-xs ${
+                dpSummary.unsuitable
+                  ? 'border-amber-300 bg-amber-50/90 text-amber-950'
+                  : 'border-slate-200 bg-white text-slate-800'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-[11px] tracking-tight">
+                  DP suitability preview
+                </span>
+                <span
+                  className={`rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
+                    dpSummary.unsuitable
+                      ? 'bg-amber-100 text-amber-900'
+                      : 'bg-emerald-50 text-emerald-800'
+                  }`}
+                >
+                  {dpSummary.surviving_categories === 0
+                    ? '0 surviving (NULL output)'
+                    : dpSummary.unsuitable
+                      ? `${dpSummary.surviving_categories} surviving (low utility)`
+                      : `${dpSummary.surviving_categories} surviving`}
+                </span>
+              </div>
+              <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]">
+                <div className="flex items-center justify-between gap-1.5">
+                  <dt className="text-slate-600">Surviving categories</dt>
+                  <dd className="shrink-0 whitespace-nowrap font-mono font-medium tabular-nums">
+                    {dpSummary.surviving_categories}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-1.5">
+                  <dt className="text-slate-600">Effective threshold</dt>
+                  <dd className="shrink-0 whitespace-nowrap font-mono font-medium tabular-nums">
+                    ≥ {dpSummary.effective_threshold}
+                  </dd>
+                </div>
+              </dl>
+              <p
+                className={`mt-1.5 text-[11px] leading-snug ${
+                  dpSummary.unsuitable ? 'font-medium text-amber-900' : 'text-slate-500'
+                }`}
+              >
+                {dpSummary.surviving_categories === 0
+                  ? `No categories survived noisy thresholding (threshold ≥ ${dpSummary.effective_threshold}); output will be NULL. Consider tokenize, fake, or custom_categorical for high-cardinality columns.`
+                  : dpSummary.unsuitable
+                    ? `Only 1 category survived noisy thresholding (threshold ≥ ${dpSummary.effective_threshold}); output collapses to a single value. Consider tokenize, fake, or custom_categorical for high-cardinality columns.`
+                    : `Laplace noise is added before thresholding at ≥ ${dpSummary.effective_threshold} so rare categories are suppressed without leaking exact counts.`}
+              </p>
+            </div>
+          )}
+        </div>
 
         {showPartitionControls && (
           <div className="space-y-1.5">

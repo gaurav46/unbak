@@ -127,6 +127,9 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'step',
   'partition_by',
   'max_partitions',
+  'differential_privacy',
+  'dp_epsilon',
+  'dp_min_category_count',
   'template',
   'on_null_reference',
   'expression',
@@ -607,6 +610,52 @@ function validateTransformParams(
       };
     }
     params.max_partitions = raw.max_partitions;
+  }
+  if (raw.differential_privacy !== undefined && raw.differential_privacy !== null) {
+    if (typeof raw.differential_privacy !== 'boolean') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.differential_privacy for ${context}: expected a boolean.`,
+      };
+    }
+    params.differential_privacy = raw.differential_privacy;
+  }
+  if (raw.dp_epsilon !== undefined && raw.dp_epsilon !== null) {
+    if (
+      typeof raw.dp_epsilon !== 'number' ||
+      !Number.isFinite(raw.dp_epsilon) ||
+      raw.dp_epsilon < 0.1 ||
+      raw.dp_epsilon > 10.0
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.dp_epsilon for ${context}: expected a finite number between 0.1 and 10.0.`,
+      };
+    }
+    params.dp_epsilon = raw.dp_epsilon;
+  }
+  if (raw.dp_min_category_count !== undefined && raw.dp_min_category_count !== null) {
+    if (
+      typeof raw.dp_min_category_count !== 'number' ||
+      !Number.isInteger(raw.dp_min_category_count) ||
+      raw.dp_min_category_count < 2 ||
+      raw.dp_min_category_count > 10000
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.dp_min_category_count for ${context}: expected an integer between 2 and 10000.`,
+      };
+    }
+    params.dp_min_category_count = raw.dp_min_category_count;
+  }
+  if (
+    params.differential_privacy !== true &&
+    (params.dp_epsilon !== undefined || params.dp_min_category_count !== undefined)
+  ) {
+    return {
+      ok: false,
+      error: `Invalid transform_params for ${context}: dp_epsilon and dp_min_category_count require differential_privacy: true.`,
+    };
   }
   if (raw.values !== undefined && raw.values !== null) {
     if (!Array.isArray(raw.values) || raw.values.length === 0 || raw.values.length > 1024) {

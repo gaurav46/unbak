@@ -212,6 +212,31 @@ pub const DEFAULT_MAX_CATEGORICAL_PARTITIONS: usize = 1_024;
 /// Hard upper bound for `max_partitions` on [`ColumnRule::Categorical`].
 pub const MAX_CATEGORICAL_PARTITIONS_LIMIT: usize = 10_000;
 
+/// Default differential privacy budget (`epsilon`) for [`ColumnRule::Categorical`].
+pub const DEFAULT_CATEGORICAL_DP_EPSILON: f64 = 1.0;
+
+/// Minimum allowed differential privacy budget (`epsilon`) for [`ColumnRule::Categorical`].
+pub const MIN_CATEGORICAL_DP_EPSILON: f64 = 0.1;
+
+/// Maximum allowed differential privacy budget (`epsilon`) for [`ColumnRule::Categorical`].
+pub const MAX_CATEGORICAL_DP_EPSILON: f64 = 10.0;
+
+/// Maximum `dp_epsilon` permitted on `phi.direct` / `free_text_possible_phi` columns in `lower-env`.
+pub const MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON: f64 = 2.0;
+
+/// Default minimum observed category count before suppression for differentially private
+/// [`ColumnRule::Categorical`].
+pub const DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT: usize = 15;
+
+/// Minimum allowed `dp_min_category_count` for [`ColumnRule::Categorical`].
+pub const MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT: usize = 2;
+
+/// Maximum allowed `dp_min_category_count` for [`ColumnRule::Categorical`].
+pub const MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT: usize = 10_000;
+
+/// Minimum `dp_min_category_count` required on `phi.direct` / `free_text_possible_phi` columns in `lower-env`.
+pub const MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT: usize = 15;
+
 /// Maximum number of custom category entries allowed in [`ColumnRule::CustomCategorical`].
 pub const MAX_CUSTOM_CATEGORIES: usize = 1_024;
 
@@ -307,6 +332,72 @@ pub fn validate_max_partitions(
         ));
     }
     Ok(limit)
+}
+
+/// Validate differential privacy parameters for [`ColumnRule::Categorical`].
+///
+/// Rejects `dp_epsilon` or `dp_min_category_count` when `differential_privacy` is `false`, and
+/// enforces allowed ranges (`0.1..=10.0` for `dp_epsilon`, `2..=10_000` for
+/// `dp_min_category_count`) when `differential_privacy` is `true`.
+///
+/// # Errors
+/// Returns an actionable validation error string when any constraint is violated.
+pub fn validate_categorical_dp(
+    differential_privacy: bool,
+    dp_epsilon: Option<FiniteF64>,
+    dp_min_category_count: Option<usize>,
+) -> std::result::Result<(f64, usize), String> {
+    if !differential_privacy {
+        if dp_epsilon.is_some() {
+            return Err(
+                "`categorical` `dp_epsilon` requires `differential_privacy: true`".to_owned(),
+            );
+        }
+        if dp_min_category_count.is_some() {
+            return Err(
+                "`categorical` `dp_min_category_count` requires `differential_privacy: true`"
+                    .to_owned(),
+            );
+        }
+        return Ok((
+            DEFAULT_CATEGORICAL_DP_EPSILON,
+            DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+        ));
+    }
+    let epsilon = dp_epsilon.map_or(DEFAULT_CATEGORICAL_DP_EPSILON, FiniteF64::get);
+    if !(MIN_CATEGORICAL_DP_EPSILON..=MAX_CATEGORICAL_DP_EPSILON).contains(&epsilon) {
+        return Err(format!(
+            "`categorical` `dp_epsilon` must be between {MIN_CATEGORICAL_DP_EPSILON} and {MAX_CATEGORICAL_DP_EPSILON} (got {epsilon})"
+        ));
+    }
+    let min_count = dp_min_category_count.unwrap_or(DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT);
+    if !(MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT..=MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT)
+        .contains(&min_count)
+    {
+        return Err(format!(
+            "`categorical` `dp_min_category_count` must be between {MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT} and {MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT} (got {min_count})"
+        ));
+    }
+    Ok((epsilon, min_count))
+}
+
+/// Returns `true` when a [`ColumnRule::Categorical`] rule's differential privacy settings satisfy
+/// `lower-env` guardrails for `phi.direct` and `free_text_possible_phi` columns
+/// (`differential_privacy: true`, `dp_min_category_count >= 15`, `dp_epsilon <= 2.0`).
+#[must_use]
+pub fn is_categorical_dp_lower_env_safe(
+    differential_privacy: bool,
+    dp_epsilon: Option<FiniteF64>,
+    dp_min_category_count: Option<usize>,
+) -> bool {
+    if !differential_privacy {
+        return false;
+    }
+    let epsilon = dp_epsilon.map_or(DEFAULT_CATEGORICAL_DP_EPSILON, FiniteF64::get);
+    let min_count = dp_min_category_count.unwrap_or(DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT);
+    (MIN_CATEGORICAL_DP_EPSILON..=MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON).contains(&epsilon)
+        && (MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT..=MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT)
+            .contains(&min_count)
 }
 
 /// Synthetic data category produced by [`ColumnRule::Fake`].
@@ -880,8 +971,9 @@ pub enum ColumnRule {
     /// Two-pass frequency-preserving categorical resampling that keeps observed category
     /// frequencies and exact `NULL` rates while reassigning values across rows.
     ///
-    /// Forbidden on `phi.direct`, `free_text_possible_phi`, and `secret` columns in `lower-env`
-    /// because resampled outputs retain real observed category strings.
+    /// Forbidden on `secret` columns in `lower-env`, and forbidden on `phi.direct` /
+    /// `free_text_possible_phi` columns in `lower-env` unless `differential_privacy` is `true`
+    /// with `dp_min_category_count >= 15` and `dp_epsilon <= 2.0`.
     Categorical {
         /// Produce deterministic per-entity output using `key_ref` when `true` (default: `false`).
         #[serde(default)]
@@ -905,6 +997,18 @@ pub enum ColumnRule {
         /// (defaults to [`DEFAULT_MAX_CATEGORICAL_PARTITIONS`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_partitions: Option<usize>,
+        /// Enable differential privacy (Laplace count noise and rare-category suppression)
+        /// during profiling (default: `false`).
+        #[serde(default)]
+        differential_privacy: bool,
+        /// Optional differential privacy budget `epsilon` (`0.1..=10.0`, default: `1.0`);
+        /// only valid when `differential_privacy` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dp_epsilon: Option<FiniteF64>,
+        /// Optional minimum observed count per category before suppression (`2..=10_000`,
+        /// default: `15`); only valid when `differential_privacy` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dp_min_category_count: Option<usize>,
     },
     /// Single-pass weighted sampling from an approved ordered list of custom category values.
     CustomCategorical {

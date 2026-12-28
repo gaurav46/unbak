@@ -46,7 +46,10 @@ import type {
   UserProfile,
   WorkspaceSmtpSettings,
 } from '../api/types';
-import { getLowerEnvForbiddenActions } from '../lib/lowerEnvGuardrails';
+import {
+  getLowerEnvForbiddenActions,
+  isLowerEnvActionForbiddenWithParams,
+} from '../lib/lowerEnvGuardrails';
 import { PQC_KEM_ALGORITHM, PQC_SIG_ALGORITHM, sha256Hex } from '../lib/pqcCommon';
 import {
   generateMlDsa65Keypair,
@@ -1500,7 +1503,7 @@ function version(
 // Validation mirrored from the server (crates/unbak-server/src/store.rs validate_policy_definition)
 // ---------------------------------------------------------------------------------------------
 
-export { getLowerEnvForbiddenActions };
+export { getLowerEnvForbiddenActions, isLowerEnvActionForbiddenWithParams };
 
 export function validateTransformParams(
   action: ColumnAction,
@@ -1550,7 +1553,11 @@ export function validateTransformParams(
     params.default_rule !== undefined;
   const hasCharScrambleOnly = params.preserve_case !== undefined;
   const hasConsistent = params.consistent !== undefined;
-  const hasCategoricalOnly = params.max_categories !== undefined;
+  const hasCategoricalOnly =
+    params.max_categories !== undefined ||
+    params.differential_privacy !== undefined ||
+    params.dp_epsilon !== undefined ||
+    params.dp_min_category_count !== undefined;
   const hasPartitionParams =
     params.partition_by !== undefined || params.max_partitions !== undefined;
   const hasEventTimestampsOnly =
@@ -1702,7 +1709,7 @@ export function validateTransformParams(
     }
   }
   if (hasCategoricalOnly && action !== 'categorical') {
-    return `${context}: categorical parameter (\`max_categories\`) is only valid for action \`categorical\`, not \`${action}\``;
+    return `${context}: categorical parameters (\`max_categories\`, \`differential_privacy\`, \`dp_epsilon\`, \`dp_min_category_count\`) are only valid for action \`categorical\`, not \`${action}\``;
   }
   if (hasPartitionParams && action !== 'categorical' && action !== 'event_timestamps') {
     return `${context}: partition parameters (\`partition_by\`, \`max_partitions\`) are only valid for \`categorical\` or \`event_timestamps\`, not \`${action}\``;
@@ -1722,6 +1729,29 @@ export function validateTransformParams(
     if (hasOrder && (!Number.isInteger(params.sequence_order) || params.sequence_order! < 1)) {
       return `${context}: \`event_timestamps\` sequence_order must be an integer >= 1`;
     }
+  }
+  if (
+    params.differential_privacy !== true &&
+    ((params.dp_epsilon !== undefined && params.dp_epsilon !== null) ||
+      (params.dp_min_category_count !== undefined && params.dp_min_category_count !== null))
+  ) {
+    return `${context}: \`dp_epsilon\` and \`dp_min_category_count\` require \`differential_privacy: true\``;
+  }
+  if (
+    params.dp_epsilon !== undefined &&
+    params.dp_epsilon !== null &&
+    (!Number.isFinite(params.dp_epsilon) || params.dp_epsilon < 0.1 || params.dp_epsilon > 10.0)
+  ) {
+    return `${context}: \`dp_epsilon\` must be a finite number between 0.1 and 10.0`;
+  }
+  if (
+    params.dp_min_category_count !== undefined &&
+    params.dp_min_category_count !== null &&
+    (!Number.isInteger(params.dp_min_category_count) ||
+      params.dp_min_category_count < 2 ||
+      params.dp_min_category_count > 10000)
+  ) {
+    return `${context}: \`dp_min_category_count\` must be an integer between 2 and 10000`;
   }
   if (
     params.max_partitions !== undefined &&
@@ -2074,7 +2104,14 @@ export function validatePolicyDefinition(
         if (!col.classification) {
           return `lower-env policy requires every selected column to be classified (\`${key}.${col.column}\` is unclassified)`;
         }
-        if (getLowerEnvForbiddenActions(environment, col.classification).includes(col.action)) {
+        if (
+          isLowerEnvActionForbiddenWithParams(
+            environment,
+            col.classification,
+            col.action,
+            col.transform_params,
+          )
+        ) {
           return `lower-env policy forbids \`${col.action}\` on ${col.classification} column \`${key}.${col.column}\``;
         }
       }
@@ -2113,7 +2150,7 @@ export function validatePolicyDefinition(
         if (
           environment === 'lower-env' &&
           label &&
-          getLowerEnvForbiddenActions(environment, label).includes(ov.action)
+          isLowerEnvActionForbiddenWithParams(environment, label, ov.action, ov.transform_params)
         ) {
           return `lower-env row rule forbids \`${ov.action}\` override on ${label} column \`${key}.${colName}\``;
         }

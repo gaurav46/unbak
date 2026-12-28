@@ -7,7 +7,9 @@ import {
   getLowerEnvRecommendedSafeAction,
   getPresetLowerEnvBlockReason,
   getUnionLowerEnvForbiddenActions,
+  isCategoricalDpLowerEnvSafe,
   isLowerEnvActionForbidden,
+  isLowerEnvActionForbiddenWithParams,
 } from './lowerEnvGuardrails';
 import { POLICY_COLUMN_ACTIONS } from './policyJson';
 
@@ -52,14 +54,13 @@ describe('lowerEnvGuardrails', () => {
     expect(new Set(POLICY_COLUMN_ACTIONS).size).toBe(allSchemaActions.length);
   });
 
-  it('forbids keep, generalize, cast, find_and_replace, noise, categorical, and event_timestamps for phi.direct and free_text_possible_phi in lower-env', () => {
+  it('forbids keep, generalize, cast, find_and_replace, noise, and event_timestamps unconditionally for phi.direct and free_text_possible_phi in lower-env, and gates categorical by DP params', () => {
     expect(getLowerEnvForbiddenActions('lower-env', 'phi.direct')).toEqual([
       'keep',
       'generalize',
       'cast',
       'find_and_replace',
       'noise',
-      'categorical',
       'event_timestamps',
     ]);
     expect(getLowerEnvForbiddenActions('lower-env', 'free_text_possible_phi')).toEqual([
@@ -68,9 +69,44 @@ describe('lowerEnvGuardrails', () => {
       'cast',
       'find_and_replace',
       'noise',
-      'categorical',
       'event_timestamps',
     ]);
+
+    for (const label of ['phi.direct', 'free_text_possible_phi'] as const) {
+      expect(isLowerEnvActionForbiddenWithParams('lower-env', label, 'categorical', null)).toBe(
+        true,
+      );
+      expect(
+        isLowerEnvActionForbiddenWithParams('lower-env', label, 'categorical', {
+          differential_privacy: true,
+          dp_epsilon: 2.5,
+          dp_min_category_count: 15,
+        }),
+      ).toBe(true);
+      expect(
+        isLowerEnvActionForbiddenWithParams('lower-env', label, 'categorical', {
+          differential_privacy: true,
+          dp_epsilon: 1.0,
+          dp_min_category_count: 10,
+        }),
+      ).toBe(true);
+      expect(
+        isLowerEnvActionForbiddenWithParams('lower-env', label, 'categorical', {
+          differential_privacy: true,
+          dp_epsilon: 1.0,
+          dp_min_category_count: 15,
+        }),
+      ).toBe(false);
+    }
+
+    expect(isCategoricalDpLowerEnvSafe({ differential_privacy: true })).toBe(true);
+    expect(
+      isLowerEnvActionForbiddenWithParams('lower-env', 'secret', 'categorical', {
+        differential_privacy: true,
+        dp_epsilon: 1.0,
+        dp_min_category_count: 15,
+      }),
+    ).toBe(true);
   });
 
   it('forbids keep, redact, generalize, cast, find_and_replace, noise, categorical, and event_timestamps for secret in lower-env', () => {
@@ -126,7 +162,6 @@ describe('lowerEnvGuardrails', () => {
       'cast',
       'find_and_replace',
       'noise',
-      'categorical',
       'event_timestamps',
     ]);
     expect(getUnionLowerEnvForbiddenActions('lower-env', ['phi.direct', 'secret'])).toEqual([
@@ -161,7 +196,7 @@ describe('lowerEnvGuardrails', () => {
       'Blocked in lower-env: keep, categorical',
     );
     expect(getLowerEnvForbiddenActionReason('categorical', 'free_text_possible_phi')).toBe(
-      'Blocked in lower-env: resampling can leak real PHI',
+      'Blocked in lower-env: categorical on PHI requires Differential Privacy (min category count ≥ 15, ε ≤ 2.0)',
     );
     expect(getLowerEnvForbiddenActionReason('categorical', 'secret')).toBe(
       'Blocked in lower-env: resampling can leak real secrets',

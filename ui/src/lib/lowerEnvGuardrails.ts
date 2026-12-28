@@ -2,16 +2,50 @@ import type {
   ClassificationLabel,
   ColumnAction,
   PolicyEnvironment,
+  TransformParams,
   TransformPresetRecord,
 } from '../api/types';
 import { POLICY_COLUMN_ACTIONS } from './policyJson';
 import { isLowerEnvLeafActionBlocked, MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST } from './transformParams';
 
+export const DEFAULT_CATEGORICAL_DP_EPSILON = 1.0;
+export const MIN_CATEGORICAL_DP_EPSILON = 0.1;
+export const MAX_CATEGORICAL_DP_EPSILON = 10.0;
+export const MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON = 2.0;
+
+export const DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT = 15;
+export const MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT = 2;
+export const MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT = 10000;
+export const MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT = 15;
+
 /**
- * Authoritative lower-env forbidden actions per classification label, mirroring
+ * Returns `true` when `params` enables Differential Privacy on `categorical` with bounds
+ * satisfying `lower-env` guardrails (`dp_min_category_count >= 15` and `dp_epsilon <= 2.0`),
+ * mirroring `is_categorical_dp_lower_env_safe` in `crates/unbak-policy/src/model.rs`.
+ */
+export function isCategoricalDpLowerEnvSafe(params?: TransformParams | null): boolean {
+  if (params?.differential_privacy !== true) return false;
+  const epsilon = params.dp_epsilon ?? DEFAULT_CATEGORICAL_DP_EPSILON;
+  const minCount = params.dp_min_category_count ?? DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT;
+  return (
+    Number.isFinite(epsilon) &&
+    epsilon >= MIN_CATEGORICAL_DP_EPSILON &&
+    epsilon <= MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON &&
+    Number.isInteger(minCount) &&
+    minCount >= MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT &&
+    minCount <= MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT
+  );
+}
+
+/**
+ * Authoritative unconditional lower-env forbidden actions per classification label, mirroring
  * `is_lower_env_action_forbidden` and `forbidden_actions_for_column` in
  * `crates/unbak-server/src/store.rs` and `enforce_lower_env_rule` in
  * `crates/unbak-policy/src/compiler.rs`.
+ *
+ * Parameter-gated actions (`redact` with `keep_last <= 4` and `categorical` with DP enabled,
+ * `dp_min_category_count >= 15`, and `dp_epsilon <= 2.0`) on `phi.direct` /
+ * `free_text_possible_phi` are checked by {@link isLowerEnvActionForbiddenWithParams}.
  */
 export function isLowerEnvActionForbidden(
   environment: PolicyEnvironment,
@@ -25,7 +59,6 @@ export function isLowerEnvActionForbidden(
       action === 'generalize' ||
       action === 'cast' ||
       action === 'noise' ||
-      action === 'categorical' ||
       action === 'find_and_replace' ||
       action === 'event_timestamps'
     );
@@ -41,6 +74,24 @@ export function isLowerEnvActionForbidden(
       action === 'find_and_replace' ||
       action === 'event_timestamps'
     );
+  }
+  return false;
+}
+
+/**
+ * Parameter-aware lower-env guardrail check mirroring
+ * `is_lower_env_action_forbidden_with_params` in `crates/unbak-server/src/store.rs`.
+ */
+export function isLowerEnvActionForbiddenWithParams(
+  environment: PolicyEnvironment,
+  label: ClassificationLabel | null | undefined,
+  action: ColumnAction,
+  transformParams?: TransformParams | null,
+): boolean {
+  if (isLowerEnvActionForbidden(environment, label, action)) return true;
+  if (environment !== 'lower-env' || !label) return false;
+  if (action === 'categorical' && (label === 'phi.direct' || label === 'free_text_possible_phi')) {
+    return !isCategoricalDpLowerEnvSafe(transformParams);
   }
   return false;
 }
@@ -135,7 +186,7 @@ export function getLowerEnvForbiddenActionReason(
   if (action === 'categorical' || action === 'event_timestamps') {
     return label === 'secret'
       ? 'Blocked in lower-env: resampling can leak real secrets'
-      : 'Blocked in lower-env: resampling can leak real PHI';
+      : 'Blocked in lower-env: categorical on PHI requires Differential Privacy (min category count ≥ 15, ε ≤ 2.0)';
   }
   const labelText = label ?? 'sensitive';
   return `Blocked in lower-env: \`${action}\` is not allowed for ${labelText}`;
@@ -150,7 +201,9 @@ function getPresetLowerEnvBlockReasonForLabel(
   label: ClassificationLabel,
   preset: Pick<TransformPresetRecord, 'action' | 'transform_params'>,
 ): string | null {
-  if (isLowerEnvActionForbidden(environment, label, preset.action)) {
+  if (
+    isLowerEnvActionForbiddenWithParams(environment, label, preset.action, preset.transform_params)
+  ) {
     return getLowerEnvForbiddenActionReason(preset.action, label);
   }
 

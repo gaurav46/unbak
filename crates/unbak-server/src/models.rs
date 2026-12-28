@@ -3035,6 +3035,15 @@ pub struct TransformParams {
     /// `categorical` profiling (default: `1_024`, allowed range: `1..=10_000`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_partitions: Option<usize>,
+    /// Enable differential privacy (Laplace count noise and rare-category suppression) for `categorical` (default: `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub differential_privacy: Option<bool>,
+    /// Optional differential privacy budget `epsilon` (`0.1..=10.0`, default: `1.0`) for `categorical`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dp_epsilon: Option<FiniteF64>,
+    /// Optional minimum observed category count before suppression (`2..=10_000`, default: `15`) for `categorical`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dp_min_category_count: Option<usize>,
     /// Liquid-subset template expression for `template` (referencing sibling columns via `{{ col }}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -3127,6 +3136,9 @@ impl TransformParams {
             && self.step.is_none()
             && self.partition_by.is_none()
             && self.max_partitions.is_none()
+            && self.differential_privacy.is_none()
+            && self.dp_epsilon.is_none()
+            && self.dp_min_category_count.is_none()
             && self.template.is_none()
             && self.on_null_reference.is_none()
             && self.expression.is_none()
@@ -4220,6 +4232,24 @@ pub struct CategoricalPartitionPreviewSummary {
     pub smallest_group_size: usize,
 }
 
+/// Scrubbed differential privacy summary for a differentially private `categorical` column preview.
+///
+/// Contains only post-noise / public values (never exact pre-noise category counts or raw cell
+/// values) so preview responses and logs cannot leak exact histogram cardinality.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CategoricalDpPreviewSummary {
+    /// Number of distinct categories surviving post-noise DP thresholding across partitions.
+    pub surviving_categories: usize,
+    /// Configured `dp_min_category_count` threshold floor.
+    pub min_category_count: usize,
+    /// Effective calibrated threshold (`ceil(max(min_category_count, tau_dp))`) applied to noisy
+    /// counts.
+    pub effective_threshold: usize,
+    /// `true` when 0 or 1 categories survive post-noise DP thresholding (output is NULL or
+    /// collapses to a single value).
+    pub unsuitable: bool,
+}
+
 /// Side-by-side preview result for a single column rule.
 ///
 /// Custom [`fmt::Debug`] redacts sample inputs and outputs so sample values never appear in logs.
@@ -4247,6 +4277,10 @@ pub struct ColumnPreviewResult {
     /// `partition_by` is non-empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition_summary: Option<CategoricalPartitionPreviewSummary>,
+    /// Differential privacy rare-category suppression summary when `action == ColumnAction::Categorical`
+    /// and `differential_privacy` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dp_summary: Option<CategoricalDpPreviewSummary>,
 }
 
 impl fmt::Debug for ColumnPreviewResult {
@@ -4262,6 +4296,7 @@ impl fmt::Debug for ColumnPreviewResult {
             .field("dropped", &self.dropped)
             .field("warnings", &self.warnings)
             .field("partition_summary", &self.partition_summary)
+            .field("dp_summary", &self.dp_summary)
             .finish()
     }
 }

@@ -133,6 +133,7 @@ export type PolicyPreviewRequest = Schemas['PolicyPreviewRequest'];
 export type PreviewSamplePair = Schemas['PreviewSamplePair'];
 export type PreviewRowCell = Schemas['PreviewRowCell'];
 export type PreviewRow = Schemas['PreviewRow'];
+export type CategoricalDpPreviewSummary = Schemas['CategoricalDpPreviewSummary'];
 export type CategoricalPartitionPreviewSummary = Schemas['CategoricalPartitionPreviewSummary'];
 export type ColumnPreviewResult = Schemas['ColumnPreviewResult'];
 export type PolicyPreviewResponse = Schemas['PolicyPreviewResponse'];
