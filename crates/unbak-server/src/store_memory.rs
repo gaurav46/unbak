@@ -3887,6 +3887,7 @@ struct StoreInner {
     pending_by_run: BTreeMap<Uuid, BTreeSet<(String, Uuid)>>,
     delayed_retries: BTreeSet<(Timestamp, Uuid)>,
     lease_expiries: BTreeSet<(Timestamp, Uuid)>,
+    active_leases_by_pipeline: HashMap<Uuid, BTreeSet<(Timestamp, Uuid)>>,
     lineage: BTreeMap<Uuid, BTreeMap<LineageEdgeKey, LineageEdge>>,
     compliance_reports: BTreeMap<Uuid, ComplianceReport>,
     notification_channels: BTreeMap<Uuid, NotificationChannel>,
@@ -4264,6 +4265,7 @@ impl StoreInner {
             pending_by_run: BTreeMap::new(),
             delayed_retries: BTreeSet::new(),
             lease_expiries: BTreeSet::new(),
+            active_leases_by_pipeline: HashMap::new(),
             lineage: BTreeMap::new(),
             compliance_reports: BTreeMap::new(),
             notification_channels: BTreeMap::new(),
@@ -7350,23 +7352,96 @@ impl StoreInner {
         }
     }
 
+    fn pipeline_id_for_run(&self, run_id: Uuid) -> Option<Uuid> {
+        self.runs.get(&run_id).and_then(|run| run.pipeline_id)
+    }
+
+    fn index_active_lease_for_run(
+        &mut self,
+        run_id: Uuid,
+        lease_expires_at: Timestamp,
+        part_row_id: Uuid,
+    ) {
+        if !self.is_run_active(run_id) {
+            return;
+        }
+        if let Some(pipeline_id) = self.pipeline_id_for_run(run_id) {
+            self.active_leases_by_pipeline
+                .entry(pipeline_id)
+                .or_default()
+                .insert((lease_expires_at, part_row_id));
+        }
+    }
+
+    fn unindex_active_lease_for_pipeline(
+        &mut self,
+        pipeline_id: Uuid,
+        lease_expires_at: Timestamp,
+        part_row_id: Uuid,
+    ) {
+        if let Some(leases) = self.active_leases_by_pipeline.get_mut(&pipeline_id) {
+            leases.remove(&(lease_expires_at, part_row_id));
+            if leases.is_empty() {
+                self.active_leases_by_pipeline.remove(&pipeline_id);
+            }
+        }
+    }
+
+    fn unindex_active_lease_for_run(
+        &mut self,
+        run_id: Uuid,
+        lease_expires_at: Timestamp,
+        part_row_id: Uuid,
+    ) {
+        if let Some(pipeline_id) = self.pipeline_id_for_run(run_id) {
+            self.unindex_active_lease_for_pipeline(pipeline_id, lease_expires_at, part_row_id);
+        }
+    }
+
+    fn update_active_lease_for_run(
+        &mut self,
+        run_id: Uuid,
+        old_exp: Option<Timestamp>,
+        new_exp: Timestamp,
+        part_row_id: Uuid,
+    ) {
+        if let Some(exp) = old_exp {
+            self.unindex_active_lease_for_run(run_id, exp, part_row_id);
+        }
+        self.index_active_lease_for_run(run_id, new_exp, part_row_id);
+    }
+
     fn deactivate_run_indexes(&mut self, run_id: Uuid) {
         if let Some(run_pending) = self.pending_by_run.remove(&run_id) {
             for key in run_pending {
                 self.pending_partitions.remove(&key);
             }
         }
+        let pipeline_id = self.pipeline_id_for_run(run_id);
         if let Some(run_parts) = self.partitions_by_run.get(&run_id) {
             for (_, part_row_id) in run_parts {
                 if let Some(part) = self.partitions.get(part_row_id) {
                     if let Some(exp) = part.lease_expires_at {
                         self.lease_expiries.remove(&(exp, *part_row_id));
+                        if let Some(pid) = pipeline_id
+                            && let Some(leases) = self.active_leases_by_pipeline.get_mut(&pid)
+                        {
+                            leases.remove(&(exp, *part_row_id));
+                        }
                     }
                     if let Some(next_at) = part.next_attempt_at {
                         self.delayed_retries.remove(&(next_at, *part_row_id));
                     }
                 }
             }
+        }
+        if let Some(pid) = pipeline_id
+            && self
+                .active_leases_by_pipeline
+                .get(&pid)
+                .is_some_and(BTreeSet::is_empty)
+        {
+            self.active_leases_by_pipeline.remove(&pid);
         }
     }
 
@@ -7618,25 +7693,40 @@ impl StoreInner {
         }))
     }
 
+    #[cfg(test)]
     fn count_active_leases_for_pipeline(&self, pipeline_id: Uuid, now: Timestamp) -> usize {
-        let mut active = 0usize;
-        for status in [RunStatus::Planned, RunStatus::Running] {
-            if let Some(run_keys) = self.runs_by_pipeline_and_status.get(&(pipeline_id, status)) {
-                for &(_, run_id) in run_keys {
-                    if let Some(part_entries) = self.partitions_by_run.get(&run_id) {
-                        for &(_, part_row_id) in part_entries {
-                            if let Some(part) = self.partitions.get(&part_row_id)
-                                && part.status == PartitionStatus::Leased
-                                && part.lease_expires_at.is_some_and(|exp| exp > now)
-                            {
-                                active += 1;
-                            }
-                        }
-                    }
-                }
-            }
+        let Some(leases) = self.active_leases_by_pipeline.get(&pipeline_id) else {
+            return 0;
+        };
+        if leases.first().is_some_and(|&(exp, _)| exp > now) {
+            return leases.len();
         }
-        active
+        leases
+            .range((Bound::Excluded((now, Uuid::max())), Bound::Unbounded))
+            .count()
+    }
+
+    fn is_pipeline_under_concurrency_cap(
+        &self,
+        pipeline_id: Uuid,
+        cap: u32,
+        now: Timestamp,
+    ) -> bool {
+        let cap = cap as usize;
+        let Some(leases) = self.active_leases_by_pipeline.get(&pipeline_id) else {
+            return 0 < cap;
+        };
+        if leases.len() < cap {
+            return true;
+        }
+        if leases.first().is_some_and(|&(exp, _)| exp > now) {
+            return false;
+        }
+        leases
+            .range((Bound::Excluded((now, Uuid::max())), Bound::Unbounded))
+            .take(cap)
+            .count()
+            < cap
     }
 
     fn is_run_under_pipeline_concurrency_cap(
@@ -7657,7 +7747,7 @@ impl StoreInner {
             .and_then(|pipeline| pipeline.max_concurrent_partitions)
         {
             None => true,
-            Some(cap) => self.count_active_leases_for_pipeline(pipeline_id, now) < cap as usize,
+            Some(cap) => self.is_pipeline_under_concurrency_cap(pipeline_id, cap, now),
         };
         cache.insert(pipeline_id, allowed);
         allowed
@@ -7687,20 +7777,23 @@ impl StoreInner {
                 .pending_by_run
                 .get(&rid)
                 .and_then(|set| set.first().cloned()),
-            None => self
-                .pending_partitions
-                .iter()
-                .find(|(_, part_row_id)| {
-                    self.partitions.get(part_row_id).is_some_and(|part| {
-                        self.is_run_active(part.run_id)
-                            && self.is_run_under_pipeline_concurrency_cap(
-                                part.run_id,
-                                now,
-                                &mut cap_cache,
-                            )
-                    })
-                })
-                .cloned(),
+            None => {
+                let mut earliest: Option<&(String, Uuid)> = None;
+                for (&rid, run_pending) in &self.pending_by_run {
+                    let Some(first) = run_pending.first() else {
+                        continue;
+                    };
+                    if !self.is_run_active(rid)
+                        || !self.is_run_under_pipeline_concurrency_cap(rid, now, &mut cap_cache)
+                    {
+                        continue;
+                    }
+                    if earliest.is_none_or(|best_key| first < best_key) {
+                        earliest = Some(first);
+                    }
+                }
+                earliest.cloned()
+            }
         };
 
         for &(_, part_row_id) in self.delayed_retries.range(..=(now, Uuid::max())) {
@@ -7830,6 +7923,7 @@ impl StoreInner {
         if can_reclaim {
             self.lease_expiries.insert((new_exp, part_row_id));
         }
+        self.update_active_lease_for_run(part_run_id, old_exp, new_exp, part_row_id);
 
         if let Some(run) = self.runs.get(&leased.run_id)
             && run.status == RunStatus::Planned
@@ -7895,15 +7989,10 @@ impl StoreInner {
                     })
             }
             None => {
-                if self.pending_partitions.iter().any(|(_, part_row_id)| {
-                    self.partitions.get(part_row_id).is_some_and(|part| {
-                        self.is_run_active(part.run_id)
-                            && self.is_run_under_pipeline_concurrency_cap(
-                                part.run_id,
-                                now,
-                                &mut cap_cache,
-                            )
-                    })
+                if self.pending_by_run.iter().any(|(&rid, run_pending)| {
+                    !run_pending.is_empty()
+                        && self.is_run_active(rid)
+                        && self.is_run_under_pipeline_concurrency_cap(rid, now, &mut cap_cache)
                 }) {
                     return true;
                 }
@@ -9754,14 +9843,24 @@ impl InMemoryStore {
     #[doc(hidden)]
     pub fn seed_historical_run_for_bench(&self, run: Run) -> Result<()> {
         let mut guard = self.write()?;
+        let run_id = run.id;
         let mut by_run = BTreeSet::new();
+        let mut leased_parts = Vec::new();
         for part in &run.partitions {
             by_run.insert((part.partition_id.clone(), part.id));
+            if part.status == PartitionStatus::Leased
+                && let Some(exp) = part.lease_expires_at
+            {
+                leased_parts.push((exp, part.id));
+            }
             guard.partitions.insert(part.id, part.clone());
-            guard.record_partition_status_transition(run.id, None, part.status);
+            guard.record_partition_status_transition(run_id, None, part.status);
         }
-        guard.partitions_by_run.insert(run.id, by_run);
+        guard.partitions_by_run.insert(run_id, by_run);
         guard.insert_run(run);
+        for (exp, part_id) in leased_parts {
+            guard.index_active_lease_for_run(run_id, exp, part_id);
+        }
         Ok(())
     }
 
@@ -17458,6 +17557,7 @@ impl MetadataStore for InMemoryStore {
                         );
                         if let Some(exp) = old_exp {
                             guard.lease_expiries.remove(&(exp, part_row_id));
+                            guard.unindex_active_lease_for_run(run_id, exp, part_row_id);
                         }
                     }
                 }
@@ -17636,6 +17736,7 @@ impl MetadataStore for InMemoryStore {
                 );
                 if let Some(exp) = old_exp {
                     guard.lease_expiries.remove(&(exp, part_row_id));
+                    guard.unindex_active_lease_for_run(run_id, exp, part_row_id);
                 }
 
                 let mut pipeline_alert = None;
@@ -17698,6 +17799,7 @@ impl MetadataStore for InMemoryStore {
                             );
                             if let Some(exp_ts) = exp {
                                 guard.lease_expiries.remove(&(exp_ts, sibling_id));
+                                guard.unindex_active_lease_for_run(run_id, exp_ts, sibling_id);
                             }
                         }
                     }
@@ -26480,6 +26582,7 @@ impl MetadataStore for InMemoryStore {
                 }
                 for key in stale_lease_expiries {
                     guard.lease_expiries.remove(&key);
+                    guard.unindex_active_lease_for_run(run_id, key.0, key.1);
                 }
                 for key in stale_delayed_retries {
                     guard.delayed_retries.remove(&key);
@@ -26489,6 +26592,7 @@ impl MetadataStore for InMemoryStore {
                     .pending_by_run
                     .get(&run_id)
                     .map_or(0, BTreeSet::len);
+                let mut pipeline_leases_to_index = Vec::new();
                 if initial_run_status == RunStatus::Running {
                     // Existing pending, delayed, and leased partitions are already indexed while
                     // the run is active; only index the newly retried targets.
@@ -26515,10 +26619,11 @@ impl MetadataStore for InMemoryStore {
                                         }
                                     }
                                     PartitionStatus::Leased => {
-                                        if let Some(exp) = part.lease_expires_at
-                                            && part.attempts < part.max_attempts
-                                        {
-                                            active_leases_to_index.push((exp, *row_id));
+                                        if let Some(exp) = part.lease_expires_at {
+                                            pipeline_leases_to_index.push((exp, *row_id));
+                                            if part.attempts < part.max_attempts {
+                                                active_leases_to_index.push((exp, *row_id));
+                                            }
                                         }
                                     }
                                     PartitionStatus::Completed | PartitionStatus::Failed => {}
@@ -26547,6 +26652,9 @@ impl MetadataStore for InMemoryStore {
                     run.failure_reason = None;
                 }
                 guard.set_run_status(run_id, RunStatus::Running);
+                for (exp, row_id) in pipeline_leases_to_index {
+                    guard.index_active_lease_for_run(run_id, exp, row_id);
+                }
 
                 let mut updated_run =
                     guard
@@ -26835,6 +26943,7 @@ impl MetadataStore for InMemoryStore {
         if can_reclaim && guard.is_run_active(run_id) {
             guard.lease_expiries.insert((new_exp, partition_row_id));
         }
+        guard.update_active_lease_for_run(run_id, old_exp, new_exp, partition_row_id);
         Ok(updated)
     }
 
@@ -26990,6 +27099,7 @@ impl MetadataStore for InMemoryStore {
             );
             if let Some(exp) = old_exp {
                 guard.lease_expiries.remove(&(exp, partition_row_id));
+                guard.unindex_active_lease_for_run(run_id, exp, partition_row_id);
             }
 
             let mut pipeline_alert = None;
@@ -30984,6 +31094,7 @@ impl InMemoryStore {
         );
         if let Some(exp) = old_exp {
             guard.lease_expiries.remove(&(exp, partition_row_id));
+            guard.unindex_active_lease_for_run(run_id, exp, partition_row_id);
         }
 
         if !already_completed {
@@ -41437,6 +41548,39 @@ mod tests {
         assert_eq!(committed.bytes_written, 1536);
     }
 
+    fn assert_active_leases_by_pipeline_matches_recount(store: &InMemoryStore, step: &str) {
+        let guard = store.read().expect("read lock");
+        let mut expected: HashMap<Uuid, BTreeSet<(Timestamp, Uuid)>> = HashMap::new();
+        for run in guard.runs.values() {
+            if !matches!(run.status, RunStatus::Planned | RunStatus::Running) {
+                continue;
+            }
+            let Some(pipeline_id) = run.pipeline_id else {
+                continue;
+            };
+            if let Some(entries) = guard.partitions_by_run.get(&run.id) {
+                for (_, row_id) in entries {
+                    let part = guard
+                        .partitions
+                        .get(row_id)
+                        .expect("indexed partition must exist");
+                    if part.status == PartitionStatus::Leased
+                        && let Some(exp) = part.lease_expires_at
+                    {
+                        expected
+                            .entry(pipeline_id)
+                            .or_default()
+                            .insert((exp, *row_id));
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            guard.active_leases_by_pipeline, expected,
+            "active_leases_by_pipeline drifted from active run leased partitions at step `{step}`"
+        );
+    }
+
     fn assert_partition_counts_match_recount(store: &InMemoryStore, run_id: Uuid, step: &str) {
         let guard = store.read().expect("read lock");
         let mut expected = RunPartitionStatusCounts::default();
@@ -41463,6 +41607,8 @@ mod tests {
             actual, expected,
             "partition_counts_by_run drifted from partitions_by_run at step `{step}`"
         );
+        drop(guard);
+        assert_active_leases_by_pipeline_matches_recount(store, step);
     }
 
     #[tokio::test]
@@ -41735,6 +41881,301 @@ mod tests {
             .seed_historical_run_for_bench(seeded_run)
             .expect("seed historical run");
         assert_partition_counts_match_recount(&store, seeded_run_id, "seed_historical_run");
+    }
+
+    #[tokio::test]
+    async fn active_leases_by_pipeline_tracks_heartbeat_and_final_attempt_leases() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-fin", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-fin", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "fin").await;
+        {
+            let mut guard = store.write().expect("write lock");
+            let pipe = guard.pipelines.get_mut(&pipe_id).expect("pipeline");
+            pipe.max_concurrent_partitions = Some(1);
+            pipe.retry_max_attempts = 1;
+        }
+
+        let t0 = Timestamp::now();
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("start run");
+
+        // Lease p0 on its final attempt (attempts == max_attempts == 1).
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-final".to_owned(),
+                    run_id: None,
+                    lease_ttl_secs: Some(30),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0");
+        assert_eq!(p0.attempts, p0.max_attempts);
+        assert_active_leases_by_pipeline_matches_recount(&store, "final_attempt_leased");
+
+        {
+            let guard = store.read().expect("read lock");
+            assert!(
+                !guard.lease_expiries.iter().any(|(_, id)| *id == p0.id),
+                "final-attempt lease must remain excluded from lease_expiries"
+            );
+            assert_eq!(guard.count_active_leases_for_pipeline(pipe_id, t0), 1);
+            assert!(!guard.has_leaseable_partition(None, t0));
+        }
+
+        // Second poll must be blocked by max_concurrent_partitions = 1.
+        let blocked = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-second".to_owned(),
+                    run_id: None,
+                    lease_ttl_secs: Some(30),
+                },
+                t0 + SignedDuration::from_secs(10),
+            )
+            .await
+            .expect("blocked poll");
+        assert!(blocked.is_none());
+
+        // Heartbeat extends the final-attempt lease expiry and keeps index + cap accurate.
+        let t_hb = t0 + SignedDuration::from_secs(20);
+        let renewed = store
+            .heartbeat_partition(
+                p0.id,
+                HeartbeatRequest {
+                    worker_id: "w-final".to_owned(),
+                    lease_ttl_secs: Some(60),
+                    checkpoint: None,
+                },
+                t_hb,
+            )
+            .await
+            .expect("heartbeat p0");
+        assert_eq!(
+            renewed.lease_expires_at,
+            Some(t_hb + SignedDuration::from_secs(60))
+        );
+        assert_active_leases_by_pipeline_matches_recount(&store, "final_attempt_heartbeat");
+
+        // At t0 + 40s (past original 30s TTL, before renewed 80s TTL), still capped.
+        let t_after_orig = t0 + SignedDuration::from_secs(40);
+        {
+            let guard = store.read().expect("read lock");
+            assert!(
+                !guard.lease_expiries.iter().any(|(_, id)| *id == p0.id),
+                "heartbeated final-attempt lease must stay excluded from lease_expiries"
+            );
+            assert_eq!(
+                guard.count_active_leases_for_pipeline(pipe_id, t_after_orig),
+                1
+            );
+            assert!(!guard.has_leaseable_partition(Some(run.id), t_after_orig));
+        }
+    }
+
+    #[tokio::test]
+    async fn expired_lease_crossing_now_allows_new_lease_without_write_mutation() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-exp", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-exp", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "exp").await;
+        {
+            let mut guard = store.write().expect("write lock");
+            let pipe = guard.pipelines.get_mut(&pipe_id).expect("pipeline");
+            pipe.max_concurrent_partitions = Some(1);
+            pipe.retry_max_attempts = 1;
+        }
+
+        let t0 = Timestamp::now();
+        let _run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("start run");
+
+        let p0 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-crash".to_owned(),
+                    run_id: None,
+                    lease_ttl_secs: Some(30),
+                },
+                t0,
+            )
+            .await
+            .expect("lease p0")
+            .expect("p0");
+        assert_active_leases_by_pipeline_matches_recount(&store, "before_expiry");
+
+        // Just before expiry (exp > now): still capped.
+        let t_before = t0 + SignedDuration::from_secs(29);
+        {
+            let guard = store.read().expect("read lock");
+            assert_eq!(guard.count_active_leases_for_pipeline(pipe_id, t_before), 1);
+            assert!(!guard.has_leaseable_partition(None, t_before));
+        }
+
+        // At exact expiry boundary (exp == now, so exp > now is false) with NO prior write:
+        // read-lock fast path and lease_next_partition must immediately allow leasing p1.
+        let t_at_expiry = t0 + SignedDuration::from_secs(30);
+        {
+            let guard = store.read().expect("read lock");
+            assert_eq!(
+                guard.count_active_leases_for_pipeline(pipe_id, t_at_expiry),
+                0
+            );
+            assert!(guard.has_leaseable_partition(None, t_at_expiry));
+        }
+
+        let p1 = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-next".to_owned(),
+                    run_id: None,
+                    lease_ttl_secs: Some(60),
+                },
+                t_at_expiry,
+            )
+            .await
+            .expect("lease p1 after expiry")
+            .expect("p1");
+        assert_ne!(p1.id, p0.id);
+        assert_active_leases_by_pipeline_matches_recount(&store, "after_expiry_new_lease");
+    }
+
+    #[tokio::test]
+    async fn unified_lease_preserves_deterministic_order_across_runs_when_one_pipeline_is_capped() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-ord", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-ord", vec![Role::Approver]).await;
+        let (capped_pipe, _, _) =
+            setup_retry_test_pipeline(&store, &op, &approver, "ord-cap").await;
+        let (pipe_a, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "ord-a").await;
+        let (pipe_b, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "ord-b").await;
+        {
+            let mut guard = store.write().expect("write lock");
+            guard
+                .pipelines
+                .get_mut(&capped_pipe)
+                .expect("capped pipeline")
+                .max_concurrent_partitions = Some(1);
+        }
+
+        let run_cap = store
+            .start_run(
+                &op,
+                capped_pipe,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(3),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("run_cap");
+        let run_a = store
+            .start_run(
+                &op,
+                pipe_a,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(3),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("run_a");
+        let run_b = store
+            .start_run(
+                &op,
+                pipe_b,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(3),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("run_b");
+
+        let t0 = Timestamp::now();
+        // Saturate capped_pipe at 1 active lease (leaving 2 pending partitions queued).
+        let cap_leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-cap".to_owned(),
+                    run_id: Some(run_cap.id),
+                    lease_ttl_secs: Some(300),
+                },
+                t0,
+            )
+            .await
+            .expect("lease cap")
+            .expect("cap partition");
+        assert_eq!(cap_leased.run_id, run_cap.id);
+        assert_active_leases_by_pipeline_matches_recount(&store, "cap_saturated");
+
+        let mut expected_order: Vec<(String, Uuid)> = run_a
+            .partitions
+            .iter()
+            .chain(run_b.partitions.iter())
+            .map(|p| (p.partition_id.clone(), p.id))
+            .collect();
+        expected_order.sort();
+
+        let mut actual_order = Vec::with_capacity(expected_order.len());
+        for i in 0..expected_order.len() {
+            let leased = store
+                .lease_next_partition(
+                    LeasePartitionRequest {
+                        worker_id: format!("w-ord-{i}"),
+                        run_id: None,
+                        lease_ttl_secs: Some(300),
+                    },
+                    t0,
+                )
+                .await
+                .expect("unified lease")
+                .expect("expected eligible partition");
+            assert_ne!(leased.run_id, run_cap.id);
+            actual_order.push((leased.partition_id, leased.id));
+        }
+        assert_eq!(actual_order, expected_order);
+        assert_active_leases_by_pipeline_matches_recount(&store, "all_uncapped_leased");
+
+        // Remaining pending partitions belong exclusively to capped_pipe -> None.
+        let none = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-idle".to_owned(),
+                    run_id: None,
+                    lease_ttl_secs: Some(300),
+                },
+                t0,
+            )
+            .await
+            .expect("idle unified lease");
+        assert!(none.is_none());
     }
 
     #[tokio::test]
