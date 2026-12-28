@@ -299,15 +299,6 @@ impl PgCopyStreamDecoder {
         matches!(self.state, DecoderState::StoppedAtMaxRows)
     }
 
-    /// Feed the next wire byte chunk into the decoder, appending any completed [`RecordBatch`]es
-    /// (flushed at `config.target_batch_bytes`) into `out`.
-    ///
-    /// # Errors
-    /// Returns [`PgSourceError`] on any header, framing, payload, limit, or budget violation.
-    pub fn push_chunk(&mut self, chunk: &[u8], out: &mut Vec<RecordBatch>) -> PgResult<()> {
-        self.push_chunk_inner(chunk, out, None)
-    }
-
     /// Feed the next wire byte chunk into the decoder while observing `cancel` between tuples so
     /// offloaded `spawn_blocking` chunks abort promptly with [`CoreError::Cancelled`].
     ///
@@ -323,15 +314,6 @@ impl PgCopyStreamDecoder {
         if cancel.is_cancelled() {
             return Err(PgSourceError::Core(CoreError::Cancelled));
         }
-        self.push_chunk_inner(chunk, out, Some(cancel))
-    }
-
-    fn push_chunk_inner(
-        &mut self,
-        chunk: &[u8],
-        out: &mut Vec<RecordBatch>,
-        cancel: Option<&CancellationToken>,
-    ) -> PgResult<()> {
         if chunk.is_empty() {
             return Ok(());
         }
@@ -494,7 +476,7 @@ impl PgCopyStreamDecoder {
         input: &[u8],
         cursor: &mut usize,
         out: &mut Vec<RecordBatch>,
-        cancel: Option<&CancellationToken>,
+        cancel: &CancellationToken,
     ) -> PgResult<()> {
         loop {
             if matches!(self.state, DecoderState::TupleHeader)
@@ -523,7 +505,7 @@ impl PgCopyStreamDecoder {
         input: &[u8],
         cursor: &mut usize,
         out: &mut Vec<RecordBatch>,
-        cancel: Option<&CancellationToken>,
+        cancel: &CancellationToken,
     ) -> PgResult<bool> {
         let row_limit = self
             .config
@@ -544,8 +526,7 @@ impl PgCopyStreamDecoder {
         let mut rows_in_fast_loop = 0usize;
 
         while self.total_rows < row_limit {
-            if rows_in_fast_loop & (FAST_PATH_CANCEL_CHECK_STRIDE - 1) == 0
-                && cancel.is_some_and(CancellationToken::is_cancelled)
+            if rows_in_fast_loop & (FAST_PATH_CANCEL_CHECK_STRIDE - 1) == 0 && cancel.is_cancelled()
             {
                 let consumed = initial_rest_len - rest.len();
                 *cursor = start_cursor + consumed;
@@ -730,7 +711,7 @@ impl PgCopyStreamDecoder {
         input: &[u8],
         cursor: &mut usize,
         out: &mut Vec<RecordBatch>,
-        cancel: Option<&CancellationToken>,
+        cancel: &CancellationToken,
     ) -> PgResult<bool> {
         match self.state {
             DecoderState::HeaderPrefix => self.step_header_prefix(input, cursor),
@@ -738,7 +719,7 @@ impl PgCopyStreamDecoder {
                 self.step_header_extension(input, cursor, remaining)
             }
             DecoderState::TupleHeader => {
-                if cancel.is_some_and(CancellationToken::is_cancelled) {
+                if cancel.is_cancelled() {
                     return Err(PgSourceError::Core(CoreError::Cancelled));
                 }
                 self.step_tuple_header(input, cursor)
@@ -3324,13 +3305,14 @@ mod tests {
         chunk_sizes: &[usize],
     ) -> PgResult<Vec<RecordBatch>> {
         let mut decoder = PgCopyStreamDecoder::new(schema, config)?;
+        let cancel = CancellationToken::new();
         let mut batches = Vec::new();
         let mut pos = 0usize;
         let mut idx = 0usize;
         while pos < wire.len() {
             let step = chunk_sizes.get(idx).copied().unwrap_or(1).max(1);
             let end = pos.saturating_add(step).min(wire.len());
-            decoder.push_chunk(&wire[pos..end], &mut batches)?;
+            decoder.push_chunk_cancellable(&wire[pos..end], &mut batches, &cancel)?;
             pos = end;
             idx = (idx + 1) % chunk_sizes.len().max(1);
         }
@@ -3418,8 +3400,12 @@ mod tests {
         for split in 0..=wire.len() {
             let mut decoder = PgCopyStreamDecoder::new(&schema, cfg).expect("dec");
             let mut out = Vec::new();
-            decoder.push_chunk(&wire[..split], &mut out).expect("left");
-            decoder.push_chunk(&wire[split..], &mut out).expect("right");
+            decoder
+                .push_chunk_cancellable(&wire[..split], &mut out, &cancel)
+                .expect("left");
+            decoder
+                .push_chunk_cancellable(&wire[split..], &mut out, &cancel)
+                .expect("right");
             if let Some(last) = decoder.finish().expect("finish") {
                 out.push(last);
             }
@@ -3516,10 +3502,12 @@ mod tests {
             Err(PgSourceError::MalformedTuple { .. })
         ));
         let mut dec = PgCopyStreamDecoder::new(&schema, CopyBinaryConfig::default()).expect("dec");
+        let cancel = CancellationToken::new();
         let mut out = Vec::new();
-        dec.push_chunk(&valid_wire, &mut out).expect("valid");
+        dec.push_chunk_cancellable(&valid_wire, &mut out, &cancel)
+            .expect("valid");
         assert!(matches!(
-            dec.push_chunk(&[0x00], &mut out),
+            dec.push_chunk_cancellable(&[0x00], &mut out, &cancel),
             Err(PgSourceError::MalformedTuple { .. })
         ));
     }
@@ -3552,7 +3540,7 @@ mod tests {
         assert_eq!(dec.total_rows(), 0);
         assert_eq!(out.len(), 0);
 
-        // 2. Active token produces identical output to push_chunk.
+        // 2. Active token decodes all rows cleanly.
         let active = CancellationToken::new();
         let mut dec_ok =
             PgCopyStreamDecoder::new(&schema, CopyBinaryConfig::default()).expect("dec");
@@ -3667,12 +3655,13 @@ mod tests {
         // Verify mid-stream flush reconstructs builders with non-zero capacities derived from the
         // previous batch and resets per-slot data_bytes to zero.
         let mut decoder = PgCopyStreamDecoder::new(&schema, cfg).expect("decoder");
+        let cancel = CancellationToken::new();
         let mut flushed = Vec::new();
         let mut pos = 0usize;
         while pos < wire.len() && flushed.is_empty() {
             let end = (pos + 1).min(wire.len());
             decoder
-                .push_chunk(&wire[pos..end], &mut flushed)
+                .push_chunk_cancellable(&wire[pos..end], &mut flushed, &cancel)
                 .expect("push byte");
             pos = end;
         }
@@ -3785,8 +3774,9 @@ mod tests {
         )
         .expect("exact cutoff decoder");
         let mut out = Vec::new();
+        let cancel = CancellationToken::new();
         exact_cutoff_dec
-            .push_chunk(&wire, &mut out)
+            .push_chunk_cancellable(&wire, &mut out, &cancel)
             .expect("push chunk");
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].num_rows(), 3);
@@ -3809,8 +3799,11 @@ mod tests {
         };
 
         let mut decoder = PgCopyStreamDecoder::new(&schema, cfg).expect("decoder");
+        let cancel = CancellationToken::new();
         let mut out = Vec::new();
-        decoder.push_chunk(&wire, &mut out).expect("push");
+        decoder
+            .push_chunk_cancellable(&wire, &mut out, &cancel)
+            .expect("push");
         let last = decoder.finish().expect("finish");
         if let Some(final_batch) = last {
             out.push(final_batch);
@@ -3990,8 +3983,11 @@ mod tests {
             ..CopyBinaryConfig::default()
         };
         let mut decoder = PgCopyStreamDecoder::new(&schema, small_batch_cfg).expect("decoder");
+        let cancel = CancellationToken::new();
         let mut batches = Vec::new();
-        decoder.push_chunk(&wire, &mut batches).expect("push");
+        decoder
+            .push_chunk_cancellable(&wire, &mut batches, &cancel)
+            .expect("push");
         if let Some(last) = decoder.finish().expect("finish") {
             batches.push(last);
         }
@@ -4046,11 +4042,12 @@ mod tests {
         encode_copy_binary_trailer(&mut wire);
 
         // 1. Single complete wire slice allocates zero capacity in `self.pending`.
+        let cancel = CancellationToken::new();
         let mut single_dec =
             PgCopyStreamDecoder::new(&schema, CopyBinaryConfig::default()).expect("dec");
         let mut single_out = Vec::new();
         single_dec
-            .push_chunk(&wire, &mut single_out)
+            .push_chunk_cancellable(&wire, &mut single_out, &cancel)
             .expect("push full");
         assert_eq!(single_dec.pending_bytes(), 0);
         assert_eq!(
@@ -4078,7 +4075,7 @@ mod tests {
             &wire[PGCOPY_HEADER_LEN + 45..header_end],
         ] {
             aligned_dec
-                .push_chunk(slice, &mut aligned_out)
+                .push_chunk_cancellable(slice, &mut aligned_out, &cancel)
                 .expect("push header/ext");
             assert_eq!(aligned_dec.pending_bytes(), 0);
             assert_eq!(
@@ -4093,7 +4090,7 @@ mod tests {
         while pos < tuples_end {
             let end = (pos + group_bytes).min(tuples_end);
             aligned_dec
-                .push_chunk(&wire[pos..end], &mut aligned_out)
+                .push_chunk_cancellable(&wire[pos..end], &mut aligned_out, &cancel)
                 .expect("push aligned tuples");
             assert_eq!(aligned_dec.pending_bytes(), 0);
             assert_eq!(
@@ -4104,7 +4101,7 @@ mod tests {
             pos = end;
         }
         aligned_dec
-            .push_chunk(&wire[tuples_end..], &mut aligned_out)
+            .push_chunk_cancellable(&wire[tuples_end..], &mut aligned_out, &cancel)
             .expect("push trailer");
         assert_eq!(aligned_dec.pending_bytes(), 0);
         assert_eq!(aligned_dec.pending.capacity(), 0);
@@ -4139,10 +4136,12 @@ mod tests {
         let chunk_size = 4096usize;
         assert!(wire.len() > chunk_size * 4);
         let mut dec = PgCopyStreamDecoder::new(&schema, CopyBinaryConfig::default()).expect("dec");
+        let cancel = CancellationToken::new();
         let mut out = Vec::new();
         let mut max_pending = 0usize;
         for chunk in wire.chunks(chunk_size) {
-            dec.push_chunk(chunk, &mut out).expect("push chunk");
+            dec.push_chunk_cancellable(chunk, &mut out, &cancel)
+                .expect("push chunk");
             assert!(
                 dec.pending_bytes() < chunk_size,
                 "pending_bytes ({}) must stay strictly smaller than chunk_size ({chunk_size})",
@@ -4188,13 +4187,18 @@ mod tests {
             },
         )
         .expect("dec");
+        let cancel = CancellationToken::new();
         let mut zero_len_out = Vec::new();
         zero_len_dec
-            .push_chunk(&empty_wire[..split_mid_len], &mut zero_len_out)
+            .push_chunk_cancellable(&empty_wire[..split_mid_len], &mut zero_len_out, &cancel)
             .expect("chunk 1");
         assert_eq!(zero_len_dec.pending_bytes(), 2);
         zero_len_dec
-            .push_chunk(&empty_wire[split_mid_len..end_of_len], &mut zero_len_out)
+            .push_chunk_cancellable(
+                &empty_wire[split_mid_len..end_of_len],
+                &mut zero_len_out,
+                &cancel,
+            )
             .expect("chunk 2");
         assert_eq!(zero_len_dec.pending_bytes(), 0);
         assert_eq!(zero_len_dec.total_rows(), 1);
@@ -4216,11 +4220,11 @@ mod tests {
             PgCopyStreamDecoder::new(&empty_schema, CopyBinaryConfig::default()).expect("dec");
         let mut big_out = Vec::new();
         big_dec
-            .push_chunk(&big_wire[..big_split], &mut big_out)
+            .push_chunk_cancellable(&big_wire[..big_split], &mut big_out, &cancel)
             .expect("big chunk 1");
         assert_eq!(big_dec.pending_bytes(), big_len - 1024);
         big_dec
-            .push_chunk(&big_wire[big_split..], &mut big_out)
+            .push_chunk_cancellable(&big_wire[big_split..], &mut big_out, &cancel)
             .expect("big chunk 2");
         assert_eq!(big_dec.pending_bytes(), 0);
         assert!(
@@ -4329,6 +4333,7 @@ mod tests {
         encode_copy_binary_header(&mut prefix_wire);
         encode_copy_binary_tuples(&base_batch, &mut prefix_wire).expect("tuples");
         let row3_offset = prefix_wire.len();
+        let cancel = CancellationToken::new();
 
         // 1. MalformedTuple: wrong field count on row 3.
         {
@@ -4337,7 +4342,9 @@ mod tests {
             let mut dec =
                 PgCopyStreamDecoder::new(&schema, CopyBinaryConfig::default()).expect("dec");
             let mut out = Vec::new();
-            let err = dec.push_chunk(&wire, &mut out).expect_err("wrong ncols");
+            let err = dec
+                .push_chunk_cancellable(&wire, &mut out, &cancel)
+                .expect_err("wrong ncols");
             assert!(
                 matches!(
                     err,
@@ -4358,7 +4365,9 @@ mod tests {
             let mut dec =
                 PgCopyStreamDecoder::new(&schema, CopyBinaryConfig::default()).expect("dec");
             let mut out = Vec::new();
-            let err = dec.push_chunk(&wire, &mut out).expect_err("negative ncols");
+            let err = dec
+                .push_chunk_cancellable(&wire, &mut out, &cancel)
+                .expect_err("negative ncols");
             assert!(
                 matches!(
                     err,
@@ -4382,7 +4391,7 @@ mod tests {
                 PgCopyStreamDecoder::new(&schema, CopyBinaryConfig::default()).expect("dec");
             let mut out = Vec::new();
             let err = dec
-                .push_chunk(&wire, &mut out)
+                .push_chunk_cancellable(&wire, &mut out, &cancel)
                 .expect_err("trailing bytes after EOF");
             assert!(
                 matches!(
@@ -4409,7 +4418,7 @@ mod tests {
                 PgCopyStreamDecoder::new(&schema, CopyBinaryConfig::default()).expect("dec");
             let mut out = Vec::new();
             let err = dec
-                .push_chunk(&wire, &mut out)
+                .push_chunk_cancellable(&wire, &mut out, &cancel)
                 .expect_err("negative field len");
             assert!(
                 matches!(
@@ -4440,7 +4449,7 @@ mod tests {
                 PgCopyStreamDecoder::new(&schema, CopyBinaryConfig::default()).expect("dec");
             let mut out = Vec::new();
             let err = dec
-                .push_chunk(&wire, &mut out)
+                .push_chunk_cancellable(&wire, &mut out, &cancel)
                 .expect_err("null on non-nullable");
             assert!(
                 matches!(
@@ -4469,7 +4478,9 @@ mod tests {
             let mut dec =
                 PgCopyStreamDecoder::new(&schema, CopyBinaryConfig::default()).expect("dec");
             let mut out = Vec::new();
-            let err = dec.push_chunk(&wire, &mut out).expect_err("invalid utf8");
+            let err = dec
+                .push_chunk_cancellable(&wire, &mut out, &cancel)
+                .expect_err("invalid utf8");
             assert!(
                 matches!(
                     err,
@@ -4503,7 +4514,7 @@ mod tests {
             .expect("dec");
             let mut out = Vec::new();
             let err = dec
-                .push_chunk(&wire, &mut out)
+                .push_chunk_cancellable(&wire, &mut out, &cancel)
                 .expect_err("exceeds max_field_bytes");
             assert!(
                 matches!(
@@ -4525,7 +4536,8 @@ mod tests {
             let mut dec =
                 PgCopyStreamDecoder::new(&schema, CopyBinaryConfig::default()).expect("dec");
             let mut out = Vec::new();
-            dec.push_chunk(&wire, &mut out).expect("push partial len");
+            dec.push_chunk_cancellable(&wire, &mut out, &cancel)
+                .expect("push partial len");
             let err = dec.finish().expect_err("truncated field length");
             assert!(
                 matches!(
@@ -4549,7 +4561,7 @@ mod tests {
             let mut dec =
                 PgCopyStreamDecoder::new(&schema, CopyBinaryConfig::default()).expect("dec");
             let mut out = Vec::new();
-            dec.push_chunk(&wire, &mut out)
+            dec.push_chunk_cancellable(&wire, &mut out, &cancel)
                 .expect("push partial payload");
             let err = dec.finish().expect_err("truncated payload");
             assert!(
@@ -4589,6 +4601,7 @@ mod tests {
         let mut wire = encode_copy_binary_batch(&full_batch).expect("encode");
         // Append trailing garbage after EOF trailer to confirm StoppedAtMaxRows ignores tail bytes.
         wire.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        let cancel = CancellationToken::new();
 
         // max_rows = Some(0) stops immediately with zero rows and zero pending bytes.
         {
@@ -4601,7 +4614,8 @@ mod tests {
             )
             .expect("dec");
             let mut out = Vec::new();
-            dec.push_chunk(&wire, &mut out).expect("push max_rows=0");
+            dec.push_chunk_cancellable(&wire, &mut out, &cancel)
+                .expect("push max_rows=0");
             assert!(dec.is_stopped_at_max_rows());
             assert_eq!(dec.total_rows(), 0);
             assert_eq!(dec.pending_bytes(), 0);
@@ -4618,7 +4632,8 @@ mod tests {
             };
             let mut dec = PgCopyStreamDecoder::new(&schema, cfg).expect("dec");
             let mut out = Vec::new();
-            dec.push_chunk(&wire, &mut out).expect("push max_rows=7");
+            dec.push_chunk_cancellable(&wire, &mut out, &cancel)
+                .expect("push max_rows=7");
             assert!(dec.is_stopped_at_max_rows());
             assert_eq!(dec.total_rows(), 7);
             assert_eq!(dec.pending_bytes(), 0);
@@ -4701,12 +4716,7 @@ mod tests {
             cancel.cancel();
             let mut cursor = 0usize;
             let err = dec
-                .drain_contiguous_tuples(
-                    &wire[PGCOPY_HEADER_LEN..],
-                    &mut cursor,
-                    &mut out,
-                    Some(&cancel),
-                )
+                .drain_contiguous_tuples(&wire[PGCOPY_HEADER_LEN..], &mut cursor, &mut out, &cancel)
                 .expect_err("direct fast path cancelled");
             assert!(matches!(err, PgSourceError::Core(CoreError::Cancelled)));
             assert_eq!(dec.total_rows(), 0);
