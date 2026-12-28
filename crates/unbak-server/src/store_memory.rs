@@ -232,19 +232,27 @@ fn canonicalize_watermark_value(raw: &str, logical_type: &LogicalType) -> Result
     let trimmed = raw.trim();
     match logical_type {
         LogicalType::Int8 => trimmed.parse::<i8>().map(|v| v.to_string()).map_err(|_| {
-            ServerError::BadRequest("watermark_value must be a valid 8-bit signed integer".to_owned())
+            ServerError::BadRequest(
+                "watermark_value must be a valid 8-bit signed integer".to_owned(),
+            )
         }),
         LogicalType::Int16 => trimmed.parse::<i16>().map(|v| v.to_string()).map_err(|_| {
-            ServerError::BadRequest("watermark_value must be a valid 16-bit signed integer".to_owned())
+            ServerError::BadRequest(
+                "watermark_value must be a valid 16-bit signed integer".to_owned(),
+            )
         }),
         LogicalType::Int32 => trimmed.parse::<i32>().map(|v| v.to_string()).map_err(|_| {
-            ServerError::BadRequest("watermark_value must be a valid 32-bit signed integer".to_owned())
+            ServerError::BadRequest(
+                "watermark_value must be a valid 32-bit signed integer".to_owned(),
+            )
         }),
         LogicalType::Int64 => trimmed.parse::<i64>().map(|v| v.to_string()).map_err(|_| {
             ServerError::BadRequest("watermark_value must be a valid 64-bit integer".to_owned())
         }),
         LogicalType::UInt8 => trimmed.parse::<u8>().map(|v| v.to_string()).map_err(|_| {
-            ServerError::BadRequest("watermark_value must be a valid 8-bit unsigned integer".to_owned())
+            ServerError::BadRequest(
+                "watermark_value must be a valid 8-bit unsigned integer".to_owned(),
+            )
         }),
         LogicalType::Date32 => {
             let date: Date = trimmed.parse().map_err(|_| {

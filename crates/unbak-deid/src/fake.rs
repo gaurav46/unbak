@@ -525,8 +525,10 @@ impl LinkedFakeSeedCache {
     }
 
     pub(crate) fn insert(&mut self, entity_key: &str, seed: [u8; 32]) {
-        self.seeds
-            .insert(ZeroizingKey::new(entity_key), Box::new(Zeroizing::new(seed)));
+        self.seeds.insert(
+            ZeroizingKey::new(entity_key),
+            Box::new(Zeroizing::new(seed)),
+        );
     }
 }
 
