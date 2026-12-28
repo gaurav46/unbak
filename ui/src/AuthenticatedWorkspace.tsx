@@ -822,6 +822,23 @@ function AuthenticatedWorkspaceContent({
     [updateScreenParams],
   );
 
+  const handleUpdateUsageFilters = useCallback(
+    (patch: {
+      pipelineId?: string | null;
+      connectionId?: string | null;
+      sinkId?: string | null;
+    }) => {
+      const hasActiveFilter = Object.values(patch).some(
+        (value) => typeof value === 'string' && value.length > 0,
+      );
+      updateScreenParams('usage', patch, {
+        transition: hasActiveFilter ? 'filter' : 'clear',
+        onlyIfActive: true,
+      });
+    },
+    [updateScreenParams],
+  );
+
   const handleSelectClassificationTab = useCallback(
     (tab: ClassificationTab) => {
       const current = routeRef.current;
@@ -1002,16 +1019,10 @@ function AuthenticatedWorkspaceContent({
           )}
           {activeScreen === 'usage' && (
             <DataUsageScreen
-              initialPipelineId={route.params.pipelineId}
-              initialConnectionId={route.params.connectionId}
-              initialSinkId={route.params.sinkId}
-              onPipelineFilterChange={(pipelineId) => {
-                updateScreenParams(
-                  'usage',
-                  { pipelineId: pipelineId ?? null },
-                  { transition: pipelineId ? 'filter' : 'clear', onlyIfActive: true },
-                );
-              }}
+              pipelineId={route.params.pipelineId}
+              connectionId={route.params.connectionId}
+              sinkId={route.params.sinkId}
+              onFiltersChange={handleUpdateUsageFilters}
             />
           )}
           {activeScreen === 'system' && <SystemStatusScreen onNavigate={navigate} />}
