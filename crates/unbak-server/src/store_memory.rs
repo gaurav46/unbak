@@ -1068,10 +1068,16 @@ const MAX_CONFLICT_POLICY_NAMES: usize = 3;
 fn format_blocking_policy_conflict(
     resource_kind: &str,
     resource_name: &str,
+    can_read_catalog: bool,
     mut blocking_policies: Vec<String>,
 ) -> ServerError {
-    blocking_policies.sort();
     let total = blocking_policies.len();
+    if !can_read_catalog {
+        return ServerError::Conflict(format!(
+            "{resource_kind} `{resource_name}` is referenced by {total} policy(ies) and cannot be deleted"
+        ));
+    }
+    blocking_policies.sort();
     let summary = if total <= MAX_CONFLICT_POLICY_NAMES {
         blocking_policies.join(", ")
     } else {
@@ -15538,6 +15544,7 @@ impl MetadataStore for InMemoryStore {
                 return Err(format_blocking_policy_conflict(
                     "connection",
                     &existing.name,
+                    actor.has_permission(Permission::CatalogRead),
                     blocking_policies,
                 ));
             }
@@ -15830,6 +15837,7 @@ impl MetadataStore for InMemoryStore {
                 return Err(format_blocking_policy_conflict(
                     "sink",
                     &existing.name,
+                    actor.has_permission(Permission::CatalogRead),
                     blocking_policies,
                 ));
             }
@@ -69586,6 +69594,94 @@ mod tests {
             }
             other => panic!("expected Conflict, got {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn delete_conflict_redacts_policy_names_without_catalog_read() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "del-redact-admin", vec![Role::Admin]).await;
+        let steward = mk_fast_user(&store, "del-redact-steward", vec![Role::DataSteward]).await;
+
+        let conn_only_role = store
+            .create_role(
+                &admin,
+                CreateRoleRequest {
+                    name: "connections_only_deleter".to_owned(),
+                    display_name: "Connections Only".to_owned(),
+                    description: "Can manage connections without catalog:read".to_owned(),
+                    permissions: vec![Permission::ConnectionsManage],
+                },
+            )
+            .await
+            .expect("create connections-only role");
+        let conn_only_profile = store
+            .create_user_admin(
+                &admin,
+                "del-redact-conn-only".to_owned(),
+                "Connections Only User".to_owned(),
+                None,
+                "$argon2id$synthetic-placeholder".to_owned(),
+                vec![conn_only_role.name],
+                vec![],
+                "direct",
+            )
+            .await
+            .expect("create connections-only user");
+        let conn_only = AuthUser::interactive(conn_only_profile);
+        assert!(conn_only.has_permission(Permission::ConnectionsManage));
+        assert!(!conn_only.has_permission(Permission::CatalogRead));
+
+        let conn = mk_discovery_connection(&store, &conn_only, "redact-conn").await;
+        let sink = store
+            .create_sink(
+                &conn_only,
+                CreateSinkRequest {
+                    name: "redact-sink".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: Some("s3://bucket/redact".to_owned()),
+                },
+            )
+            .await
+            .expect("create sink");
+        let archived = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "confidential-policy".to_owned(),
+                    description: "Archived policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        store
+            .archive_policy(&steward, archived.id)
+            .await
+            .expect("archive policy");
+
+        let conn_err = store
+            .delete_connection(&conn_only, conn.id)
+            .await
+            .expect_err("connection delete must fail with conflict");
+        assert_eq!(
+            conn_err.to_string(),
+            "conflict: connection `redact-conn` is referenced by 1 policy(ies) and cannot be deleted"
+        );
+
+        let sink_err = store
+            .delete_sink(&conn_only, sink.id)
+            .await
+            .expect_err("sink delete must fail with conflict");
+        assert_eq!(
+            sink_err.to_string(),
+            "conflict: sink `redact-sink` is referenced by 1 policy(ies) and cannot be deleted"
+        );
     }
 }
 

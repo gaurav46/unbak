@@ -7983,7 +7983,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.click(
       within(connectionsSection).getByRole('button', { name: /^delete claims-postgres$/i }),
     );
-    const connDialog = screen.getByRole('dialog', { name: /delete source connection/i });
+    const connDialog = await screen.findByRole('dialog', { name: /delete source connection/i });
     const connImpact = await within(connDialog).findByTestId('delete-impact-summary');
     expect(connImpact).toHaveTextContent('Blocking dependencies (1)');
     expect(connImpact).toHaveTextContent('Archived policies (1):');
@@ -7996,7 +7996,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.click(
       within(sinksSection).getByRole('button', { name: /^delete clickhouse-lower-env$/i }),
     );
-    const sinkDialog = screen.getByRole('dialog', { name: /delete target sink/i });
+    const sinkDialog = await screen.findByRole('dialog', { name: /delete target sink/i });
     const sinkImpact = await within(sinkDialog).findByTestId('delete-impact-summary');
     expect(sinkImpact).toHaveTextContent('Blocking dependencies (1)');
     expect(sinkImpact).toHaveTextContent('Archived policies (1):');
@@ -8047,7 +8047,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.click(
       within(sinksSection).getByRole('button', { name: /^delete iceberg-archive-check$/i }),
     );
-    const deleteDialog = screen.getByRole('dialog', { name: /delete target sink/i });
+    const deleteDialog = await screen.findByRole('dialog', { name: /delete target sink/i });
 
     // While include_archived=true is still loading, show checking note instead of zero dependencies.
     expect(await within(deleteDialog).findByTestId('delete-impact-note')).toHaveTextContent(

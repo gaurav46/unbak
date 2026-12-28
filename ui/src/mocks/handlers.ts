@@ -2980,6 +2980,26 @@ function filterMockPipelines(url: URL): Pipeline[] {
   });
 }
 
+function formatBlockingPolicyConflict(
+  resourceKind: 'connection' | 'sink',
+  resourceName: string,
+  canReadCatalog: boolean,
+  blockingPolicies: readonly { name: string; archived_at?: string | null }[],
+): string {
+  const total = blockingPolicies.length;
+  if (!canReadCatalog) {
+    return `${resourceKind} \`${resourceName}\` is referenced by ${total} policy(ies) and cannot be deleted`;
+  }
+  const labels = blockingPolicies
+    .map((p) => (p.archived_at ? `${p.name} (archived)` : p.name))
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const summary =
+    labels.length <= 3
+      ? labels.join(', ')
+      : `${labels.slice(0, 3).join(', ')}, +${labels.length - 3} more`;
+  return `${resourceKind} \`${resourceName}\` is referenced by ${total} policy(ies) (${summary}) and cannot be deleted`;
+}
+
 export const handlers: HttpHandler[] = [
   // --- Post-Quantum Cryptography --------------------------------------------------------------
   route(
@@ -5293,17 +5313,15 @@ export const handlers: HttpHandler[] = [
         `connection \`${conn.name}\` cannot be deleted while ${pipeCount} pipeline(s) reference it`,
       );
     }
-    const blockingPolicies = state.policies
-      .filter((p) => p.connection_id === id)
-      .map((p) => (p.archived_at ? `${p.name} (archived)` : p.name))
-      .sort((a, b) => a.localeCompare(b));
+    const blockingPolicies = state.policies.filter((p) => p.connection_id === id);
     if (blockingPolicies.length > 0) {
-      const summary =
-        blockingPolicies.length <= 3
-          ? blockingPolicies.join(', ')
-          : `${blockingPolicies.slice(0, 3).join(', ')}, +${blockingPolicies.length - 3} more`;
       throw conflict(
-        `connection \`${conn.name}\` is referenced by ${blockingPolicies.length} policy(ies) (${summary}) and cannot be deleted`,
+        formatBlockingPolicyConflict(
+          'connection',
+          conn.name,
+          caller.permissions.includes('catalog:read'),
+          blockingPolicies,
+        ),
       );
     }
     const leasedDiscoveryCount = state.discoveryJobs.filter(
@@ -5500,17 +5518,15 @@ export const handlers: HttpHandler[] = [
         `sink \`${sink.name}\` cannot be deleted while ${pipeCount} pipeline(s) reference it`,
       );
     }
-    const blockingPolicies = state.policies
-      .filter((p) => p.sink_id === id)
-      .map((p) => (p.archived_at ? `${p.name} (archived)` : p.name))
-      .sort((a, b) => a.localeCompare(b));
+    const blockingPolicies = state.policies.filter((p) => p.sink_id === id);
     if (blockingPolicies.length > 0) {
-      const summary =
-        blockingPolicies.length <= 3
-          ? blockingPolicies.join(', ')
-          : `${blockingPolicies.slice(0, 3).join(', ')}, +${blockingPolicies.length - 3} more`;
       throw conflict(
-        `sink \`${sink.name}\` is referenced by ${blockingPolicies.length} policy(ies) (${summary}) and cannot be deleted`,
+        formatBlockingPolicyConflict(
+          'sink',
+          sink.name,
+          caller.permissions.includes('catalog:read'),
+          blockingPolicies,
+        ),
       );
     }
     state.sinks.splice(idx, 1);
