@@ -1319,6 +1319,12 @@ const CLINICAL_V2: PolicyDefinition = {
     {
       schema_name: 'dbo',
       table_name: 'Encounters',
+      mode: 'incremental',
+      incremental: {
+        watermark_column: 'admit_date',
+        write_strategy: 'upsert',
+        lookback_seconds: 300,
+      },
       entity_type: 'patient',
       entity_key_column: 'patient_id',
       columns: [
@@ -1376,6 +1382,8 @@ const CLINICAL_V3: PolicyDefinition = {
     },
     {
       ...CLINICAL_V2.tables[1]!,
+      mode: undefined,
+      incremental: undefined,
       columns: [
         ...CLINICAL_V2.tables[1]!.columns,
         { column: 'diagnosis_code', action: 'generalize', classification: 'phi.quasi' },

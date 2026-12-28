@@ -183,6 +183,7 @@ use crate::store::{
 
 type TransformPresetConfigSnapshot = (ColumnAction, Option<String>, Option<TransformParams>);
 
+const MAX_WATERMARK_VALUE_LEN: usize = 128;
 const MAX_WATERMARK_OVERRIDE_REASON_LEN: usize = 500;
 
 fn parse_watermark_logical_type(raw: &str) -> Option<LogicalType> {
@@ -230,12 +231,30 @@ fn parse_watermark_timestamp(trimmed: &str) -> Result<Timestamp> {
 fn canonicalize_watermark_value(raw: &str, logical_type: &LogicalType) -> Result<String> {
     let trimmed = raw.trim();
     match logical_type {
-        LogicalType::Int8
-        | LogicalType::Int16
-        | LogicalType::Int32
-        | LogicalType::Int64
-        | LogicalType::UInt8 => trimmed.parse::<i64>().map(|v| v.to_string()).map_err(|_| {
-            ServerError::BadRequest("watermark_value must be a valid 64-bit integer".to_owned())
+        LogicalType::Int8 => trimmed.parse::<i8>().map(|v| v.to_string()).map_err(|_| {
+            ServerError::BadRequest(
+                "watermark_value must be a valid 8-bit signed integer (-128..=127)".to_owned(),
+            )
+        }),
+        LogicalType::Int16 => trimmed.parse::<i16>().map(|v| v.to_string()).map_err(|_| {
+            ServerError::BadRequest(
+                "watermark_value must be a valid 16-bit signed integer (-32768..=32767)".to_owned(),
+            )
+        }),
+        LogicalType::Int32 => trimmed.parse::<i32>().map(|v| v.to_string()).map_err(|_| {
+            ServerError::BadRequest(
+                "watermark_value must be a valid 32-bit signed integer".to_owned(),
+            )
+        }),
+        LogicalType::Int64 => trimmed.parse::<i64>().map(|v| v.to_string()).map_err(|_| {
+            ServerError::BadRequest(
+                "watermark_value must be a valid 64-bit signed integer".to_owned(),
+            )
+        }),
+        LogicalType::UInt8 => trimmed.parse::<u8>().map(|v| v.to_string()).map_err(|_| {
+            ServerError::BadRequest(
+                "watermark_value must be a valid 8-bit unsigned integer (0..=255)".to_owned(),
+            )
         }),
         LogicalType::Date32 => {
             let date: Date = trimmed.parse().map_err(|_| {
@@ -25077,6 +25096,11 @@ impl MetadataStore for InMemoryStore {
             return Err(ServerError::BadRequest(
                 "schema_name and table_name must be non-empty".to_owned(),
             ));
+        }
+        if req.watermark_value.chars().count() > MAX_WATERMARK_VALUE_LEN {
+            return Err(ServerError::BadRequest(format!(
+                "watermark_value must be at most {MAX_WATERMARK_VALUE_LEN} characters"
+            )));
         }
         let raw_value = req.watermark_value.trim().to_owned();
         if raw_value.is_empty() {

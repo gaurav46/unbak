@@ -1229,9 +1229,12 @@ describe('IncrementalTableModeConfig loading skeletons, retry alerts, and scoped
     await waitFor(() => {
       expect(within(statusStrip).getByRole('alert')).toHaveTextContent(/not a valid RFC 3339/i);
     });
+    // Error is announced once via FieldError, not duplicated in LiveStatusRegion.
+    expect(within(statusStrip).getAllByText(/not a valid RFC 3339/i)).toHaveLength(1);
+    expect(within(statusStrip).getByTestId('watermark-reset-status')).toBeEmptyDOMElement();
     expect(within(statusStrip).getByTestId('watermark-editor-form')).toBeInTheDocument();
 
-    // Correct the value, add a reason, and save -> updates display and announces success.
+    // Correct the value, add a reason, and save -> updates display, announces success, and restores focus.
     await user.clear(reopenedValueInput);
     await user.type(reopenedValueInput, '2026-12-25T00:00:00Z');
     await user.type(
@@ -1246,9 +1249,25 @@ describe('IncrementalTableModeConfig loading skeletons, retry alerts, and scoped
     await waitFor(() => {
       expect(statusStrip).toHaveTextContent('Last committed watermark: 2026-12-25 00:00:00 UTC');
     });
+    expect(within(statusStrip).getByRole('button', { name: 'Edit watermark' })).toHaveFocus();
     expect(within(statusStrip).getByTestId('watermark-reset-status')).toHaveTextContent(
       'Watermark updated for dbo.Encounters to 2026-12-25 00:00:00 UTC.',
     );
+
+    // Non-incremental table in the bound policy version is rejected by MSW PUT handler.
+    await user.click(await screen.findByRole('button', { name: 'dbo.Patients' }));
+    const patientsModeSelect = await screen.findByLabelText('Table mode for dbo.Patients');
+    await user.selectOptions(patientsModeSelect, 'incremental');
+    const patientsStrip = screen.getByTestId('watermark-status-strip');
+    await user.click(await within(patientsStrip).findByRole('button', { name: 'Edit watermark' }));
+    const patientsForm = within(patientsStrip).getByTestId('watermark-editor-form');
+    await user.type(within(patientsForm).getByLabelText('New watermark value'), '42');
+    await user.click(within(patientsForm).getByRole('button', { name: 'Save watermark' }));
+    await waitFor(() => {
+      expect(within(patientsStrip).getByRole('alert')).toHaveTextContent(
+        /not configured in incremental mode/i,
+      );
+    });
   });
 
   it('hides Edit watermark for users without pipelines:manage permission', async () => {

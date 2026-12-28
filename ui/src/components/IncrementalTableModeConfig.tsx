@@ -250,7 +250,7 @@ function watermarkInputHint(logicalType: string | null | undefined): {
     return {
       placeholder: '1000',
       helper:
-        '64-bit integer cursor. Next incremental run resumes from this cursor without a full reload.',
+        'Integer cursor. Next incremental run resumes from this cursor without a full reload.',
     };
   }
   return {
@@ -431,13 +431,8 @@ export function IncrementalTableModeConfig({
     if (!activePipeline) return;
     const trimmedValue = draftWatermarkValue.trim();
     if (!trimmedValue) {
-      const msg = 'Enter a watermark value before saving.';
-      setEditorError(msg);
-      setResetMessage({
-        contextKey: activeContextKey,
-        tone: 'error',
-        text: msg,
-      });
+      setEditorError('Enter a watermark value before saving.');
+      setResetMessage(null);
       watermarkInputRef.current?.focus();
       return;
     }
@@ -461,6 +456,7 @@ export function IncrementalTableModeConfig({
       if (!isMountedRef.current || activeContextKeyRef.current !== requestContextKey) {
         return;
       }
+      restoreEditFocusRef.current = true;
       setEditingContextKey(null);
       setDraftWatermarkReason('');
       setResetMessage({
@@ -472,13 +468,7 @@ export function IncrementalTableModeConfig({
       if (!isMountedRef.current || activeContextKeyRef.current !== requestContextKey) {
         return;
       }
-      const msg = errorMessage(err, 'Failed to update table watermark.');
-      setEditorError(msg);
-      setResetMessage({
-        contextKey: requestContextKey,
-        tone: 'error',
-        text: msg,
-      });
+      setEditorError(errorMessage(err, 'Failed to update table watermark.'));
       watermarkInputRef.current?.focus();
     }
   };
@@ -924,6 +914,7 @@ export function IncrementalTableModeConfig({
                       }}
                       invalid={Boolean(editorError)}
                       aria-describedby={valueDescribedBy}
+                      maxLength={128}
                       disabled={isSavingThisTarget}
                       placeholder={inputHint.placeholder}
                       className="w-full rounded-lg px-3 py-2 font-mono text-xs"
@@ -933,7 +924,7 @@ export function IncrementalTableModeConfig({
                     </p>
                     <FieldError
                       id={watermarkValueErrorId}
-                      live="polite"
+                      live="alert"
                       error={editorError}
                       className="mt-0 text-[11px] font-normal"
                     />

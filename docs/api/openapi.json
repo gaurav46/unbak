@@ -9349,6 +9349,7 @@
           },
           "watermark_value": {
             "description": "New source watermark cursor value in integer, ISO-8601 date, or RFC 3339 timestamp format",
+            "maxLength": 128,
             "minLength": 1,
             "type": "string"
           }

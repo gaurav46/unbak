@@ -5290,6 +5290,7 @@ fn build_schemas() -> Value {
                 "watermark_value": {
                     "type": "string",
                     "minLength": 1,
+                    "maxLength": 128,
                     "description": "New source watermark cursor value in integer, ISO-8601 date, or RFC 3339 timestamp format"
                 },
                 "reason": {

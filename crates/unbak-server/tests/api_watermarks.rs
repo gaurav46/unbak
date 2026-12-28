@@ -871,4 +871,222 @@ async fn put_watermark_override_permissions_validation_canonicalization_and_audi
         rewind_entry["metadata"]["reason"],
         "Backfill corrected encounter records from Dec 25"
     );
+
+    // 8. Reject oversized watermark_value (> 128 chars) with HTTP 400.
+    let (st, oversized) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/pipelines/{pipeline_id}/watermarks/dbo/SequenceLog"),
+        Some(&operator_tok),
+        Some(json!({ "watermark_value": "1".repeat(129) })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{oversized}");
+}
+
+#[tokio::test]
+async fn put_watermark_override_enforces_exact_integer_widths() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(Arc::clone(&store) as Arc<dyn MetadataStore>));
+
+    let steward_tok = create_and_login(&app, &store, "wm_int_steward", Role::DataSteward).await;
+    let approver_tok = create_and_login(&app, &store, "wm_int_approver", Role::Approver).await;
+    let operator_tok = create_and_login(&app, &store, "wm_int_operator", Role::Operator).await;
+
+    let (st, conn) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "int-widths-src",
+            "kind": "postgres",
+            "config": { "host": "db.internal", "port": 5432, "database": "ints" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{conn}");
+    let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+    let mk_table = |table_name: &str, logical_type: &str| CatalogTableDto {
+        id: Uuid::new_v4(),
+        schema_name: "dbo".to_owned(),
+        table_name: table_name.to_owned(),
+        estimated_rows: Some(10),
+        estimated_bytes: Some(1024),
+        primary_key: vec!["id".to_owned()],
+        foreign_keys: vec![],
+        description: None,
+        columns: vec![CatalogColumnDto {
+            id: Uuid::new_v4(),
+            ordinal: 0,
+            name: "id".to_owned(),
+            logical_type: logical_type.to_owned(),
+            native_type: logical_type.to_owned(),
+            nullable: false,
+            is_primary_key: true,
+            unsupported_reason: None,
+            classification_label: Some("public".to_owned()),
+            description: None,
+        }],
+    };
+
+    let _snapshot = store
+        .register_snapshot(
+            conn_id,
+            "snap-int-widths".to_owned(),
+            None,
+            None,
+            vec![
+                mk_table("TInt8", "int8"),
+                mk_table("TInt16", "int16"),
+                mk_table("TInt32", "int32"),
+                mk_table("TUInt8", "uint8"),
+            ],
+        )
+        .await
+        .expect("register snapshot");
+
+    let (st, sink) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "int-widths-ch",
+            "kind": "clickhouse",
+            "config": { "endpoint": "http://clickhouse.internal:8123", "database": "analytics" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sink}");
+    let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink id");
+
+    let (st, pol) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "int-widths-policy",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": PolicyEnvironment::ProdAnalytics,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pol}");
+    let policy_id: Uuid = serde_json::from_value(pol["id"].clone()).expect("policy id");
+
+    let mk_rule = |table_name: &str| PolicyTableRule {
+        schema_name: "dbo".to_owned(),
+        table_name: table_name.to_owned(),
+        mode: TableMode::Incremental,
+        incremental: Some(PolicyIncrementalConfig {
+            watermark_column: "id".to_owned(),
+            write_strategy: IncrementalWriteStrategy::Upsert,
+            lookback_seconds: Some(0),
+        }),
+        entity_type: None,
+        entity_key_column: None,
+        columns: vec![PolicyColumnRule {
+            column: "id".to_owned(),
+            action: ColumnAction::Keep,
+            classification: Some(ClassificationLabel::Public),
+            key_name: None,
+            transform_params: None,
+            comment: None,
+            preset_id: None,
+            entity_type: None,
+            fk_override: false,
+        }],
+        rows: vec![],
+    };
+
+    let def = PolicyDefinition {
+        tables: vec![
+            mk_rule("TInt8"),
+            mk_rule("TInt16"),
+            mk_rule("TInt32"),
+            mk_rule("TUInt8"),
+        ],
+        subsetting: None,
+        virtual_foreign_keys: Vec::new(),
+    };
+    let (st, ver) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&steward_tok),
+        Some(json!({ "definition": def })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ver}");
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&approver_tok),
+        Some(json!({ "comment": "approved" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, pipe) = send_json(
+        &app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "int-widths-pipeline",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pipe}");
+    let pipeline_id: Uuid = serde_json::from_value(pipe["id"].clone()).expect("pipeline id");
+
+    let cases = [
+        ("TInt8", "127", StatusCode::OK),
+        ("TInt8", "-128", StatusCode::OK),
+        ("TInt8", "128", StatusCode::BAD_REQUEST),
+        ("TInt8", "-129", StatusCode::BAD_REQUEST),
+        ("TInt16", "32767", StatusCode::OK),
+        ("TInt16", "32768", StatusCode::BAD_REQUEST),
+        ("TInt32", "2147483647", StatusCode::OK),
+        ("TInt32", "2147483648", StatusCode::BAD_REQUEST),
+        ("TUInt8", "0", StatusCode::OK),
+        ("TUInt8", "255", StatusCode::OK),
+        ("TUInt8", "-1", StatusCode::BAD_REQUEST),
+        ("TUInt8", "256", StatusCode::BAD_REQUEST),
+    ];
+
+    for (table, val, expected_status) in cases {
+        let (st, body) = send_json(
+            &app,
+            Method::PUT,
+            &format!("/api/pipelines/{pipeline_id}/watermarks/dbo/{table}"),
+            Some(&operator_tok),
+            Some(json!({ "watermark_value": val })),
+        )
+        .await;
+        assert_eq!(st, expected_status, "table={table} val={val} body={body}");
+        if expected_status == StatusCode::OK {
+            assert_eq!(body["watermark_value"], val);
+        }
+    }
 }

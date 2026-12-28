@@ -11290,6 +11290,9 @@ export const handlers: HttpHandler[] = [
       }
 
       const req = await jsonBody<Partial<SetTableWatermarkRequest>>(request);
+      if (typeof req?.watermark_value === 'string' && req.watermark_value.length > 128) {
+        throw badRequest('watermark_value must be at most 128 characters');
+      }
       const rawValue = typeof req?.watermark_value === 'string' ? req.watermark_value.trim() : '';
       if (!rawValue) {
         throw badRequest('watermark_value must be non-empty');
@@ -11311,9 +11314,28 @@ export const handlers: HttpHandler[] = [
       const pv = state.policyVersions.find(
         (v) => v.policy_id === pipeline.policy_id && v.version === pipeline.policy_version,
       );
-      const tableRule = pv?.definition.tables.find(
+      if (!pv) {
+        throw notFound('policy_version', `${pipeline.policy_id}:v${pipeline.policy_version}`);
+      }
+      const tableRule = pv.definition.tables.find(
         (t) => t.schema_name === schemaName && t.table_name === tableName,
       );
+      if (!tableRule) {
+        throw badRequest(
+          `table \`${schemaName}.${tableName}\` is not configured in pipeline \`${pipeline.id}\``,
+        );
+      }
+      if (tableRule.mode !== 'incremental') {
+        throw badRequest(
+          `table \`${schemaName}.${tableName}\` is not configured in incremental mode`,
+        );
+      }
+      const watermarkColumn = tableRule.incremental?.watermark_column?.trim() || '';
+      if (!watermarkColumn) {
+        throw badRequest(
+          `table \`${schemaName}.${tableName}\` does not have a watermark column configured`,
+        );
+      }
 
       const connSnapshots = state.snapshots.filter(
         (s) => s.connection_id === pipeline.connection_id,
@@ -11325,47 +11347,47 @@ export const handlers: HttpHandler[] = [
             ?.tables.find((t) => t.schema_name === schemaName && t.table_name === tableName)
         : undefined;
 
-      let watermarkColumn = tableRule?.incremental?.watermark_column?.trim() || '';
-      if (!watermarkColumn && existing) {
-        watermarkColumn = existing.watermark_column;
-      }
-      if (!watermarkColumn && catalogTable) {
-        const candidate =
-          catalogTable.columns.find((c) => /^(timestamp|date)/i.test(c.logical_type.trim())) ??
-          catalogTable.columns.find((c) => /^(int|uint)/i.test(c.logical_type.trim()));
-        watermarkColumn = candidate?.name ?? '';
-      }
-      if (!watermarkColumn) {
-        throw badRequest(
-          `table \`${schemaName}.${tableName}\` is not configured in incremental mode`,
-        );
-      }
-
       const catalogCol = catalogTable?.columns.find((c) => c.name === watermarkColumn);
       const watermarkType =
         catalogCol?.logical_type ??
         (existing && existing.watermark_column === watermarkColumn
           ? existing.watermark_type
-          : 'timestamp_microsecond');
+          : undefined);
+      if (!watermarkType) {
+        throw badRequest(
+          `unable to resolve logical type for watermark column \`${watermarkColumn}\` on \`${schemaName}.${tableName}\``,
+        );
+      }
       const normalizedType = watermarkType.trim().toLowerCase();
 
+      const INT_RANGES: Record<string, { min: bigint; max: bigint; label: string }> = {
+        int8: { min: -128n, max: 127n, label: '8-bit signed integer (-128..=127)' },
+        int16: { min: -32768n, max: 32767n, label: '16-bit signed integer (-32768..=32767)' },
+        int32: { min: -2147483648n, max: 2147483647n, label: '32-bit signed integer' },
+        int: { min: -2147483648n, max: 2147483647n, label: '32-bit signed integer' },
+        int64: {
+          min: -9223372036854775808n,
+          max: 9223372036854775807n,
+          label: '64-bit signed integer',
+        },
+        bigint: {
+          min: -9223372036854775808n,
+          max: 9223372036854775807n,
+          label: '64-bit signed integer',
+        },
+        uint8: { min: 0n, max: 255n, label: '8-bit unsigned integer (0..=255)' },
+        tinyint: { min: 0n, max: 255n, label: '8-bit unsigned integer (0..=255)' },
+      };
+
       let canonicalValue: string;
-      if (
-        normalizedType === 'int8' ||
-        normalizedType === 'int16' ||
-        normalizedType === 'int32' ||
-        normalizedType === 'int' ||
-        normalizedType === 'int64' ||
-        normalizedType === 'bigint' ||
-        normalizedType === 'uint8' ||
-        normalizedType === 'tinyint'
-      ) {
+      const intRange = INT_RANGES[normalizedType];
+      if (intRange) {
         if (!/^[+-]?\d+$/.test(rawValue)) {
-          throw badRequest('watermark_value must be a valid 64-bit integer');
+          throw badRequest(`watermark_value must be a valid ${intRange.label}`);
         }
         const parsed = BigInt(rawValue);
-        if (parsed < -9223372036854775808n || parsed > 9223372036854775807n) {
-          throw badRequest('watermark_value must be a valid 64-bit integer');
+        if (parsed < intRange.min || parsed > intRange.max) {
+          throw badRequest(`watermark_value must be a valid ${intRange.label}`);
         }
         canonicalValue = parsed.toString();
       } else if (normalizedType === 'date32' || normalizedType === 'date') {
