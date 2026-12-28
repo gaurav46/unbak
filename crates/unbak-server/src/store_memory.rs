@@ -1243,6 +1243,26 @@ const MIN_LEASE_TTL_SECS: i64 = 5;
 const MAX_LEASE_TTL_SECS: i64 = 3600;
 const DEFAULT_MAX_ATTEMPTS: u32 = DEFAULT_RETRY_MAX_ATTEMPTS;
 const MAX_ADDITIONAL_ATTEMPTS: u32 = 100;
+const MAX_CONFLICT_POLICY_NAMES: usize = 3;
+
+fn format_blocking_policy_conflict(
+    resource_kind: &str,
+    resource_name: &str,
+    mut blocking_policies: Vec<String>,
+) -> ServerError {
+    blocking_policies.sort();
+    let total = blocking_policies.len();
+    let summary = if total <= MAX_CONFLICT_POLICY_NAMES {
+        blocking_policies.join(", ")
+    } else {
+        let visible = blocking_policies[..MAX_CONFLICT_POLICY_NAMES].join(", ");
+        let remaining = total - MAX_CONFLICT_POLICY_NAMES;
+        format!("{visible}, +{remaining} more")
+    };
+    ServerError::Conflict(format!(
+        "{resource_kind} `{resource_name}` is referenced by {total} policy(ies) ({summary}) and cannot be deleted"
+    ))
+}
 
 #[derive(Debug, Clone, Copy)]
 struct ResolvedRetryPolicy {
@@ -15682,16 +15702,24 @@ impl MetadataStore for InMemoryStore {
                     existing.name, pipeline_refs
                 )));
             }
-            let policy_refs = guard
+            let blocking_policies: Vec<String> = guard
                 .policies
                 .values()
                 .filter(|p| p.connection_id == connection_id)
-                .count();
-            if policy_refs > 0 {
-                return Err(ServerError::Conflict(format!(
-                    "connection `{}` is referenced by {} policy(ies) and cannot be deleted",
-                    existing.name, policy_refs
-                )));
+                .map(|p| {
+                    if p.archived_at.is_some() {
+                        format!("{} (archived)", p.name)
+                    } else {
+                        p.name.clone()
+                    }
+                })
+                .collect();
+            if !blocking_policies.is_empty() {
+                return Err(format_blocking_policy_conflict(
+                    "connection",
+                    &existing.name,
+                    blocking_policies,
+                ));
             }
             let now = Timestamp::now();
             let _ = guard.reap_expired_pending_discovery_jobs(now);
@@ -15966,16 +15994,24 @@ impl MetadataStore for InMemoryStore {
                     existing.name, pipeline_refs
                 )));
             }
-            let policy_refs = guard
+            let blocking_policies: Vec<String> = guard
                 .policies
                 .values()
                 .filter(|p| p.sink_id == sink_id)
-                .count();
-            if policy_refs > 0 {
-                return Err(ServerError::Conflict(format!(
-                    "sink `{}` is referenced by {} policy(ies) and cannot be deleted",
-                    existing.name, policy_refs
-                )));
+                .map(|p| {
+                    if p.archived_at.is_some() {
+                        format!("{} (archived)", p.name)
+                    } else {
+                        p.name.clone()
+                    }
+                })
+                .collect();
+            if !blocking_policies.is_empty() {
+                return Err(format_blocking_policy_conflict(
+                    "sink",
+                    &existing.name,
+                    blocking_policies,
+                ));
             }
             guard.sinks.remove(&sink_id);
             let audit_event = AuditEvent {
@@ -69646,6 +69682,181 @@ mod tests {
             .expect("update_pipeline retried and succeeded");
         assert_eq!(updated.name, "pipe-retry-renamed");
         assert_eq!(updated.destination_table_prefix.as_deref(), Some("raced_"));
+    }
+
+    #[tokio::test]
+    async fn delete_connection_conflict_names_archived_policies() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "del-conn-arch-op", vec![Role::Operator]).await;
+        let steward = mk_fast_user(&store, "del-conn-arch-steward", vec![Role::DataSteward]).await;
+
+        let conn = mk_discovery_connection(&store, &op, "claims-postgres").await;
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "claims-iceberg".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: Some("s3://bucket/claims".to_owned()),
+                },
+            )
+            .await
+            .expect("create sink");
+
+        let archived = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "trial-policy".to_owned(),
+                    description: "Archived trial policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        store
+            .archive_policy(&steward, archived.id)
+            .await
+            .expect("archive policy");
+
+        let err = store
+            .delete_connection(&op, conn.id)
+            .await
+            .expect_err("connection referenced by archived policy must fail with conflict");
+        match err {
+            ServerError::Conflict(msg) => {
+                assert!(
+                    msg.contains("policy(ies)"),
+                    "expected policy(ies) in: {msg}"
+                );
+                assert!(
+                    msg.contains("trial-policy (archived)"),
+                    "expected archived policy name in: {msg}"
+                );
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+
+        // Verify sorting and capping when more than 3 policies reference the connection.
+        for name in [
+            "delta-policy",
+            "alpha-policy",
+            "gamma-policy",
+            "beta-policy",
+        ] {
+            store
+                .create_policy(
+                    &steward,
+                    CreatePolicyRequest {
+                        name: name.to_owned(),
+                        description: "Extra policy".to_owned(),
+                        connection_id: conn.id,
+                        sink_id: sink.id,
+                        environment: PolicyEnvironment::LowerEnv,
+                        target_mode: TargetMode::Lake,
+                    },
+                )
+                .await
+                .expect("create extra policy");
+        }
+
+        let err = store
+            .delete_connection(&op, conn.id)
+            .await
+            .expect_err("connection referenced by 5 policies must fail with conflict");
+        match err {
+            ServerError::Conflict(msg) => {
+                assert!(
+                    msg.contains(
+                        "5 policy(ies) (alpha-policy, beta-policy, delta-policy, +2 more)"
+                    ),
+                    "expected sorted and capped policy summary in: {msg}"
+                );
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_sink_conflict_names_archived_policies() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "del-sink-arch-op", vec![Role::Operator]).await;
+        let steward = mk_fast_user(&store, "del-sink-arch-steward", vec![Role::DataSteward]).await;
+
+        let conn = mk_discovery_connection(&store, &op, "sink-test-conn").await;
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "clickhouse-lower-env".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    config: json!({"endpoint": "http://clickhouse.synthetic.example:8123"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        let archived = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "trial-policy".to_owned(),
+                    description: "Archived sink policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("create policy");
+        store
+            .archive_policy(&steward, archived.id)
+            .await
+            .expect("archive policy");
+
+        let active = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "active-policy".to_owned(),
+                    description: "Active sink policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("create active policy");
+        assert!(active.archived_at.is_none());
+
+        let err = store
+            .delete_sink(&op, sink.id)
+            .await
+            .expect_err("sink referenced by active and archived policies must fail with conflict");
+        match err {
+            ServerError::Conflict(msg) => {
+                assert!(
+                    msg.contains("policy(ies)"),
+                    "expected policy(ies) in: {msg}"
+                );
+                assert!(
+                    msg.contains("2 policy(ies) (active-policy, trial-policy (archived))"),
+                    "expected sorted active + archived policy names in: {msg}"
+                );
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
     }
 }
 

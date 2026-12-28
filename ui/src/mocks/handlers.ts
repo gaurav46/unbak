@@ -5295,10 +5295,17 @@ export const handlers: HttpHandler[] = [
         `connection \`${conn.name}\` cannot be deleted while ${pipeCount} pipeline(s) reference it`,
       );
     }
-    const policyCount = state.policies.filter((p) => p.connection_id === id).length;
-    if (policyCount > 0) {
+    const blockingPolicies = state.policies
+      .filter((p) => p.connection_id === id)
+      .map((p) => (p.archived_at ? `${p.name} (archived)` : p.name))
+      .sort((a, b) => a.localeCompare(b));
+    if (blockingPolicies.length > 0) {
+      const summary =
+        blockingPolicies.length <= 3
+          ? blockingPolicies.join(', ')
+          : `${blockingPolicies.slice(0, 3).join(', ')}, +${blockingPolicies.length - 3} more`;
       throw conflict(
-        `connection \`${conn.name}\` cannot be deleted while ${policyCount} policy(ies) reference it`,
+        `connection \`${conn.name}\` is referenced by ${blockingPolicies.length} policy(ies) (${summary}) and cannot be deleted`,
       );
     }
     const leasedDiscoveryCount = state.discoveryJobs.filter(
@@ -5495,10 +5502,17 @@ export const handlers: HttpHandler[] = [
         `sink \`${sink.name}\` cannot be deleted while ${pipeCount} pipeline(s) reference it`,
       );
     }
-    const policyCount = state.policies.filter((p) => p.sink_id === id).length;
-    if (policyCount > 0) {
+    const blockingPolicies = state.policies
+      .filter((p) => p.sink_id === id)
+      .map((p) => (p.archived_at ? `${p.name} (archived)` : p.name))
+      .sort((a, b) => a.localeCompare(b));
+    if (blockingPolicies.length > 0) {
+      const summary =
+        blockingPolicies.length <= 3
+          ? blockingPolicies.join(', ')
+          : `${blockingPolicies.slice(0, 3).join(', ')}, +${blockingPolicies.length - 3} more`;
       throw conflict(
-        `sink \`${sink.name}\` cannot be deleted while ${policyCount} policy(ies) reference it`,
+        `sink \`${sink.name}\` is referenced by ${blockingPolicies.length} policy(ies) (${summary}) and cannot be deleted`,
       );
     }
     state.sinks.splice(idx, 1);

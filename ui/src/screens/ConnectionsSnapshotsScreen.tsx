@@ -193,9 +193,19 @@ export function ConnectionsSnapshotsScreen({
   const [removeSampleError, setRemoveSampleError] = useState<RemoveSampleErrorState>({
     kind: 'none',
   });
-  const removalPoliciesQuery = usePolicies(canReadCatalog && removeSampleDialogOpen, {
-    includeArchived: true,
-  });
+  // Delete confirmation dialog state
+  const [deleteTarget, setDeleteTarget] = useState<
+    | { kind: 'connection'; id: string; name: string }
+    | { kind: 'sink'; id: string; name: string }
+    | null
+  >(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const allPoliciesQuery = usePolicies(
+    canReadCatalog && (removeSampleDialogOpen || deleteTarget !== null),
+    {
+      includeArchived: true,
+    },
+  );
 
   const connections = useMemo(
     () => connectionsQuery.data ?? overviewQuery.data?.map((entry) => entry.connection) ?? [],
@@ -274,8 +284,8 @@ export function ConnectionsSnapshotsScreen({
   );
   const sampleSinkIds = useMemo(() => new Set(sampleSinks.map((sink) => sink.id)), [sampleSinks]);
   const sampleRemovalPolicies = useMemo(
-    () => removalPoliciesQuery.data ?? policies,
-    [removalPoliciesQuery.data, policies],
+    () => allPoliciesQuery.data ?? policies,
+    [allPoliciesQuery.data, policies],
   );
   const dependentSamplePolicies = useMemo(
     () =>
@@ -302,10 +312,10 @@ export function ConnectionsSnapshotsScreen({
   const loadingSampleDependents =
     removeSampleDialogOpen &&
     canReadCatalog &&
-    (removalPoliciesQuery.isLoading || pipelinesQuery.isLoading);
+    (allPoliciesQuery.isLoading || pipelinesQuery.isLoading);
   const sampleDependentsErrorObject =
     removeSampleDialogOpen && canReadCatalog
-      ? (removalPoliciesQuery.error ?? pipelinesQuery.error)
+      ? (allPoliciesQuery.error ?? pipelinesQuery.error)
       : null;
   const sampleDependentsError = sampleDependentsErrorObject
     ? errorMessage(sampleDependentsErrorObject)
@@ -368,7 +378,7 @@ export function ConnectionsSnapshotsScreen({
   };
 
   const handleRetrySampleDependents = () => {
-    void Promise.all([removalPoliciesQuery.refetch(), pipelinesQuery.refetch()]);
+    void Promise.all([allPoliciesQuery.refetch(), pipelinesQuery.refetch()]);
   };
 
   const handleConfirmRemoveSampleDataset = (forceCascade = false) => {
@@ -401,7 +411,7 @@ export function ConnectionsSnapshotsScreen({
       onError: (err) => {
         if (isCascadeConflictError(err, shouldCascade)) {
           setRemoveSampleError({ kind: 'cascade-conflict' });
-          void removalPoliciesQuery.refetch();
+          void allPoliciesQuery.refetch();
           void pipelinesQuery.refetch();
           return;
         }
@@ -813,14 +823,6 @@ export function ConnectionsSnapshotsScreen({
     addingSinkName,
   ]);
 
-  // Delete confirmation dialog state
-  const [deleteTarget, setDeleteTarget] = useState<
-    | { kind: 'connection'; id: string; name: string }
-    | { kind: 'sink'; id: string; name: string }
-    | null
-  >(null);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
-
   // Shared inline "+ New Secret" dialog target
   const [secretDialogTarget, setSecretDialogTarget] = useState<
     | 'add-connection'
@@ -934,11 +936,12 @@ export function ConnectionsSnapshotsScreen({
 
     const isConnection = deleteTarget.kind === 'connection';
     const pipelinesReady = pipelinesQuery.isSuccess && !pipelinesQuery.isError;
-    const policiesReady = policiesQuery.isSuccess && !policiesQuery.isError;
+    const allPoliciesReady = allPoliciesQuery.isSuccess && !allPoliciesQuery.isError;
+    const activePoliciesReady = policiesQuery.isSuccess && !policiesQuery.isError;
     const pipelinesLoading = pipelinesQuery.isLoading;
-    const policiesLoading = policiesQuery.isLoading;
+    const policiesLoading = allPoliciesQuery.isLoading;
     const pipelinesFailed = pipelinesQuery.isError;
-    const policiesFailed = policiesQuery.isError;
+    const policiesFailed = allPoliciesQuery.isError;
 
     const dependentPipelineNames = pipelinesReady
       ? pipelines
@@ -948,13 +951,18 @@ export function ConnectionsSnapshotsScreen({
           .map((p) => p.name)
       : [];
 
-    const dependentPolicyNames = policiesReady
-      ? policies
-          .filter((p) =>
-            isConnection ? p.connection_id === deleteTarget.id : p.sink_id === deleteTarget.id,
-          )
-          .map((p) => p.name)
-      : [];
+    const impactPolicies = allPoliciesReady
+      ? (allPoliciesQuery.data ?? [])
+      : activePoliciesReady
+        ? policies
+        : [];
+    const matchingPolicies = impactPolicies.filter((p) =>
+      isConnection ? p.connection_id === deleteTarget.id : p.sink_id === deleteTarget.id,
+    );
+    const dependentPolicyNames = matchingPolicies.filter((p) => !p.archived_at).map((p) => p.name);
+    const dependentArchivedPolicyNames = matchingPolicies
+      .filter((p) => Boolean(p.archived_at))
+      .map((p) => p.name);
 
     let snapshotCount = 0;
     let snapshotsLoading = false;
@@ -972,7 +980,10 @@ export function ConnectionsSnapshotsScreen({
     }
 
     const totalBlockingCount =
-      dependentPipelineNames.length + dependentPolicyNames.length + snapshotCount;
+      dependentPipelineNames.length +
+      dependentPolicyNames.length +
+      dependentArchivedPolicyNames.length +
+      snapshotCount;
     const anyLoading = pipelinesLoading || policiesLoading || snapshotsLoading;
     const anyFailed = pipelinesFailed || policiesFailed || snapshotsFailed;
 
@@ -1013,6 +1024,21 @@ export function ConnectionsSnapshotsScreen({
                   </strong>{' '}
                   <span className="font-mono">
                     {formatCappedDependencyNames(dependentPolicyNames)}
+                  </span>
+                </span>
+              </li>
+            )}
+            {dependentArchivedPolicyNames.length > 0 && (
+              <li className="flex items-start gap-2">
+                <span className="text-rose-700" aria-hidden="true">
+                  •
+                </span>
+                <span className="min-w-0 wrap-anywhere">
+                  <strong className="font-medium text-slate-900">
+                    Archived policies ({dependentArchivedPolicyNames.length}):
+                  </strong>{' '}
+                  <span className="font-mono">
+                    {formatCappedDependencyNames(dependentArchivedPolicyNames)}
                   </span>
                 </span>
               </li>

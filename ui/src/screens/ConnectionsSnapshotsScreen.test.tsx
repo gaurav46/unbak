@@ -7901,6 +7901,172 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(impactSummary).not.toHaveTextContent('pipe-delta');
   });
 
+  it('shows archived-only blocking policies on source and sink deletion while keeping onboarding active-only', async () => {
+    const user = userEvent.setup();
+    const connId = '00000000-0000-4000-8002-000000000201';
+    const sinkId = '00000000-0000-4000-8003-000000000201';
+    const conn = {
+      id: connId,
+      name: 'claims-postgres',
+      kind: 'postgres',
+      config: { host: 'pg.synthetic.example', database: 'claims' },
+      secret_id: null,
+      created_at: '2026-12-01T00:00:00Z',
+    };
+    const sink = {
+      id: sinkId,
+      name: 'clickhouse-lower-env',
+      kind: 'clickhouse',
+      object_store_url: null,
+      config: {
+        endpoint: 'http://clickhouse.synthetic.example:8123',
+        database: 'clinical_sandbox',
+      },
+      secret_id: null,
+      created_at: '2026-12-01T00:00:00Z',
+    };
+    const archivedPolicy = {
+      id: '00000000-0000-4000-8008-000000000201',
+      name: 'trial-policy',
+      description: 'Archived trial policy',
+      connection_id: connId,
+      sink_id: sinkId,
+      environment: 'lower-env',
+      target_mode: 'lake',
+      created_by: '00000000-0000-4000-8001-000000000002',
+      created_at: '2026-12-01T00:00:00Z',
+      archived_at: '2026-12-10T10:00:00Z',
+      archived_by: '00000000-0000-4000-8001-000000000002',
+    };
+
+    const includeArchivedParams: (string | null)[] = [];
+    server.use(
+      http.get(`${API_BASE}/governance/readiness`, () =>
+        HttpResponse.json({
+          has_connections: true,
+          has_snapshots: false,
+          has_approver: true,
+        }),
+      ),
+      http.get(`${API_BASE}/connections/overview`, () =>
+        HttpResponse.json([
+          {
+            connection: conn,
+            snapshots: [],
+            total_snapshot_count: 0,
+            discovery_jobs: [],
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([conn])),
+      http.get(`${API_BASE}/connections/${connId}/snapshots`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([sink])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, ({ request }) => {
+        const includeArchived = new URL(request.url).searchParams.get('include_archived');
+        includeArchivedParams.push(includeArchived);
+        return HttpResponse.json(includeArchived === 'true' ? [archivedPolicy] : []);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    const connectionsSection = await screen.findByRole('region', { name: /source connections/i });
+    const sinksSection = screen.getByRole('region', { name: /target sinks/i });
+    await within(connectionsSection).findByText('claims-postgres');
+    await within(sinksSection).findByText('clickhouse-lower-env');
+
+    // Onboarding stays visible and active-only (archived policy does not count as an active policy).
+    expect(await screen.findByRole('region', { name: /next step/i })).toBeInTheDocument();
+    expect(includeArchivedParams).not.toContain('true');
+
+    // Source connection deletion fetches include_archived=true and lists the archived blocking policy.
+    await user.click(
+      within(connectionsSection).getByRole('button', { name: /^delete claims-postgres$/i }),
+    );
+    const connDialog = screen.getByRole('dialog', { name: /delete source connection/i });
+    const connImpact = await within(connDialog).findByTestId('delete-impact-summary');
+    expect(connImpact).toHaveTextContent('Blocking dependencies (1)');
+    expect(connImpact).toHaveTextContent('Archived policies (1):');
+    expect(connImpact).toHaveTextContent('trial-policy');
+    expect(connImpact).not.toHaveTextContent(/\bPolicies \(\d+\):/);
+    expect(includeArchivedParams).toContain('true');
+    await user.click(within(connDialog).getByRole('button', { name: /^cancel$/i }));
+
+    // Target sink deletion also lists the archived blocking policy.
+    await user.click(
+      within(sinksSection).getByRole('button', { name: /^delete clickhouse-lower-env$/i }),
+    );
+    const sinkDialog = screen.getByRole('dialog', { name: /delete target sink/i });
+    const sinkImpact = await within(sinkDialog).findByTestId('delete-impact-summary');
+    expect(sinkImpact).toHaveTextContent('Blocking dependencies (1)');
+    expect(sinkImpact).toHaveTextContent('Archived policies (1):');
+    expect(sinkImpact).toHaveTextContent('trial-policy');
+  });
+
+  it('shows loading and error fallback notes in DeleteResourceDialog when include_archived=true policies are loading or fail', async () => {
+    const user = userEvent.setup();
+    const sinkId = '00000000-0000-4000-8003-000000000202';
+    const sink = {
+      id: sinkId,
+      name: 'iceberg-archive-check',
+      kind: 'iceberg',
+      object_store_url: 's3://synthetic-warehouse/iceberg/',
+      config: { namespace: 'archive_check' },
+      secret_id: null,
+      created_at: '2026-12-01T00:00:00Z',
+    };
+
+    let resolveArchivedPolicies!: () => void;
+    const archivedPoliciesGate = new Promise<void>((resolve) => {
+      resolveArchivedPolicies = resolve;
+    });
+    let archivedPoliciesRequested = false;
+    server.use(
+      http.get(`${API_BASE}/connections/overview`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json([sink])),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/policies`, async ({ request }) => {
+        const includeArchived = new URL(request.url).searchParams.get('include_archived');
+        if (includeArchived !== 'true') {
+          return HttpResponse.json([]);
+        }
+        archivedPoliciesRequested = true;
+        await archivedPoliciesGate;
+        return HttpResponse.json(
+          { error: { code: 'internal', message: 'Archived policies offline' } },
+          { status: 500 },
+        );
+      }),
+    );
+
+    renderAppAs('casey.admin', 'connections');
+    const sinksSection = await screen.findByRole('region', { name: /target sinks/i });
+    await within(sinksSection).findByText('iceberg-archive-check');
+
+    await user.click(
+      within(sinksSection).getByRole('button', { name: /^delete iceberg-archive-check$/i }),
+    );
+    const deleteDialog = screen.getByRole('dialog', { name: /delete target sink/i });
+
+    // While include_archived=true is still loading, show checking note instead of zero dependencies.
+    expect(await within(deleteDialog).findByTestId('delete-impact-note')).toHaveTextContent(
+      /checking dependent pipelines, policies, and snapshots/i,
+    );
+
+    // Once include_archived=true fails, show the fallback warning note.
+    await waitFor(() => {
+      expect(archivedPoliciesRequested).toBe(true);
+    });
+    resolveArchivedPolicies();
+
+    await waitFor(() => {
+      expect(within(deleteDialog).getByTestId('delete-impact-note')).toHaveTextContent(
+        /unable to verify all dependent pipelines or policies/i,
+      );
+    });
+  });
+
   it('isolates useLiveClock ticks inside ConnectionScanActionButton and ConnectionDiscoveryStatusStrip with 0 snapshot-row re-renders', async () => {
     const startMs = Date.parse('2026-12-26T12:15:00.000Z');
     vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval', 'Date'] });
