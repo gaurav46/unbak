@@ -38,6 +38,14 @@ Streams governed, projected, filtered snapshots from PostgreSQL using `COPY (SEL
   `BudgetPermit` handoff over a bounded channel, and a deterministic streaming in-memory `PGCOPY`
   backend (`InMemoryPostgresBackend`) for offline testing, available only under the optional
   `test-support` feature (or crate unit tests).
+- **Logical replication WAL CDC decoder (`wal_cdc`):** parses PostgreSQL `pgoutput` v1 logical
+  replication messages via `decode_pgoutput_message` and builds `ByteBudget`-bounded Arrow
+  `RecordBatch`es via `WalCdcBatchDecoder`, attaching synthetic `CDC_VERSION_COLUMN` (`_version`)
+  and `CDC_IS_DELETED_COLUMN` (`_is_deleted`) metadata columns. Exports `WalCdcConfig`,
+  `WalPreflightReport`, `WalRunSummary`, and `WalSlotInfo` for LSN-checkpointed streaming and
+  logical replication preflight checks. The `pgoutput` wire encoders (`encode_pgoutput_relation`,
+  `encode_pgoutput_insert`, `encode_pgoutput_update`, and `encode_pgoutput_delete`) require
+  `features = ["test-support"]` (or crate unit tests).
 
 ## Cargo Features
 
@@ -45,7 +53,9 @@ Streams governed, projected, filtered snapshots from PostgreSQL using `COPY (SEL
   streaming `PGCOPY` binary decoder with no test-only dependencies.
 - `test-support = ["dep:arrow-select"]`: enables the optional `arrow-select` dependency and exports
   the `PGCOPY` wire encoders (`encode_copy_binary`, `encode_copy_binary_batch`,
-  `encode_pg_numeric`) and `InMemoryPostgresBackend` for offline tests.
+  `encode_pg_numeric`), `pgoutput` wire encoders (`encode_pgoutput_relation`,
+  `encode_pgoutput_insert`, `encode_pgoutput_update`, `encode_pgoutput_delete`), and
+  `InMemoryPostgresBackend` for offline tests.
 
 Downstream crates can enable `test-support` in `[dev-dependencies]`:
 

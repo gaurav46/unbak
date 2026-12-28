@@ -5784,24 +5784,26 @@ async fn list_run_logs(
         )
         .await?;
     if mode == RunLogMode::Diagnostic {
-        state
-            .store
-            .append_audit(AuditEvent {
-                actor_id: Some(user.id()),
-                actor_role: user.primary_role_label(),
-                action: "run.diagnostic_logs.view".to_owned(),
-                resource_kind: "run".to_owned(),
-                resource_id: run_id.to_string(),
-                metadata: json!({
-                    "run_id": run_id,
-                    "mode": mode.as_str(),
-                    "diagnostic_enabled": resp.diagnostic_enabled,
-                    "diagnostic_expired": resp.diagnostic_expired,
-                    "returned_entries": resp.entries.len(),
-                }),
-                ..Default::default()
-            })
-            .await?;
+        if resp.diagnostic_enabled && !resp.diagnostic_expired {
+            state
+                .store
+                .append_audit(AuditEvent {
+                    actor_id: Some(user.id()),
+                    actor_role: user.primary_role_label(),
+                    action: "run.diagnostic_logs.view".to_owned(),
+                    resource_kind: "run".to_owned(),
+                    resource_id: run_id.to_string(),
+                    metadata: json!({
+                        "run_id": run_id,
+                        "mode": mode.as_str(),
+                        "diagnostic_enabled": resp.diagnostic_enabled,
+                        "diagnostic_expired": resp.diagnostic_expired,
+                        "returned_entries": resp.entries.len(),
+                    }),
+                    ..Default::default()
+                })
+                .await?;
+        }
         let mut headers = HeaderMap::new();
         headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
         return Ok((StatusCode::OK, headers, Json(resp)).into_response());

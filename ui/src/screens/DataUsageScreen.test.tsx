@@ -44,6 +44,7 @@ function renderStandaloneUsage(props: DataUsageScreenProps) {
   );
   return {
     ...result,
+    queryClient,
     rerenderProps: (nextProps: DataUsageScreenProps) =>
       result.rerender(
         <QueryClientProvider client={queryClient}>
@@ -515,7 +516,7 @@ describe('DataUsageScreen', () => {
     expect(sinksFetched).toBe(0);
   });
 
-  it('falls back to raw IDs when connection or sink records are missing and clears all filters via Clear filters or All pipelines', async () => {
+  it('falls back to raw IDs when connection or sink records are missing, clears all filters via Clear filters, and preserves connection/sink chips on All pipelines', async () => {
     const user = userEvent.setup();
     server.use(
       http.get(`${API_BASE}/usage/summary`, () => HttpResponse.json(SAMPLE_SUMMARY)),
@@ -553,7 +554,7 @@ describe('DataUsageScreen', () => {
 
     unmount();
 
-    // Selecting "All pipelines" also clears hidden connectionId and sinkId.
+    // Selecting "All pipelines" clears only pipelineId while preserving active connectionId and sinkId.
     window.history.replaceState(
       null,
       '',
@@ -568,9 +569,13 @@ describe('DataUsageScreen', () => {
     await user.selectOptions(pipelineSelect, '');
 
     await waitFor(() => {
-      expect(screen.queryByTestId('usage-active-filters-strip')).not.toBeInTheDocument();
+      expect(window.location.search).toBe('?connectionId=missing-conn&sinkId=missing-sink');
     });
-    expect(window.location.search).toBe('');
+    expect(pipelineSelect).toHaveValue('');
+    expect(screen.getByTestId('usage-filter-chip-connection')).toHaveTextContent(
+      'Connection: missing-conn',
+    );
+    expect(screen.getByTestId('usage-filter-chip-sink')).toHaveTextContent('Sink: missing-sink');
   });
 
   it('syncs pipelineId, connectionId, and sinkId prop changes while staying mounted', async () => {
@@ -929,5 +934,314 @@ describe('DataUsageScreen', () => {
     });
     expect(await screen.findByTestId('usage-metric-total-runs')).toHaveTextContent('15');
     expect(document.getElementById('main-content')).toHaveFocus();
+  });
+
+  it('clears retryingUsageError after preset-window retry recovery so later Refresh and focus refetches never resurrect the error banner', async () => {
+    const user = userEvent.setup();
+    let currentNowMs = Date.parse('2026-12-28T10:00:00.000Z');
+    vi.spyOn(Date, 'now').mockImplementation(() => currentNowMs);
+
+    let attempt = 0;
+    let releaseRefresh: (() => void) | null = null;
+    let releaseFocusRefetch: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return HttpResponse.json({ message: 'Transient preset failure' }, { status: 400 });
+        }
+        if (attempt === 2) {
+          return HttpResponse.json(SAMPLE_SUMMARY);
+        }
+        if (attempt === 3) {
+          await new Promise<void>((resolve) => {
+            releaseRefresh = resolve;
+          });
+          return HttpResponse.json({
+            ...SAMPLE_SUMMARY,
+            total_runs: 16,
+          });
+        }
+        await new Promise<void>((resolve) => {
+          releaseFocusRefetch = resolve;
+        });
+        return HttpResponse.json({
+          ...SAMPLE_SUMMARY,
+          total_runs: 17,
+        });
+      }),
+    );
+
+    const { queryClient } = renderStandaloneUsage({});
+
+    const errorBanner = await screen.findByTestId('usage-query-error');
+
+    // Advance Date.now() so preset-window Retry changes windowAnchorMs (willChangePresetWindow = true).
+    currentNowMs = Date.parse('2026-12-28T10:05:00.000Z');
+    await user.click(within(errorBanner).getByRole('button', { name: /retry/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('usage-query-error')).not.toBeInTheDocument();
+    });
+    expect(await screen.findByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+    expect(screen.getByRole('table')).toBeVisible();
+
+    // Later Refresh advances windowAnchorMs again: error banner and breakdown error must not resurrect.
+    currentNowMs = Date.parse('2026-12-28T10:15:00.000Z');
+    await user.click(screen.getByTestId('usage-refresh-btn'));
+
+    await waitFor(() => {
+      expect(releaseRefresh).not.toBeNull();
+    });
+    expect(screen.queryByTestId('usage-query-error')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('usage-breakdown-error')).not.toBeInTheDocument();
+    expect(screen.getByRole('table')).toBeVisible();
+    expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+
+    releaseRefresh!();
+    await waitFor(() => {
+      expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('16');
+    });
+
+    // Same-anchor background refetch (e.g. window focus): error banner must never resurrect.
+    const refetchPromise = queryClient.refetchQueries({
+      queryKey: ['usage', 'summary'],
+      type: 'active',
+    });
+    await waitFor(() => {
+      expect(releaseFocusRefetch).not.toBeNull();
+    });
+    expect(screen.queryByTestId('usage-query-error')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('usage-breakdown-error')).not.toBeInTheDocument();
+    expect(screen.getByRole('table')).toBeVisible();
+
+    releaseFocusRefetch!();
+    await refetchPromise;
+    await waitFor(() => {
+      expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('17');
+    });
+    expect(screen.queryByTestId('usage-query-error')).not.toBeInTheDocument();
+  });
+
+  it('keeps KPI totals and breakdown table visible during preset Refresh instead of blanking to placeholders or skeletons', async () => {
+    const user = userEvent.setup();
+    let currentNowMs = Date.parse('2026-12-28T10:00:00.000Z');
+    vi.spyOn(Date, 'now').mockImplementation(() => currentNowMs);
+
+    let requestCount = 0;
+    let releaseRefresh: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, async () => {
+        requestCount += 1;
+        if (requestCount === 1) {
+          return HttpResponse.json(SAMPLE_SUMMARY);
+        }
+        await new Promise<void>((resolve) => {
+          releaseRefresh = resolve;
+        });
+        return HttpResponse.json({
+          ...SAMPLE_SUMMARY,
+          total_runs: 18,
+          rows_in: 14_000_000,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'usage');
+    expect(await screen.findByTestId('usage-metric-rows-in')).toHaveTextContent('12,450,000');
+    expect(screen.getByTestId('usage-metric-rows-out')).toHaveTextContent('12,100,000');
+    expect(screen.getByTestId('usage-metric-bytes-written')).toHaveTextContent('4.5 GB');
+    expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+
+    // Advance time and click Refresh while holding the response in flight.
+    currentNowMs = Date.parse('2026-12-28T10:15:00.000Z');
+    await user.click(screen.getByTestId('usage-refresh-btn'));
+
+    await waitFor(() => {
+      expect(releaseRefresh).not.toBeNull();
+    });
+
+    expect(screen.getByTestId('usage-refresh-btn')).toHaveTextContent('Refreshing…');
+    expect(screen.getByTestId('usage-metric-rows-in')).toHaveTextContent('12,450,000');
+    expect(screen.getByTestId('usage-metric-rows-out')).toHaveTextContent('12,100,000');
+    expect(screen.getByTestId('usage-metric-bytes-written')).toHaveTextContent('4.5 GB');
+    expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+    expect(
+      screen.getByTestId('usage-summary-strip').querySelectorAll('[class*="animate-pulse"]'),
+    ).toHaveLength(0);
+    expect(within(screen.getByRole('table')).getByText('prod-orders-nightly')).toBeVisible();
+
+    releaseRefresh!();
+
+    await waitFor(() => {
+      expect(screen.getByTestId('usage-metric-rows-in')).toHaveTextContent('14,000,000');
+      expect(screen.getByTestId('usage-metric-total-runs')).toHaveTextContent('18');
+    });
+  });
+
+  it('does not show stale KPI totals from the previous filter selection when switching pipelineId, connectionId, or sinkId', async () => {
+    let releasePipelineSwitch: (() => void) | null = null;
+    let releaseConnectionSwitch: (() => void) | null = null;
+    let releaseSinkSwitch: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, async ({ request }) => {
+        const url = new URL(request.url);
+        if (url.searchParams.get('sink_id') === 'sink-2') {
+          await new Promise<void>((resolve) => {
+            releaseSinkSwitch = resolve;
+          });
+          return HttpResponse.json({
+            ...SAMPLE_SUMMARY,
+            total_runs: 3,
+            rows_in: 300,
+          });
+        }
+        if (url.searchParams.get('connection_id') === 'conn-2') {
+          await new Promise<void>((resolve) => {
+            releaseConnectionSwitch = resolve;
+          });
+          return HttpResponse.json({
+            ...SAMPLE_SUMMARY,
+            total_runs: 2,
+            rows_in: 200,
+          });
+        }
+        if (url.searchParams.get('pipeline_id') === 'pipe-2') {
+          await new Promise<void>((resolve) => {
+            releasePipelineSwitch = resolve;
+          });
+          return HttpResponse.json({
+            ...SAMPLE_SUMMARY,
+            total_runs: 1,
+            rows_in: 100,
+          });
+        }
+        return HttpResponse.json(SAMPLE_SUMMARY);
+      }),
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json([
+          { id: 'pipe-1', name: 'prod-orders-nightly' },
+          { id: 'pipe-2', name: 'customers-nightly' },
+        ]),
+      ),
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([{ id: 'conn-2', name: 'analytics-pg' }]),
+      ),
+      http.get(`${API_BASE}/sinks`, () =>
+        HttpResponse.json([{ id: 'sink-2', name: 'iceberg-lake' }]),
+      ),
+    );
+
+    const { rerenderProps } = renderStandaloneUsage({});
+    expect(await screen.findByTestId('usage-metric-rows-in')).toHaveTextContent('12,450,000');
+
+    // Switch pipelineId -> previous totals must not remain visible while loading.
+    rerenderProps({ pipelineId: 'pipe-2' });
+    await waitFor(() => {
+      expect(releasePipelineSwitch).not.toBeNull();
+    });
+    expect(screen.queryByTestId('usage-metric-rows-in')).not.toBeInTheDocument();
+
+    releasePipelineSwitch!();
+    expect(await screen.findByTestId('usage-metric-rows-in')).toHaveTextContent('100');
+
+    // Switch connectionId -> previous totals must not remain visible while loading.
+    rerenderProps({ pipelineId: 'pipe-2', connectionId: 'conn-2' });
+    await waitFor(() => {
+      expect(releaseConnectionSwitch).not.toBeNull();
+    });
+    expect(screen.queryByTestId('usage-metric-rows-in')).not.toBeInTheDocument();
+
+    releaseConnectionSwitch!();
+    expect(await screen.findByTestId('usage-metric-rows-in')).toHaveTextContent('200');
+
+    // Switch sinkId -> previous totals must not remain visible while loading.
+    rerenderProps({ pipelineId: 'pipe-2', connectionId: 'conn-2', sinkId: 'sink-2' });
+    await waitFor(() => {
+      expect(releaseSinkSwitch).not.toBeNull();
+    });
+    expect(screen.queryByTestId('usage-metric-rows-in')).not.toBeInTheDocument();
+
+    releaseSinkSwitch!();
+    expect(await screen.findByTestId('usage-metric-rows-in')).toHaveTextContent('300');
+  });
+
+  it('displays fallback selector option and dismissible Pipeline chip for unknown pipelineId and when pipelinesQuery fails', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, () => HttpResponse.json(SAMPLE_SUMMARY)),
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json([{ id: 'pipe-1', name: 'prod-orders-nightly' }]),
+      ),
+      http.get(`${API_BASE}/connections`, () =>
+        HttpResponse.json([{ id: 'conn-east', name: 'prod-postgres-east' }]),
+      ),
+    );
+
+    // Case 1: Deep-linked deleted/unknown pipelineId absent from both catalog and summary.
+    window.history.replaceState(
+      null,
+      '',
+      '/usage?pipelineId=pipe-deleted-99&connectionId=conn-east',
+    );
+    const { unmount } = renderAppAs('casey.admin');
+
+    const pipelineSelect = await screen.findByTestId('usage-pipeline-filter');
+    expect(pipelineSelect).toHaveValue('pipe-deleted-99');
+    expect(within(pipelineSelect).getByRole('option', { name: 'pipe-deleted-99' })).toBeTruthy();
+
+    expect(await screen.findByTestId('usage-filter-chip-pipeline')).toHaveTextContent(
+      'Pipeline: pipe-deleted-99',
+    );
+    expect(screen.getByTestId('usage-filter-chip-connection')).toHaveTextContent(
+      'Connection: prod-postgres-east',
+    );
+
+    // Dismissing the Pipeline chip removes only pipelineId and moves focus to the remaining Connection chip.
+    const removePipelineBtn = screen.getByTestId('usage-filter-chip-pipeline-remove');
+    removePipelineBtn.focus();
+    await user.click(removePipelineBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('usage-filter-chip-pipeline')).not.toBeInTheDocument();
+    });
+    expect(window.location.search).toBe('?connectionId=conn-east');
+    expect(screen.getByTestId('usage-filter-chip-connection')).toBeVisible();
+    expect(screen.getByTestId('usage-filter-chip-connection-remove')).toHaveFocus();
+
+    unmount();
+
+    // Case 2: pipelinesQuery fails while pipelineId matches a row in summary.pipelines.
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json({ message: 'Catalog unavailable' }, { status: 500 }),
+      ),
+    );
+    window.history.replaceState(null, '', '/usage?pipelineId=pipe-1');
+    renderAppAs('casey.admin');
+
+    const failedSelect = await screen.findByTestId('usage-pipeline-filter');
+    await waitFor(() => {
+      expect(failedSelect).toHaveValue('pipe-1');
+      expect(
+        within(failedSelect).getByRole('option', { name: 'prod-orders-nightly' }),
+      ).toBeTruthy();
+    });
+
+    const pipelineChip = await screen.findByTestId('usage-filter-chip-pipeline');
+    expect(pipelineChip).toHaveTextContent('Pipeline: prod-orders-nightly');
+
+    const removeChipBtn = screen.getByTestId('usage-filter-chip-pipeline-remove');
+    removeChipBtn.focus();
+    await user.click(removeChipBtn);
+
+    await waitFor(() => {
+      expect(screen.queryByTestId('usage-active-filters-strip')).not.toBeInTheDocument();
+    });
+    expect(window.location.search).toBe('');
+    expect(failedSelect).toHaveFocus();
   });
 });

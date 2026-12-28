@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import type { CatalogTable, ClassificationSuggestion } from '../api/types';
 import {
+  applyWizardStateTransition,
   buildDenyByDefaultPolicyDefinition,
   clearWizardState,
   defaultWizardState,
@@ -101,6 +102,71 @@ describe('pipelineSetupWizard helpers', () => {
   it('ignores corrupted JSON in sessionStorage without throwing', () => {
     window.sessionStorage.setItem('unbak.pipelineSetupWizard.v1:user-a', '{not-json');
     expect(loadWizardState('user-a')).toBeNull();
+  });
+
+  it('enforces endpoint-scoped invalidation in applyWizardStateTransition while preserving no-op re-selections', () => {
+    const base = {
+      ...defaultWizardState(),
+      activeStep: 5 as const,
+      connectionId: 'conn-1',
+      snapshotId: 'snap-1',
+      sinkId: 'sink-1',
+      policyId: 'pol-1',
+      policyVersion: 3,
+      pipelineName: 'clinical-custom-name',
+    };
+
+    // Changing connectionId clears snapshotId, policyId, policyVersion, and pipelineName while keeping sinkId
+    expect(applyWizardStateTransition(base, { connectionId: 'conn-2' })).toEqual({
+      ...base,
+      connectionId: 'conn-2',
+      snapshotId: null,
+      policyId: null,
+      policyVersion: null,
+      pipelineName: '',
+    });
+
+    // Changing sinkId clears policyId, policyVersion, and pipelineName while keeping connectionId and snapshotId
+    expect(applyWizardStateTransition(base, { sinkId: 'sink-2' })).toEqual({
+      ...base,
+      sinkId: 'sink-2',
+      policyId: null,
+      policyVersion: null,
+      pipelineName: '',
+    });
+
+    // Re-selecting the same connectionId leaves snapshotId, policyId, policyVersion, and pipelineName intact
+    expect(applyWizardStateTransition(base, { connectionId: 'conn-1' })).toEqual(base);
+
+    // Re-selecting the same sinkId leaves policyId, policyVersion, and pipelineName intact
+    expect(applyWizardStateTransition(base, { sinkId: 'sink-1' })).toEqual(base);
+
+    // Switching policyId without an explicit policyVersion clears policyVersion only
+    expect(applyWizardStateTransition(base, { policyId: 'pol-2' })).toEqual({
+      ...base,
+      policyId: 'pol-2',
+      policyVersion: null,
+    });
+
+    // Consistent deep-link overrides with explicit connectionId, sinkId, policyId, and version are preserved
+    saveWizardState('user-a', base);
+    const consistentDeepLink = resolveInitialWizardState('user-a', {
+      step: '5',
+      connectionId: 'conn-2',
+      snapshotId: 'snap-2',
+      sinkId: 'sink-2',
+      policyId: 'pol-2',
+      version: '4',
+    });
+    expect(consistentDeepLink).toEqual({
+      activeStep: 5,
+      connectionId: 'conn-2',
+      snapshotId: 'snap-2',
+      sinkId: 'sink-2',
+      policyId: 'pol-2',
+      policyVersion: 4,
+      pipelineName: '',
+    });
   });
 
   it('suggests sanitized pipeline names from source and sink names', () => {
