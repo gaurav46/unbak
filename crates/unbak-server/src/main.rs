@@ -213,6 +213,7 @@ impl StorageEnvPresence {
                 issuer_url: std::env::var_os("UNBAK_OIDC_ISSUER_URL"),
                 client_id: std::env::var_os("UNBAK_OIDC_CLIENT_ID"),
                 client_secret: std::env::var_os("UNBAK_OIDC_CLIENT_SECRET"),
+                client_secret_file: std::env::var_os("UNBAK_OIDC_CLIENT_SECRET_FILE"),
                 redirect_url: std::env::var_os("UNBAK_OIDC_REDIRECT_URL"),
                 scopes: std::env::var_os("UNBAK_OIDC_SCOPES"),
                 groups_claim: std::env::var_os("UNBAK_OIDC_GROUPS_CLAIM"),

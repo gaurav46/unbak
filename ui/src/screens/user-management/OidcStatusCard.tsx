@@ -10,9 +10,28 @@ export function OidcStatusCard() {
   const configQuery = useOidcAdminConfig(true);
   const config = configQuery.data;
 
-  const mappingEntries = config
-    ? Object.entries(config.role_mapping).sort(([a], [b]) => a.localeCompare(b))
-    : [];
+  const mappingEntries = (() => {
+    if (!config) return [] as Array<readonly [string, string[]]>;
+    const groupToRoles = new Map<string, string[]>();
+    for (const [roleSlug, groups] of Object.entries(config.role_mapping)) {
+      for (const groupName of groups) {
+        const existing = groupToRoles.get(groupName);
+        if (existing) {
+          if (!existing.includes(roleSlug)) {
+            existing.push(roleSlug);
+          }
+        } else {
+          groupToRoles.set(groupName, [roleSlug]);
+        }
+      }
+    }
+    return Array.from(groupToRoles.entries())
+      .map(
+        ([groupName, roleSlugs]) =>
+          [groupName, [...roleSlugs].sort((a, b) => a.localeCompare(b))] as const,
+      )
+      .sort(([a], [b]) => a.localeCompare(b));
+  })();
 
   return (
     <section

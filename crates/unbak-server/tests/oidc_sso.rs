@@ -278,6 +278,7 @@ fn build_oidc_runtime(issuer: &str, require_sso_auth: bool) -> Arc<OidcRuntime> 
         issuer_url: Some(OsString::from(issuer)),
         client_id: Some(OsString::from("unbak-test-client")),
         client_secret: Some(OsString::from("super-secret-oidc-client-secret")),
+        client_secret_file: None,
         redirect_url: Some(OsString::from(
             "http://127.0.0.1:8080/api/auth/oidc/callback",
         )),
@@ -442,6 +443,24 @@ async fn oidc_full_pkce_login_syncs_roles_issues_pqc_token_and_writes_audit() {
         .await
         .expect("replay");
     assert_eq!(replay_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // Unknown fields on POST /api/auth/oidc/exchange are rejected (`deny_unknown_fields`).
+    let unknown_field_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/oidc/exchange")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "code": "abc", "extra": true })).expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("unknown field");
+    assert_eq!(
+        unknown_field_resp.status(),
+        StatusCode::UNPROCESSABLE_ENTITY
+    );
 
     // 4. Admin read-only config endpoint returns issuer/mappings without exposing client_secret.
     let cfg_resp = app
@@ -608,14 +627,39 @@ async fn oidc_rejects_invalid_state_nonce_pkce_and_signature_with_401_and_audit(
         .expect("bad pkce");
     assert_eq!(bad_pkce.status(), StatusCode::UNAUTHORIZED);
 
-    // All 4 rejections must be recorded in the hash-chained audit log as `auth.oidc.login` rejected.
+    // 5. IdP callback error/error_description are sanitized and bounded in audit log.
+    let long_desc = format!("bad\r\ncontrol\t{}", "x".repeat(400));
+    let mut err_url =
+        reqwest::Url::parse("http://console.invalid/api/auth/oidc/callback").expect("err url");
+    err_url
+        .query_pairs_mut()
+        .append_pair("error", "access_denied")
+        .append_pair("error_description", &long_desc);
+    let err_uri = format!("{}?{}", err_url.path(), err_url.query().unwrap_or_default());
+    let idp_err_resp = app
+        .clone()
+        .oneshot(
+            Request::get(err_uri)
+                .body(axum::body::Body::empty())
+                .expect("req"),
+        )
+        .await
+        .expect("idp err");
+    assert_eq!(idp_err_resp.status(), StatusCode::UNAUTHORIZED);
+
+    // All 5 rejections must be recorded in the hash-chained audit log as `auth.oidc.login` rejected.
     let audit = store.list_audit(Default::default()).await.expect("audit");
     let rejected: Vec<_> = audit
         .entries
         .iter()
         .filter(|e| e.action == "auth.oidc.login" && e.metadata["outcome"] == "rejected")
         .collect();
-    assert_eq!(rejected.len(), 4);
+    assert_eq!(rejected.len(), 5);
+    let last_reason = rejected.last().expect("last rejected").metadata["reason"]
+        .as_str()
+        .expect("reason str");
+    assert!(!last_reason.contains('\r') && !last_reason.contains('\n'));
+    assert!(last_reason.len() < 360);
 }
 
 #[tokio::test]
@@ -656,7 +700,33 @@ async fn require_sso_auth_blocks_human_password_login_but_allows_worker_service_
     let oidc = build_oidc_runtime(&issuer, true);
     let app = build_router(AppState::new(store).with_oidc(oidc));
 
-    // Human local password login is blocked with 403 Forbidden.
+    // Wrong passwords for human, worker, or unknown username all return 401 uniformly
+    // (no 403 vs 401 service-account username disclosure oracle).
+    for username in ["admin", "worker", "nonexistent-user"] {
+        let bad_pw = app
+            .clone()
+            .oneshot(
+                Request::post("/api/auth/login")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(&json!({
+                            "username": username,
+                            "password": "wrong-password-12345"
+                        }))
+                        .expect("json"),
+                    ))
+                    .expect("req"),
+            )
+            .await
+            .expect("bad pw login");
+        assert_eq!(
+            bad_pw.status(),
+            StatusCode::UNAUTHORIZED,
+            "expected uniform 401 for wrong password on `{username}`"
+        );
+    }
+
+    // Human local password login with valid credentials is blocked with 403 Forbidden.
     let human_resp = app
         .clone()
         .oneshot(
@@ -674,6 +744,37 @@ async fn require_sso_auth_blocks_human_password_login_but_allows_worker_service_
         .await
         .expect("human login");
     assert_eq!(human_resp.status(), StatusCode::FORBIDDEN);
+
+    // Local invitation acceptance and password reset confirmation are also blocked with 403.
+    let invite_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/invitations/fake-token/accept")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "password": "NewStrongPassword!123" }))
+                        .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("invite accept");
+    assert_eq!(invite_resp.status(), StatusCode::FORBIDDEN);
+
+    let reset_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/api/auth/password-reset/fake-token/confirm")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(axum::body::Body::from(
+                    serde_json::to_vec(&json!({ "password": "NewStrongPassword!123" }))
+                        .expect("json"),
+                ))
+                .expect("req"),
+        )
+        .await
+        .expect("reset confirm");
+    assert_eq!(reset_resp.status(), StatusCode::FORBIDDEN);
 
     // Worker service account continues to authenticate cleanly.
     let worker_resp = app

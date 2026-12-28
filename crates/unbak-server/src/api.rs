@@ -1163,19 +1163,6 @@ async fn login(
             "login concurrency limit exceeded; retry shortly".to_owned(),
         ));
     };
-    if state
-        .oidc
-        .as_ref()
-        .is_some_and(|oidc| oidc.config.require_sso_auth)
-        && !state
-            .store
-            .is_service_account_username(&req.username)
-            .await?
-    {
-        return Err(ServerError::Forbidden(
-            "local password sign-in is disabled; sign in with corporate SSO".to_owned(),
-        ));
-    }
     let aad = format!("auth.login:{}", req.username);
     let (password, pqc_transport) = resolve_credential_password(
         &state,
@@ -1189,6 +1176,19 @@ async fn login(
         .store
         .authenticate_password(&req.username, password)
         .await?;
+    if state
+        .oidc
+        .as_ref()
+        .is_some_and(|oidc| oidc.config.require_sso_auth)
+        && !state
+            .store
+            .is_service_account_username(&authenticated.username)
+            .await?
+    {
+        return Err(ServerError::Forbidden(
+            "local password sign-in is disabled; sign in with corporate SSO".to_owned(),
+        ));
+    }
     let expires_at = Timestamp::now() + SignedDuration::from_hours(SESSION_TTL_HOURS);
     let session_meta = extract_session_client_metadata(&headers, connect_info);
     let token = state
@@ -1314,6 +1314,18 @@ async fn append_oidc_rejected_audit(
         .await;
 }
 
+fn sanitize_oidc_callback_field(raw: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        let normalized = if ch.is_control() { ' ' } else { ch };
+        if out.chars().count() >= max_chars {
+            break;
+        }
+        out.push(normalized);
+    }
+    out.trim().to_owned()
+}
+
 async fn oidc_callback(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -1325,11 +1337,18 @@ async fn oidc_callback(
         id: "sso".to_owned(),
     })?;
 
-    if let Some(idp_error) = query.error.as_deref() {
+    if let Some(raw_idp_error) = query.error.as_deref() {
+        let idp_error = sanitize_oidc_callback_field(raw_idp_error, 64);
+        let idp_error = if idp_error.is_empty() {
+            "unknown_error".to_owned()
+        } else {
+            idp_error
+        };
         let detail = query
             .error_description
             .as_deref()
-            .filter(|s| !s.trim().is_empty())
+            .map(|desc| sanitize_oidc_callback_field(desc, 256))
+            .filter(|s| !s.is_empty())
             .map_or_else(
                 || format!("identity provider rejected sign-in ({idp_error})"),
                 |desc| format!("identity provider rejected sign-in ({idp_error}: {desc})"),
@@ -1940,6 +1959,15 @@ async fn accept_user_invitation(
     ApiPath(token): ApiPath<String>,
     ApiJson(req): ApiJson<AcceptInvitationRequest>,
 ) -> Result<Json<LoginResponse>> {
+    if state
+        .oidc
+        .as_ref()
+        .is_some_and(|oidc| oidc.config.require_sso_auth)
+    {
+        return Err(ServerError::Forbidden(
+            "local password sign-in is disabled; sign in with corporate SSO".to_owned(),
+        ));
+    }
     let _permit = state.login_semaphore.try_acquire().map_err(|_| {
         ServerError::TooManyRequests(
             "authentication concurrency limit reached; retry shortly".to_owned(),
@@ -2060,6 +2088,15 @@ async fn confirm_password_reset(
     ApiPath(token): ApiPath<String>,
     ApiJson(req): ApiJson<ConfirmPasswordResetRequest>,
 ) -> Result<Json<ConfirmPasswordResetResponse>> {
+    if state
+        .oidc
+        .as_ref()
+        .is_some_and(|oidc| oidc.config.require_sso_auth)
+    {
+        return Err(ServerError::Forbidden(
+            "local password reset is disabled; sign in with corporate SSO".to_owned(),
+        ));
+    }
     let _permit = state.login_semaphore.try_acquire().map_err(|_| {
         ServerError::TooManyRequests(
             "authentication concurrency limit reached; retry shortly".to_owned(),

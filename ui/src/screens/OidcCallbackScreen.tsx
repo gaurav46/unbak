@@ -41,32 +41,46 @@ export function OidcCallbackScreen({
     if (!code) return 'Missing single sign-on authorization code. Please sign in again.';
     return null;
   });
-  const attemptedCodeRef = useRef<string | null>(null);
+  const exchangePromiseRef = useRef<{
+    code: string;
+    promise: ReturnType<typeof exchangeMutation.mutateAsync>;
+  } | null>(null);
   const { mutateAsync } = exchangeMutation;
 
   useEffect(() => {
-    if (initialError || !code) return;
-    if (attemptedCodeRef.current === code) return;
-    attemptedCodeRef.current = code;
+    if (initialError && window.location.search) {
+      replaceIndexedHistoryState('/auth/oidc/callback');
+    }
+  }, [initialError]);
 
-    let cancelled = false;
-    void (async () => {
-      try {
-        const loginResponse = await mutateAsync({ code });
-        if (cancelled) return;
+  useEffect(() => {
+    if (initialError || !code) return;
+
+    let entry = exchangePromiseRef.current;
+    if (!entry || entry.code !== code) {
+      entry = { code, promise: mutateAsync({ code }) };
+      exchangePromiseRef.current = entry;
+    }
+
+    let active = true;
+    void entry.promise.then(
+      (loginResponse) => {
+        if (!active) return;
         replaceIndexedHistoryState(sanitizeReturnTo(returnTo));
         onExchanged?.();
         activateSession(loginResponse);
-      } catch (err) {
-        if (cancelled) return;
+      },
+      (err: unknown) => {
+        if (!active) return;
+        replaceIndexedHistoryState('/auth/oidc/callback');
         setExchangeError(
           errorMessage(err, 'Single sign-on verification failed. Please sign in again.'),
         );
-      }
-    })();
+      },
+    );
 
     return () => {
-      cancelled = true;
+      active = false;
     };
   }, [activateSession, code, initialError, mutateAsync, onExchanged, returnTo]);
 

@@ -1227,6 +1227,7 @@ pub struct OidcAdminConfigResponse {
 
 /// Request body for `POST /api/auth/oidc/exchange`.
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OidcExchangeRequest {
     /// Short-lived single-use exchange code issued by `GET /api/auth/oidc/callback`.
     pub code: String,

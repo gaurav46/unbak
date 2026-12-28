@@ -1,3 +1,4 @@
+import { StrictMode } from 'react';
 import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
@@ -80,7 +81,7 @@ describe('OIDC SSO frontend flows', () => {
     ).toBeInTheDocument();
   });
 
-  it('exchanges a single-use OIDC callback code, activates the session, and restores return_to', async () => {
+  it('exchanges a single-use OIDC callback code once under React StrictMode, activates the session, and restores return_to', async () => {
     const issued = issueMockSession('casey.admin');
     let exchangeCalls = 0;
 
@@ -105,7 +106,11 @@ describe('OIDC SSO frontend flows', () => {
       '',
       '/auth/oidc/callback?code=oidc-exchange-123&return_to=%2Fusers',
     );
-    render(<App />);
+    render(
+      <StrictMode>
+        <App />
+      </StrictMode>,
+    );
 
     await waitFor(() => {
       expect(window.location.pathname).toBe('/users');
@@ -114,7 +119,7 @@ describe('OIDC SSO frontend flows', () => {
     expect(await screen.findByRole('heading', { name: /users & access/i })).toBeInTheDocument();
   });
 
-  it('shows an error card with Back to sign in when OIDC callback fails', async () => {
+  it('shows an error card, scrubs ?code= from the URL, and returns to sign in when OIDC callback fails', async () => {
     const user = userEvent.setup();
     server.use(
       http.post(OIDC_EXCHANGE_URL, () =>
@@ -136,6 +141,8 @@ describe('OIDC SSO frontend flows', () => {
     const alert = await screen.findByRole('alert');
     expect(alert).toHaveTextContent(/unable to complete sso sign-in/i);
     expect(alert).toHaveTextContent(/invalid or expired oidc exchange code/i);
+    expect(window.location.pathname).toBe('/auth/oidc/callback');
+    expect(window.location.search).toBe('');
 
     await user.click(screen.getByRole('button', { name: /back to sign in/i }));
     expect(await screen.findByRole('heading', { name: /sign in to unbak/i })).toBeInTheDocument();
@@ -155,8 +162,8 @@ describe('OIDC SSO frontend flows', () => {
           scopes: ['openid', 'profile', 'email', 'groups'],
           groups_claim: 'groups',
           role_mapping: {
-            'unbak-admins': ['admin'],
-            'unbak-stewards': ['data_steward'],
+            admin: ['unbak-admins'],
+            data_steward: ['unbak-admins', 'unbak-stewards'],
           },
           cookie_secure: true,
           session_ttl_hours: 12,
@@ -175,10 +182,18 @@ describe('OIDC SSO frontend flows', () => {
     });
     expect(ssoRegion).toHaveTextContent('https://unbak.acme.internal/api/auth/oidc/callback');
     expect(ssoRegion).toHaveTextContent('SSO required');
-    expect(ssoRegion).toHaveTextContent('unbak-admins');
-    expect(within(ssoRegion).getByText('Admin')).toBeInTheDocument();
-    expect(ssoRegion).toHaveTextContent('unbak-stewards');
-    expect(within(ssoRegion).getByText('Data Steward')).toBeInTheDocument();
+
+    const rows = within(ssoRegion).getAllByRole('row');
+    // Header row + 2 IdP group rows (`unbak-admins`, `unbak-stewards`)
+    expect(rows).toHaveLength(3);
+    const adminGroupCells = within(rows[1]!).getAllByRole('cell');
+    expect(adminGroupCells[0]).toHaveTextContent('unbak-admins');
+    expect(within(adminGroupCells[1]!).getByText('Admin')).toBeInTheDocument();
+    expect(within(adminGroupCells[1]!).getByText('Data Steward')).toBeInTheDocument();
+
+    const stewardGroupCells = within(rows[2]!).getAllByRole('cell');
+    expect(stewardGroupCells[0]).toHaveTextContent('unbak-stewards');
+    expect(within(stewardGroupCells[1]!).getByText('Data Steward')).toBeInTheDocument();
     expect(ssoRegion).toHaveTextContent(/kubernetes secrets/i);
   });
 });

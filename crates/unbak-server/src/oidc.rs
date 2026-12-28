@@ -3,10 +3,11 @@
 //! and automatic IdP group-to-RBAC role synchronization.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::error::Error as StdError;
 use std::ffi::OsString;
 use std::fmt;
-use std::net::IpAddr;
-use std::sync::Mutex;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::rsa::PublicKeyComponents;
@@ -18,11 +19,15 @@ use aws_lc_rs::signature::{
 use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use jiff::Timestamp;
+use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq as _;
+use tokio::net::lookup_host;
 use tokio::sync::RwLock;
+use tokio::time::timeout;
 use unbak_core::Zeroizing;
 
 use crate::auth::{ZeroizingSecret, secret_string};
@@ -30,6 +35,7 @@ use crate::error::{Result, ServerError};
 use crate::models::{
     LoginResponse, OidcAdminConfigResponse, OidcStatusResponse, OidcUserUpsert, Role,
 };
+use crate::probes::{ProbePolicy, validate_probe_hostname, validate_probe_ip};
 
 /// Cookie name used to bind an OIDC authorization transaction to the initiating browser.
 pub const OIDC_TX_COOKIE_NAME: &str = "unbak_oidc_tx";
@@ -61,6 +67,24 @@ const EXCHANGE_CODE_TTL: Duration = Duration::from_secs(60);
 /// Cache TTL for OIDC discovery metadata and JWKS keys.
 const METADATA_CACHE_TTL: Duration = Duration::from_secs(300);
 
+/// Minimum cooldown between forced JWKS refreshes triggered by unknown/failed signatures.
+const JWKS_FORCE_REFRESH_COOLDOWN: Duration = Duration::from_secs(30);
+
+/// Maximum response body size accepted from `/.well-known/openid-configuration`.
+const MAX_DISCOVERY_BODY_BYTES: usize = 64 * 1024;
+
+/// Maximum response body size accepted from the OIDC token endpoint.
+const MAX_TOKEN_BODY_BYTES: usize = 64 * 1024;
+
+/// Maximum response body size accepted from the OIDC JWKS endpoint.
+const MAX_JWKS_BODY_BYTES: usize = 256 * 1024;
+
+/// Maximum file size accepted for `UNBAK_OIDC_CLIENT_SECRET_FILE`.
+const MAX_CLIENT_SECRET_FILE_BYTES: u64 = 16 * 1024;
+
+/// Timeout for outbound DNS resolution when contacting OIDC endpoints.
+const OIDC_DNS_TIMEOUT: Duration = Duration::from_secs(5);
+
 /// Clock skew leeway applied when checking JWT `exp` and `nbf` claims.
 const JWT_CLOCK_SKEW_SECS: i64 = 60;
 
@@ -81,6 +105,8 @@ pub struct OidcEnvInput {
     pub client_id: Option<OsString>,
     /// `UNBAK_OIDC_CLIENT_SECRET`
     pub client_secret: Option<OsString>,
+    /// `UNBAK_OIDC_CLIENT_SECRET_FILE` (file-backed alternative to `UNBAK_OIDC_CLIENT_SECRET`)
+    pub client_secret_file: Option<OsString>,
     /// `UNBAK_OIDC_REDIRECT_URL`
     pub redirect_url: Option<OsString>,
     /// `UNBAK_OIDC_SCOPES`
@@ -164,17 +190,19 @@ impl OidcConfig {
 
         let raw_issuer =
             require_non_empty_utf8("UNBAK_OIDC_ISSUER_URL", input.issuer_url.as_deref())?;
-        let issuer_url = validate_oidc_url("UNBAK_OIDC_ISSUER_URL", &raw_issuer, true)?;
+        let issuer_url = validate_oidc_url("UNBAK_OIDC_ISSUER_URL", &raw_issuer, true, true)?;
         let provider_label = derive_provider_label(&issuer_url);
 
         let client_id = require_non_empty_utf8("UNBAK_OIDC_CLIENT_ID", input.client_id.as_deref())?;
-        let raw_secret =
-            require_non_empty_utf8("UNBAK_OIDC_CLIENT_SECRET", input.client_secret.as_deref())?;
-        let client_secret = secret_string(raw_secret);
+        let client_secret = load_oidc_client_secret(
+            input.client_secret.as_deref(),
+            input.client_secret_file.as_deref(),
+        )?;
 
         let raw_redirect =
             require_non_empty_utf8("UNBAK_OIDC_REDIRECT_URL", input.redirect_url.as_deref())?;
-        let redirect_url = validate_oidc_url("UNBAK_OIDC_REDIRECT_URL", &raw_redirect, false)?;
+        let redirect_url =
+            validate_oidc_url("UNBAK_OIDC_REDIRECT_URL", &raw_redirect, false, true)?;
 
         let scopes_raw = optional_non_empty_utf8("UNBAK_OIDC_SCOPES", input.scopes.as_deref())?
             .unwrap_or_else(|| DEFAULT_OIDC_SCOPES.to_owned());
@@ -380,11 +408,76 @@ pub struct OidcAuthorizeRedirect {
 pub struct OidcRuntime {
     /// Validated startup OIDC configuration.
     pub config: OidcConfig,
+    allow_loopback_endpoints: bool,
     http: reqwest::Client,
     discovery_cache: RwLock<Option<CachedDiscovery>>,
     jwks_cache: RwLock<Option<CachedJwks>>,
     pending_txs: Mutex<HashMap<String, PendingTransaction>>,
     pending_exchanges: Mutex<HashMap<String, PendingExchange>>,
+}
+
+#[derive(Debug)]
+struct OidcDnsError(String);
+
+impl fmt::Display for OidcDnsError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl StdError for OidcDnsError {}
+
+struct OidcSsrfResolver {
+    policy: ProbePolicy,
+}
+
+impl Resolve for OidcSsrfResolver {
+    fn resolve(&self, name: Name) -> Resolving {
+        let raw_host = name.as_str().to_owned();
+        let policy = self.policy;
+        Box::pin(async move {
+            if let Err(reason) = validate_probe_hostname(&raw_host, policy) {
+                return Err(Box::new(OidcDnsError(format!(
+                    "OIDC target blocked by SSRF policy ({reason})"
+                ))) as Box<dyn StdError + Send + Sync>);
+            }
+            let host = raw_host
+                .strip_prefix('[')
+                .and_then(|s| s.strip_suffix(']'))
+                .unwrap_or(&raw_host);
+            let resolved: Vec<SocketAddr> = match timeout(OIDC_DNS_TIMEOUT, lookup_host((host, 0)))
+                .await
+            {
+                Ok(Ok(addrs)) => addrs.collect(),
+                Ok(Err(err)) => {
+                    return Err(Box::new(OidcDnsError(format!(
+                        "OIDC DNS resolution failed ({})",
+                        err.kind()
+                    ))) as Box<dyn StdError + Send + Sync>);
+                }
+                Err(_) => {
+                    return Err(
+                        Box::new(OidcDnsError("OIDC DNS resolution timed out".to_owned()))
+                            as Box<dyn StdError + Send + Sync>,
+                    );
+                }
+            };
+            if resolved.is_empty() {
+                return Err(Box::new(OidcDnsError(
+                    "OIDC DNS resolution returned no addresses".to_owned(),
+                )) as Box<dyn StdError + Send + Sync>);
+            }
+            for addr in &resolved {
+                if let Err(reason) = validate_probe_ip(addr.ip(), policy) {
+                    return Err(Box::new(OidcDnsError(format!(
+                        "OIDC resolved address blocked by SSRF policy ({reason})"
+                    ))) as Box<dyn StdError + Send + Sync>);
+                }
+            }
+            let addrs: Addrs = Box::new(resolved.into_iter());
+            Ok(addrs)
+        })
+    }
 }
 
 impl OidcRuntime {
@@ -393,14 +486,21 @@ impl OidcRuntime {
     /// # Errors
     /// Returns an error if the outbound `reqwest::Client` cannot be constructed.
     pub fn new(config: OidcConfig) -> std::result::Result<Self, String> {
+        let allow_loopback_endpoints = url_is_loopback(&config.issuer_url);
+        let policy = ProbePolicy {
+            allow_private_networks: true,
+            allow_loopback: allow_loopback_endpoints,
+        };
         let http = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(5))
             .timeout(Duration::from_secs(10))
+            .dns_resolver(Arc::new(OidcSsrfResolver { policy }))
             .build()
             .map_err(|err| format!("failed to construct OIDC HTTP client: {err}"))?;
         Ok(Self {
             config,
+            allow_loopback_endpoints,
             http,
             discovery_cache: RwLock::new(None),
             jwks_cache: RwLock::new(None),
@@ -558,9 +658,8 @@ impl OidcRuntime {
             )));
         }
 
-        let token_body: Value = token_resp.json().await.map_err(|err| {
-            ServerError::Unauthorized(format!("invalid JSON from OIDC token endpoint: {err}"))
-        })?;
+        let token_body: Value =
+            read_bounded_json(token_resp, MAX_TOKEN_BODY_BYTES, "OIDC token").await?;
 
         let id_token = token_body
             .get("id_token")
@@ -709,15 +808,36 @@ impl OidcRuntime {
                 resp.status().as_u16()
             )));
         }
-        let doc: DiscoveryDocument = resp.json().await.map_err(|err| {
-            ServerError::Unauthorized(format!("invalid OIDC discovery document: {err}"))
-        })?;
+        let mut doc: DiscoveryDocument =
+            read_bounded_json(resp, MAX_DISCOVERY_BODY_BYTES, "OIDC discovery").await?;
 
         if normalize_issuer(&doc.issuer) != self.config.issuer_url {
             return Err(ServerError::Unauthorized(
                 "OIDC discovery issuer does not match configured UNBAK_OIDC_ISSUER_URL".to_owned(),
             ));
         }
+
+        doc.authorization_endpoint = validate_oidc_url(
+            "OIDC discovery authorization_endpoint",
+            &doc.authorization_endpoint,
+            false,
+            self.allow_loopback_endpoints,
+        )
+        .map_err(ServerError::Unauthorized)?;
+        doc.token_endpoint = validate_oidc_url(
+            "OIDC discovery token_endpoint",
+            &doc.token_endpoint,
+            false,
+            self.allow_loopback_endpoints,
+        )
+        .map_err(ServerError::Unauthorized)?;
+        doc.jwks_uri = validate_oidc_url(
+            "OIDC discovery jwks_uri",
+            &doc.jwks_uri,
+            false,
+            self.allow_loopback_endpoints,
+        )
+        .map_err(ServerError::Unauthorized)?;
 
         let mut cached = self.discovery_cache.write().await;
         *cached = Some(CachedDiscovery {
@@ -728,13 +848,17 @@ impl OidcRuntime {
     }
 
     async fn get_jwks(&self, jwks_uri: &str, force_refresh: bool) -> Result<Vec<JwkKey>> {
-        if !force_refresh {
+        {
             let cached = self.jwks_cache.read().await;
             if let Some(entry) = cached.as_ref()
                 && entry.jwks_uri == jwks_uri
-                && entry.fetched_at.elapsed() < METADATA_CACHE_TTL
             {
-                return Ok(entry.keys.clone());
+                let elapsed = entry.fetched_at.elapsed();
+                if (!force_refresh && elapsed < METADATA_CACHE_TTL)
+                    || (force_refresh && elapsed < JWKS_FORCE_REFRESH_COOLDOWN)
+                {
+                    return Ok(entry.keys.clone());
+                }
             }
         }
 
@@ -748,10 +872,7 @@ impl OidcRuntime {
                 resp.status().as_u16()
             )));
         }
-        let set: JwkSet = resp
-            .json()
-            .await
-            .map_err(|err| ServerError::Unauthorized(format!("invalid OIDC JWKS JSON: {err}")))?;
+        let set: JwkSet = read_bounded_json(resp, MAX_JWKS_BODY_BYTES, "OIDC JWKS").await?;
 
         let mut cached = self.jwks_cache.write().await;
         *cached = Some(CachedJwks {
@@ -1032,26 +1153,39 @@ fn validate_id_token_claims(
         ));
     }
 
-    let aud_matches = match claims.get("aud") {
-        Some(Value::String(s)) => s == expected_client_id,
-        Some(Value::Array(arr)) => {
-            let contains = arr.iter().any(|v| v.as_str() == Some(expected_client_id));
-            if contains && arr.len() > 1 {
-                if let Some(azp) = claims.get("azp").and_then(Value::as_str) {
-                    azp == expected_client_id
-                } else {
-                    true
-                }
-            } else {
-                contains
-            }
-        }
-        _ => false,
+    let (aud_matches, multi_aud) = match claims.get("aud") {
+        Some(Value::String(s)) => (s == expected_client_id, false),
+        Some(Value::Array(arr)) => (
+            arr.iter().any(|v| v.as_str() == Some(expected_client_id)),
+            arr.len() > 1,
+        ),
+        _ => (false, false),
     };
     if !aud_matches {
         return Err(ServerError::Unauthorized(
             "OIDC ID token `aud` claim does not match configured client ID".to_owned(),
         ));
+    }
+
+    match claims.get("azp") {
+        Some(Value::String(azp)) => {
+            if azp != expected_client_id {
+                return Err(ServerError::Unauthorized(
+                    "OIDC ID token `azp` claim does not match configured client ID".to_owned(),
+                ));
+            }
+        }
+        Some(_) => {
+            return Err(ServerError::Unauthorized(
+                "OIDC ID token `azp` claim must be a string".to_owned(),
+            ));
+        }
+        None if multi_aud => {
+            return Err(ServerError::Unauthorized(
+                "OIDC ID token with multiple `aud` values must include `azp` claim".to_owned(),
+            ));
+        }
+        None => {}
     }
 
     let exp = claims
@@ -1169,10 +1303,94 @@ fn parse_session_ttl_hours(
     Ok(parsed)
 }
 
+async fn read_bounded_json<T: DeserializeOwned>(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+    label: &str,
+) -> Result<T> {
+    if let Some(len) = resp.content_length()
+        && len > u64::try_from(max_bytes).unwrap_or(u64::MAX)
+    {
+        return Err(ServerError::Unauthorized(format!(
+            "{label} response exceeded {max_bytes} byte limit"
+        )));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp.chunk().await.map_err(|err| {
+        ServerError::Unauthorized(format!("failed reading {label} response body: {err}"))
+    })? {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(ServerError::Unauthorized(format!(
+                "{label} response exceeded {max_bytes} byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|err| {
+        ServerError::Unauthorized(format!("invalid JSON in {label} response: {err}"))
+    })
+}
+
+fn load_oidc_client_secret(
+    raw_env: Option<&std::ffi::OsStr>,
+    raw_file: Option<&std::ffi::OsStr>,
+) -> std::result::Result<ZeroizingSecret, String> {
+    let env_val = optional_non_empty_utf8("UNBAK_OIDC_CLIENT_SECRET", raw_env)?;
+    let file_path = optional_non_empty_utf8("UNBAK_OIDC_CLIENT_SECRET_FILE", raw_file)?;
+
+    match (env_val, file_path) {
+        (Some(_), Some(_)) => Err(
+            "set only one of UNBAK_OIDC_CLIENT_SECRET or UNBAK_OIDC_CLIENT_SECRET_FILE, not both"
+                .to_owned(),
+        ),
+        (Some(secret), None) => Ok(secret_string(secret)),
+        (None, Some(path)) => {
+            let meta = std::fs::metadata(&path).map_err(|err| {
+                format!("failed to read UNBAK_OIDC_CLIENT_SECRET_FILE `{path}`: {err}")
+            })?;
+            if meta.len() > MAX_CLIENT_SECRET_FILE_BYTES {
+                return Err(format!(
+                    "UNBAK_OIDC_CLIENT_SECRET_FILE `{path}` exceeds {MAX_CLIENT_SECRET_FILE_BYTES} bytes"
+                ));
+            }
+            let raw = Zeroizing::new(std::fs::read_to_string(&path).map_err(|err| {
+                format!("failed to read UNBAK_OIDC_CLIENT_SECRET_FILE `{path}`: {err}")
+            })?);
+            let trimmed = raw.trim_end_matches(['\r', '\n']);
+            if trimmed.trim().is_empty() {
+                return Err(format!(
+                    "UNBAK_OIDC_CLIENT_SECRET_FILE `{path}` must not be empty"
+                ));
+            }
+            Ok(secret_string(trimmed.to_owned()))
+        }
+        (None, None) => Err(
+            "UNBAK_OIDC_CLIENT_SECRET (or UNBAK_OIDC_CLIENT_SECRET_FILE) is required when UNBAK_OIDC_ENABLED=true"
+                .to_owned(),
+        ),
+    }
+}
+
+fn host_is_loopback(host: &str) -> bool {
+    host.eq_ignore_ascii_case("localhost")
+        || host
+            .trim_matches(|c| c == '[' || c == ']')
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback())
+}
+
+fn url_is_loopback(raw: &str) -> bool {
+    reqwest::Url::parse(raw)
+        .ok()
+        .and_then(|u| u.host_str().map(host_is_loopback))
+        .unwrap_or(false)
+}
+
 fn validate_oidc_url(
     name: &str,
     raw: &str,
     strip_trailing_slash: bool,
+    allow_loopback: bool,
 ) -> std::result::Result<String, String> {
     let parsed =
         reqwest::Url::parse(raw).map_err(|err| format!("{name} must be a valid URL: {err}"))?;
@@ -1187,15 +1405,18 @@ fn validate_oidc_url(
     let host = parsed
         .host_str()
         .ok_or_else(|| format!("{name} must include a hostname"))?;
-    let is_loopback = host.eq_ignore_ascii_case("localhost")
-        || host
-            .trim_matches(|c| c == '[' || c == ']')
-            .parse::<IpAddr>()
-            .is_ok_and(|ip| ip.is_loopback());
+    let is_loopback = host_is_loopback(host);
+
+    let policy = ProbePolicy {
+        allow_private_networks: true,
+        allow_loopback,
+    };
+    validate_probe_hostname(host, policy)
+        .map_err(|reason| format!("{name} host `{host}` is disallowed ({reason})"))?;
 
     match parsed.scheme() {
         "https" => {}
-        "http" if is_loopback => {}
+        "http" if is_loopback && allow_loopback => {}
         "http" => {
             return Err(format!(
                 "{name} must use https:// for non-loopback hosts (got `{raw}`)"
@@ -1305,6 +1526,7 @@ mod tests {
             issuer_url: Some(OsString::from("https://corp.okta.com/oauth2/default/")),
             client_id: Some(OsString::from("unbak-client")),
             client_secret: Some(OsString::from("super-secret-value")),
+            client_secret_file: None,
             redirect_url: Some(OsString::from(
                 "https://unbak.example.com/api/auth/oidc/callback",
             )),
@@ -1379,5 +1601,178 @@ mod tests {
         assert_eq!(sanitize_return_to(Some("//evil.example.com")), None);
         assert_eq!(sanitize_return_to(Some("https://evil.example.com")), None);
         assert_eq!(sanitize_return_to(Some("/ok\r\nSet-Cookie: a=b")), None);
+    }
+
+    #[test]
+    fn validate_oidc_url_blocks_ssrf_and_malformed_discovery_endpoints() {
+        assert!(
+            validate_oidc_url("jwks_uri", "https://idp.example.com/jwks", false, false).is_ok()
+        );
+        assert!(validate_oidc_url("jwks_uri", "http://127.0.0.1:8080/jwks", false, true).is_ok());
+        assert!(validate_oidc_url("jwks_uri", "http://127.0.0.1:8080/jwks", false, false).is_err());
+        assert!(
+            validate_oidc_url(
+                "token_endpoint",
+                "https://169.254.169.254/latest/meta-data",
+                false,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            validate_oidc_url(
+                "token_endpoint",
+                "https://metadata.google.internal/computeMetadata/v1/",
+                false,
+                true
+            )
+            .is_err()
+        );
+        assert!(
+            validate_oidc_url(
+                "authorization_endpoint",
+                "https://user:pass@idp.example.com/auth",
+                false,
+                false
+            )
+            .is_err()
+        );
+        assert!(
+            validate_oidc_url(
+                "authorization_endpoint",
+                "https://idp.example.com/auth?foo=bar",
+                false,
+                false
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn validate_id_token_claims_enforces_oidc_azp_rules() {
+        let now = 1_700_000_000i64;
+        let base = |aud: Value, azp: Option<Value>| {
+            let mut obj = serde_json::json!({
+                "iss": "https://idp.example.com",
+                "aud": aud,
+                "exp": now + 300,
+                "nonce": "nonce-123",
+            });
+            if let Some(val) = azp {
+                obj["azp"] = val;
+            }
+            obj
+        };
+
+        // Single aud without azp -> valid
+        assert!(
+            validate_id_token_claims(
+                &base(serde_json::json!("client-a"), None),
+                "https://idp.example.com",
+                "client-a",
+                "nonce-123",
+                now
+            )
+            .is_ok()
+        );
+
+        // Single aud with matching azp -> valid
+        assert!(
+            validate_id_token_claims(
+                &base(
+                    serde_json::json!("client-a"),
+                    Some(serde_json::json!("client-a"))
+                ),
+                "https://idp.example.com",
+                "client-a",
+                "nonce-123",
+                now
+            )
+            .is_ok()
+        );
+
+        // Single aud with mismatched azp -> rejected
+        assert!(
+            validate_id_token_claims(
+                &base(
+                    serde_json::json!("client-a"),
+                    Some(serde_json::json!("client-other"))
+                ),
+                "https://idp.example.com",
+                "client-a",
+                "nonce-123",
+                now
+            )
+            .is_err()
+        );
+
+        // Multiple aud without azp -> rejected
+        assert!(
+            validate_id_token_claims(
+                &base(serde_json::json!(["client-a", "client-b"]), None),
+                "https://idp.example.com",
+                "client-a",
+                "nonce-123",
+                now
+            )
+            .is_err()
+        );
+
+        // Multiple aud with matching azp -> valid
+        assert!(
+            validate_id_token_claims(
+                &base(
+                    serde_json::json!(["client-a", "client-b"]),
+                    Some(serde_json::json!("client-a"))
+                ),
+                "https://idp.example.com",
+                "client-a",
+                "nonce-123",
+                now
+            )
+            .is_ok()
+        );
+
+        // Multiple aud with mismatched azp -> rejected
+        assert!(
+            validate_id_token_claims(
+                &base(
+                    serde_json::json!(["client-a", "client-b"]),
+                    Some(serde_json::json!("client-b"))
+                ),
+                "https://idp.example.com",
+                "client-a",
+                "nonce-123",
+                now
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn from_env_input_supports_client_secret_file_and_rejects_ambiguous_dual_config() {
+        let secret_path = std::env::temp_dir().join(format!(
+            "unbak-oidc-secret-test-{}.txt",
+            uuid::Uuid::new_v4()
+        ));
+        std::fs::write(&secret_path, "file-secret-value\n").expect("write secret");
+
+        let mut env = valid_env();
+        env.client_secret = None;
+        env.client_secret_file = Some(secret_path.as_os_str().to_os_string());
+        let cfg = OidcConfig::from_env_input(&env)
+            .expect("valid file secret")
+            .expect("enabled");
+        assert_eq!(
+            cfg.client_secret.expose_secret().as_str(),
+            "file-secret-value"
+        );
+
+        // Setting both env var and file must fail closed.
+        let mut both = valid_env();
+        both.client_secret_file = Some(secret_path.as_os_str().to_os_string());
+        assert!(OidcConfig::from_env_input(&both).is_err());
+
+        let _ = std::fs::remove_file(&secret_path);
     }
 }
