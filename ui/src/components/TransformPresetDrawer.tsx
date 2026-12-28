@@ -33,6 +33,7 @@ import {
   useUpdateTransformPreset,
 } from '../api/hooks';
 import type {
+  CatalogTable,
   ClassificationLabel,
   ColumnAction,
   ColumnPreviewResult,
@@ -45,6 +46,7 @@ import type {
   PolicyColumnRule,
   PolicyEnvironment,
   PolicyTableRule,
+  PolicyVirtualForeignKey,
   RegexCaptureGroupParam,
   RegexRuleParam,
   RowColumnOverrideSpec,
@@ -65,6 +67,7 @@ import {
 } from '../lib/lowerEnvGuardrails';
 import { POLICY_COLUMN_ACTIONS, POLICY_ROW_OVERRIDE_ACTIONS } from '../lib/policyJson';
 import { isModifiedClick, serializeRoute } from '../lib/router';
+import { validateAlgebraicExpression, validateCrossTableSumConfig } from '../lib/algebraicParser';
 import { validateTemplateExpression } from '../lib/templateParser';
 import {
   useDismissFocusRestore,
@@ -121,6 +124,17 @@ import {
   type TableColumnOption,
 } from './LeafTransformParamsEditor';
 import { LoadingStatus } from './LiveStatusRegion';
+import {
+  buildNumericTransformParams,
+  buildParentCatalogColumnsMap,
+  discoverParentJoinOptions,
+  formatNumericTableKey,
+  getChildNumericColumns,
+  NumericRuleEditorSection,
+  resolveEffectiveChildColumn,
+  type NumericRuleDraftValues,
+  type NumericRuleMode,
+} from './NumericRuleEditorSection';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
@@ -142,6 +156,8 @@ export interface ConditionalOverrideDrawerConfig {
   /** Commit the updated predicate and override spec back to the policy definition. */
   onApply: (nextPredicate: string, nextOverride: RowColumnOverrideSpec) => void;
 }
+
+const EMPTY_STRING_LIST: string[] = [];
 
 export interface TransformPresetDrawerProps {
   policyId: string;
@@ -173,8 +189,14 @@ export interface TransformPresetDrawerProps {
   dockedPreviewColumnResult?: ColumnPreviewResult | null;
   /** Optional full catalog column list for this table (including hidden/unselected columns). */
   catalogColumns?: readonly TableColumnOption[];
-  /** Optional catalog classification labels by column name (used for template lower-env guardrails). */
+  /** Optional catalog classification labels by column name (used for template & numeric lower-env guardrails). */
   catalogClassifications?: ReadonlyMap<string, ClassificationLabel>;
+  /** All policy tables (used for `cross_table_sum` child table discovery and validation). */
+  allTables?: readonly PolicyTableRule[];
+  /** Catalog tables keyed by `schema.table` (used for `cross_table_sum` FK discovery and numeric types). */
+  catalogTables?: ReadonlyMap<string, CatalogTable>;
+  /** Policy-scoped virtual foreign keys (used for `cross_table_sum` join discovery). */
+  virtualForeignKeys?: readonly PolicyVirtualForeignKey[];
 }
 
 const INVALID_LINK_GROUP_PRESET_ERROR = 'Fix the invalid link group before saving this preset.';
@@ -325,6 +347,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   dockedPreviewColumnResult = null,
   catalogColumns,
   catalogClassifications,
+  allTables,
+  catalogTables,
+  virtualForeignKeys,
 }: TransformPresetDrawerProps) {
   const isTablePreserved = tableRule.mode === 'preserve_destination';
   const editable = editableProp && !isTablePreserved;
@@ -767,6 +792,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
 
   const isTemplateAction = effectiveRule.action === 'template';
   const isTemplateOverride = isOverrideMode && isTemplateAction;
+  const isAlgebraicAction = effectiveRule.action === 'algebraic';
+  const isCrossTableSumAction = !isOverrideMode && effectiveRule.action === 'cross_table_sum';
+  const isNumericAction = isAlgebraicAction || isCrossTableSumAction;
+  const numericMode: NumericRuleMode = isCrossTableSumAction ? 'cross_table_sum' : 'algebraic';
+  const isNumericOverride = isOverrideMode && isNumericAction;
+
   const templateExpr = effectiveRule.transform_params?.template ?? '';
   const templatePreserveNulls = effectiveRule.transform_params?.preserve_nulls !== false;
   const templateOnNullRef: NullReferenceBehavior =
@@ -797,6 +828,151 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   );
   const hasInvalidTemplate = isTemplateAction && !(templateValidation?.valid ?? false);
 
+  const parentTableKey = formatNumericTableKey(tableRule.schema_name, tableRule.table_name);
+  const numericAllTables = useMemo(() => allTables ?? [tableRule], [allTables, tableRule]);
+  const numericJoinOptions = useMemo(
+    () =>
+      discoverParentJoinOptions({
+        parentTableKey,
+        parentTableName: tableRule.table_name,
+        allTables: numericAllTables,
+        catalogTables,
+        virtualForeignKeys,
+      }),
+    [parentTableKey, tableRule.table_name, numericAllTables, catalogTables, virtualForeignKeys],
+  );
+  const defaultNumericJoin = numericJoinOptions[0] ?? null;
+
+  const numericChildTable =
+    effectiveRule.transform_params?.child_table ?? defaultNumericJoin?.childTable ?? '';
+  const numericChildKeyColumns = useMemo(
+    () =>
+      effectiveRule.transform_params?.child_key_columns ??
+      defaultNumericJoin?.childKeyColumns ??
+      EMPTY_STRING_LIST,
+    [effectiveRule.transform_params?.child_key_columns, defaultNumericJoin?.childKeyColumns],
+  );
+  const numericParentKeyColumns = useMemo(
+    () =>
+      effectiveRule.transform_params?.parent_key_columns ??
+      defaultNumericJoin?.parentKeyColumns ??
+      EMPTY_STRING_LIST,
+    [effectiveRule.transform_params?.parent_key_columns, defaultNumericJoin?.parentKeyColumns],
+  );
+  const numericForeignKeyName =
+    effectiveRule.transform_params?.foreign_key_name ?? defaultNumericJoin?.foreignKeyName ?? '';
+  const numericChildColumns = useMemo(
+    () =>
+      getChildNumericColumns({
+        childTable: numericChildTable,
+        childKeyColumns: numericChildKeyColumns,
+        allTables: numericAllTables,
+        catalogTables,
+      }),
+    [numericChildTable, numericChildKeyColumns, numericAllTables, catalogTables],
+  );
+  const effectiveNumericChildColumn = useMemo(
+    () =>
+      resolveEffectiveChildColumn(
+        effectiveRule.transform_params?.child_column ?? '',
+        numericChildColumns,
+      ),
+    [effectiveRule.transform_params?.child_column, numericChildColumns],
+  );
+  const numericParentCatalogColumns = useMemo(
+    () =>
+      buildParentCatalogColumnsMap({
+        parentTableKey,
+        catalogTables,
+        catalogColumns,
+      }),
+    [parentTableKey, catalogTables, catalogColumns],
+  );
+
+  const numericDraftValues = useMemo<NumericRuleDraftValues>(
+    () => ({
+      childTable: numericChildTable,
+      childColumn: effectiveNumericChildColumn,
+      childKeyColumns: numericChildKeyColumns,
+      parentKeyColumns: numericParentKeyColumns,
+      foreignKeyName: numericForeignKeyName,
+      onEmptyGroup: effectiveRule.transform_params?.on_empty_group ?? 'zero',
+      expression: effectiveRule.transform_params?.expression ?? '',
+      algebraicOnNull: effectiveRule.transform_params?.algebraic_on_null ?? 'propagate_null',
+      onDivideByZero: effectiveRule.transform_params?.on_divide_by_zero ?? 'null',
+      preserveNulls: effectiveRule.transform_params?.preserve_nulls ?? false,
+    }),
+    [
+      numericChildTable,
+      effectiveNumericChildColumn,
+      numericChildKeyColumns,
+      numericParentKeyColumns,
+      numericForeignKeyName,
+      effectiveRule.transform_params?.on_empty_group,
+      effectiveRule.transform_params?.expression,
+      effectiveRule.transform_params?.algebraic_on_null,
+      effectiveRule.transform_params?.on_divide_by_zero,
+      effectiveRule.transform_params?.preserve_nulls,
+    ],
+  );
+
+  const algebraicValidation = useMemo(
+    () =>
+      validateAlgebraicExpression(numericDraftValues.expression, {
+        targetColumn: effectiveRule.column,
+        tableColumns: tableRule.columns,
+        catalogColumns: numericParentCatalogColumns,
+        environment,
+        catalogClassifications,
+      }),
+    [
+      numericDraftValues.expression,
+      effectiveRule.column,
+      tableRule.columns,
+      numericParentCatalogColumns,
+      environment,
+      catalogClassifications,
+    ],
+  );
+
+  const crossTableValidation = useMemo(
+    () =>
+      validateCrossTableSumConfig(
+        {
+          child_table: numericDraftValues.childTable,
+          child_column: numericDraftValues.childColumn,
+          child_key_columns: numericDraftValues.childKeyColumns,
+          parent_key_columns: numericDraftValues.parentKeyColumns,
+          foreign_key_name: numericDraftValues.foreignKeyName || null,
+        },
+        {
+          parentTable: tableRule,
+          targetColumn: effectiveRule.column,
+          allTables: numericAllTables,
+          catalogTables,
+          virtualForeignKeys,
+          environment,
+        },
+      ),
+    [
+      numericDraftValues.childTable,
+      numericDraftValues.childColumn,
+      numericDraftValues.childKeyColumns,
+      numericDraftValues.parentKeyColumns,
+      numericDraftValues.foreignKeyName,
+      tableRule,
+      effectiveRule.column,
+      numericAllTables,
+      catalogTables,
+      virtualForeignKeys,
+      environment,
+    ],
+  );
+
+  const hasInvalidNumeric =
+    (isAlgebraicAction && !algebraicValidation.valid) ||
+    (isCrossTableSumAction && !crossTableValidation.valid);
+
   const {
     preview: previewResponse,
     columnResult: previewColumnResult,
@@ -810,8 +986,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     linkedColumns: linkedPreviewColumns,
     rowRuleIndex: conditionalOverride ? conditionalOverride.rowRuleIndex : null,
     // Docked mode delegates live preview queries to the adjacent TablePreviewPanel, which drives `previewStatus`.
-    // Template mode renders its own row-aligned preview inside TemplateEditorSection.
-    enabled: canPreview && !docked && !isTemplateAction,
+    // Template and numeric modes render their own row-aligned preview inside their shared editor sections.
+    enabled: canPreview && !docked && !isTemplateAction && !isNumericAction,
   });
   const previewStatusMessage = useMemo(() => {
     if (previewError) return '';
@@ -908,12 +1084,77 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     setIsConfirmingDelete(false);
     clearNumericDrafts();
     clearInvalidLinkGroupDraft();
-    applyRulePatch(
-      applyRuleActionChange(effectiveRule, nextAction, {
-        environment,
-        classification: effectiveRule.classification,
-      }),
-    );
+    const patch = applyRuleActionChange(effectiveRule, nextAction, {
+      environment,
+      classification: effectiveRule.classification,
+    });
+    if (
+      nextAction === 'cross_table_sum' &&
+      !patch.transform_params?.child_table &&
+      defaultNumericJoin
+    ) {
+      const initialChildCols = getChildNumericColumns({
+        childTable: defaultNumericJoin.childTable,
+        childKeyColumns: defaultNumericJoin.childKeyColumns,
+        allTables: numericAllTables,
+        catalogTables,
+      });
+      patch.transform_params = {
+        ...patch.transform_params,
+        child_table: defaultNumericJoin.childTable,
+        ...(initialChildCols[0]?.name ? { child_column: initialChildCols[0].name } : {}),
+        child_key_columns: defaultNumericJoin.childKeyColumns,
+        parent_key_columns: defaultNumericJoin.parentKeyColumns,
+        foreign_key_name: defaultNumericJoin.foreignKeyName,
+      };
+    }
+    applyRulePatch(patch);
+  };
+
+  const handleNumericValuesChange = (patch: Partial<NumericRuleDraftValues>) => {
+    const nextValues: NumericRuleDraftValues = {
+      ...numericDraftValues,
+      ...patch,
+    };
+    updateParams(buildNumericTransformParams(numericMode, nextValues));
+  };
+
+  const handleNumericSelectChildTable = (nextChildTable: string) => {
+    const matchingJoin = numericJoinOptions.find((o) => o.childTable === nextChildTable);
+    const nextChildKeyCols = matchingJoin?.childKeyColumns ?? numericDraftValues.childKeyColumns;
+    const nextParentKeyCols = matchingJoin?.parentKeyColumns ?? numericDraftValues.parentKeyColumns;
+    const nextFkName = matchingJoin?.foreignKeyName ?? numericDraftValues.foreignKeyName;
+    const nextChildCols = getChildNumericColumns({
+      childTable: nextChildTable,
+      childKeyColumns: nextChildKeyCols,
+      allTables: numericAllTables,
+      catalogTables,
+    });
+    handleNumericValuesChange({
+      childTable: nextChildTable,
+      childColumn: nextChildCols[0]?.name ?? '',
+      childKeyColumns: nextChildKeyCols,
+      parentKeyColumns: nextParentKeyCols,
+      foreignKeyName: nextFkName,
+    });
+  };
+
+  const handleNumericSelectJoin = (joinId: string) => {
+    const selected = numericJoinOptions.find((o) => o.id === joinId);
+    if (!selected) return;
+    const nextChildCols = getChildNumericColumns({
+      childTable: selected.childTable,
+      childKeyColumns: selected.childKeyColumns,
+      allTables: numericAllTables,
+      catalogTables,
+    });
+    handleNumericValuesChange({
+      childTable: selected.childTable,
+      childColumn: resolveEffectiveChildColumn(numericDraftValues.childColumn, nextChildCols),
+      childKeyColumns: selected.childKeyColumns,
+      parentKeyColumns: selected.parentKeyColumns,
+      foreignKeyName: selected.foreignKeyName,
+    });
   };
 
   const findAndReplaceValidationError = getFindAndReplaceValidationError(
@@ -926,8 +1167,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     !draftPredicate.trim() ||
     hasActiveLinkGroupError ||
     hasInvalidTemplate ||
+    hasInvalidNumeric ||
     hasInvalidFindAndReplace ||
-    (!isTemplateAction && canPreview && (Boolean(previewError) || isPreviewLoading));
+    (!isTemplateAction &&
+      !isNumericAction &&
+      canPreview &&
+      (Boolean(previewError) || isPreviewLoading));
 
   const handleApplyOverride = () => {
     if (!conditionalOverride || !editable) return;
@@ -944,7 +1189,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       focusFieldById(linkGroupInputId);
       return;
     }
-    if (hasInvalidTemplate) {
+    if (hasInvalidTemplate || hasInvalidNumeric) {
       return;
     }
     if (hasInvalidFindAndReplace) {
@@ -952,7 +1197,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       setOverrideError(findAndReplaceValidationError);
       return;
     }
-    if (!isTemplateAction && canPreview && (Boolean(previewError) || isPreviewLoading)) {
+    if (
+      !isTemplateAction &&
+      !isNumericAction &&
+      canPreview &&
+      (Boolean(previewError) || isPreviewLoading)
+    ) {
       return;
     }
     setPredicateError(null);
@@ -961,13 +1211,17 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     const resolvedParams = resolvePendingNumericParams();
     clearNumericDrafts();
     const cleanedParams = sanitizeTransformParamsForAction(effectiveRule.action, resolvedParams);
+    const normalizedParams =
+      effectiveRule.action === 'algebraic' && typeof cleanedParams?.expression === 'string'
+        ? { ...cleanedParams, expression: cleanedParams.expression.trim() }
+        : cleanedParams;
     const finalSpec: RowColumnOverrideSpec = {
       action: effectiveRule.action,
-      ...(actionSupportsKeyName(effectiveRule.action, cleanedParams) &&
+      ...(actionSupportsKeyName(effectiveRule.action, normalizedParams) &&
       effectiveRule.key_name?.trim()
         ? { key_name: effectiveRule.key_name.trim() }
         : {}),
-      ...(cleanedParams ? { transform_params: cleanedParams } : {}),
+      ...(normalizedParams ? { transform_params: normalizedParams } : {}),
       ...(effectiveRule.preset_id ? { preset_id: effectiveRule.preset_id } : {}),
     };
     conditionalOverride.onApply(trimmedPredicate, finalSpec);
@@ -1008,6 +1262,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (hasActiveLinkGroupError) {
       setPresetNameError(null);
       setPresetError(INVALID_LINK_GROUP_PRESET_ERROR);
+      return;
+    }
+    if (hasInvalidTemplate || hasInvalidNumeric) {
       return;
     }
     if (hasInvalidFindAndReplace) {
@@ -1617,7 +1874,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         }
         dialogTestId="transform-preset-drawer"
         widthClassName={
-          isTemplateOverride
+          isTemplateOverride || isNumericOverride
             ? 'max-w-[560px]'
             : isSemiStructured || isRegexMask || isOverrideMode
               ? 'max-w-[460px]'
@@ -1633,9 +1890,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   };
 
   return renderWrapper(
-    (canPreview && !isTemplateAction) || isOverrideMode ? (
+    (canPreview && !isTemplateAction && !isNumericAction) || isOverrideMode ? (
       <div className="border-t border-slate-200 bg-slate-50">
-        {canPreview && !isTemplateAction && (
+        {canPreview && !isTemplateAction && !isNumericAction && (
           <div data-testid="transform-preset-live-preview" className="px-5 py-4">
             <div className="rounded-lg border border-slate-200 bg-white p-3">
               <div className="mb-2 flex items-center justify-between gap-2">
@@ -2537,7 +2794,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
               </OutlinedButton>
               <ActionButton
                 type="submit"
-                disabled={hasActiveLinkGroupError || hasInvalidTemplate || hasInvalidFindAndReplace}
+                disabled={
+                  hasActiveLinkGroupError ||
+                  hasInvalidTemplate ||
+                  hasInvalidNumeric ||
+                  hasInvalidFindAndReplace
+                }
                 pending={createPreset.isPending || updatePreset.isPending}
                 pendingLabel="Saving…"
                 preserveFocusWhenPending
@@ -2633,7 +2895,37 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           }
         />
       )}
-      {!isSemiStructured && !isRegexMask && !isTemplateAction && (
+      {isNumericAction && (
+        <NumericRuleEditorSection
+          policyId={policyId}
+          snapshotId={snapshotId}
+          environment={environment}
+          tableRule={tableRule}
+          columnRule={effectiveRule}
+          mode={numericMode}
+          values={numericDraftValues}
+          joinOptions={numericJoinOptions}
+          childNumericColumns={numericChildColumns}
+          parentCatalogColumns={numericParentCatalogColumns}
+          algebraicValidation={algebraicValidation}
+          crossTableValidation={crossTableValidation}
+          editable={editable}
+          canPreview={canPreview}
+          showLivePreview={!docked}
+          conditionalOverridePreview={
+            conditionalOverride
+              ? {
+                  rowRuleIndex: conditionalOverride.rowRuleIndex,
+                  predicate: draftPredicate,
+                }
+              : undefined
+          }
+          onChangeValues={handleNumericValuesChange}
+          onSelectChildTable={handleNumericSelectChildTable}
+          onSelectJoin={handleNumericSelectJoin}
+        />
+      )}
+      {!isSemiStructured && !isRegexMask && !isTemplateAction && !isNumericAction && (
         <LeafTransformParamsEditor
           action={effectiveRule.action}
           params={params}

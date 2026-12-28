@@ -49,6 +49,10 @@ use crate::entity::{
     FramedHmacPrefix,
 };
 use crate::error::{DeidError, Result};
+use crate::numeric_clamp::{
+    Decimal128Bounds, clamp_to_f32, clamp_to_i8, clamp_to_i16, clamp_to_i32, clamp_to_i64,
+    clamp_to_u8,
+};
 
 const DEFAULT_DP_CLIP_HALF_RANGE: f64 = 1_000_000.0;
 const DEFAULT_CONTINUOUS_PROFILER_BUDGET_BYTES: usize = 64 * 1024 * 1024;
@@ -1421,97 +1425,17 @@ fn build_primitive<T: ArrowPrimitiveType>(
     Arc::new(builder.finish())
 }
 
-#[expect(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
 fn build_decimal128(values: &[Option<f64>], precision: u8, scale: i8) -> ArrayRef {
-    let factor = 10_f64.powi(i32::from(scale));
-    let max_abs = 10_i128
-        .checked_pow(u32::from(precision))
-        .map_or(i128::MAX, |p| p - 1);
-    let max_f = max_abs as f64;
+    let bounds = Decimal128Bounds::new(precision, scale);
     let mut builder = Decimal128Builder::with_capacity(values.len())
         .with_data_type(DataType::Decimal128(precision, scale));
     for v in values {
         match *v {
-            Some(x) => {
-                let scaled = (x * factor).round();
-                let raw = if scaled >= max_f {
-                    max_abs
-                } else if scaled <= -max_f {
-                    -max_abs
-                } else {
-                    (scaled as i128).clamp(-max_abs, max_abs)
-                };
-                builder.append_value(raw);
-            }
+            Some(x) => builder.append_value(bounds.clamp(x)),
             None => builder.append_null(),
         }
     }
     Arc::new(builder.finish())
-}
-
-#[expect(clippy::cast_possible_truncation)]
-fn clamp_to_i8(v: f64) -> i8 {
-    let r = v.round();
-    if r >= f64::from(i8::MAX) {
-        i8::MAX
-    } else if r <= f64::from(i8::MIN) {
-        i8::MIN
-    } else {
-        r as i8
-    }
-}
-
-#[expect(clippy::cast_possible_truncation)]
-fn clamp_to_i16(v: f64) -> i16 {
-    let r = v.round();
-    if r >= f64::from(i16::MAX) {
-        i16::MAX
-    } else if r <= f64::from(i16::MIN) {
-        i16::MIN
-    } else {
-        r as i16
-    }
-}
-
-#[expect(clippy::cast_possible_truncation)]
-fn clamp_to_i32(v: f64) -> i32 {
-    let r = v.round();
-    if r >= f64::from(i32::MAX) {
-        i32::MAX
-    } else if r <= f64::from(i32::MIN) {
-        i32::MIN
-    } else {
-        r as i32
-    }
-}
-
-#[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-fn clamp_to_i64(v: f64) -> i64 {
-    let r = v.round();
-    if r >= (i64::MAX as f64) {
-        i64::MAX
-    } else if r <= (i64::MIN as f64) {
-        i64::MIN
-    } else {
-        r as i64
-    }
-}
-
-#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn clamp_to_u8(v: f64) -> u8 {
-    let r = v.round();
-    if r >= f64::from(u8::MAX) {
-        u8::MAX
-    } else if r <= 0.0 {
-        0
-    } else {
-        r as u8
-    }
-}
-
-#[expect(clippy::cast_possible_truncation)]
-fn clamp_to_f32(v: f64) -> f32 {
-    v.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
 }
 
 #[cfg(test)]

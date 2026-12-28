@@ -2,7 +2,9 @@
 //! targeting `iceberg.iceberg_tables`, and an exact compare-and-swap (CAS) in-memory catalog
 //! implementation (ADR 0004).
 
+#[cfg(any(test, feature = "test-support"))]
 use std::collections::BTreeMap;
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::Mutex;
 
 use async_trait::async_trait;
@@ -10,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use unbak_core::Error;
 
+#[cfg(any(test, feature = "test-support"))]
 use crate::type_mapper::validate_ident;
 
 /// Canonical Postgres DDL creating the dedicated `iceberg` schema inside unbak's metadata DB
@@ -208,12 +211,14 @@ pub trait LakeCatalog: Send + Sync {
 
 /// Thread-safe in-memory [`LakeCatalog`] mirroring Postgres `iceberg.iceberg_tables` with exact
 /// atomic compare-and-swap (CAS) semantics.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug)]
 pub struct InMemorySqlCatalog {
     catalog_name: String,
     tables: Mutex<BTreeMap<(String, String), CatalogTableEntry>>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl InMemorySqlCatalog {
     /// Construct a new empty [`InMemorySqlCatalog`] with a validated `catalog_name`.
     ///
@@ -229,6 +234,7 @@ impl InMemorySqlCatalog {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn validate_catalog_ident(
     ident: &str,
     role: &'static str,
@@ -239,6 +245,7 @@ fn validate_catalog_ident(
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn validate_metadata_location(
     location: &str,
     role: &'static str,
@@ -258,6 +265,7 @@ fn validate_metadata_location(
     Ok(())
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[async_trait]
 impl LakeCatalog for InMemorySqlCatalog {
     fn catalog_name(&self) -> &str {
