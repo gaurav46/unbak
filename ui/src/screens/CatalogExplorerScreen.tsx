@@ -1,6 +1,16 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import {
+  Suspense,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import { useQueryClient } from '@tanstack/react-query';
-import { FolderTree, GitCompareArrows, RefreshCw } from 'lucide-react';
+import { FolderTree, GitCompareArrows, LoaderCircle, RefreshCw } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
   useCancelDiscovery,
@@ -16,9 +26,11 @@ import {
   DiscoveryStatusStrip,
   isDiscoveryPendingTimedOut,
 } from '../components/DiscoveryStatusStrip';
+import { ErrorBoundary } from '../components/ErrorBoundary';
 import { ActionButton } from '../components/FormControls';
+import { LoadingStatus } from '../components/LiveStatusRegion';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
-import { SchemaChangesPanel, type CatalogEmptyContext } from '../components/SchemaChangesPanel';
+import type { CatalogEmptyContext } from '../components/SchemaChangesPanel';
 import {
   SnapshotPicker,
   type SnapshotChangeOptions,
@@ -28,6 +40,7 @@ import { StageHandoffBar } from '../components/StageHandoffBar';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { useSession } from '../context/SessionContext';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
 import type { AppRoute, CatalogView } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import type { ScreenId } from '../lib/screenMeta';
@@ -37,6 +50,45 @@ import { CatalogColumnPanel } from './CatalogColumnPanel';
 import { CatalogSchemaSidebar, computeUnsupportedCountByTableId } from './CatalogSchemaSidebar';
 
 export const FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
+
+const SchemaChangesPanel = lazyWithRetry(
+  () =>
+    import('../components/SchemaChangesPanel').then((m) => ({
+      default: m.SchemaChangesPanel,
+    })),
+  { id: 'schema-changes-panel' },
+);
+
+function LazySchemaChangesSection({ children }: { children: ReactNode }) {
+  useEffect(() => {
+    return () => {
+      SchemaChangesPanel.resetIfFailed();
+    };
+  }, []);
+
+  return (
+    <ErrorBoundary
+      inline
+      title="Unable to load Schema Changes."
+      chunkDescription="The Schema Changes panel could not be loaded after a brief network interruption. Your current selection and session are still intact."
+      description="Something went wrong while displaying Schema Changes. Your current selection and session are still intact."
+      onReset={() => {
+        SchemaChangesPanel.reset();
+      }}
+    >
+      <Suspense
+        fallback={
+          <LoadingStatus className="flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-5 py-6 text-xs font-medium text-slate-600 shadow-xs">
+            <LoaderCircle className="h-4 w-4 animate-spin text-indigo-600" aria-hidden="true" />
+            <span>Loading schema changes…</span>
+          </LoadingStatus>
+        }
+      >
+        {children}
+      </Suspense>
+    </ErrorBoundary>
+  );
+}
 
 interface TrackedCatalogScan {
   connectionId: string;
@@ -771,16 +823,18 @@ export function CatalogExplorerScreen({
         )}
         renderPanel={(tabId) =>
           tabId === 'changes' ? (
-            <SchemaChangesPanel
-              key={`${selection.connectionId ?? ''}:${selection.snapshotId ?? ''}`}
-              connectionId={selection.connectionId}
-              snapshotId={selection.snapshotId}
-              onOpenPolicy={onOpenPolicy}
-              emptyContext={emptyContext}
-              onGoToConnections={handleGoToConnections}
-              onRefreshSchema={canRefreshSchema ? handleRefreshSchema : undefined}
-              isRefreshingSchema={isActiveJob || triggerDiscovery.isPending}
-            />
+            <LazySchemaChangesSection>
+              <SchemaChangesPanel
+                key={`${selection.connectionId ?? ''}:${selection.snapshotId ?? ''}`}
+                connectionId={selection.connectionId}
+                snapshotId={selection.snapshotId}
+                onOpenPolicy={onOpenPolicy}
+                emptyContext={emptyContext}
+                onGoToConnections={handleGoToConnections}
+                onRefreshSchema={canRefreshSchema ? handleRefreshSchema : undefined}
+                isRefreshingSchema={isActiveJob || triggerDiscovery.isPending}
+              />
+            </LazySchemaChangesSection>
           ) : (
             <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
               {/* Schema / Table Tree */}
