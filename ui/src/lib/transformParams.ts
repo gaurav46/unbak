@@ -1339,9 +1339,9 @@ export function seedTransformParamsForAction(
       ...(sanitized?.consistent_with ? { consistent_with: sanitized.consistent_with } : {}),
     };
   }
-  if (action === 'template' && (!sanitized?.template || sanitized.template.length === 0)) {
+  if (action === 'template') {
     return {
-      template: 'REDACTED',
+      template: sanitized?.template ?? '',
       preserve_nulls: sanitized?.preserve_nulls ?? true,
       on_null_reference: sanitized?.on_null_reference ?? 'empty',
     };

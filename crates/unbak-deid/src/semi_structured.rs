@@ -25,7 +25,7 @@ use unbak_policy::{
 #[cfg(test)]
 use unbak_policy::{JsonPathSegment, XPathAxis, XPathNodeTest, XPathStep};
 use unbak_types::LogicalType;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroize;
 
 use crate::categorical::{WeightedCategoryTable, sample_custom_categorical_leaf};
 use crate::character_scramble::character_scramble_str_into;
@@ -44,7 +44,7 @@ use crate::entity::{
     ENTITY_KEY_PRESENT_TAG, EntityLinkMap, FramedHmacPrefix,
 };
 use crate::error::{DeidError, Result};
-use crate::fake::{LinkedFakeSeedCache, LinkedFakeSeedCacheKey, format_fake_into};
+use crate::fake::{LinkedFakeSeedCacheKey, format_fake_into};
 use crate::noise::noise_scalar_f64;
 use crate::path_automaton::{
     CompiledJsonPlan, CompiledXmlPlan, XmlPlanOutcome, apply_json_plan, apply_xml_plan,
@@ -900,11 +900,8 @@ fn resolve_cached_linked_fake_seed<'a>(
             key_ref,
             link_group,
         };
-        let batch_rows = ctx.batch_rows;
-        let cache = cache_map
-            .entry(cache_key)
-            .or_insert_with(|| LinkedFakeSeedCache::new(batch_rows));
-        if let Some(seed) = cache.get(ctx.key_row) {
+        let cache = cache_map.entry(cache_key).or_default();
+        if let Some(seed) = cache.get(entity_key) {
             #[cfg(test)]
             if let Some(stats) = ctx.fake_seed_stats.as_deref_mut() {
                 stats.cache_hits += 1;
@@ -912,7 +909,7 @@ fn resolve_cached_linked_fake_seed<'a>(
             return seed;
         }
         let seed = present_prefix.finalize_with(&[entity_key.as_bytes(), scope_bytes]);
-        cache.insert(ctx.key_row, seed);
+        cache.insert(entity_key, seed);
         #[cfg(test)]
         if let Some(stats) = ctx.fake_seed_stats.as_deref_mut() {
             stats.computations += 1;
@@ -933,6 +930,9 @@ fn resolve_cached_date_offset<'a>(
     max_days: u16,
     ctx: &mut RowTransformCtx<'a, '_>,
 ) -> i32 {
+    let Some(ekey) = ctx.entity_key else {
+        return prefixes.absent_offset();
+    };
     if let (Some(key_col), Some(cache_map)) =
         (ctx.entity_key_column, ctx.date_offsets.as_deref_mut())
     {
@@ -942,32 +942,27 @@ fn resolve_cached_date_offset<'a>(
             key_ref,
             max_days,
         };
-        let batch_rows = ctx.batch_rows;
-        let cached = cache_map
-            .entry(cache_key)
-            .or_insert_with(|| Zeroizing::new(vec![0_i32; batch_rows]));
-        if let Some(slot) = cached.get_mut(ctx.key_row) {
-            if *slot != 0 {
-                #[cfg(test)]
-                if let Some(stats) = ctx.date_shift_stats.as_deref_mut() {
-                    stats.cache_hits += 1;
-                }
-                return *slot;
-            }
-            let offset = prefixes.offset_for(entity_type, ctx.entity_key, ctx.entity_links);
-            *slot = offset;
+        let cache = cache_map.entry(cache_key).or_default();
+        if let Some(offset) = cache.get(ekey) {
             #[cfg(test)]
             if let Some(stats) = ctx.date_shift_stats.as_deref_mut() {
-                stats.computations += 1;
+                stats.cache_hits += 1;
             }
             return offset;
         }
+        let offset = prefixes.offset_for_present(entity_type, ekey, ctx.entity_links);
+        cache.insert(ekey, offset);
+        #[cfg(test)]
+        if let Some(stats) = ctx.date_shift_stats.as_deref_mut() {
+            stats.computations += 1;
+        }
+        return offset;
     }
     #[cfg(test)]
     if let Some(stats) = ctx.date_shift_stats.as_deref_mut() {
         stats.computations += 1;
     }
-    prefixes.offset_for(entity_type, ctx.entity_key, ctx.entity_links)
+    prefixes.offset_for_present(entity_type, ekey, ctx.entity_links)
 }
 
 fn split_iso_date_prefix(s: &str) -> Option<(&str, &str)> {
@@ -3537,7 +3532,7 @@ mod tests {
     fn test_mask_json_row(
         raw: &str,
         idx: usize,
-        batch_rows: usize,
+        _batch_rows: usize,
         compiled_rules: &CompiledJsonPlan,
         scratch: &mut SemiStructuredScratch,
     ) -> DocumentMaskOutcome {
@@ -3545,7 +3540,6 @@ mod tests {
             column: "payload_json",
             entity_key_column: None,
             key_row: idx,
-            batch_rows,
             entity_key: None,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
             entity_links: None,
@@ -3810,7 +3804,6 @@ mod tests {
                 column: "payload_json",
                 entity_key_column: None,
                 key_row: 0,
-                batch_rows: 1,
                 entity_key: None,
                 date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
                 entity_links: None,
@@ -3935,7 +3928,6 @@ mod tests {
             column: "payload_json",
             entity_key_column: None,
             key_row: 0,
-            batch_rows: 1,
             entity_key: None,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
             entity_links: None,
@@ -3979,7 +3971,6 @@ mod tests {
                 column: "payload_json",
                 entity_key_column: None,
                 key_row: 7,
-                batch_rows: 10,
                 entity_key: None,
                 date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
                 entity_links: None,
@@ -4055,7 +4046,6 @@ mod tests {
             column: "payload",
             entity_key_column: None,
             key_row: 0,
-            batch_rows: 1,
             entity_key: Some("PAT-1"),
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
             entity_links: None,
@@ -4132,7 +4122,6 @@ mod tests {
             column: "payload",
             entity_key_column: None,
             key_row: 0,
-            batch_rows: 1,
             entity_key: Some("PAT-1"),
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
             entity_links: None,
@@ -4247,7 +4236,6 @@ mod tests {
             column: "payload_json",
             entity_key_column: None,
             key_row: 0,
-            batch_rows: 1,
             entity_key,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
             entity_links: None,
@@ -4288,7 +4276,6 @@ mod tests {
             column: "payload_json",
             entity_key_column: None,
             key_row: 0,
-            batch_rows: 1,
             entity_key,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
             entity_links: None,
@@ -4343,7 +4330,6 @@ mod tests {
             column: "payload_xml",
             entity_key_column: None,
             key_row: 0,
-            batch_rows: 1,
             entity_key,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
             entity_links: None,
@@ -4391,7 +4377,6 @@ mod tests {
             column: "payload_xml",
             entity_key_column: None,
             key_row: 0,
-            batch_rows: 1,
             entity_key,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
             entity_links: None,
@@ -4997,7 +4982,7 @@ mod tests {
     fn test_mask_xml_row(
         raw: &str,
         idx: usize,
-        batch_rows: usize,
+        _batch_rows: usize,
         compiled_rules: &CompiledXmlPlan,
         scratch: &mut SemiStructuredScratch,
     ) -> DocumentMaskOutcome {
@@ -5005,7 +4990,6 @@ mod tests {
             column: "payload_xml",
             entity_key_column: None,
             key_row: idx,
-            batch_rows,
             entity_key: Some("P-100"),
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
             entity_links: None,

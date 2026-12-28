@@ -13,7 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use arrow_array::{
-    BooleanArray, Decimal128Array, FixedSizeBinaryArray, Int64Array, RecordBatch, StringArray,
+    BinaryArray, BooleanArray, Decimal128Array, FixedSizeBinaryArray, Int64Array, RecordBatch,
+    StringArray,
 };
 use arrow_schema::Schema;
 use futures::stream;
@@ -680,6 +681,153 @@ fn bench_native_bool_uuid_decimal_encoders() {
     }
 }
 
+fn make_native_varlen_batch(rows: usize, nullable: bool) -> RecordBatch {
+    let schema = Arc::new(Schema::new(vec![
+        LogicalType::Utf8
+            .to_arrow_field("c_utf8", nullable)
+            .unwrap(),
+        LogicalType::Binary
+            .to_arrow_field("c_bin", nullable)
+            .unwrap(),
+    ]));
+
+    let utf8_arr = if nullable {
+        StringArray::from(
+            (0..rows)
+                .map(|i| {
+                    if i.is_multiple_of(10) {
+                        None
+                    } else if i.is_multiple_of(64) {
+                        Some(format!("long_synthetic_payload_{i:08}_").repeat(6))
+                    } else {
+                        Some(format!("row_val_{i:08}"))
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        StringArray::from(
+            (0..rows)
+                .map(|i| {
+                    if i.is_multiple_of(64) {
+                        format!("long_synthetic_payload_{i:08}_").repeat(6)
+                    } else {
+                        format!("row_val_{i:08}")
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+    };
+
+    let bin_values: Vec<Vec<u8>> = (0..rows)
+        .map(|i| {
+            let len = if i.is_multiple_of(64) {
+                160
+            } else {
+                16 + (i % 24)
+            };
+            let seed = (i & 0xFF) as u8;
+            (0..len).map(|j| seed.wrapping_add(j as u8)).collect()
+        })
+        .collect();
+
+    let bin_arr = if nullable {
+        BinaryArray::from(
+            bin_values
+                .iter()
+                .enumerate()
+                .map(|(i, v)| {
+                    if i.is_multiple_of(10) {
+                        None
+                    } else {
+                        Some(v.as_slice())
+                    }
+                })
+                .collect::<Vec<_>>(),
+        )
+    } else {
+        BinaryArray::from(bin_values.iter().map(Vec::as_slice).collect::<Vec<_>>())
+    };
+
+    RecordBatch::try_new(schema, vec![Arc::new(utf8_arr), Arc::new(bin_arr)]).unwrap()
+}
+
+fn bench_native_varlen_encoders() {
+    const ROWS: usize = 65_536;
+    const WARMUP: usize = 10;
+    const ITERS: usize = 200;
+
+    for (label, nullable) in [("non-null", false), ("10%-nullable", true)] {
+        let batch = make_native_varlen_batch(ROWS, nullable);
+        let cached = CachedNativeSchema::prepare(batch.schema_ref(), WriteMode::Raw, &[]).unwrap();
+        let prepared = PreparedNativeBlock::prepare(&batch, WriteMode::Raw, &[]).unwrap();
+        let expected_bytes = prepared.encoded_bytes();
+
+        let mut buf = Vec::with_capacity(expected_bytes);
+
+        // Warmup + measure CachedNativeSchema::append_batch_bounded
+        for _ in 0..WARMUP {
+            buf.clear();
+            let outcome = cached
+                .append_batch_bounded(&batch, &mut buf, expected_bytes)
+                .unwrap();
+            assert_eq!(
+                outcome,
+                AppendBoundedOutcome::Appended {
+                    bytes_written: expected_bytes,
+                    rows: u64::try_from(ROWS).unwrap(),
+                }
+            );
+            black_box(buf.as_slice());
+        }
+        let t0 = Instant::now();
+        let mut bounded_total = 0usize;
+        for _ in 0..ITERS {
+            buf.clear();
+            let outcome = cached
+                .append_batch_bounded(black_box(&batch), &mut buf, expected_bytes)
+                .unwrap();
+            assert_eq!(
+                outcome,
+                AppendBoundedOutcome::Appended {
+                    bytes_written: expected_bytes,
+                    rows: u64::try_from(ROWS).unwrap(),
+                }
+            );
+            bounded_total += expected_bytes;
+            black_box(buf.as_slice());
+        }
+        let bounded_elapsed = t0.elapsed();
+        assert_eq!(bounded_total, expected_bytes * ITERS);
+        let bounded_mib_s =
+            (bounded_total as f64 / (1024.0 * 1024.0)) / bounded_elapsed.as_secs_f64();
+
+        // Warmup + measure PreparedNativeBlock::append_to
+        for _ in 0..WARMUP {
+            buf.clear();
+            let written = prepared.append_to(&mut buf).unwrap();
+            assert_eq!(written, expected_bytes);
+            black_box(buf.as_slice());
+        }
+        let t1 = Instant::now();
+        let mut prepared_total = 0usize;
+        for _ in 0..ITERS {
+            buf.clear();
+            let written = prepared.append_to(&mut buf).unwrap();
+            prepared_total += written;
+            black_box(buf.as_slice());
+        }
+        let prepared_elapsed = t1.elapsed();
+        assert_eq!(prepared_total, expected_bytes * ITERS);
+        let prepared_mib_s =
+            (prepared_total as f64 / (1024.0 * 1024.0)) / prepared_elapsed.as_secs_f64();
+
+        println!(
+            "Native varlen encoder ({label}, {ROWS} rows x {ITERS} iters, {expected_bytes} B/block):\n  CachedNativeSchema::append_batch_bounded: {bounded_elapsed:?} ({bounded_mib_s:.1} MiB/s)\n  PreparedNativeBlock::append_to:           {prepared_elapsed:?} ({prepared_mib_s:.1} MiB/s)"
+        );
+    }
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -692,5 +840,6 @@ fn main() {
         bench_utf8_small_batches_zero_rtt().await;
         bench_high_batch_count_small_batches_zero_rtt().await;
         bench_native_bool_uuid_decimal_encoders();
+        bench_native_varlen_encoders();
     });
 }

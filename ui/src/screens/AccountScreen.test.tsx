@@ -417,6 +417,35 @@ describe('AccountScreen', () => {
       ),
     ).toEqual({ label: 'Jan 15, 2027 (31d left)', expiringSoon: false, expired: false });
 
+    server.use(
+      http.get(`${API_BASE}/auth/tokens`, () =>
+        HttpResponse.json([
+          {
+            id: 'tok-nightly-ci',
+            name: 'nightly-iceberg-ci',
+            pqc_key_id: 'pqc-token-v1',
+            scopes: ['runs:execute'],
+            created_at: '2026-11-28T10:00:00Z',
+            last_used_at: '2026-12-23T11:00:00Z',
+            expires_at: '2026-12-28T10:00:00Z',
+            revoked_at: null,
+            status: 'active',
+          },
+          {
+            id: 'tok-dev-old',
+            name: 'dev-laptop-old',
+            pqc_key_id: 'pqc-token-v1',
+            scopes: null,
+            created_at: '2026-10-02T14:30:00Z',
+            last_used_at: null,
+            expires_at: '2026-10-09T14:30:00Z',
+            revoked_at: '2026-10-05T09:15:00Z',
+            status: 'revoked',
+          },
+        ]),
+      ),
+    );
+
     renderAppAs('riley.operator', 'account');
 
     const table = await screen.findByRole('table', { name: /personal api tokens/i });

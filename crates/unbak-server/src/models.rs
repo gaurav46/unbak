@@ -4608,6 +4608,17 @@ pub struct ResetTableWatermarkResponse {
     pub reset_at: Timestamp,
 }
 
+/// Request body for `PUT /api/pipelines/{id}/watermarks/{schema}/{table}`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SetTableWatermarkRequest {
+    /// New source watermark cursor value (validated and canonicalized for the column's logical type).
+    pub watermark_value: String,
+    /// Optional operator-supplied reason recorded in the audit log.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Request body for `POST /api/policies/{id}/subset-estimate`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields)]

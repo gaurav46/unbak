@@ -21,11 +21,10 @@ use unbak_policy::{
     ParsedConstant, RowPredicate, TableMode,
 };
 use unbak_types::LogicalType;
-use zeroize::Zeroizing;
 
 use crate::categorical::{
-    CategoricalProfile, CategoricalProfiler, CompiledCategoricalPrefixes, WeightedCategoryTable,
-    categorical_array_with_profile, custom_categorical_array_with_table,
+    CategoricalProfile, CategoricalProfiler, CompiledCategoricalPrefixes, EncodedPartitionKeys,
+    WeightedCategoryTable, categorical_array_with_profile, custom_categorical_array_with_table,
 };
 use crate::character_scramble::{
     CompiledCharacterScramblePrefixes, ScrambleScratch, character_scramble_array_with_ref,
@@ -40,8 +39,8 @@ use crate::csprng::CsprngStream;
 #[cfg(test)]
 use crate::date_shift::DateShiftLookupStats;
 use crate::date_shift::{
-    DEFAULT_REFERENCE_DATE_DAYS, DateOffsetCacheKey, DateShiftPrefixes, DateShiftRef,
-    date_shift_array_with_cache,
+    DEFAULT_REFERENCE_DATE_DAYS, DateOffsetCache, DateOffsetCacheKey, DateShiftPrefixes,
+    DateShiftRef, date_shift_array_with_cache,
 };
 use crate::entity::{EntityKeyColumn, EntityLinkMap};
 use crate::error::{DeidError, Result};
@@ -60,7 +59,7 @@ use crate::semi_structured::{
 use crate::sequential::{
     SequentialCounter, sequential_integer_array, sequential_integer_array_with_counter,
 };
-use crate::template::evaluate_template_array;
+use crate::template::{build_placeholder_slots, evaluate_template_array_with_siblings};
 use crate::tokenize::{CompiledTokenizePlan, tokenize_array, tokenize_array_compiled};
 
 /// Test-only counters verifying per-batch offset caching and masked conditional execution.
@@ -86,6 +85,7 @@ struct BatchDeidStats {
     column_hmac_runtime_rebuilds: usize,
     categorical_rng_seeds: usize,
     scramble_rng_seeds: usize,
+    partition_key_encodes: usize,
 }
 
 #[derive(Debug)]
@@ -152,17 +152,18 @@ where
 /// Ephemeral, stateless-across-batches context created once per [`DeidTransform::apply`] call.
 ///
 /// Borrows entity-key columns from the filtered batch without per-row heap allocations, caches
-/// lazy per-row date-shift offsets (`0_i32` sentinel) across date columns sharing the same
+/// lazy entity-keyed date-shift offsets across date columns sharing the same
 /// `(entity_key_column, entity_type, key_ref, max_days)` tuple, and caches zeroized 32-byte
-/// linked fake HMAC-SHA256 seeds across columnar and semi-structured rules sharing the same
-/// `(entity_key_column, entity_type, key_ref, link_group)` tuple.
+/// linked fake HMAC-SHA256 seeds by entity key across columnar and semi-structured rules sharing
+/// the same `(entity_key_column, entity_type, key_ref, link_group)` tuple.
 struct BatchDeidContext<'a> {
     batch: &'a RecordBatch,
     out_slots: Vec<Option<ArrayRef>>,
     entity_keys: BTreeMap<&'a str, EntityKeyColumn<'a>>,
     evaluated_outputs: BTreeMap<&'a str, ArrayRef>,
-    date_offsets: BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>,
+    date_offsets: BTreeMap<DateOffsetCacheKey<'a>, DateOffsetCache>,
     linked_fake_seeds: BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>,
+    partition_keys: BTreeMap<Vec<(&'a str, bool)>, EncodedPartitionKeys>,
     categorical_rng: CsprngStream,
     noise_rng: NoiseScratch,
     scramble_scratch: ScrambleScratch,
@@ -180,12 +181,55 @@ impl<'a> BatchDeidContext<'a> {
             evaluated_outputs: BTreeMap::new(),
             date_offsets: BTreeMap::new(),
             linked_fake_seeds: BTreeMap::new(),
+            partition_keys: BTreeMap::new(),
             categorical_rng: CsprngStream::default(),
             noise_rng: NoiseScratch::default(),
             scramble_scratch: ScrambleScratch::default(),
             continuous_group_outputs: BTreeMap::new(),
             #[cfg(test)]
             stats: BatchDeidStats::default(),
+        }
+    }
+}
+
+fn resolve_encoded_partition_keys<'a, 'b>(
+    cache: &'b mut BTreeMap<Vec<(&'a str, bool)>, EncodedPartitionKeys>,
+    batch: &RecordBatch,
+    evaluated_outputs: &BTreeMap<&'a str, ArrayRef>,
+    column: &str,
+    partition_by: &'a [String],
+    use_evaluated: bool,
+    #[cfg(test)] encode_counter: &mut usize,
+) -> Result<&'b EncodedPartitionKeys> {
+    let cache_key: Vec<(&'a str, bool)> = partition_by
+        .iter()
+        .map(|part_col| {
+            let is_eval = use_evaluated && evaluated_outputs.contains_key(part_col.as_str());
+            (part_col.as_str(), is_eval)
+        })
+        .collect();
+    match cache.entry(cache_key) {
+        Entry::Occupied(occ) => Ok(occ.into_mut()),
+        Entry::Vacant(vac) => {
+            let mut partition_arrays: Vec<&dyn Array> = Vec::with_capacity(partition_by.len());
+            for part_col in partition_by {
+                if use_evaluated && let Some(evaluated) = evaluated_outputs.get(part_col.as_str()) {
+                    partition_arrays.push(evaluated.as_ref());
+                } else if let Some(col_arr) = batch.column_by_name(part_col) {
+                    partition_arrays.push(col_arr.as_ref());
+                } else {
+                    return Err(DeidError::MissingColumn {
+                        column: part_col.clone(),
+                    });
+                }
+            }
+            let encoded =
+                EncodedPartitionKeys::encode(column, &partition_arrays, batch.num_rows())?;
+            #[cfg(test)]
+            {
+                *encode_counter += 1;
+            }
+            Ok(vac.insert(encoded))
         }
     }
 }
@@ -210,6 +254,12 @@ struct RegisteredContinuousGroup {
 struct RegisteredContinuousProfiler {
     meta: RegisteredContinuousGroup,
     profiler: ContinuousProfiler,
+}
+
+struct CompiledTemplatePlan {
+    compiled: CompiledTemplate,
+    sibling_output_indices: Vec<Option<usize>>,
+    placeholder_slots: Vec<usize>,
 }
 
 /// Arrow-native deterministic de-identification transform executing a compiled
@@ -239,8 +289,8 @@ pub struct DeidTransform {
     /// retries until coordinator-backed range leasing is implemented).
     base_sequential_counters: Vec<Option<SequentialCounter>>,
     conditional_sequential_counters: Vec<Option<SequentialCounter>>,
-    base_template: Vec<Option<CompiledTemplate>>,
-    conditional_template: Vec<Option<CompiledTemplate>>,
+    base_template: Vec<Option<CompiledTemplatePlan>>,
+    conditional_template: Vec<Option<CompiledTemplatePlan>>,
     output_col_indices: BTreeMap<String, usize>,
     conditional_rules_by_column: Vec<Vec<usize>>,
     bound_schema: RwLock<Option<Arc<BoundSchemaCache>>>,
@@ -417,6 +467,25 @@ impl DeidTransform {
     /// [`DeidError::MissingColumn`] / [`DeidError::UnsupportedType`] if the batch schema does not
     /// match the compiled plan.
     pub fn profile_batch(&mut self, batch: &RecordBatch) -> Result<()> {
+        self.profile_batch_impl(
+            batch,
+            #[cfg(test)]
+            None,
+        )
+    }
+
+    #[cfg(test)]
+    fn profile_batch_with_stats(&mut self, batch: &RecordBatch) -> Result<BatchDeidStats> {
+        let mut stats = BatchDeidStats::default();
+        self.profile_batch_impl(batch, Some(&mut stats))?;
+        Ok(stats)
+    }
+
+    fn profile_batch_impl(
+        &mut self,
+        batch: &RecordBatch,
+        #[cfg(test)] stats_out: Option<&mut BatchDeidStats>,
+    ) -> Result<()> {
         if self.categorical_profilers.is_empty() && self.continuous_profilers.is_empty() {
             return Ok(());
         }
@@ -430,17 +499,22 @@ impl DeidTransform {
         }
 
         #[cfg(test)]
-        let mut exclusion_stats = BatchDeidStats::default();
+        let mut stats = BatchDeidStats::default();
         let filtered = self.apply_exclusions(
             batch,
             #[cfg(test)]
-            &mut exclusion_stats,
+            &mut stats,
         )?;
         if filtered.num_rows() == 0 {
+            #[cfg(test)]
+            if let Some(slot) = stats_out {
+                *slot = stats;
+            }
             return Ok(());
         }
 
         let filtered_index = index_schema_fields(filtered.schema_ref().as_ref());
+        let mut encoded_partitions_cache: HashMap<&[String], EncodedPartitionKeys> = HashMap::new();
         for (col_name, entry) in &mut self.categorical_profilers {
             let col_idx = filtered_index
                 .get(col_name.as_str())
@@ -448,24 +522,59 @@ impl DeidTransform {
                 .ok_or_else(|| DeidError::MissingColumn {
                     column: col_name.clone(),
                 })?;
-            let mut partition_arrays: Vec<&dyn Array> =
-                Vec::with_capacity(entry.partition_by.len());
-            for part_col in &entry.partition_by {
-                let part_idx = filtered_index
-                    .get(part_col.as_str())
-                    .copied()
-                    .ok_or_else(|| DeidError::MissingColumn {
-                        column: part_col.clone(),
-                    })?;
-                partition_arrays.push(filtered.column(part_idx).as_ref());
+            if entry.partition_by.is_empty() {
+                entry
+                    .profiler
+                    .observe_array(col_name, filtered.column(col_idx).as_ref())?;
+                continue;
             }
-            entry.profiler.observe_array_with_partitions(
+            let encoded = match encoded_partitions_cache.entry(entry.partition_by.as_slice()) {
+                std::collections::hash_map::Entry::Occupied(occ) => occ.into_mut(),
+                std::collections::hash_map::Entry::Vacant(vac) => {
+                    let mut partition_arrays: Vec<&dyn Array> =
+                        Vec::with_capacity(entry.partition_by.len());
+                    for part_col in &entry.partition_by {
+                        let part_idx =
+                            filtered_index
+                                .get(part_col.as_str())
+                                .copied()
+                                .ok_or_else(|| DeidError::MissingColumn {
+                                    column: part_col.clone(),
+                                })?;
+                        partition_arrays.push(filtered.column(part_idx).as_ref());
+                    }
+                    let encoded = EncodedPartitionKeys::encode(
+                        col_name,
+                        &partition_arrays,
+                        filtered.num_rows(),
+                    )?;
+                    #[cfg(test)]
+                    {
+                        stats.partition_key_encodes += 1;
+                    }
+                    vac.insert(encoded)
+                }
+            };
+            entry.profiler.observe_array_with_encoded_partitions(
                 col_name,
                 filtered.column(col_idx).as_ref(),
-                &partition_arrays,
+                encoded,
             )?;
         }
+        self.profile_continuous_batch(&filtered, &filtered_index)?;
 
+        #[cfg(test)]
+        if let Some(slot) = stats_out {
+            *slot = stats;
+        }
+        Ok(())
+    }
+
+    fn profile_continuous_batch(
+        &mut self,
+        filtered: &RecordBatch,
+        filtered_index: &HashMap<&str, usize>,
+    ) -> Result<()> {
         for entry in self.continuous_profilers.values_mut() {
             let mut target_arrays: Vec<&dyn Array> = Vec::with_capacity(entry.meta.columns.len());
             for col_name in &entry.meta.columns {
@@ -1135,7 +1244,7 @@ impl DeidTransform {
         compiled_tokenize: Option<&'a CompiledTokenizePlan>,
         compiled_column_hmac: Option<&'a CompiledColumnRuleHmac>,
         compiled_sequential_counter: Option<&'a SequentialCounter>,
-        compiled_template: Option<&'a CompiledTemplate>,
+        compiled_template: Option<&'a CompiledTemplatePlan>,
         entity_type: Option<&'a EntityType>,
         entity_key_column: Option<&'a str>,
         consistency_key_column: Option<&'a str>,
@@ -1235,10 +1344,7 @@ impl DeidTransform {
                         key_ref: key_ref.as_str(),
                         link_group: group,
                     };
-                    let batch_rows = ctx.batch.num_rows();
-                    ctx.linked_fake_seeds
-                        .entry(cache_key)
-                        .or_insert_with(|| LinkedFakeSeedCache::new(batch_rows))
+                    ctx.linked_fake_seeds.entry(cache_key).or_default()
                 });
                 let precompiled = match compiled_column_hmac {
                     Some(CompiledColumnRuleHmac::Fake(p)) => Some(p),
@@ -1284,11 +1390,7 @@ impl DeidTransform {
                     key_ref: key_ref.as_str(),
                     max_days: *max_days,
                 };
-                let batch_rows = ctx.batch.num_rows();
-                let cached_offsets = ctx
-                    .date_offsets
-                    .entry(cache_key)
-                    .or_insert_with(|| Zeroizing::new(vec![0_i32; batch_rows]));
+                let cached_offsets = ctx.date_offsets.entry(cache_key).or_default();
                 let precompiled = match compiled_column_hmac {
                     Some(CompiledColumnRuleHmac::DateShift(p)) => Some(p),
                     _ => None,
@@ -1309,7 +1411,7 @@ impl DeidTransform {
                     self.date_ref,
                     self.entity_links.as_ref(),
                     precompiled,
-                    Some(cached_offsets.as_mut_slice()),
+                    Some(cached_offsets),
                     #[cfg(test)]
                     Some(&mut ctx.stats.date_shift),
                 )
@@ -1467,18 +1569,6 @@ impl DeidTransform {
                     ctx.batch,
                     &mut ctx.entity_keys,
                 )?;
-                let mut partition_arrays: Vec<&dyn Array> = Vec::with_capacity(partition_by.len());
-                for part_col in partition_by {
-                    if let Some(evaluated) = ctx.evaluated_outputs.get(part_col.as_str()) {
-                        partition_arrays.push(evaluated.as_ref());
-                    } else if let Some(col_arr) = ctx.batch.column_by_name(part_col) {
-                        partition_arrays.push(col_arr.as_ref());
-                    } else {
-                        return Err(DeidError::MissingColumn {
-                            column: part_col.clone(),
-                        });
-                    }
-                }
                 let owned_profile;
                 let profile = if let Some(profile) = self.categorical_profiles.get(&col_plan.name) {
                     profile
@@ -1486,21 +1576,25 @@ impl DeidTransform {
                     let cap = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
                     let max_parts = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
                     let mut profiler = CategoricalProfiler::new_partitioned(cap, max_parts);
-                    let mut src_part_arrays: Vec<&dyn Array> =
-                        Vec::with_capacity(partition_by.len());
-                    for part_col in partition_by {
-                        let col_arr = ctx.batch.column_by_name(part_col).ok_or_else(|| {
-                            DeidError::MissingColumn {
-                                column: part_col.clone(),
-                            }
-                        })?;
-                        src_part_arrays.push(col_arr.as_ref());
+                    if partition_by.is_empty() {
+                        profiler.observe_array(&col_plan.name, src_arr.as_ref())?;
+                    } else {
+                        let encoded_raw = resolve_encoded_partition_keys(
+                            &mut ctx.partition_keys,
+                            ctx.batch,
+                            &ctx.evaluated_outputs,
+                            &col_plan.name,
+                            partition_by,
+                            false,
+                            #[cfg(test)]
+                            &mut ctx.stats.partition_key_encodes,
+                        )?;
+                        profiler.observe_array_with_encoded_partitions(
+                            &col_plan.name,
+                            src_arr.as_ref(),
+                            encoded_raw,
+                        )?;
                     }
-                    profiler.observe_array_with_partitions(
-                        &col_plan.name,
-                        src_arr.as_ref(),
-                        &src_part_arrays,
-                    )?;
                     owned_profile = profiler.finish();
                     &owned_profile
                 };
@@ -1512,11 +1606,26 @@ impl DeidTransform {
                 if *consistent && precompiled.is_none() {
                     ctx.stats.column_hmac_runtime_rebuilds += 1;
                 }
+                let encoded_partitions = if partition_by.is_empty() {
+                    None
+                } else {
+                    Some(resolve_encoded_partition_keys(
+                        &mut ctx.partition_keys,
+                        ctx.batch,
+                        &ctx.evaluated_outputs,
+                        &col_plan.name,
+                        partition_by,
+                        true,
+                        #[cfg(test)]
+                        &mut ctx.stats.partition_key_encodes,
+                    )?)
+                };
                 categorical_array_with_profile(
                     &col_plan.name,
                     src_arr.as_ref(),
                     profile,
-                    &partition_arrays,
+                    &[],
+                    encoded_partitions,
                     key_ctx.entity_type,
                     key_ctx.entity_keys,
                     row_indices,
@@ -1822,45 +1931,70 @@ impl DeidTransform {
                 preserve_nulls,
                 on_null_reference,
             } => {
-                let owned_compiled;
-                let compiled = if let Some(c) = compiled_template {
-                    c
+                if let Some(tpl_plan) = compiled_template {
+                    let ordered = tpl_plan.compiled.referenced_columns_ordered();
+                    let mut sibling_arrays: Vec<&ArrayRef> = Vec::with_capacity(ordered.len());
+                    for (slot_idx, opt_ref_idx) in
+                        tpl_plan.sibling_output_indices.iter().enumerate()
+                    {
+                        let ref_idx = opt_ref_idx.ok_or_else(|| DeidError::MissingColumn {
+                            column: ordered[slot_idx].clone(),
+                        })?;
+                        let arr = ctx.out_slots[ref_idx].as_ref().ok_or_else(|| {
+                            DeidError::MissingColumn {
+                                column: ordered[slot_idx].clone(),
+                            }
+                        })?;
+                        sibling_arrays.push(arr);
+                    }
+                    evaluate_template_array_with_siblings(
+                        &col_plan.name,
+                        &tpl_plan.compiled,
+                        src_arr.as_ref(),
+                        &sibling_arrays,
+                        Some(&tpl_plan.placeholder_slots),
+                        *preserve_nulls,
+                        *on_null_reference,
+                        row_indices,
+                        None,
+                    )
                 } else {
-                    owned_compiled = CompiledTemplate::parse(template).map_err(|err| {
+                    let compiled = CompiledTemplate::parse(template).map_err(|err| {
                         DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
                             table: self.plan.table.to_string(),
                             column: col_plan.name.clone(),
                             reason: format!("invalid `template`: {err}"),
                         })
                     })?;
-                    &owned_compiled
-                };
-                let mut sibling_arrays: BTreeMap<&str, &ArrayRef> = BTreeMap::new();
-                for ref_col in compiled.referenced_columns_ordered() {
-                    let ref_idx =
-                        *self
-                            .output_col_indices
-                            .get(ref_col.as_str())
-                            .ok_or_else(|| DeidError::MissingColumn {
+                    let ordered = compiled.referenced_columns_ordered();
+                    let mut sibling_arrays: Vec<&ArrayRef> = Vec::with_capacity(ordered.len());
+                    for ref_col in ordered {
+                        let ref_idx =
+                            *self
+                                .output_col_indices
+                                .get(ref_col.as_str())
+                                .ok_or_else(|| DeidError::MissingColumn {
+                                    column: ref_col.clone(),
+                                })?;
+                        let arr = ctx.out_slots[ref_idx].as_ref().ok_or_else(|| {
+                            DeidError::MissingColumn {
                                 column: ref_col.clone(),
-                            })?;
-                    let arr = ctx.out_slots[ref_idx].as_ref().ok_or_else(|| {
-                        DeidError::MissingColumn {
-                            column: ref_col.clone(),
-                        }
-                    })?;
-                    sibling_arrays.insert(ref_col.as_str(), arr);
+                            }
+                        })?;
+                        sibling_arrays.push(arr);
+                    }
+                    evaluate_template_array_with_siblings(
+                        &col_plan.name,
+                        &compiled,
+                        src_arr.as_ref(),
+                        &sibling_arrays,
+                        None,
+                        *preserve_nulls,
+                        *on_null_reference,
+                        row_indices,
+                        None,
+                    )
                 }
-                evaluate_template_array(
-                    &col_plan.name,
-                    compiled,
-                    src_arr.as_ref(),
-                    &sibling_arrays,
-                    *preserve_nulls,
-                    *on_null_reference,
-                    row_indices,
-                    None,
-                )
             }
         }
     }
@@ -1887,13 +2021,11 @@ impl DeidTransform {
         } else {
             None
         };
-        let batch_rows = ctx.batch.num_rows();
         if let Some(compiled) = compiled {
             let exec_ctx = CompositeStringExecCtx {
                 entity_key_column,
                 entity_keys,
                 row_indices,
-                batch_rows,
                 date_ref: self.date_ref,
                 entity_links: self.entity_links.as_ref(),
                 date_offsets: Some(&mut ctx.date_offsets),
@@ -1914,7 +2046,6 @@ impl DeidTransform {
             entity_key_column: entity_key_column.map(|_| ""),
             entity_keys,
             row_indices,
-            batch_rows,
             date_ref: self.date_ref,
             entity_links: self.entity_links.as_ref(),
             date_offsets: Some(&mut local_date_offsets),
@@ -2406,7 +2537,8 @@ fn compile_template_for_rule(
     table_name: &str,
     column: &str,
     rule: &ColumnRule,
-) -> Result<Option<CompiledTemplate>> {
+    output_col_indices: &HashMap<&str, usize>,
+) -> Result<Option<CompiledTemplatePlan>> {
     let ColumnRule::Template { template, .. } = rule else {
         return Ok(None);
     };
@@ -2417,7 +2549,17 @@ fn compile_template_for_rule(
             reason: format!("invalid `template`: {err}"),
         })
     })?;
-    Ok(Some(compiled))
+    let sibling_output_indices = compiled
+        .referenced_columns_ordered()
+        .iter()
+        .map(|ref_col| output_col_indices.get(ref_col.as_str()).copied())
+        .collect();
+    let placeholder_slots = build_placeholder_slots(&compiled);
+    Ok(Some(CompiledTemplatePlan {
+        compiled,
+        sibling_output_indices,
+        placeholder_slots,
+    }))
 }
 
 type CompiledBasePlans<'a> = (
@@ -2429,7 +2571,7 @@ type CompiledBasePlans<'a> = (
     Vec<Option<CompiledTokenizePlan>>,
     Vec<Option<CompiledColumnRuleHmac>>,
     Vec<Option<SequentialCounter>>,
-    Vec<Option<CompiledTemplate>>,
+    Vec<Option<CompiledTemplatePlan>>,
 );
 
 fn compile_base_column_plans<'a>(
@@ -2440,6 +2582,11 @@ fn compile_base_column_plans<'a>(
 ) -> Result<CompiledBasePlans<'a>> {
     let mut output_col_indices: HashMap<&'a str, usize> =
         HashMap::with_capacity(plan.output_columns.len());
+    for (col_idx, col_plan) in plan.output_columns.iter().enumerate() {
+        output_col_indices
+            .entry(col_plan.name.as_str())
+            .or_insert(col_idx);
+    }
     let mut base_semi_structured = Vec::with_capacity(plan.output_columns.len());
     let mut base_regex_mask = Vec::with_capacity(plan.output_columns.len());
     let mut base_custom_categorical = Vec::with_capacity(plan.output_columns.len());
@@ -2449,10 +2596,7 @@ fn compile_base_column_plans<'a>(
     let mut base_sequential_counters = Vec::with_capacity(plan.output_columns.len());
     let mut base_template = Vec::with_capacity(plan.output_columns.len());
 
-    for (col_idx, col_plan) in plan.output_columns.iter().enumerate() {
-        output_col_indices
-            .entry(col_plan.name.as_str())
-            .or_insert(col_idx);
+    for col_plan in &plan.output_columns {
         let ent = col_plan
             .entity_type
             .as_ref()
@@ -2496,6 +2640,7 @@ fn compile_base_column_plans<'a>(
             table_name,
             &col_plan.name,
             &col_plan.rule,
+            &output_col_indices,
         )?);
         register_categorical_profiler(categorical_profilers, &col_plan.name, &col_plan.rule);
     }
@@ -2522,7 +2667,7 @@ type CompiledConditionalPlans = (
     Vec<Option<CompiledTokenizePlan>>,
     Vec<Option<CompiledColumnRuleHmac>>,
     Vec<Option<SequentialCounter>>,
-    Vec<Option<CompiledTemplate>>,
+    Vec<Option<CompiledTemplatePlan>>,
 );
 
 fn compile_conditional_rules(
@@ -2599,6 +2744,7 @@ fn compile_conditional_rules(
             table_name,
             &cond.column,
             &cond.rule,
+            output_col_indices,
         )?);
         register_categorical_profiler(categorical_profilers, &cond.column, &cond.rule);
     }
@@ -3561,18 +3707,480 @@ mod tests {
 
     #[test]
     fn linked_fake_seed_cache_handles_all_zero_digest_without_false_miss() {
-        let mut cache = LinkedFakeSeedCache::new(3);
-        assert_eq!(cache.get(0), None);
-        assert_eq!(cache.get(1), None);
-        assert_eq!(cache.get(2), None);
+        let mut cache = LinkedFakeSeedCache::new();
+        assert_eq!(cache.get("PAT-0"), None);
+        assert_eq!(cache.get("PAT-1"), None);
+        assert_eq!(cache.get(""), None);
 
-        cache.insert(1, [0_u8; 32]);
-        assert_eq!(cache.get(0), None);
-        assert_eq!(cache.get(1), Some([0_u8; 32]));
-        assert_eq!(cache.get(2), None);
-        // Out-of-bounds access is safely ignored.
-        assert_eq!(cache.get(99), None);
-        cache.insert(99, [1_u8; 32]);
+        let zero_seed = [0_u8; 32];
+        cache.insert("PAT-1", zero_seed);
+        assert_eq!(cache.get("PAT-0"), None);
+        assert_eq!(cache.get("PAT-1"), Some(zero_seed));
+        assert_eq!(cache.get(""), None);
+
+        cache.insert("", [1_u8; 32]);
+        assert_eq!(cache.get(""), Some([1_u8; 32]));
+        assert_eq!(cache.get("PAT-1"), Some(zero_seed));
+        assert_eq!(cache.get("PAT-99"), None);
+    }
+
+    #[test]
+    fn date_offset_cache_indexes_by_entity_key_and_redacts_debug() {
+        let mut cache = DateOffsetCache::new();
+        assert_eq!(cache.get("PAT-1"), None);
+        assert_eq!(cache.get(""), None);
+
+        cache.insert("PAT-1", -42);
+        cache.insert("", 17);
+        assert_eq!(cache.get("PAT-1"), Some(-42));
+        assert_eq!(cache.get(""), Some(17));
+        assert_eq!(cache.get("PAT-2"), None);
+
+        let dbg = format!("{cache:?}");
+        assert!(dbg.contains("DateOffsetCache"));
+        assert!(dbg.contains("entry_count: 2"));
+        assert!(!dbg.contains("PAT-1"));
+        assert!(!dbg.contains("-42"));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn repeated_entity_keys_compute_once_per_distinct_key_across_date_shift_fakes_and_semi_structured()
+     {
+        use unbak_policy::{ParseErrorFallback, PathMaskRule};
+
+        use crate::date_shift::{civil_from_days, compute_entity_day_offset_opt, days_from_civil};
+        use crate::fake::generate_fake_opt;
+
+        let table_id = TableId::new("dbo", "fact_encounters");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![
+                col_meta(0, "patient_id", LogicalType::Utf8, true),
+                col_meta(1, "dob", LogicalType::Date32, false),
+                col_meta(2, "admit_date", LogicalType::Date32, false),
+                col_meta(3, "first_name", LogicalType::Utf8, false),
+                col_meta(4, "last_name", LogicalType::Utf8, false),
+                col_meta(5, "unlinked_email", LogicalType::Utf8, false),
+                col_meta(6, "payload_json", LogicalType::Utf8, false),
+                col_meta(7, "payload_xml", LogicalType::Utf8, false),
+            ],
+            primary_key: vec!["patient_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+
+        let policy = PolicySpec {
+            subsetting: None,
+            id: "pol-repeated-keys-cache".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
+                table: table_id.clone(),
+                columns: vec![
+                    ColumnPolicy::new("patient_id", ColumnRule::Drop),
+                    ColumnPolicy::new(
+                        "dob",
+                        ColumnRule::DateShift {
+                            key_ref: "k-shift".to_owned(),
+                            max_days: 180,
+                            entity_type: None,
+                            generalize_over_89: false,
+                            consistent_with: None,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "admit_date",
+                        ColumnRule::DateShift {
+                            key_ref: "k-shift".to_owned(),
+                            max_days: 180,
+                            entity_type: None,
+                            generalize_over_89: false,
+                            consistent_with: None,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "first_name",
+                        ColumnRule::Fake {
+                            key_ref: "k-fake".to_owned(),
+                            kind: FakeKind::FirstName,
+                            link_group: Some("person".to_owned()),
+                            consistent_with: None,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "last_name",
+                        ColumnRule::Fake {
+                            key_ref: "k-fake".to_owned(),
+                            kind: FakeKind::LastName,
+                            link_group: Some("person".to_owned()),
+                            consistent_with: None,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "unlinked_email",
+                        ColumnRule::Fake {
+                            key_ref: "k-fake".to_owned(),
+                            kind: FakeKind::Email,
+                            link_group: None,
+                            consistent_with: None,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "payload_json",
+                        ColumnRule::JsonMask {
+                            path_rules: vec![
+                                PathMaskRule {
+                                    path: "$.visit_date".to_owned(),
+                                    rule: Box::new(ColumnRule::DateShift {
+                                        key_ref: "k-shift".to_owned(),
+                                        max_days: 180,
+                                        entity_type: None,
+                                        generalize_over_89: false,
+                                        consistent_with: None,
+                                    }),
+                                },
+                                PathMaskRule {
+                                    path: "$.full_name".to_owned(),
+                                    rule: Box::new(ColumnRule::Fake {
+                                        key_ref: "k-fake".to_owned(),
+                                        kind: FakeKind::FullName,
+                                        link_group: Some("person".to_owned()),
+                                        consistent_with: None,
+                                    }),
+                                },
+                            ],
+                            on_parse_error: ParseErrorFallback::FailRun,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "payload_xml",
+                        ColumnRule::XmlMask {
+                            path_rules: vec![
+                                PathMaskRule {
+                                    path: "//event_date".to_owned(),
+                                    rule: Box::new(ColumnRule::DateShift {
+                                        key_ref: "k-shift".to_owned(),
+                                        max_days: 180,
+                                        entity_type: None,
+                                        generalize_over_89: false,
+                                        consistent_with: None,
+                                    }),
+                                },
+                                PathMaskRule {
+                                    path: "//email".to_owned(),
+                                    rule: Box::new(ColumnRule::Fake {
+                                        key_ref: "k-fake".to_owned(),
+                                        kind: FakeKind::Email,
+                                        link_group: Some("person".to_owned()),
+                                        consistent_with: None,
+                                    }),
+                                },
+                            ],
+                            on_parse_error: ParseErrorFallback::FailRun,
+                        },
+                    ),
+                ],
+                row_rules: vec![],
+                entity_binding: Some(EntityBinding {
+                    table: table_id,
+                    primary_entity: EntityType::Patient,
+                    key_column: "patient_id".to_owned(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+                incremental: None,
+            }],
+            virtual_foreign_keys: Vec::new(),
+        };
+
+        let classifications = BTreeMap::from([
+            ("patient_id".to_owned(), ClassificationLabel::PhiDirect),
+            ("dob".to_owned(), ClassificationLabel::PhiQuasi),
+            ("admit_date".to_owned(), ClassificationLabel::PhiQuasi),
+            ("first_name".to_owned(), ClassificationLabel::PhiDirect),
+            ("last_name".to_owned(), ClassificationLabel::PhiDirect),
+            ("unlinked_email".to_owned(), ClassificationLabel::PhiDirect),
+            ("payload_json".to_owned(), ClassificationLabel::PhiDirect),
+            ("payload_xml".to_owned(), ClassificationLabel::PhiDirect),
+        ]);
+        let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
+        let keys = test_keys().await;
+        let shift_key = keys.get_key("k-shift").await.expect("shift key");
+        let fake_key = keys.get_key("k-fake").await.expect("fake key");
+        let xform = DeidTransform::from_plan(plan, &keys).await.expect("xform");
+
+        // 12 rows, 3 distinct present keys ("PAT-A", "PAT-B", "") across 10 present rows + 2 None rows.
+        let patient_ids: Vec<Option<&str>> = vec![
+            Some("PAT-A"),
+            Some("PAT-B"),
+            Some("PAT-A"),
+            Some(""),
+            None,
+            Some("PAT-B"),
+            Some("PAT-A"),
+            Some(""),
+            None,
+            Some("PAT-A"),
+            Some("PAT-B"),
+            Some("PAT-A"),
+        ];
+        let rows = patient_ids.len();
+        let dobs: Vec<i32> = (0..rows)
+            .map(|i| 10_000 + i32::try_from(i).expect("i32"))
+            .collect();
+        let admits: Vec<i32> = (0..rows)
+            .map(|i| 19_500 + i32::try_from(i).expect("i32"))
+            .collect();
+        let raw_strs = vec!["raw"; rows];
+        let json_docs = vec![r#"{"visit_date":"2024-06-15","full_name":"Orig Name"}"#; rows];
+        let xml_docs = vec![
+            "<enc><event_date>2024-06-20</event_date><email>orig@example.com</email></enc>";
+            rows
+        ];
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("patient_id", DataType::Utf8, true),
+            Field::new("dob", DataType::Date32, false),
+            Field::new("admit_date", DataType::Date32, false),
+            Field::new("first_name", DataType::Utf8, false),
+            Field::new("last_name", DataType::Utf8, false),
+            Field::new("unlinked_email", DataType::Utf8, false),
+            Field::new("payload_json", DataType::Utf8, false),
+            Field::new("payload_xml", DataType::Utf8, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(patient_ids.clone())),
+                Arc::new(Date32Array::from(dobs.clone())),
+                Arc::new(Date32Array::from(admits.clone())),
+                Arc::new(StringArray::from(raw_strs.clone())),
+                Arc::new(StringArray::from(raw_strs.clone())),
+                Arc::new(StringArray::from(raw_strs)),
+                Arc::new(StringArray::from(json_docs)),
+                Arc::new(StringArray::from(xml_docs)),
+            ],
+        )
+        .expect("batch");
+
+        let (out, stats) = xform.apply_inner_with_stats(&batch).expect("apply");
+
+        let distinct_present = 3_usize;
+        let present_rows = 10_usize;
+        // 4 date-shift rules (dob, admit_date, json $.visit_date, xml //event_date):
+        // computed once per distinct present entity key (3), hit on all remaining 37 lookups.
+        assert_eq!(stats.date_shift.computations, distinct_present);
+        assert_eq!(
+            stats.date_shift.cache_hits,
+            present_rows * 4 - distinct_present
+        );
+
+        // Linked "person" group (first_name, last_name, json $.full_name, xml //email): 3 computations, 37 hits.
+        // Unlinked unlinked_email: 3 computations, 7 hits.
+        assert_eq!(stats.fake_seeds.computations, distinct_present * 2);
+        assert_eq!(
+            stats.fake_seeds.cache_hits,
+            (present_rows * 4 - distinct_present) + (present_rows - distinct_present)
+        );
+
+        let out_dob = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .expect("dob");
+        let out_admit = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .expect("admit");
+        let out_first = out
+            .column(2)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("first_name");
+        let out_unlinked = out
+            .column(4)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("unlinked_email");
+        let out_json = out
+            .column(5)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("payload_json");
+
+        let base_json_day = days_from_civil(2024, 6, 15);
+        for (row, ekey) in patient_ids.iter().enumerate() {
+            let expected_offset =
+                compute_entity_day_offset_opt(&EntityType::Patient, *ekey, &shift_key, 180, None);
+            assert_eq!(out_dob.value(row), dobs[row] + expected_offset);
+            assert_eq!(out_admit.value(row), admits[row] + expected_offset);
+
+            assert_eq!(
+                out_first.value(row),
+                generate_fake_opt(
+                    FakeKind::FirstName,
+                    &EntityType::Patient,
+                    *ekey,
+                    "first_name",
+                    Some("person"),
+                    &fake_key,
+                )
+            );
+            assert_eq!(
+                out_unlinked.value(row),
+                generate_fake_opt(
+                    FakeKind::Email,
+                    &EntityType::Patient,
+                    *ekey,
+                    "unlinked_email",
+                    None,
+                    &fake_key,
+                )
+            );
+
+            let (sy, sm, sd) = civil_from_days(base_json_day + expected_offset);
+            let expected_date_str = format!("{sy:04}-{sm:02}-{sd:02}");
+            let v: serde_json::Value = serde_json::from_str(out_json.value(row)).expect("json");
+            assert_eq!(v["visit_date"], expected_date_str);
+        }
+        // Empty string key (row 3) and NULL key (row 4) must not collide.
+        assert_ne!(out_dob.value(3) - dobs[3], out_dob.value(4) - dobs[4]);
+        assert_ne!(out_unlinked.value(3), out_unlinked.value(4));
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn repeated_member_keys_with_entity_links_compute_date_shift_once_per_distinct_member() {
+        use crate::date_shift::compute_entity_day_offset_opt;
+
+        let table_id = TableId::new("dbo", "member_claims_repeated");
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![
+                col_meta(0, "member_id", LogicalType::Utf8, false),
+                col_meta(1, "service_date", LogicalType::Date32, false),
+                col_meta(2, "paid_date", LogicalType::Date32, false),
+            ],
+            primary_key: vec!["member_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let policy = PolicySpec {
+            subsetting: None,
+            id: "pol-member-repeated".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: unbak_policy::TableMode::DeIdentify,
+                table: table_id.clone(),
+                columns: vec![
+                    ColumnPolicy::new("member_id", ColumnRule::Drop),
+                    ColumnPolicy::new(
+                        "service_date",
+                        ColumnRule::DateShift {
+                            key_ref: "k-shift".to_owned(),
+                            max_days: 180,
+                            entity_type: None,
+                            generalize_over_89: false,
+                            consistent_with: None,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "paid_date",
+                        ColumnRule::DateShift {
+                            key_ref: "k-shift".to_owned(),
+                            max_days: 180,
+                            entity_type: None,
+                            generalize_over_89: false,
+                            consistent_with: None,
+                        },
+                    ),
+                ],
+                row_rules: vec![],
+                entity_binding: Some(EntityBinding {
+                    table: table_id,
+                    primary_entity: EntityType::Member,
+                    key_column: "member_id".to_owned(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+                incremental: None,
+            }],
+            virtual_foreign_keys: Vec::new(),
+        };
+        let classifications = BTreeMap::from([
+            ("member_id".to_owned(), ClassificationLabel::PhiDirect),
+            ("service_date".to_owned(), ClassificationLabel::PhiQuasi),
+            ("paid_date".to_owned(), ClassificationLabel::PhiQuasi),
+        ]);
+        let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
+        let keys = test_keys().await;
+        let shift_key = keys.get_key("k-shift").await.expect("shift key");
+
+        let mut links = EntityLinkMap::new();
+        links.insert_member_to_patient("MEM-1", "PAT-99");
+
+        let xform = DeidTransform::from_plan(plan, &keys)
+            .await
+            .expect("xform")
+            .with_entity_links(links.clone());
+
+        let member_ids = vec!["MEM-1", "MEM-2", "MEM-1", "MEM-2", "MEM-1", "MEM-2"];
+        let service_dates = vec![19_000, 19_010, 19_020, 19_030, 19_040, 19_050];
+        let paid_dates = vec![19_005, 19_015, 19_025, 19_035, 19_045, 19_055];
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("member_id", DataType::Utf8, false),
+            Field::new("service_date", DataType::Date32, false),
+            Field::new("paid_date", DataType::Date32, false),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(member_ids.clone())),
+                Arc::new(Date32Array::from(service_dates.clone())),
+                Arc::new(Date32Array::from(paid_dates.clone())),
+            ],
+        )
+        .expect("batch");
+
+        let (out, stats) = xform.apply_inner_with_stats(&batch).expect("apply");
+        assert_eq!(stats.date_shift.computations, 2);
+        assert_eq!(stats.date_shift.cache_hits, 10);
+
+        let out_service = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .expect("service_date");
+        let patient_off = compute_entity_day_offset_opt(
+            &EntityType::Patient,
+            Some("PAT-99"),
+            &shift_key,
+            180,
+            None,
+        );
+        let unlinked_off = compute_entity_day_offset_opt(
+            &EntityType::Member,
+            Some("MEM-2"),
+            &shift_key,
+            180,
+            Some(&links),
+        );
+        for (i, mid) in member_ids.iter().enumerate() {
+            let expected_off = if *mid == "MEM-1" {
+                patient_off
+            } else {
+                unlinked_off
+            };
+            assert_eq!(out_service.value(i), service_dates[i] + expected_off);
+        }
     }
 
     #[tokio::test]
@@ -4143,10 +4751,11 @@ mod tests {
 
         let (out, stats) = xform.apply_inner_with_stats(&batch).expect("apply");
 
-        // 5 distinct linked cache keys * 4 rows = 20 computations;
+        // 5 distinct linked cache keys * 4 rows = 20 linked computations +
+        // 1 unlinked column * 4 unique keys = 4 local computations (24 total);
         // only group_a_last hits group_a_first = 4 cache hits;
-        // unlinked_first stays uncached (0 hits, 0 linked computations).
-        assert_eq!(stats.fake_seeds.computations, 5 * rows);
+        // unlinked_first uses its own local entity-key cache (isolated from linked groups).
+        assert_eq!(stats.fake_seeds.computations, 6 * rows);
         assert_eq!(stats.fake_seeds.cache_hits, rows);
 
         let col_str = |idx: usize| -> &StringArray {
@@ -8266,5 +8875,254 @@ mod tests {
         }
         let r = cov / (vs * vb).sqrt();
         assert!(r > 0.7, "expected strong positive correlation, got r={r}");
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn partitioned_categorical_reuses_encoded_keys_across_columns_and_conditionals() {
+        let table = TableId::new("dbo", "SharedPartitionEncounters");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col_meta(0, "region", LogicalType::Utf8, false),
+                col_meta(1, "dept", LogicalType::Utf8, false),
+                col_meta(2, "flag", LogicalType::Utf8, false),
+                col_meta(3, "cat_a", LogicalType::Utf8, true),
+                col_meta(4, "cat_b", LogicalType::Utf8, true),
+                col_meta(5, "cat_c", LogicalType::Utf8, true),
+                col_meta(6, "cat_region_only", LogicalType::Utf8, true),
+            ],
+            primary_key: Vec::new(),
+            foreign_keys: Vec::new(),
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let shared_rule = || ColumnRule::Categorical {
+            max_categories: Some(64),
+            consistent: true,
+            key_ref: Some("k-fake".into()),
+            consistent_with: None,
+            partition_by: vec!["region".into(), "dept".into()],
+            max_partitions: Some(32),
+        };
+        let spec = PolicySpec {
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            id: "shared-partition-cache".into(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table,
+                columns: vec![
+                    ColumnPolicy::new("region", ColumnRule::Keep),
+                    ColumnPolicy::new("dept", ColumnRule::Keep),
+                    ColumnPolicy::new("flag", ColumnRule::Keep),
+                    ColumnPolicy::new("cat_a", shared_rule()),
+                    ColumnPolicy::new("cat_b", shared_rule()),
+                    ColumnPolicy::new("cat_c", shared_rule()),
+                    ColumnPolicy::new(
+                        "cat_region_only",
+                        ColumnRule::Categorical {
+                            max_categories: Some(64),
+                            consistent: true,
+                            key_ref: Some("k-fake".into()),
+                            consistent_with: None,
+                            partition_by: vec!["region".into()],
+                            max_partitions: Some(32),
+                        },
+                    ),
+                ],
+                row_rules: vec![RowRule::ConditionalColumn {
+                    when: RowPredicate::parse("flag = 'special'").expect("pred"),
+                    column: "cat_a".into(),
+                    rule: ColumnRule::Categorical {
+                        max_categories: Some(64),
+                        consistent: false,
+                        key_ref: None,
+                        consistent_with: None,
+                        partition_by: vec!["region".into(), "dept".into()],
+                        max_partitions: Some(32),
+                    },
+                }],
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                incremental: None,
+            }],
+        };
+
+        let cls = BTreeMap::from([
+            ("region".to_owned(), ClassificationLabel::Public),
+            ("dept".to_owned(), ClassificationLabel::Public),
+            ("flag".to_owned(), ClassificationLabel::Public),
+            ("cat_a".to_owned(), ClassificationLabel::PhiQuasi),
+            ("cat_b".to_owned(), ClassificationLabel::PhiQuasi),
+            ("cat_c".to_owned(), ClassificationLabel::PhiQuasi),
+            ("cat_region_only".to_owned(), ClassificationLabel::PhiQuasi),
+        ]);
+        let table_plan = PolicyCompiler::compile(&spec, &meta, &cls).expect("compile");
+        let keys = test_keys().await;
+        let mut transform = DeidTransform::from_plan(table_plan, &keys).await.unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("region", DataType::Utf8, false),
+            Field::new("dept", DataType::Utf8, false),
+            Field::new("flag", DataType::Utf8, false),
+            Field::new("cat_a", DataType::Utf8, true),
+            Field::new("cat_b", DataType::Utf8, true),
+            Field::new("cat_c", DataType::Utf8, true),
+            Field::new("cat_region_only", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["East", "East", "West", "West"])),
+                Arc::new(StringArray::from(vec!["Cardio", "Cardio", "Onc", "Onc"])),
+                Arc::new(StringArray::from(vec![
+                    "normal", "special", "normal", "special",
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("A1"),
+                    Some("A2"),
+                    Some("A3"),
+                    None,
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("B1"),
+                    None,
+                    Some("B2"),
+                    Some("B3"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("C1"),
+                    Some("C2"),
+                    Some("C3"),
+                    Some("C4"),
+                ])),
+                Arc::new(StringArray::from(vec![
+                    Some("R1"),
+                    Some("R2"),
+                    Some("R3"),
+                    Some("R4"),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let pass1_stats = transform.profile_batch_with_stats(&batch).expect("profile");
+        assert_eq!(
+            pass1_stats.partition_key_encodes, 2,
+            "Pass 1 must encode once per unique partition_by tuple (2 groups across 4 columns)"
+        );
+        transform.finalize_categorical_profiles();
+
+        let (out, pass2_stats) = transform.apply_inner_with_stats(&batch).expect("apply");
+        assert_eq!(
+            pass2_stats.partition_key_encodes, 2,
+            "Pass 2 must encode once per unique partition_by tuple across all columns and conditional slices"
+        );
+        assert_eq!(out.num_rows(), 4);
+        assert!(out.column(3).is_null(3));
+        assert!(out.column(4).is_null(1));
+    }
+
+    #[tokio::test]
+    async fn partitioned_categorical_single_pass_fallback_separates_raw_and_evaluated_keys() {
+        let table = TableId::new("dbo", "FallbackPartitionEncounters");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col_meta(0, "dept", LogicalType::Utf8, false),
+                col_meta(1, "diag", LogicalType::Utf8, true),
+            ],
+            primary_key: Vec::new(),
+            foreign_keys: Vec::new(),
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let spec = PolicySpec {
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            id: "fallback-partition-separation".into(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table,
+                columns: vec![
+                    ColumnPolicy::new(
+                        "dept",
+                        ColumnRule::Categorical {
+                            max_categories: Some(64),
+                            consistent: true,
+                            key_ref: Some("k-fake".into()),
+                            consistent_with: None,
+                            partition_by: Vec::new(),
+                            max_partitions: None,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "diag",
+                        ColumnRule::Categorical {
+                            max_categories: Some(64),
+                            consistent: true,
+                            key_ref: Some("k-fake".into()),
+                            consistent_with: None,
+                            partition_by: vec!["dept".into()],
+                            max_partitions: Some(16),
+                        },
+                    ),
+                ],
+                row_rules: Vec::new(),
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                incremental: None,
+            }],
+        };
+        let cls = BTreeMap::from([
+            ("dept".to_owned(), ClassificationLabel::PhiQuasi),
+            ("diag".to_owned(), ClassificationLabel::PhiQuasi),
+        ]);
+        let table_plan = PolicyCompiler::compile(&spec, &meta, &cls).expect("compile");
+        let keys = test_keys().await;
+        // Intentionally skip profile_batch / finalize_categorical_profiles to exercise single-pass fallback.
+        let transform = DeidTransform::from_plan(table_plan, &keys).await.unwrap();
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("dept", DataType::Utf8, false),
+            Field::new("diag", DataType::Utf8, true),
+        ]));
+        let batch = RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(StringArray::from(vec!["Cardio", "Onc"])),
+                Arc::new(StringArray::from(vec![Some("I10"), Some("C50")])),
+            ],
+        )
+        .unwrap();
+
+        let (out, stats) = transform.apply_inner_with_stats(&batch).expect("apply");
+        // Single-pass fallback encodes raw ("dept", false) for profiling and evaluated ("dept", true) for resampling.
+        assert_eq!(stats.partition_key_encodes, 2);
+        let out_dept = out
+            .column(0)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let out_diag = out
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        // Each row's diagnosis must come from the partition bucket matching its evaluated department.
+        for row in 0..out.num_rows() {
+            match out_dept.value(row) {
+                "Cardio" => assert_eq!(out_diag.value(row), "I10"),
+                "Onc" => assert_eq!(out_diag.value(row), "C50"),
+                other => panic!("unexpected evaluated dept {other}"),
+            }
+        }
     }
 }
