@@ -3136,10 +3136,8 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.type(within(connForm).getByLabelText(/backup uri/i), 'sample.bak');
     await user.click(within(connForm).getByRole('button', { name: /test connection/i }));
 
-    // Transitions into Running on worker once first poll returns leased status.
-    expect(
-      await within(connForm).findByText(/partial check · running on worker/i),
-    ).toBeInTheDocument();
+    // Transitions into Verifying on worker once first poll returns leased status.
+    expect(await within(connForm).findByText(/^verifying on worker$/i)).toBeInTheDocument();
     expect(within(connForm).getByText('worker-local-1')).toBeInTheDocument();
     expect(
       within(connForm).getByText(
@@ -3228,16 +3226,39 @@ describe('ConnectionsSnapshotsScreen', () => {
           ],
         }),
       ),
-      http.get(`${API_BASE}/probe-jobs/:job_id`, ({ params }) =>
-        HttpResponse.json({
+      http.get(`${API_BASE}/probe-jobs/:job_id`, ({ params }) => {
+        const isSink = params.job_id === sinkJobId;
+        return HttpResponse.json({
           id: String(params.job_id),
-          target_kind: params.job_id === sinkJobId ? 'sink' : 'connection',
-          connector_kind: params.job_id === sinkJobId ? 'clickhouse' : 'mssql-bak',
-          status: 'pending',
+          target_kind: isSink ? 'sink' : 'connection',
+          connector_kind: isSink ? 'clickhouse' : 'mssql-bak',
+          status: 'completed',
           steps: [],
+          result: {
+            ok: false,
+            status: 'warning',
+            total_latency_ms: isSink ? 5008 : 5005,
+            job_id: String(params.job_id),
+            steps: [
+              {
+                name: 'Configuration',
+                status: 'pass',
+                message: isSink ? 'ClickHouse endpoint verified' : 'Local backup path verified',
+                latency_ms: 0,
+              },
+              {
+                name: 'Worker verification',
+                status: 'warning',
+                message:
+                  'Live worker verification timed out; no active worker leased this probe job',
+                latency_ms: isSink ? 5008 : 5005,
+              },
+            ],
+          },
           created_at: '2026-12-21T00:00:00Z',
-        }),
-      ),
+          finished_at: '2026-12-21T00:00:05Z',
+        });
+      }),
     );
 
     renderAppAs('riley.operator', 'connections');

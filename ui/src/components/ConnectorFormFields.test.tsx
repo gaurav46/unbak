@@ -1560,6 +1560,385 @@ describe('TestResultBox', () => {
     await user.click(retryWorkerButton);
     expect(onRetry).toHaveBeenCalledTimes(1);
   });
+
+  it('guards queued worker probes with neutral Queued for worker pill, hidden Save without live verification, disabled Queued… button, and omitted preflight latency', async () => {
+    const user = userEvent.setup();
+    const jobId = '00000000-0000-4000-8099-000000000901';
+    const onRetry = vi.fn();
+    const onSaveWithoutLiveVerification = vi.fn();
+
+    server.use(
+      http.get(`${API_BASE}/probe-jobs/${jobId}`, () =>
+        HttpResponse.json({
+          id: jobId,
+          target_kind: 'connection',
+          connector_kind: 'postgres',
+          status: 'pending',
+          steps: [],
+          created_at: '2026-12-21T00:00:00Z',
+        }),
+      ),
+    );
+
+    renderTestResultBox(
+      {
+        ok: false,
+        status: 'warning',
+        total_latency_ms: 47,
+        job_id: jobId,
+        steps: [
+          { name: 'Config Validation', status: 'pass', message: 'Syntax valid', latency_ms: 2 },
+          {
+            name: 'Worker verification',
+            status: 'warning',
+            message: 'Queued for worker execution',
+            latency_ms: 45,
+          },
+        ],
+      },
+      { onRetry, onSaveWithoutLiveVerification },
+    );
+
+    const card = screen.getByTestId('test-result-box');
+    const pill = within(card).getByText('Queued for worker');
+    expect(pill).toHaveClass('border-sky-200', 'bg-sky-50', 'text-sky-800');
+    expect(within(card).queryByText('Partial check')).not.toBeInTheDocument();
+    expect(within(card).queryByText('47 ms')).not.toBeInTheDocument();
+    expect(
+      within(card).queryByRole('button', { name: /save without live verification/i }),
+    ).not.toBeInTheDocument();
+
+    const queuedButton = within(card).getByRole('button', { name: /queued…/i });
+    expect(queuedButton).toHaveAttribute('aria-disabled', 'true');
+    expect(queuedButton).toHaveAttribute('aria-busy', 'true');
+    await user.click(queuedButton);
+    expect(onRetry).not.toHaveBeenCalled();
+
+    // Remains guarded after poll confirms status === 'pending'.
+    await waitFor(() => {
+      expect(within(card).getByText('Queued for worker')).toBeInTheDocument();
+    });
+    expect(within(card).queryByText('47 ms')).not.toBeInTheDocument();
+    expect(
+      within(card).queryByRole('button', { name: /save without live verification/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('guards leased worker probes with neutral Verifying on worker pill, worker badge, hidden Save without live verification, disabled Verifying… button, and omitted preflight latency', async () => {
+    const user = userEvent.setup();
+    const jobId = '00000000-0000-4000-8099-000000000902';
+    const onRetry = vi.fn();
+    const onSaveWithoutLiveVerification = vi.fn();
+
+    server.use(
+      http.get(`${API_BASE}/probe-jobs/${jobId}`, () =>
+        HttpResponse.json({
+          id: jobId,
+          target_kind: 'connection',
+          connector_kind: 'postgres',
+          status: 'leased',
+          lease_owner: 'worker-us-east-01',
+          steps: [
+            {
+              name: 'Network Reachability',
+              status: 'pass',
+              message: 'TCP connection succeeded',
+              latency_ms: 14,
+            },
+          ],
+          created_at: '2026-12-21T00:00:00Z',
+        }),
+      ),
+    );
+
+    renderTestResultBox(
+      {
+        ok: false,
+        status: 'warning',
+        total_latency_ms: 63,
+        job_id: jobId,
+        steps: [
+          {
+            name: 'Network Reachability',
+            status: 'pass',
+            message: 'TCP connection succeeded',
+            latency_ms: 14,
+          },
+          { name: 'SSH Tunnel', status: 'skipped', message: 'Pending worker lease' },
+          {
+            name: 'Worker verification',
+            status: 'warning',
+            message: 'Queued for worker execution',
+            latency_ms: 49,
+          },
+        ],
+      },
+      { onRetry, onSaveWithoutLiveVerification },
+    );
+
+    const card = screen.getByTestId('test-result-box');
+    const pill = await within(card).findByText('Verifying on worker');
+    expect(pill).toHaveClass('border-sky-200', 'bg-sky-50', 'text-sky-800');
+    expect(within(card).getByText('worker-us-east-01')).toBeInTheDocument();
+    expect(within(card).queryByText('63 ms')).not.toBeInTheDocument();
+    expect(
+      within(card).queryByRole('button', { name: /save without live verification/i }),
+    ).not.toBeInTheDocument();
+
+    const verifyingButton = within(card).getByRole('button', { name: /verifying…/i });
+    expect(verifyingButton).toHaveAttribute('aria-disabled', 'true');
+    expect(verifyingButton).toHaveAttribute('aria-busy', 'true');
+    await user.click(verifyingButton);
+    expect(onRetry).not.toHaveBeenCalled();
+
+    // SSH Tunnel step is synthesized as running before TLS & Credentials.
+    const items = within(card).getAllByRole('listitem');
+    expect(items[1]).toHaveTextContent('SSH Tunnel');
+    expect(within(items[1]!).getByText('Running')).toHaveClass('sr-only');
+    expect(items[2]).toHaveTextContent('TLS & Credentials');
+    expect(items[2]).toHaveTextContent('Waiting for SSH Tunnel');
+  });
+
+  it('preserves SSH Tunnel as warning and TLS & Credentials as skipped when polling pauses before SSH Tunnel completes', async () => {
+    setProbePollTimeoutMs(80);
+    const jobId = '00000000-0000-4000-8099-000000000903';
+    const onRetry = vi.fn();
+    const onSaveWithoutLiveVerification = vi.fn();
+
+    server.use(
+      http.get(`${API_BASE}/probe-jobs/${jobId}`, () =>
+        HttpResponse.json({
+          id: jobId,
+          target_kind: 'connection',
+          connector_kind: 'postgres',
+          status: 'leased',
+          lease_owner: 'worker-us-east-01',
+          steps: [
+            {
+              name: 'Network Reachability',
+              status: 'pass',
+              message: 'TCP connection succeeded',
+              latency_ms: 14,
+            },
+          ],
+          created_at: '2026-12-21T00:00:00Z',
+        }),
+      ),
+    );
+
+    renderTestResultBox(
+      {
+        ok: false,
+        status: 'warning',
+        total_latency_ms: 14,
+        job_id: jobId,
+        worker_id: 'worker-us-east-01',
+        steps: [
+          {
+            name: 'Network Reachability',
+            status: 'pass',
+            message: 'TCP connection succeeded',
+            latency_ms: 14,
+          },
+          { name: 'SSH Tunnel', status: 'skipped', message: 'Pending worker lease' },
+          {
+            name: 'Worker verification',
+            status: 'warning',
+            message: 'Running on worker',
+            latency_ms: 0,
+          },
+        ],
+      },
+      { onRetry, onSaveWithoutLiveVerification },
+    );
+
+    const card = screen.getByTestId('test-result-box');
+    expect(await within(card).findByText('Status check timed out')).toBeInTheDocument();
+
+    const items = within(card).getAllByRole('listitem');
+    expect(items).toHaveLength(4);
+    expect(items[1]).toHaveTextContent('SSH Tunnel');
+    expect(within(items[1]!).getByText('Warning')).toHaveClass('sr-only');
+    expect(items[1]).toHaveTextContent('Last known state before status check stopped');
+
+    expect(items[2]).toHaveTextContent('TLS & Credentials');
+    expect(within(items[2]!).getByText('Skipped')).toHaveClass('sr-only');
+    expect(items[2]).toHaveTextContent('Waiting for SSH Tunnel');
+
+    expect(items[3]).toHaveTextContent('Read Access');
+    expect(within(items[3]!).getByText('Skipped')).toHaveClass('sr-only');
+
+    expect(
+      within(card).getByRole('button', { name: /save without live verification/i }),
+    ).toBeEnabled();
+    expect(within(card).getByRole('button', { name: /retry check/i })).toBeEnabled();
+    expect(within(card).getByRole('button', { name: /re-run connection test/i })).toBeEnabled();
+  });
+
+  it('renders settled partial checks with amber Partial check pill, Save without live verification, and Retry on Worker', async () => {
+    const user = userEvent.setup();
+    const onRetry = vi.fn();
+    const onSaveWithoutLiveVerification = vi.fn();
+
+    renderTestResultBox(
+      {
+        ok: false,
+        status: 'warning',
+        total_latency_ms: 33,
+        steps: [
+          { name: 'Config Validation', status: 'pass', message: 'Syntax valid', latency_ms: 3 },
+          {
+            name: 'TLS & Credentials',
+            status: 'warning',
+            message: 'No secret attached; live auth skipped',
+            latency_ms: 30,
+          },
+        ],
+      },
+      { onRetry, onSaveWithoutLiveVerification },
+    );
+
+    const card = screen.getByTestId('test-result-box');
+    const pill = within(card).getByText('Partial check');
+    expect(pill).toHaveClass('border-amber-200', 'bg-amber-50', 'text-amber-800');
+    expect(within(card).getByText('33 ms')).toBeInTheDocument();
+    expect(
+      within(card).getByRole('button', { name: /save without live verification/i }),
+    ).toBeEnabled();
+
+    const retryButton = within(card).getByRole('button', { name: /retry on worker/i });
+    await user.click(retryButton);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('labels settled passed probes as Re-run test, shows worker total latency, and hides Save without live verification', async () => {
+    const user = userEvent.setup();
+    const jobId = '00000000-0000-4000-8099-000000000904';
+    const onRetry = vi.fn();
+    const onSaveWithoutLiveVerification = vi.fn();
+
+    server.use(
+      http.get(`${API_BASE}/probe-jobs/${jobId}`, () =>
+        HttpResponse.json({
+          id: jobId,
+          target_kind: 'connection',
+          connector_kind: 'postgres',
+          status: 'completed',
+          lease_owner: 'worker-us-east-01',
+          steps: [],
+          result: {
+            ok: true,
+            status: 'pass',
+            total_latency_ms: 128,
+            job_id: jobId,
+            worker_id: 'worker-us-east-01',
+            steps: [
+              { name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 8 },
+              { name: 'TLS & Credentials', status: 'pass', message: 'TLS OK', latency_ms: 60 },
+              { name: 'Read Access', status: 'pass', message: 'SELECT 1 OK', latency_ms: 60 },
+            ],
+          },
+          created_at: '2026-12-21T00:00:00Z',
+          finished_at: '2026-12-21T00:00:01Z',
+        }),
+      ),
+    );
+
+    renderTestResultBox(
+      {
+        ok: false,
+        status: 'warning',
+        total_latency_ms: 12,
+        job_id: jobId,
+        steps: [
+          { name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 8 },
+          { name: 'Worker verification', status: 'warning', message: 'Queued', latency_ms: 4 },
+        ],
+      },
+      { onRetry, onSaveWithoutLiveVerification },
+    );
+
+    const card = screen.getByTestId('test-result-box');
+    expect(await within(card).findByText('Verification passed')).toBeInTheDocument();
+    expect(within(card).getByText('128 ms')).toBeInTheDocument();
+    expect(within(card).queryByText('12 ms')).not.toBeInTheDocument();
+    expect(
+      within(card).queryByRole('button', { name: /save without live verification/i }),
+    ).not.toBeInTheDocument();
+
+    const rerunButton = within(card).getByRole('button', { name: /^re-run test$/i });
+    await user.click(rerunButton);
+    expect(onRetry).toHaveBeenCalledTimes(1);
+  });
+
+  it('sums step latencies or omits header latency instead of falling back to initial.total_latency_ms when terminal probeJob lacks result', async () => {
+    const completedWithStepsJobId = '00000000-0000-4000-8099-000000000905';
+    const failedWithoutLatencyJobId = '00000000-0000-4000-8099-000000000906';
+
+    server.use(
+      http.get(`${API_BASE}/probe-jobs/${completedWithStepsJobId}`, () =>
+        HttpResponse.json({
+          id: completedWithStepsJobId,
+          target_kind: 'connection',
+          connector_kind: 'postgres',
+          status: 'completed',
+          lease_owner: 'worker-01',
+          result: null,
+          steps: [
+            { name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 11 },
+            { name: 'TLS & Credentials', status: 'pass', message: 'TLS OK', latency_ms: 29 },
+          ],
+          created_at: '2026-12-21T00:00:00Z',
+          finished_at: '2026-12-21T00:00:01Z',
+        }),
+      ),
+      http.get(`${API_BASE}/probe-jobs/${failedWithoutLatencyJobId}`, () =>
+        HttpResponse.json({
+          id: failedWithoutLatencyJobId,
+          target_kind: 'connection',
+          connector_kind: 'postgres',
+          status: 'failed',
+          lease_owner: 'worker-01',
+          error_detail: 'Connection refused by database host',
+          result: null,
+          steps: [],
+          created_at: '2026-12-21T00:00:00Z',
+          finished_at: '2026-12-21T00:00:01Z',
+        }),
+      ),
+    );
+
+    const first = renderTestResultBox({
+      ok: false,
+      status: 'warning',
+      total_latency_ms: 999,
+      job_id: completedWithStepsJobId,
+      steps: [
+        { name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 11 },
+        { name: 'Worker verification', status: 'warning', message: 'Queued', latency_ms: 988 },
+      ],
+    });
+
+    expect(await within(first.container).findByText('Verification passed')).toBeInTheDocument();
+    expect(within(first.container).getByText('40 ms')).toBeInTheDocument();
+    expect(within(first.container).queryByText('999 ms')).not.toBeInTheDocument();
+    first.unmount();
+
+    const second = renderTestResultBox({
+      ok: false,
+      status: 'warning',
+      total_latency_ms: 888,
+      job_id: failedWithoutLatencyJobId,
+      steps: [
+        { name: 'Config Validation', status: 'pass', message: 'Valid', latency_ms: 10 },
+        { name: 'Worker verification', status: 'warning', message: 'Queued', latency_ms: 878 },
+      ],
+    });
+
+    expect(await within(second.container).findByText('Verification failed')).toBeInTheDocument();
+    expect(within(second.container).queryByText('888 ms')).not.toBeInTheDocument();
+    expect(within(second.container).queryByText(/\b\d+\s*ms\b/)).not.toBeInTheDocument();
+  });
 });
 
 describe('UrlAliasConflictNotice focus restoration', () => {
