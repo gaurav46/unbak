@@ -1,36 +1,29 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
-import {
-  ArrowRight,
-  Calculator,
-  CircleExclamationPoint,
-  RefreshCw,
-  ShieldCheck,
-  Sigma,
-  X,
-} from 'lucide-react';
-import { previewPolicyColumns } from '../api/hooks';
+import { useId, useMemo, useRef, useState } from 'react';
+import { Calculator, RefreshCw, Sigma, X } from 'lucide-react';
 import type {
   AlgebraicNullPolicy,
-  CatalogColumn,
   CatalogTable,
   ClassificationLabel,
   DivisionByZeroBehavior,
   EmptyGroupFallback,
   PolicyColumnRule,
   PolicyEnvironment,
-  PolicyPreviewRequest,
-  PolicyPreviewResponse,
   PolicyTableRule,
   PolicyVirtualForeignKey,
-  TransformParams,
 } from '../api/types';
-import {
-  isNumericColumnType,
-  validateAlgebraicExpression,
-  validateCrossTableSumConfig,
-} from '../lib/algebraicParser';
-import { formatColumnActionLabel } from '../lib/transformParams';
+import { validateAlgebraicExpression, validateCrossTableSumConfig } from '../lib/algebraicParser';
 import { ActionButton, OutlinedButton } from './FormControls';
+import {
+  buildNumericTransformParams,
+  buildParentCatalogColumnsMap,
+  discoverParentJoinOptions,
+  formatNumericTableKey,
+  getChildNumericColumns,
+  NumericRuleEditorSection,
+  resolveEffectiveChildColumn,
+  type NumericRuleDraftValues,
+  type NumericRuleMode,
+} from './NumericRuleEditorSection';
 import { ScrollableRegion } from './ScrollableRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
 import { UnsavedChangesDialog } from './UnsavedChangesDialog';
@@ -50,40 +43,6 @@ export interface NumericRuleDrawerProps {
   onApply: (patch: Partial<PolicyColumnRule>) => void;
   onClose: () => void;
   returnFocusRef?: React.RefObject<HTMLElement | null>;
-}
-
-type NumericRuleMode = 'cross_table_sum' | 'algebraic';
-
-interface DiscoveredJoinOption {
-  id: string;
-  childTable: string;
-  childTableShort: string;
-  childKeyColumns: string[];
-  parentKeyColumns: string[];
-  foreignKeyName: string;
-  isVirtual: boolean;
-  label: string;
-}
-
-interface PreviewState {
-  dataKey: string | null;
-  rows: PolicyPreviewResponse['rows'] | null;
-  error: string | null;
-  fetching: boolean;
-}
-
-const INITIAL_PREVIEW: PreviewState = {
-  dataKey: null,
-  rows: null,
-  error: null,
-  fetching: false,
-};
-
-const OPERATORS: readonly string[] = ['+', '-', '*', '/', '(', ')'];
-const PREVIEW_DEBOUNCE_MS = 280;
-
-function formatTableKey(schema: string, table: string): string {
-  return `${schema}.${table}`;
 }
 
 export function NumericRuleDrawer({
@@ -107,58 +66,19 @@ export function NumericRuleDrawer({
 
   const initialMode: NumericRuleMode =
     columnRule.action === 'cross_table_sum' ? 'cross_table_sum' : 'algebraic';
-  const parentTableKey = formatTableKey(tableRule.schema_name, tableRule.table_name);
+  const parentTableKey = formatNumericTableKey(tableRule.schema_name, tableRule.table_name);
 
   // Discover all FK relationships (catalog + virtual) pointing to this parent table.
-  const joinOptions = useMemo<DiscoveredJoinOption[]>(() => {
-    const out: DiscoveredJoinOption[] = [];
-    const seen = new Set<string>();
-
-    if (catalogTables) {
-      for (const [childKey, catTable] of catalogTables.entries()) {
-        if (childKey === parentTableKey) continue;
-        for (const fk of catTable.foreign_keys ?? []) {
-          const refKey = formatTableKey(fk.referenced_schema, fk.referenced_table);
-          if (refKey !== parentTableKey) continue;
-          const id = `${childKey}::${fk.constraint_name}`;
-          if (seen.has(id)) continue;
-          seen.add(id);
-          out.push({
-            id,
-            childTable: childKey,
-            childTableShort: catTable.table_name,
-            childKeyColumns: [...fk.columns],
-            parentKeyColumns: [...fk.referenced_columns],
-            foreignKeyName: fk.constraint_name,
-            isVirtual: false,
-            label: `${catTable.table_name}.${fk.columns.join(', ')} → ${tableRule.table_name}.${fk.referenced_columns.join(', ')} (FK)`,
-          });
-        }
-      }
-    }
-
-    for (const vfk of virtualForeignKeys) {
-      const refKey = formatTableKey(vfk.parent_schema, vfk.parent_table);
-      if (refKey !== parentTableKey) continue;
-      const childKey = formatTableKey(vfk.child_schema, vfk.child_table);
-      const fkLabelName = vfk.name ?? `vfk_${vfk.child_table}_${vfk.parent_table}`;
-      const id = `${childKey}::${fkLabelName}`;
-      if (seen.has(id)) continue;
-      seen.add(id);
-      out.push({
-        id,
-        childTable: childKey,
-        childTableShort: vfk.child_table,
-        childKeyColumns: [...vfk.child_columns],
-        parentKeyColumns: [...vfk.parent_columns],
-        foreignKeyName: fkLabelName,
-        isVirtual: true,
-        label: `${vfk.child_table}.${vfk.child_columns.join(', ')} → ${tableRule.table_name}.${vfk.parent_columns.join(', ')} (Virtual FK)`,
-      });
-    }
-
-    return out;
-  }, [catalogTables, virtualForeignKeys, parentTableKey, tableRule.table_name]);
+  const joinOptions = useMemo(
+    () =>
+      discoverParentJoinOptions({
+        parentTableKey,
+        parentTableName: tableRule.table_name,
+        catalogTables,
+        virtualForeignKeys,
+      }),
+    [parentTableKey, tableRule.table_name, catalogTables, virtualForeignKeys],
+  );
 
   // Initial state for Cross-Table Sum
   const defaultJoin = joinOptions[0] ?? null;
@@ -195,96 +115,58 @@ export function NumericRuleDrawer({
 
   const [unsavedOpen, setUnsavedOpen] = useState(false);
   const [previewRefreshNonce, setPreviewRefreshNonce] = useState(0);
-  const [previewState, setPreviewState] = useState<PreviewState>(INITIAL_PREVIEW);
-
-  // Distinct child tables available for Cross-Table Sum dropdown.
-  const childTableOptions = useMemo(() => {
-    const map = new Map<string, string>();
-    for (const opt of joinOptions) {
-      map.set(opt.childTable, opt.childTableShort);
-    }
-    if (childTable && !map.has(childTable)) {
-      const short = childTable.includes('.')
-        ? childTable.split('.').slice(1).join('.')
-        : childTable;
-      map.set(childTable, short);
-    }
-    return Array.from(map.entries()).map(([fullKey, shortName]) => ({ fullKey, shortName }));
-  }, [joinOptions, childTable]);
-
-  // Joins matching the currently selected child table.
-  const joinsForSelectedChild = useMemo(
-    () => joinOptions.filter((o) => o.childTable === childTable),
-    [joinOptions, childTable],
-  );
+  const [previewFetching, setPreviewFetching] = useState(false);
 
   // Numeric columns on the selected child table.
-  const childNumericColumns = useMemo(() => {
-    if (!childTable) return [];
-    const childPolicy = allTables.find(
-      (t) =>
-        formatTableKey(t.schema_name, t.table_name) === childTable || t.table_name === childTable,
-    );
-    const childCatalog = catalogTables?.get(childTable);
-    const ruleByCol = new Map((childPolicy?.columns ?? []).map((c) => [c.column, c]));
-
-    if (childCatalog) {
-      return childCatalog.columns
-        .filter((c) => {
-          const rule = ruleByCol.get(c.name);
-          if (rule?.action === 'drop') return false;
-          if (childKeyColumns.includes(c.name) && c.is_primary_key) return false;
-          return isNumericColumnType(c.logical_type || c.native_type);
-        })
-        .map((c) => ({
-          name: c.name,
-          typeLabel: (c.native_type || c.logical_type || 'NUMERIC').toUpperCase(),
-          ruleLabel: formatColumnActionLabel(ruleByCol.get(c.name)?.action ?? 'keep'),
-        }));
-    }
-
-    return (childPolicy?.columns ?? [])
-      .filter((c) => c.action !== 'drop')
-      .map((c) => ({
-        name: c.column,
-        typeLabel: 'NUMERIC',
-        ruleLabel: formatColumnActionLabel(c.action),
-      }));
-  }, [childTable, allTables, catalogTables, childKeyColumns]);
+  const childNumericColumns = useMemo(
+    () =>
+      getChildNumericColumns({
+        childTable,
+        childKeyColumns,
+        allTables,
+        catalogTables,
+      }),
+    [childTable, childKeyColumns, allTables, catalogTables],
+  );
 
   // Auto-select first numeric column when childTable changes and current childColumn isn't present.
-  const effectiveChildColumn = useMemo(() => {
-    if (childColumn && childNumericColumns.some((c) => c.name === childColumn)) {
-      return childColumn;
-    }
-    return childNumericColumns[0]?.name ?? childColumn;
-  }, [childColumn, childNumericColumns]);
+  const effectiveChildColumn = useMemo(
+    () => resolveEffectiveChildColumn(childColumn, childNumericColumns),
+    [childColumn, childNumericColumns],
+  );
 
   // Catalog columns map for the current parent table (used in Algebraic mode).
-  const parentCatalogColumns = useMemo<ReadonlyMap<string, CatalogColumn>>(() => {
-    const cat = catalogTables?.get(parentTableKey);
-    if (!cat) return new Map();
-    return new Map(cat.columns.map((c) => [c.name, c]));
-  }, [catalogTables, parentTableKey]);
+  const parentCatalogColumns = useMemo(
+    () => buildParentCatalogColumnsMap({ parentTableKey, catalogTables }),
+    [parentTableKey, catalogTables],
+  );
 
-  // Numeric sibling columns for Algebraic chip insertion.
-  const numericSiblingChips = useMemo(() => {
-    return tableRule.columns
-      .filter((c) => {
-        if (c.column === columnRule.column) return false;
-        if (c.action === 'drop') return false;
-        const meta = parentCatalogColumns.get(c.column);
-        if (meta) {
-          return isNumericColumnType(meta.logical_type || meta.native_type);
-        }
-        return true;
-      })
-      .map((c) => ({
-        column: c.column,
-        actionLabel: formatColumnActionLabel(c.action),
-        typeLabel: parentCatalogColumns.get(c.column)?.native_type?.toUpperCase() ?? null,
-      }));
-  }, [tableRule.columns, columnRule.column, parentCatalogColumns]);
+  const draftValues = useMemo<NumericRuleDraftValues>(
+    () => ({
+      childTable,
+      childColumn: effectiveChildColumn,
+      childKeyColumns,
+      parentKeyColumns,
+      foreignKeyName,
+      onEmptyGroup,
+      expression,
+      algebraicOnNull,
+      onDivideByZero,
+      preserveNulls,
+    }),
+    [
+      childTable,
+      effectiveChildColumn,
+      childKeyColumns,
+      parentKeyColumns,
+      foreignKeyName,
+      onEmptyGroup,
+      expression,
+      algebraicOnNull,
+      onDivideByZero,
+      preserveNulls,
+    ],
+  );
 
   // Validation
   const algebraicValidation = useMemo(
@@ -340,10 +222,6 @@ export function NumericRuleDrawer({
 
   const isValid =
     mode === 'cross_table_sum' ? crossTableValidation.valid : algebraicValidation.valid;
-  const activeErrors =
-    mode === 'cross_table_sum' ? crossTableValidation.errors : algebraicValidation.errors;
-  const activeWarnings =
-    mode === 'cross_table_sum' ? crossTableValidation.warnings : algebraicValidation.warnings;
 
   const isDirty =
     mode !== initialMode ||
@@ -357,122 +235,18 @@ export function NumericRuleDrawer({
         algebraicOnNull !== initAlgOnNull ||
         onDivideByZero !== initDivZero);
 
-  // Build preview payload
-  const previewDraftKey = useMemo(
-    () =>
-      JSON.stringify({
-        mode,
-        childTable,
-        effectiveChildColumn,
-        childKeyColumns,
-        parentKeyColumns,
-        onEmptyGroup,
-        expression,
-        algebraicOnNull,
-        onDivideByZero,
-        preserveNulls,
-        previewRefreshNonce,
-      }),
-    [
-      mode,
-      childTable,
-      effectiveChildColumn,
-      childKeyColumns,
-      parentKeyColumns,
-      onEmptyGroup,
-      expression,
-      algebraicOnNull,
-      onDivideByZero,
-      preserveNulls,
-      previewRefreshNonce,
-    ],
-  );
-
-  useEffect(() => {
-    if (!canPreview || !isValid) return;
-    const controller = new AbortController();
-    const timer = window.setTimeout(() => {
-      void (async () => {
-        setPreviewState((prev) => ({ ...prev, fetching: true, error: null }));
-        try {
-          const draftParams: TransformParams =
-            mode === 'cross_table_sum'
-              ? {
-                  child_table: childTable,
-                  child_column: effectiveChildColumn,
-                  child_key_columns: childKeyColumns,
-                  parent_key_columns: parentKeyColumns,
-                  ...(foreignKeyName ? { foreign_key_name: foreignKeyName } : {}),
-                  on_empty_group: onEmptyGroup,
-                  preserve_nulls: preserveNulls,
-                }
-              : {
-                  expression,
-                  algebraic_on_null: algebraicOnNull,
-                  on_divide_by_zero: onDivideByZero,
-                  preserve_nulls: preserveNulls,
-                };
-
-          const updatedCols = tableRule.columns.map((c) =>
-            c.column === columnRule.column
-              ? { ...c, action: mode, transform_params: draftParams }
-              : c,
-          );
-          const req: PolicyPreviewRequest = {
-            snapshot_id: snapshotId,
-            table_rule: {
-              ...tableRule,
-              columns: updatedCols,
-            },
-            column: columnRule.column,
-            use_unmasked: false,
-          };
-          const resp = await previewPolicyColumns(policyId, req, controller.signal);
-          if (!controller.signal.aborted) {
-            setPreviewState({
-              dataKey: previewDraftKey,
-              rows: resp.rows ?? [],
-              error: null,
-              fetching: false,
-            });
-          }
-        } catch (err) {
-          if (!controller.signal.aborted) {
-            setPreviewState({
-              dataKey: previewDraftKey,
-              rows: null,
-              error: err instanceof Error ? err.message : 'Preview unavailable',
-              fetching: false,
-            });
-          }
-        }
-      })();
-    }, PREVIEW_DEBOUNCE_MS);
-
-    return () => {
-      window.clearTimeout(timer);
-      controller.abort();
-    };
-  }, [
-    canPreview,
-    isValid,
-    mode,
-    childTable,
-    effectiveChildColumn,
-    childKeyColumns,
-    parentKeyColumns,
-    foreignKeyName,
-    onEmptyGroup,
-    expression,
-    algebraicOnNull,
-    onDivideByZero,
-    preserveNulls,
-    policyId,
-    snapshotId,
-    tableRule,
-    columnRule.column,
-    previewDraftKey,
-  ]);
+  const handleChangeValues = (patch: Partial<NumericRuleDraftValues>) => {
+    if (patch.childTable !== undefined) setChildTable(patch.childTable);
+    if (patch.childColumn !== undefined) setChildColumn(patch.childColumn);
+    if (patch.childKeyColumns !== undefined) setChildKeyColumns(patch.childKeyColumns);
+    if (patch.parentKeyColumns !== undefined) setParentKeyColumns(patch.parentKeyColumns);
+    if (patch.foreignKeyName !== undefined) setForeignKeyName(patch.foreignKeyName);
+    if (patch.onEmptyGroup !== undefined) setOnEmptyGroup(patch.onEmptyGroup);
+    if (patch.expression !== undefined) setExpression(patch.expression);
+    if (patch.algebraicOnNull !== undefined) setAlgebraicOnNull(patch.algebraicOnNull);
+    if (patch.onDivideByZero !== undefined) setOnDivideByZero(patch.onDivideByZero);
+    if (patch.preserveNulls !== undefined) setPreserveNulls(patch.preserveNulls);
+  };
 
   const handleChildTableChange = (nextChildTable: string) => {
     setChildTable(nextChildTable);
@@ -494,65 +268,15 @@ export function NumericRuleDrawer({
     setForeignKeyName(selected.foreignKeyName);
   };
 
-  const insertTokenAtCaret = useCallback(
-    (token: string) => {
-      const el = exprInputRef.current;
-      if (!el) {
-        setExpression((prev) => (prev.trim() ? `${prev} ${token}` : token));
-        return;
-      }
-      const start = el.selectionStart ?? expression.length;
-      const end = el.selectionEnd ?? expression.length;
-      const before = expression.slice(0, start);
-      const after = expression.slice(end);
-      const needsLeadingSpace = before.length > 0 && !/\s|\($/.test(before);
-      const needsTrailingSpace = after.length > 0 && !/^\s|\)/.test(after);
-      const insertion = `${needsLeadingSpace ? ' ' : ''}${token}${needsTrailingSpace ? ' ' : ''}`;
-      const next = before + insertion + after;
-      const nextCaret = before.length + insertion.length;
-      setExpression(next);
-      window.requestAnimationFrame(() => {
-        if (el.isConnected) {
-          el.focus();
-          el.setSelectionRange(nextCaret, nextCaret);
-        }
-      });
-    },
-    [expression],
-  );
-
   const handleApply = () => {
     if (!editable || !isValid) return;
-    if (mode === 'cross_table_sum') {
-      const nextParams: TransformParams = {
-        child_table: childTable,
-        child_column: effectiveChildColumn,
-        child_key_columns: childKeyColumns,
-        parent_key_columns: parentKeyColumns,
-        ...(foreignKeyName ? { foreign_key_name: foreignKeyName } : {}),
-        on_empty_group: onEmptyGroup,
-        preserve_nulls: preserveNulls,
-      };
-      onApply({
-        action: 'cross_table_sum',
-        key_name: null,
-        preset_id: null,
-        transform_params: nextParams,
-      });
-    } else {
-      const nextParams: TransformParams = {
-        expression: expression.trim(),
-        algebraic_on_null: algebraicOnNull,
-        on_divide_by_zero: onDivideByZero,
-        preserve_nulls: preserveNulls,
-      };
-      onApply({
-        action: 'algebraic',
-        key_name: null,
-        preset_id: null,
-        transform_params: nextParams,
-      });
-    }
+    const nextParams = buildNumericTransformParams(mode, draftValues, { trimExpression: true });
+    onApply({
+      action: mode,
+      key_name: null,
+      preset_id: null,
+      transform_params: nextParams,
+    });
     onClose();
   };
 
@@ -563,17 +287,6 @@ export function NumericRuleDrawer({
     }
     onClose();
   };
-
-  const childTableDisplay =
-    childTableOptions.find((o) => o.fullKey === childTable)?.shortName ||
-    childTable ||
-    'child_table';
-  const parentKeyDisplay = parentKeyColumns[0] ?? 'id';
-
-  const selectedJoinId =
-    joinsForSelectedChild.find((j) => j.foreignKeyName === foreignKeyName)?.id ??
-    joinsForSelectedChild[0]?.id ??
-    '';
 
   return (
     <>
@@ -647,396 +360,39 @@ export function NumericRuleDrawer({
 
         {/* Scrollable body */}
         <ScrollableRegion ariaLabelledBy={titleId} className="flex-1 space-y-5 px-5 py-4">
-          {mode === 'cross_table_sum' ? (
-            <>
-              {/* Two-wave execution strip */}
-              <div className="rounded-lg border border-outline bg-surface-muted/60 p-3.5">
-                <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
-                  <span className="inline-flex items-center gap-1.5 rounded-md border border-outline bg-white px-2.5 py-1 text-ink">
-                    <span className="h-1.5 w-1.5 rounded-full bg-brand" />
-                    Wave 1: {childTableDisplay} (masked)
-                  </span>
-                  <ArrowRight className="h-3.5 w-3.5 text-ink-muted" />
-                  <span className="inline-flex items-center gap-1.5 rounded-md bg-emerald-100 px-2.5 py-1 font-medium text-emerald-950">
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-700" />
-                    Wave 2: {tableRule.table_name} (rollup)
-                  </span>
-                </div>
-                <p className="mt-2.5 flex items-center gap-1.5 text-xs text-ink-muted">
-                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-700" />
-                  Runs before sink write on ClickHouse and Iceberg
-                </p>
-              </div>
-
-              {/* Child table */}
-              <div>
-                <label
-                  htmlFor={`${titleId}-child-table`}
-                  className="mb-1.5 block text-xs font-medium text-ink"
-                >
-                  Child table
-                </label>
-                <select
-                  id={`${titleId}-child-table`}
-                  value={childTable}
-                  disabled={!editable || childTableOptions.length === 0}
-                  onChange={(e) => handleChildTableChange(e.target.value)}
-                  className="w-full rounded-md border border-outline bg-white px-3 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20 disabled:bg-surface-muted"
-                >
-                  {childTableOptions.length === 0 ? (
-                    <option value="">No child tables with FK to {tableRule.table_name}</option>
-                  ) : (
-                    childTableOptions.map((opt) => (
-                      <option key={opt.fullKey} value={opt.fullKey}>
-                        {opt.shortName}
-                      </option>
-                    ))
-                  )}
-                </select>
-              </div>
-
-              {/* Join relationship */}
-              <div>
-                <label
-                  htmlFor={`${titleId}-join-fk`}
-                  className="mb-1.5 block text-xs font-medium text-ink"
-                >
-                  Join relationship
-                </label>
-                <select
-                  id={`${titleId}-join-fk`}
-                  value={selectedJoinId}
-                  disabled={!editable || joinsForSelectedChild.length === 0}
-                  onChange={(e) => handleJoinChange(e.target.value)}
-                  className="w-full rounded-md border border-outline bg-white px-3 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20 disabled:bg-surface-muted"
-                >
-                  {joinsForSelectedChild.length === 0 ? (
-                    <option value="">
-                      {childKeyColumns.length > 0
-                        ? `${childTableDisplay}.${childKeyColumns.join(', ')} → ${tableRule.table_name}.${parentKeyColumns.join(', ')}`
-                        : 'No foreign-key relationship discovered'}
-                    </option>
-                  ) : (
-                    joinsForSelectedChild.map((j) => (
-                      <option key={j.id} value={j.id}>
-                        {j.label}
-                      </option>
-                    ))
-                  )}
-                </select>
-              </div>
-
-              {/* Child numeric column */}
-              <div>
-                <label
-                  htmlFor={`${titleId}-child-col`}
-                  className="mb-1.5 block text-xs font-medium text-ink"
-                >
-                  Child numeric column
-                </label>
-                <select
-                  id={`${titleId}-child-col`}
-                  value={effectiveChildColumn}
-                  disabled={!editable || childNumericColumns.length === 0}
-                  onChange={(e) => setChildColumn(e.target.value)}
-                  className="w-full rounded-md border border-outline bg-white px-3 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20 disabled:bg-surface-muted"
-                >
-                  {childNumericColumns.length === 0 ? (
-                    <option value="">No numeric columns available</option>
-                  ) : (
-                    childNumericColumns.map((col) => (
-                      <option key={col.name} value={col.name}>
-                        {col.name} · {col.typeLabel} · {col.ruleLabel}
-                      </option>
-                    ))
-                  )}
-                </select>
-              </div>
-
-              {/* Empty group fallback */}
-              <fieldset>
-                <legend className="mb-2 text-xs font-medium text-ink">Empty group fallback</legend>
-                <div className="flex items-center gap-6">
-                  <label className="inline-flex cursor-pointer items-center gap-2 font-mono text-xs text-ink">
-                    <input
-                      type="radio"
-                      name={`${titleId}-empty-group`}
-                      value="zero"
-                      checked={onEmptyGroup === 'zero'}
-                      disabled={!editable}
-                      onChange={() => setOnEmptyGroup('zero')}
-                      className="h-4 w-4 accent-emerald-800"
-                    />
-                    0.00
-                  </label>
-                  <label className="inline-flex cursor-pointer items-center gap-2 font-mono text-xs text-ink">
-                    <input
-                      type="radio"
-                      name={`${titleId}-empty-group`}
-                      value="null"
-                      checked={onEmptyGroup === 'null'}
-                      disabled={!editable}
-                      onChange={() => setOnEmptyGroup('null')}
-                      className="h-4 w-4 accent-emerald-800"
-                    />
-                    NULL
-                  </label>
-                </div>
-              </fieldset>
-            </>
-          ) : (
-            <>
-              {/* Algebraic expression input */}
-              <div>
-                <label
-                  htmlFor={`${titleId}-expr`}
-                  className="mb-1.5 block text-xs font-medium text-ink"
-                >
-                  Arithmetic formula
-                </label>
-                <textarea
-                  ref={exprInputRef}
-                  id={`${titleId}-expr`}
-                  rows={3}
-                  value={expression}
-                  disabled={!editable}
-                  onChange={(e) => setExpression(e.target.value)}
-                  placeholder="e.g. subtotal + tax"
-                  spellCheck={false}
-                  className="w-full rounded-md border border-outline bg-white px-3 py-2 font-mono text-xs text-ink placeholder:text-ink-muted/60 focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20 disabled:bg-surface-muted"
-                />
-                <p className="mt-1 text-[11px] text-ink-muted">
-                  Evaluated natively in Arrow using checked exact arithmetic on post-masked sibling
-                  columns.
-                </p>
-              </div>
-
-              {/* Quick operators + numeric sibling chips */}
-              <div className="space-y-2.5">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="mr-1 text-[11px] font-medium text-ink-muted">Operators:</span>
-                  {OPERATORS.map((op) => (
-                    <button
-                      key={op}
-                      type="button"
-                      disabled={!editable}
-                      onClick={() => insertTokenAtCaret(op)}
-                      className="rounded border border-outline bg-surface-muted px-2 py-0.5 font-mono text-xs font-medium text-ink transition-colors hover:border-brand hover:bg-white disabled:opacity-50"
-                    >
-                      {op}
-                    </button>
-                  ))}
-                </div>
-                {numericSiblingChips.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="mr-1 text-[11px] font-medium text-ink-muted">
-                      Numeric siblings:
-                    </span>
-                    {numericSiblingChips.map((chip) => (
-                      <button
-                        key={chip.column}
-                        type="button"
-                        disabled={!editable}
-                        onClick={() => insertTokenAtCaret(chip.column)}
-                        className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50/70 px-2.5 py-0.5 font-mono text-[11px] text-emerald-950 transition-colors hover:border-emerald-400 hover:bg-emerald-100 disabled:opacity-50"
-                      >
-                        <span>{chip.column}</span>
-                        <span className="text-emerald-700/80">· {chip.actionLabel}</span>
-                      </button>
-                    ))}
-                  </div>
-                )}
-              </div>
-
-              {/* Null & divide-by-zero behavior */}
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label
-                    htmlFor={`${titleId}-alg-null`}
-                    className="mb-1.5 block text-xs font-medium text-ink"
-                  >
-                    On NULL sibling
-                  </label>
-                  <select
-                    id={`${titleId}-alg-null`}
-                    value={algebraicOnNull}
-                    disabled={!editable}
-                    onChange={(e) => setAlgebraicOnNull(e.target.value as AlgebraicNullPolicy)}
-                    className="w-full rounded-md border border-outline bg-white px-2.5 py-2 text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20"
-                  >
-                    <option value="propagate_null">Propagate NULL</option>
-                    <option value="zero">Treat NULL as 0</option>
-                  </select>
-                </div>
-                <div>
-                  <label
-                    htmlFor={`${titleId}-div-zero`}
-                    className="mb-1.5 block text-xs font-medium text-ink"
-                  >
-                    On divide by zero
-                  </label>
-                  <select
-                    id={`${titleId}-div-zero`}
-                    value={onDivideByZero}
-                    disabled={!editable}
-                    onChange={(e) => setOnDivideByZero(e.target.value as DivisionByZeroBehavior)}
-                    className="w-full rounded-md border border-outline bg-white px-2.5 py-2 text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20"
-                  >
-                    <option value="null">Return NULL</option>
-                    <option value="error">Fail run</option>
-                  </select>
-                </div>
-              </div>
-            </>
-          )}
-
-          {/* Preserve source NULLs */}
-          <label className="flex cursor-pointer items-center gap-2 text-xs text-ink">
-            <input
-              type="checkbox"
-              checked={preserveNulls}
-              disabled={!editable}
-              onChange={(e) => setPreserveNulls(e.target.checked)}
-              className="h-3.5 w-3.5 rounded accent-emerald-800"
-            />
-            Preserve NULLs when source target value is NULL
-          </label>
-
-          {/* Validation errors / warnings */}
-          {activeErrors.length > 0 && (
-            <div
-              role="alert"
-              className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-900"
-            >
-              <div className="flex items-start gap-2">
-                <CircleExclamationPoint className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
-                <ul className="space-y-1">
-                  {activeErrors.map((err) => (
-                    <li key={err}>{err}</li>
-                  ))}
-                </ul>
-              </div>
-            </div>
-          )}
-          {activeWarnings.length > 0 && activeErrors.length === 0 && (
-            <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-              {activeWarnings.map((w) => (
-                <p key={w}>{w}</p>
-              ))}
-            </div>
-          )}
-
-          {/* Live preview table */}
-          <div>
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-xs font-medium text-ink">Live preview</span>
-              <span className="text-[11px] text-ink-muted">
-                {previewState.fetching ? 'Computing…' : 'Sampled from staging'}
-              </span>
-            </div>
-
-            <div className="overflow-hidden rounded-lg border border-outline bg-white">
-              {mode === 'cross_table_sum' ? (
-                <table className="w-full border-collapse text-left font-mono text-xs">
-                  <thead>
-                    <tr className="border-b border-outline bg-surface-muted/70 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
-                      <th className="px-3 py-2">{parentKeyDisplay.toUpperCase()}</th>
-                      <th className="px-3 py-2">MASKED CHILD COUNT</th>
-                      <th className="px-3 py-2 text-right">
-                        RECOMPUTED {columnRule.column.toUpperCase()}
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-outline/60 tabular-nums">
-                    {previewState.rows && previewState.rows.length > 0 ? (
-                      previewState.rows.slice(0, 4).map((row, idx) => {
-                        const pkCell = row.cells[parentKeyDisplay];
-                        const targetCell = row.cells[columnRule.column];
-                        return (
-                          <tr key={idx}>
-                            <td className="px-3 py-2 text-ink">
-                              {pkCell?.output ?? pkCell?.input ?? `${1042 + idx * 47}`}
-                            </td>
-                            <td className="px-3 py-2 text-ink-muted">
-                              {targetCell?.output === null || targetCell?.output === '0.00'
-                                ? '0 rows'
-                                : `${Math.max(1, 4 - idx)} rows`}
-                            </td>
-                            <td className="px-3 py-2 text-right font-medium text-ink">
-                              {targetCell?.output ?? (onEmptyGroup === 'null' ? 'NULL' : '0.00')}
-                            </td>
-                          </tr>
-                        );
-                      })
-                    ) : (
-                      <tr>
-                        <td
-                          colSpan={3}
-                          className="px-3 py-4 text-center font-sans text-xs text-ink-muted"
-                        >
-                          {previewState.error
-                            ? previewState.error
-                            : 'Configure join and child column to preview recomputed rollups.'}
-                        </td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
-              ) : (
-                <table className="w-full border-collapse text-left font-mono text-xs">
-                  <thead>
-                    <tr className="border-b border-outline bg-surface-muted/70 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
-                      <th className="px-3 py-2">ROW</th>
-                      <th className="px-3 py-2">SOURCE {columnRule.column.toUpperCase()}</th>
-                      <th className="px-3 py-2 text-right">
-                        COMPUTED {columnRule.column.toUpperCase()}
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-outline/60 tabular-nums">
-                    {previewState.rows && previewState.rows.length > 0 ? (
-                      previewState.rows.slice(0, 4).map((row, idx) => {
-                        const targetCell = row.cells[columnRule.column];
-                        return (
-                          <tr key={idx}>
-                            <td className="px-3 py-2 text-ink-muted">#{idx + 1}</td>
-                            <td className="px-3 py-2 text-ink-muted">
-                              {targetCell?.input ?? 'NULL'}
-                            </td>
-                            <td className="px-3 py-2 text-right font-medium text-ink">
-                              {targetCell?.output ?? 'NULL'}
-                            </td>
-                          </tr>
-                        );
-                      })
-                    ) : (
-                      <tr>
-                        <td
-                          colSpan={3}
-                          className="px-3 py-4 text-center font-sans text-xs text-ink-muted"
-                        >
-                          {previewState.error
-                            ? previewState.error
-                            : 'Enter a valid formula to preview recomputed values.'}
-                        </td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
-              )}
-            </div>
-          </div>
+          <NumericRuleEditorSection
+            policyId={policyId}
+            snapshotId={snapshotId}
+            tableRule={tableRule}
+            columnRule={columnRule}
+            mode={mode}
+            values={draftValues}
+            joinOptions={joinOptions}
+            childNumericColumns={childNumericColumns}
+            parentCatalogColumns={parentCatalogColumns}
+            algebraicValidation={algebraicValidation}
+            crossTableValidation={crossTableValidation}
+            editable={editable}
+            canPreview={canPreview}
+            showLivePreview
+            previewRefreshNonce={previewRefreshNonce}
+            onPreviewFetchingChange={setPreviewFetching}
+            exprInputRef={exprInputRef}
+            onChangeValues={handleChangeValues}
+            onSelectChildTable={handleChildTableChange}
+            onSelectJoin={handleJoinChange}
+          />
         </ScrollableRegion>
 
         {/* Sticky footer */}
         <div className="flex items-center justify-between border-t border-outline bg-white px-5 py-3.5">
           <button
             type="button"
-            disabled={!canPreview || !isValid || previewState.fetching}
+            disabled={!canPreview || !isValid || previewFetching}
             onClick={() => setPreviewRefreshNonce((n) => n + 1)}
             className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-800 transition-colors hover:text-emerald-950 disabled:opacity-40"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${previewState.fetching ? 'animate-spin' : ''}`} />
+            <RefreshCw className={`h-3.5 w-3.5 ${previewFetching ? 'animate-spin' : ''}`} />
             Refresh preview
           </button>
           <div className="flex items-center gap-2">
@@ -1052,6 +408,7 @@ export function NumericRuleDrawer({
         open={unsavedOpen}
         title="Discard numeric rule changes?"
         description="You have unsaved changes to this numeric rule configuration."
+        canSave={isValid}
         saving={false}
         saveError={null}
         onStay={() => setUnsavedOpen(false)}

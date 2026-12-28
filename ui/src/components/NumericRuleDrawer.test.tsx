@@ -221,4 +221,68 @@ describe('NumericRuleDrawer', () => {
     expect(applied?.transform_params?.algebraic_on_null).toBe('propagate_null');
     expect(applied?.transform_params?.on_divide_by_zero).toBe('null');
   });
+
+  it('blocks Apply rule and renders alert when algebraic expression or cross-table join is invalid', () => {
+    const onApply = vi.fn();
+    const onClose = vi.fn();
+    const totalSalesCol = customersTable.columns[3]!;
+
+    const { unmount } = render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="lower-env"
+        tableRule={customersTable}
+        columnRule={{
+          ...totalSalesCol,
+          action: 'algebraic',
+          transform_params: { expression: 'total_sales + 1' },
+        }}
+        allTables={[customersTable, transactionsTable]}
+        catalogTables={catalogTables}
+        editable
+        canPreview
+        onApply={onApply}
+        onClose={onClose}
+      />,
+    );
+
+    expect(screen.getByRole('alert').textContent).toMatch(/self-cycle/i);
+    const applyBtn = screen.getByRole<HTMLButtonElement>('button', { name: 'Apply rule' });
+    expect(applyBtn.disabled).toBe(true);
+    fireEvent.click(applyBtn);
+    expect(onApply).not.toHaveBeenCalled();
+
+    unmount();
+
+    render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="lower-env"
+        tableRule={customersTable}
+        columnRule={{
+          ...totalSalesCol,
+          action: 'cross_table_sum',
+          transform_params: {
+            child_table: '',
+            child_column: '',
+            child_key_columns: [],
+            parent_key_columns: [],
+          },
+        }}
+        allTables={[customersTable]}
+        catalogTables={new Map()}
+        editable
+        canPreview
+        onApply={onApply}
+        onClose={onClose}
+      />,
+    );
+
+    expect(screen.getByRole('alert').textContent).toMatch(/select a child table/i);
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Apply rule' }).disabled).toBe(
+      true,
+    );
+  });
 });

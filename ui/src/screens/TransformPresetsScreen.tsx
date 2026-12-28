@@ -116,14 +116,17 @@ const FORBIDDEN_SECRET_KEYS = new Set([
 
 const VALID_ACTIONS = new Set<string>(POLICY_COLUMN_ACTIONS);
 
-const COMPOSITE_ACTIONS: ReadonlySet<ColumnAction> = new Set([
+const NON_LEAF_ACTIONS: ReadonlySet<ColumnAction> = new Set([
   'json_mask',
   'xml_mask',
   'regex_mask',
+  'algebraic',
+  'cross_table_sum',
+  'template',
 ]);
 
-function isCompositeAction(action: ColumnAction): boolean {
-  return COMPOSITE_ACTIONS.has(action);
+function isNonLeafAction(action: ColumnAction): boolean {
+  return NON_LEAF_ACTIONS.has(action);
 }
 
 function formatParamsSummary(params: TransformParams | null | undefined): string {
@@ -828,7 +831,7 @@ export function TransformPresetsScreen({
       return;
     }
     const flushedParams =
-      !isCompositeAction(draftAction) && flushParamsRef.current
+      !isNonLeafAction(draftAction) && flushParamsRef.current
         ? flushParamsRef.current()
         : draftParams;
     const sanitizedParams = stripConsistentWithFromParams(
@@ -1090,7 +1093,7 @@ export function TransformPresetsScreen({
   const deletePolicyCount = deleteUsage?.affected_policy_count ?? 0;
   const editorPending = createPreset.isPending || updatePreset.isPending;
 
-  const isEditingComposite = editorMode === 'edit' && isCompositeAction(draftAction);
+  const isEditingNonLeaf = editorMode === 'edit' && isNonLeafAction(draftAction);
   const modalActionOptions: readonly ColumnAction[] =
     editorMode === 'edit' && !LEAF_COLUMN_ACTIONS.includes(draftAction)
       ? [draftAction, ...LEAF_COLUMN_ACTIONS]
@@ -1841,7 +1844,7 @@ export function TransformPresetsScreen({
             <Select
               {...controlProps}
               value={draftAction}
-              disabled={isEditingComposite}
+              disabled={isEditingNonLeaf}
               onChange={(e) => handleActionChange(e.target.value as ColumnAction)}
               className="w-full rounded-lg px-3 py-2 text-sm"
             >
@@ -1894,11 +1897,13 @@ export function TransformPresetsScreen({
               </p>
             </div>
           )}
-          {isEditingComposite ? (
+          {isEditingNonLeaf ? (
             <p className="text-xs leading-relaxed text-slate-600">
-              Composite transform rules ({formatColumnActionLabel(draftAction)}) must be edited in
-              the Policy Editor drawer. Saving here updates preset metadata while preserving its
-              existing rules.
+              {draftAction === 'algebraic' ||
+              draftAction === 'cross_table_sum' ||
+              draftAction === 'template'
+                ? `Table-contextual transform rules (${formatColumnActionLabel(draftAction)}) must be edited in the Policy Editor drawer. Saving here updates preset metadata while preserving its existing rules.`
+                : `Composite transform rules (${formatColumnActionLabel(draftAction)}) must be edited in the Policy Editor drawer. Saving here updates preset metadata while preserving its existing rules.`}
             </p>
           ) : (
             <LeafTransformParamsEditor
