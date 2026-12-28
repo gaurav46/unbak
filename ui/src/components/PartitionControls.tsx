@@ -39,16 +39,21 @@ function parseStrictInteger(raw: string): number | null {
 }
 
 /**
- * Returns sibling columns eligible for `partition_by`: excludes the current column and
- * already-selected columns, keeping only `keep`, `categorical`, or hidden (`action === undefined`)
- * columns.
+ * Returns sibling columns eligible for `partition_by`: excludes already-selected columns and,
+ * by default, excludes `currentColumnName` while keeping `keep`, `categorical`, or hidden
+ * (`action === undefined`) columns. Pass `isEligible` to override the column eligibility rule
+ * (for example, `event_timestamps` guardrails).
  */
 export function filterEligiblePartitionColumns<T extends PartitionColumnOption>(
   tableColumns: readonly T[],
   currentColumnName: string | undefined,
   selectedPartitionBy: readonly string[],
+  isEligible?: (col: T) => boolean,
 ): T[] {
   const selectedSet = new Set(selectedPartitionBy);
+  if (isEligible) {
+    return tableColumns.filter((col) => !selectedSet.has(col.name) && isEligible(col));
+  }
   return tableColumns.filter(
     (col) =>
       col.name !== currentColumnName &&
@@ -149,9 +154,9 @@ export function updateMaxPartitionsParams(
   };
 }
 
-export interface PartitionByFieldProps {
+export interface PartitionByFieldProps<T extends PartitionColumnOption = PartitionColumnOption> {
   selectedColumns: readonly string[];
-  tableColumns: readonly PartitionColumnOption[];
+  tableColumns: readonly T[];
   currentColumnName?: string;
   editable: boolean;
   selectId?: string;
@@ -161,11 +166,30 @@ export interface PartitionByFieldProps {
   showOptionalBadge?: boolean;
   /** Optional helper text rendered below the Select picker. */
   helperText?: ReactNode;
+  /** Optional `data-testid` applied to the helper text paragraph. */
+  helperTextTestId?: string;
+  /**
+   * Optional custom column blocker (e.g. `event_timestamps` guardrails).
+   * - Picker options include only unselected columns where this returns `null`.
+   * - Selected chips where this returns a non-null reason render with invalid styling,
+   *   `data-invalid="true"`, `title={reason}`, and an inline `role="alert"` summary linked
+   *   to the `<Select>` via `aria-describedby`.
+   */
+  getColumnBlockReason?: (columnName: string, column: T | undefined) => string | null;
+  /**
+   * Whether eligible columns with `action === undefined` append ` (hidden)` in `<option>` labels.
+   * Defaults to `true`.
+   */
+  showHiddenActionLabel?: boolean;
+  /** Optional ID for the invalid-selected-columns alert container. */
+  invalidAlertId?: string;
+  /** Optional `data-testid` for the invalid-selected-columns alert container. */
+  invalidAlertTestId?: string;
   onAddColumn: (columnName: string) => void;
   onRemoveColumn: (columnName: string) => void;
 }
 
-export function PartitionByField({
+export function PartitionByField<T extends PartitionColumnOption = PartitionColumnOption>({
   selectedColumns,
   tableColumns,
   currentColumnName,
@@ -175,11 +199,18 @@ export function PartitionByField({
   selectClassName,
   showOptionalBadge = false,
   helperText,
+  helperTextTestId,
+  getColumnBlockReason,
+  showHiddenActionLabel = true,
+  invalidAlertId,
+  invalidAlertTestId,
   onAddColumn,
   onRemoveColumn,
-}: PartitionByFieldProps) {
+}: PartitionByFieldProps<T>) {
   const generatedSelectId = useId();
+  const generatedInvalidAlertId = useId();
   const resolvedSelectId = selectId ?? generatedSelectId;
+  const resolvedInvalidAlertId = invalidAlertId ?? generatedInvalidAlertId;
   const partitionAddSelectRef = useRef<HTMLSelectElement | null>(null);
   const { armRemovalFocus, getItemRef } = useListRemovalFocus({
     itemCount: selectedColumns.length,
@@ -191,7 +222,24 @@ export function PartitionByField({
     tableColumns,
     currentColumnName,
     selectedColumns,
+    getColumnBlockReason ? (col) => getColumnBlockReason(col.name, col) === null : undefined,
   );
+
+  const tableColumnsByName = getColumnBlockReason
+    ? new Map(tableColumns.map((col) => [col.name, col]))
+    : null;
+  const invalidSelectedEntries = getColumnBlockReason
+    ? selectedColumns
+        .map((colName) => ({
+          columnName: colName,
+          reason: getColumnBlockReason(colName, tableColumnsByName?.get(colName.trim())),
+        }))
+        .filter((entry): entry is { columnName: string; reason: string } => entry.reason !== null)
+    : [];
+  const invalidReasonByName = new Map(
+    invalidSelectedEntries.map((entry) => [entry.columnName, entry.reason]),
+  );
+  const hasInvalidSelections = invalidSelectedEntries.length > 0;
 
   return (
     <div className="space-y-1.5">
@@ -214,28 +262,54 @@ export function PartitionByField({
           role="list"
           aria-label="Selected partition columns"
         >
-          {selectedColumns.map((colName, index) => (
-            <span
-              key={colName}
-              role="listitem"
-              className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-800"
-            >
-              <span className="font-mono text-[11px]">{colName}</span>
-              {editable && (
-                <button
-                  ref={getItemRef(index)}
-                  type="button"
-                  onClick={() => {
-                    armRemovalFocus(index);
-                    onRemoveColumn(colName);
-                  }}
-                  aria-label={`Remove partition column ${colName}`}
-                  className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-indigo-600 hover:bg-indigo-100 hover:text-indigo-900 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-indigo-500"
-                >
-                  ×
-                </button>
-              )}
-            </span>
+          {selectedColumns.map((colName, index) => {
+            const invalidReason = invalidReasonByName.get(colName) ?? null;
+            return (
+              <span
+                key={colName}
+                role="listitem"
+                data-invalid={invalidReason ? 'true' : undefined}
+                title={invalidReason ?? undefined}
+                className={
+                  invalidReason
+                    ? 'inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-2 py-0.5 text-xs font-medium text-rose-800'
+                    : 'inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-800'
+                }
+              >
+                <span className="font-mono text-[11px]">{colName}</span>
+                {editable && (
+                  <button
+                    ref={getItemRef(index)}
+                    type="button"
+                    onClick={() => {
+                      armRemovalFocus(index);
+                      onRemoveColumn(colName);
+                    }}
+                    aria-label={`Remove partition column ${colName}`}
+                    className={
+                      invalidReason
+                        ? 'ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-rose-600 hover:bg-rose-100 hover:text-rose-900 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-rose-500'
+                        : 'ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-indigo-600 hover:bg-indigo-100 hover:text-indigo-900 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-indigo-500'
+                    }
+                  >
+                    ×
+                  </button>
+                )}
+              </span>
+            );
+          })}
+        </div>
+      )}
+
+      {hasInvalidSelections && (
+        <div
+          id={resolvedInvalidAlertId}
+          role="alert"
+          data-testid={invalidAlertTestId}
+          className="space-y-1 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] font-medium text-rose-800"
+        >
+          {invalidSelectedEntries.map((entry) => (
+            <p key={entry.columnName}>{entry.reason}</p>
           ))}
         </div>
       )}
@@ -244,8 +318,9 @@ export function PartitionByField({
         ref={partitionAddSelectRef}
         id={resolvedSelectId}
         disabled={!editable || eligiblePartitionColumns.length === 0}
+        invalid={hasInvalidSelections}
+        aria-describedby={hasInvalidSelections ? resolvedInvalidAlertId : undefined}
         value=""
-        aria-label="Add partition column"
         onChange={(e) => {
           if (e.target.value) {
             onAddColumn(e.target.value);
@@ -259,12 +334,20 @@ export function PartitionByField({
         {eligiblePartitionColumns.map((col) => (
           <option key={col.name} value={col.name}>
             {col.name}
-            {col.action === undefined ? ' (hidden)' : ` (${col.action})`}
+            {col.action !== undefined
+              ? ` (${col.action})`
+              : showHiddenActionLabel
+                ? ' (hidden)'
+                : ''}
             {col.dataType ? ` · ${col.dataType}` : ''}
           </option>
         ))}
       </Select>
-      {helperText && <p className="text-[11px] text-slate-500 leading-snug">{helperText}</p>}
+      {helperText && (
+        <p data-testid={helperTextTestId} className="text-[11px] text-slate-500 leading-snug">
+          {helperText}
+        </p>
+      )}
     </div>
   );
 }

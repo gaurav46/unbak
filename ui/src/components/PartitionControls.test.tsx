@@ -42,6 +42,17 @@ describe('PartitionControls helpers', () => {
         'hidden_region',
       ]);
     });
+
+    it('supports custom eligibility predicates while still excluding already-selected columns', () => {
+      const eligible = filterEligiblePartitionColumns(
+        SAMPLE_COLUMNS,
+        'target_col',
+        ['department'],
+        (col) =>
+          col.name !== 'target_col' && (col.action === 'keep' || col.action === 'categorical'),
+      );
+      expect(eligible.map((col) => col.name)).toEqual(['age_band']);
+    });
   });
 
   describe('validateMaxPartitionsDraft', () => {
@@ -174,7 +185,8 @@ describe('PartitionByField', () => {
     expect(screen.getByText('Optional')).toBeInTheDocument();
     expect(screen.getByText('Resamples within each unique tuple.')).toBeInTheDocument();
 
-    const addSelect = screen.getByLabelText('Add partition column');
+    const addSelect = screen.getByRole('combobox', { name: 'Partition by' });
+    expect(addSelect).not.toHaveAttribute('aria-label');
     expect(
       Array.from(addSelect.querySelectorAll('option')).map((opt) => opt.getAttribute('value')),
     ).toEqual(['', 'hidden_region']);
@@ -198,7 +210,7 @@ describe('PartitionByField', () => {
     await user.click(removeHidden);
     expect(screen.getByLabelText('Remove partition column age_band')).toHaveFocus();
 
-    // Remove the final chip -> focus falls back to the Add partition column select
+    // Remove the final chip -> focus falls back to the Partition by select
     const removeAgeBand = screen.getByLabelText('Remove partition column age_band');
     removeAgeBand.focus();
     await user.click(removeAgeBand);
@@ -222,7 +234,79 @@ describe('PartitionByField', () => {
     );
 
     expect(screen.queryByLabelText('Remove partition column department')).toBeNull();
-    expect(screen.getByLabelText('Add partition column')).toBeDisabled();
+    const partitionSelect = screen.getByRole('combobox', { name: 'Partition by' });
+    expect(partitionSelect).not.toHaveAttribute('aria-label');
+    expect(partitionSelect).toBeDisabled();
+  });
+
+  it('supports custom column block reasons, invalid-chip styling, alert aria-describedby linkage, and option label suppression', async () => {
+    const user = userEvent.setup();
+
+    function InvalidChipHarness() {
+      const [selected, setSelected] = useState<string[]>(['department', 'hidden_region']);
+      return (
+        <PartitionByField
+          selectedColumns={selected}
+          tableColumns={SAMPLE_COLUMNS}
+          currentColumnName="target_col"
+          editable
+          selectId="event-ts-partition-select"
+          invalidAlertId="event-ts-partition-error"
+          invalidAlertTestId="event-timestamps-partition-by-error"
+          helperText="Only included keep or categorical columns are eligible."
+          helperTextTestId="event-timestamps-partition-by-hint"
+          showHiddenActionLabel={false}
+          getColumnBlockReason={(columnName, column) => {
+            if (columnName === 'target_col') return 'Cannot partition by self.';
+            if (!column || column.action === undefined) {
+              return `Column ${columnName} is hidden and cannot be used.`;
+            }
+            if (column.action !== 'keep' && column.action !== 'categorical') {
+              return `Column ${columnName} has unsupported action ${column.action}.`;
+            }
+            return null;
+          }}
+          labelClassName="block text-xs"
+          selectClassName="w-full"
+          onAddColumn={(col) => setSelected((prev) => [...prev, col])}
+          onRemoveColumn={(col) => setSelected((prev) => prev.filter((item) => item !== col))}
+        />
+      );
+    }
+
+    render(<InvalidChipHarness />);
+
+    const select = screen.getByRole('combobox', { name: 'Partition by' });
+    expect(select).not.toHaveAttribute('aria-label');
+    expect(
+      Array.from(select.querySelectorAll('option')).map((opt) => opt.getAttribute('value')),
+    ).toEqual(['', 'age_band']);
+    expect(screen.getByTestId('event-timestamps-partition-by-hint')).toHaveTextContent(
+      'Only included keep or categorical columns are eligible.',
+    );
+
+    // Valid chip has no data-invalid; invalid chip has data-invalid="true" and title
+    const listItems = screen.getAllByRole('listitem');
+    expect(listItems[0]).not.toHaveAttribute('data-invalid');
+    expect(listItems[1]).toHaveAttribute('data-invalid', 'true');
+    expect(listItems[1]).toHaveAttribute(
+      'title',
+      'Column hidden_region is hidden and cannot be used.',
+    );
+
+    // Inline alert is rendered and linked from the Select via aria-describedby
+    const alert = screen.getByTestId('event-timestamps-partition-by-error');
+    expect(alert).toHaveAttribute('role', 'alert');
+    expect(alert).toHaveAttribute('id', 'event-ts-partition-error');
+    expect(alert).toHaveTextContent('Column hidden_region is hidden and cannot be used.');
+    expect(select).toHaveAttribute('aria-invalid', 'true');
+    expect(select).toHaveAttribute('aria-describedby', 'event-ts-partition-error');
+
+    // Removing the invalid chip clears the alert and aria-describedby linkage
+    await user.click(screen.getByRole('button', { name: 'Remove partition column hidden_region' }));
+    expect(screen.queryByTestId('event-timestamps-partition-by-error')).toBeNull();
+    expect(select).not.toHaveAttribute('aria-invalid');
+    expect(select).not.toHaveAttribute('aria-describedby');
   });
 });
 

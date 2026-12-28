@@ -534,7 +534,8 @@ describe('LeafTransformParamsEditor', () => {
       );
 
       // Select dropdown should include Keep, Categorical, and hidden columns, excluding self and redact.
-      const addSelect = screen.getByLabelText('Add partition column');
+      const addSelect = screen.getByRole('combobox', { name: 'Partition by' });
+      expect(addSelect).not.toHaveAttribute('aria-label');
       const optionValues = Array.from(addSelect.querySelectorAll('option')).map((o) =>
         o.getAttribute('value'),
       );
@@ -643,7 +644,7 @@ describe('LeafTransformParamsEditor', () => {
       expect(onChange).toHaveBeenLastCalledWith(null);
     });
 
-    it('restores focus to the next chip, previous chip, or Add partition column select on removal', async () => {
+    it('restores focus to the next chip, previous chip, or Partition by select on removal', async () => {
       const user = userEvent.setup();
       const columns: readonly TableColumnOption[] = [
         { name: 'diagnosis_code', dataType: 'utf8', action: 'categorical' },
@@ -695,9 +696,9 @@ describe('LeafTransformParamsEditor', () => {
         screen.getByRole('button', { name: 'Remove partition column age_band' }),
       );
 
-      // Removing the final remaining chip moves focus to the Add partition column select, not Close drawer or body.
+      // Removing the final remaining chip moves focus to the Partition by select, not Close drawer or body.
       await user.keyboard('{Enter}');
-      const addSelect = screen.getByLabelText('Add partition column');
+      const addSelect = screen.getByRole('combobox', { name: 'Partition by' });
       expect(document.activeElement).toBe(addSelect);
       expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Close drawer' }));
       expect(document.activeElement).not.toBe(document.body);
