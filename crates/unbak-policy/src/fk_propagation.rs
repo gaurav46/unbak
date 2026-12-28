@@ -315,13 +315,6 @@ pub(crate) struct FkPropagationResult {
     pub inheritance: BTreeMap<(TableId, String), ResolvedFkInheritance>,
 }
 
-/// Returns `true` when `rule` is a deterministic, key-preserving generator eligible for
-/// automatic propagation from a referenced parent column to referencing child foreign keys.
-#[must_use]
-pub fn is_propagatable_pk_rule(rule: &ColumnRule) -> bool {
-    PropagatableGenerator::from_column_rule(rule).is_some()
-}
-
 struct ColumnNode<'a> {
     table: &'a TableId,
     column: &'a str,
@@ -1194,14 +1187,13 @@ mod tests {
     }
 
     #[test]
-    fn is_propagatable_pk_rule_matches_from_column_rule_on_whitespace() {
+    fn propagatable_generator_from_column_rule_handles_whitespace() {
         let blank_key = ColumnRule::CharacterScramble {
             preserve_case: true,
             consistent: true,
             key_ref: Some("   ".to_owned()),
             consistent_with: None,
         };
-        assert!(!is_propagatable_pk_rule(&blank_key));
         assert!(PropagatableGenerator::from_column_rule(&blank_key).is_none());
 
         let blank_consistent_with = ColumnRule::CharacterScramble {
@@ -1210,7 +1202,6 @@ mod tests {
             key_ref: Some("k1".to_owned()),
             consistent_with: Some("   ".to_owned()),
         };
-        assert!(is_propagatable_pk_rule(&blank_consistent_with));
         assert!(PropagatableGenerator::from_column_rule(&blank_consistent_with).is_some());
     }
 
