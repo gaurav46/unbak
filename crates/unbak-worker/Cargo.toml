@@ -61,6 +61,10 @@ unbak-testkit.workspace = true
 unbak-types.workspace = true
 
 [[bench]]
+name = "aggregate_transform_hot_path"
+harness = false
+
+[[bench]]
 name = "deid_pipeline_overlap"
 harness = false
 
