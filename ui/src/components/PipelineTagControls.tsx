@@ -1,6 +1,8 @@
 import {
   useCallback,
+  useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -8,6 +10,7 @@ import {
   type RefObject,
   type SubmitEvent,
 } from 'react';
+import { createPortal } from 'react-dom';
 import {
   Check,
   Pencil,
@@ -107,6 +110,10 @@ export const PIPELINE_TAG_COLOR_STYLES: Record<PipelineTagColor, PipelineTagColo
 };
 
 const MANAGE_TAGS_DISABLED_REASON = 'Managing pipeline tags requires the Operator or Admin role.';
+const TAG_PICKER_VIEWPORT_MARGIN = 8;
+const TAG_PICKER_GAP = 6;
+const TAG_PICKER_FALLBACK_WIDTH = 272;
+const TAG_PICKER_FALLBACK_HEIGHT = 280;
 
 export interface ReconciledPipelineTagSelection {
   tagIds: string[];
@@ -270,11 +277,13 @@ export function InlinePipelineTagPicker({
   const [pickerError, setPickerError] = useState<string | null>(null);
   const createTag = useCreatePipelineTag();
 
-  const containerRef = useRef<HTMLDivElement | null>(null);
+  const popoverRef = useRef<HTMLDivElement | null>(null);
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const popoverId = useId();
   const limitNoticeId = `${popoverId}-limit`;
+
+  const close = useCallback(() => setOpen(false), []);
 
   const assignedIds = useMemo(() => assignedTags.map((t) => t.id), [assignedTags]);
   const assignedSet = useMemo(() => new Set(assignedIds), [assignedIds]);
@@ -302,13 +311,82 @@ export function InlinePipelineTagPicker({
 
   useDismissiblePopover({
     open,
-    onDismiss: () => setOpen(false),
-    containerRef,
+    onDismiss: close,
+    containerRef: popoverRef,
     triggerRef,
+    focusContainRefs: [triggerRef, popoverRef],
     onOpenFocus: () => {
       searchInputRef.current?.focus();
     },
   });
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    const triggerEl = triggerRef.current;
+    const popoverEl = popoverRef.current;
+    if (!triggerEl || !popoverEl) return;
+
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const popoverRect = popoverEl.getBoundingClientRect();
+    const popoverWidth = popoverRect.width > 0 ? popoverRect.width : TAG_PICKER_FALLBACK_WIDTH;
+    const popoverHeight = popoverRect.height > 0 ? popoverRect.height : TAG_PICKER_FALLBACK_HEIGHT;
+
+    const preferredLeft =
+      triggerRect.right - popoverWidth >= TAG_PICKER_VIEWPORT_MARGIN &&
+      triggerRect.left + popoverWidth > window.innerWidth - TAG_PICKER_VIEWPORT_MARGIN
+        ? triggerRect.right - popoverWidth
+        : triggerRect.left;
+    const maxLeft = Math.max(
+      TAG_PICKER_VIEWPORT_MARGIN,
+      window.innerWidth - popoverWidth - TAG_PICKER_VIEWPORT_MARGIN,
+    );
+    const left = Math.min(Math.max(TAG_PICKER_VIEWPORT_MARGIN, preferredLeft), maxLeft);
+
+    const belowTop = triggerRect.bottom + TAG_PICKER_GAP;
+    const aboveTop = triggerRect.top - popoverHeight - TAG_PICKER_GAP;
+    const maxTop = Math.max(
+      TAG_PICKER_VIEWPORT_MARGIN,
+      window.innerHeight - popoverHeight - TAG_PICKER_VIEWPORT_MARGIN,
+    );
+    const top =
+      belowTop + popoverHeight <= window.innerHeight - TAG_PICKER_VIEWPORT_MARGIN
+        ? belowTop
+        : aboveTop >= TAG_PICKER_VIEWPORT_MARGIN
+          ? aboveTop
+          : Math.max(TAG_PICKER_VIEWPORT_MARGIN, Math.min(belowTop, maxTop));
+
+    popoverEl.style.left = `${left}px`;
+    popoverEl.style.top = `${top}px`;
+  }, [open, filteredTags.length, canQuickCreate, atLimit, pickerError]);
+
+  useEffect(() => {
+    if (!open) return;
+
+    const initialScrollX = window.scrollX;
+    const initialScrollY = window.scrollY;
+    const handleScroll = (event: Event) => {
+      const target = event.target;
+      if (target instanceof Node && popoverRef.current?.contains(target)) {
+        return;
+      }
+      if (
+        (target === window || target === event.currentTarget || target === document) &&
+        window.scrollX === initialScrollX &&
+        window.scrollY === initialScrollY
+      ) {
+        return;
+      }
+      close();
+    };
+
+    window.addEventListener('scroll', handleScroll, { capture: true, passive: true });
+    window.addEventListener('resize', close, { passive: true });
+
+    return () => {
+      window.removeEventListener('scroll', handleScroll, true);
+      window.removeEventListener('resize', close);
+    };
+  }, [open, close]);
 
   const handleToggle = async (tagId: string) => {
     if (isUpdating) return;
@@ -353,7 +431,7 @@ export function InlinePipelineTagPicker({
       : null;
 
   return (
-    <div ref={containerRef} className="relative inline-flex">
+    <div className="inline-flex">
       <button
         ref={triggerRef}
         type="button"
@@ -375,170 +453,178 @@ export function InlinePipelineTagPicker({
         Tag
       </button>
 
-      {open && (
-        <div
-          id={popoverId}
-          role="dialog"
-          aria-label={`Assign tags to ${pipelineName}`}
-          data-testid={`pipeline-tag-picker-${pipelineId}`}
-          className="absolute left-0 top-full z-30 mt-1.5 w-68 rounded-xl border border-slate-200 bg-white shadow-lg"
-        >
-          <div className="border-b border-slate-200 p-2.5 space-y-1.5">
-            <div className="flex items-center justify-between text-[11px] font-medium text-slate-600">
-              <span>Assign tags</span>
-              <span>
-                {assignedIds.length}/{MAX_TAGS_PER_PIPELINE}
-              </span>
-            </div>
-            <div className="relative">
-              <Search
-                className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
-                aria-hidden="true"
-              />
-              <TextInput
-                ref={searchInputRef}
-                type="search"
-                value={search}
-                onChange={(e) => {
-                  setSearch(e.target.value);
-                  setPickerError(null);
-                }}
-                placeholder="Filter or create tag…"
-                aria-label={`Filter or create tag for ${pipelineName}`}
-                className="w-full rounded-lg pl-8 pr-2.5 py-1 text-xs"
-              />
-            </div>
-          </div>
-
-          <ScrollableRegion
-            axis="y"
-            ariaLabel={`Tags for ${pipelineName}`}
-            className="max-h-52 p-1.5"
+      {open &&
+        createPortal(
+          <div
+            ref={popoverRef}
+            id={popoverId}
+            role="dialog"
+            aria-label={`Assign tags to ${pipelineName}`}
+            data-testid={`pipeline-tag-picker-${pipelineId}`}
+            style={{
+              position: 'fixed',
+              top: TAG_PICKER_VIEWPORT_MARGIN,
+              left: TAG_PICKER_VIEWPORT_MARGIN,
+            }}
+            className="fixed z-40 w-68 max-w-[calc(100vw-16px)] rounded-xl border border-slate-200 bg-white shadow-lg"
           >
-            {filteredTags.length > 0 && (
-              <CheckboxGroup
-                legend={`Assign tags (${assignedIds.length}/${MAX_TAGS_PER_PIPELINE})`}
-                srOnlyLegend
-                aria-describedby={atLimit ? limitNoticeId : undefined}
-                className="space-y-0.5"
-              >
-                {filteredTags.map((tag) => {
-                  const checked = assignedSet.has(tag.id);
-                  const blockedByLimit = !checked && atLimit;
-                  const isInactive = isUpdating || blockedByLimit;
-                  const style =
-                    PIPELINE_TAG_COLOR_STYLES[tag.color] ?? PIPELINE_TAG_COLOR_STYLES.slate;
-                  return (
-                    <label
-                      key={tag.id}
-                      className={`flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs ${
-                        isInactive
-                          ? 'cursor-not-allowed opacity-50'
-                          : 'cursor-pointer hover:bg-slate-50'
-                      } ${checked ? 'bg-indigo-50/70 text-slate-900' : 'text-slate-700'}`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={checked}
-                        disabled={blockedByLimit}
-                        aria-disabled={isUpdating ? 'true' : undefined}
-                        aria-describedby={blockedByLimit ? limitNoticeId : undefined}
-                        onChange={() => {
-                          if (isUpdating || blockedByLimit) return;
-                          void handleToggle(tag.id);
-                        }}
-                        className="h-3.5 w-3.5 shrink-0 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-                      />
-                      <span
-                        className={`h-2 w-2 shrink-0 rounded-full ${style.dot}`}
-                        aria-hidden="true"
-                      />
-                      <span className="truncate font-medium">{tag.name}</span>
-                    </label>
-                  );
-                })}
-              </CheckboxGroup>
+            <div className="border-b border-slate-200 p-2.5 space-y-1.5">
+              <div className="flex items-center justify-between text-[11px] font-medium text-slate-600">
+                <span>Assign tags</span>
+                <span>
+                  {assignedIds.length}/{MAX_TAGS_PER_PIPELINE}
+                </span>
+              </div>
+              <div className="relative">
+                <Search
+                  className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500"
+                  aria-hidden="true"
+                />
+                <TextInput
+                  ref={searchInputRef}
+                  type="search"
+                  value={search}
+                  onChange={(e) => {
+                    setSearch(e.target.value);
+                    setPickerError(null);
+                  }}
+                  placeholder="Filter or create tag…"
+                  aria-label={`Filter or create tag for ${pipelineName}`}
+                  className="w-full rounded-lg pl-8 pr-2.5 py-1 text-xs"
+                />
+              </div>
+            </div>
+
+            <ScrollableRegion
+              axis="y"
+              ariaLabel={`Tags for ${pipelineName}`}
+              className="max-h-52 p-1.5"
+            >
+              {filteredTags.length > 0 && (
+                <CheckboxGroup
+                  legend={`Assign tags (${assignedIds.length}/${MAX_TAGS_PER_PIPELINE})`}
+                  srOnlyLegend
+                  aria-describedby={atLimit ? limitNoticeId : undefined}
+                  className="space-y-0.5"
+                >
+                  {filteredTags.map((tag) => {
+                    const checked = assignedSet.has(tag.id);
+                    const blockedByLimit = !checked && atLimit;
+                    const isInactive = isUpdating || blockedByLimit;
+                    const style =
+                      PIPELINE_TAG_COLOR_STYLES[tag.color] ?? PIPELINE_TAG_COLOR_STYLES.slate;
+                    return (
+                      <label
+                        key={tag.id}
+                        className={`flex items-center gap-2 rounded-lg px-2 py-1.5 text-xs ${
+                          isInactive
+                            ? 'cursor-not-allowed opacity-50'
+                            : 'cursor-pointer hover:bg-slate-50'
+                        } ${checked ? 'bg-indigo-50/70 text-slate-900' : 'text-slate-700'}`}
+                      >
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          disabled={blockedByLimit}
+                          aria-disabled={isUpdating ? 'true' : undefined}
+                          aria-describedby={blockedByLimit ? limitNoticeId : undefined}
+                          onChange={() => {
+                            if (isUpdating || blockedByLimit) return;
+                            void handleToggle(tag.id);
+                          }}
+                          className="h-3.5 w-3.5 shrink-0 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                        />
+                        <span
+                          className={`h-2 w-2 shrink-0 rounded-full ${style.dot}`}
+                          aria-hidden="true"
+                        />
+                        <span className="truncate font-medium">{tag.name}</span>
+                      </label>
+                    );
+                  })}
+                </CheckboxGroup>
+              )}
+
+              <div role="status" aria-live="polite" aria-atomic="true">
+                {emptyStatusMessage && (
+                  <p className="px-2 py-2.5 text-center text-xs text-slate-500">
+                    {emptyStatusMessage}
+                  </p>
+                )}
+              </div>
+            </ScrollableRegion>
+
+            {canQuickCreate && (
+              <div className="border-t border-slate-200 bg-slate-50/70 p-2.5 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-[11px] font-medium text-slate-600">Color</span>
+                  <ColorSwatchPicker
+                    value={newTagColor}
+                    onChange={setNewTagColor}
+                    groupLabel="New tag color"
+                    disabled={createTag.isPending || isUpdating}
+                  />
+                </div>
+                <ActionButton
+                  type="button"
+                  pending={createTag.isPending}
+                  pendingLabel="Creating…"
+                  disabled={isUpdating}
+                  onClick={() => void handleQuickCreate()}
+                  icon={<Plus className="h-3 w-3" aria-hidden="true" />}
+                  size="sm"
+                  className="w-full"
+                >
+                  Create &ldquo;{trimmedSearch}&rdquo;
+                </ActionButton>
+              </div>
             )}
 
             <div role="status" aria-live="polite" aria-atomic="true">
-              {emptyStatusMessage && (
-                <p className="px-2 py-2.5 text-center text-xs text-slate-500">
-                  {emptyStatusMessage}
-                </p>
+              {atLimit && (
+                <div
+                  id={limitNoticeId}
+                  data-testid={`pipeline-tag-limit-notice-${pipelineId}`}
+                  className="mx-2 my-1.5 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-2 text-[11px] text-amber-900"
+                >
+                  <TriangleExclamationPoint
+                    className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                    aria-hidden="true"
+                  />
+                  <p>
+                    {wantsQuickCreate
+                      ? `Maximum ${MAX_TAGS_PER_PIPELINE} tags per pipeline reached. Remove a tag to create and assign a new one.`
+                      : `Maximum ${MAX_TAGS_PER_PIPELINE} tags per pipeline reached.`}
+                  </p>
+                </div>
               )}
             </div>
-          </ScrollableRegion>
 
-          {canQuickCreate && (
-            <div className="border-t border-slate-200 bg-slate-50/70 p-2.5 space-y-2">
-              <div className="flex items-center justify-between gap-2">
-                <span className="text-[11px] font-medium text-slate-600">Color</span>
-                <ColorSwatchPicker
-                  value={newTagColor}
-                  onChange={setNewTagColor}
-                  groupLabel="New tag color"
-                  disabled={createTag.isPending || isUpdating}
-                />
-              </div>
-              <ActionButton
-                type="button"
-                pending={createTag.isPending}
-                pendingLabel="Creating…"
-                disabled={isUpdating}
-                onClick={() => void handleQuickCreate()}
-                icon={<Plus className="h-3 w-3" aria-hidden="true" />}
-                size="sm"
-                className="w-full"
+            {pickerError && (
+              <p
+                role="alert"
+                className="border-t border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800"
               >
-                Create &ldquo;{trimmedSearch}&rdquo;
-              </ActionButton>
-            </div>
-          )}
-
-          <div role="status" aria-live="polite" aria-atomic="true">
-            {atLimit && (
-              <div
-                id={limitNoticeId}
-                data-testid={`pipeline-tag-limit-notice-${pipelineId}`}
-                className="mx-2 my-1.5 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-2 text-[11px] text-amber-900"
-              >
-                <TriangleExclamationPoint
-                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
-                  aria-hidden="true"
-                />
-                <p>
-                  {wantsQuickCreate
-                    ? `Maximum ${MAX_TAGS_PER_PIPELINE} tags per pipeline reached. Remove a tag to create and assign a new one.`
-                    : `Maximum ${MAX_TAGS_PER_PIPELINE} tags per pipeline reached.`}
-                </p>
-              </div>
+                {pickerError}
+              </p>
             )}
-          </div>
 
-          {pickerError && (
-            <p
-              role="alert"
-              className="border-t border-rose-200 bg-rose-50 px-2.5 py-1.5 text-[11px] text-rose-800"
-            >
-              {pickerError}
-            </p>
-          )}
-
-          <div className="flex items-center justify-end border-t border-slate-200 px-2.5 py-1.5">
-            <button
-              type="button"
-              onClick={() => {
-                setOpen(false);
-                onOpenManage(triggerRef.current);
-              }}
-              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold text-indigo-700 hover:text-indigo-900 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-            >
-              <Settings2 className="h-3 w-3" aria-hidden="true" />
-              Manage tags
-            </button>
-          </div>
-        </div>
-      )}
+            <div className="flex items-center justify-end border-t border-slate-200 px-2.5 py-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setOpen(false);
+                  onOpenManage(triggerRef.current);
+                }}
+                className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[11px] font-semibold text-indigo-700 hover:text-indigo-900 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+              >
+                <Settings2 className="h-3 w-3" aria-hidden="true" />
+                Manage tags
+              </button>
+            </div>
+          </div>,
+          document.body,
+        )}
     </div>
   );
 }

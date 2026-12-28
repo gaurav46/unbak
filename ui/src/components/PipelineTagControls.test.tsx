@@ -374,6 +374,166 @@ describe('InlinePipelineTagPicker', () => {
     expect(blockedCheckbox).toHaveAttribute('aria-describedby', limitNoticeId);
     expect(blockedCheckbox).toHaveAccessibleDescription('Maximum 10 tags per pipeline reached.');
   });
+
+  it('portals into document.body with z-40, flips above near bottom edge, clamps horizontally within 8px, and recomputes on height changes', async () => {
+    const user = userEvent.setup();
+    const tags = [makeTag(1), makeTag(2)];
+    const origInnerWidth = window.innerWidth;
+    const origInnerHeight = window.innerHeight;
+    let triggerRect = new DOMRect(100, 120, 64, 24);
+    let popoverHeight = 200;
+    const popoverWidth = 272;
+
+    const rectSpy = vi
+      .spyOn(HTMLElement.prototype, 'getBoundingClientRect')
+      .mockImplementation(function (this: HTMLElement) {
+        const testId = this.getAttribute('data-testid');
+        if (testId === 'pipeline-add-tag-pipe-portal') {
+          return triggerRect;
+        }
+        if (testId === 'pipeline-tag-picker-pipe-portal') {
+          return new DOMRect(0, 0, popoverWidth, popoverHeight);
+        }
+        return new DOMRect(0, 0, 0, 0);
+      });
+
+    try {
+      Object.defineProperty(window, 'innerWidth', {
+        value: 800,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(window, 'innerHeight', {
+        value: 600,
+        configurable: true,
+        writable: true,
+      });
+
+      renderWithQueryClient(
+        <div data-testid="card-stacking-context">
+          <InlinePipelineTagPicker
+            pipelineId="pipe-portal"
+            pipelineName="portal-pipeline"
+            assignedTags={[]}
+            workspaceTags={tags}
+            canManage={true}
+            isUpdating={false}
+            onSaveTagIds={vi.fn().mockResolvedValue(undefined)}
+            onOpenManage={vi.fn()}
+          />
+        </div>,
+      );
+
+      const card = screen.getByTestId('card-stacking-context');
+      const trigger = screen.getByTestId('pipeline-add-tag-pipe-portal');
+
+      // 1. Opens in document.body portal (outside card stacking context), below trigger by default
+      await user.click(trigger);
+      const picker = screen.getByTestId('pipeline-tag-picker-pipe-portal');
+      expect(picker.parentElement).toBe(document.body);
+      expect(card.contains(picker)).toBe(false);
+      expect(picker.style.position).toBe('fixed');
+      expect(picker.className).toContain('z-40');
+      expect(picker.style.left).toBe('100px');
+      expect(picker.style.top).toBe('150px'); // trigger.bottom (144) + gap (6)
+
+      // 2. When height grows (e.g. quick-create appears) and overflows bottom edge, it flips above trigger
+      triggerRect = new DOMRect(100, 360, 64, 24);
+      popoverHeight = 260; // belowTop (390) + 260 = 650 > 592; aboveTop = 360 - 260 - 6 = 94
+      await user.type(within(picker).getByRole('searchbox'), 'brand-new-tag');
+      expect(picker.style.top).toBe('94px');
+
+      // Close and reopen near right & bottom viewport edges -> flips above and clamps within 8px margin
+      await user.keyboard('{Escape}');
+      expect(trigger).toHaveFocus();
+      expect(screen.queryByTestId('pipeline-tag-picker-pipe-portal')).not.toBeInTheDocument();
+
+      triggerRect = new DOMRect(740, 520, 52, 24); // right = 792, bottom = 544
+      popoverHeight = 200;
+      await user.click(trigger);
+      const clampedPicker = screen.getByTestId('pipeline-tag-picker-pipe-portal');
+      // Right-aligned to triggerRect.right (792) - 272 = 520, clamped within maxLeft (800 - 272 - 8 = 520)
+      expect(clampedPicker.style.left).toBe('520px');
+      // Flipped above: 520 - 200 - 6 = 314
+      expect(clampedPicker.style.top).toBe('314px');
+
+      // Close and reopen when trigger is clipped off the left edge -> clamps left to 8px
+      await user.keyboard('{Escape}');
+      triggerRect = new DOMRect(-20, 80, 52, 24);
+      await user.click(trigger);
+      const leftClampedPicker = screen.getByTestId('pipeline-tag-picker-pipe-portal');
+      expect(leftClampedPicker.style.left).toBe('8px');
+      expect(leftClampedPicker.style.top).toBe('110px');
+    } finally {
+      rectSpy.mockRestore();
+      Object.defineProperty(window, 'innerWidth', {
+        value: origInnerWidth,
+        configurable: true,
+        writable: true,
+      });
+      Object.defineProperty(window, 'innerHeight', {
+        value: origInnerHeight,
+        configurable: true,
+        writable: true,
+      });
+    }
+  });
+
+  it('stays open on internal ScrollableRegion scroll and dismisses on external scroll or window resize', async () => {
+    const user = userEvent.setup();
+    const tags = [makeTag(1), makeTag(2), makeTag(3)];
+
+    try {
+      renderWithQueryClient(
+        <div>
+          <div data-testid="external-scroll-container" />
+          <InlinePipelineTagPicker
+            pipelineId="pipe-scroll"
+            pipelineName="scroll-pipeline"
+            assignedTags={[]}
+            workspaceTags={tags}
+            canManage={true}
+            isUpdating={false}
+            onSaveTagIds={vi.fn().mockResolvedValue(undefined)}
+            onOpenManage={vi.fn()}
+          />
+        </div>,
+      );
+
+      const trigger = screen.getByTestId('pipeline-add-tag-pipe-scroll');
+      await user.click(trigger);
+      const picker = screen.getByTestId('pipeline-tag-picker-pipe-scroll');
+      const scrollRegion = within(picker).getByRole('region', { name: 'Tags for scroll-pipeline' });
+
+      // Scrolling inside the picker's ScrollableRegion keeps it open
+      fireEvent.scroll(scrollRegion);
+      expect(screen.getByTestId('pipeline-tag-picker-pipe-scroll')).toBeInTheDocument();
+
+      // No-op window scroll event (same scrollX/scrollY) keeps it open
+      fireEvent(window, new Event('scroll'));
+      expect(screen.getByTestId('pipeline-tag-picker-pipe-scroll')).toBeInTheDocument();
+
+      // Real window scroll dismisses it
+      Object.defineProperty(window, 'scrollY', { value: 120, configurable: true, writable: true });
+      fireEvent(window, new Event('scroll'));
+      expect(screen.queryByTestId('pipeline-tag-picker-pipe-scroll')).not.toBeInTheDocument();
+
+      // Reopen and scroll an external container -> dismisses it
+      await user.click(trigger);
+      expect(screen.getByTestId('pipeline-tag-picker-pipe-scroll')).toBeInTheDocument();
+      fireEvent.scroll(screen.getByTestId('external-scroll-container'));
+      expect(screen.queryByTestId('pipeline-tag-picker-pipe-scroll')).not.toBeInTheDocument();
+
+      // Reopen and resize window -> dismisses it
+      await user.click(trigger);
+      expect(screen.getByTestId('pipeline-tag-picker-pipe-scroll')).toBeInTheDocument();
+      fireEvent(window, new Event('resize'));
+      expect(screen.queryByTestId('pipeline-tag-picker-pipe-scroll')).not.toBeInTheDocument();
+    } finally {
+      Object.defineProperty(window, 'scrollX', { value: 0, configurable: true, writable: true });
+      Object.defineProperty(window, 'scrollY', { value: 0, configurable: true, writable: true });
+    }
+  });
 });
 
 describe('ManagePipelineTagsModal', () => {
