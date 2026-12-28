@@ -4234,6 +4234,7 @@ impl StoreInner {
         // drop the pipeline's secondary-index buckets while preserving the snapshotted
         // `pipeline_name`, compliance reports, and lineage.
         self.active_runs_by_pipeline.remove(&pipeline_id);
+        self.active_leases_by_pipeline.remove(&pipeline_id);
         self.pipeline_table_watermarks
             .retain(|(pid, _, _), _| *pid != pipeline_id);
         if let Some(run_keys) = self.runs_by_pipeline.remove(&pipeline_id) {
@@ -25959,6 +25960,7 @@ impl MetadataStore for InMemoryStore {
             if entered_post_job {
                 guard.mark_run_data_committed(run_id);
                 guard.set_run_status(run_id, RunStatus::PostJob);
+                guard.deactivate_run_indexes(run_id);
                 final_run.data_committed = true;
                 final_run.status = RunStatus::PostJob;
             }
@@ -41839,6 +41841,81 @@ mod tests {
             .await
             .expect("idle unified lease");
         assert!(none.is_none());
+    }
+
+    #[tokio::test]
+    async fn post_job_transition_and_pipeline_removal_clear_active_lease_indexes() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "op-pj-idx", vec![Role::DataSteward, Role::Operator]).await;
+        let approver = mk_fast_user(&store, "app-pj-idx", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "pj-idx").await;
+        let t0 = Timestamp::now();
+
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("start run");
+        let leased = store
+            .lease_next_partition(
+                LeasePartitionRequest {
+                    worker_id: "w-pj-idx".to_owned(),
+                    run_id: Some(run.id),
+                    lease_ttl_secs: Some(300),
+                },
+                t0,
+            )
+            .await
+            .expect("lease")
+            .expect("partition");
+        assert_active_leases_by_pipeline_matches_recount(&store, "before_post_job");
+
+        // Direct Running -> PostJob transition via record_run_post_job_result deactivates indexes.
+        let recorded = store
+            .record_run_post_job_result(
+                &op,
+                run.id,
+                RecordPostJobResultRequest {
+                    script_id: Uuid::new_v4(),
+                    script_name: "post-job-check".to_owned(),
+                    destination_kind: "clickhouse".to_owned(),
+                    status: PostJobScriptStatus::Succeeded,
+                    on_failure: PostJobFailurePolicy::FailRun,
+                    duration_ms: 5,
+                    output_summary: Some("ok".to_owned()),
+                    error_summary: None,
+                },
+            )
+            .await
+            .expect("record_run_post_job_result");
+        assert_eq!(recorded.status, RunStatus::PostJob);
+        assert_active_leases_by_pipeline_matches_recount(&store, "after_post_job");
+        {
+            let guard = store.read().expect("read");
+            assert!(!guard.pending_by_run.contains_key(&run.id));
+            assert!(guard.pending_partitions.is_empty());
+            assert!(guard.lease_expiries.is_empty());
+            assert!(!guard.active_leases_by_pipeline.contains_key(&pipe_id));
+        }
+
+        // Defensive parity: remove_pipeline_and_detach_runs also drops active_leases_by_pipeline.
+        {
+            let mut guard = store.write().expect("write");
+            guard
+                .active_leases_by_pipeline
+                .entry(pipe_id)
+                .or_default()
+                .insert((t0, leased.id));
+            assert!(guard.remove_pipeline_and_detach_runs(pipe_id).is_some());
+            assert!(!guard.active_leases_by_pipeline.contains_key(&pipe_id));
+        }
     }
 
     #[tokio::test]
