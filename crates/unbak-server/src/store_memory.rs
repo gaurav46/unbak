@@ -27343,7 +27343,6 @@ impl MetadataStore for InMemoryStore {
             if let Some(ts) = finished_at {
                 guard.record_partition_finished_at(run_id, ts);
             }
-            }
             if let Some(exp) = old_exp {
                 guard.lease_expiries.remove(&(exp, partition_row_id));
                 guard.unindex_active_lease_for_run(run_id, exp, partition_row_id);
