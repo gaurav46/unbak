@@ -1,0 +1,675 @@
+import { screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { http, HttpResponse } from 'msw';
+import { beforeEach, describe, expect, it } from 'vitest';
+import { API_BASE } from '../api/client';
+import { server } from '../mocks/server';
+import { renderAppAs } from '../test/renderApp';
+
+const CONN_CLINICAL = '00000000-0000-4000-8002-000000000001';
+const SINK_CH = '00000000-0000-4000-8003-000000000001';
+const POLICY_CLINICAL = '00000000-0000-4000-8008-000000000001';
+const SNAP_CLINICAL = '00000000-0000-4000-8003-000000000001';
+
+describe('GuidedPipelineSetupWizard', () => {
+  beforeEach(() => {
+    window.history.replaceState(null, '', '/');
+    window.sessionStorage.clear();
+  });
+
+  it('opens the wizard from + New Pipeline on an empty workspace and walks through inline source, sink, policy draft, and approval submission', async () => {
+    const user = userEvent.setup();
+
+    let createdConnections: Record<string, unknown>[] = [];
+    let createdSinks: Record<string, unknown>[] = [];
+    let createdPolicies: Record<string, unknown>[] = [];
+    let policyVersionState: 'draft' | 'in_review' | 'approved' = 'draft';
+
+    const NEW_CONN_ID = '00000000-0000-4000-8002-000000000901';
+    const NEW_SINK_ID = '00000000-0000-4000-8004-000000000901';
+    const NEW_POLICY_ID = '00000000-0000-4000-8008-000000000901';
+    const NEW_VERSION_ID = '00000000-0000-4000-8009-000000000901';
+
+    server.use(
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json(createdConnections)),
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(createdSinks)),
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json(createdPolicies)),
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${NEW_CONN_ID}/snapshots`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${NEW_CONN_ID}/discovery-jobs`, () =>
+        HttpResponse.json([]),
+      ),
+      http.post(`${API_BASE}/connections`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        const created = {
+          id: NEW_CONN_ID,
+          name: body.name,
+          kind: body.kind,
+          config: body.config,
+          secret_id: body.secret_id ?? null,
+          created_by: '00000000-0000-4000-8001-000000000001',
+          created_at: '2026-12-20T00:00:00Z',
+        };
+        createdConnections = [created];
+        return HttpResponse.json(created, { status: 201 });
+      }),
+      http.post(`${API_BASE}/sinks`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        const created = {
+          id: NEW_SINK_ID,
+          name: body.name,
+          kind: body.kind,
+          config: body.config,
+          secret_id: body.secret_id ?? null,
+          created_by: '00000000-0000-4000-8001-000000000001',
+          created_at: '2026-12-20T00:00:00Z',
+        };
+        createdSinks = [created];
+        return HttpResponse.json(created, { status: 201 });
+      }),
+      http.post(`${API_BASE}/policies`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        const created = {
+          id: NEW_POLICY_ID,
+          name: body.name,
+          description: body.description ?? '',
+          environment: body.environment ?? 'lower-env',
+          target_mode: body.target_mode ?? 'lake',
+          connection_id: body.connection_id ?? null,
+          sink_id: body.sink_id ?? null,
+          latest_version: 1,
+          latest_version_state: policyVersionState,
+          latest_approved_version: null,
+          created_by: '00000000-0000-4000-8001-000000000001',
+          created_at: '2026-12-20T00:00:00Z',
+        };
+        createdPolicies = [created];
+        return HttpResponse.json(created, { status: 201 });
+      }),
+      http.post(`${API_BASE}/policies/${NEW_POLICY_ID}/versions`, () =>
+        HttpResponse.json(
+          {
+            id: NEW_VERSION_ID,
+            policy_id: NEW_POLICY_ID,
+            version: 1,
+            state: 'draft',
+            definition: { tables: [] },
+            definition_hash: 'fnv1a:wizard-v1',
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+          { status: 201 },
+        ),
+      ),
+      http.get(`${API_BASE}/policies/${NEW_POLICY_ID}/versions`, () =>
+        HttpResponse.json([
+          {
+            id: NEW_VERSION_ID,
+            policy_id: NEW_POLICY_ID,
+            version: 1,
+            state: policyVersionState,
+            definition_hash: 'fnv1a:wizard-v1',
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+            submitted_at: policyVersionState === 'in_review' ? '2026-12-20T00:01:00Z' : null,
+          },
+        ]),
+      ),
+      http.post(`${API_BASE}/policies/${NEW_POLICY_ID}/versions/1/submit`, () => {
+        policyVersionState = 'in_review';
+        createdPolicies = createdPolicies.map((p) => ({
+          ...p,
+          latest_version_state: 'in_review',
+        }));
+        return HttpResponse.json({
+          id: NEW_VERSION_ID,
+          policy_id: NEW_POLICY_ID,
+          version: 1,
+          state: 'in_review',
+          definition_hash: 'fnv1a:wizard-v1',
+          created_by: '00000000-0000-4000-8001-000000000001',
+          created_at: '2026-12-20T00:00:00Z',
+          submitted_at: '2026-12-20T00:01:00Z',
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+
+    // Empty workspace: + New Pipeline opens Guided Pipeline Setup directly without disclosure aria attrs
+    const newPipelineBtn = await screen.findByRole('button', { name: /new pipeline/i });
+    await waitFor(() => {
+      expect(newPipelineBtn).not.toHaveAttribute('aria-expanded');
+      expect(newPipelineBtn).not.toHaveAttribute('aria-controls');
+    });
+    await user.click(newPipelineBtn);
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(within(wizard).getByText('Guided Pipeline Setup')).toBeInTheDocument();
+    expect(within(wizard).getByTestId('wizard-step-1')).toBeInTheDocument();
+
+    // Register a new source inline (default kind: mssql-bak)
+    await user.click(within(wizard).getByRole('button', { name: /register new source/i }));
+    await user.type(await within(wizard).findByLabelText(/connection name/i), 'fresh-clinical-bak');
+    await user.type(
+      within(wizard).getByLabelText(/backup uri/i),
+      's3://synthetic-backups/fresh-clinical/',
+    );
+    await user.click(within(wizard).getByRole('button', { name: /^register source$/i }));
+
+    await waitFor(() => {
+      expect(
+        within(wizard).getByRole('radio', { name: /fresh-clinical-bak/i }),
+      ).toBeInTheDocument();
+    });
+
+    // Advance to Step 2
+    await user.click(within(wizard).getByRole('button', { name: /continue to target sink/i }));
+    expect(await within(wizard).findByTestId('wizard-step-2')).toBeInTheDocument();
+
+    // Register a new sink inline (default kind: clickhouse)
+    await user.click(within(wizard).getByRole('button', { name: /register new sink/i }));
+    await user.type(await within(wizard).findByLabelText(/sink name/i), 'fresh-ch-warehouse');
+    await user.type(within(wizard).getByLabelText(/endpoint url/i), 'https://ch.internal:8443');
+    await user.type(within(wizard).getByLabelText(/database/i), 'analytics_lower');
+    await user.click(within(wizard).getByRole('button', { name: /^register sink$/i }));
+
+    await waitFor(() => {
+      expect(
+        within(wizard).getByRole('radio', { name: /fresh-ch-warehouse/i }),
+      ).toBeInTheDocument();
+    });
+
+    // Advance to Step 3
+    await user.click(within(wizard).getByRole('button', { name: /continue to tables & policy/i }));
+    expect(await within(wizard).findByTestId('wizard-step-3')).toBeInTheDocument();
+
+    // Author a new policy draft inline
+    const policyNameInput = within(wizard).getByLabelText(/policy name/i);
+    await user.clear(policyNameInput);
+    await user.type(policyNameInput, 'fresh-lower-env-policy');
+    await user.click(within(wizard).getByRole('button', { name: /create policy draft/i }));
+
+    // Automatically advances to Step 4 (Approval Handoff)
+    expect(await within(wizard).findByTestId('wizard-step-4')).toBeInTheDocument();
+
+    // Submit draft for peer approval
+    const submitApprovalBtn = await within(wizard).findByRole('button', {
+      name: /submit for peer approval/i,
+    });
+    await user.click(submitApprovalBtn);
+
+    await waitFor(() => {
+      expect(within(wizard).getByText(/waiting for peer approval/i)).toBeInTheDocument();
+    });
+    // Continue to Schedule stays locked until peer approval completes
+    expect(within(wizard).getByRole('button', { name: /continue to schedule/i })).toBeDisabled();
+  });
+
+  it('hydrates Step 4 from URL params, unlocks Step 5 when peer approval arrives, and supports Save & Resume Later', async () => {
+    const user = userEvent.setup();
+    let approved = false;
+
+    const PENDING_POLICY_ID = '00000000-0000-4000-8008-000000000777';
+    const PENDING_VERSION_ID = '00000000-0000-4000-8009-000000000777';
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () =>
+        HttpResponse.json([
+          {
+            id: PENDING_POLICY_ID,
+            name: 'Clinical PHI Safe De-ID',
+            description: 'Lower-env clinical de-id',
+            environment: 'lower-env',
+            target_mode: 'lake',
+            connection_id: CONN_CLINICAL,
+            sink_id: SINK_CH,
+            latest_version: 2,
+            latest_version_state: approved ? 'approved' : 'in_review',
+            latest_approved_version: approved ? 2 : null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-01T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/policies/${PENDING_POLICY_ID}/versions`, () =>
+        HttpResponse.json([
+          {
+            id: PENDING_VERSION_ID,
+            policy_id: PENDING_POLICY_ID,
+            version: 2,
+            state: approved ? 'approved' : 'in_review',
+            definition_hash: 'fnv1a:v2',
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-01T00:00:00Z',
+            submitted_at: '2026-12-01T00:05:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/policies/${PENDING_POLICY_ID}/versions/2`, () =>
+        HttpResponse.json({
+          version: {
+            id: PENDING_VERSION_ID,
+            policy_id: PENDING_POLICY_ID,
+            version: 2,
+            state: approved ? 'approved' : 'in_review',
+            definition: { tables: [] },
+            definition_hash: 'fnv1a:v2',
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-01T00:00:00Z',
+          },
+          approvals: [],
+        }),
+      ),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=4&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}&policyId=${PENDING_POLICY_ID}&version=2`,
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByTestId('wizard-step-4')).toBeInTheDocument();
+    expect(await within(wizard).findByText(/waiting for peer approval/i)).toBeInTheDocument();
+    expect(within(wizard).getByRole('button', { name: /copy approval link/i })).toBeInTheDocument();
+    expect(
+      within(wizard).getByRole('button', { name: /open approvals queue/i }),
+    ).toBeInTheDocument();
+
+    const continueBtn = within(wizard).getByRole('button', { name: /continue to schedule/i });
+    expect(continueBtn).toBeDisabled();
+
+    // Save & Resume Later persists state and shows confirmation
+    await user.click(within(wizard).getByRole('button', { name: /save & resume later/i }));
+    expect(within(wizard).getByText(/progress saved/i)).toBeInTheDocument();
+
+    // Simulate peer approving the policy version and trigger status refresh
+    approved = true;
+    await user.click(
+      within(wizard).getByRole('button', {
+        name: /listening for approval updates|checking for approval updates/i,
+      }),
+    );
+
+    await waitFor(() => {
+      expect(
+        within(wizard).getByText(/policy version approved — ready for schedule/i),
+      ).toBeInTheDocument();
+      expect(continueBtn).toBeEnabled();
+    });
+
+    await user.click(continueBtn);
+    expect(await within(wizard).findByTestId('wizard-step-5')).toBeInTheDocument();
+  });
+
+  it('lets a returning user complete all 5 steps with an existing approved policy and create a pipeline', async () => {
+    const user = userEvent.setup();
+    let createdPayload: Record<string, unknown> | null = null;
+
+    server.use(
+      http.post(`${API_BASE}/pipelines`, async ({ request }) => {
+        createdPayload = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8010-000000000999',
+            name: createdPayload.name,
+            connection_id: createdPayload.connection_id,
+            sink_id: createdPayload.sink_id,
+            policy_id: createdPayload.policy_id,
+            policy_version: createdPayload.policy_version,
+            enabled: true,
+            schedule_cron: null,
+            schedules: [],
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+
+    // Returning user launches wizard via Guided Setup button
+    const guidedBtn = await screen.findByRole('button', { name: /guided setup/i });
+    await user.click(guidedBtn);
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+
+    // Step 1: pick existing source
+    const sourceCard = await within(wizard).findByRole('radio', { name: /clinical-backups-s3/i });
+    await user.click(sourceCard);
+    await user.click(within(wizard).getByRole('button', { name: /continue to target sink/i }));
+
+    // Step 2: pick existing sink
+    const sinkCard = await within(wizard).findByRole('radio', { name: /clickhouse-lower-env/i });
+    await user.click(sinkCard);
+    await user.click(within(wizard).getByRole('button', { name: /continue to tables & policy/i }));
+
+    // Step 3: pick existing approved policy (already approved -> jumps straight to Step 5)
+    const policyCard = await within(wizard).findByRole('radio', {
+      name: /lower-env clinical de-id/i,
+    });
+    await user.click(policyCard);
+    const toScheduleBtn = within(wizard).getByRole('button', { name: /continue to schedule/i });
+    await waitFor(() => expect(toScheduleBtn).toBeEnabled());
+    await user.click(toScheduleBtn);
+
+    // Step 5: create pipeline
+    expect(await within(wizard).findByTestId('wizard-step-5')).toBeInTheDocument();
+    const nameInput = within(wizard).getByLabelText(/pipeline name/i);
+    await user.clear(nameInput);
+    await user.type(nameInput, 'guided-clinical-sync');
+    await user.click(within(wizard).getByRole('button', { name: /create pipeline/i }));
+
+    await waitFor(() => {
+      expect(createdPayload).not.toBeNull();
+    });
+    expect(createdPayload).toMatchObject({
+      name: 'guided-clinical-sync',
+      connection_id: CONN_CLINICAL,
+      sink_id: SINK_CH,
+      policy_id: POLICY_CLINICAL,
+    });
+  });
+
+  it('shows RBAC guidance and handoff link for restricted roles (viewer / operator)', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', '/pipelines?wizard=setup&step=3');
+    renderAppAs('pat.viewer', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByTestId('wizard-step-3')).toBeInTheDocument();
+    // Policy mode buttons expose aria-pressed
+    const existingModeBtn = within(wizard).getByRole('button', { name: /existing policy/i });
+    const createModeBtn = within(wizard).getByRole('button', {
+      name: /new deny-by-default draft/i,
+    });
+    expect(existingModeBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(createModeBtn).toHaveAttribute('aria-pressed', 'false');
+    // Switch to New deny-by-default draft tab: viewer cannot author policies, sees RBAC guidance + copyable handoff link
+    await user.click(createModeBtn);
+    expect(createModeBtn).toHaveAttribute('aria-pressed', 'true');
+    expect(within(wizard).getByRole('button', { name: /copy handoff link/i })).toBeInTheDocument();
+  });
+
+  it('paginates >100 classifications, requires explicit opt-in table selection, and guards against PHI leaks', async () => {
+    const user = userEvent.setup();
+    let submittedDefinition: {
+      tables: {
+        schema_name: string;
+        table_name: string;
+        columns: { column: string; action: string }[];
+      }[];
+    } | null = null;
+    const NEW_POLICY_ID = '00000000-0000-4000-8008-000000000888';
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: SNAP_CLINICAL,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'clinical-2026-12-20',
+            database_name: 'clinical',
+            discovered_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/catalog`, () =>
+        HttpResponse.json({
+          snapshot_id: SNAP_CLINICAL,
+          tables: [
+            {
+              id: 'tbl-1',
+              schema_name: 'dbo',
+              table_name: 'patients',
+              estimated_rows: 100,
+              primary_key: ['id'],
+              foreign_keys: [],
+              columns: [
+                {
+                  id: 'c-1',
+                  ordinal: 1,
+                  name: 'id',
+                  logical_type: 'uuid',
+                  native_type: 'uniqueidentifier',
+                  nullable: false,
+                  is_primary_key: true,
+                },
+                {
+                  id: 'c-2',
+                  ordinal: 2,
+                  name: 'api_secret',
+                  logical_type: 'varchar',
+                  native_type: 'varchar(255)',
+                  nullable: true,
+                  is_primary_key: false,
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/classifications`, ({ request }) => {
+        const url = new URL(request.url);
+        const offset = Number(url.searchParams.get('offset') ?? '0');
+        if (offset === 0) {
+          return HttpResponse.json({
+            items: [
+              {
+                id: 's-page1',
+                snapshot_id: SNAP_CLINICAL,
+                column_id: 'c-1',
+                table_ref: 'dbo.patients',
+                column_name: 'id',
+                suggested_label: 'public',
+                score: 0.99,
+                detector: 'heuristic',
+                evidence_hash: 'h1',
+                masked_samples: [],
+                recommended_action: 'keep',
+                status: 'accepted',
+              },
+            ],
+            total: 2,
+            snapshot_total: 2,
+            limit: 100,
+            offset: 0,
+            has_more: true,
+            has_reviewed: true,
+            tables: ['dbo.patients'],
+          });
+        }
+        return HttpResponse.json({
+          items: [
+            {
+              id: 's-page2',
+              snapshot_id: SNAP_CLINICAL,
+              column_id: 'c-2',
+              table_ref: 'dbo.patients',
+              column_name: 'api_secret',
+              suggested_label: 'secret',
+              score: 0.99,
+              detector: 'heuristic',
+              evidence_hash: 'h2',
+              masked_samples: [],
+              recommended_action: 'drop',
+              status: 'pending',
+            },
+          ],
+          total: 2,
+          snapshot_total: 2,
+          limit: 100,
+          offset: 1,
+          has_more: false,
+          has_reviewed: true,
+          tables: ['dbo.patients'],
+        });
+      }),
+      http.post(`${API_BASE}/policies`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            id: NEW_POLICY_ID,
+            name: body.name,
+            description: body.description ?? '',
+            environment: body.environment ?? 'lower-env',
+            target_mode: body.target_mode ?? 'lake',
+            connection_id: body.connection_id ?? null,
+            sink_id: body.sink_id ?? null,
+            latest_version: 1,
+            latest_version_state: 'draft',
+            latest_approved_version: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+      http.post(`${API_BASE}/policies/${NEW_POLICY_ID}/versions`, async ({ request }) => {
+        const body = (await request.json()) as {
+          definition: typeof submittedDefinition;
+        };
+        submittedDefinition = body.definition;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8009-000000000888',
+            policy_id: NEW_POLICY_ID,
+            version: 1,
+            state: 'draft',
+            definition: body.definition,
+            definition_hash: 'fnv1a:p2',
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+      http.get(`${API_BASE}/policies/${NEW_POLICY_ID}/versions`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8009-000000000888',
+            policy_id: NEW_POLICY_ID,
+            version: 1,
+            state: 'draft',
+            definition_hash: 'fnv1a:p2',
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=3&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}`,
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    // Page 2 classification automatically fetched and displayed
+    expect(await within(wizard).findByText(/dbo\.patients\.api_secret/i)).toBeInTheDocument();
+
+    // Deny-by-default: tables start unselected (0 of 1) and Create Policy Draft is disabled
+    expect(within(wizard).getByText(/tables to allow-list \(0 of 1\)/i)).toBeInTheDocument();
+    const createDraftBtn = within(wizard).getByRole('button', { name: /create policy draft/i });
+    expect(createDraftBtn).toHaveAttribute('aria-disabled', 'true');
+
+    // Explicitly opt in to dbo.patients
+    await user.click(within(wizard).getByRole('checkbox', { name: /dbo\.patients/i }));
+    expect(createDraftBtn).toBeEnabled();
+    await user.click(createDraftBtn);
+
+    await waitFor(() => expect(submittedDefinition).not.toBeNull());
+    const secretCol = submittedDefinition!.tables[0]?.columns.find(
+      (c) => c.column === 'api_secret',
+    );
+    expect(secretCol?.action).toBe('drop');
+  });
+
+  it('does not show approval actions for a retired policy version on Step 4', async () => {
+    const RETIRED_POLICY_ID = '00000000-0000-4000-8008-000000000555';
+    server.use(
+      http.get(`${API_BASE}/policies`, () =>
+        HttpResponse.json([
+          {
+            id: RETIRED_POLICY_ID,
+            name: 'Retired Clinical Policy',
+            description: 'Retired',
+            environment: 'lower-env',
+            target_mode: 'lake',
+            connection_id: CONN_CLINICAL,
+            sink_id: SINK_CH,
+            latest_version: 1,
+            latest_version_state: 'retired',
+            latest_approved_version: null,
+            created_by: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-12-01T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/policies/${RETIRED_POLICY_ID}/versions`, () =>
+        HttpResponse.json([
+          {
+            id: '00000000-0000-4000-8009-000000000555',
+            policy_id: RETIRED_POLICY_ID,
+            version: 1,
+            state: 'retired',
+            definition_hash: 'fnv1a:ret',
+            author_id: '00000000-0000-4000-8001-000000000002',
+            created_by: '00000000-0000-4000-8001-000000000002',
+            created_at: '2026-12-01T00:00:00Z',
+          },
+        ]),
+      ),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=4&connectionId=${CONN_CLINICAL}&sinkId=${SINK_CH}&policyId=${RETIRED_POLICY_ID}&version=1`,
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByTestId('approval-retired-card')).toBeInTheDocument();
+    expect(within(wizard).queryByText(/waiting for peer approval/i)).not.toBeInTheDocument();
+    expect(
+      within(wizard).queryByRole('button', { name: /approve policy version/i }),
+    ).not.toBeInTheDocument();
+  });
+
+  it('guards unsaved in-memory wizard edits when clicking Exit wizard', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(null, '', '/pipelines?wizard=setup&step=1');
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    await user.click(within(wizard).getByRole('button', { name: /register new source/i }));
+    const nameInput = await within(wizard).findByLabelText(/connection name/i);
+    await user.type(nameInput, 'unsaved-draft-source');
+
+    await user.click(within(wizard).getByRole('button', { name: /exit wizard/i }));
+    expect(await screen.findByText(/unsaved wizard inputs/i)).toBeInTheDocument();
+  });
+
+  it('launches Guided Pipeline Setup from the Connections onboarding strip', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+    renderAppAs('casey.admin', 'connections');
+
+    const strip = await screen.findByTestId('next-step-strip');
+    const guidedBtn = within(strip).getByRole('button', { name: /guided setup/i });
+    await user.click(guidedBtn);
+
+    expect(await screen.findByTestId('guided-pipeline-setup-wizard')).toBeInTheDocument();
+  });
+});

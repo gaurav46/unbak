@@ -3368,4 +3368,136 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    fn wal_cdc_test_target() -> (TargetSchema, Partition) {
+        use unbak_core::{PartitionSpec, Projection, Selection};
+        use unbak_types::LogicalType;
+
+        let arrow_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64
+                .to_arrow_field("order_id", false)
+                .expect("order_id"),
+            LogicalType::Utf8
+                .to_arrow_field("status", true)
+                .expect("status"),
+            LogicalType::Int64
+                .to_arrow_field("_version", false)
+                .expect("_version"),
+            LogicalType::Boolean
+                .to_arrow_field("_is_deleted", false)
+                .expect("_is_deleted"),
+        ]));
+        let target = TargetSchema {
+            table: TableId::new("public", "orders"),
+            arrow_schema,
+            primary_key: vec!["order_id".to_owned()],
+            destination_naming: None,
+        };
+        let cols = vec![
+            "order_id".to_owned(),
+            "status".to_owned(),
+            "_version".to_owned(),
+            "_is_deleted".to_owned(),
+        ];
+        let part = Partition::new(
+            "postgres",
+            Selection::new(target.table.clone(), Projection::new(cols).expect("proj")),
+            PartitionSpec::Range {
+                ordinal: 0,
+                start_offset: 0,
+                end_offset: 3,
+            },
+            Some(3),
+        );
+        (target, part)
+    }
+
+    #[tokio::test]
+    async fn incremental_wal_cdc_writes_tombstone_and_version_columns_to_parquet() {
+        use arrow_array::{Array, BooleanArray, Int64Array, RecordBatch, StringArray};
+        use futures::stream;
+        use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{ByteBudget, RunId};
+
+        use crate::catalog::InMemorySqlCatalog;
+
+        let dir =
+            std::env::temp_dir().join(format!("unbak-iceberg-wal-cdc-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+
+        let catalog = Arc::new(InMemorySqlCatalog::new("wal_cdc_test").expect("catalog"));
+        let sink = IcebergSink::new(
+            IcebergConfig::new(&dir, "public"),
+            Arc::clone(&catalog) as Arc<dyn LakeCatalog>,
+        )
+        .expect("sink");
+
+        let (target, part) = wal_cdc_test_target();
+        let budget = Arc::new(ByteBudget::new(64 * 1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(
+            RunId::new("run-ice-wal-cdc"),
+            budget,
+            CancellationToken::new(),
+        );
+        let handle = sink
+            .prepare(&ctx, &target, WriteMode::Incremental)
+            .await
+            .expect("prepare");
+        let batch = RecordBatch::try_new(
+            Arc::clone(&target.arrow_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2, 1])),
+                Arc::new(StringArray::from(vec![Some("paid"), Some("shipped"), None])),
+                Arc::new(Int64Array::from(vec![0x100, 0x200, 0x300])),
+                Arc::new(BooleanArray::from(vec![false, false, true])),
+            ],
+        )
+        .expect("cdc batch");
+        let write = sink
+            .write(
+                &ctx,
+                &handle,
+                &part,
+                Box::pin(stream::iter(vec![Ok(batch)])),
+            )
+            .await
+            .expect("write");
+        assert_eq!(write.rows_written, 3);
+        let commit = sink
+            .commit(&ctx, handle, vec![write.clone()])
+            .await
+            .expect("commit");
+        assert_eq!(commit.total_rows, 3);
+
+        // Read back the committed Parquet file and verify _version and _is_deleted tombstones.
+        let parquet_file = std::fs::File::open(&write.artifact_ids[0]).expect("open parquet");
+        let batches: Vec<RecordBatch> = ParquetRecordBatchReaderBuilder::try_new(parquet_file)
+            .expect("builder")
+            .build()
+            .expect("reader")
+            .map(|r| r.expect("batch"))
+            .collect();
+        let out = &batches[0];
+        let versions = out
+            .column_by_name("_version")
+            .expect("_version")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64Array");
+        let deleted = out
+            .column_by_name("_is_deleted")
+            .expect("_is_deleted")
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .expect("BooleanArray");
+        assert_eq!(versions.values(), &[0x100, 0x200, 0x300]);
+        assert_eq!(
+            (deleted.value(0), deleted.value(1), deleted.value(2)),
+            (false, false, true)
+        );
+        assert!(out.column_by_name("status").expect("status").is_null(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -1554,9 +1554,11 @@ async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_
                 mode: parent_mode,
                 incremental: (parent_mode == TableMode::Incremental).then(|| {
                     PolicyIncrementalConfig {
+                        replication_method: Default::default(),
                         watermark_column: "updated_at".to_owned(),
                         write_strategy: IncrementalWriteStrategy::Upsert,
                         lookback_seconds: None,
+                        delete_mode: Default::default(),
                     }
                 }),
                 entity_type: None,
@@ -1615,9 +1617,11 @@ async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_
                 mode: child_mode,
                 incremental: (child_mode == TableMode::Incremental).then(|| {
                     PolicyIncrementalConfig {
+                        replication_method: Default::default(),
                         watermark_column: "updated_at".to_owned(),
                         write_strategy: IncrementalWriteStrategy::Upsert,
                         lookback_seconds: None,
+                        delete_mode: Default::default(),
                     }
                 }),
                 entity_type: None,

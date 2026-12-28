@@ -498,8 +498,11 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
     const csvBtn = await screen.findByTestId('privacy-hub-export-csv');
     const strip = screen.getByTestId('privacy-hub-strip');
 
-    expect(csvBtn).toBeDisabled();
-    expect(within(strip).getByTestId('privacy-hub-export-json')).toBeDisabled();
+    expect(csvBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(within(strip).getByTestId('privacy-hub-export-json')).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
   });
 
   it('disables exports with Updating coverage status during draft debounce and in-flight refetch without stealing focus', async () => {
@@ -602,9 +605,9 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
       expect(summaryRequests).toBe(1);
       expect(strip).toHaveAttribute('aria-busy', 'true');
       expect(syncStatus).toHaveTextContent('Updating coverage…');
-      expect(csvBtn).toBeDisabled();
-      expect(jsonBtn).toBeDisabled();
-      expect(reviewBtn).toBeDisabled();
+      expect(csvBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(jsonBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(reviewBtn).toHaveAttribute('aria-disabled', 'true');
       expect(csvBtn).toHaveAttribute('title', 'Waiting for coverage to finish updating');
       expect(jsonBtn).toHaveAttribute('title', 'Waiting for coverage to finish updating');
       expect(reviewBtn).toHaveAttribute('title', 'Waiting for coverage to finish updating');
@@ -619,9 +622,9 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
       });
       expect(strip).toHaveAttribute('aria-busy', 'true');
       expect(syncStatus).toHaveTextContent('Updating coverage…');
-      expect(csvBtn).toBeDisabled();
-      expect(jsonBtn).toBeDisabled();
-      expect(reviewBtn).toBeDisabled();
+      expect(csvBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(jsonBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(reviewBtn).toHaveAttribute('aria-disabled', 'true');
       expect(allowFirstName).toHaveFocus();
 
       // Release the network response: strip settles, exports and Review & Apply re-enable, and exported payload matches fresh counts.
@@ -730,8 +733,8 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
 
       // While v1 summary is in flight (keepPreviousData showing latest), exports stay disabled.
       await waitFor(() => {
-        expect(csvBtn).toBeDisabled();
-        expect(jsonBtn).toBeDisabled();
+        expect(csvBtn).toHaveAttribute('aria-disabled', 'true');
+        expect(jsonBtn).toHaveAttribute('aria-disabled', 'true');
         expect(within(strip).getByTestId('privacy-hub-sync-status')).toHaveTextContent(
           'Updating coverage…',
         );
@@ -1016,7 +1019,7 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
 
     // Open Recommendations Drawer and attempt to apply the stale recommendation for dbo.Patients.
     const reviewBtn = await screen.findByTestId('privacy-hub-review-apply-btn');
-    await waitFor(() => expect(reviewBtn).toBeEnabled());
+    await waitFor(() => expect(reviewBtn).not.toHaveAttribute('aria-disabled', 'true'));
     await user.click(reviewBtn);
     const drawer = await screen.findByRole('dialog', { name: /recommended rules/i });
     const applyBtn = within(drawer).getByTestId('recommended-rules-apply-btn');
@@ -1159,8 +1162,8 @@ describe('Privacy Hub Summary & Recommended Rules Drawer', () => {
       // While refetching, Policy Editor enters isSyncingCoverage and blocks stale CSV and JSON exports.
       expect(strip).toHaveAttribute('aria-busy', 'true');
       expect(syncStatus).toHaveTextContent('Updating coverage…');
-      expect(csvBtn).toBeDisabled();
-      expect(jsonBtn).toBeDisabled();
+      expect(csvBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(jsonBtn).toHaveAttribute('aria-disabled', 'true');
 
       // Release the refetch and verify updated counts render and exports contain post-review data.
       summaryGate.release?.();

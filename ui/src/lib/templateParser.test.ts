@@ -174,6 +174,38 @@ describe('templateParser', () => {
     expect(cycleRes.errors.some((e) => e.toLowerCase().includes('cyclic'))).toBe(true);
   });
 
+  it('blocks referencing non-DP categorical PHI siblings in lower-env and allows DP-safe categorical', () => {
+    const nonDpRes = validateTemplateExpression('{{ diagnosis }}', {
+      targetColumn: 'summary',
+      tableColumns: [
+        { column: 'diagnosis', action: 'categorical', classification: 'phi.direct' },
+        { column: 'summary', action: 'template', classification: 'phi.direct' },
+      ],
+      environment: 'lower-env',
+    });
+    expect(nonDpRes.valid).toBe(false);
+    expect(nonDpRes.errors.some((e) => e.includes('Lower-env guardrail'))).toBe(true);
+
+    const dpSafeRes = validateTemplateExpression('{{ diagnosis }}', {
+      targetColumn: 'summary',
+      tableColumns: [
+        {
+          column: 'diagnosis',
+          action: 'categorical',
+          classification: 'phi.direct',
+          transform_params: {
+            differential_privacy: true,
+            dp_epsilon: 1.0,
+            dp_min_category_count: 15,
+          },
+        },
+        { column: 'summary', action: 'template', classification: 'phi.direct' },
+      ],
+      environment: 'lower-env',
+    });
+    expect(dpSafeRes.valid).toBe(true);
+  });
+
   it('round-trips template action and params through policy JSON import', () => {
     const def: PolicyDefinition = {
       tables: [
