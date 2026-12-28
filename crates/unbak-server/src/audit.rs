@@ -492,12 +492,12 @@ where
             entry.pqc_signature_b64.as_deref(),
         ) else {
             all_valid = false;
-            if first_error.is_none() {
-                first_error = Some(format!(
+            first_error.get_or_insert_with(|| {
+                format!(
                     "audit entry seq {} is missing ML-DSA-65 signature metadata",
                     entry.seq
-                ));
-            }
+                )
+            });
             continue;
         };
 
@@ -505,24 +505,24 @@ where
 
         let Some(vk) = verifying_keys.get(key_id).map(AsRef::as_ref) else {
             all_valid = false;
-            if first_error.is_none() {
-                first_error = Some(format!(
+            first_error.get_or_insert_with(|| {
+                format!(
                     "audit entry seq {} references unknown PQC key_id `{key_id}`",
                     entry.seq
-                ));
-            }
+                )
+            });
             continue;
         };
 
         if let Err(err) = vk.verify_b64(PQC_AUDIT_SIG_CONTEXT, entry.entry_hash.as_bytes(), sig_b64)
         {
             all_valid = false;
-            if first_error.is_none() {
-                first_error = Some(format!(
+            first_error.get_or_insert_with(|| {
+                format!(
                     "audit entry seq {} failed ML-DSA-65 verification: {err}",
                     entry.seq
-                ));
-            }
+                )
+            });
         }
     }
 

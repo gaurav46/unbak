@@ -46,6 +46,10 @@ pub const DEFAULT_AGGREGATE_MEMORY_BUDGET: usize = 16 * 1024 * 1024;
 pub const AGGREGATE_ENTRY_BYTES: usize = 64;
 
 const KEY_DIGEST_BYTES: usize = 32;
+/// Page size in bytes for sparse fence-key indexing and coalesced positional reads (4 KiB).
+const SPILL_PAGE_BYTES: usize = 4096;
+/// Number of 64-byte aggregate records stored per 4 KiB page.
+const ENTRIES_PER_PAGE: usize = SPILL_PAGE_BYTES / AGGREGATE_ENTRY_BYTES;
 const MAX_MERGE_FAN_IN: usize = 256;
 const AGGREGATE_HMAC_DOMAIN: &[u8] = b"unbak-aggregate-v1\0";
 const MAX_DECIMAL128_SCALE: u8 = 38;
@@ -221,6 +225,9 @@ enum SealedAggregate {
         file: PositionalFile,
         count: u64,
         _path: PathBuf,
+        fence_index: Option<Vec<KeyDigest>>,
+        _fence_permit: Option<BudgetPermit>,
+        page_reads: AtomicU64,
     },
 }
 
@@ -345,6 +352,23 @@ impl AggregateStore {
         self.inner.lock().map_or(0, |guard| guard.spill_count)
     }
 
+    /// Total number of coalesced 4 KiB spill page reads issued for a sealed spilled aggregate.
+    ///
+    /// Returns `0` if `agg_id` is absent, still mutable, in memory, or unindexed.
+    #[must_use]
+    pub fn spilled_page_reads(&self, agg_id: &AggregateId) -> u64 {
+        let Ok(guard) = self.inner.lock() else {
+            return 0;
+        };
+        match guard.buckets.get(agg_id) {
+            Some(AggregateBucketState::Sealed(sealed)) => match sealed.as_ref() {
+                SealedAggregate::Spilled { page_reads, .. } => page_reads.load(Ordering::Relaxed),
+                SealedAggregate::InMemory { .. } => 0,
+            },
+            _ => 0,
+        }
+    }
+
     /// Underlying [`ByteBudget`] governing in-memory aggregate entries.
     #[must_use]
     pub fn budget(&self) -> &Arc<ByteBudget> {
@@ -433,8 +457,28 @@ impl AggregateStore {
         if local.is_empty() {
             return Ok(());
         }
+        let pending: Vec<(KeyDigest, AggregateAccum)> = local.into_iter().collect();
+        self.insert_sorted_entries(agg_id, pending)
+    }
+
+    /// Insert pre-sorted, deduplicated `(KeyDigest, AggregateAccum)` entries into `agg_id`,
+    /// spilling sorted runs to disk whenever [`ByteBudget`] reservations are full.
+    ///
+    /// # Errors
+    /// Returns [`unbak_core::Error`] on lock poisoning, post-seal insertion, overflow, or spill I/O.
+    pub(crate) fn insert_sorted_entries(
+        &self,
+        agg_id: &AggregateId,
+        mut pending: Vec<(KeyDigest, AggregateAccum)>,
+    ) -> unbak_core::Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        debug_assert!(
+            pending.windows(2).all(|w| w[0].0 < w[1].0),
+            "insert_sorted_entries requires strictly ascending unique KeyDigest entries"
+        );
         let max_entries_by_cap = (self.budget.capacity() / AGGREGATE_ENTRY_BYTES).max(1);
-        let mut pending: Vec<(KeyDigest, AggregateAccum)> = local.into_iter().collect();
         let mut cursor = 0usize;
 
         while cursor < pending.len() {
@@ -609,7 +653,7 @@ impl AggregateStore {
                 let mut next_round = Vec::new();
                 for chunk in run_files.chunks(MAX_MERGE_FAN_IN) {
                     let merged_path = self.next_spill_path("merge");
-                    let _count = merge_sorted_spill_files(chunk, &merged_path)?;
+                    let (_count, _) = merge_sorted_spill_files(chunk, &merged_path, 0)?;
                     for old in chunk {
                         let _ = fs::remove_file(old);
                     }
@@ -619,7 +663,13 @@ impl AggregateStore {
             }
 
             let final_path = self.next_spill_path("sealed");
-            let count = merge_sorted_spill_files(&run_files, &final_path)?;
+            let max_fence_keys = self
+                .budget
+                .available()
+                .saturating_sub(AGGREGATE_ENTRY_BYTES)
+                / KEY_DIGEST_BYTES;
+            let (count, captured_fence_keys) =
+                merge_sorted_spill_files(&run_files, &final_path, max_fence_keys)?;
             for old in &run_files {
                 let _ = fs::remove_file(old);
             }
@@ -629,10 +679,26 @@ impl AggregateStore {
                     format!("failed to open sealed aggregate spill file: {err}"),
                 )
             })?;
+            let (fence_index, fence_permit) = match captured_fence_keys {
+                Some(fence_keys) => {
+                    if let Some(permit) =
+                        try_acquire_fence_index_permit(&self.budget, fence_keys.len())?
+                    {
+                        (Some(fence_keys), Some(permit))
+                    } else {
+                        drop(fence_keys);
+                        (None, None)
+                    }
+                }
+                None => (None, None),
+            };
             Arc::new(SealedAggregate::Spilled {
                 file,
                 count,
                 _path: final_path,
+                fence_index,
+                _fence_permit: fence_permit,
+                page_reads: AtomicU64::new(0),
             })
         };
 
@@ -685,7 +751,13 @@ impl AggregateStore {
                     }
                 }
             }
-            SealedAggregate::Spilled { file, count, .. } => {
+            SealedAggregate::Spilled {
+                file,
+                count,
+                fence_index,
+                page_reads,
+                ..
+            } => {
                 if *count == 0 {
                     return Ok(out);
                 }
@@ -694,29 +766,102 @@ impl AggregateStore {
                     .enumerate()
                     .filter_map(|(i, q)| q.map(|d| (d, i)))
                     .collect();
+                if indexed.is_empty() {
+                    return Ok(out);
+                }
                 indexed.sort_unstable_by_key(|(d, _)| *d);
 
-                let mut i = 0usize;
-                while i < indexed.len() {
-                    let target = indexed[i].0;
-                    let mut end = i + 1;
-                    while end < indexed.len() && indexed[end].0 == target {
-                        end += 1;
+                if let Some(fence_keys) = fence_index.as_deref() {
+                    let view = SpilledAggregateView {
+                        file,
+                        count: *count,
+                        page_reads,
+                    };
+                    let mut page_buf = [0_u8; SPILL_PAGE_BYTES];
+                    let mut current_page: Option<usize> = None;
+                    let mut page_candidates: Vec<PageCandidate> = Vec::new();
+
+                    let mut i = 0usize;
+                    while i < indexed.len() {
+                        let target = indexed[i].0;
+                        let mut end = i + 1;
+                        while end < indexed.len() && indexed[end].0 == target {
+                            end += 1;
+                        }
+                        let pos = fence_keys.partition_point(|k| k <= &target);
+                        if pos == 0 {
+                            i = end;
+                            continue;
+                        }
+                        let page_idx = pos - 1;
+                        if current_page != Some(page_idx) {
+                            if let Some(prev_page) = current_page {
+                                read_and_search_aggregate_page(
+                                    &view,
+                                    prev_page,
+                                    &mut page_buf,
+                                    &page_candidates,
+                                    &indexed,
+                                    &mut out,
+                                )
+                                .map_err(|err| {
+                                    Error::transient(
+                                        "aggregate_spill_read",
+                                        format!("failed reading spilled aggregate file: {err}"),
+                                    )
+                                })?;
+                                page_candidates.clear();
+                            }
+                            current_page = Some(page_idx);
+                        }
+                        page_candidates.push(PageCandidate {
+                            target,
+                            start: i,
+                            end,
+                        });
+                        i = end;
                     }
-                    let found = positional_binary_search_aggregate(file, *count, &target).map_err(
-                        |err| {
+
+                    if let Some(last_page) = current_page {
+                        read_and_search_aggregate_page(
+                            &view,
+                            last_page,
+                            &mut page_buf,
+                            &page_candidates,
+                            &indexed,
+                            &mut out,
+                        )
+                        .map_err(|err| {
                             Error::transient(
                                 "aggregate_spill_read",
                                 format!("failed reading spilled aggregate file: {err}"),
                             )
-                        },
-                    )?;
-                    if let Some(accum) = found {
-                        for &(_, row_idx) in &indexed[i..end] {
-                            out[row_idx] = Some(accum);
-                        }
+                        })?;
                     }
-                    i = end;
+                } else {
+                    let mut lo: u64 = 0;
+                    let mut i = 0usize;
+                    while i < indexed.len() {
+                        let target = indexed[i].0;
+                        let mut end = i + 1;
+                        while end < indexed.len() && indexed[end].0 == target {
+                            end += 1;
+                        }
+                        let found =
+                            positional_binary_search_aggregate(file, &mut lo, *count, &target)
+                                .map_err(|err| {
+                                    Error::transient(
+                                        "aggregate_spill_read",
+                                        format!("failed reading spilled aggregate file: {err}"),
+                                    )
+                                })?;
+                        if let Some(accum) = found {
+                            for &(_, row_idx) in &indexed[i..end] {
+                                out[row_idx] = Some(accum);
+                            }
+                        }
+                        i = end;
+                    }
                 }
             }
         }
@@ -764,7 +909,30 @@ fn read_next_record(
     }
 }
 
-fn merge_sorted_spill_files(inputs: &[PathBuf], output_path: &Path) -> unbak_core::Result<u64> {
+fn try_acquire_fence_index_permit(
+    budget: &ByteBudget,
+    num_pages: usize,
+) -> unbak_core::Result<Option<BudgetPermit>> {
+    let Some(index_bytes) = num_pages.checked_mul(KEY_DIGEST_BYTES) else {
+        return Ok(None);
+    };
+    // Preserve at least one aggregate entry of headroom so downstream buckets/waves are not
+    // starved by retained fence indexes.
+    let max_index_bytes = budget.capacity().saturating_sub(AGGREGATE_ENTRY_BYTES);
+    if index_bytes == 0
+        || index_bytes > max_index_bytes
+        || budget.available() < index_bytes.saturating_add(AGGREGATE_ENTRY_BYTES)
+    {
+        return Ok(None);
+    }
+    budget.try_acquire(index_bytes)
+}
+
+fn merge_sorted_spill_files(
+    inputs: &[PathBuf],
+    output_path: &Path,
+    max_fence_keys: usize,
+) -> unbak_core::Result<(u64, Option<Vec<KeyDigest>>)> {
     let mut readers: Vec<BufReader<File>> = Vec::with_capacity(inputs.len());
     let mut heap: BinaryHeap<Reverse<(KeyDigest, usize)>> = BinaryHeap::with_capacity(inputs.len());
     let mut current: Vec<Option<AggregateAccum>> = vec![None; inputs.len()];
@@ -796,6 +964,9 @@ fn merge_sorted_spill_files(inputs: &[PathBuf], output_path: &Path) -> unbak_cor
         )
     })?;
     let mut writer = BufWriter::new(out_file);
+    let entries_per_page_u64 = u64::try_from(ENTRIES_PER_PAGE).unwrap_or(64);
+    let mut collect_fence_keys = max_fence_keys > 0;
+    let mut fence_keys: Vec<KeyDigest> = Vec::new();
     let mut count = 0_u64;
 
     while let Some(Reverse((digest, idx))) = heap.pop() {
@@ -846,6 +1017,15 @@ fn merge_sorted_spill_files(inputs: &[PathBuf], output_path: &Path) -> unbak_cor
                 format!("failed to write merged aggregate record: {err}"),
             )
         })?;
+        if collect_fence_keys && count.is_multiple_of(entries_per_page_u64) {
+            if fence_keys.len() < max_fence_keys {
+                fence_keys.push(digest);
+            } else {
+                fence_keys.clear();
+                fence_keys.shrink_to_fit();
+                collect_fence_keys = false;
+            }
+        }
         count = count.saturating_add(1);
     }
 
@@ -855,24 +1035,156 @@ fn merge_sorted_spill_files(inputs: &[PathBuf], output_path: &Path) -> unbak_cor
             format!("failed to flush merged aggregate file: {err}"),
         )
     })?;
-    Ok(count)
+    let captured_fence = if collect_fence_keys && !fence_keys.is_empty() {
+        Some(fence_keys)
+    } else {
+        None
+    };
+    Ok((count, captured_fence))
+}
+
+struct SpilledAggregateView<'a> {
+    file: &'a PositionalFile,
+    count: u64,
+    page_reads: &'a AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+struct PageCandidate {
+    target: KeyDigest,
+    start: usize,
+    end: usize,
+}
+
+fn binary_search_aggregate_page(
+    page_bytes: &[u8],
+    lo: &mut usize,
+    record_count: usize,
+    target: &KeyDigest,
+) -> std::io::Result<Option<AggregateAccum>> {
+    let mut low = *lo;
+    let mut hi = record_count;
+    while low < hi {
+        let mid = low + (hi - low) / 2;
+        let start = mid.saturating_mul(AGGREGATE_ENTRY_BYTES);
+        let key_end = start.saturating_add(KEY_DIGEST_BYTES);
+        let Some(key_slice) = page_bytes.get(start..key_end) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "aggregate page key slice out of bounds",
+            ));
+        };
+        match key_slice.cmp(target.as_slice()) {
+            std::cmp::Ordering::Equal => {
+                let rec_end = start.saturating_add(AGGREGATE_ENTRY_BYTES);
+                let rec_slice = page_bytes.get(start..rec_end).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "aggregate page record slice out of bounds",
+                    )
+                })?;
+                let rec_array: &[u8; AGGREGATE_ENTRY_BYTES] =
+                    rec_slice.try_into().map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "aggregate page record length mismatch",
+                        )
+                    })?;
+                let (_, accum) = AggregateAccum::decode_record(rec_array)?;
+                *lo = mid.saturating_add(1);
+                return Ok(Some(accum));
+            }
+            std::cmp::Ordering::Less => low = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+        }
+    }
+    *lo = low;
+    Ok(None)
+}
+
+fn read_and_search_aggregate_page(
+    view: &SpilledAggregateView<'_>,
+    page_idx: usize,
+    page_buf: &mut [u8; SPILL_PAGE_BYTES],
+    candidates: &[PageCandidate],
+    indexed: &[(KeyDigest, usize)],
+    out: &mut [Option<AggregateAccum>],
+) -> std::io::Result<()> {
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let entries_per_page_u64 = u64::try_from(ENTRIES_PER_PAGE).unwrap_or(64);
+    let entry_bytes_u64 = u64::try_from(AGGREGATE_ENTRY_BYTES).unwrap_or(64);
+
+    let page_idx_u64 = u64::try_from(page_idx)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "page index overflow"))?;
+    let page_start_record = page_idx_u64
+        .checked_mul(entries_per_page_u64)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "page record offset overflow",
+            )
+        })?;
+    let records_in_page_u64 = view
+        .count
+        .saturating_sub(page_start_record)
+        .min(entries_per_page_u64);
+    let records_in_page = usize::try_from(records_in_page_u64).unwrap_or(0);
+    if records_in_page == 0 {
+        return Ok(());
+    }
+    let bytes_to_read = records_in_page
+        .checked_mul(AGGREGATE_ENTRY_BYTES)
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "page byte length overflow")
+        })?;
+    let byte_offset = page_start_record
+        .checked_mul(entry_bytes_u64)
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "page byte offset overflow")
+        })?;
+    let page_slice = page_buf.get_mut(..bytes_to_read).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "page buffer slice overflow",
+        )
+    })?;
+    view.file.read_exact_at(byte_offset, page_slice)?;
+    view.page_reads.fetch_add(1, Ordering::Relaxed);
+
+    let mut page_lo = 0usize;
+    for candidate in candidates {
+        if let Some(accum) = binary_search_aggregate_page(
+            page_slice,
+            &mut page_lo,
+            records_in_page,
+            &candidate.target,
+        )? {
+            for &(_, row_idx) in &indexed[candidate.start..candidate.end] {
+                out[row_idx] = Some(accum);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn positional_binary_search_aggregate(
     file: &PositionalFile,
+    lo: &mut u64,
     count: u64,
     target: &KeyDigest,
 ) -> std::io::Result<Option<AggregateAccum>> {
-    if count == 0 {
+    if *lo >= count {
         return Ok(None);
     }
-    let mut lo: u64 = 0;
+    let mut low: u64 = *lo;
     let mut hi: u64 = count;
     let mut buf = [0_u8; AGGREGATE_ENTRY_BYTES];
     let stride = u64::try_from(AGGREGATE_ENTRY_BYTES).unwrap_or(64);
 
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+    while low < hi {
+        let mid = low + (hi - low) / 2;
         let byte_offset = mid.checked_mul(stride).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "spill offset overflow")
         })?;
@@ -881,12 +1193,14 @@ fn positional_binary_search_aggregate(
         match key_slice.cmp(target.as_slice()) {
             std::cmp::Ordering::Equal => {
                 let (_, accum) = AggregateAccum::decode_record(&buf)?;
+                *lo = mid.saturating_add(1);
                 return Ok(Some(accum));
             }
-            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Less => low = mid + 1,
             std::cmp::Ordering::Greater => hi = mid,
         }
     }
+    *lo = low;
     Ok(None)
 }
 
@@ -1035,6 +1349,192 @@ where
     Ok(())
 }
 
+fn accumulate_sorted_arrow_column(
+    sorted_rows: &[(KeyDigest, usize)],
+    values: &dyn Array,
+) -> unbak_core::Result<Vec<(KeyDigest, AggregateAccum)>> {
+    let mut out = Vec::new();
+    macro_rules! acc_int_sorted {
+        ($arr_ty:ty) => {{
+            let arr = values.as_any().downcast_ref::<$arr_ty>().ok_or_else(|| {
+                Error::data("aggregate_accumulate", "unexpected integer array downcast")
+            })?;
+            let mut i = 0usize;
+            while i < sorted_rows.len() {
+                let digest = sorted_rows[i].0;
+                let mut end = i + 1;
+                while end < sorted_rows.len() && sorted_rows[end].0 == digest {
+                    end += 1;
+                }
+                let mut sum = 0_i128;
+                let mut non_null_count = 0_u64;
+                for &(_, row) in &sorted_rows[i..end] {
+                    if arr.is_null(row) {
+                        continue;
+                    }
+                    sum = sum.checked_add(i128::from(arr.value(row))).ok_or_else(|| {
+                        Error::data("aggregate_accumulate", "cross-table sum integer overflow")
+                    })?;
+                    non_null_count = non_null_count.saturating_add(1);
+                }
+                if non_null_count > 0 {
+                    out.push((
+                        digest,
+                        AggregateAccum::Exact {
+                            sum,
+                            scale: 0,
+                            non_null_count,
+                        },
+                    ));
+                }
+                i = end;
+            }
+        }};
+    }
+
+    macro_rules! acc_float_sorted {
+        ($arr_ty:ty, $label:literal) => {{
+            let arr = values.as_any().downcast_ref::<$arr_ty>().ok_or_else(|| {
+                Error::data("aggregate_accumulate", concat!($label, " downcast failed"))
+            })?;
+            let mut i = 0usize;
+            while i < sorted_rows.len() {
+                let digest = sorted_rows[i].0;
+                let mut end = i + 1;
+                while end < sorted_rows.len() && sorted_rows[end].0 == digest {
+                    end += 1;
+                }
+                let mut sum = 0.0_f64;
+                let mut non_null_count = 0_u64;
+                for &(_, row) in &sorted_rows[i..end] {
+                    if arr.is_null(row) {
+                        continue;
+                    }
+                    let v = f64::from(arr.value(row));
+                    if !v.is_finite() {
+                        return Err(Error::data(
+                            "aggregate_accumulate",
+                            "non-finite float in cross-table sum child column",
+                        ));
+                    }
+                    if non_null_count == 0 {
+                        sum = v;
+                    } else {
+                        sum += v;
+                        if !sum.is_finite() {
+                            return Err(Error::data(
+                                "aggregate_accumulate",
+                                "cross-table sum floating-point overflow",
+                            ));
+                        }
+                    }
+                    non_null_count = non_null_count.saturating_add(1);
+                }
+                if non_null_count > 0 {
+                    out.push((
+                        digest,
+                        AggregateAccum::Float {
+                            sum,
+                            non_null_count,
+                        },
+                    ));
+                }
+                i = end;
+            }
+        }};
+    }
+
+    match values.data_type() {
+        DataType::Int8 => acc_int_sorted!(Int8Array),
+        DataType::Int16 => acc_int_sorted!(Int16Array),
+        DataType::Int32 => acc_int_sorted!(Int32Array),
+        DataType::Int64 => acc_int_sorted!(Int64Array),
+        DataType::UInt8 => acc_int_sorted!(UInt8Array),
+        DataType::UInt16 => acc_int_sorted!(UInt16Array),
+        DataType::UInt32 => acc_int_sorted!(UInt32Array),
+        DataType::UInt64 => acc_int_sorted!(UInt64Array),
+        DataType::Float32 => acc_float_sorted!(Float32Array, "Float32"),
+        DataType::Float64 => acc_float_sorted!(Float64Array, "Float64"),
+        DataType::Decimal128(_, scale) => {
+            accumulate_sorted_decimal128(sorted_rows, values, *scale, &mut out)?;
+        }
+        other => {
+            return Err(Error::data(
+                "aggregate_accumulate",
+                format!("unsupported numeric child column type `{other:?}` for cross-table sum"),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn accumulate_sorted_decimal128(
+    sorted_rows: &[(KeyDigest, usize)],
+    values: &dyn Array,
+    scale: i8,
+    out: &mut Vec<(KeyDigest, AggregateAccum)>,
+) -> unbak_core::Result<()> {
+    let arr = values
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .ok_or_else(|| Error::data("aggregate_accumulate", "Decimal128 downcast failed"))?;
+    let mut i = 0usize;
+    while i < sorted_rows.len() {
+        let digest = sorted_rows[i].0;
+        let mut end = i + 1;
+        while end < sorted_rows.len() && sorted_rows[end].0 == digest {
+            end += 1;
+        }
+        let mut sum = 0_i128;
+        let mut non_null_count = 0_u64;
+        for &(_, row) in &sorted_rows[i..end] {
+            if arr.is_null(row) {
+                continue;
+            }
+            sum = sum.checked_add(arr.value(row)).ok_or_else(|| {
+                Error::data("aggregate_accumulate", "cross-table sum integer overflow")
+            })?;
+            non_null_count = non_null_count.saturating_add(1);
+        }
+        if non_null_count > 0 {
+            out.push((
+                digest,
+                AggregateAccum::Exact {
+                    sum,
+                    scale,
+                    non_null_count,
+                },
+            ));
+        }
+        i = end;
+    }
+    Ok(())
+}
+
+struct ExportKeyGroup {
+    child_key_columns: Vec<String>,
+    exports: Vec<AggregateExport>,
+}
+
+fn group_exports(exports: Vec<AggregateExport>) -> Vec<ExportKeyGroup> {
+    let mut groups: Vec<ExportKeyGroup> = Vec::new();
+    let mut index_by_key: BTreeMap<Vec<String>, usize> = BTreeMap::new();
+    for export in exports {
+        if let Some(&idx) = index_by_key.get(&export.id.child_key_columns) {
+            groups[idx].exports.push(export);
+        } else {
+            let idx = groups.len();
+            let key_cols = export.id.child_key_columns.clone();
+            index_by_key.insert(key_cols.clone(), idx);
+            groups.push(ExportKeyGroup {
+                child_key_columns: key_cols,
+                exports: vec![export],
+            });
+        }
+    }
+    groups
+}
+
 /// Child-table transform wrapper that evaluates row exclusions, executes the child table's
 /// de-identification chain, and accumulates masked numeric child values keyed by source FK tuples
 /// into [`AggregateStore`].
@@ -1042,7 +1542,7 @@ pub struct AggregateAccumulatingTransform {
     exclude_predicates: Vec<RowPredicate>,
     exclude_cache: RwLock<Option<Arc<BoundPredicateList>>>,
     inner_chain: Vec<Arc<dyn Transform>>,
-    exports: Vec<AggregateExport>,
+    export_groups: Vec<ExportKeyGroup>,
     store: Arc<AggregateStore>,
 }
 
@@ -1060,7 +1560,7 @@ impl AggregateAccumulatingTransform {
             exclude_predicates,
             exclude_cache: RwLock::new(None),
             inner_chain,
-            exports,
+            export_groups: group_exports(exports),
             store,
         }
     }
@@ -1102,35 +1602,99 @@ impl Transform for AggregateAccumulatingTransform {
             )));
         }
 
-        for export in &self.exports {
-            let val_col = out_batch
-                .column_by_name(&export.id.child_column)
-                .ok_or_else(|| {
-                    Error::data(
-                        "aggregate_accumulate",
-                        format!(
-                            "masked child column `{}` missing from child output batch",
-                            export.id.child_column
-                        ),
-                    )
-                })?;
-            self.store.accumulate_batch(
-                &export.id,
-                &filtered,
-                &export.id.child_key_columns,
-                val_col.as_ref(),
-            )?;
+        let n = filtered.num_rows();
+        let mut key_buf = Vec::new();
+        let mut sorted_rows: Vec<(KeyDigest, usize)> = Vec::new();
+
+        for group in &self.export_groups {
+            let mut val_cols: Vec<(&AggregateId, &ArrayRef)> =
+                Vec::with_capacity(group.exports.len());
+            for export in &group.exports {
+                let val_col = out_batch
+                    .column_by_name(&export.id.child_column)
+                    .ok_or_else(|| {
+                        Error::data(
+                            "aggregate_accumulate",
+                            format!(
+                                "masked child column `{}` missing from child output batch",
+                                export.id.child_column
+                            ),
+                        )
+                    })?;
+                val_cols.push((&export.id, val_col));
+            }
+
+            if n == 0 {
+                continue;
+            }
+
+            let key_indices = resolve_col_indices(filtered.schema_ref(), &group.child_key_columns)?;
+            let encoder = BatchKeyEncoder::try_new(&filtered, &key_indices)?;
+
+            sorted_rows.clear();
+            if sorted_rows.capacity() < n {
+                sorted_rows.reserve(n - sorted_rows.capacity());
+            }
+            for row in 0..n {
+                if encoder.encode_row_into(row, &mut key_buf)? {
+                    sorted_rows.push((self.store.hash_key(&key_buf), row));
+                }
+            }
+            sorted_rows.sort_unstable();
+
+            for (agg_id, val_col) in val_cols {
+                let entries = accumulate_sorted_arrow_column(&sorted_rows, val_col.as_ref())?;
+                if !entries.is_empty() {
+                    self.store.insert_sorted_entries(agg_id, entries)?;
+                }
+            }
         }
 
         Ok(out_batch)
     }
 }
 
+struct ImportKeyGroup {
+    parent_key_columns: Vec<String>,
+    imports: Vec<AggregateImport>,
+}
+
+fn group_imports(imports: Vec<AggregateImport>) -> Vec<ImportKeyGroup> {
+    let mut groups: Vec<ImportKeyGroup> = Vec::new();
+    let mut index_by_key: BTreeMap<Vec<String>, usize> = BTreeMap::new();
+    for import in imports {
+        if let Some(&idx) = index_by_key.get(&import.parent_key_columns) {
+            groups[idx].imports.push(import);
+        } else {
+            let idx = groups.len();
+            let key_cols = import.parent_key_columns.clone();
+            index_by_key.insert(key_cols.clone(), idx);
+            groups.push(ImportKeyGroup {
+                parent_key_columns: key_cols,
+                imports: vec![import],
+            });
+        }
+    }
+    groups
+}
+
+struct CachedImportGroupPlan {
+    key_indices: Vec<usize>,
+    target_indices: Vec<usize>,
+}
+
+struct CachedInjectPlan {
+    input_schema: SchemaRef,
+    output_schema: SchemaRef,
+    groups: Vec<CachedImportGroupPlan>,
+}
+
 /// Parent-table transform inserted immediately before `DeidTransform` that replaces each
 /// [`unbak_policy::ColumnRule::CrossTableSum`] target column with the exact sealed sum from [`AggregateStore`],
 /// keyed by source parent key columns.
 pub struct AggregateInjectTransform {
-    imports: Vec<AggregateImport>,
+    import_groups: Vec<ImportKeyGroup>,
+    plan_cache: RwLock<Option<Arc<CachedInjectPlan>>>,
     store: Arc<AggregateStore>,
 }
 
@@ -1138,7 +1702,74 @@ impl AggregateInjectTransform {
     /// Create a new [`AggregateInjectTransform`] injecting `imports` from `store`.
     #[must_use]
     pub fn new(imports: Vec<AggregateImport>, store: Arc<AggregateStore>) -> Self {
-        Self { imports, store }
+        Self {
+            import_groups: group_imports(imports),
+            plan_cache: RwLock::new(None),
+            store,
+        }
+    }
+
+    fn get_or_build_plan(&self, schema: &SchemaRef) -> unbak_core::Result<Arc<CachedInjectPlan>> {
+        {
+            let guard = self
+                .plan_cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = guard.as_ref()
+                && (Arc::ptr_eq(&cached.input_schema, schema)
+                    || cached.input_schema.as_ref() == schema.as_ref())
+            {
+                return Ok(Arc::clone(cached));
+            }
+        }
+
+        let mut fields: Vec<arrow_schema::Field> =
+            schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+        let mut groups = Vec::with_capacity(self.import_groups.len());
+
+        for group in &self.import_groups {
+            let mut target_indices = Vec::with_capacity(group.imports.len());
+            for import in &group.imports {
+                let target_idx = schema.index_of(&import.target_column).map_err(|_| {
+                    Error::data(
+                        "aggregate_inject",
+                        format!(
+                            "target column `{}` missing from parent batch",
+                            import.target_column
+                        ),
+                    )
+                })?;
+                target_indices.push(target_idx);
+                let mut meta = fields[target_idx].metadata().clone();
+                meta.insert(
+                    unbak_policy::AGGREGATE_INJECTED_METADATA_KEY.to_owned(),
+                    "true".to_owned(),
+                );
+                fields[target_idx] = fields[target_idx].clone().with_metadata(meta);
+            }
+            let key_indices = resolve_col_indices(schema, &group.parent_key_columns)?;
+            groups.push(CachedImportGroupPlan {
+                key_indices,
+                target_indices,
+            });
+        }
+
+        let output_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            schema.metadata().clone(),
+        ));
+        let plan = Arc::new(CachedInjectPlan {
+            input_schema: Arc::clone(schema),
+            output_schema,
+            groups,
+        });
+
+        let mut guard = self
+            .plan_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(Arc::clone(&plan));
+        Ok(plan)
     }
 }
 
@@ -1152,30 +1783,19 @@ impl Transform for AggregateInjectTransform {
     }
 
     fn apply(&self, batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
-        if batch.num_rows() == 0 || self.imports.is_empty() {
+        if batch.num_rows() == 0 || self.import_groups.is_empty() {
             return Ok(batch);
         }
 
         let schema = batch.schema();
-        let mut fields: Vec<arrow_schema::Field> =
-            schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+        let plan = self.get_or_build_plan(&schema)?;
         let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
         let mut key_buf = Vec::new();
+        let mut queries: Vec<Option<KeyDigest>> = Vec::with_capacity(batch.num_rows());
 
-        for import in &self.imports {
-            let target_idx = schema.index_of(&import.target_column).map_err(|_| {
-                Error::data(
-                    "aggregate_inject",
-                    format!(
-                        "target column `{}` missing from parent batch",
-                        import.target_column
-                    ),
-                )
-            })?;
-            let key_indices = resolve_col_indices(&schema, &import.parent_key_columns)?;
-            let encoder = BatchKeyEncoder::try_new(&batch, &key_indices)?;
-
-            let mut queries = Vec::with_capacity(batch.num_rows());
+        for (group, group_plan) in self.import_groups.iter().zip(&plan.groups) {
+            let encoder = BatchKeyEncoder::try_new(&batch, &group_plan.key_indices)?;
+            queries.clear();
             for row in 0..batch.num_rows() {
                 if encoder.encode_row_into(row, &mut key_buf)? {
                     queries.push(Some(self.store.hash_key(&key_buf)));
@@ -1184,29 +1804,21 @@ impl Transform for AggregateInjectTransform {
                 }
             }
 
-            let sums = self.store.lookup_digests(&import.id, &queries)?;
-            let src_arr = &columns[target_idx];
-            let replaced = build_injected_array(
-                &import.target_column,
-                src_arr.as_ref(),
-                &sums,
-                import.on_empty_group,
-                import.preserve_nulls,
-            )?;
-            let mut meta = fields[target_idx].metadata().clone();
-            meta.insert(
-                unbak_policy::AGGREGATE_INJECTED_METADATA_KEY.to_owned(),
-                "true".to_owned(),
-            );
-            fields[target_idx] = fields[target_idx].clone().with_metadata(meta);
-            columns[target_idx] = replaced;
+            for (import, &target_idx) in group.imports.iter().zip(&group_plan.target_indices) {
+                let sums = self.store.lookup_digests(&import.id, &queries)?;
+                let src_arr = &columns[target_idx];
+                let replaced = build_injected_array(
+                    &import.target_column,
+                    src_arr.as_ref(),
+                    &sums,
+                    import.on_empty_group,
+                    import.preserve_nulls,
+                )?;
+                columns[target_idx] = replaced;
+            }
         }
 
-        let out_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
-            fields,
-            schema.metadata().clone(),
-        ));
-        RecordBatch::try_new(out_schema, columns)
+        RecordBatch::try_new(Arc::clone(&plan.output_schema), columns)
             .map_err(|err| Error::arrow("aggregate_inject_batch", &err))
     }
 }
@@ -1523,5 +2135,691 @@ mod tests {
             );
         }
         assert_eq!(results[20], None);
+    }
+
+    fn inspect_spilled_bucket(
+        store: &AggregateStore,
+        agg_id: &AggregateId,
+    ) -> (u64, Option<Vec<KeyDigest>>, bool, u64) {
+        let guard = store.inner.lock().unwrap();
+        let Some(AggregateBucketState::Sealed(sealed)) = guard.buckets.get(agg_id) else {
+            panic!("expected sealed bucket");
+        };
+        let SealedAggregate::Spilled {
+            count,
+            fence_index,
+            _fence_permit,
+            page_reads,
+            ..
+        } = sealed.as_ref()
+        else {
+            panic!("expected spilled sealed aggregate");
+        };
+        (
+            *count,
+            fence_index.clone(),
+            _fence_permit.is_some(),
+            page_reads.load(Ordering::Relaxed),
+        )
+    }
+
+    fn decrement_digest(mut digest: KeyDigest) -> Option<KeyDigest> {
+        for byte in digest.iter_mut().rev() {
+            if *byte > 0 {
+                *byte -= 1;
+                return Some(digest);
+            }
+            *byte = 0xFF;
+        }
+        None
+    }
+
+    #[test]
+    fn spilled_multi_page_fence_index_coalesces_reads_handles_duplicates_and_partial_tail_page() {
+        // 2048-byte budget: 32 entries fit in RAM at once, forcing spills for 200 keys while
+        // leaving ample room for 4 sparse fence keys (128 bytes + 64 bytes headroom).
+        let store = AggregateStore::in_temp_dir(32 * AGGREGATE_ENTRY_BYTES).unwrap();
+        let agg_id = test_agg_id();
+
+        let mut expected_by_digest: BTreeMap<KeyDigest, AggregateAccum> = BTreeMap::new();
+        for round in 0..2_i128 {
+            let mut local = BTreeMap::new();
+            for c in 1..=200_i128 {
+                let digest = store.hash_key(format!("cust-{c:04}").as_bytes());
+                let accum = AggregateAccum::Exact {
+                    sum: c * 10 + round,
+                    scale: 0,
+                    non_null_count: 1,
+                };
+                local.insert(digest, accum);
+                expected_by_digest
+                    .entry(digest)
+                    .and_modify(|e| *e = e.checked_merge(accum, "test").unwrap())
+                    .or_insert(accum);
+            }
+            store.insert_local_map(&agg_id, local).unwrap();
+        }
+
+        assert!(store.spill_count() > 0);
+        store.seal_aggregate(&agg_id).unwrap();
+
+        let (count, fence_keys_opt, has_permit, initial_reads) =
+            inspect_spilled_bucket(&store, &agg_id);
+        assert_eq!(count, 200);
+        let fence_keys = fence_keys_opt.expect("expected sparse fence index to be retained");
+        // 200 entries / 64 per page = 3 full pages + 1 partial tail page of 8 entries.
+        assert_eq!(fence_keys.len(), 4);
+        assert!(has_permit, "expected ByteBudget permit for fence index");
+        assert_eq!(initial_reads, 0);
+        assert_eq!(store.spilled_page_reads(&agg_id), 0);
+
+        // Build an unsorted query batch with every key duplicated, NULLs, and missing keys.
+        let mut queries: Vec<Option<KeyDigest>> = Vec::new();
+        let mut expected_out: Vec<Option<AggregateAccum>> = Vec::new();
+        for (digest, accum) in expected_by_digest.iter().rev() {
+            queries.push(Some(*digest));
+            expected_out.push(Some(*accum));
+            queries.push(Some(*digest));
+            expected_out.push(Some(*accum));
+        }
+        queries.push(None);
+        expected_out.push(None);
+        for missing in 0..5 {
+            queries.push(Some(
+                store.hash_key(format!("missing-{missing:04}").as_bytes()),
+            ));
+            expected_out.push(None);
+        }
+
+        let results = store.lookup_digests(&agg_id, &queries).unwrap();
+        assert_eq!(results, expected_out);
+        let reads_after_full = store.spilled_page_reads(&agg_id);
+        assert!(
+            reads_after_full <= 4,
+            "page_reads ({reads_after_full}) must never exceed unique touched pages (4)"
+        );
+        assert_eq!(reads_after_full, 4);
+
+        // Query only keys strictly smaller than fence_keys[0] -> partition_point == 0 -> 0 reads.
+        if let Some(smaller) = decrement_digest(fence_keys[0]) {
+            let before = store.spilled_page_reads(&agg_id);
+            let res = store
+                .lookup_digests(&agg_id, &[Some(smaller), Some(smaller), None])
+                .unwrap();
+            assert_eq!(res, vec![None, None, None]);
+            assert_eq!(
+                store.spilled_page_reads(&agg_id),
+                before,
+                "queries smaller than first fence key must issue zero page reads"
+            );
+        }
+
+        // Query only keys from a single page (page 1) with duplicates -> exactly 1 page read.
+        let sorted_digests: Vec<KeyDigest> = expected_by_digest.keys().copied().collect();
+        let page1_queries = vec![
+            Some(sorted_digests[ENTRIES_PER_PAGE + 5]),
+            Some(sorted_digests[ENTRIES_PER_PAGE + 1]),
+            Some(sorted_digests[ENTRIES_PER_PAGE + 5]),
+            Some(sorted_digests[ENTRIES_PER_PAGE + 63]),
+        ];
+        let before_single_page = store.spilled_page_reads(&agg_id);
+        let single_page_res = store.lookup_digests(&agg_id, &page1_queries).unwrap();
+        assert_eq!(
+            single_page_res,
+            vec![
+                Some(expected_by_digest[&sorted_digests[ENTRIES_PER_PAGE + 5]]),
+                Some(expected_by_digest[&sorted_digests[ENTRIES_PER_PAGE + 1]]),
+                Some(expected_by_digest[&sorted_digests[ENTRIES_PER_PAGE + 5]]),
+                Some(expected_by_digest[&sorted_digests[ENTRIES_PER_PAGE + 63]]),
+            ]
+        );
+        assert_eq!(
+            store.spilled_page_reads(&agg_id) - before_single_page,
+            1,
+            "multiple unique & duplicate queries in one page must coalesce to 1 page read"
+        );
+    }
+
+    #[test]
+    fn spilled_fence_key_exact_hits_decode_full_payload_and_partial_tail_page() {
+        let store = AggregateStore::in_temp_dir(16 * AGGREGATE_ENTRY_BYTES).unwrap();
+        let agg_id = test_agg_id();
+
+        // 135 entries: 2 full 64-entry pages + 1 partial tail page of 7 entries.
+        let mut expected_by_digest: BTreeMap<KeyDigest, AggregateAccum> = BTreeMap::new();
+        for c in 1..=135_i128 {
+            let digest = store.hash_key(format!("fk-{c:04}").as_bytes());
+            let accum = AggregateAccum::Exact {
+                sum: c * 1000,
+                scale: 2,
+                non_null_count: u64::try_from(c).unwrap(),
+            };
+            expected_by_digest.insert(digest, accum);
+        }
+        store
+            .insert_local_map(&agg_id, expected_by_digest.clone())
+            .unwrap();
+        assert!(store.spill_count() > 0);
+        store.seal_aggregate(&agg_id).unwrap();
+
+        let (count, fence_keys_opt, has_permit, _) = inspect_spilled_bucket(&store, &agg_id);
+        assert_eq!(count, 135);
+        assert!(has_permit);
+        let fence_keys = fence_keys_opt.expect("expected 3 fence keys");
+        assert_eq!(fence_keys.len(), 3);
+
+        let sorted_digests: Vec<KeyDigest> = expected_by_digest.keys().copied().collect();
+        let last_tail_key = sorted_digests[134];
+        assert_eq!(fence_keys[0], sorted_digests[0]);
+        assert_eq!(fence_keys[1], sorted_digests[ENTRIES_PER_PAGE]);
+        assert_eq!(fence_keys[2], sorted_digests[ENTRIES_PER_PAGE * 2]);
+
+        // Query every fence key (with duplicates) plus the final record in the partial tail page.
+        let queries = vec![
+            Some(fence_keys[2]),
+            Some(last_tail_key),
+            Some(fence_keys[0]),
+            Some(fence_keys[1]),
+            Some(fence_keys[0]),
+        ];
+        let results = store.lookup_digests(&agg_id, &queries).unwrap();
+        assert_eq!(
+            results,
+            vec![
+                Some(expected_by_digest[&fence_keys[2]]),
+                Some(expected_by_digest[&last_tail_key]),
+                Some(expected_by_digest[&fence_keys[0]]),
+                Some(expected_by_digest[&fence_keys[1]]),
+                Some(expected_by_digest[&fence_keys[0]]),
+            ]
+        );
+        assert_eq!(
+            store.spilled_page_reads(&agg_id),
+            3,
+            "exact fence-key hits and tail-page lookup must read each touched page exactly once"
+        );
+    }
+
+    #[test]
+    fn spilled_budget_exhausted_fallback_uses_monotonic_binary_search() {
+        // Minimum possible budget (64 bytes = 1 entry): headroom leaves 0 bytes for fence keys.
+        let store = AggregateStore::in_temp_dir(AGGREGATE_ENTRY_BYTES).unwrap();
+        let agg_id = test_agg_id();
+
+        let mut expected_by_digest: BTreeMap<KeyDigest, AggregateAccum> = BTreeMap::new();
+        for c in 1..=150_i128 {
+            let digest = store.hash_key(format!("tiny-{c:04}").as_bytes());
+            expected_by_digest.insert(
+                digest,
+                AggregateAccum::Exact {
+                    sum: c * 7,
+                    scale: 0,
+                    non_null_count: 1,
+                },
+            );
+        }
+        store
+            .insert_local_map(&agg_id, expected_by_digest.clone())
+            .unwrap();
+        assert!(store.spill_count() > 0);
+
+        // seal_aggregate must succeed cleanly without a fence index.
+        store.seal_aggregate(&agg_id).unwrap();
+        let (count, fence_keys_opt, has_permit, page_reads) =
+            inspect_spilled_bucket(&store, &agg_id);
+        assert_eq!(count, 150);
+        assert!(
+            fence_keys_opt.is_none(),
+            "fence index must be omitted when ByteBudget cannot fit it with headroom"
+        );
+        assert!(!has_permit);
+        assert_eq!(page_reads, 0);
+
+        // Verify exact lookup parity across hits, duplicates, misses, and boundary digests.
+        let mut queries: Vec<Option<KeyDigest>> = Vec::new();
+        let mut expected_out: Vec<Option<AggregateAccum>> = Vec::new();
+        queries.push(Some([0_u8; KEY_DIGEST_BYTES]));
+        expected_out.push(None);
+        for (digest, accum) in expected_by_digest.iter().rev() {
+            queries.push(Some(*digest));
+            expected_out.push(Some(*accum));
+            queries.push(Some(*digest));
+            expected_out.push(Some(*accum));
+        }
+        queries.push(None);
+        expected_out.push(None);
+        queries.push(Some([0xFF_u8; KEY_DIGEST_BYTES]));
+        expected_out.push(None);
+
+        let results = store.lookup_digests(&agg_id, &queries).unwrap();
+        assert_eq!(results, expected_out);
+        assert_eq!(store.spilled_page_reads(&agg_id), 0);
+    }
+
+    #[test]
+    fn merge_empty_spill_file_returns_zero_count_and_no_fence_index() {
+        let store = AggregateStore::in_temp_dir(16 * AGGREGATE_ENTRY_BYTES).unwrap();
+        let empty_run = store.next_spill_path("empty-run");
+        write_sorted_spill_file(&empty_run, &[]).unwrap();
+        let merged = store.next_spill_path("empty-merged");
+        let (count, fence) = merge_sorted_spill_files(&[empty_run], &merged, 16).unwrap();
+        assert_eq!(count, 0);
+        assert!(fence.is_none());
+    }
+
+    fn make_agg_id(child_column: &str, key_cols: &[&str]) -> AggregateId {
+        AggregateId {
+            child_table: TableId::new("dbo", "order_lines"),
+            child_column: child_column.to_owned(),
+            child_key_columns: key_cols.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn grouped_multi_column_exports_and_imports_handle_mixed_keys_nulls_and_fallbacks() {
+        let store = Arc::new(AggregateStore::in_temp_dir(1024 * 1024).unwrap());
+
+        // Two exports share `["customer_id"]`; a third export uses a distinct composite key
+        // `["tenant_id", "customer_id"]`.
+        let agg_subtotal = make_agg_id("subtotal", &["customer_id"]);
+        let agg_tax = make_agg_id("tax", &["customer_id"]);
+        let agg_fee = make_agg_id("fee", &["tenant_id", "customer_id"]);
+
+        let acc_transform = AggregateAccumulatingTransform::new(
+            Vec::new(),
+            Vec::new(),
+            vec![
+                AggregateExport {
+                    id: agg_subtotal.clone(),
+                },
+                AggregateExport {
+                    id: agg_fee.clone(),
+                },
+                AggregateExport {
+                    id: agg_tax.clone(),
+                },
+            ],
+            Arc::clone(&store),
+        );
+        assert_eq!(acc_transform.export_groups.len(), 2);
+        assert_eq!(acc_transform.export_groups[0].exports.len(), 2);
+        assert_eq!(acc_transform.export_groups[1].exports.len(), 1);
+
+        let child_schema = Arc::new(Schema::new(vec![
+            Field::new("tenant_id", DataType::Int64, true),
+            Field::new("customer_id", DataType::Int64, true),
+            Field::new("subtotal", DataType::Int64, true),
+            Field::new("tax", DataType::Decimal128(18, 2), true),
+            Field::new("fee", DataType::Float64, true),
+        ]));
+
+        // Row breakdown:
+        // 0: (t=1, c=10) -> subtotal=100, tax=NULL, fee=2.5   (partial null: tax all-null for c=10!)
+        // 1: (t=1, c=10) -> subtotal=50,  tax=NULL, fee=1.5   (still tax=NULL for c=10)
+        // 2: (t=1, c=20) -> subtotal=200, tax=15.00, fee=NULL (partial null: fee all-null for (1,20))
+        // 3: (t=2, c=20) -> subtotal=30,  tax=2.50,  fee=4.0  (same c=20, different tenant t=2)
+        // 4: (t=NULL, c=10) -> subtotal=10, tax=NULL, fee=99.0 (null tenant skips fee, keeps c=10)
+        // 5: (t=1, c=NULL) -> subtotal=999, tax=99.99, fee=99.0 (null customer_id skips all)
+        let child_batch = RecordBatch::try_new(
+            child_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    Some(1),
+                    Some(1),
+                    Some(2),
+                    None,
+                    Some(1),
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    Some(10),
+                    Some(10),
+                    Some(20),
+                    Some(20),
+                    Some(10),
+                    None,
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    Some(100),
+                    Some(50),
+                    Some(200),
+                    Some(30),
+                    Some(10),
+                    Some(999),
+                ])),
+                Arc::new(
+                    Decimal128Array::from(vec![
+                        None,
+                        None,
+                        Some(1500),
+                        Some(250),
+                        None,
+                        Some(9999),
+                    ])
+                    .with_precision_and_scale(18, 2)
+                    .unwrap(),
+                ),
+                Arc::new(Float64Array::from(vec![
+                    Some(2.5),
+                    Some(1.5),
+                    None,
+                    Some(4.0),
+                    Some(99.0),
+                    Some(99.0),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let _ = acc_transform.apply(child_batch).unwrap();
+        store.seal_aggregate(&agg_subtotal).unwrap();
+        store.seal_aggregate(&agg_tax).unwrap();
+        store.seal_aggregate(&agg_fee).unwrap();
+
+        // Inject into parent with mixed EmptyGroupFallback and preserve_nulls settings.
+        let inject_transform = AggregateInjectTransform::new(
+            vec![
+                AggregateImport {
+                    id: agg_subtotal,
+                    parent_key_columns: vec!["customer_id".to_owned()],
+                    target_column: "total_subtotal".to_owned(),
+                    on_empty_group: EmptyGroupFallback::Zero,
+                    preserve_nulls: true,
+                },
+                AggregateImport {
+                    id: agg_fee,
+                    parent_key_columns: vec!["tenant_id".to_owned(), "customer_id".to_owned()],
+                    target_column: "total_fee".to_owned(),
+                    on_empty_group: EmptyGroupFallback::Null,
+                    preserve_nulls: false,
+                },
+                AggregateImport {
+                    id: agg_tax,
+                    parent_key_columns: vec!["customer_id".to_owned()],
+                    target_column: "total_tax".to_owned(),
+                    on_empty_group: EmptyGroupFallback::Null,
+                    preserve_nulls: false,
+                },
+            ],
+            Arc::clone(&store),
+        );
+        assert_eq!(inject_transform.import_groups.len(), 2);
+        assert_eq!(inject_transform.import_groups[0].imports.len(), 2);
+        assert_eq!(inject_transform.import_groups[1].imports.len(), 1);
+
+        let parent_schema = Arc::new(Schema::new(vec![
+            Field::new("tenant_id", DataType::Int64, true),
+            Field::new("customer_id", DataType::Int64, true),
+            Field::new("total_subtotal", DataType::Int64, true),
+            Field::new("total_tax", DataType::Decimal128(18, 2), true),
+            Field::new("total_fee", DataType::Float64, true),
+        ]));
+
+        // Parent rows:
+        // 0: (t=1, c=10), orig subtotal=0 -> subtotal=160, tax=NULL (all child taxes were NULL -> no 0-count entry!), fee=4.0
+        // 1: (t=1, c=20), orig subtotal=NULL (preserve_nulls=true -> stays NULL), tax=17.50, fee=NULL (all child fees for (1,20) NULL)
+        // 2: (t=2, c=20), orig subtotal=1 -> subtotal=230, tax=17.50, fee=4.0
+        // 3: (t=1, c=99), orig subtotal=5 -> empty group: subtotal=0 (Zero), tax=NULL (Null), fee=NULL (Null)
+        // 4: (t=1, c=NULL), orig subtotal=5 -> null key: subtotal=0 (Zero), tax=NULL, fee=NULL
+        let parent_batch = RecordBatch::try_new(
+            parent_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    Some(1),
+                    Some(2),
+                    Some(1),
+                    Some(1),
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    Some(10),
+                    Some(20),
+                    Some(20),
+                    Some(99),
+                    None,
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    Some(0),
+                    None,
+                    Some(1),
+                    Some(5),
+                    Some(5),
+                ])),
+                Arc::new(
+                    Decimal128Array::from(vec![Some(0), None, Some(0), Some(0), Some(0)])
+                        .with_precision_and_scale(18, 2)
+                        .unwrap(),
+                ),
+                Arc::new(Float64Array::from(vec![
+                    Some(0.0),
+                    None,
+                    Some(0.0),
+                    Some(0.0),
+                    Some(0.0),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let out = inject_transform.apply(parent_batch).unwrap();
+
+        let subtotals = out.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(subtotals.value(0), 160);
+        assert!(subtotals.is_null(1), "preserve_nulls=true must keep NULL");
+        assert_eq!(subtotals.value(2), 230);
+        assert_eq!(subtotals.value(3), 0, "EmptyGroupFallback::Zero");
+        assert_eq!(
+            subtotals.value(4),
+            0,
+            "null key -> EmptyGroupFallback::Zero"
+        );
+
+        let taxes = out
+            .column(3)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        assert!(
+            taxes.is_null(0),
+            "c=10 had only NULL tax rows; must not emit 0-count entry"
+        );
+        assert_eq!(taxes.value(1), 1750);
+        assert_eq!(taxes.value(2), 1750);
+        assert!(taxes.is_null(3));
+        assert!(taxes.is_null(4));
+
+        let fees = out
+            .column(4)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert!((fees.value(0) - 4.0).abs() < 1e-9);
+        assert!(
+            fees.is_null(1),
+            "(1,20) had only NULL fee rows; must not emit 0-count entry"
+        );
+        assert!((fees.value(2) - 4.0).abs() < 1e-9);
+        assert!(fees.is_null(3));
+        assert!(fees.is_null(4));
+
+        // Verify metadata is attached only to injected target columns.
+        let out_schema = out.schema();
+        assert!(
+            !out_schema
+                .field(0)
+                .metadata()
+                .contains_key(unbak_policy::AGGREGATE_INJECTED_METADATA_KEY)
+        );
+        for idx in [2, 3, 4] {
+            assert_eq!(
+                out_schema
+                    .field(idx)
+                    .metadata()
+                    .get(unbak_policy::AGGREGATE_INJECTED_METADATA_KEY)
+                    .map(String::as_str),
+                Some("true")
+            );
+        }
+    }
+
+    #[test]
+    fn aggregate_inject_caches_output_schema_and_rebuilds_on_schema_change() {
+        let store = Arc::new(AggregateStore::in_temp_dir(1024 * 1024).unwrap());
+        let agg_a = make_agg_id("a", &["id"]);
+        let agg_b = make_agg_id("b", &["id"]);
+
+        let child_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let child_batch = RecordBatch::try_new(
+            child_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 1, 2])),
+                Arc::new(Int64Array::from(vec![10, 20, 5])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+            ],
+        )
+        .unwrap();
+        let acc = AggregateAccumulatingTransform::new(
+            Vec::new(),
+            Vec::new(),
+            vec![
+                AggregateExport { id: agg_a.clone() },
+                AggregateExport { id: agg_b.clone() },
+            ],
+            Arc::clone(&store),
+        );
+        let _ = acc.apply(child_batch).unwrap();
+        store.seal_aggregate(&agg_a).unwrap();
+        store.seal_aggregate(&agg_b).unwrap();
+
+        let inject = AggregateInjectTransform::new(
+            vec![
+                AggregateImport {
+                    id: agg_a,
+                    parent_key_columns: vec!["id".to_owned()],
+                    target_column: "sum_a".to_owned(),
+                    on_empty_group: EmptyGroupFallback::Zero,
+                    preserve_nulls: false,
+                },
+                AggregateImport {
+                    id: agg_b,
+                    parent_key_columns: vec!["id".to_owned()],
+                    target_column: "sum_b".to_owned(),
+                    on_empty_group: EmptyGroupFallback::Zero,
+                    preserve_nulls: false,
+                },
+            ],
+            Arc::clone(&store),
+        );
+
+        let schema_v1 = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("sum_a", DataType::Int64, false),
+            Field::new("sum_b", DataType::Int64, false),
+        ]));
+        let batch1 = RecordBatch::try_new(
+            Arc::clone(&schema_v1),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![0, 0])),
+                Arc::new(Int64Array::from(vec![0, 0])),
+            ],
+        )
+        .unwrap();
+        let batch2 = RecordBatch::try_new(
+            Arc::clone(&schema_v1),
+            vec![
+                Arc::new(Int64Array::from(vec![2, 3])),
+                Arc::new(Int64Array::from(vec![0, 0])),
+                Arc::new(Int64Array::from(vec![0, 0])),
+            ],
+        )
+        .unwrap();
+        // Structurally identical schema in a fresh Arc should also reuse the cached output schema.
+        let schema_v1_clone = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("sum_a", DataType::Int64, false),
+            Field::new("sum_b", DataType::Int64, false),
+        ]));
+        let batch3 = RecordBatch::try_new(
+            schema_v1_clone,
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![0])),
+                Arc::new(Int64Array::from(vec![0])),
+            ],
+        )
+        .unwrap();
+
+        let out1 = inject.apply(batch1).unwrap();
+        let out2 = inject.apply(batch2).unwrap();
+        let out3 = inject.apply(batch3).unwrap();
+
+        assert!(
+            Arc::ptr_eq(&out1.schema(), &out2.schema()),
+            "consecutive batches with the same SchemaRef must reuse cached output SchemaRef"
+        );
+        assert!(
+            Arc::ptr_eq(&out1.schema(), &out3.schema()),
+            "structurally equal SchemaRef must reuse cached output SchemaRef"
+        );
+
+        // Now send a batch with a different schema (reordered columns + extra column).
+        let schema_v2 = Arc::new(Schema::new(vec![
+            Field::new("extra", DataType::Int64, false),
+            Field::new("sum_b", DataType::Int64, false),
+            Field::new("id", DataType::Int64, false),
+            Field::new("sum_a", DataType::Int64, false),
+        ]));
+        let batch4 = RecordBatch::try_new(
+            Arc::clone(&schema_v2),
+            vec![
+                Arc::new(Int64Array::from(vec![7, 8])),
+                Arc::new(Int64Array::from(vec![0, 0])),
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![0, 0])),
+            ],
+        )
+        .unwrap();
+        let batch5 = RecordBatch::try_new(
+            schema_v2,
+            vec![
+                Arc::new(Int64Array::from(vec![9])),
+                Arc::new(Int64Array::from(vec![0])),
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![0])),
+            ],
+        )
+        .unwrap();
+
+        let out4 = inject.apply(batch4).unwrap();
+        let out5 = inject.apply(batch5).unwrap();
+        assert!(
+            !Arc::ptr_eq(&out1.schema(), &out4.schema()),
+            "different input schema must rebuild cached output SchemaRef"
+        );
+        assert!(
+            Arc::ptr_eq(&out4.schema(), &out5.schema()),
+            "subsequent batch with new schema must reuse refreshed output SchemaRef"
+        );
+        assert_eq!(
+            out4.column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values(),
+            &[3, 3]
+        );
+        assert_eq!(
+            out4.column(3)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values(),
+            &[30, 5]
+        );
     }
 }

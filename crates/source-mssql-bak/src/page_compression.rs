@@ -14,6 +14,7 @@
 //! - Every expanded column payload is capped at [`MAX_PAGE_EXPANDED_COLUMN_BYTES`].
 
 use crate::error::{BakError, BakResult};
+use crate::le::read_u16_le;
 use crate::page::{PAGE_HEADER_SIZE, PAGE_SIZE, Page, PageType};
 use crate::record::VarColumnSlice;
 use crate::record_cd::{CdColumnValue, CdRecordScratch, ParsedCdRecordRef, parse_cd_record_into};
@@ -90,12 +91,11 @@ impl<'a> PageDictionary<'a> {
     /// Returns [`BakError::InvalidPage`] if truncated, oversized, or offsets are non-monotonic /
     /// out of bounds.
     pub fn parse(bytes: &'a [u8], file_id: i16, page_id: i32) -> BakResult<Self> {
-        let count_raw = bytes.get(0..2).ok_or(BakError::InvalidPage {
+        let entry_count = read_u16_le(bytes, 0).ok_or(BakError::InvalidPage {
             file_id,
             page_id,
             detail: "PAGE dictionary truncated before entry_count",
         })?;
-        let entry_count = u16::from_le_bytes([count_raw[0], count_raw[1]]);
         let count_usize = usize::from(entry_count);
         if count_usize > MAX_PAGE_DICT_ENTRIES {
             return Err(BakError::InvalidPage {
@@ -120,7 +120,7 @@ impl<'a> PageDictionary<'a> {
         // Validate all offsets up front so lookups are guaranteed safe and monotonic.
         let mut prev_end = data_start;
         for chunk in offsets_bytes.as_chunks::<2>().0 {
-            let end = usize::from(u16::from_le_bytes([chunk[0], chunk[1]]));
+            let end = usize::from(u16::from_le_bytes(*chunk));
             if end < prev_end || end > bytes.len() {
                 return Err(BakError::InvalidPage {
                     file_id,
@@ -183,18 +183,16 @@ impl<'a> PageDictionary<'a> {
         let pos = index.checked_mul(2).ok_or(BakError::Overflow {
             context: "page_dict_offset_pos",
         })?;
-        let end = pos.checked_add(2).ok_or(BakError::Overflow {
+        let _end = pos.checked_add(2).ok_or(BakError::Overflow {
             context: "page_dict_offset_end",
         })?;
-        let pair = self
-            .offsets_bytes
-            .get(pos..end)
+        read_u16_le(self.offsets_bytes, pos)
+            .map(usize::from)
             .ok_or(BakError::InvalidPage {
                 file_id: self.file_id,
                 page_id: self.page_id,
                 detail: "PAGE dictionary offset index out of bounds",
-            })?;
-        Ok(usize::from(u16::from_le_bytes([pair[0], pair[1]])))
+            })
     }
 }
 
@@ -217,13 +215,12 @@ struct ParsedCiParts<'a> {
 
 #[expect(clippy::too_many_lines)]
 fn parse_ci_parts(ci_slice: &[u8], file_id: i16, page_id: i32) -> BakResult<ParsedCiParts<'_>> {
-    let hdr = ci_slice
-        .get(0..CI_HEADER_SIZE)
-        .ok_or(BakError::InvalidPage {
-            file_id,
-            page_id,
-            detail: "CI structure shorter than 13-byte header",
-        })?;
+    let hdr_err = || BakError::InvalidPage {
+        file_id,
+        page_id,
+        detail: "CI structure shorter than 13-byte header",
+    };
+    let hdr = ci_slice.get(0..CI_HEADER_SIZE).ok_or_else(hdr_err)?;
 
     let flags = hdr[0];
     if (flags & CI_TAG_MASK) != CI_TAG {
@@ -234,7 +231,7 @@ fn parse_ci_parts(ci_slice: &[u8], file_id: i16, page_id: i32) -> BakResult<Pars
         });
     }
 
-    let ci_len = usize::from(u16::from_le_bytes([hdr[1], hdr[2]]));
+    let ci_len = usize::from(read_u16_le(hdr, 1).ok_or_else(hdr_err)?);
     let max_ci = PAGE_SIZE - PAGE_HEADER_SIZE;
     if ci_len < CI_HEADER_SIZE || ci_len > ci_slice.len() || ci_len > max_ci {
         return Err(BakError::InvalidPage {
@@ -249,11 +246,11 @@ fn parse_ci_parts(ci_slice: &[u8], file_id: i16, page_id: i32) -> BakResult<Pars
         detail: "CI slice truncated",
     })?;
 
-    let page_mod_count = u16::from_le_bytes([hdr[3], hdr[4]]);
-    let anchor_offset = usize::from(u16::from_le_bytes([hdr[5], hdr[6]]));
-    let anchor_len = usize::from(u16::from_le_bytes([hdr[7], hdr[8]]));
-    let dict_offset = usize::from(u16::from_le_bytes([hdr[9], hdr[10]]));
-    let dict_len = usize::from(u16::from_le_bytes([hdr[11], hdr[12]]));
+    let page_mod_count = read_u16_le(hdr, 3).ok_or_else(hdr_err)?;
+    let anchor_offset = usize::from(read_u16_le(hdr, 5).ok_or_else(hdr_err)?);
+    let anchor_len = usize::from(read_u16_le(hdr, 7).ok_or_else(hdr_err)?);
+    let dict_offset = usize::from(read_u16_le(hdr, 9).ok_or_else(hdr_err)?);
+    let dict_len = usize::from(read_u16_le(hdr, 11).ok_or_else(hdr_err)?);
 
     let has_anchor = (flags & CI_FLAG_HAS_ANCHOR) != 0;
     let has_dict = (flags & CI_FLAG_HAS_DICTIONARY) != 0;
@@ -521,7 +518,12 @@ impl<'a, 's> PageCompressionInfoRef<'a, 's> {
                         detail: "extended dictionary literal symbol must be exactly 3 bytes",
                     });
                 }
-                let idx = usize::from(u16::from_le_bytes([symbol_token[1], symbol_token[2]]));
+                let idx =
+                    usize::from(read_u16_le(symbol_token, 1).ok_or(BakError::InvalidPage {
+                        file_id: self.file_id,
+                        page_id: self.page_id,
+                        detail: "extended dictionary literal symbol must be exactly 3 bytes",
+                    })?);
                 let dict = self.dictionary.as_ref().ok_or(BakError::InvalidPage {
                     file_id: self.file_id,
                     page_id: self.page_id,
@@ -555,7 +557,12 @@ impl<'a, 's> PageCompressionInfoRef<'a, 's> {
                         detail: "dictionary-prefix symbol must be exactly 3 bytes",
                     });
                 }
-                let idx = usize::from(u16::from_le_bytes([symbol_token[1], symbol_token[2]]));
+                let idx =
+                    usize::from(read_u16_le(symbol_token, 1).ok_or(BakError::InvalidPage {
+                        file_id: self.file_id,
+                        page_id: self.page_id,
+                        detail: "dictionary-prefix symbol must be exactly 3 bytes",
+                    })?);
                 let dict = self.dictionary.as_ref().ok_or(BakError::InvalidPage {
                     file_id: self.file_id,
                     page_id: self.page_id,
@@ -579,12 +586,11 @@ impl<'a, 's> PageCompressionInfoRef<'a, 's> {
         payload: &[u8],
         out: &mut Vec<u8>,
     ) -> BakResult<()> {
-        let plen_raw = payload.get(0..2).ok_or(BakError::InvalidPage {
+        let prefix_len = usize::from(read_u16_le(payload, 0).ok_or(BakError::InvalidPage {
             file_id: self.file_id,
             page_id: self.page_id,
             detail: "prefix payload truncated before 2-byte prefix_len",
-        })?;
-        let prefix_len = usize::from(u16::from_le_bytes([plen_raw[0], plen_raw[1]]));
+        })?);
         let suffix = payload.get(2..).unwrap_or(&[]);
 
         let anchor_bytes = self.anchor_column_bytes(col_idx)?;

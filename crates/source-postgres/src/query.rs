@@ -475,22 +475,6 @@ impl CopyQuery {
 }
 
 /// Build an injection-safe PostgreSQL `COPY (SELECT ...) TO STDOUT (FORMAT binary)` query
-/// enforcing both projection pushdown and predicate pushdown.
-///
-/// # Errors
-/// Returns [`PgSourceError`] if any identifier, projected column, key-range column, `order_by`
-/// column, or row predicate is invalid or unknown.
-pub fn build_copy_query(
-    table: &TableMeta,
-    selection: &Selection,
-    key_range: Option<&KeyRangeFilter>,
-    order_by: Option<&str>,
-    limit: Option<usize>,
-) -> PgResult<(CopyQuery, Option<ParsedPredicate>)> {
-    build_copy_query_with_ctid(table, selection, key_range, None, false, order_by, limit)
-}
-
-/// Build an injection-safe PostgreSQL `COPY (SELECT ...) TO STDOUT (FORMAT binary)` query
 /// with optional `ctid` checkpoint lower-bound filtering and real `ctid` system-column
 /// projection for streaming resumption.
 ///
@@ -904,8 +888,16 @@ mod tests {
             .with_row_predicate("zip_code IS NOT NULL AND notes RLIKE '^OK'");
         let kr = KeyRangeFilter::new("patient_id", 1, Some(26)).expect("kr");
 
-        let (query, parsed) =
-            build_copy_query(&table, &sel, Some(&kr), Some("patient_id"), None).expect("query");
+        let (query, parsed) = build_copy_query_with_ctid(
+            &table,
+            &sel,
+            Some(&kr),
+            None,
+            false,
+            Some("patient_id"),
+            None,
+        )
+        .expect("query");
         assert!(parsed.is_some());
         assert_eq!(query.projected_columns(), &["zip_code", "patient_id"]);
         assert_eq!(
@@ -924,7 +916,8 @@ mod tests {
             "NOT COALESCE((patient_id <= 5), FALSE) AND NOT COALESCE((notes RLIKE '^VIP'), FALSE)",
         );
 
-        let (query, parsed) = build_copy_query(&table, &sel, None, None, None).expect("query");
+        let (query, parsed) =
+            build_copy_query_with_ctid(&table, &sel, None, None, false, None, None).expect("query");
         assert!(matches!(
             parsed,
             Some(ParsedPredicate::ExcludeConjunction(ref list)) if list.len() == 2
@@ -949,7 +942,7 @@ mod tests {
         ] {
             let sel = Selection::new(table.id.clone(), proj.clone()).with_row_predicate(hostile);
             assert!(
-                build_copy_query(&table, &sel, None, None, None).is_err(),
+                build_copy_query_with_ctid(&table, &sel, None, None, false, None, None).is_err(),
                 "hostile predicate must be rejected: {hostile}"
             );
         }
@@ -1014,7 +1007,8 @@ mod tests {
             "zip_code IN ('94107', 'o''reilly', '94107') AND patient_id NOT IN (30, 10, 20)",
         );
 
-        let (query, _parsed) = build_copy_query(&table, &sel, None, None, None).expect("query");
+        let (query, _parsed) =
+            build_copy_query_with_ctid(&table, &sel, None, None, false, None, None).expect("query");
         assert_eq!(
             query.sql(),
             "COPY (SELECT \"patient_id\", \"zip_code\" FROM \"public\".\"patients\" WHERE ((\"zip_code\" IN ('94107', 'o''reilly', '94107') AND \"patient_id\" NOT IN (30, 10, 20)))) TO STDOUT (FORMAT binary)"
@@ -1103,18 +1097,26 @@ mod tests {
             Projection::new(vec!["nonexistent".to_owned()]).expect("proj"),
         );
         assert!(matches!(
-            build_copy_query(&table, &bad_proj, None, None, None),
+            build_copy_query_with_ctid(&table, &bad_proj, None, None, false, None, None),
             Err(PgSourceError::Core(CoreError::UnknownColumn { .. }))
         ));
 
         let good_sel = Selection::new(table.id.clone(), proj.clone());
         let bad_kr = KeyRangeFilter::new("nonexistent", 1, Some(10)).expect("kr");
         assert!(matches!(
-            build_copy_query(&table, &good_sel, Some(&bad_kr), None, None),
+            build_copy_query_with_ctid(&table, &good_sel, Some(&bad_kr), None, false, None, None),
             Err(PgSourceError::Core(CoreError::UnknownColumn { .. }))
         ));
         assert!(matches!(
-            build_copy_query(&table, &good_sel, None, Some("nonexistent"), None),
+            build_copy_query_with_ctid(
+                &table,
+                &good_sel,
+                None,
+                None,
+                false,
+                Some("nonexistent"),
+                None
+            ),
             Err(PgSourceError::Core(CoreError::UnknownColumn { .. }))
         ));
 
@@ -1123,7 +1125,8 @@ mod tests {
         let complex_sel =
             Selection::new(table.id.clone(), proj.clone()).with_row_predicate(complex_pred);
         let (query, parsed) =
-            build_copy_query(&table, &complex_sel, None, None, Some(10)).expect("complex query");
+            build_copy_query_with_ctid(&table, &complex_sel, None, None, false, None, Some(10))
+                .expect("complex query");
         assert_eq!(query.table(), &table.id);
         assert!(query.sql().contains("\"patient_id\" = 1"));
         assert!(query.sql().contains("\"patient_id\" <> 2"));

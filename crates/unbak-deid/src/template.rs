@@ -3,6 +3,7 @@
 //! Evaluates a precompiled [`CompiledTemplate`] against already-transformed sibling column
 //! [`ArrayRef`]s in topological DAG order, with zero runtime template parsing overhead per row.
 
+#[cfg(any(test, feature = "test-support"))]
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::marker::PhantomData;
@@ -984,6 +985,7 @@ fn reserve_budget_bytes_amortized(
 /// [`DeidError::TemplateOutputExceeded`] if any row exceeds [`MAX_RENDERED_TEMPLATE_BYTES`] or
 /// [`MAX_SPLIT_PARTS`], [`DeidError::Core`] if `budget` cannot accommodate the output buffers, or
 /// [`DeidError::Arrow`] if Arrow formatting fails.
+#[cfg(any(test, feature = "test-support"))]
 #[expect(clippy::too_many_arguments)]
 pub fn evaluate_template_array(
     column: &str,

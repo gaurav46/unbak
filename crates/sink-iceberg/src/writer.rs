@@ -112,6 +112,7 @@ struct ActiveParquetFile {
     record_count: u64,
     col_null_counts: Vec<u64>,
     col_nan_counts: Vec<u64>,
+    float_col_indices: Vec<usize>,
     finalized: bool,
 }
 
@@ -123,6 +124,15 @@ impl ActiveParquetFile {
         num_cols: usize,
         writer_permit: BudgetPermit,
     ) -> Result<Self> {
+        let float_col_indices: Vec<usize> = annotated_schema
+            .fields()
+            .iter()
+            .take(num_cols)
+            .enumerate()
+            .filter_map(|(idx, field)| {
+                matches!(field.data_type(), DataType::Float32 | DataType::Float64).then_some(idx)
+            })
+            .collect();
         let tmp_path = create_unique_tmp_path(&target_path)?;
         let tmp_file = File::create(&tmp_path)?;
         let buffered_file = BufWriter::with_capacity(PARQUET_FILE_WRITE_BUF_BYTES, tmp_file);
@@ -142,6 +152,7 @@ impl ActiveParquetFile {
             record_count: 0,
             col_null_counts: vec![0_u64; num_cols],
             col_nan_counts: vec![0_u64; num_cols],
+            float_col_indices,
             finalized: false,
         })
     }
@@ -171,7 +182,8 @@ impl ActiveParquetFile {
             .checked_add(num_rows)
             .ok_or_else(|| Error::data("PartitionParquetWriter", "file row count overflow"))?;
 
-        for (idx, col) in annotated_batch.columns().iter().enumerate() {
+        let columns = annotated_batch.columns();
+        for (idx, col) in columns.iter().enumerate() {
             if idx >= self.col_null_counts.len() {
                 break;
             }
@@ -184,11 +196,15 @@ impl ActiveParquetFile {
                     .ok_or_else(|| {
                         Error::data("PartitionParquetWriter", "column null count overflow")
                     })?;
-            let nans = count_nan_values(col.as_ref());
-            self.col_nan_counts[idx] =
-                self.col_nan_counts[idx].checked_add(nans).ok_or_else(|| {
-                    Error::data("PartitionParquetWriter", "column NaN count overflow")
-                })?;
+        }
+        for &idx in &self.float_col_indices {
+            if let Some(col) = columns.get(idx) {
+                let nans = count_nan_values(col.as_ref());
+                self.col_nan_counts[idx] =
+                    self.col_nan_counts[idx].checked_add(nans).ok_or_else(|| {
+                        Error::data("PartitionParquetWriter", "column NaN count overflow")
+                    })?;
+            }
         }
 
         let writer = self
@@ -552,6 +568,7 @@ pub struct PartitionParquetWriter {
     partition_id: PartitionId,
     file_seq: u64,
     annotated_schema: SchemaRef,
+    last_validated_input_schema: Option<SchemaRef>,
     iceberg_schema: Arc<IcebergSchema>,
     zstd_level: ZstdLevel,
     options: PartitionParquetWriterOptions,
@@ -665,6 +682,7 @@ impl PartitionParquetWriter {
             partition_id: *partition_id,
             file_seq: initial_file_seq,
             annotated_schema,
+            last_validated_input_schema: None,
             iceberg_schema: Arc::new(iceberg_schema.clone()),
             zstd_level,
             options,
@@ -745,7 +763,7 @@ impl PartitionParquetWriter {
         ctx: &Ctx,
         batch: &RecordBatch,
     ) -> Result<Option<DataFileEntry>> {
-        self.write_batch_tracked(ctx, batch)
+        self.write_batch_tracked(ctx, batch.clone())
             .await
             .map(|opt| opt.map(|written| written.entry))
     }
@@ -753,7 +771,7 @@ impl PartitionParquetWriter {
     pub(crate) async fn write_batch_tracked(
         &mut self,
         ctx: &Ctx,
-        batch: &RecordBatch,
+        batch: RecordBatch,
     ) -> Result<Option<WrittenDataFile>> {
         let res = self.write_batch_inner(ctx, batch).await;
         if res.is_err() {
@@ -762,10 +780,28 @@ impl PartitionParquetWriter {
         res
     }
 
+    fn prepare_annotated_batch(&mut self, batch: RecordBatch) -> Result<RecordBatch> {
+        let schema_cached = Arc::ptr_eq(batch.schema_ref(), &self.annotated_schema)
+            || self
+                .last_validated_input_schema
+                .as_ref()
+                .is_some_and(|cached| Arc::ptr_eq(batch.schema_ref(), cached));
+        if schema_cached {
+            return Ok(batch);
+        }
+        let (input_schema, columns, _) = batch.into_parts();
+        let validated = RecordBatch::try_new(Arc::clone(&self.annotated_schema), columns)
+            .map_err(|err| Error::arrow("PartitionParquetWriter::write_batch", &err))?;
+        if schema_guarantees_annotated_compatibility(&self.annotated_schema, &input_schema) {
+            self.last_validated_input_schema = Some(input_schema);
+        }
+        Ok(validated)
+    }
+
     async fn write_batch_inner(
         &mut self,
         ctx: &Ctx,
-        batch: &RecordBatch,
+        batch: RecordBatch,
     ) -> Result<Option<WrittenDataFile>> {
         if ctx.is_cancelled() {
             return Err(Error::Cancelled);
@@ -774,7 +810,7 @@ impl PartitionParquetWriter {
             return Ok(None);
         }
 
-        let reserve_bytes = estimate_batch_budget_bytes(batch)?;
+        let reserve_bytes = estimate_batch_budget_bytes(&batch)?;
         if reserve_bytes > self.options.batch_budget_bytes {
             return Err(Error::BudgetExceeded {
                 requested: reserve_bytes,
@@ -805,9 +841,7 @@ impl PartitionParquetWriter {
             });
         }
 
-        let annotated_batch =
-            RecordBatch::try_new(Arc::clone(&self.annotated_schema), batch.columns().to_vec())
-                .map_err(|err| Error::arrow("PartitionParquetWriter::write_batch", &err))?;
+        let annotated_batch = self.prepare_annotated_batch(batch)?;
 
         let permit = self
             .prepare_batch_permit(ctx, reserve_bytes, needed_during_write, budget_capacity)
@@ -1297,16 +1331,52 @@ fn extract_column_metrics_from_parquet(
     Ok(metrics)
 }
 
+fn schema_guarantees_annotated_compatibility(annotated: &Schema, input: &Schema) -> bool {
+    annotated.fields().len() == input.fields().len()
+        && annotated
+            .fields()
+            .iter()
+            .zip(input.fields().iter())
+            .all(|(exp, act)| {
+                exp.name() == act.name()
+                    && exp.data_type() == act.data_type()
+                    && (exp.is_nullable() || !act.is_nullable())
+                    && exp.metadata().get("PARQUET:field_id")
+                        == act.metadata().get("PARQUET:field_id")
+                    && exp.metadata().get(unbak_types::LOGICAL_TYPE_METADATA_KEY)
+                        == act.metadata().get(unbak_types::LOGICAL_TYPE_METADATA_KEY)
+            })
+}
+
+fn count_nans_f32_slice(values: &[f32]) -> u64 {
+    values
+        .iter()
+        .fold(0_u64, |acc, &v| acc.wrapping_add(u64::from(v.is_nan())))
+}
+
+fn count_nans_f64_slice(values: &[f64]) -> u64 {
+    values
+        .iter()
+        .fold(0_u64, |acc, &v| acc.wrapping_add(u64::from(v.is_nan())))
+}
+
 fn count_nan_values(array: &dyn Array) -> u64 {
     match array.data_type() {
         DataType::Float32 => array
             .as_any()
             .downcast_ref::<Float32Array>()
             .map_or(0, |arr| {
+                let values = arr.values();
+                if arr.null_count() == 0 {
+                    return count_nans_f32_slice(values);
+                }
+                let Some(nulls) = arr.nulls() else {
+                    return count_nans_f32_slice(values);
+                };
                 let mut count: u64 = 0;
-                for i in 0..arr.len() {
-                    if arr.is_valid(i) && arr.value(i).is_nan() {
-                        count = count.saturating_add(1);
+                for (start, end) in nulls.valid_slices() {
+                    if let Some(slice) = values.get(start..end) {
+                        count = count.saturating_add(count_nans_f32_slice(slice));
                     }
                 }
                 count
@@ -1315,10 +1385,17 @@ fn count_nan_values(array: &dyn Array) -> u64 {
             .as_any()
             .downcast_ref::<Float64Array>()
             .map_or(0, |arr| {
+                let values = arr.values();
+                if arr.null_count() == 0 {
+                    return count_nans_f64_slice(values);
+                }
+                let Some(nulls) = arr.nulls() else {
+                    return count_nans_f64_slice(values);
+                };
                 let mut count: u64 = 0;
-                for i in 0..arr.len() {
-                    if arr.is_valid(i) && arr.value(i).is_nan() {
-                        count = count.saturating_add(1);
+                for (start, end) in nulls.valid_slices() {
+                    if let Some(slice) = values.get(start..end) {
+                        count = count.saturating_add(count_nans_f64_slice(slice));
                     }
                 }
                 count
@@ -2512,6 +2589,323 @@ mod tests {
 
         assert_eq!(budget.stats().in_use, 0);
         assert!(!has_any_tmp_files(&dir));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn count_nan_values_handles_zero_nulls_partial_nulls_and_sliced_arrays() {
+        // Non-float arrays always return 0.
+        assert_eq!(count_nan_values(&Int64Array::from(vec![1, 2, 3])), 0);
+        assert_eq!(count_nan_values(&StringArray::from(vec!["NaN", "1.0"])), 0);
+
+        // Empty float arrays return 0.
+        assert_eq!(count_nan_values(&Float32Array::from(Vec::<f32>::new())), 0);
+        assert_eq!(count_nan_values(&Float64Array::from(Vec::<f64>::new())), 0);
+
+        // Zero-null arrays with mixed finite, inf, and NaN values across >64 elements.
+        let mut f32_vals = Vec::with_capacity(140);
+        let mut f64_vals = Vec::with_capacity(140);
+        let mut validity = Vec::with_capacity(140);
+        for i in 0..140_u16 {
+            let is_nan = i % 5 == 0 || i % 13 == 0;
+            let is_valid = i % 3 != 0;
+            f32_vals.push(if is_nan {
+                f32::NAN
+            } else if i % 7 == 0 {
+                f32::INFINITY
+            } else {
+                f32::from(i) * 0.5
+            });
+            f64_vals.push(if is_nan {
+                f64::NAN
+            } else if i % 7 == 0 {
+                f64::NEG_INFINITY
+            } else {
+                f64::from(i) * 0.25
+            });
+            validity.push(is_valid);
+        }
+
+        let f32_no_nulls = Float32Array::from(f32_vals.clone());
+        let f64_no_nulls = Float64Array::from(f64_vals.clone());
+        let expected_all_nans = f64_vals.iter().filter(|v| v.is_nan()).count() as u64;
+        assert_eq!(count_nan_values(&f32_no_nulls), expected_all_nans);
+        assert_eq!(count_nan_values(&f64_no_nulls), expected_all_nans);
+
+        // Construct arrays where null positions explicitly hold NaN in the underlying value buffer.
+        let f32_null_template = Float32Array::from(
+            validity
+                .iter()
+                .map(|&v| v.then_some(0.0_f32))
+                .collect::<Vec<_>>(),
+        );
+        let f32_with_nulls = Float32Array::new(
+            f32_no_nulls.values().clone(),
+            f32_null_template.nulls().cloned(),
+        );
+        let f64_with_nulls = Float64Array::new(
+            f64_no_nulls.values().clone(),
+            f32_null_template.nulls().cloned(),
+        );
+
+        let all_null_template = Float32Array::from(vec![None; f32_vals.len()]);
+        let f32_all_nulls = Float32Array::new(
+            f32_no_nulls.values().clone(),
+            all_null_template.nulls().cloned(),
+        );
+        let f64_all_nulls = Float64Array::new(
+            f64_no_nulls.values().clone(),
+            all_null_template.nulls().cloned(),
+        );
+        assert_eq!(count_nan_values(&f32_all_nulls), 0);
+        assert_eq!(count_nan_values(&f64_all_nulls), 0);
+
+        // Verify full array and non-zero slice offsets (including across 64-bit bitmap boundaries).
+        for (offset, len) in [
+            (0, 140),
+            (1, 138),
+            (3, 70),
+            (7, 64),
+            (63, 15),
+            (65, 75),
+            (130, 10),
+        ] {
+            let s32_nn = f32_no_nulls.slice(offset, len);
+            let exp32_nn = (0..s32_nn.len())
+                .filter(|&i| s32_nn.is_valid(i) && s32_nn.value(i).is_nan())
+                .count() as u64;
+            assert_eq!(count_nan_values(&s32_nn), exp32_nn);
+
+            let s64_nn = f64_no_nulls.slice(offset, len);
+            let exp64_nn = (0..s64_nn.len())
+                .filter(|&i| s64_nn.is_valid(i) && s64_nn.value(i).is_nan())
+                .count() as u64;
+            assert_eq!(count_nan_values(&s64_nn), exp64_nn);
+
+            let s32_null = f32_with_nulls.slice(offset, len);
+            let exp32_null = (0..s32_null.len())
+                .filter(|&i| s32_null.is_valid(i) && s32_null.value(i).is_nan())
+                .count() as u64;
+            assert_eq!(count_nan_values(&s32_null), exp32_null);
+
+            let s64_null = f64_with_nulls.slice(offset, len);
+            let exp64_null = (0..s64_null.len())
+                .filter(|&i| s64_null.is_valid(i) && s64_null.value(i).is_nan())
+                .count() as u64;
+            assert_eq!(count_nan_values(&s64_null), exp64_null);
+        }
+    }
+
+    fn float_cache_test_fixture(
+        label: &str,
+    ) -> (
+        PathBuf,
+        SchemaRef,
+        IcebergSchema,
+        PartitionId,
+        Arc<ByteBudget>,
+        PartitionParquetWriterOptions,
+    ) {
+        let dir = std::env::temp_dir().join(format!(
+            "unbak-writer-schema-cache-{label}-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("data")).expect("mkdir data");
+        let schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+            LogicalType::Float64
+                .to_arrow_field("metric", true)
+                .expect("metric"),
+        ]));
+        let target = TargetSchema {
+            table: TableId::new("dbo", "writer_cache"),
+            arrow_schema: Arc::clone(&schema),
+            primary_key: vec!["id".to_owned()],
+            destination_naming: None,
+        };
+        let iceberg_schema = IcebergTypeMapper
+            .build_iceberg_schema(&target, WriteMode::Raw)
+            .expect("iceberg schema");
+        let pid = PartitionId::compute(
+            "test",
+            &Selection::new(
+                target.table,
+                Projection::new(vec!["id".to_owned(), "metric".to_owned()]).expect("proj"),
+            ),
+            &PartitionSpec::Range {
+                ordinal: 0,
+                start_offset: 0,
+                end_offset: 100,
+            },
+        );
+        let budget = Arc::new(ByteBudget::new(8 * 1024 * 1024).expect("budget"));
+        let opts = PartitionParquetWriterOptions {
+            zstd_level: DEFAULT_ZSTD_LEVEL,
+            batch_budget_bytes: 1024 * 1024,
+            target_file_size_bytes: 1024 * 1024,
+            max_row_group_bytes: 256 * 1024,
+        };
+        (dir, schema, iceberg_schema, pid, budget, opts)
+    }
+
+    #[tokio::test]
+    async fn partition_writer_schema_cache_accepts_mixed_arcs_and_rejects_mismatch() {
+        let (dir, schema_a, iceberg_schema, pid, budget, opts) =
+            float_cache_test_fixture("mixed-mismatch");
+        let ctx = Ctx::new(
+            RunId::new("writer-cache-test"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let schema_b = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+            LogicalType::Float64
+                .to_arrow_field("metric", true)
+                .expect("metric"),
+        ]));
+
+        let mut writer = PartitionParquetWriter::new(
+            &dir,
+            "writer-cache-ok",
+            &pid,
+            schema_a.as_ref(),
+            &iceberg_schema,
+            opts,
+        )
+        .expect("writer");
+        let b1 = RecordBatch::try_new(
+            Arc::clone(&schema_a),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Float64Array::from(vec![Some(f64::NAN), None])),
+            ],
+        )
+        .expect("b1");
+        let b2 = RecordBatch::try_new(
+            Arc::clone(&schema_a),
+            vec![
+                Arc::new(Int64Array::from(vec![3])),
+                Arc::new(Float64Array::from(vec![Some(1.0)])),
+            ],
+        )
+        .expect("b2");
+        let b3 = RecordBatch::try_new(
+            Arc::clone(&schema_b),
+            vec![
+                Arc::new(Int64Array::from(vec![4])),
+                Arc::new(Float64Array::from(vec![Some(f64::NAN)])),
+            ],
+        )
+        .expect("b3");
+        assert!(writer.write_batch(&ctx, &b1).await.expect("w1").is_none());
+        assert!(writer.write_batch(&ctx, &b2).await.expect("w2").is_none());
+        assert!(writer.write_batch(&ctx, &b3).await.expect("w3").is_none());
+        let entry = writer.finish(&ctx).await.expect("finish").expect("entry");
+        assert_eq!(entry.record_count, 4);
+        assert_eq!(entry.column_metrics[1].null_value_count, 1);
+        assert_eq!(entry.column_metrics[1].nan_value_count, 2);
+        let (read_schema, _) =
+            read_parquet_batches(Path::new(&entry.file_path)).expect("read parquet");
+        assert!(
+            read_schema
+                .field(0)
+                .metadata()
+                .contains_key("PARQUET:field_id")
+        );
+        assert!(
+            read_schema
+                .field(1)
+                .metadata()
+                .contains_key("PARQUET:field_id")
+        );
+
+        let mut writer2 = PartitionParquetWriter::new(
+            &dir,
+            "writer-cache-bad",
+            &pid,
+            schema_a.as_ref(),
+            &iceberg_schema,
+            opts,
+        )
+        .expect("writer2");
+        assert!(writer2.write_batch(&ctx, &b1).await.expect("ok").is_none());
+        let wrong_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+            LogicalType::Float32
+                .to_arrow_field("metric", true)
+                .expect("metric"),
+        ]));
+        let bad_batch = RecordBatch::try_new(
+            wrong_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![5])),
+                Arc::new(Float32Array::from(vec![Some(2.0_f32)])),
+            ],
+        )
+        .expect("bad_batch");
+        assert!(matches!(
+            writer2.write_batch(&ctx, &bad_batch).await,
+            Err(Error::Arrow { .. })
+        ));
+        assert!(!writer2.has_active_file());
+        assert_eq!(budget.stats().in_use, 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn partition_writer_does_not_cache_nullable_schema_for_non_nullable_target() {
+        let (dir, schema_a, iceberg_schema, pid, budget, opts) =
+            float_cache_test_fixture("nullability");
+        let ctx = Ctx::new(
+            RunId::new("writer-cache-null"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let mut writer = PartitionParquetWriter::new(
+            &dir,
+            "writer-cache-null",
+            &pid,
+            schema_a.as_ref(),
+            &iceberg_schema,
+            opts,
+        )
+        .expect("writer");
+        let nullable_id_schema = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", true).expect("id"),
+            LogicalType::Float64
+                .to_arrow_field("metric", true)
+                .expect("metric"),
+        ]));
+        let non_null_values_batch = RecordBatch::try_new(
+            Arc::clone(&nullable_id_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![Some(10)])),
+                Arc::new(Float64Array::from(vec![Some(1.0)])),
+            ],
+        )
+        .expect("non_null_values_batch");
+        let null_id_batch = RecordBatch::try_new(
+            Arc::clone(&nullable_id_schema),
+            vec![
+                Arc::new(Int64Array::from(vec![None])),
+                Arc::new(Float64Array::from(vec![Some(2.0)])),
+            ],
+        )
+        .expect("null_id_batch");
+        assert!(
+            writer
+                .write_batch(&ctx, &non_null_values_batch)
+                .await
+                .expect("batch 1 with 0 nulls succeeds")
+                .is_none()
+        );
+        assert!(matches!(
+            writer.write_batch(&ctx, &null_id_batch).await,
+            Err(Error::Arrow { .. })
+        ));
+        assert!(!writer.has_active_file());
+        assert_eq!(budget.stats().in_use, 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

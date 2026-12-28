@@ -31,8 +31,7 @@ pub use error::{PolicyError, Result};
 pub use fk_propagation::{
     FkColumnRuleState, FkPropagationColumn, FkPropagationConflict, FkPropagationDiagnostics,
     FkPropagationEdge, FkPropagationInput, FkPropagationOutcome, FkPropagationStatus,
-    FkPropagationTable, PropagatableGenerator, ResolvedFkInheritance, is_propagatable_pk_rule,
-    propagate_fk_diagnostics,
+    FkPropagationTable, PropagatableGenerator, ResolvedFkInheritance, propagate_fk_diagnostics,
 };
 pub use model::{
     AlgebraicNullPolicy, ClassificationLabel, ColumnPolicy, ColumnRule, CsvIndexMaskRule,
@@ -64,10 +63,9 @@ pub use regex_mask::{
     MAX_FIND_REPLACE_LITERAL_BYTES, MAX_FIND_REPLACE_REPLACEMENT_BYTES, MAX_REGEX_CAPTURE_GROUPS,
     MAX_REGEX_COMPILED_SIZE_BYTES, MAX_REGEX_PATTERN_BYTES, MAX_REGEX_RULES,
     RegexMaskValidationError, compile_and_inspect_regex_pattern, compile_find_and_replace_regex,
-    find_top_level_capture_group_indices, validate_find_and_replace_params,
-    validate_lower_env_no_match_fallback, validate_lower_env_regex_mask_rule,
-    validate_lower_env_regex_sub_rule, validate_regex_group_leaf_action,
-    validate_regex_rules_bounds,
+    validate_find_and_replace_params, validate_lower_env_no_match_fallback,
+    validate_lower_env_regex_mask_rule, validate_lower_env_regex_sub_rule,
+    validate_regex_group_leaf_action, validate_regex_rules_bounds,
 };
 pub use semi_structured::{
     SemiStructuredFormat, SemiStructuredLeafAction, SemiStructuredValidationError,
@@ -75,8 +73,7 @@ pub use semi_structured::{
     validate_csv_mask_config, validate_lower_env_csv_mask_rule,
     validate_lower_env_parse_error_fallback, validate_lower_env_semi_structured_rule,
     validate_lower_env_semi_structured_sub_rule, validate_semi_structured_leaf_nesting,
-    validate_semi_structured_path_entry, validate_semi_structured_path_rules,
-    validate_semi_structured_path_rules_bounds,
+    validate_semi_structured_path_entry, validate_semi_structured_path_rules_bounds,
 };
 /// Internal Arrow field metadata key stamped by `AggregateInjectTransform` to prove that a
 /// `cross_table_sum` column holds sealed aggregate values rather than raw source cells.

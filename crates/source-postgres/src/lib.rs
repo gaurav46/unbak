@@ -32,7 +32,7 @@ pub use copy_binary::{
 pub use copy_binary::{encode_copy_binary, encode_copy_binary_batch, encode_pg_numeric};
 pub use error::{PgResult, PgSourceError};
 pub use query::{
-    BoundParsedPredicate, CopyQuery, CtidFilter, KeyRangeFilter, ParsedPredicate, build_copy_query,
+    BoundParsedPredicate, CopyQuery, CtidFilter, KeyRangeFilter, ParsedPredicate,
     build_copy_query_with_ctid, quote_ident, quote_literal,
 };
 #[cfg(any(test, feature = "test-support"))]
