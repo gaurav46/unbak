@@ -11,9 +11,11 @@ import type { PipelineUsageRollup, PlannedReadMode, TableUsageRollup } from '../
 import { EmptyState } from '../components/EmptyState';
 import { ActionButton, ClearableTextInput, Heading, Select } from '../components/FormControls';
 import { LiveStatusRegion } from '../components/LiveStatusRegion';
+import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SkeletonBlock } from '../components/Skeleton';
+import { useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
 import {
   formatBytes,
@@ -22,12 +24,20 @@ import {
   formatRelativeTime,
   formatTimestamp,
 } from '../lib/format';
+import { buildDefaultScreenAction } from '../lib/screenAccess';
+import type { ScreenId } from '../lib/screenMeta';
 
 type DateRangePreset = '7d' | '30d' | '90d' | 'custom';
 type BreakdownMode = 'pipeline' | 'table';
 type SortColumn =
   'name' | 'read_mode' | 'runs' | 'rows_in' | 'rows_out' | 'bytes_written' | 'last_run';
 type SortDirection = 'asc' | 'desc';
+type BreakdownViewState =
+  | { kind: 'invalid_range' }
+  | { kind: 'loading' }
+  | { kind: 'error' }
+  | { kind: 'empty' }
+  | { kind: 'ready' };
 
 const DATE_PRESETS: readonly { id: DateRangePreset; label: string; days?: number }[] = [
   { id: '7d', label: '7d', days: 7 },
@@ -79,6 +89,7 @@ export interface DataUsageScreenProps {
   initialPipelineId?: string;
   initialConnectionId?: string;
   initialSinkId?: string;
+  onSelectScreen?: (screen: ScreenId) => void;
   onPipelineFilterChange?: (pipelineId: string | undefined) => void;
 }
 
@@ -86,8 +97,11 @@ export function DataUsageScreen({
   initialPipelineId,
   initialConnectionId,
   initialSinkId,
+  onSelectScreen,
   onPipelineFilterChange,
 }: DataUsageScreenProps) {
+  const { user, hasPermission } = useSession();
+  const canReadCatalog = hasPermission('catalog:read');
   const [datePreset, setDatePreset] = useState<DateRangePreset>('30d');
   const [{ fromDate, toDate }, setCustomDates] = useState(defaultCustomDates);
   const [pipelineId, setPipelineId] = useState<string>(initialPipelineId ?? '');
@@ -99,7 +113,11 @@ export function DataUsageScreen({
     tone: 'success' | 'warning' | 'error';
     message: string;
   } | null>(null);
-  const [retryRequested, setRetryRequested] = useState(false);
+  const [retryingUsageError, setRetryingUsageError] = useState<{
+    scope: string;
+    error: unknown;
+  } | null>(null);
+  const [retryingPipelinesError, setRetryingPipelinesError] = useState<unknown>(null);
   const [referenceNowMs] = useState(() => Date.now());
   const downloadButtonRef = useRef<HTMLButtonElement>(null);
 
@@ -139,8 +157,10 @@ export function DataUsageScreen({
     referenceNowMs,
   ]);
 
-  const pipelinesQuery = usePipelines();
-  const usageQuery = useUsageSummary(queryFilters, { enabled: !customRangeInvalid });
+  const pipelinesQuery = usePipelines(canReadCatalog);
+  const usageQuery = useUsageSummary(queryFilters, {
+    enabled: canReadCatalog && !customRangeInvalid,
+  });
   const exportUsage = useExportUsageReport();
 
   const summary = usageQuery.data;
@@ -288,8 +308,311 @@ export function DataUsageScreen({
     return sortDirection === 'asc' ? 'ascending' : 'descending';
   };
 
+  if (!canReadCatalog) {
+    return (
+      <PermissionGateNotice
+        title="Catalog read permission required"
+        actionDescription="Viewing workspace data usage and exporting usage reports"
+        requiredPermissions={['catalog:read']}
+        username={user?.username ?? ''}
+        effectivePermissions={user?.permissions ?? []}
+        primaryAction={buildDefaultScreenAction('usage', user?.permissions ?? [], onSelectScreen)}
+      />
+    );
+  }
+
   const activeRowsCount =
     breakdownMode === 'pipeline' ? filteredPipelines.length : filteredTables.length;
+
+  const usageQueryScope = JSON.stringify(queryFilters);
+  const activeRetryingUsageError =
+    retryingUsageError?.scope === usageQueryScope ? retryingUsageError.error : null;
+  const usageBannerError =
+    usageQuery.error ?? (usageQuery.isFetching ? activeRetryingUsageError : null);
+  const hasUsageError = !customRangeInvalid && (usageQuery.isError || usageBannerError !== null);
+  const isUsageLoading = !customRangeInvalid && usageQuery.isLoading && !hasUsageError;
+  const isMetricsUnavailable = customRangeInvalid || !summary;
+
+  const pipelinesBannerError =
+    pipelinesQuery.error ?? (pipelinesQuery.isFetching ? retryingPipelinesError : null);
+  const hasPipelinesError = pipelinesQuery.isError || pipelinesBannerError !== null;
+
+  const breakdownState: BreakdownViewState = customRangeInvalid
+    ? { kind: 'invalid_range' }
+    : isUsageLoading
+      ? { kind: 'loading' }
+      : hasUsageError
+        ? { kind: 'error' }
+        : activeRowsCount === 0
+          ? { kind: 'empty' }
+          : { kind: 'ready' };
+
+  const breakdownAriaLabel = breakdownMode === 'pipeline' ? 'Usage by pipeline' : 'Usage by table';
+
+  const renderBreakdownContent = () => {
+    switch (breakdownState.kind) {
+      case 'invalid_range':
+        return (
+          <section
+            aria-label={breakdownAriaLabel}
+            className="rounded-xl border border-slate-200 bg-white px-6 py-8 text-center"
+            data-testid="usage-breakdown-invalid-range"
+          >
+            <p className="text-sm font-semibold text-slate-900">Invalid custom date range</p>
+            <p className="mt-1 text-xs text-slate-600">
+              Set the From date on or before the To date to load usage breakdowns.
+            </p>
+          </section>
+        );
+      case 'loading':
+        return (
+          <section
+            aria-label={breakdownAriaLabel}
+            className="rounded-xl border border-slate-200 bg-white overflow-hidden"
+          >
+            <div className="p-4 space-y-3">
+              <SkeletonBlock className="h-8 w-full" />
+              <SkeletonBlock className="h-8 w-full" />
+              <SkeletonBlock className="h-8 w-full" />
+            </div>
+          </section>
+        );
+      case 'error':
+        return (
+          <section
+            aria-label={breakdownAriaLabel}
+            className="rounded-xl border border-slate-200 bg-white px-6 py-8 text-center"
+            data-testid="usage-breakdown-error"
+          >
+            <p className="text-sm font-semibold text-slate-900">Usage breakdown unavailable</p>
+            <p className="mt-1 text-xs text-slate-600">
+              Select Retry in the error banner above to reload workspace usage.
+            </p>
+          </section>
+        );
+      case 'empty':
+        return (
+          <EmptyState
+            icon={ChartColumn}
+            title={
+              activeSearch || pipelineId
+                ? 'No matching usage records'
+                : 'No committed runs in this date range'
+            }
+            description={
+              activeSearch || pipelineId
+                ? 'Try clearing your search or selecting a broader date range.'
+                : 'Once pipelines commit runs in the selected period, row and byte volume totals will appear here.'
+            }
+          />
+        );
+      case 'ready':
+        return (
+          <section
+            aria-label={breakdownAriaLabel}
+            className="rounded-xl border border-slate-200 bg-white overflow-hidden"
+          >
+            <ScrollableRegion ariaLabel="Data usage breakdown table">
+              <table className="w-full border-collapse text-left">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200">
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('name')}
+                      className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSort('name')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
+                      >
+                        <span>{breakdownMode === 'pipeline' ? 'Pipeline' : 'Table'}</span>
+                        {renderSortIcon('name')}
+                      </button>
+                    </th>
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('read_mode')}
+                      className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSort('read_mode')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
+                      >
+                        <span>Read mode</span>
+                        {renderSortIcon('read_mode')}
+                      </button>
+                    </th>
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('runs')}
+                      className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSort('runs')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
+                      >
+                        <span>Runs</span>
+                        {renderSortIcon('runs')}
+                      </button>
+                    </th>
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('rows_in')}
+                      className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSort('rows_in')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
+                      >
+                        <span>Rows read</span>
+                        {renderSortIcon('rows_in')}
+                      </button>
+                    </th>
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('rows_out')}
+                      className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSort('rows_out')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
+                      >
+                        <span>Rows written</span>
+                        {renderSortIcon('rows_out')}
+                      </button>
+                    </th>
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('bytes_written')}
+                      className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSort('bytes_written')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
+                        data-testid="usage-sort-bytes-written"
+                      >
+                        <span>Data written</span>
+                        {renderSortIcon('bytes_written')}
+                      </button>
+                    </th>
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('last_run')}
+                      className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSort('last_run')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
+                      >
+                        <span>Last run</span>
+                        {renderSortIcon('last_run')}
+                      </button>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200" data-testid="usage-table-body">
+                  {breakdownMode === 'pipeline'
+                    ? filteredPipelines.map((row) => (
+                        <tr
+                          key={row.pipeline_id ?? `deleted:${row.pipeline_name}`}
+                          className="hover:bg-slate-50 transition-colors"
+                        >
+                          <td className="px-4 py-3 text-sm">
+                            <span
+                              className={
+                                row.deleted
+                                  ? 'font-normal text-slate-500'
+                                  : 'font-medium text-slate-900'
+                              }
+                            >
+                              {row.pipeline_name}
+                            </span>
+                            {row.deleted && (
+                              <span className="ml-1.5 text-xs text-slate-500">(deleted)</span>
+                            )}
+                          </td>
+                          <td className="px-4 py-3">
+                            <ReadModePill mode={row.read_mode} />
+                          </td>
+                          <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
+                            {formatNumber(row.run_count)}
+                          </td>
+                          <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
+                            {formatNumber(row.rows_in)}
+                          </td>
+                          <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
+                            {formatNumber(row.rows_out)}
+                          </td>
+                          <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
+                            {formatBytes(row.bytes_written)}
+                          </td>
+                          <td
+                            className="px-4 py-3 text-xs font-mono tabular-nums text-slate-600 text-right"
+                            title={row.last_run_at ? formatTimestamp(row.last_run_at) : undefined}
+                          >
+                            {row.last_run_at
+                              ? formatRelativeTime(row.last_run_at, { nowMs: referenceNowMs })
+                              : '—'}
+                          </td>
+                        </tr>
+                      ))
+                    : filteredTables.map((row) => {
+                        const qualified = formatQualifiedTableName(
+                          row.table_schema,
+                          row.table_name,
+                        );
+                        return (
+                          <tr
+                            key={`${qualified}:${row.read_mode}`}
+                            className="hover:bg-slate-50 transition-colors"
+                          >
+                            <td className="px-4 py-3 text-sm font-medium font-mono text-slate-900">
+                              {qualified}
+                            </td>
+                            <td className="px-4 py-3">
+                              <ReadModePill mode={row.read_mode} />
+                            </td>
+                            <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
+                              {formatNumber(row.run_count)}
+                            </td>
+                            <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
+                              {formatNumber(row.rows_in)}
+                            </td>
+                            <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
+                              {formatNumber(row.rows_out)}
+                            </td>
+                            <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
+                              {formatBytes(row.bytes_written)}
+                            </td>
+                            <td
+                              className="px-4 py-3 text-xs font-mono tabular-nums text-slate-600 text-right"
+                              title={row.last_run_at ? formatTimestamp(row.last_run_at) : undefined}
+                            >
+                              {row.last_run_at
+                                ? formatRelativeTime(row.last_run_at, { nowMs: referenceNowMs })
+                                : '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                </tbody>
+              </table>
+            </ScrollableRegion>
+          </section>
+        );
+      default: {
+        const _exhaustive: never = breakdownState;
+        return _exhaustive;
+      }
+    }
+  };
 
   return (
     <div className="space-y-4">
@@ -332,14 +655,17 @@ export function DataUsageScreen({
         />
       )}
 
-      {usageQuery.isError && !retryRequested && (
+      {hasUsageError && (
         <QueryErrorBanner
-          error={usageQuery.error}
+          error={usageBannerError}
           title="Unable to load workspace usage"
           fallback="The usage aggregation service did not respond."
           onRetry={() => {
-            setRetryRequested(true);
-            void usageQuery.refetch().finally(() => setRetryRequested(false));
+            const retryScope = usageQueryScope;
+            setRetryingUsageError({ scope: retryScope, error: usageBannerError });
+            void usageQuery.refetch().finally(() => {
+              setRetryingUsageError((prev) => (prev?.scope === retryScope ? null : prev));
+            });
           }}
           isRetrying={usageQuery.isFetching}
           tone="error"
@@ -356,58 +682,84 @@ export function DataUsageScreen({
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200">
           <div className="px-4 py-3.5 flex flex-col gap-1">
             <span className="text-xs font-medium text-slate-600">Rows read</span>
-            {usageQuery.isPending ? (
+            {isUsageLoading ? (
               <SkeletonBlock className="h-7 w-28" />
             ) : (
               <span
-                className="text-2xl font-semibold font-mono tabular-nums text-slate-900"
+                className={`text-2xl font-semibold font-mono tabular-nums ${
+                  isMetricsUnavailable ? 'text-slate-400' : 'text-slate-900'
+                }`}
                 data-testid="usage-metric-rows-in"
               >
-                {formatNumber(summary?.rows_in ?? 0)}
+                {isMetricsUnavailable ? '--' : formatNumber(summary.rows_in)}
               </span>
             )}
           </div>
           <div className="px-4 py-3.5 flex flex-col gap-1">
             <span className="text-xs font-medium text-slate-600">Rows written</span>
-            {usageQuery.isPending ? (
+            {isUsageLoading ? (
               <SkeletonBlock className="h-7 w-28" />
             ) : (
               <span
-                className="text-2xl font-semibold font-mono tabular-nums text-slate-900"
+                className={`text-2xl font-semibold font-mono tabular-nums ${
+                  isMetricsUnavailable ? 'text-slate-400' : 'text-slate-900'
+                }`}
                 data-testid="usage-metric-rows-out"
               >
-                {formatNumber(summary?.rows_out ?? 0)}
+                {isMetricsUnavailable ? '--' : formatNumber(summary.rows_out)}
               </span>
             )}
           </div>
           <div className="px-4 py-3.5 flex flex-col gap-1">
             <span className="text-xs font-medium text-slate-600">Data written</span>
-            {usageQuery.isPending ? (
+            {isUsageLoading ? (
               <SkeletonBlock className="h-7 w-24" />
             ) : (
               <span
-                className="text-2xl font-semibold font-mono tabular-nums text-slate-900"
+                className={`text-2xl font-semibold font-mono tabular-nums ${
+                  isMetricsUnavailable ? 'text-slate-400' : 'text-slate-900'
+                }`}
                 data-testid="usage-metric-bytes-written"
               >
-                {formatBytes(summary?.bytes_written ?? 0)}
+                {isMetricsUnavailable ? '--' : formatBytes(summary.bytes_written)}
               </span>
             )}
           </div>
           <div className="px-4 py-3.5 flex flex-col gap-1">
             <span className="text-xs font-medium text-slate-600">Committed runs</span>
-            {usageQuery.isPending ? (
+            {isUsageLoading ? (
               <SkeletonBlock className="h-7 w-16" />
             ) : (
               <span
-                className="text-2xl font-semibold font-mono tabular-nums text-slate-900"
+                className={`text-2xl font-semibold font-mono tabular-nums ${
+                  isMetricsUnavailable ? 'text-slate-400' : 'text-slate-900'
+                }`}
                 data-testid="usage-metric-total-runs"
               >
-                {formatNumber(summary?.total_runs ?? 0)}
+                {isMetricsUnavailable ? '--' : formatNumber(summary.total_runs)}
               </span>
             )}
           </div>
         </div>
       </section>
+
+      {hasPipelinesError && (
+        <QueryErrorBanner
+          error={pipelinesBannerError}
+          title="Unable to load pipeline filter list"
+          fallback="Usage totals are still available, but the pipeline filter options could not be loaded."
+          onRetry={() => {
+            setRetryingPipelinesError(pipelinesBannerError);
+            void pipelinesQuery.refetch().finally(() => {
+              setRetryingPipelinesError(null);
+            });
+          }}
+          isRetrying={pipelinesQuery.isFetching}
+          tone="warning"
+          compact
+          testId="usage-pipelines-query-error"
+        />
+      )}
 
       {/* Filter & breakdown toolbar */}
       <section
@@ -528,228 +880,7 @@ export function DataUsageScreen({
       </section>
 
       {/* Breakdown table */}
-      {usageQuery.isPending ? (
-        <section
-          aria-label={breakdownMode === 'pipeline' ? 'Usage by pipeline' : 'Usage by table'}
-          className="rounded-xl border border-slate-200 bg-white overflow-hidden"
-        >
-          <div className="p-4 space-y-3">
-            <SkeletonBlock className="h-8 w-full" />
-            <SkeletonBlock className="h-8 w-full" />
-            <SkeletonBlock className="h-8 w-full" />
-          </div>
-        </section>
-      ) : activeRowsCount === 0 ? (
-        <EmptyState
-          icon={ChartColumn}
-          title={
-            activeSearch || pipelineId
-              ? 'No matching usage records'
-              : 'No committed runs in this date range'
-          }
-          description={
-            activeSearch || pipelineId
-              ? 'Try clearing your search or selecting a broader date range.'
-              : 'Once pipelines commit runs in the selected period, row and byte volume totals will appear here.'
-          }
-        />
-      ) : (
-        <section
-          aria-label={breakdownMode === 'pipeline' ? 'Usage by pipeline' : 'Usage by table'}
-          className="rounded-xl border border-slate-200 bg-white overflow-hidden"
-        >
-          <ScrollableRegion ariaLabel="Data usage breakdown table">
-            <table className="w-full border-collapse text-left">
-              <thead>
-                <tr className="bg-slate-50 border-b border-slate-200">
-                  <th
-                    scope="col"
-                    aria-sort={ariaSortFor('name')}
-                    className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSort('name')}
-                      className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
-                    >
-                      <span>{breakdownMode === 'pipeline' ? 'Pipeline' : 'Table'}</span>
-                      {renderSortIcon('name')}
-                    </button>
-                  </th>
-                  <th
-                    scope="col"
-                    aria-sort={ariaSortFor('read_mode')}
-                    className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSort('read_mode')}
-                      className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
-                    >
-                      <span>Read mode</span>
-                      {renderSortIcon('read_mode')}
-                    </button>
-                  </th>
-                  <th
-                    scope="col"
-                    aria-sort={ariaSortFor('runs')}
-                    className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSort('runs')}
-                      className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
-                    >
-                      <span>Runs</span>
-                      {renderSortIcon('runs')}
-                    </button>
-                  </th>
-                  <th
-                    scope="col"
-                    aria-sort={ariaSortFor('rows_in')}
-                    className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSort('rows_in')}
-                      className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
-                    >
-                      <span>Rows read</span>
-                      {renderSortIcon('rows_in')}
-                    </button>
-                  </th>
-                  <th
-                    scope="col"
-                    aria-sort={ariaSortFor('rows_out')}
-                    className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSort('rows_out')}
-                      className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
-                    >
-                      <span>Rows written</span>
-                      {renderSortIcon('rows_out')}
-                    </button>
-                  </th>
-                  <th
-                    scope="col"
-                    aria-sort={ariaSortFor('bytes_written')}
-                    className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSort('bytes_written')}
-                      className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
-                      data-testid="usage-sort-bytes-written"
-                    >
-                      <span>Data written</span>
-                      {renderSortIcon('bytes_written')}
-                    </button>
-                  </th>
-                  <th
-                    scope="col"
-                    aria-sort={ariaSortFor('last_run')}
-                    className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSort('last_run')}
-                      className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
-                    >
-                      <span>Last run</span>
-                      {renderSortIcon('last_run')}
-                    </button>
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200" data-testid="usage-table-body">
-                {breakdownMode === 'pipeline'
-                  ? filteredPipelines.map((row) => (
-                      <tr
-                        key={row.pipeline_id ?? `deleted:${row.pipeline_name}`}
-                        className="hover:bg-slate-50 transition-colors"
-                      >
-                        <td className="px-4 py-3 text-sm">
-                          <span
-                            className={
-                              row.deleted
-                                ? 'font-normal text-slate-500'
-                                : 'font-medium text-slate-900'
-                            }
-                          >
-                            {row.pipeline_name}
-                          </span>
-                          {row.deleted && (
-                            <span className="ml-1.5 text-xs text-slate-500">(deleted)</span>
-                          )}
-                        </td>
-                        <td className="px-4 py-3">
-                          <ReadModePill mode={row.read_mode} />
-                        </td>
-                        <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                          {formatNumber(row.run_count)}
-                        </td>
-                        <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                          {formatNumber(row.rows_in)}
-                        </td>
-                        <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                          {formatNumber(row.rows_out)}
-                        </td>
-                        <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                          {formatBytes(row.bytes_written)}
-                        </td>
-                        <td
-                          className="px-4 py-3 text-xs font-mono tabular-nums text-slate-600 text-right"
-                          title={row.last_run_at ? formatTimestamp(row.last_run_at) : undefined}
-                        >
-                          {row.last_run_at
-                            ? formatRelativeTime(row.last_run_at, { nowMs: referenceNowMs })
-                            : '—'}
-                        </td>
-                      </tr>
-                    ))
-                  : filteredTables.map((row) => {
-                      const qualified = formatQualifiedTableName(row.table_schema, row.table_name);
-                      return (
-                        <tr
-                          key={`${qualified}:${row.read_mode}`}
-                          className="hover:bg-slate-50 transition-colors"
-                        >
-                          <td className="px-4 py-3 text-sm font-medium font-mono text-slate-900">
-                            {qualified}
-                          </td>
-                          <td className="px-4 py-3">
-                            <ReadModePill mode={row.read_mode} />
-                          </td>
-                          <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                            {formatNumber(row.run_count)}
-                          </td>
-                          <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                            {formatNumber(row.rows_in)}
-                          </td>
-                          <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                            {formatNumber(row.rows_out)}
-                          </td>
-                          <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                            {formatBytes(row.bytes_written)}
-                          </td>
-                          <td
-                            className="px-4 py-3 text-xs font-mono tabular-nums text-slate-600 text-right"
-                            title={row.last_run_at ? formatTimestamp(row.last_run_at) : undefined}
-                          >
-                            {row.last_run_at
-                              ? formatRelativeTime(row.last_run_at, { nowMs: referenceNowMs })
-                              : '—'}
-                          </td>
-                        </tr>
-                      );
-                    })}
-              </tbody>
-            </table>
-          </ScrollableRegion>
-        </section>
-      )}
+      {renderBreakdownContent()}
     </div>
   );
 }
