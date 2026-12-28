@@ -162,7 +162,9 @@ impl WalPreflightReport {
     /// Validate that all mandatory logical replication prerequisites are satisfied.
     ///
     /// # Errors
-    /// Returns [`PgSourceError::WalPreflightFailed`] with an actionable, value-free message.
+    /// Returns [`PgSourceError::WalPreflightFailed`] with an actionable, value-free message, or
+    /// [`PgSourceError::InvalidIdentifier`] if `publication_name` is empty or contains ASCII
+    /// control characters when formatting the missing-publication SQL hint.
     pub fn validate(&self, publication_name: &str) -> PgResult<()> {
         if !self.wal_level.eq_ignore_ascii_case("logical") {
             return Err(PgSourceError::WalPreflightFailed {
@@ -179,9 +181,10 @@ impl WalPreflightReport {
             });
         }
         if !self.publication_exists {
+            let quoted_pub = crate::query::quote_ident(publication_name)?;
             return Err(PgSourceError::WalPreflightFailed {
                 reason: format!(
-                    "PostgreSQL publication `{publication_name}` does not exist; create it with `CREATE PUBLICATION \"{publication_name}\" FOR TABLE ...`"
+                    "PostgreSQL publication `{publication_name}` does not exist; create it with `CREATE PUBLICATION {quoted_pub} FOR TABLE ...`"
                 ),
             });
         }
@@ -1574,6 +1577,18 @@ mod tests {
         let mixed_pub_err = no_pub.validate("MyPub").unwrap_err().to_string();
         assert!(mixed_pub_err.contains("MyPub"));
         assert!(mixed_pub_err.contains("CREATE PUBLICATION \"MyPub\" FOR TABLE ..."));
+
+        let quoted_pub_err = no_pub.validate("My\"Pub").unwrap_err().to_string();
+        assert!(quoted_pub_err.contains("CREATE PUBLICATION \"My\"\"Pub\" FOR TABLE ..."));
+
+        assert!(matches!(
+            no_pub.validate("bad\npub"),
+            Err(PgSourceError::InvalidIdentifier { .. })
+        ));
+        assert!(matches!(
+            no_pub.validate(""),
+            Err(PgSourceError::InvalidIdentifier { .. })
+        ));
 
         let ok = WalPreflightReport {
             wal_level: "logical".to_owned(),
