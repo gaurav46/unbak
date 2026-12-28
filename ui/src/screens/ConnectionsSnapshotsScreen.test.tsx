@@ -5905,7 +5905,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       ).toHaveAttribute('aria-pressed', 'true');
       await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
 
-      // 3. postgres source -> Database Credentials
+      // 3. postgres source (add) -> Database Credentials with PostgreSQL username guidance
       await user.selectOptions(within(addSourceForm).getByLabelText(/source kind/i), 'postgres');
       await user.click(within(addSourceForm).getByRole('button', { name: /\+ new secret/i }));
       dialog = await screen.findByRole('dialog');
@@ -5913,9 +5913,14 @@ describe('ConnectionsSnapshotsScreen', () => {
         'aria-pressed',
         'true',
       );
+      expect(within(dialog).getByLabelText(/username \(optional\)/i)).toHaveAttribute(
+        'placeholder',
+        'e.g. unbak_ro',
+      );
+      expect(within(dialog).getByText('Leave blank to default to postgres.')).toBeInTheDocument();
       await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
 
-      // 4. clickhouse sink -> Database Credentials
+      // 4. clickhouse sink (add) -> Database Credentials with ClickHouse username guidance
       const sinksSection = await screen.findByRole('region', { name: /target sinks/i });
       await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
       const addSinkForm = within(sinksSection).getByRole('form', {
@@ -5927,6 +5932,58 @@ describe('ConnectionsSnapshotsScreen', () => {
         'aria-pressed',
         'true',
       );
+      expect(within(dialog).getByLabelText(/username \(optional\)/i)).toHaveAttribute(
+        'placeholder',
+        'e.g. unbak_writer',
+      );
+      expect(
+        within(dialog).getByText('Leave blank to use the ClickHouse default user.'),
+      ).toBeInTheDocument();
+      expect(dialog.textContent).not.toMatch(/postgres|unbak_reader/i);
+    });
+
+    it('passes active connectorKind from edit PostgreSQL source and edit ClickHouse sink forms to inline CreateSecretDialog', async () => {
+      const user = userEvent.setup();
+      renderAppAs('casey.admin', 'connections');
+
+      const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
+      await within(sourcesSection).findByText('claims-postgres');
+      const sinksSection = await screen.findByRole('region', { name: /target sinks/i });
+      await within(sinksSection).findByText('clickhouse-lower-env');
+
+      // 1. postgres source (edit) -> Database Credentials with PostgreSQL username guidance
+      await user.click(
+        within(sourcesSection).getByRole('button', { name: /^edit claims-postgres$/i }),
+      );
+      const editSourceForm = within(sourcesSection).getByRole('form', {
+        name: /edit source connection claims-postgres/i,
+      });
+      await user.click(within(editSourceForm).getByRole('button', { name: /\+ new secret/i }));
+      let dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByLabelText(/username \(optional\)/i)).toHaveAttribute(
+        'placeholder',
+        'e.g. unbak_ro',
+      );
+      expect(within(dialog).getByText('Leave blank to default to postgres.')).toBeInTheDocument();
+      await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+
+      // 2. clickhouse sink (edit) -> Database Credentials with ClickHouse username guidance
+      await user.click(
+        within(sinksSection).getByRole('button', { name: /^edit clickhouse-lower-env$/i }),
+      );
+      const editSinkForm = within(sinksSection).getByRole('form', {
+        name: /edit target sink clickhouse-lower-env/i,
+      });
+      await user.click(within(editSinkForm).getByRole('button', { name: /\+ new secret/i }));
+      dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByLabelText(/username \(optional\)/i)).toHaveAttribute(
+        'placeholder',
+        'e.g. unbak_writer',
+      );
+      expect(
+        within(dialog).getByText('Leave blank to use the ClickHouse default user.'),
+      ).toBeInTheDocument();
+      expect(dialog.textContent).not.toMatch(/postgres|unbak_reader/i);
     });
 
     it('restores keyboard focus after sample dataset actions without stealing focus from Getting Started', async () => {
