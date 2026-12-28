@@ -135,7 +135,7 @@ fn positional_binary_search(
     let stride = u64::try_from(KEY_DIGEST_BYTES).unwrap_or(32);
 
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = lo.midpoint(hi);
         let byte_offset = mid.checked_mul(stride).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "spill offset overflow")
         })?;
@@ -154,7 +154,7 @@ fn binary_search_page(page_bytes: &[u8], record_count: usize, target: &KeyDigest
     let mut lo = 0usize;
     let mut hi = record_count;
     while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+        let mid = lo.midpoint(hi);
         let start = mid.saturating_mul(KEY_DIGEST_BYTES);
         let end = start.saturating_add(KEY_DIGEST_BYTES);
         let Some(slice) = page_bytes.get(start..end) else {
