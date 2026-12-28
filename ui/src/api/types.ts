@@ -190,6 +190,7 @@ export type PipelineTimelineCategory = Schemas['PipelineTimelineCategory'];
 export type PipelineTimelineItem = Schemas['PipelineTimelineItem'];
 export type PipelineTimelineResponse = Schemas['PipelineTimelineResponse'];
 export type TableWatermark = Schemas['TableWatermark'];
+export type SetTableWatermarkRequest = Schemas['SetTableWatermarkRequest'];
 export type StartRunRequest = Schemas['StartRunRequest'];
 export type ClearPipelineRequest = Schemas['ClearPipelineRequest'];
 export type AbortRunRequest = Schemas['AbortRunRequest'];

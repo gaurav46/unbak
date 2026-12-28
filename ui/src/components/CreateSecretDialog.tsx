@@ -1,4 +1,4 @@
-import { useRef, useState, type SubmitEvent } from 'react';
+import { useRef, useState, type RefObject, type SubmitEvent } from 'react';
 import { KeyRound, Lock, X } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import { useCreateKey, useKeyMetadata } from '../api/hooks';
@@ -50,6 +50,7 @@ export interface CreateSecretDialogProps {
   defaultConnectionCredentialFormat?: ConnectionCredentialFormat;
   allowedPurposes?: readonly SecretPurposeValue[];
   title?: string;
+  returnFocusRef?: RefObject<HTMLElement | null>;
   onClose: () => void;
   onCreated: (secret: SecretRef) => void;
 }
@@ -66,6 +67,7 @@ export function CreateSecretDialog({
   defaultConnectionCredentialFormat = 'raw',
   allowedPurposes,
   title = 'New Envelope-Encrypted Secret',
+  returnFocusRef,
   onClose,
   onCreated,
 }: CreateSecretDialogProps) {
@@ -275,6 +277,7 @@ export function CreateSecretDialog({
       onClose={handleClose}
       labelledBy="create-secret-dialog-title"
       initialFocusRef={nameInputRef}
+      returnFocusRef={returnFocusRef}
       preventClose={isSubmitting}
       header={
         <div className="flex items-center justify-between border-b border-slate-200 px-5 py-3.5">

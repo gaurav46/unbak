@@ -9,7 +9,7 @@ import {
   Terminal,
   TriangleExclamationPoint,
 } from 'lucide-react';
-import { useSystemStatus, useSystemWorkers } from '../api/hooks';
+import { useSystemStatus, useSystemWorkers } from '../api/shellHooks';
 import type { WorkerHealthStatus, WorkerStatus } from '../api/types';
 import {
   deriveSystemStatusDisplay,

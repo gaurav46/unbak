@@ -30,8 +30,8 @@ use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
 use unbak_policy::{
     ClassificationLabel, ColumnPolicy, ColumnRule, CustomCategoryValue, EntityBinding, EntityType,
     EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode,
-    ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec, PolicyState, RegexMaskRule,
-    RowPredicate, RowRule, TablePolicy,
+    NullReferenceBehavior, ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec,
+    PolicyState, RegexMaskRule, RowPredicate, RowRule, TablePolicy,
 };
 use unbak_types::{LogicalType, NativeType};
 
@@ -2302,6 +2302,158 @@ async fn build_json_custom_categorical_leaf_transform(
     (transform, batch)
 }
 
+fn build_partitioned_multi_col_categorical_batch(rows: usize) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "partitioned_categorical_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "id", LogicalType::Int64, false),
+            col_meta(1, "region", LogicalType::Utf8, false),
+            col_meta(2, "dept", LogicalType::Utf8, false),
+            col_meta(3, "cat_a", LogicalType::Utf8, true),
+            col_meta(4, "cat_b", LogicalType::Utf8, true),
+            col_meta(5, "cat_c", LogicalType::Utf8, true),
+            col_meta(6, "cat_d", LogicalType::Utf8, true),
+        ],
+        primary_key: vec!["id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("region", DataType::Utf8, false),
+        Field::new("dept", DataType::Utf8, false),
+        Field::new("cat_a", DataType::Utf8, true),
+        Field::new("cat_b", DataType::Utf8, true),
+        Field::new("cat_c", DataType::Utf8, true),
+        Field::new("cat_d", DataType::Utf8, true),
+    ]));
+    let ids: Vec<i64> = (0..rows).map(|i| i64::try_from(i).expect("i64")).collect();
+    let regions: Vec<String> = (0..rows).map(|i| format!("region_{:02}", i % 8)).collect();
+    let depts: Vec<String> = (0..rows)
+        .map(|i| format!("dept_{:02}", (i / 8) % 16))
+        .collect();
+    let make_cat = |prefix: &str, stride: usize| -> Vec<Option<String>> {
+        (0..rows)
+            .map(|i| {
+                if i % 50 == 0 {
+                    None
+                } else {
+                    Some(format!("{prefix}_{:03}", (i * stride) % 32))
+                }
+            })
+            .collect()
+    };
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(regions)),
+            Arc::new(StringArray::from(depts)),
+            Arc::new(StringArray::from(make_cat("a", 1))),
+            Arc::new(StringArray::from(make_cat("b", 3))),
+            Arc::new(StringArray::from(make_cat("c", 5))),
+            Arc::new(StringArray::from(make_cat("d", 7))),
+        ],
+    )
+    .expect("partitioned categorical batch");
+    (meta, batch)
+}
+
+async fn build_partitioned_multi_col_categorical_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+) -> DeidTransform {
+    let make_rule = || ColumnRule::Categorical {
+        consistent: false,
+        key_ref: None,
+        max_categories: Some(64),
+        consistent_with: None,
+        partition_by: vec!["region".to_owned(), "dept".to_owned()],
+        max_partitions: Some(256),
+        differential_privacy: false,
+        dp_epsilon: None,
+        dp_min_category_count: None,
+    };
+    let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
+        subsetting: None,
+        id: "pol-bench-partitioned-categorical".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            incremental: None,
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: meta.id.clone(),
+            columns: vec![
+                ColumnPolicy::new("id", ColumnRule::Keep),
+                ColumnPolicy::new("region", ColumnRule::Keep),
+                ColumnPolicy::new("dept", ColumnRule::Keep),
+                ColumnPolicy::new("cat_a", make_rule()),
+                ColumnPolicy::new("cat_b", make_rule()),
+                ColumnPolicy::new("cat_c", make_rule()),
+                ColumnPolicy::new("cat_d", make_rule()),
+            ],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+    let classifications = BTreeMap::from([
+        ("id".to_owned(), ClassificationLabel::Public),
+        ("region".to_owned(), ClassificationLabel::Public),
+        ("dept".to_owned(), ClassificationLabel::Public),
+        ("cat_a".to_owned(), ClassificationLabel::PhiQuasi),
+        ("cat_b".to_owned(), ClassificationLabel::PhiQuasi),
+        ("cat_c".to_owned(), ClassificationLabel::PhiQuasi),
+        ("cat_d".to_owned(), ClassificationLabel::PhiQuasi),
+    ]);
+    let plan = PolicyCompiler::compile(&policy, meta, &classifications).expect("compile");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("from_plan")
+}
+
+async fn bench_partitioned_profile_batch_scenario(
+    label: &str,
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    batch: &RecordBatch,
+) {
+    for _ in 0..WARMUP_ITERS {
+        let mut t = build_partitioned_multi_col_categorical_transform(meta, keys).await;
+        t.profile_batch(batch).expect("warmup profile_batch");
+        t.finalize_categorical_profiles()
+            .expect("warmup finalize_categorical_profiles");
+        black_box(&t);
+    }
+
+    let mut iter_secs = Vec::with_capacity(BENCH_ITERS);
+    for _ in 0..BENCH_ITERS {
+        let mut t = build_partitioned_multi_col_categorical_transform(meta, keys).await;
+        let start = Instant::now();
+        t.profile_batch(batch).expect("bench profile_batch");
+        t.finalize_categorical_profiles()
+            .expect("bench finalize_categorical_profiles");
+        black_box(&t);
+        iter_secs.push(start.elapsed().as_secs_f64());
+    }
+    let total_secs: f64 = iter_secs.iter().sum();
+    iter_secs.sort_by(f64::total_cmp);
+    let median_secs = iter_secs[iter_secs.len() / 2];
+    let rows = batch.num_rows() as f64;
+    let total_rows = (batch.num_rows() * BENCH_ITERS) as f64;
+    let median_batch_ms = median_secs * 1000.0;
+    let avg_batch_ms = (total_secs * 1000.0) / BENCH_ITERS as f64;
+    let rows_per_sec = rows / median_secs;
+    let us_per_row = (total_secs * 1_000_000.0) / total_rows;
+    println!(
+        "{label:<44} median_batch_ms={median_batch_ms:>7.3}  avg_batch_ms={avg_batch_ms:>7.3}  us_per_row={us_per_row:>6.2}  throughput_rows_per_sec={rows_per_sec:>10.1}"
+    );
+}
+
 async fn run_categorical_benches(keys: &EnvelopeKeyProvider) {
     let (meta_cat64, batch_cat64) = build_categorical_batch(ROWS_PER_BATCH, 64);
     let mut t_cat = build_unkeyed_categorical_transform(&meta_cat64, keys, 128).await;
@@ -2335,6 +2487,21 @@ async fn run_categorical_benches(keys: &EnvelopeKeyProvider) {
 
     let (_meta_prof, batch_prof) = build_categorical_batch(ROWS_PER_BATCH, 1_024);
     bench_profiler_scenario("categorical_profile_pass1_1024cats", &batch_prof, 2_048);
+
+    let (meta_part, batch_part) = build_partitioned_multi_col_categorical_batch(ROWS_PER_BATCH);
+    bench_partitioned_profile_batch_scenario(
+        "categorical_profile_pass1_part_4cols",
+        &meta_part,
+        keys,
+        &batch_part,
+    )
+    .await;
+    let mut t_part = build_partitioned_multi_col_categorical_transform(&meta_part, keys).await;
+    t_part.profile_batch(&batch_part).expect("profile part");
+    t_part
+        .finalize_categorical_profiles()
+        .expect("finalize partitioned categorical profiles");
+    bench_scenario("categorical_apply_pass2_part_4cols", &t_part, &batch_part);
 }
 
 fn build_constant_batch(rows: usize) -> (TableMeta, RecordBatch) {
@@ -2947,6 +3114,131 @@ async fn run_linked_member_bench(keys: &EnvelopeKeyProvider) {
     bench_scenario("multi_date_int64_linked_members", &t_linked, &batch_i64);
 }
 
+fn build_template_batch(rows: usize) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "template_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "patient_id", LogicalType::Int64, false),
+            col_meta(1, "first_name", LogicalType::Utf8, false),
+            col_meta(2, "last_name", LogicalType::Utf8, false),
+            col_meta(3, "department", LogicalType::Utf8, false),
+            col_meta(4, "notes", LogicalType::Utf8, false),
+            col_meta(5, "work_email", LogicalType::Utf8, false),
+            col_meta(6, "summary", LogicalType::Utf8, false),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("patient_id", DataType::Int64, false),
+        Field::new("first_name", DataType::Utf8, false),
+        Field::new("last_name", DataType::Utf8, false),
+        Field::new("department", DataType::Utf8, false),
+        Field::new("notes", DataType::Utf8, false),
+        Field::new("work_email", DataType::Utf8, false),
+        Field::new("summary", DataType::Utf8, false),
+    ]));
+
+    let ids: Vec<i64> = (0..rows)
+        .map(|i| i64::try_from(100_000 + i).expect("i64"))
+        .collect();
+    let first_names: Vec<String> = (0..rows).map(|i| format!("SynthFirst{i:04}")).collect();
+    let last_names: Vec<String> = (0..rows).map(|i| format!("Synth Last {i:04}")).collect();
+    let departments: Vec<String> = (0..rows)
+        .map(|i| format!("Cardiology/North Wing/Ward-{}", i % 16))
+        .collect();
+    let notes: Vec<String> = (0..rows)
+        .map(|i| format!("routine follow up visit {} completed successfully", i % 100))
+        .collect();
+    let emails: Vec<&str> = vec!["placeholder@example.test"; rows];
+    let summaries: Vec<&str> = vec!["placeholder"; rows];
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(first_names)),
+            Arc::new(StringArray::from(last_names)),
+            Arc::new(StringArray::from(departments)),
+            Arc::new(StringArray::from(notes)),
+            Arc::new(StringArray::from(emails)),
+            Arc::new(StringArray::from(summaries)),
+        ],
+    )
+    .expect("template bench batch");
+
+    (meta, batch)
+}
+
+async fn build_template_transform(meta: &TableMeta, keys: &EnvelopeKeyProvider) -> DeidTransform {
+    let table_id = meta.id.clone();
+    let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
+        subsetting: None,
+        id: "pol-bench-template".to_owned(),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            incremental: None,
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: table_id,
+            columns: vec![
+                ColumnPolicy::new("patient_id", ColumnRule::Keep),
+                ColumnPolicy::new("first_name", ColumnRule::Keep),
+                ColumnPolicy::new("last_name", ColumnRule::Keep),
+                ColumnPolicy::new("department", ColumnRule::Keep),
+                ColumnPolicy::new("notes", ColumnRule::Keep),
+                ColumnPolicy::new(
+                    "work_email",
+                    ColumnRule::Template {
+                        template: "{{ first_name | downcase | slice: 0, 1 }}.{{ last_name | downcase | replace: ' ', '-' }}@{{ department | split: '/', 0 | downcase }}.example.test".to_owned(),
+                        preserve_nulls: true,
+                        on_null_reference: NullReferenceBehavior::Empty,
+                    },
+                ),
+                ColumnPolicy::new(
+                    "summary",
+                    ColumnRule::Template {
+                        template: "[{{ patient_id }}] {{ last_name | upcase }}, {{ first_name | capitalize }} - {{ notes | truncatewords: 3 }} ({{ department | split: '/', -1 | url_encode }})".to_owned(),
+                        preserve_nulls: true,
+                        on_null_reference: NullReferenceBehavior::Empty,
+                    },
+                ),
+            ],
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let classifications: BTreeMap<String, ClassificationLabel> = meta
+        .columns
+        .iter()
+        .map(|c| (c.name.clone(), ClassificationLabel::Public))
+        .collect();
+
+    let plan =
+        PolicyCompiler::compile(&policy, meta, &classifications).expect("compile template policy");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build template transform")
+}
+
+async fn run_template_benches(keys: &EnvelopeKeyProvider) {
+    let (meta, batch) = build_template_batch(ROWS_PER_BATCH);
+    let transform = build_template_transform(&meta, keys).await;
+    bench_scenario(
+        "template_multi_placeholder_filters_4096",
+        &transform,
+        &batch,
+    );
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -3172,5 +3464,8 @@ fn main() {
 
         // 13. Linked-member EntityLinkMap + Int64 RedactedKeyArena multi-date clinical batch.
         run_linked_member_bench(&keys).await;
+
+        // 14. Multi-placeholder ColumnRule::Template with Liquid filters on 4,096-row batches.
+        run_template_benches(&keys).await;
     });
 }

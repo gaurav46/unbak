@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest';
+import { inferDefaultConnectionCredentialFormat } from '../lib/connectionCredentialFormat';
 import {
   connectionCredentialFieldId,
   createEmptyConnectionCredential,
-  inferDefaultConnectionCredentialFormat,
   validateAndSerializeConnectionCredential,
 } from './ConnectionCredentialFields';
 
