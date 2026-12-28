@@ -1359,7 +1359,8 @@
           "algebraic",
           "cross_table_sum",
           "continuous",
-          "event_timestamps"
+          "event_timestamps",
+          "geo"
         ],
         "type": "string"
       },
@@ -3664,6 +3665,78 @@
             "type": "object"
           }
         ]
+      },
+      "GeoPreviewRow": {
+        "properties": {
+          "cell_status": {
+            "type": "string"
+          },
+          "geo_group": {
+            "type": "string"
+          },
+          "is_fallback": {
+            "type": "boolean"
+          },
+          "lat_column": {
+            "type": "string"
+          },
+          "lon_column": {
+            "type": "string"
+          },
+          "masked_lat": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "masked_lon": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "original_lat": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "original_lon": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "source_cell_count": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "target_cell_count": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "geo_group",
+          "lat_column",
+          "lon_column",
+          "original_lat",
+          "original_lon",
+          "masked_lat",
+          "masked_lon",
+          "source_cell_count",
+          "target_cell_count",
+          "is_fallback",
+          "cell_status"
+        ],
+        "type": "object"
+      },
+      "GeoRole": {
+        "enum": [
+          "latitude",
+          "longitude"
+        ],
+        "type": "string"
       },
       "GovernanceReadiness": {
         "properties": {
@@ -6407,6 +6480,12 @@
           "columns": {
             "items": {
               "$ref": "#/components/schemas/ColumnPreviewResult"
+            },
+            "type": "array"
+          },
+          "geo_previews": {
+            "items": {
+              "$ref": "#/components/schemas/GeoPreviewRow"
             },
             "type": "array"
           },
@@ -10833,6 +10912,22 @@
               "null"
             ]
           },
+          "geo_group": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "grid_size_km": {
+            "maximum": 1000.0,
+            "minimum": 0.01,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "index_rules": {
             "oneOf": [
               {
@@ -10912,6 +11007,14 @@
           "min": {
             "type": [
               "number",
+              "null"
+            ]
+          },
+          "min_cell_count": {
+            "maximum": 100000,
+            "minimum": 1,
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -11088,6 +11191,16 @@
             "type": [
               "boolean",
               "null"
+            ]
+          },
+          "role": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/GeoRole"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "scale": {

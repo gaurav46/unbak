@@ -44,6 +44,7 @@ const DRIFT_TRANSFORM_ACTIONS: readonly ColumnAction[] = [
   'categorical',
   'continuous',
   'event_timestamps',
+  'geo',
   'null',
   'keep',
 ];

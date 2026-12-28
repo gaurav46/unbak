@@ -2693,11 +2693,13 @@ pub enum ColumnAction {
     Continuous,
     /// Two-pass empirical temporal generator with optional linked sequences and sibling-column partitioning.
     EventTimestamps,
+    /// Two-pass density-aware geographic coordinate generator over paired `(lat, lon)` columns.
+    Geo,
 }
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 27] = [
+    pub const ALL: [Self; 28] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -2725,6 +2727,7 @@ impl ColumnAction {
         Self::CrossTableSum,
         Self::Continuous,
         Self::EventTimestamps,
+        Self::Geo,
     ];
 
     /// Canonical snake_case wire representation.
@@ -2757,6 +2760,7 @@ impl ColumnAction {
             Self::CrossTableSum => "cross_table_sum",
             Self::Continuous => "continuous",
             Self::EventTimestamps => "event_timestamps",
+            Self::Geo => "geo",
         }
     }
 }
@@ -3109,6 +3113,18 @@ pub struct TransformParams {
     /// 1-based chronological stage position within `sequence_group` for `event_timestamps`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sequence_order: Option<u16>,
+    /// Coordinate role (`latitude` or `longitude`) for `geo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<unbak_policy::GeoRole>,
+    /// Intra-table coordinate pair group name linking one `latitude` and one `longitude` column for `geo`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub geo_group: Option<String>,
+    /// Spatial grid cell size in kilometers for `geo` (default: `4.9`, range: `0.01..=1000.0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grid_size_km: Option<FiniteF64>,
+    /// Minimum observed row count required for a grid cell to qualify in `geo` (default: `15`, range: `1..=100_000`; `>= 15` on `phi.direct` / `free_text_possible_phi` in `lower-env`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_cell_count: Option<usize>,
 }
 
 impl TransformParams {
@@ -3171,6 +3187,10 @@ impl TransformParams {
             && self.default_rule.is_none()
             && self.sequence_group.is_none()
             && self.sequence_order.is_none()
+            && self.role.is_none()
+            && self.geo_group.is_none()
+            && self.grid_size_km.is_none()
+            && self.min_cell_count.is_none()
     }
 }
 
@@ -4410,6 +4430,53 @@ impl fmt::Debug for PreviewRow {
     }
 }
 
+/// Paired geographic coordinate preview row returned for `geo` rules.
+///
+/// Custom [`fmt::Debug`] redacts coordinate values so sample data never leaks to logs.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct GeoPreviewRow {
+    /// Coordinate pair group name.
+    pub geo_group: String,
+    /// Latitude column name.
+    pub lat_column: String,
+    /// Longitude column name.
+    pub lon_column: String,
+    /// Original latitude value formatted as string (`None` for SQL `NULL`).
+    pub original_lat: Option<String>,
+    /// Original longitude value formatted as string (`None` for SQL `NULL`).
+    pub original_lon: Option<String>,
+    /// Masked latitude value formatted as string (`None` for SQL `NULL`).
+    pub masked_lat: Option<String>,
+    /// Masked longitude value formatted as string (`None` for SQL `NULL`).
+    pub masked_lon: Option<String>,
+    /// Observed row count in the source coordinate's own grid cell.
+    pub source_cell_count: usize,
+    /// Observed row count in the qualifying target grid cell used for resampling.
+    pub target_cell_count: usize,
+    /// `true` when the source cell fell below `min_cell_count` and fell back to the nearest qualifying cell.
+    pub is_fallback: bool,
+    /// Human-readable cell density status label (e.g. `"Qualifying cell (142 rows)"` or `"Nearest grid fallback (4 rows → 38 rows)"`).
+    pub cell_status: String,
+}
+
+impl fmt::Debug for GeoPreviewRow {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GeoPreviewRow")
+            .field("geo_group", &self.geo_group)
+            .field("lat_column", &self.lat_column)
+            .field("lon_column", &self.lon_column)
+            .field("original_lat", &"<redacted>")
+            .field("original_lon", &"<redacted>")
+            .field("masked_lat", &"<redacted>")
+            .field("masked_lon", &"<redacted>")
+            .field("source_cell_count", &self.source_cell_count)
+            .field("target_cell_count", &self.target_cell_count)
+            .field("is_fallback", &self.is_fallback)
+            .field("cell_status", &self.cell_status)
+            .finish()
+    }
+}
+
 /// Response returned by `POST /api/policies/{id}/preview`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyPreviewResponse {
@@ -4432,6 +4499,9 @@ pub struct PolicyPreviewResponse {
     pub rows: Vec<PreviewRow>,
     /// Preview results for each evaluated column.
     pub columns: Vec<ColumnPreviewResult>,
+    /// Paired geographic coordinate preview rows with spatial cell density status for `geo` rules.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub geo_previews: Vec<GeoPreviewRow>,
     /// Hash-chained audit entry ID recorded when `use_unmasked` accessed stored unmasked samples.
     pub audit_entry_id: Option<Uuid>,
 }
@@ -8819,6 +8889,7 @@ mod tests {
                 ColumnAction::CrossTableSum => 24,
                 ColumnAction::Continuous => 25,
                 ColumnAction::EventTimestamps => 26,
+                ColumnAction::Geo => 27,
             }
         }
 

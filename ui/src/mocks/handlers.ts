@@ -8281,6 +8281,80 @@ export const handlers: HttpHandler[] = [
       };
     });
 
+    const geoPreviews: NonNullable<PolicyPreviewResponse['geo_previews']> = [];
+    const geoGroups = new Map<
+      string,
+      {
+        latCol?: PolicyColumnRule;
+        lonCol?: PolicyColumnRule;
+      }
+    >();
+    for (const col of tableRule.columns) {
+      if (col.action !== 'geo') continue;
+      const group = col.transform_params?.geo_group?.trim();
+      if (!group) continue;
+      const entry = geoGroups.get(group) ?? {};
+      if (col.transform_params?.role === 'latitude') entry.latCol = col;
+      if (col.transform_params?.role === 'longitude') entry.lonCol = col;
+      geoGroups.set(group, entry);
+    }
+    for (const [groupName, pair] of geoGroups.entries()) {
+      if (!pair.latCol || !pair.lonCol) continue;
+      const minCell = pair.latCol.transform_params?.min_cell_count ?? 15;
+      const gridKm = pair.latCol.transform_params?.grid_size_km ?? 4.9;
+      const consistent = Boolean(pair.latCol.transform_params?.consistent);
+      const seedPrefix = consistent
+        ? `${policy.id}|${pair.latCol.key_name ?? 'geo-hmac-v1'}|${groupName}|${gridKm}|${minCell}`
+        : `${policy.id}|${groupName}|${gridKm}|${minCell}`;
+      const samplePoints: Array<{
+        lat: number;
+        lon: number;
+        sourceCount: number;
+        targetCount: number;
+        isFallback: boolean;
+      }> = [
+        { lat: 37.7749, lon: -122.4194, sourceCount: 142, targetCount: 142, isFallback: false },
+        {
+          lat: 37.6512,
+          lon: -122.4705,
+          sourceCount: Math.max(1, Math.min(4, minCell - 1)),
+          targetCount: Math.max(38, minCell + 12),
+          isFallback: minCell > 4,
+        },
+        { lat: 37.8044, lon: -122.2712, sourceCount: 96, targetCount: 96, isFallback: false },
+        {
+          lat: 37.5485,
+          lon: -121.9886,
+          sourceCount: Math.max(1, Math.min(7, minCell - 1)),
+          targetCount: Math.max(54, minCell + 20),
+          isFallback: minCell > 7,
+        },
+      ];
+      for (const [idx, pt] of samplePoints.entries()) {
+        const h1 = Number.parseInt(deterministicHex(`${seedPrefix}|lat|${idx}`, 6), 16) / 0xffffff;
+        const h2 = Number.parseInt(deterministicHex(`${seedPrefix}|lon|${idx}`, 6), 16) / 0xffffff;
+        const dLat = (gridKm / 111.32) * (h1 - 0.5);
+        const dLon = (gridKm / (111.32 * Math.cos((pt.lat * Math.PI) / 180))) * (h2 - 0.5);
+        const baseLat = pt.isFallback ? 37.7749 : pt.lat;
+        const baseLon = pt.isFallback ? -122.4194 : pt.lon;
+        geoPreviews.push({
+          geo_group: groupName,
+          lat_column: pair.latCol.column,
+          lon_column: pair.lonCol.column,
+          original_lat: pt.lat.toFixed(6),
+          original_lon: pt.lon.toFixed(6),
+          masked_lat: Math.max(-90, Math.min(90, baseLat + dLat)).toFixed(6),
+          masked_lon: (baseLon + dLon).toFixed(6),
+          source_cell_count: pt.sourceCount,
+          target_cell_count: pt.targetCount,
+          is_fallback: pt.isFallback,
+          cell_status: pt.isFallback
+            ? `Nearest grid fallback (${pt.sourceCount} rows → ${pt.targetCount} rows)`
+            : `Qualifying cell (${pt.targetCount} rows)`,
+        });
+      }
+    }
+
     const response: PolicyPreviewResponse = {
       policy_id: policy.id,
       snapshot_id: snapshotId,
@@ -8291,6 +8365,7 @@ export const handlers: HttpHandler[] = [
       matched_rows: matchedRows,
       rows: previewRows,
       columns: responseColumns,
+      ...(geoPreviews.length > 0 ? { geo_previews: geoPreviews } : {}),
       audit_entry_id: auditEntryId,
     };
     return response;
@@ -15418,6 +15493,16 @@ function mockTransformSamples(
         const dt = new Date(baseEpochMs + cumulativeMins * 60_000);
         const iso = dt.toISOString().replace('T', ' ').slice(0, 19);
         return { input, output: iso };
+      }
+      case 'geo': {
+        const gridKm = params?.grid_size_km ?? 4.9;
+        const role = params?.role ?? 'latitude';
+        const parsed = Number.parseFloat(input);
+        const base = Number.isFinite(parsed) ? parsed : role === 'latitude' ? 37.7749 : -122.4194;
+        const seed = `${policyId}|${keyName}|${tableRef}|${params?.geo_group ?? column}|${role}|${idx}`;
+        const u = Number.parseInt(deterministicHex(seed, 6), 16) / 0xffffff;
+        const delta = (gridKm / 111.32) * (u - 0.5);
+        return { input, output: (base + delta).toFixed(6) };
       }
       case 'custom_categorical': {
         const entries = params?.values ?? [];

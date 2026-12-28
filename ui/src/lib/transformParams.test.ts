@@ -2235,4 +2235,88 @@ describe('policyJson and policyDiff with transform_params', () => {
       ),
     ).toMatch(/requires both `sequence_group` and `sequence_order`/);
   });
+
+  it('supports geo transform params across label, key support, summary, diff, sanitization, and mock validation', () => {
+    expect(formatColumnActionLabel('geo')).toBe('Geo');
+    expect(actionSupportsKeyName('geo', { consistent: false })).toBe(false);
+    expect(actionSupportsKeyName('geo', { consistent: true })).toBe(true);
+    expect(actionSupportsConsistentWith('geo', { consistent: true })).toBe(true);
+
+    expect(
+      summarizeColumnParams({
+        column: 'home_lat',
+        action: 'geo',
+        transform_params: {
+          role: 'latitude',
+          geo_group: 'patient_home',
+          grid_size_km: 10,
+          min_cell_count: 15,
+          consistent: true,
+          consistent_with: 'patient_id',
+        },
+      }),
+    ).toBe('Lat (patient_home) · 10 km · min 15 · keyed by patient_id');
+
+    const diffParts = formatTransformParamsForDiff({
+      role: 'longitude',
+      geo_group: 'patient_home',
+      grid_size_km: 10,
+      min_cell_count: 15,
+      consistent: true,
+      preserve_nulls: true,
+    });
+    expect(diffParts).toContain('role=longitude');
+    expect(diffParts).toContain('geo_group=patient_home');
+    expect(diffParts).toContain('grid_size_km=10');
+    expect(diffParts).toContain('min_cell_count=15');
+
+    const sanitized = sanitizeTransformParamsForAction('geo', {
+      role: 'latitude',
+      geo_group: 'patient_home',
+      grid_size_km: 10,
+      min_cell_count: 15,
+      consistent: true,
+      consistent_with: 'patient_id',
+      preserve_nulls: true,
+      max_days: 90,
+    });
+    expect(sanitized).toEqual({
+      role: 'latitude',
+      geo_group: 'patient_home',
+      grid_size_km: 10,
+      min_cell_count: 15,
+      consistent: true,
+      consistent_with: 'patient_id',
+      preserve_nulls: true,
+    });
+
+    // Mock validator accepts valid geo and rejects missing geo_group or lower-env min_cell_count < 15 on phi.direct
+    expect(
+      validateTransformParams(
+        'geo',
+        'lower-env',
+        'phi.direct',
+        { role: 'latitude', geo_group: 'patient_home', grid_size_km: 10, min_cell_count: 15 },
+        'dbo.Patients.home_lat',
+      ),
+    ).toBeNull();
+    expect(
+      validateTransformParams(
+        'geo',
+        'lower-env',
+        'phi.direct',
+        { role: 'latitude', geo_group: 'patient_home', grid_size_km: 10, min_cell_count: 10 },
+        'dbo.Patients.home_lat',
+      ),
+    ).toMatch(/min_cell_count >= 15/);
+    expect(
+      validateTransformParams(
+        'geo',
+        'lower-env',
+        'pii',
+        { role: 'latitude', geo_group: '', grid_size_km: 10, min_cell_count: 5 },
+        'dbo.Patients.home_lat',
+      ),
+    ).toMatch(/geo_group/);
+  });
 });

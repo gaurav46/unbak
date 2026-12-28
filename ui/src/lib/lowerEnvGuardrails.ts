@@ -114,7 +114,8 @@ export function isLowerEnvActionForbidden(
       action === 'categorical' ||
       action === 'continuous' ||
       action === 'find_and_replace' ||
-      action === 'event_timestamps'
+      action === 'event_timestamps' ||
+      action === 'geo'
     );
   }
   return false;
@@ -137,6 +138,10 @@ export function isLowerEnvActionForbiddenWithParams(
   }
   if (action === 'continuous' && (label === 'phi.direct' || label === 'free_text_possible_phi')) {
     return !isContinuousDpLowerEnvSafe(transformParams);
+  }
+  if (action === 'geo' && (label === 'phi.direct' || label === 'free_text_possible_phi')) {
+    const minCellCount = transformParams?.min_cell_count ?? 5;
+    return minCellCount < 15;
   }
   return false;
 }
@@ -242,6 +247,11 @@ export function getLowerEnvForbiddenActionReason(
     return label === 'secret'
       ? 'Blocked in lower-env: continuous synthesis is not allowed for secret'
       : 'Blocked in lower-env: enable Differential privacy (epsilon <= 2.0, min_partition_size >= 25, explicit min/max) for continuous on direct PHI';
+  }
+  if (action === 'geo') {
+    return label === 'secret'
+      ? 'Blocked in lower-env: geo coordinate resampling is not allowed for secret'
+      : 'Blocked in lower-env: geo on PHI requires min_cell_count >= 15';
   }
   const labelText = label ?? 'sensitive';
   return `Blocked in lower-env: \`${action}\` is not allowed for ${labelText}`;

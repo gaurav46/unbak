@@ -1568,6 +1568,11 @@ export function validateTransformParams(
   const hasContinuousOnly = params.epsilon !== undefined || params.min_partition_size !== undefined;
   const hasEventTimestampsOnly =
     params.sequence_group !== undefined || params.sequence_order !== undefined;
+  const hasGeoOnly =
+    params.role !== undefined ||
+    params.geo_group !== undefined ||
+    params.grid_size_km !== undefined ||
+    params.min_cell_count !== undefined;
   const hasCustomCategorical = params.values !== undefined;
   const hasRegexMask =
     params.regex_rules !== undefined ||
@@ -1625,9 +1630,10 @@ export function validateTransformParams(
     action !== 'continuous' &&
     action !== 'custom_categorical' &&
     action !== 'random_number' &&
-    action !== 'event_timestamps'
+    action !== 'event_timestamps' &&
+    action !== 'geo'
   ) {
-    return `${context}: \`consistent\` parameter is only valid for \`character_scramble\`, \`noise\`, \`categorical\`, \`continuous\`, \`custom_categorical\`, \`random_number\`, or \`event_timestamps\`, not \`${action}\``;
+    return `${context}: \`consistent\` parameter is only valid for \`character_scramble\`, \`noise\`, \`categorical\`, \`continuous\`, \`custom_categorical\`, \`random_number\`, \`event_timestamps\`, or \`geo\`, not \`${action}\``;
   }
   if (hasRegexMask && action !== 'regex_mask') {
     return `${context}: regex_mask parameters (\`regex_rules\`, \`replace_all\`, \`on_no_match\`) are only valid for action \`regex_mask\`, not \`${action}\``;
@@ -1662,9 +1668,10 @@ export function validateTransformParams(
     action !== 'algebraic' &&
     action !== 'cross_table_sum' &&
     action !== 'continuous' &&
-    action !== 'event_timestamps'
+    action !== 'event_timestamps' &&
+    action !== 'geo'
   ) {
-    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, \`random_number\`, \`template\`, \`algebraic\`, \`cross_table_sum\`, \`continuous\`, or \`event_timestamps\`, not \`${action}\``;
+    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, \`random_number\`, \`template\`, \`algebraic\`, \`cross_table_sum\`, \`continuous\`, \`event_timestamps\`, or \`geo\`, not \`${action}\``;
   }
   if (hasTemplateOnly && action !== 'template') {
     return `${context}: template parameters (\`template\`, \`on_null_reference\`) are only valid for action \`template\`, not \`${action}\``;
@@ -1800,6 +1807,42 @@ export function validateTransformParams(
     }
     if (hasOrder && (!Number.isInteger(params.sequence_order) || params.sequence_order! < 1)) {
       return `${context}: \`event_timestamps\` sequence_order must be an integer >= 1`;
+    }
+  }
+  if (hasGeoOnly && action !== 'geo') {
+    return `${context}: geo parameters (\`role\`, \`geo_group\`, \`grid_size_km\`, \`min_cell_count\`) are only valid for action \`geo\`, not \`${action}\``;
+  }
+  if (action === 'geo') {
+    if (params.role !== 'latitude' && params.role !== 'longitude') {
+      return `${context}: \`geo\` requires \`role\` (\`latitude\` or \`longitude\`)`;
+    }
+    if (!params.geo_group || !params.geo_group.trim()) {
+      return `${context}: \`geo\` requires a non-empty \`geo_group\``;
+    }
+    if (
+      params.grid_size_km !== undefined &&
+      params.grid_size_km !== null &&
+      (!Number.isFinite(params.grid_size_km) ||
+        params.grid_size_km < 0.01 ||
+        params.grid_size_km > 1000)
+    ) {
+      return `${context}: \`geo\` grid_size_km must be between 0.01 and 1000 km`;
+    }
+    if (
+      params.min_cell_count !== undefined &&
+      params.min_cell_count !== null &&
+      (!Number.isInteger(params.min_cell_count) ||
+        params.min_cell_count < 1 ||
+        params.min_cell_count > 100_000)
+    ) {
+      return `${context}: \`geo\` min_cell_count must be an integer between 1 and 100000`;
+    }
+    if (
+      environment === 'lower-env' &&
+      (classification === 'phi.direct' || classification === 'free_text_possible_phi') &&
+      (params.min_cell_count ?? 5) < 15
+    ) {
+      return `${context}: \`geo\` requires min_cell_count >= 15 on ${classification} in lower-env`;
     }
   }
   if (

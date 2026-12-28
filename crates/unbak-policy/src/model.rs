@@ -172,6 +172,94 @@ pub fn validate_link_group(raw: &str) -> std::result::Result<String, &'static st
     Ok(trimmed.to_owned())
 }
 
+/// Default grid cell size in kilometers for [`ColumnRule::Geo`] (4.9 x 4.9 km global grid).
+pub const DEFAULT_GEO_GRID_SIZE_KM: f64 = 4.9;
+
+/// Minimum allowed grid cell size in kilometers for [`ColumnRule::Geo`].
+pub const MIN_GEO_GRID_SIZE_KM: f64 = 0.01;
+
+/// Maximum allowed grid cell size in kilometers for [`ColumnRule::Geo`].
+pub const MAX_GEO_GRID_SIZE_KM: f64 = 1_000.0;
+
+/// Default minimum observed non-null coordinate pairs per cell for [`ColumnRule::Geo`].
+pub const DEFAULT_GEO_MIN_CELL_COUNT: usize = 15;
+
+/// Minimum required `min_cell_count` for [`ColumnRule::Geo`] on `phi.direct` and
+/// `free_text_possible_phi` columns in `lower-env`.
+pub const MIN_LOWER_ENV_GEO_CELL_COUNT: usize = 15;
+
+/// Hard upper bound for `min_cell_count` on [`ColumnRule::Geo`].
+pub const MAX_GEO_MIN_CELL_COUNT: usize = 100_000;
+
+/// Coordinate axis role for a paired [`ColumnRule::Geo`] column.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GeoRole {
+    /// Latitude coordinate in degrees `[-90.0, 90.0]`.
+    Latitude,
+    /// Longitude coordinate in degrees `[-180.0, 180.0]`.
+    Longitude,
+}
+
+impl GeoRole {
+    /// Canonical `snake_case` wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Latitude => "latitude",
+            Self::Longitude => "longitude",
+        }
+    }
+
+    /// Return the paired counterpart role (`Latitude` ↔ `Longitude`).
+    #[must_use]
+    pub const fn opposite(self) -> Self {
+        match self {
+            Self::Latitude => Self::Longitude,
+            Self::Longitude => Self::Latitude,
+        }
+    }
+}
+
+/// Validate and normalize a [`ColumnRule::Geo`] `geo_group` identifier.
+///
+/// # Errors
+/// Returns a static error reason if the trimmed name is empty, longer than
+/// [`MAX_LINK_GROUP_LEN`], or contains disallowed characters.
+pub fn validate_geo_group(raw: &str) -> std::result::Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`geo` geo_group must be non-empty");
+    }
+    if trimmed.len() > MAX_LINK_GROUP_LEN {
+        return Err("`geo` geo_group must be at most 64 characters");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(
+            "`geo` geo_group must contain only ASCII alphanumeric, underscore, or hyphen characters",
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// Returns `true` when a [`ColumnRule::Geo`] configuration meets `lower-env` density guardrails
+/// for `phi.direct` / `free_text_possible_phi` columns (`min_cell_count >= 15`).
+#[must_use]
+pub const fn is_lower_env_geo_allowed(min_cell_count: usize) -> bool {
+    min_cell_count >= MIN_LOWER_ENV_GEO_CELL_COUNT
+}
+
+fn default_geo_grid_size_km() -> FiniteF64 {
+    FiniteF64(DEFAULT_GEO_GRID_SIZE_KM)
+}
+
+const fn default_geo_min_cell_count() -> usize {
+    DEFAULT_GEO_MIN_CELL_COUNT
+}
+
 /// Default number of bounded histogram bins per partition and stage during
 /// [`ColumnRule::EventTimestamps`] Pass 1 profiling.
 pub const DEFAULT_EVENT_TIMESTAMP_BINS: usize = 64;
@@ -1337,6 +1425,46 @@ pub enum ColumnRule {
         consistent_with: Option<String>,
         /// Preserve existing `NULL` values when `true` (default: `true`); synthesize timestamps
         /// for `NULL` rows when `false`.
+        #[serde(default = "default_true")]
+        preserve_nulls: bool,
+    },
+    /// Two-pass density-aware geographic coordinate generator linking a paired `latitude` and
+    /// `longitude` column via `geo_group`.
+    ///
+    /// Pass 1 counts non-null `(lat, lon)` pairs per `grid_size_km` x `grid_size_km` global grid
+    /// cell under a bounded [`unbak_core::ByteBudget`]. Pass 2 resamples each coordinate pair
+    /// uniformly within its own cell when `count >= min_cell_count`, or from the nearest
+    /// qualifying cell when sparse.
+    ///
+    /// Forbidden on `secret` columns in `lower-env`, and requires `min_cell_count >= 15` on
+    /// `phi.direct` and `free_text_possible_phi` columns in `lower-env`.
+    Geo {
+        /// Coordinate axis role (`latitude` or `longitude`).
+        role: GeoRole,
+        /// Shared group identifier linking exactly one `latitude` and one `longitude` column in
+        /// the same table.
+        geo_group: String,
+        /// Grid cell width and height in kilometers (default: `4.9`).
+        #[serde(default = "default_geo_grid_size_km")]
+        grid_size_km: FiniteF64,
+        /// Minimum observed non-null coordinate pairs required for a cell to qualify
+        /// (default: `15`).
+        #[serde(default = "default_geo_min_cell_count")]
+        min_cell_count: usize,
+        /// Derive deterministic resampled coordinates via HMAC-SHA256 using `key_ref` when `true`
+        /// (default: `false`).
+        #[serde(default)]
+        consistent: bool,
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`]; required when
+        /// `consistent` is `true`, omitted when `consistent` is `false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_ref: Option<String>,
+        /// Optional reference column in the same table used to seed deterministic resampling when
+        /// `consistent` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
+        /// Preserve `NULL` on both paired columns when either input coordinate is `NULL`
+        /// (default: `true`).
         #[serde(default = "default_true")]
         preserve_nulls: bool,
     },

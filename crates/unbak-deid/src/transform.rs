@@ -18,7 +18,8 @@ use unbak_policy::{
     BoundPredicate, ColumnRule, CompiledAlgebraicExpr, CompiledColumnPlan, CompiledConditionalRule,
     CompiledTablePlan, CompiledTemplate, DEFAULT_CONTINUOUS_EPSILON,
     DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE, DEFAULT_MAX_CATEGORICAL_DISTINCT,
-    DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityType, ParsedConstant, RowPredicate, TableMode,
+    DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityType, GeoRole, ParsedConstant, RowPredicate,
+    TableMode,
 };
 use unbak_types::LogicalType;
 
@@ -56,6 +57,10 @@ use crate::event_timestamps::{
 use crate::fake::FakeSeedLookupStats;
 use crate::fake::{
     CompiledFakePrefixes, LinkedFakeSeedCache, LinkedFakeSeedCacheKey, fake_array_with_cache,
+};
+use crate::geo::{
+    CompiledGeoPrefix, GeoProfile, GeoProfiler, default_geo_profiler_budget,
+    geo_pair_arrays_with_context,
 };
 use crate::noise::{CompiledNoisePrefixes, NoiseScratch, noise_array_with_ref};
 use crate::random_number::{CompiledRandomNumberPrefixes, random_number_array_with_ref};
@@ -107,6 +112,7 @@ enum CompiledColumnRuleHmac {
     RandomNumber(CompiledRandomNumberPrefixes),
     Continuous(CompiledContinuousPrefixes),
     EventTimestamps(CompiledEventTimestampsPrefixes),
+    Geo(CompiledGeoPrefix),
 }
 
 struct BoundSchemaCache {
@@ -177,6 +183,7 @@ struct BatchDeidContext<'a> {
     scramble_scratch: ScrambleScratch,
     continuous_group_outputs: BTreeMap<String, Vec<ArrayRef>>,
     event_sequence_state: BTreeMap<String, Vec<Option<i128>>>,
+    geo_group_outputs: BTreeMap<String, (ArrayRef, ArrayRef)>,
     #[cfg(test)]
     stats: BatchDeidStats,
 }
@@ -195,6 +202,7 @@ impl<'a> BatchDeidContext<'a> {
             scramble_scratch: ScrambleScratch::default(),
             continuous_group_outputs: BTreeMap::new(),
             event_sequence_state: BTreeMap::new(),
+            geo_group_outputs: BTreeMap::new(),
             #[cfg(test)]
             stats: BatchDeidStats::default(),
         }
@@ -294,6 +302,16 @@ struct RegisteredContinuousProfiler {
     profiler: ContinuousProfiler,
 }
 
+struct RegisteredGeoGroup {
+    lat_col: String,
+    lon_col: String,
+}
+
+struct RegisteredGeoProfiler {
+    meta: RegisteredGeoGroup,
+    profiler: GeoProfiler,
+}
+
 struct CompiledTemplatePlan {
     compiled: CompiledTemplate,
     sibling_output_indices: Vec<Option<usize>>,
@@ -353,6 +371,9 @@ pub struct DeidTransform {
     event_timestamp_profilers: BTreeMap<String, RegisteredEventTimestampsProfiler>,
     event_timestamp_profiles: BTreeMap<String, EventTimestampsProfile>,
     event_timestamp_col_meta: BTreeMap<String, EventTimestampColumnMeta>,
+    geo_profilers: BTreeMap<String, RegisteredGeoProfiler>,
+    geo_groups: BTreeMap<String, RegisteredGeoGroup>,
+    geo_profiles: BTreeMap<String, GeoProfile>,
     entity_links: Option<EntityLinkMap>,
     date_ref: DateShiftRef,
     byte_budget: Option<Arc<ByteBudget>>,
@@ -433,6 +454,7 @@ impl DeidTransform {
         let (continuous_profilers, continuous_groups) = build_continuous_profilers(&plan);
         let (event_timestamp_profilers, event_timestamp_col_meta) =
             register_event_timestamp_profilers(&plan);
+        let (geo_profilers, geo_groups) = register_geo_profilers(&plan);
         let owned_output_col_indices: BTreeMap<String, usize> = output_col_indices
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v))
@@ -476,16 +498,23 @@ impl DeidTransform {
             event_timestamp_profilers,
             event_timestamp_profiles: BTreeMap::new(),
             event_timestamp_col_meta,
+            geo_profilers,
+            geo_groups,
+            geo_profiles: BTreeMap::new(),
             entity_links: None,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
             byte_budget: None,
         })
     }
 
-    /// Attach an optional [`ByteBudget`] so per-row semi-structured DOM, CSV field-vector, and
-    /// template output allocations are accounted for against the worker's memory ceiling.
+    /// Attach an optional [`ByteBudget`] so per-row semi-structured DOM, CSV field-vector,
+    /// template output, and Pass 1 [`GeoProfiler`] allocations are accounted for against the
+    /// worker's memory ceiling.
     #[must_use]
     pub fn with_byte_budget(mut self, budget: Arc<ByteBudget>) -> Self {
+        for reg in self.geo_profilers.values_mut() {
+            reg.profiler.set_budget((*budget).clone());
+        }
         self.byte_budget = Some(budget);
         self
     }
@@ -523,13 +552,28 @@ impl DeidTransform {
     }
 
     /// Returns `true` when at least one column or conditional rule in the compiled plan uses
-    /// two-pass [`ColumnRule::Categorical`], [`ColumnRule::Continuous`], or
-    /// [`ColumnRule::EventTimestamps`] profiling.
+    /// two-pass [`ColumnRule::Categorical`], [`ColumnRule::Continuous`],
+    /// [`ColumnRule::EventTimestamps`], or [`ColumnRule::Geo`] profiling.
     #[must_use]
     pub fn needs_categorical_profiling(&self) -> bool {
         !self.categorical_profilers.is_empty()
             || !self.continuous_profilers.is_empty()
             || !self.event_timestamp_profilers.is_empty()
+            || !self.geo_profilers.is_empty()
+    }
+
+    /// Returns `true` when at least one column in the compiled plan uses two-pass
+    /// [`ColumnRule::Geo`] spatial density profiling.
+    #[must_use]
+    pub fn needs_geo_profiling(&self) -> bool {
+        !self.geo_profilers.is_empty()
+    }
+
+    /// Borrow finalized [`GeoProfile`]s keyed by `geo_group` (populated after
+    /// [`Self::finalize_profiles`]).
+    #[must_use]
+    pub fn geo_profiles(&self) -> &BTreeMap<String, GeoProfile> {
+        &self.geo_profiles
     }
 
     /// Returns `true` when at least one column or conditional rule in the compiled plan uses
@@ -586,6 +630,7 @@ impl DeidTransform {
         if self.categorical_profilers.is_empty()
             && self.continuous_profilers.is_empty()
             && self.event_timestamp_profilers.is_empty()
+            && self.geo_profilers.is_empty()
         {
             return Ok(());
         }
@@ -663,6 +708,7 @@ impl DeidTransform {
         }
         self.profile_continuous_batch(&filtered, &filtered_index)?;
         self.profile_event_timestamps_batch(&filtered, &filtered_index)?;
+        self.profile_geo_batch(&filtered, &filtered_index)?;
 
         #[cfg(test)]
         if let Some(slot) = stats_out {
@@ -774,6 +820,38 @@ impl DeidTransform {
         for (profile_key, entry) in ts_profilers {
             self.event_timestamp_profiles
                 .insert(profile_key, entry.profiler.finish());
+        }
+        let geo_profilers = std::mem::take(&mut self.geo_profilers);
+        for (geo_group, entry) in geo_profilers {
+            self.geo_profiles.insert(geo_group, entry.profiler.finish());
+        }
+        Ok(())
+    }
+
+    fn profile_geo_batch(
+        &mut self,
+        filtered: &RecordBatch,
+        filtered_index: &HashMap<&str, usize>,
+    ) -> Result<()> {
+        for entry in self.geo_profilers.values_mut() {
+            let lat_idx = filtered_index
+                .get(entry.meta.lat_col.as_str())
+                .copied()
+                .ok_or_else(|| DeidError::MissingColumn {
+                    column: entry.meta.lat_col.clone(),
+                })?;
+            let lon_idx = filtered_index
+                .get(entry.meta.lon_col.as_str())
+                .copied()
+                .ok_or_else(|| DeidError::MissingColumn {
+                    column: entry.meta.lon_col.clone(),
+                })?;
+            entry.profiler.observe_pair_arrays(
+                &entry.meta.lat_col,
+                filtered.column(lat_idx).as_ref(),
+                &entry.meta.lon_col,
+                filtered.column(lon_idx).as_ref(),
+            )?;
         }
         Ok(())
     }
@@ -2488,6 +2566,114 @@ impl DeidTransform {
                     &mut ctx.categorical_rng,
                 )
             }
+            ColumnRule::Geo {
+                role,
+                geo_group,
+                grid_size_km,
+                min_cell_count,
+                consistent,
+                key_ref,
+                preserve_nulls,
+                ..
+            } => {
+                if let Some((cached_lat, cached_lon)) = ctx.geo_group_outputs.get(geo_group) {
+                    return Ok(match role {
+                        GeoRole::Latitude => Arc::clone(cached_lat),
+                        GeoRole::Longitude => Arc::clone(cached_lon),
+                    });
+                }
+
+                let group_meta =
+                    self.geo_groups
+                        .get(geo_group)
+                        .ok_or_else(|| DeidError::MissingColumn {
+                            column: col_plan.name.clone(),
+                        })?;
+                let lat_arr = ctx
+                    .batch
+                    .column_by_name(&group_meta.lat_col)
+                    .ok_or_else(|| DeidError::MissingColumn {
+                        column: group_meta.lat_col.clone(),
+                    })?;
+                let lon_arr = ctx
+                    .batch
+                    .column_by_name(&group_meta.lon_col)
+                    .ok_or_else(|| DeidError::MissingColumn {
+                        column: group_meta.lon_col.clone(),
+                    })?;
+
+                let owned_profile;
+                let profile = if let Some(p) = self.geo_profiles.get(geo_group) {
+                    p
+                } else {
+                    let mut profiler =
+                        GeoProfiler::new(geo_group, grid_size_km.get(), *min_cell_count);
+                    if let Some(budget) = self.byte_budget.as_ref() {
+                        profiler.set_budget((**budget).clone());
+                    }
+                    profiler.observe_pair_arrays(
+                        &group_meta.lat_col,
+                        lat_arr.as_ref(),
+                        &group_meta.lon_col,
+                        lon_arr.as_ref(),
+                    )?;
+                    owned_profile = profiler.finish();
+                    &owned_profile
+                };
+
+                let key_ctx = self.resolve_optional_consistent_key_context(
+                    *consistent,
+                    key_ref.as_deref(),
+                    entity_type,
+                    entity_key_column,
+                    consistency_key_column,
+                    ctx.batch,
+                    &mut ctx.entity_keys,
+                )?;
+                let precompiled = match compiled_column_hmac {
+                    Some(CompiledColumnRuleHmac::Geo(p)) => Some(p),
+                    _ => None,
+                };
+                let owned_prefix;
+                let effective_prefix = if *consistent {
+                    if let Some(p) = precompiled {
+                        Some(p)
+                    } else {
+                        let secret = key_ctx.key.ok_or_else(|| DeidError::MissingKey {
+                            key_ref: key_ref.clone().unwrap_or_default(),
+                        })?;
+                        owned_prefix = CompiledGeoPrefix::compile(
+                            geo_group,
+                            key_ctx.entity_type,
+                            secret,
+                            consistency_key_column.is_some(),
+                        );
+                        Some(&owned_prefix)
+                    }
+                } else {
+                    None
+                };
+
+                let (out_lat, out_lon) = geo_pair_arrays_with_context(
+                    &group_meta.lat_col,
+                    lat_arr.as_ref(),
+                    &group_meta.lon_col,
+                    lon_arr.as_ref(),
+                    profile,
+                    *preserve_nulls,
+                    *consistent,
+                    effective_prefix,
+                    key_ctx.entity_keys,
+                    &mut ctx.categorical_rng,
+                )?;
+                let selected = match role {
+                    GeoRole::Latitude => Arc::clone(&out_lat),
+                    GeoRole::Longitude => Arc::clone(&out_lon),
+                };
+                ctx.geo_group_outputs
+                    .insert(geo_group.clone(), (out_lat, out_lon));
+                Ok(selected)
+            }
         }
     }
 
@@ -2896,6 +3082,63 @@ fn build_continuous_profilers(
     (profilers, groups)
 }
 
+fn register_geo_profilers(
+    plan: &CompiledTablePlan,
+) -> (
+    BTreeMap<String, RegisteredGeoProfiler>,
+    BTreeMap<String, RegisteredGeoGroup>,
+) {
+    let mut partial: BTreeMap<String, (Option<String>, Option<String>, f64, usize)> =
+        BTreeMap::new();
+    for col in &plan.output_columns {
+        if let ColumnRule::Geo {
+            role,
+            geo_group,
+            grid_size_km,
+            min_cell_count,
+            ..
+        } = &col.rule
+        {
+            let entry = partial
+                .entry(geo_group.clone())
+                .or_insert_with(|| (None, None, grid_size_km.get(), *min_cell_count));
+            match role {
+                GeoRole::Latitude => entry.0 = Some(col.name.clone()),
+                GeoRole::Longitude => entry.1 = Some(col.name.clone()),
+            }
+        }
+    }
+
+    let mut profilers = BTreeMap::new();
+    let mut groups = BTreeMap::new();
+    let shared_budget = default_geo_profiler_budget();
+    for (geo_group, (lat_opt, lon_opt, grid_size_km, min_cell_count)) in partial {
+        let (Some(lat_col), Some(lon_col)) = (lat_opt, lon_opt) else {
+            continue;
+        };
+        let profiler = GeoProfiler::with_budget(
+            geo_group.clone(),
+            grid_size_km,
+            min_cell_count,
+            shared_budget.clone(),
+        );
+        let meta = RegisteredGeoGroup {
+            lat_col: lat_col.clone(),
+            lon_col: lon_col.clone(),
+        };
+        profilers.insert(
+            geo_group.clone(),
+            RegisteredGeoProfiler {
+                meta: RegisteredGeoGroup { lat_col, lon_col },
+                profiler,
+            },
+        );
+        groups.insert(geo_group, meta);
+    }
+
+    (profilers, groups)
+}
+
 fn register_event_timestamp_profilers(
     plan: &CompiledTablePlan,
 ) -> (
@@ -3228,6 +3471,20 @@ fn compile_column_rule_hmac(
             Some(CompiledColumnRuleHmac::EventTimestamps(
                 CompiledEventTimestampsPrefixes::compile(column, entity_type, key, cross_column),
             ))
+        }
+        ColumnRule::Geo {
+            geo_group,
+            consistent: true,
+            key_ref,
+            ..
+        } => {
+            let key = keys.get(key_ref.as_deref().unwrap_or(""))?;
+            Some(CompiledColumnRuleHmac::Geo(CompiledGeoPrefix::compile(
+                geo_group,
+                entity_type,
+                key,
+                cross_column,
+            )))
         }
         _ => None,
     }
@@ -10046,5 +10303,158 @@ mod tests {
                 format!("{band}-{}", out_dept.value(row))
             );
         }
+    }
+
+    #[tokio::test]
+    #[expect(clippy::too_many_lines)]
+    async fn geo_two_pass_transform_resamples_paired_columns_consistently() {
+        use arrow_array::Float64Array;
+
+        let table = TableId::new("public", "patients");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col_meta(0, "patient_id", LogicalType::Utf8, false),
+                col_meta(1, "home_lat", LogicalType::Float64, true),
+                col_meta(2, "home_lon", LogicalType::Float64, true),
+            ],
+            primary_key: vec!["patient_id".into()],
+            foreign_keys: Vec::new(),
+            estimated_rows: Some(25),
+            estimated_bytes: None,
+        };
+        let spec = PolicySpec {
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            id: "geo-transform-test".into(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                table: table.clone(),
+                mode: TableMode::DeIdentify,
+                columns: vec![
+                    ColumnPolicy::new("patient_id", ColumnRule::Keep),
+                    ColumnPolicy::new(
+                        "home_lat",
+                        ColumnRule::Geo {
+                            role: GeoRole::Latitude,
+                            geo_group: "patient_home".into(),
+                            grid_size_km: unbak_policy::FiniteF64::new(4.9).unwrap(),
+                            min_cell_count: 15,
+                            consistent: true,
+                            key_ref: Some("k-fake".into()),
+                            consistent_with: None,
+                            preserve_nulls: true,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "home_lon",
+                        ColumnRule::Geo {
+                            role: GeoRole::Longitude,
+                            geo_group: "patient_home".into(),
+                            grid_size_km: unbak_policy::FiniteF64::new(4.9).unwrap(),
+                            min_cell_count: 15,
+                            consistent: true,
+                            key_ref: Some("k-fake".into()),
+                            consistent_with: None,
+                            preserve_nulls: true,
+                        },
+                    ),
+                ],
+                row_rules: Vec::new(),
+                entity_binding: Some(EntityBinding {
+                    table,
+                    primary_entity: EntityType::Patient,
+                    key_column: "patient_id".into(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+                incremental: None,
+            }],
+        };
+        let cls = BTreeMap::from([
+            ("patient_id".to_owned(), ClassificationLabel::Public),
+            ("home_lat".to_owned(), ClassificationLabel::PhiDirect),
+            ("home_lon".to_owned(), ClassificationLabel::PhiDirect),
+        ]);
+        let table_plan = PolicyCompiler::compile(&spec, &meta, &cls).expect("compile");
+        let mut transform = DeidTransform::from_plan(table_plan, &test_keys().await)
+            .await
+            .unwrap();
+        assert!(transform.needs_two_pass_profiling());
+        assert!(transform.needs_geo_profiling());
+
+        let mut ids = Vec::new();
+        let mut lats = Vec::new();
+        let mut lons = Vec::new();
+        for i in 0..18 {
+            ids.push(format!("p-{i}"));
+            lats.push(Some(37.7749 + f64::from(i) * 0.0001));
+            lons.push(Some(-122.4194 + f64::from(i) * 0.0001));
+        }
+        // Sparse rural outlier
+        ids.push("p-sparse".into());
+        lats.push(Some(37.6500));
+        lons.push(Some(-122.4700));
+        // Paired NULL (lat is null, lon is non-null -> both must become NULL)
+        ids.push("p-null".into());
+        lats.push(None);
+        lons.push(Some(-122.4194));
+
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("patient_id", DataType::Utf8, false),
+                Field::new("home_lat", DataType::Float64, true),
+                Field::new("home_lon", DataType::Float64, true),
+            ])),
+            vec![
+                Arc::new(StringArray::from(ids)),
+                Arc::new(Float64Array::from(lats)),
+                Arc::new(Float64Array::from(lons)),
+            ],
+        )
+        .unwrap();
+
+        transform.profile_batch(&batch).expect("profile");
+        transform.finalize_profiles().expect("finalize");
+        assert_eq!(transform.geo_profiles().len(), 1);
+        assert_eq!(
+            transform
+                .geo_profiles()
+                .get("patient_home")
+                .unwrap()
+                .qualifying_cell_count(),
+            1
+        );
+
+        let out1 = transform.apply(batch.clone()).expect("apply 1");
+        let out2 = transform.apply(batch).expect("apply 2");
+        assert_eq!(out1, out2);
+
+        let out_lats = out1
+            .column(1)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let out_lons = out1
+            .column(2)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert!(out_lats.is_null(19));
+        assert!(out_lons.is_null(19));
+        // Sparse row (index 18) must be resampled inside the dense SF cell bounds.
+        let dense_bounds = transform
+            .geo_profiles()
+            .get("patient_home")
+            .unwrap()
+            .resolve_point(37.7749, -122.4194)
+            .unwrap()
+            .target_bounds;
+        assert!(out_lats.value(18) >= dense_bounds.lat_min);
+        assert!(out_lats.value(18) <= dense_bounds.lat_max);
+        assert!(out_lons.value(18) >= dense_bounds.lon_min);
+        assert!(out_lons.value(18) <= dense_bounds.lon_max);
     }
 }
