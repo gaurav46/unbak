@@ -115,7 +115,10 @@ describe('Policy Editor', () => {
     expect(
       await screen.findByText(/editing requires the data steward or admin role/i),
     ).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /new policy/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /new policy/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
   });
 });
 
@@ -198,6 +201,6 @@ describe('Pipelines & Runs', () => {
     renderAppAs('alex.steward', 'pipelines');
     expect(
       await screen.findByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i }),
-    ).toBeDisabled();
+    ).toHaveAttribute('aria-disabled', 'true');
   });
 });

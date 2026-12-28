@@ -119,6 +119,8 @@ const VALID_ACTIONS = new Set<string>(POLICY_COLUMN_ACTIONS);
 const NON_LEAF_ACTIONS: ReadonlySet<ColumnAction> = new Set([
   'json_mask',
   'xml_mask',
+  'html_mask',
+  'csv_mask',
   'regex_mask',
   'algebraic',
   'cross_table_sum',

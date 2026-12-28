@@ -301,8 +301,14 @@ describe('navigation and Connections screen', () => {
   it('disables registration for roles the server would refuse', async () => {
     renderAppAs('alex.steward', 'connections');
     await findConnection('clinical-backups-s3');
-    expect(screen.getByRole('button', { name: /add source/i })).toBeDisabled();
-    expect(screen.getByRole('button', { name: /add sink/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /add source/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(screen.getByRole('button', { name: /add sink/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
   });
 
   it('navigates to Catalog Explorer when inspecting a snapshot and syncs URL params', async () => {

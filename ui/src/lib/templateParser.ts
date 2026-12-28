@@ -6,7 +6,7 @@ import type {
   PolicyEnvironment,
   PolicyRowRule,
 } from '../api/types';
-import { isLowerEnvActionForbidden } from './lowerEnvGuardrails';
+import { isLowerEnvActionForbiddenWithParams } from './lowerEnvGuardrails';
 import { normalizeRowOverride } from './transformParams';
 
 export const MAX_TEMPLATE_BYTES = 4096;
@@ -517,7 +517,12 @@ export function validateTemplateExpression(
     if (
       ctx.environment === 'lower-env' &&
       label &&
-      isLowerEnvActionForbidden(ctx.environment, label, sibling.action)
+      isLowerEnvActionForbiddenWithParams(
+        ctx.environment,
+        label,
+        sibling.action,
+        sibling.transform_params,
+      )
     ) {
       errors.push(
         `Lower-env guardrail: cannot reference \`${dep}\` (${label}) while its action is \`${sibling.action}\`.`,

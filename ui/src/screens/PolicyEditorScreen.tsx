@@ -6669,9 +6669,13 @@ function TableRuleEditor({
                         aria-hidden="true"
                       />
                       <span>
-                        {incrementalWatermarkStatus?.isReady
-                          ? 'Watermark active'
-                          : 'Watermark setup needed'}
+                        {rule.incremental?.replication_method === 'wal_cdc'
+                          ? incrementalWatermarkStatus?.isReady
+                            ? 'WAL CDC active'
+                            : 'WAL CDC setup needed'
+                          : incrementalWatermarkStatus?.isReady
+                            ? 'Watermark active'
+                            : 'Watermark setup needed'}
                       </span>
                     </span>
                   )}

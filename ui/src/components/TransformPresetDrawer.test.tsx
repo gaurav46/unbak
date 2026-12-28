@@ -1078,6 +1078,93 @@ describe('TransformPresetDrawer', () => {
     expect(moveCall?.transform_params?.path_rules?.[1]?.path).toBe('$.patient.ssn');
   });
 
+  it('renders html_mask Path Rules editor with lenient HTML5 XPath placeholder and lower-env guardrails', async () => {
+    const user = userEvent.setup();
+    const { onUpdateColumn } = renderDrawer({
+      column: 'clinical_note_html',
+      action: 'html_mask',
+      classification: 'phi.direct',
+      transform_params: {
+        path_rules: [
+          {
+            path: '//span/@data-mrn',
+            action: 'tokenize',
+            key_name: 'hipaa-token-key',
+          },
+        ],
+        on_parse_error: 'null',
+      },
+    });
+
+    expect(screen.getByTestId('semi-structured-path-rules')).toBeInTheDocument();
+    expect(screen.getByTestId('path-rule-0')).toBeInTheDocument();
+
+    // `keep` fallback must be disabled for phi.direct in lower-env.
+    const fallbackSelect = screen.getByTestId('parse-error-fallback-select');
+    const keepOption = Array.from(fallbackSelect.querySelectorAll('option')).find(
+      (opt) => opt.value === 'keep',
+    );
+    expect(keepOption?.disabled).toBe(true);
+
+    // Add a new HTML5 XPath rule.
+    await user.click(screen.getByTestId('add-path-rule-button'));
+    const addCall = onUpdateColumn.mock.calls.at(-1)?.[0] as Partial<PolicyColumnRule> | undefined;
+    expect(addCall?.transform_params?.path_rules?.length).toBe(2);
+    expect(addCall?.transform_params?.path_rules?.[1]?.path).toBe('//span/@data-mrn');
+  });
+
+  it('renders csv_mask editor with delimiter, quote, preserve_quotes, index rules, default rule, and lower-env guardrails', async () => {
+    const user = userEvent.setup();
+    const { onUpdateColumn } = renderDrawer({
+      column: 'billing_csv',
+      action: 'csv_mask',
+      classification: 'phi.direct',
+      transform_params: {
+        delimiter: ',',
+        quote_char: '"',
+        preserve_quotes: true,
+        index_rules: [
+          {
+            index: 0,
+            action: 'fake',
+            transform_params: { kind: 'full_name' },
+          },
+          {
+            index: 1,
+            action: 'redact',
+            transform_params: { mask_char: '*', keep_last: 4 },
+          },
+        ],
+        on_parse_error: 'null',
+      },
+    });
+
+    expect(screen.getByTestId('csv-mask-rules')).toBeInTheDocument();
+    expect(screen.getByTestId('csv-delimiter-input')).toHaveValue(',');
+    expect(screen.getByTestId('csv-quote-input')).toHaveValue('"');
+    expect(screen.getByTestId('csv-preserve-quotes-checkbox')).toBeChecked();
+    expect(screen.getByTestId('csv-index-rule-0')).toBeInTheDocument();
+    expect(screen.getByTestId('csv-index-rule-1')).toBeInTheDocument();
+
+    // `keep` fallback must be disabled for phi.direct in lower-env.
+    const fallbackSelect = screen.getByTestId('csv-parse-error-fallback-select');
+    const keepOption = Array.from(fallbackSelect.querySelectorAll('option')).find(
+      (opt) => opt.value === 'keep',
+    );
+    expect(keepOption?.disabled).toBe(true);
+
+    // Add a new index rule (should pick next unused index = 2).
+    await user.click(screen.getByTestId('add-csv-index-rule-button'));
+    const addCall = onUpdateColumn.mock.calls.at(-1)?.[0] as Partial<PolicyColumnRule> | undefined;
+    expect(addCall?.transform_params?.index_rules?.map((r) => r.index)).toEqual([0, 1, 2]);
+
+    // Select a default rule for unmapped fields.
+    await user.selectOptions(screen.getByTestId('csv-default-rule-select'), 'tokenize');
+    const defaultCall = onUpdateColumn.mock.calls.at(-1)?.[0] as
+      Partial<PolicyColumnRule> | undefined;
+    expect(defaultCall?.transform_params?.default_rule?.action).toBe('tokenize');
+  });
+
   it.each([
     {
       action: 'json_mask' as const,
@@ -4940,14 +5027,15 @@ describe('TransformPresetDrawer', () => {
     const actionSelect = within(dialog).getByLabelText<HTMLSelectElement>(/^action$/i);
     expect(actionSelect).toHaveValue('categorical');
     expect(actionSelect).toHaveAttribute('aria-invalid', 'true');
-    for (const action of ['keep', 'generalize', 'cast', 'categorical']) {
+    for (const action of ['keep', 'generalize', 'cast']) {
       expect(
         within(actionSelect).getByRole('option', { name: new RegExp(`^${action}\\b`) }),
       ).toBeDisabled();
     }
+    expect(within(actionSelect).getByRole('option', { name: 'categorical' })).toBeEnabled();
     expect(within(actionSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
     expect(within(dialog).getByRole('alert')).toHaveTextContent(
-      /blocked in lower-env: resampling can leak real phi/i,
+      /blocked in lower-env: categorical on phi requires differential privacy/i,
     );
 
     await user.click(within(dialog).getByRole('button', { name: 'Use tokenize' }));
@@ -5244,7 +5332,9 @@ describe('TransformPresetDrawer', () => {
     const dialog = screen.getByRole('dialog');
     const actionSelect = within(dialog).getByLabelText<HTMLSelectElement>('Action');
     const alert = within(dialog).getByRole('alert');
-    expect(alert).toHaveTextContent(/blocked in lower-env: resampling can leak real phi/i);
+    expect(alert).toHaveTextContent(
+      /blocked in lower-env: categorical on phi requires differential privacy/i,
+    );
     expect(actionSelect).toHaveAttribute('aria-invalid', 'true');
     expect(actionSelect).toHaveAttribute('aria-describedby', alert.id);
 
@@ -5255,7 +5345,7 @@ describe('TransformPresetDrawer', () => {
     expect(actionSelect).toHaveFocus();
     expect(actionSelect).not.toHaveAttribute('aria-invalid');
     const hint = within(dialog).getByText(
-      /blocked in lower-env: keep, generalize, cast, find_and_replace, noise, categorical/i,
+      /blocked in lower-env: keep, generalize, cast, find_and_replace, noise, event_timestamps/i,
     );
     expect(actionSelect).toHaveAttribute('aria-describedby', hint.id);
   });

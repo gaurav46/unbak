@@ -1,5 +1,5 @@
 import { useEffect, useId, useMemo, useRef, useState, type SubmitEvent } from 'react';
-import { TriangleExclamationPoint } from 'lucide-react';
+import { CircleCheck, TriangleExclamationPoint } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import {
   usePipelines,
@@ -11,13 +11,15 @@ import type {
   CatalogColumn,
   CatalogTable,
   ClassificationLabel,
+  IncrementalReplicationMethod,
   IncrementalWriteStrategy,
   PolicyColumnRule,
   PolicyIncrementalConfig,
   PolicyTableRule,
+  WalDeleteMode,
 } from '../api/types';
 import { useSession } from '../context/SessionContext';
-import { formatNumber } from '../lib/format';
+import { formatBytes, formatNumber } from '../lib/format';
 import { asLabel } from '../lib/policyColumnRows';
 import { formatClassificationLabel } from '../lib/presentation';
 import { ActionButton, FieldError, OutlinedButton, Select, TextInput } from './FormControls';
@@ -107,6 +109,8 @@ export interface ClassifiedOrderableColumn {
 
 export interface IncrementalWatermarkValidation {
   config: PolicyIncrementalConfig;
+  replicationMethod: IncrementalReplicationMethod;
+  deleteMode: WalDeleteMode;
   orderableColumns: readonly ClassifiedOrderableColumn[];
   eligibleColumns: readonly ClassifiedOrderableColumn[];
   ineligibleColumns: readonly ClassifiedOrderableColumn[];
@@ -114,6 +118,7 @@ export interface IncrementalWatermarkValidation {
   selectedClassification: ClassificationLabel | null;
   watermarkError: string | null;
   isMissingPrimaryKeyForUpsert: boolean;
+  isMissingPrimaryKeyForHardDelete: boolean;
   isReady: boolean;
 }
 
@@ -149,7 +154,7 @@ export function defaultIncrementalConfig(
 }
 
 /**
- * Evaluates watermark eligibility, grouping, and readiness for an incremental table rule.
+ * Evaluates watermark / WAL CDC eligibility, grouping, and readiness for an incremental table rule.
  * Shared between `IncrementalTableModeConfig` and `PolicyEditorScreen` so the header badge
  * and inline field errors stay in sync with the policy compiler.
  */
@@ -158,6 +163,8 @@ export function evaluateIncrementalWatermarkValidation(
   catalog: CatalogTable | undefined,
 ): IncrementalWatermarkValidation {
   const config = rule.incremental ?? defaultIncrementalConfig(catalog, rule.columns);
+  const replicationMethod: IncrementalReplicationMethod = config.replication_method ?? 'watermark';
+  const deleteMode: WalDeleteMode = config.delete_mode ?? 'tombstone';
   const ruleClassificationByName = buildRuleClassificationMap(rule.columns);
 
   const orderableColumns: ClassifiedOrderableColumn[] = [];
@@ -176,35 +183,42 @@ export function evaluateIncrementalWatermarkValidation(
     }
   }
 
-  const wmCol = config.watermark_column.trim();
+  const wmCol = (config.watermark_column ?? '').trim();
   const selectedColumn = wmCol ? (catalog?.columns.find((c) => c.name === wmCol) ?? null) : null;
   const selectedClassification = selectedColumn
     ? resolveEffectiveClassification(selectedColumn, ruleClassificationByName)
     : null;
 
   let watermarkError: string | null = null;
-  if (orderableColumns.length === 0) {
-    watermarkError = 'No orderable integer, date, or timestamp columns were found in the catalog.';
-  } else if (!wmCol) {
-    watermarkError =
-      eligibleColumns.length === 0
-        ? 'No eligible watermark columns are available. Classify an orderable integer, date, or timestamp column as Public, Confidential, or Quasi-Identifier.'
-        : 'Select an eligible watermark column to enable incremental sync.';
-  } else if (!selectedColumn) {
-    watermarkError = `Selected watermark column "${wmCol}" does not exist in the catalog. Pick an eligible column to enable incremental sync.`;
-  } else if (!isOrderableWatermarkType(selectedColumn.logical_type)) {
-    watermarkError = `Selected watermark column "${wmCol}" has a non-orderable type (${selectedColumn.native_type || selectedColumn.logical_type}). Pick an eligible integer, date, or timestamp column.`;
-  } else if (selectedClassification === null) {
-    watermarkError = `Selected watermark column "${wmCol}" is unclassified and cannot be stored as a plaintext watermark. Classify it as Public, Confidential, or Quasi-Identifier, or pick an eligible column.`;
-  } else if (!isEligibleWatermarkClassification(selectedClassification)) {
-    watermarkError = `Selected watermark column "${wmCol}" is classified as ${formatClassificationLabel(selectedClassification)} and cannot be stored as a plaintext watermark. Pick an eligible column or update its classification.`;
+  if (replicationMethod === 'watermark') {
+    if (orderableColumns.length === 0) {
+      watermarkError =
+        'No orderable integer, date, or timestamp columns were found in the catalog.';
+    } else if (!wmCol) {
+      watermarkError =
+        eligibleColumns.length === 0
+          ? 'No eligible watermark columns are available. Classify an orderable integer, date, or timestamp column as Public, Confidential, or Quasi-Identifier.'
+          : 'Select an eligible watermark column to enable incremental sync.';
+    } else if (!selectedColumn) {
+      watermarkError = `Selected watermark column "${wmCol}" does not exist in the catalog. Pick an eligible column to enable incremental sync.`;
+    } else if (!isOrderableWatermarkType(selectedColumn.logical_type)) {
+      watermarkError = `Selected watermark column "${wmCol}" has a non-orderable type (${selectedColumn.native_type || selectedColumn.logical_type}). Pick an eligible integer, date, or timestamp column.`;
+    } else if (selectedClassification === null) {
+      watermarkError = `Selected watermark column "${wmCol}" is unclassified and cannot be stored as a plaintext watermark. Classify it as Public, Confidential, or Quasi-Identifier, or pick an eligible column.`;
+    } else if (!isEligibleWatermarkClassification(selectedClassification)) {
+      watermarkError = `Selected watermark column "${wmCol}" is classified as ${formatClassificationLabel(selectedClassification)} and cannot be stored as a plaintext watermark. Pick an eligible column or update its classification.`;
+    }
   }
 
   const hasPrimaryKey = (catalog?.primary_key.length ?? 0) > 0;
   const isMissingPrimaryKeyForUpsert = config.write_strategy === 'upsert' && !hasPrimaryKey;
+  const isMissingPrimaryKeyForHardDelete =
+    replicationMethod === 'wal_cdc' && deleteMode === 'hard_delete' && !hasPrimaryKey;
 
   return {
     config,
+    replicationMethod,
+    deleteMode,
     orderableColumns,
     eligibleColumns,
     ineligibleColumns,
@@ -212,7 +226,9 @@ export function evaluateIncrementalWatermarkValidation(
     selectedClassification,
     watermarkError,
     isMissingPrimaryKeyForUpsert,
-    isReady: watermarkError === null && !isMissingPrimaryKeyForUpsert,
+    isMissingPrimaryKeyForHardDelete,
+    isReady:
+      watermarkError === null && !isMissingPrimaryKeyForUpsert && !isMissingPrimaryKeyForHardDelete,
   };
 }
 
@@ -296,13 +312,17 @@ export function IncrementalTableModeConfig({
   );
   const {
     config,
+    replicationMethod,
+    deleteMode,
     orderableColumns,
     eligibleColumns,
     ineligibleColumns,
     selectedColumn,
     watermarkError,
     isMissingPrimaryKeyForUpsert,
+    isMissingPrimaryKeyForHardDelete,
   } = validation;
+  const isWalCdc = replicationMethod === 'wal_cdc';
 
   const primaryKey = catalog?.primary_key ?? [];
   const hasPrimaryKey = primaryKey.length > 0;
@@ -386,6 +406,20 @@ export function IncrementalTableModeConfig({
       formEl.removeEventListener('keydown', onKeyDown);
     };
   }, [isEditingWatermark, setWatermarkMutation.isPending]);
+
+  const handleMethodChange = (nextMethod: IncrementalReplicationMethod) => {
+    if (!editable || nextMethod === replicationMethod) return;
+    onChange({
+      ...config,
+      replication_method: nextMethod,
+      delete_mode: config.delete_mode ?? 'tombstone',
+    });
+  };
+
+  const handleDeleteModeChange = (nextDeleteMode: WalDeleteMode) => {
+    if (!editable) return;
+    onChange({ ...config, delete_mode: nextDeleteMode });
+  };
 
   const handleStrategyChange = (strategy: IncrementalWriteStrategy) => {
     if (!editable) return;
@@ -491,7 +525,9 @@ export function IncrementalTableModeConfig({
       setResetMessage({
         contextKey: requestContextKey,
         tone: 'success',
-        text: `Watermark cleared for ${targetSchema}.${targetTable}. The next run will perform an initial full load.`,
+        text: isWalCdc
+          ? `LSN checkpoint cleared for ${targetSchema}.${targetTable}. The next run will perform a consistent initial snapshot.`
+          : `Watermark cleared for ${targetSchema}.${targetTable}. The next run will perform an initial full load.`,
       });
     } catch (err) {
       if (!isMountedRef.current || activeContextKeyRef.current !== requestContextKey) {
@@ -520,8 +556,11 @@ export function IncrementalTableModeConfig({
   const writeStrategyHelperId = `${idPrefix}-write-strategy-helper`;
   const missingPrimaryKeyErrorId = `${idPrefix}-missing-pk-error`;
 
+  const deleteModeHelperId = `${idPrefix}-delete-mode-helper`;
+  const missingPkHardDeleteErrorId = `${idPrefix}-missing-pk-hard-delete-error`;
+
   const hasNoOrderableColumns = orderableColumns.length === 0;
-  const trimmedWatermarkColumn = config.watermark_column.trim();
+  const trimmedWatermarkColumn = (config.watermark_column ?? '').trim();
   const isMissingOrNonOrderableSelectedColumn = Boolean(
     trimmedWatermarkColumn &&
     (!selectedColumn || !isOrderableWatermarkType(selectedColumn.logical_type)),
@@ -545,183 +584,330 @@ export function IncrementalTableModeConfig({
   const isWatermarksError = watermarksQuery.isError || watermarksBannerError !== null;
   const isWatermarksLoading = watermarksQuery.isLoading && !isWatermarksError;
 
+  const walSlotLabel = tableWatermark?.replication_slot || `unbak_${rule.table_name}_slot`;
+  const walPubLabel = tableWatermark?.publication_name || 'unbak_pub';
+  const committedLsnLabel =
+    tableWatermark?.committed_lsn || tableWatermark?.watermark_value || null;
+
   return (
     <div data-testid="incremental-config-panel" className="space-y-4 pt-1">
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
-        {/* Column 1: Watermark column */}
-        <div className="space-y-1.5">
-          <label htmlFor={watermarkSelectId} className="block text-xs font-medium text-slate-800">
+      {/* Sync method toggle (Watermark column vs WAL CDC pgoutput) */}
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <span className="text-xs font-medium text-slate-800">Sync method</span>
+        <div
+          role="group"
+          aria-label="Sync method"
+          className="inline-grid grid-cols-2 gap-1 p-1 rounded-lg border border-slate-200 bg-slate-50"
+        >
+          <button
+            type="button"
+            disabled={!editable}
+            aria-pressed={!isWalCdc}
+            onClick={() => handleMethodChange('watermark')}
+            className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+              !isWalCdc
+                ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
+                : 'text-slate-600 hover:text-slate-900'
+            } disabled:cursor-not-allowed disabled:opacity-60`}
+          >
             Watermark column
-          </label>
-          <Select
-            id={watermarkSelectId}
-            aria-label="Watermark column"
-            disabled={!editable || hasNoOrderableColumns}
-            invalid={Boolean(watermarkError)}
-            aria-describedby={watermarkDescribedBy}
-            value={config.watermark_column}
-            onChange={(e) => onChange({ ...config, watermark_column: e.target.value })}
-            className="w-full rounded-lg px-2.5 py-1.5 font-mono text-xs"
+          </button>
+          <button
+            type="button"
+            disabled={!editable}
+            aria-pressed={isWalCdc}
+            onClick={() => handleMethodChange('wal_cdc')}
+            className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors ${
+              isWalCdc
+                ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
+                : 'text-slate-600 hover:text-slate-900'
+            } disabled:cursor-not-allowed disabled:opacity-60`}
           >
-            {hasNoOrderableColumns && <option value="">No orderable columns available</option>}
-            {!hasNoOrderableColumns && !trimmedWatermarkColumn && (
-              <option value="">
-                {eligibleColumns.length === 0
-                  ? 'No eligible watermark columns'
-                  : 'Select a watermark column'}
-              </option>
-            )}
-            {isMissingOrNonOrderableSelectedColumn && (
-              <option value={config.watermark_column}>
-                {config.watermark_column} (
-                {selectedColumn ? 'invalid type' : 'missing from catalog'})
-              </option>
-            )}
-            {eligibleColumns.length > 0 && (
-              <optgroup label="Eligible watermark columns">
-                {eligibleColumns.map(({ column, classification }) => (
-                  <option key={column.name} value={column.name}>
-                    {column.name} ({column.native_type || column.logical_type}) ·{' '}
-                    {formatClassificationLabel(classification)}
-                  </option>
-                ))}
-              </optgroup>
-            )}
-            {ineligibleColumns.length > 0 && (
-              <optgroup label="Ineligible (sensitive or unclassified)">
-                {ineligibleColumns.map(({ column, classification }) => (
-                  <option key={column.name} value={column.name} disabled>
-                    {column.name} ({column.native_type || column.logical_type}) ·{' '}
-                    {formatClassificationLabel(classification)}
-                  </option>
-                ))}
-              </optgroup>
-            )}
-          </Select>
-          <p id={watermarkHelperId} className="text-[11px] text-slate-500">
-            Control-plane watermarks persist as plaintext (ADR 0006/0008); direct PHI, PII, secret,
-            free-text, and unclassified columns are blocked.
-          </p>
-          <FieldError
-            id={watermarkErrorId}
-            live="alert"
-            error={watermarkError}
-            className="mt-0 text-[11px] font-normal"
-          />
-          <div
-            id={nullableWatermarkWarningId}
-            role="status"
-            aria-live="polite"
-            aria-atomic="true"
-            className={
-              isNullableWatermark
-                ? 'inline-flex items-start gap-1 text-[11px] text-amber-800'
-                : 'sr-only'
-            }
-          >
-            {isNullableWatermark && (
-              <>
-                <TriangleExclamationPoint
-                  className="h-3.5 w-3.5 shrink-0 mt-0.5"
-                  aria-hidden="true"
-                />
-                <span>
-                  Selected watermark column is nullable; rows with NULL watermarks will be skipped
-                  on delta runs.
-                </span>
-              </>
-            )}
-          </div>
-        </div>
-
-        {/* Column 2: Write strategy */}
-        <div className="space-y-1.5">
-          <span className="block text-xs font-medium text-slate-800">Write strategy</span>
-          <div
-            role="group"
-            aria-label="Write strategy"
-            aria-describedby={
-              isMissingPrimaryKeyForUpsert ? missingPrimaryKeyErrorId : writeStrategyHelperId
-            }
-            className="grid grid-cols-2 gap-1 p-1 rounded-lg border border-slate-200 bg-slate-50"
-          >
-            <button
-              type="button"
-              disabled={!editable}
-              aria-pressed={config.write_strategy === 'upsert'}
-              aria-describedby={isMissingPrimaryKeyForUpsert ? missingPrimaryKeyErrorId : undefined}
-              onClick={() => handleStrategyChange('upsert')}
-              className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                config.write_strategy === 'upsert'
-                  ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              } disabled:cursor-not-allowed disabled:opacity-60`}
-            >
-              Upsert by primary key
-            </button>
-            <button
-              type="button"
-              disabled={!editable}
-              aria-pressed={config.write_strategy === 'append_only'}
-              onClick={() => handleStrategyChange('append_only')}
-              className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
-                config.write_strategy === 'append_only'
-                  ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              } disabled:cursor-not-allowed disabled:opacity-60`}
-            >
-              Append only
-            </button>
-          </div>
-          {config.write_strategy === 'upsert' ? (
-            hasPrimaryKey ? (
-              <p id={writeStrategyHelperId} className="font-mono text-[11px] text-slate-600">
-                Key: {primaryKey.join(', ')}
-              </p>
-            ) : (
-              <FieldError
-                id={missingPrimaryKeyErrorId}
-                live="alert"
-                error="Table has no primary key. Switch to Append only or declare a primary key."
-                className="mt-0 text-[11px] font-normal"
-              />
-            )
-          ) : (
-            <p id={writeStrategyHelperId} className="text-[11px] text-slate-500">
-              Appends each delta batch as new rows without key deduplication
-            </p>
-          )}
-        </div>
-
-        {/* Column 3: Lookback overlap */}
-        <div className="space-y-1.5">
-          <label htmlFor={lookbackInputId} className="block text-xs font-medium text-slate-800">
-            Lookback overlap
-          </label>
-          <div className="flex items-center rounded-lg border border-slate-300 bg-white focus-within:ring-2 focus-within:ring-emerald-600 focus-within:border-emerald-600 overflow-hidden">
-            <input
-              id={lookbackInputId}
-              aria-label="Lookback overlap (seconds)"
-              type="number"
-              min={0}
-              step={1}
-              disabled={!editable}
-              value={config.lookback_seconds ?? ''}
-              placeholder="0"
-              onChange={(e) => handleLookbackChange(e.target.value)}
-              className="w-full px-2.5 py-1.5 border-0 bg-transparent text-slate-900 font-mono text-xs focus:outline-hidden focus:ring-0 disabled:bg-slate-50 disabled:text-slate-500"
-            />
-            <span className="px-2.5 py-1.5 bg-slate-50 border-l border-slate-200 font-mono text-[11px] text-slate-600">
-              sec
-            </span>
-          </div>
-          <p className="text-[11px] text-slate-500">
-            Overlap window to re-read late-arriving updates
-          </p>
+            WAL CDC (pgoutput)
+          </button>
         </div>
       </div>
 
-      {/* Bottom committed watermark status strip */}
+      {isWalCdc ? (
+        <div data-testid="wal-cdc-config-grid" className="grid grid-cols-1 md:grid-cols-2 gap-4">
+          {/* Left card: Logical replication source */}
+          <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-800">
+                Logical replication source
+              </span>
+              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+                <CircleCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
+                <span>wal_level = logical verified</span>
+              </span>
+            </div>
+            <div className="grid grid-cols-2 gap-2.5 pt-0.5">
+              <div className="space-y-0.5">
+                <span className="block text-[11px] font-medium text-slate-500">Slot</span>
+                <span className="block font-mono text-xs text-slate-900 truncate">
+                  {walSlotLabel}
+                </span>
+              </div>
+              <div className="space-y-0.5">
+                <span className="block text-[11px] font-medium text-slate-500">Publication</span>
+                <span className="block font-mono text-xs text-slate-900 truncate">
+                  {walPubLabel}
+                </span>
+              </div>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Streams <code className="font-mono">INSERT</code>,{' '}
+              <code className="font-mono">UPDATE</code>, and{' '}
+              <code className="font-mono">DELETE</code> events via PostgreSQL logical replication
+              using value-free LSN checkpoints (ADR 0006/0008).
+            </p>
+          </div>
+
+          {/* Right column: Delete handling */}
+          <div className="space-y-2">
+            <span className="block text-xs font-medium text-slate-800">Delete handling</span>
+            <div
+              role="group"
+              aria-label="Delete handling"
+              aria-describedby={
+                isMissingPrimaryKeyForHardDelete ? missingPkHardDeleteErrorId : deleteModeHelperId
+              }
+              className="grid grid-cols-2 gap-1 p-1 rounded-lg border border-slate-200 bg-slate-50"
+            >
+              <button
+                type="button"
+                disabled={!editable}
+                aria-pressed={deleteMode === 'tombstone'}
+                onClick={() => handleDeleteModeChange('tombstone')}
+                className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                  deleteMode === 'tombstone'
+                    ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                } disabled:cursor-not-allowed disabled:opacity-60`}
+              >
+                Soft delete tombstone
+              </button>
+              <button
+                type="button"
+                disabled={!editable}
+                aria-pressed={deleteMode === 'hard_delete'}
+                aria-describedby={
+                  isMissingPrimaryKeyForHardDelete ? missingPkHardDeleteErrorId : undefined
+                }
+                onClick={() => handleDeleteModeChange('hard_delete')}
+                className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                  deleteMode === 'hard_delete'
+                    ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                } disabled:cursor-not-allowed disabled:opacity-60`}
+              >
+                Hard delete
+              </button>
+            </div>
+            {deleteMode === 'tombstone' ? (
+              <p id={deleteModeHelperId} className="text-[11px] text-slate-500">
+                Marks deleted rows with <code className="font-mono">_is_deleted = true</code> and
+                LSN <code className="font-mono">_version</code> for ReplacingMergeTree / Iceberg v2.
+              </p>
+            ) : (
+              <p id={deleteModeHelperId} className="text-[11px] text-slate-500">
+                Propagates hard deletes using replica identity key (requires primary key or{' '}
+                <code className="font-mono">REPLICA IDENTITY FULL</code>).
+              </p>
+            )}
+            {hasPrimaryKey ? (
+              <p className="font-mono text-[11px] text-slate-600">Key: {primaryKey.join(', ')}</p>
+            ) : (
+              isMissingPrimaryKeyForHardDelete && (
+                <FieldError
+                  id={missingPkHardDeleteErrorId}
+                  live="alert"
+                  error="Table has no primary key. Switch to Soft delete tombstone or declare a primary key."
+                  className="mt-0 text-[11px] font-normal"
+                />
+              )
+            )}
+          </div>
+        </div>
+      ) : (
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          {/* Column 1: Watermark column */}
+          <div className="space-y-1.5">
+            <label htmlFor={watermarkSelectId} className="block text-xs font-medium text-slate-800">
+              Watermark column
+            </label>
+            <Select
+              id={watermarkSelectId}
+              aria-label="Watermark column"
+              disabled={!editable || hasNoOrderableColumns}
+              invalid={Boolean(watermarkError)}
+              aria-describedby={watermarkDescribedBy}
+              value={config.watermark_column}
+              onChange={(e) => onChange({ ...config, watermark_column: e.target.value })}
+              className="w-full rounded-lg px-2.5 py-1.5 font-mono text-xs"
+            >
+              {hasNoOrderableColumns && <option value="">No orderable columns available</option>}
+              {!hasNoOrderableColumns && !trimmedWatermarkColumn && (
+                <option value="">
+                  {eligibleColumns.length === 0
+                    ? 'No eligible watermark columns'
+                    : 'Select a watermark column'}
+                </option>
+              )}
+              {isMissingOrNonOrderableSelectedColumn && (
+                <option value={config.watermark_column}>
+                  {config.watermark_column} (
+                  {selectedColumn ? 'invalid type' : 'missing from catalog'})
+                </option>
+              )}
+              {eligibleColumns.length > 0 && (
+                <optgroup label="Eligible watermark columns">
+                  {eligibleColumns.map(({ column, classification }) => (
+                    <option key={column.name} value={column.name}>
+                      {column.name} ({column.native_type || column.logical_type}) ·{' '}
+                      {formatClassificationLabel(classification)}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {ineligibleColumns.length > 0 && (
+                <optgroup label="Ineligible (sensitive or unclassified)">
+                  {ineligibleColumns.map(({ column, classification }) => (
+                    <option key={column.name} value={column.name} disabled>
+                      {column.name} ({column.native_type || column.logical_type}) ·{' '}
+                      {formatClassificationLabel(classification)}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+            </Select>
+            <p id={watermarkHelperId} className="text-[11px] text-slate-500">
+              Control-plane watermarks persist as plaintext (ADR 0006/0008); direct PHI, PII,
+              secret, free-text, and unclassified columns are blocked.
+            </p>
+            <FieldError
+              id={watermarkErrorId}
+              live="alert"
+              error={watermarkError}
+              className="mt-0 text-[11px] font-normal"
+            />
+            <div
+              id={nullableWatermarkWarningId}
+              role="status"
+              aria-live="polite"
+              aria-atomic="true"
+              className={
+                isNullableWatermark
+                  ? 'inline-flex items-start gap-1 text-[11px] text-amber-800'
+                  : 'sr-only'
+              }
+            >
+              {isNullableWatermark && (
+                <>
+                  <TriangleExclamationPoint
+                    className="h-3.5 w-3.5 shrink-0 mt-0.5"
+                    aria-hidden="true"
+                  />
+                  <span>
+                    Selected watermark column is nullable; rows with NULL watermarks will be skipped
+                    on delta runs.
+                  </span>
+                </>
+              )}
+            </div>
+          </div>
+
+          {/* Column 2: Write strategy */}
+          <div className="space-y-1.5">
+            <span className="block text-xs font-medium text-slate-800">Write strategy</span>
+            <div
+              role="group"
+              aria-label="Write strategy"
+              aria-describedby={
+                isMissingPrimaryKeyForUpsert ? missingPrimaryKeyErrorId : writeStrategyHelperId
+              }
+              className="grid grid-cols-2 gap-1 p-1 rounded-lg border border-slate-200 bg-slate-50"
+            >
+              <button
+                type="button"
+                disabled={!editable}
+                aria-pressed={config.write_strategy === 'upsert'}
+                aria-describedby={
+                  isMissingPrimaryKeyForUpsert ? missingPrimaryKeyErrorId : undefined
+                }
+                onClick={() => handleStrategyChange('upsert')}
+                className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                  config.write_strategy === 'upsert'
+                    ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                } disabled:cursor-not-allowed disabled:opacity-60`}
+              >
+                Upsert by primary key
+              </button>
+              <button
+                type="button"
+                disabled={!editable}
+                aria-pressed={config.write_strategy === 'append_only'}
+                onClick={() => handleStrategyChange('append_only')}
+                className={`px-2 py-1.5 rounded-md text-xs font-medium transition-colors ${
+                  config.write_strategy === 'append_only'
+                    ? 'bg-white text-emerald-800 border border-slate-200 shadow-2xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                } disabled:cursor-not-allowed disabled:opacity-60`}
+              >
+                Append only
+              </button>
+            </div>
+            {config.write_strategy === 'upsert' ? (
+              hasPrimaryKey ? (
+                <p id={writeStrategyHelperId} className="font-mono text-[11px] text-slate-600">
+                  Key: {primaryKey.join(', ')}
+                </p>
+              ) : (
+                <FieldError
+                  id={missingPrimaryKeyErrorId}
+                  live="alert"
+                  error="Table has no primary key. Switch to Append only or declare a primary key."
+                  className="mt-0 text-[11px] font-normal"
+                />
+              )
+            ) : (
+              <p id={writeStrategyHelperId} className="text-[11px] text-slate-500">
+                Appends each delta batch as new rows without key deduplication
+              </p>
+            )}
+          </div>
+
+          {/* Column 3: Lookback overlap */}
+          <div className="space-y-1.5">
+            <label htmlFor={lookbackInputId} className="block text-xs font-medium text-slate-800">
+              Lookback overlap
+            </label>
+            <div className="flex items-center rounded-lg border border-slate-300 bg-white focus-within:ring-2 focus-within:ring-emerald-600 focus-within:border-emerald-600 overflow-hidden">
+              <input
+                id={lookbackInputId}
+                aria-label="Lookback overlap (seconds)"
+                type="number"
+                min={0}
+                step={1}
+                disabled={!editable}
+                value={config.lookback_seconds ?? ''}
+                placeholder="0"
+                onChange={(e) => handleLookbackChange(e.target.value)}
+                className="w-full px-2.5 py-1.5 border-0 bg-transparent text-slate-900 font-mono text-xs focus:outline-hidden focus:ring-0 disabled:bg-slate-50 disabled:text-slate-500"
+              />
+              <span className="px-2.5 py-1.5 bg-slate-50 border-l border-slate-200 font-mono text-[11px] text-slate-600">
+                sec
+              </span>
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Overlap window to re-read late-arriving updates
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Bottom committed watermark / LSN checkpoint status strip */}
       <div
         ref={watermarkStatusStripRef}
         tabIndex={-1}
@@ -815,18 +1001,27 @@ export function IncrementalTableModeConfig({
                   />
                 ) : tableWatermark ? (
                   <span className="font-mono text-xs text-slate-700">
-                    {`Last committed watermark: ${formatWatermarkValue(tableWatermark.watermark_value)} · ${formatNumber(tableWatermark.last_delta_rows)} delta rows on last run`}
+                    {isWalCdc
+                      ? `Last committed LSN: ${committedLsnLabel ?? '0/0'}${
+                          tableWatermark.slot_lag_bytes !== undefined &&
+                          tableWatermark.slot_lag_bytes !== null
+                            ? ` · Slot lag: ${formatBytes(tableWatermark.slot_lag_bytes)}`
+                            : ''
+                        } · ${formatNumber(tableWatermark.last_delta_rows)} changes on last run`
+                      : `Last committed watermark: ${formatWatermarkValue(tableWatermark.watermark_value)} · ${formatNumber(tableWatermark.last_delta_rows)} delta rows on last run`}
                   </span>
                 ) : (
                   <span className="font-mono text-xs text-slate-700">
-                    Last committed watermark: None yet · Next run will perform an initial full load
+                    {isWalCdc
+                      ? 'Last committed LSN: None yet · Next run will perform a consistent initial snapshot'
+                      : 'Last committed watermark: None yet · Next run will perform an initial full load'}
                   </span>
                 )}
               </div>
 
               {!isWatermarksLoading && !isWatermarksError && canManagePipelines && (
                 <div className="flex flex-wrap items-center gap-2 shrink-0">
-                  {!isEditingWatermark && (
+                  {!isWalCdc && !isEditingWatermark && (
                     <OutlinedButton
                       ref={editButtonRef}
                       size="sm"
@@ -838,7 +1033,7 @@ export function IncrementalTableModeConfig({
                   )}
                   {tableWatermark && (
                     <InlineConfirmAction
-                      triggerLabel="Reset watermark"
+                      triggerLabel={isWalCdc ? 'Reset LSN checkpoint' : 'Reset watermark'}
                       confirmLabel="Confirm reset"
                       confirmPendingLabel="Resetting…"
                       pending={
@@ -847,8 +1042,12 @@ export function IncrementalTableModeConfig({
                         resetMutation.variables?.schema === rule.schema_name &&
                         resetMutation.variables?.table === rule.table_name
                       }
-                      confirmGroupLabel={`Confirm watermark reset for ${rule.schema_name}.${rule.table_name}`}
-                      confirmSummary={`Clear committed watermark for ${rule.schema_name}.${rule.table_name} on ${activePipeline.name}? Next run will do a full reload.`}
+                      confirmGroupLabel={`Confirm ${isWalCdc ? 'LSN checkpoint' : 'watermark'} reset for ${rule.schema_name}.${rule.table_name}`}
+                      confirmSummary={
+                        isWalCdc
+                          ? `Clear committed LSN checkpoint for ${rule.schema_name}.${rule.table_name} on ${activePipeline.name}? Next run will perform a consistent initial snapshot.`
+                          : `Clear committed watermark for ${rule.schema_name}.${rule.table_name} on ${activePipeline.name}? Next run will do a full reload.`
+                      }
                       onBeforeOpen={() => {
                         setEditingContextKey(null);
                         setEditorError(null);
@@ -865,6 +1064,7 @@ export function IncrementalTableModeConfig({
         </div>
 
         {activePipeline &&
+          !isWalCdc &&
           !isWatermarksLoading &&
           !isWatermarksError &&
           canManagePipelines &&

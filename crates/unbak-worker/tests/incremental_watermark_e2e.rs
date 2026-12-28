@@ -292,9 +292,11 @@ async fn incremental_watermark_full_lifecycle_pushdown_failure_safety_and_reset(
             table: table_id.clone(),
             mode: TableMode::Incremental,
             incremental: Some(IncrementalTableConfig {
+                replication_method: unbak_policy::IncrementalReplicationMethod::Watermark,
                 watermark_column: "updated_at".to_owned(),
                 write_strategy: IncrementalWriteStrategy::Upsert,
                 lookback_seconds: 10,
+                delete_mode: unbak_policy::WalDeleteMode::Tombstone,
             }),
             entity_binding: Some(EntityBinding {
                 table: table_id.clone(),
