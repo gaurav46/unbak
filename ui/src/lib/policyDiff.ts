@@ -118,6 +118,8 @@ function stripPathRules(params: TransformParams | null | undefined): TransformPa
 
 function describeColumnWithoutPathRules(c: PolicyColumnRule): string {
   const parts = [formatColumnAction(c.action), formatClassificationLabel(c.classification)];
+  const outputName = c.output_name?.trim();
+  if (outputName && outputName !== c.column) parts.push(`output_name=${outputName}`);
   if (c.entity_type) parts.push(`entity=${c.entity_type}`);
   if (c.key_name) parts.push(`key=${c.key_name}`);
   if (c.fk_override) parts.push('fk_override=true');
@@ -174,6 +176,8 @@ function describeSubsetting(s: PolicySubsettingConfig | null | undefined): strin
 
 function describeColumn(c: PolicyColumnRule): string {
   const parts = [formatColumnAction(c.action), formatClassificationLabel(c.classification)];
+  const outputName = c.output_name?.trim();
+  if (outputName && outputName !== c.column) parts.push(`output_name=${outputName}`);
   if (c.entity_type) parts.push(`entity=${c.entity_type}`);
   if (c.key_name) parts.push(`key=${c.key_name}`);
   if (c.fk_override) parts.push('fk_override=true');

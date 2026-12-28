@@ -47,8 +47,10 @@ pub const MAX_REDACT_KEEP_LAST: usize = 8;
 /// Compiled transformation specification for a single emitted output column.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompiledColumnPlan {
-    /// Column name (preserved from source).
+    /// Source column name.
     pub name: String,
+    /// Resolved destination column name (defaults to [`Self::name`] when no alias is set).
+    pub output_name: String,
     /// Source canonical logical type.
     pub source_type: LogicalType,
     /// Output canonical logical type (changes on [`ColumnRule::Cast`]).
@@ -155,7 +157,10 @@ impl CompiledTablePlan {
     pub fn output_schema(&self) -> Result<SchemaRef> {
         let mut fields: Vec<Field> = Vec::with_capacity(self.output_columns.len());
         for col in &self.output_columns {
-            fields.push(col.output_type.to_arrow_field(&col.name, col.nullable)?);
+            fields.push(
+                col.output_type
+                    .to_arrow_field(&col.output_name, col.nullable)?,
+            );
         }
         Ok(Arc::new(Schema::new(fields)))
     }
@@ -300,6 +305,7 @@ impl PolicyCompiler {
             .collect();
 
         let mut seen_cols = BTreeSet::new();
+        let mut seen_output_names = BTreeSet::new();
         let mut dropped_cols = BTreeSet::new();
         let mut output_columns = Vec::new();
         let mut required_key_refs = BTreeSet::new();
@@ -411,8 +417,40 @@ impl PolicyCompiler {
                 partition_by_columns,
             );
 
+            let output_name = match col_pol.output_name.as_deref() {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(PolicyError::InvalidRule {
+                            table: table_name,
+                            column: col_pol.name.clone(),
+                            reason: "output_name must not be blank".to_owned(),
+                        });
+                    }
+                    if !crate::model::is_valid_output_column_name(trimmed) {
+                        return Err(PolicyError::InvalidRule {
+                            table: table_name,
+                            column: col_pol.name.clone(),
+                            reason: format!(
+                                "output_name `{trimmed}` must be a valid identifier (1..={} ASCII letters, digits, or `_`, starting with a letter or `_`)",
+                                crate::model::MAX_OUTPUT_COLUMN_NAME_LEN
+                            ),
+                        });
+                    }
+                    trimmed.to_owned()
+                }
+                None => col_pol.name.clone(),
+            };
+            if !seen_output_names.insert(output_name.clone()) {
+                return Err(PolicyError::DuplicateColumn {
+                    table: table_name,
+                    column: output_name,
+                });
+            }
+
             output_columns.push(CompiledColumnPlan {
                 name: col_pol.name.clone(),
+                output_name,
                 source_type: col_meta.logical_type.clone(),
                 output_type,
                 nullable,
@@ -546,6 +584,21 @@ impl PolicyCompiler {
         ) {
             let projected_cols: Vec<String> =
                 output_columns.iter().map(|c| c.name.clone()).collect();
+            let output_name_by_source: BTreeMap<&str, &str> = output_columns
+                .iter()
+                .map(|c| (c.name.as_str(), c.output_name.as_str()))
+                .collect();
+            let output_primary_key: Vec<String> = catalog_table
+                .primary_key
+                .iter()
+                .map(|pk| {
+                    output_name_by_source
+                        .get(pk.as_str())
+                        .copied()
+                        .unwrap_or(pk.as_str())
+                        .to_owned()
+                })
+                .collect();
             let projection =
                 Projection::for_table(&catalog_table.id, projected_cols)?.resolve(catalog_table)?;
             let selection = Selection::new(catalog_table.id.clone(), projection);
@@ -564,7 +617,7 @@ impl PolicyCompiler {
                 conditional_rules: Vec::new(),
                 entity_binding: table_policy.entity_binding.clone(),
                 required_key_refs: BTreeSet::new(),
-                primary_key: catalog_table.primary_key.clone(),
+                primary_key: output_primary_key,
                 incremental: None,
                 watermark_column_type: None,
             });
@@ -813,11 +866,18 @@ impl PolicyCompiler {
             selection = selection.with_row_predicate(combined);
         }
 
+        let output_name_by_source: BTreeMap<&str, &str> = output_columns
+            .iter()
+            .map(|c| (c.name.as_str(), c.output_name.as_str()))
+            .collect();
         let output_primary_key: Vec<String> = catalog_table
             .primary_key
             .iter()
-            .filter(|pk| output_name_set.contains(*pk))
-            .cloned()
+            .filter_map(|pk| {
+                output_name_by_source
+                    .get(pk.as_str())
+                    .map(|s| (*s).to_owned())
+            })
             .collect();
 
         if let Some(ref inc) = validated_incremental
@@ -4153,6 +4213,7 @@ mod semi_structured_tests {
                 columns: vec![
                     ColumnPolicy {
                         name: "patient_id".to_owned(),
+                        output_name: None,
                         rule: ColumnRule::Tokenize {
                             key_ref: "k1".to_owned(),
                             format_preserving: false,
@@ -4163,6 +4224,7 @@ mod semi_structured_tests {
                     },
                     ColumnPolicy {
                         name: col_name.to_owned(),
+                        output_name: None,
                         rule,
                         entity_override: None,
                         comment: None,
@@ -4481,6 +4543,7 @@ mod semi_structured_tests {
                         columns: vec![
                             ColumnPolicy {
                                 name: "patient_id".to_owned(),
+                                output_name: None,
                                 rule: ColumnRule::Tokenize {
                                     key_ref: "k1".to_owned(),
                                     format_preserving: false,
@@ -4491,6 +4554,7 @@ mod semi_structured_tests {
                             },
                             ColumnPolicy {
                                 name: "amount".to_owned(),
+                                output_name: None,
                                 rule,
                                 entity_override: None,
                                 comment: None,
@@ -4725,6 +4789,7 @@ mod semi_structured_tests {
     ) -> PolicySpec {
         let mut columns = vec![ColumnPolicy {
             name: col.to_owned(),
+            output_name: None,
             rule,
             entity_override: None,
             comment: None,
@@ -4733,6 +4798,7 @@ mod semi_structured_tests {
         if !row_rules.is_empty() {
             columns.push(ColumnPolicy {
                 name: "status".to_owned(),
+                output_name: None,
                 rule: ColumnRule::Keep,
                 entity_override: None,
                 comment: None,
@@ -6443,5 +6509,239 @@ mod semi_structured_tests {
                 Err(PolicyError::InvalidRule { .. })
             ));
         }
+    }
+
+    #[test]
+    fn output_name_builder_normalizes_blank_and_source_equal_values() {
+        assert_eq!(
+            ColumnPolicy::new("PatID", ColumnRule::Keep)
+                .with_output_name("   ")
+                .output_name,
+            None
+        );
+        assert_eq!(
+            ColumnPolicy::new("PatID", ColumnRule::Keep)
+                .with_output_name("PatID")
+                .output_name,
+            None
+        );
+        assert_eq!(
+            ColumnPolicy::new("PatID", ColumnRule::Keep)
+                .with_output_name("  patient_id  ")
+                .output_name,
+            Some("patient_id".to_owned())
+        );
+    }
+
+    #[test]
+    fn output_name_alias_compilation_schema_and_primary_key_remapping() {
+        let meta = TableMeta {
+            id: TableId::new("dbo", "Patients"),
+            columns: vec![
+                ColumnMeta {
+                    name: "PatID".to_owned(),
+                    ordinal: 0,
+                    native_type: NativeType::new("int"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                    is_primary_key: true,
+                },
+                ColumnMeta {
+                    name: "PatMRN".to_owned(),
+                    ordinal: 1,
+                    native_type: NativeType::new("nvarchar(32)"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: false,
+                    is_primary_key: false,
+                },
+                ColumnMeta {
+                    name: "Status".to_owned(),
+                    ordinal: 2,
+                    native_type: NativeType::new("nvarchar(16)"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                    is_primary_key: false,
+                },
+                ColumnMeta {
+                    name: "SSN_Num".to_owned(),
+                    ordinal: 3,
+                    native_type: NativeType::new("nvarchar(16)"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                    is_primary_key: false,
+                },
+            ],
+            primary_key: vec!["PatID".to_owned()],
+            foreign_keys: Vec::new(),
+            estimated_rows: Some(10),
+            estimated_bytes: None,
+        };
+
+        let policy = PolicySpec {
+            id: "pol-alias".to_owned(),
+            version: 1,
+            environment: EnvironmentTag::LowerEnv,
+            state: PolicyState::Approved,
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            tables: vec![TablePolicy {
+                table: meta.id.clone(),
+                mode: TableMode::DeIdentify,
+                columns: vec![
+                    ColumnPolicy::new("PatID", ColumnRule::Keep).with_output_name("patient_id"),
+                    ColumnPolicy::new(
+                        "PatMRN",
+                        ColumnRule::Tokenize {
+                            key_ref: "k-mrn".to_owned(),
+                            format_preserving: false,
+                        },
+                    )
+                    .with_output_name("patient_mrn"),
+                    ColumnPolicy::new("Status", ColumnRule::Keep),
+                    ColumnPolicy::new("SSN_Num", ColumnRule::Drop),
+                ],
+                row_rules: vec![RowRule::ExcludeWhen(
+                    RowPredicate::parse("Status = 'archived'").expect("predicate"),
+                )],
+                entity_binding: Some(EntityBinding {
+                    table: meta.id.clone(),
+                    primary_entity: EntityType::Patient,
+                    key_column: "PatID".to_owned(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+                incremental: None,
+            }],
+        };
+
+        let cls = BTreeMap::from([
+            ("PatID".to_owned(), ClassificationLabel::Public),
+            ("PatMRN".to_owned(), ClassificationLabel::PhiDirect),
+            ("Status".to_owned(), ClassificationLabel::Public),
+        ]);
+
+        let plan = PolicyCompiler::compile(&policy, &meta, &cls).expect("compile");
+        assert_eq!(plan.primary_key, vec!["patient_id".to_owned()]);
+        let out_schema = plan.output_schema().expect("output_schema");
+        let field_names: Vec<&str> = out_schema
+            .fields()
+            .iter()
+            .map(|f| f.name().as_str())
+            .collect();
+        assert_eq!(field_names, vec!["patient_id", "patient_mrn", "Status"]);
+        assert_eq!(
+            plan.selection.projection.columns(),
+            &["PatID", "PatMRN", "Status"]
+        );
+
+        // Truncate mode also remaps primary_key to output_name.
+        let mut trunc_policy = policy;
+        trunc_policy.tables[0].mode = TableMode::Truncate;
+        trunc_policy.tables[0].row_rules.clear();
+        let trunc_plan = PolicyCompiler::compile(&trunc_policy, &meta, &cls).expect("truncate");
+        assert_eq!(trunc_plan.primary_key, vec!["patient_id".to_owned()]);
+    }
+
+    #[test]
+    fn output_name_rejects_duplicates_collisions_and_invalid_identifiers() {
+        let meta = TableMeta {
+            id: TableId::new("dbo", "Patients"),
+            columns: vec![
+                ColumnMeta {
+                    name: "PatID".to_owned(),
+                    ordinal: 0,
+                    native_type: NativeType::new("int"),
+                    logical_type: LogicalType::Int64,
+                    nullable: false,
+                    is_primary_key: true,
+                },
+                ColumnMeta {
+                    name: "PatMRN".to_owned(),
+                    ordinal: 1,
+                    native_type: NativeType::new("nvarchar(32)"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: false,
+                    is_primary_key: false,
+                },
+                ColumnMeta {
+                    name: "LegacyID".to_owned(),
+                    ordinal: 2,
+                    native_type: NativeType::new("nvarchar(32)"),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                    is_primary_key: false,
+                },
+            ],
+            primary_key: vec!["PatID".to_owned()],
+            foreign_keys: Vec::new(),
+            estimated_rows: Some(10),
+            estimated_bytes: None,
+        };
+        let cls = BTreeMap::from([
+            ("PatID".to_owned(), ClassificationLabel::Public),
+            ("PatMRN".to_owned(), ClassificationLabel::Public),
+            ("LegacyID".to_owned(), ClassificationLabel::Public),
+        ]);
+        let make_policy = |columns: Vec<ColumnPolicy>| PolicySpec {
+            id: "pol-dup".to_owned(),
+            version: 1,
+            environment: EnvironmentTag::ProdAnalytics,
+            state: PolicyState::Approved,
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            tables: vec![TablePolicy {
+                table: meta.id.clone(),
+                mode: TableMode::DeIdentify,
+                columns,
+                row_rules: Vec::new(),
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                incremental: None,
+            }],
+        };
+
+        // Two columns renamed to the same output_name -> DuplicateColumn.
+        let dup_alias = make_policy(vec![
+            ColumnPolicy::new("PatID", ColumnRule::Keep).with_output_name("id"),
+            ColumnPolicy::new("PatMRN", ColumnRule::Keep).with_output_name("id"),
+        ]);
+        assert!(matches!(
+            PolicyCompiler::compile(&dup_alias, &meta, &cls),
+            Err(PolicyError::DuplicateColumn { ref column, .. }) if column == "id"
+        ));
+
+        // Alias colliding with an unrenamed allowed column -> DuplicateColumn.
+        let collide_source = make_policy(vec![
+            ColumnPolicy::new("PatID", ColumnRule::Keep),
+            ColumnPolicy::new("PatMRN", ColumnRule::Keep).with_output_name("PatID"),
+        ]);
+        assert!(matches!(
+            PolicyCompiler::compile(&collide_source, &meta, &cls),
+            Err(PolicyError::DuplicateColumn { ref column, .. }) if column == "PatID"
+        ));
+
+        // Blank and invalid identifiers -> InvalidRule.
+        for bad in ["", "   ", "1bad", "bad-name", "bad name"] {
+            let mut col = ColumnPolicy::new("PatID", ColumnRule::Keep);
+            col.output_name = Some(bad.to_owned());
+            let bad_pol = make_policy(vec![col]);
+            assert!(
+                matches!(
+                    PolicyCompiler::compile(&bad_pol, &meta, &cls),
+                    Err(PolicyError::InvalidRule { .. })
+                ),
+                "expected InvalidRule for output_name `{bad}`"
+            );
+        }
+
+        // Reusing a dropped column's name as another column's output_name is allowed.
+        let reuse_dropped = make_policy(vec![
+            ColumnPolicy::new("PatID", ColumnRule::Keep).with_output_name("LegacyID"),
+            ColumnPolicy::new("LegacyID", ColumnRule::Drop),
+        ]);
+        let compiled = PolicyCompiler::compile(&reuse_dropped, &meta, &cls)
+            .expect("reusing dropped column name must compile");
+        assert_eq!(compiled.output_columns.len(), 1);
+        assert_eq!(compiled.output_columns[0].output_name, "LegacyID");
     }
 }

@@ -6174,6 +6174,13 @@
               "null"
             ]
           },
+          "output_name": {
+            "maxLength": 128,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "preset_id": {
             "format": "uuid",
             "type": [

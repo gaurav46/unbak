@@ -3925,6 +3925,7 @@ export interface components {
             entity_type?: string | null;
             fk_override?: boolean;
             key_name?: string | null;
+            output_name?: string | null;
             /** Format: uuid */
             preset_id?: string | null;
             transform_params?: components["schemas"]["TransformParams"] | null;

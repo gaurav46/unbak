@@ -2968,6 +2968,7 @@ async fn preview_schema_changes_for_draft_large_schema_indexed_lookups() {
                     let is_phi = c % 10 == 1;
                     PolicyColumnRule {
                         column: format!("col_{c:02}"),
+                        output_name: None,
                         classification: Some(if is_phi {
                             ClassificationLabel::PhiDirect
                         } else {

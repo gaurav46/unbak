@@ -11266,6 +11266,7 @@ impl InMemoryStore {
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
                     column: "id".to_owned(),
+                    output_name: None,
                     classification: Some(ClassificationLabel::Public),
                     action: ColumnAction::Keep,
                     entity_type: None,
@@ -14610,6 +14611,7 @@ impl InMemoryStore {
                         });
                     PolicyColumnRule {
                         column: col_name.to_owned(),
+                        output_name: None,
                         classification,
                         action: override_spec.action,
                         entity_type: None,
@@ -14633,6 +14635,7 @@ impl InMemoryStore {
                     });
                     PolicyColumnRule {
                         column: col_name.to_owned(),
+                        output_name: None,
                         classification,
                         action,
                         entity_type: None,
@@ -33094,6 +33097,7 @@ mod tests {
                             columns: vec![
                                 PolicyColumnRule {
                                     column: "patient_id".to_owned(),
+                                    output_name: None,
                                     classification: Some(ClassificationLabel::PhiDirect),
                                     action: ColumnAction::Tokenize,
                                     entity_type: Some("patient".to_owned()),
@@ -33105,6 +33109,7 @@ mod tests {
                                 },
                                 PolicyColumnRule {
                                     column: "status".to_owned(),
+                                    output_name: None,
                                     classification: Some(ClassificationLabel::Public),
                                     action: ColumnAction::Keep,
                                     entity_type: None,
@@ -35534,6 +35539,7 @@ mod tests {
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
                                 column: "mrn".to_owned(),
+                                output_name: None,
                                 classification: Some(ClassificationLabel::PhiDirect),
                                 action: ColumnAction::Keep,
                                 entity_type: None,
@@ -35742,6 +35748,7 @@ mod tests {
                     entity_key_column: None,
                     columns: vec![PolicyColumnRule {
                         column: "id".to_owned(),
+                        output_name: None,
                         classification: Some(ClassificationLabel::Public),
                         action: ColumnAction::Keep,
                         entity_type: None,
@@ -36858,6 +36865,7 @@ mod tests {
         let columns: Vec<PolicyColumnRule> = (0..10)
             .map(|i| PolicyColumnRule {
                 column: format!("col_{i:02}"),
+                output_name: None,
                 classification: Some(ClassificationLabel::Public),
                 action: ColumnAction::Keep,
                 entity_type: None,
@@ -37057,6 +37065,7 @@ mod tests {
                     columns: vec![
                         PolicyColumnRule {
                             column: "visit_date".to_owned(),
+                            output_name: None,
                             classification: Some(ClassificationLabel::Public),
                             action: ColumnAction::Keep,
                             entity_type: None,
@@ -37068,6 +37077,7 @@ mod tests {
                         },
                         PolicyColumnRule {
                             column: "raw_notes".to_owned(),
+                            output_name: None,
                             classification: Some(ClassificationLabel::PhiDirect),
                             action: ColumnAction::Drop,
                             entity_type: None,
@@ -37079,6 +37089,7 @@ mod tests {
                         },
                         PolicyColumnRule {
                             column: "id".to_owned(),
+                            output_name: None,
                             classification: Some(ClassificationLabel::Public),
                             action: ColumnAction::Keep,
                             entity_type: None,
@@ -37100,6 +37111,7 @@ mod tests {
                     entity_key_column: None,
                     columns: vec![PolicyColumnRule {
                         column: "account_id".to_owned(),
+                        output_name: None,
                         classification: Some(ClassificationLabel::Public),
                         action: ColumnAction::Keep,
                         entity_type: None,
@@ -37289,6 +37301,7 @@ mod tests {
             entity_key_column: None,
             columns: vec![PolicyColumnRule {
                 column: "id".to_owned(),
+                output_name: None,
                 classification: Some(ClassificationLabel::Public),
                 action: ColumnAction::Keep,
                 entity_type: None,
@@ -38479,6 +38492,7 @@ mod tests {
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
                     column: column.to_owned(),
+                    output_name: None,
                     classification,
                     action,
                     entity_type: None,
@@ -41360,6 +41374,7 @@ mod tests {
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
                     column: "email".to_owned(),
+                    output_name: None,
                     classification: Some(ClassificationLabel::PhiDirect),
                     action: ColumnAction::Tokenize,
                     entity_type: None,
@@ -41824,6 +41839,7 @@ mod tests {
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
                     column: "email".to_owned(),
+                    output_name: None,
                     classification: Some(ClassificationLabel::PhiDirect),
                     action: ColumnAction::Tokenize,
                     entity_type: None,
@@ -45239,6 +45255,7 @@ mod tests {
                 columns: vec![
                     PolicyColumnRule {
                         column: "ssn".to_owned(),
+                        output_name: None,
                         classification: Some(ClassificationLabel::PhiDirect),
                         action: ColumnAction::Tokenize,
                         entity_type: Some("patient".to_owned()),
@@ -45250,6 +45267,7 @@ mod tests {
                     },
                     PolicyColumnRule {
                         column: "email".to_owned(),
+                        output_name: None,
                         classification: Some(ClassificationLabel::PhiDirect),
                         action: ColumnAction::Keep,
                         entity_type: None,
@@ -45943,6 +45961,7 @@ mod tests {
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
                                 column: "id".to_owned(),
+                                output_name: None,
                                 classification: Some(ClassificationLabel::Public),
                                 action: ColumnAction::Keep,
                                 entity_type: None,
@@ -48020,6 +48039,7 @@ mod tests {
                     entity_key_column: None,
                     columns: vec![PolicyColumnRule {
                         column: "mrn".to_owned(),
+                        output_name: None,
                         classification: Some(ClassificationLabel::PhiDirect),
                         action: ColumnAction::Tokenize,
                         entity_type: None,
@@ -48115,6 +48135,7 @@ mod tests {
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
                     column: "patient_id".to_owned(),
+                    output_name: None,
                     classification: Some(ClassificationLabel::Public),
                     action: ColumnAction::Keep,
                     entity_type: None,
@@ -48459,6 +48480,7 @@ mod tests {
                 columns: vec![
                     PolicyColumnRule {
                         column: "ssn".to_owned(),
+                        output_name: None,
                         classification: Some(ClassificationLabel::PhiDirect),
                         action: ColumnAction::Tokenize,
                         entity_type: Some("patient".to_owned()),
@@ -48470,6 +48492,7 @@ mod tests {
                     },
                     PolicyColumnRule {
                         column: "mrn".to_owned(),
+                        output_name: None,
                         classification: Some(ClassificationLabel::PhiDirect),
                         action: ColumnAction::Tokenize,
                         entity_type: Some("patient".to_owned()),
@@ -48765,6 +48788,7 @@ mod tests {
                                     let key_idx = (p_idx + t_idx + c_idx) % secret_names.len();
                                     PolicyColumnRule {
                                         column: format!("col_{c_idx}"),
+                                        output_name: None,
                                         classification: Some(ClassificationLabel::PhiDirect),
                                         action: ColumnAction::Tokenize,
                                         entity_type: Some("patient".to_owned()),
@@ -48945,6 +48969,7 @@ mod tests {
                         .enumerate()
                         .map(|(i, kn)| PolicyColumnRule {
                             column: format!("col_{i}"),
+                            output_name: None,
                             classification: Some(ClassificationLabel::PhiDirect),
                             action: ColumnAction::Tokenize,
                             entity_type: Some("patient".to_owned()),
@@ -49281,6 +49306,7 @@ mod tests {
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
                                 column: "phone".to_owned(),
+                                output_name: None,
                                 classification: Some(ClassificationLabel::Public),
                                 action: ColumnAction::Redact,
                                 entity_type: None,
@@ -49339,6 +49365,7 @@ mod tests {
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
                                 column: "phone".to_owned(),
+                                output_name: None,
                                 classification: Some(ClassificationLabel::Public),
                                 action: ColumnAction::Redact,
                                 entity_type: None,
@@ -49535,6 +49562,7 @@ mod tests {
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
                                 column: "col_a".to_owned(),
+                                output_name: None,
                                 classification: Some(ClassificationLabel::Public),
                                 action: ColumnAction::Redact,
                                 entity_type: None,
@@ -49728,6 +49756,7 @@ mod tests {
                             columns: vec![
                                 PolicyColumnRule {
                                     column: "admit_date".to_owned(),
+                                    output_name: None,
                                     classification: Some(ClassificationLabel::Public),
                                     action: ColumnAction::DateShift,
                                     entity_type: None,
@@ -49744,6 +49773,7 @@ mod tests {
                                 },
                                 PolicyColumnRule {
                                     column: "bare_action_col".to_owned(),
+                                    output_name: None,
                                     classification: Some(ClassificationLabel::Public),
                                     action: ColumnAction::Redact,
                                     entity_type: None,
@@ -49756,6 +49786,7 @@ mod tests {
                                 },
                                 PolicyColumnRule {
                                     column: "other_preset_col".to_owned(),
+                                    output_name: None,
                                     classification: Some(ClassificationLabel::Public),
                                     action: ColumnAction::Redact,
                                     entity_type: None,
@@ -49768,6 +49799,7 @@ mod tests {
                                 },
                                 PolicyColumnRule {
                                     column: "discharge_date".to_owned(),
+                                    output_name: None,
                                     classification: Some(ClassificationLabel::Public),
                                     action: ColumnAction::Redact,
                                     entity_type: None,
@@ -49780,6 +49812,7 @@ mod tests {
                                 },
                                 PolicyColumnRule {
                                     column: "col_entity_id".to_owned(),
+                                    output_name: None,
                                     classification: Some(ClassificationLabel::Public),
                                     action: ColumnAction::Redact,
                                     entity_type: None,
@@ -49792,6 +49825,7 @@ mod tests {
                                 },
                                 PolicyColumnRule {
                                     column: "row_entity_id".to_owned(),
+                                    output_name: None,
                                     classification: Some(ClassificationLabel::Public),
                                     action: ColumnAction::Redact,
                                     entity_type: None,
@@ -49804,6 +49838,7 @@ mod tests {
                                 },
                                 PolicyColumnRule {
                                     column: "discharge_entity_id".to_owned(),
+                                    output_name: None,
                                     classification: Some(ClassificationLabel::Public),
                                     action: ColumnAction::Redact,
                                     entity_type: None,
@@ -50163,6 +50198,7 @@ mod tests {
                                     let key_idx = (p_idx + t_idx + c_idx) % referenced_keys.len();
                                     PolicyColumnRule {
                                         column: format!("col_{c_idx}"),
+                                        output_name: None,
                                         classification: Some(ClassificationLabel::PhiDirect),
                                         action: ColumnAction::Tokenize,
                                         entity_type: Some("patient".to_owned()),
@@ -50371,6 +50407,7 @@ mod tests {
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
                     column: "id".to_owned(),
+                    output_name: None,
                     classification: Some(ClassificationLabel::Public),
                     action: ColumnAction::Keep,
                     entity_type: None,
@@ -50552,6 +50589,7 @@ mod tests {
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
                     column: "id".to_owned(),
+                    output_name: None,
                     classification: Some(ClassificationLabel::Public),
                     action: ColumnAction::Keep,
                     entity_type: None,
@@ -54380,6 +54418,7 @@ mod tests {
                 columns: (0..cols_per_table)
                     .map(|c| PolicyColumnRule {
                         column: format!("col_{c:02}"),
+                        output_name: None,
                         classification: None,
                         action: ColumnAction::Keep,
                         entity_type: None,
@@ -54480,6 +54519,7 @@ mod tests {
                     entity_key_column: None,
                     columns: vec![PolicyColumnRule {
                         column: "id".to_owned(),
+                        output_name: None,
                         classification: None,
                         action: ColumnAction::Keep,
                         entity_type: None,
@@ -54501,6 +54541,7 @@ mod tests {
                     entity_key_column: None,
                     columns: vec![PolicyColumnRule {
                         column: "status".to_owned(),
+                        output_name: None,
                         classification: None,
                         action: ColumnAction::Keep,
                         entity_type: None,
@@ -55642,6 +55683,7 @@ mod tests {
                             columns: (0..6usize)
                                 .map(|c_idx| PolicyColumnRule {
                                     column: format!("col_{c_idx}"),
+                                    output_name: None,
                                     classification: Some(ClassificationLabel::Public),
                                     action: ColumnAction::Keep,
                                     entity_type: None,
@@ -56156,6 +56198,7 @@ mod tests {
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
                     column: "order_id".to_owned(),
+                    output_name: None,
                     classification: Some(ClassificationLabel::Public),
                     action: ColumnAction::Keep,
                     entity_type: None,
@@ -56612,6 +56655,7 @@ mod tests {
                         columns: vec![
                             PolicyColumnRule {
                                 column: "order_id".to_owned(),
+                                output_name: None,
                                 classification: Some(ClassificationLabel::Public),
                                 action: ColumnAction::Keep,
                                 entity_type: None,
@@ -56623,6 +56667,7 @@ mod tests {
                             },
                             PolicyColumnRule {
                                 column: "raw_note".to_owned(),
+                                output_name: None,
                                 classification: Some(ClassificationLabel::PhiDirect),
                                 action: ColumnAction::Drop,
                                 entity_type: None,
@@ -58573,6 +58618,7 @@ mod tests {
                     entity_key_column: None,
                     columns: vec![PolicyColumnRule {
                         column: "order_id".to_owned(),
+                        output_name: None,
                         classification: Some(ClassificationLabel::Public),
                         action: ColumnAction::Keep,
                         entity_type: None,
@@ -58593,6 +58639,7 @@ mod tests {
                     entity_key_column: None,
                     columns: vec![PolicyColumnRule {
                         column: "customer_id".to_owned(),
+                        output_name: None,
                         classification: Some(ClassificationLabel::Public),
                         action: ColumnAction::Keep,
                         entity_type: None,
@@ -62348,6 +62395,7 @@ mod tests {
                 columns: vec![
                     PolicyColumnRule {
                         column: "patient_id".to_owned(),
+                        output_name: None,
                         classification: Some(ClassificationLabel::Public),
                         action: ColumnAction::Keep,
                         entity_type: None,
@@ -62359,6 +62407,7 @@ mod tests {
                     },
                     PolicyColumnRule {
                         column: "ssn".to_owned(),
+                        output_name: None,
                         classification: Some(ClassificationLabel::PhiDirect),
                         action: ColumnAction::Redact,
                         entity_type: None,
@@ -62967,6 +63016,7 @@ mod tests {
                                 entity_key_column: None,
                                 columns: vec![PolicyColumnRule {
                                     column: "id".to_owned(),
+                                    output_name: None,
                                     action: ColumnAction::Keep,
                                     classification: Some(ClassificationLabel::Public),
                                     key_name: None,
@@ -62988,6 +63038,7 @@ mod tests {
                                 columns: vec![
                                     PolicyColumnRule {
                                         column: "id".to_owned(),
+                                        output_name: None,
                                         action: ColumnAction::Keep,
                                         classification: Some(ClassificationLabel::Public),
                                         key_name: None,
@@ -62999,6 +63050,7 @@ mod tests {
                                     },
                                     PolicyColumnRule {
                                         column: "customer_id".to_owned(),
+                                        output_name: None,
                                         action: ColumnAction::Keep,
                                         classification: Some(ClassificationLabel::Public),
                                         key_name: None,
@@ -63583,6 +63635,7 @@ mod tests {
                         columns: vec![
                             PolicyColumnRule {
                                 column: "mrn".to_owned(),
+                                output_name: None,
                                 classification: Some(ClassificationLabel::Pii),
                                 action: ColumnAction::Tokenize,
                                 entity_type: None,
@@ -63594,6 +63647,7 @@ mod tests {
                             },
                             PolicyColumnRule {
                                 column: "ssn".to_owned(),
+                                output_name: None,
                                 classification: Some(ClassificationLabel::Pii),
                                 action: ColumnAction::Tokenize,
                                 entity_type: None,
@@ -63605,6 +63659,7 @@ mod tests {
                             },
                             PolicyColumnRule {
                                 column: "ssn_alt".to_owned(),
+                                output_name: None,
                                 classification: Some(ClassificationLabel::Pii),
                                 action: ColumnAction::Tokenize,
                                 entity_type: None,
@@ -63616,6 +63671,7 @@ mod tests {
                             },
                             PolicyColumnRule {
                                 column: "ext_id".to_owned(),
+                                output_name: None,
                                 classification: Some(ClassificationLabel::Pii),
                                 action: ColumnAction::Tokenize,
                                 entity_type: None,
@@ -63637,6 +63693,7 @@ mod tests {
                         entity_key_column: None,
                         columns: vec![PolicyColumnRule {
                             column: "other".to_owned(),
+                            output_name: None,
                             classification: Some(ClassificationLabel::Pii),
                             action: ColumnAction::Tokenize,
                             entity_type: None,
@@ -63758,6 +63815,7 @@ mod tests {
             let mut columns = Vec::with_capacity(COLS_PER_TABLE + 1);
             columns.push(PolicyColumnRule {
                 column: "id".to_owned(),
+                output_name: None,
                 classification: Some(ClassificationLabel::Public),
                 action: ColumnAction::Keep,
                 entity_type: None,
@@ -63775,6 +63833,7 @@ mod tests {
                 };
                 columns.push(PolicyColumnRule {
                     column: format!("col_{c}"),
+                    output_name: None,
                     classification: Some(ClassificationLabel::Pii),
                     action: ColumnAction::Tokenize,
                     entity_type: None,
@@ -65867,6 +65926,7 @@ mod tests {
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
                     column: "patient_id".to_owned(),
+                    output_name: None,
                     classification: Some(ClassificationLabel::Public),
                     action: ColumnAction::Keep,
                     entity_type: None,
@@ -65986,6 +66046,7 @@ mod tests {
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
                     column: "patient_id".to_owned(),
+                    output_name: None,
                     classification: Some(ClassificationLabel::Public),
                     action: ColumnAction::Keep,
                     entity_type: None,
@@ -66356,6 +66417,7 @@ mod tests {
                 columns: vec![
                     PolicyColumnRule {
                         column: "id".to_owned(),
+                        output_name: None,
                         classification: Some(ClassificationLabel::Public),
                         action: ColumnAction::Keep,
                         entity_type: None,
@@ -66367,6 +66429,7 @@ mod tests {
                     },
                     PolicyColumnRule {
                         column: "ssn".to_owned(),
+                        output_name: None,
                         classification: Some(ClassificationLabel::PhiDirect),
                         action: ColumnAction::Redact,
                         entity_type: None,
@@ -66889,6 +66952,7 @@ mod tests {
                 columns: vec![
                     PolicyColumnRule {
                         column: "col_a".to_owned(),
+                        output_name: None,
                         classification: None,
                         action: ColumnAction::Redact,
                         entity_type: None,
@@ -66900,6 +66964,7 @@ mod tests {
                     },
                     PolicyColumnRule {
                         column: "col_b".to_owned(),
+                        output_name: None,
                         classification: None,
                         action: col_b_action,
                         entity_type: None,
@@ -68557,6 +68622,7 @@ mod tests {
             entity_key_column: None,
             columns: vec![PolicyColumnRule {
                 column: "id".to_owned(),
+                output_name: None,
                 classification: Some(ClassificationLabel::Public),
                 action: ColumnAction::Keep,
                 entity_type: None,
@@ -68968,6 +69034,7 @@ mod tests {
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
                                 column: "id".to_owned(),
+                                output_name: None,
                                 classification: Some(ClassificationLabel::Public),
                                 action: ColumnAction::Keep,
                                 entity_type: None,
@@ -69228,6 +69295,7 @@ mod tests {
                             entity_key_column: None,
                             columns: vec![PolicyColumnRule {
                                 column: "id".to_owned(),
+                                output_name: None,
                                 classification: Some(ClassificationLabel::Public),
                                 action: ColumnAction::Keep,
                                 entity_type: None,
@@ -69993,6 +70061,7 @@ mod tests {
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
                     column: "col_a".to_owned(),
+                    output_name: None,
                     classification: Some(ClassificationLabel::Public),
                     action: ColumnAction::Keep,
                     entity_type: None,
@@ -73875,6 +73944,7 @@ mod tests {
             entity_key_column: None,
             columns: vec![PolicyColumnRule {
                 column: "id".to_owned(),
+                output_name: None,
                 classification: Some(ClassificationLabel::Public),
                 action: ColumnAction::Keep,
                 entity_type: None,

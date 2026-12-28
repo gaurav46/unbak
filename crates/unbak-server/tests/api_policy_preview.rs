@@ -831,6 +831,7 @@ async fn store_load_policy_preview_context_enforces_rbac_and_deterministic_sugge
             entity_key_column: None,
             columns: vec![unbak_server::models::PolicyColumnRule {
                 column: "mrn".to_owned(),
+                output_name: None,
                 classification: Some(ClassificationLabel::PhiDirect),
                 action: ColumnAction::Redact,
                 entity_type: None,

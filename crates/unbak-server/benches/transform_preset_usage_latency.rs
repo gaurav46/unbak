@@ -145,6 +145,7 @@ async fn seed_workspace(dense: bool) -> (Arc<InMemoryStore>, AuthUser, Vec<Uuid>
                 let is_override = attach_preset && (t_idx % 4 == 0);
                 columns.push(PolicyColumnRule {
                     column: format!("col_{c_idx:02}"),
+                    output_name: None,
                     classification: Some(ClassificationLabel::Public),
                     action: if attach_preset {
                         ColumnAction::Redact

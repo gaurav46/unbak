@@ -474,6 +474,7 @@ async fn privacy_summary_matches_between_saved_version_and_unsaved_draft_and_upd
     }
     tbl.columns.push(unbak_server::models::PolicyColumnRule {
         column: "date_of_birth".to_owned(),
+        output_name: None,
         classification: Some(ClassificationLabel::PhiQuasi),
         action: ColumnAction::DateShift,
         entity_type: None,
@@ -485,6 +486,7 @@ async fn privacy_summary_matches_between_saved_version_and_unsaved_draft_and_upd
     });
     tbl.columns.push(unbak_server::models::PolicyColumnRule {
         column: "zip_code".to_owned(),
+        output_name: None,
         classification: Some(ClassificationLabel::PhiQuasi),
         action: ColumnAction::Generalize,
         entity_type: None,
@@ -496,6 +498,7 @@ async fn privacy_summary_matches_between_saved_version_and_unsaved_draft_and_upd
     });
     tbl.columns.push(unbak_server::models::PolicyColumnRule {
         column: "api_secret".to_owned(),
+        output_name: None,
         classification: Some(ClassificationLabel::Secret),
         action: ColumnAction::Drop,
         entity_type: None,
@@ -859,6 +862,7 @@ async fn wide_catalog_privacy_summary_offloads_compute_and_supports_concurrent_w
                 if c < 2 {
                     rule_cols.push(PolicyColumnRule {
                         column: col_name,
+                        output_name: None,
                         classification: Some(ClassificationLabel::Pii),
                         action: ColumnAction::Tokenize,
                         entity_type: None,
@@ -1566,6 +1570,7 @@ async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_
                 columns: vec![
                     PolicyColumnRule {
                         column: "patient_id".to_owned(),
+                        output_name: None,
                         action: ColumnAction::Tokenize,
                         key_name: Some("patient_key".to_owned()),
                         entity_type: None,
@@ -1577,6 +1582,7 @@ async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_
                     },
                     PolicyColumnRule {
                         column: "ssn".to_owned(),
+                        output_name: None,
                         action: ColumnAction::Keep,
                         key_name: None,
                         entity_type: None,
@@ -1588,6 +1594,7 @@ async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_
                     },
                     PolicyColumnRule {
                         column: "email".to_owned(),
+                        output_name: None,
                         action: ColumnAction::Keep,
                         key_name: None,
                         entity_type: None,
@@ -1599,6 +1606,7 @@ async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_
                     },
                     PolicyColumnRule {
                         column: "updated_at".to_owned(),
+                        output_name: None,
                         action: ColumnAction::Keep,
                         key_name: None,
                         entity_type: None,
@@ -1629,6 +1637,7 @@ async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_
                 columns: vec![
                     PolicyColumnRule {
                         column: "encounter_id".to_owned(),
+                        output_name: None,
                         action: ColumnAction::Keep,
                         key_name: None,
                         entity_type: None,
@@ -1640,6 +1649,7 @@ async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_
                     },
                     PolicyColumnRule {
                         column: "patient_id".to_owned(),
+                        output_name: None,
                         action: ColumnAction::Keep,
                         key_name: None,
                         entity_type: None,
@@ -1651,6 +1661,7 @@ async fn privacy_summary_treats_incremental_tables_as_row_emitting_and_resolves_
                     },
                     PolicyColumnRule {
                         column: "updated_at".to_owned(),
+                        output_name: None,
                         action: ColumnAction::Keep,
                         key_name: None,
                         entity_type: None,

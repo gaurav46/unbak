@@ -1193,4 +1193,120 @@ describe('PolicyColumnGrid FK row heights and formatted inherited action labels'
     expect(screen.getByText('Tokenize')).toBeInTheDocument();
     expect((grid.querySelector('[data-index="0"]') as HTMLElement).style.height).toBe('80px');
   });
+
+  it('supports inline Output name editing, reset button, disabled dropped rows, and duplicate collision warnings', async () => {
+    const user = userEvent.setup();
+    const patchSpy = vi.fn();
+
+    function OutputNameHarness() {
+      const [rules, setRules] = useState<Record<string, PolicyColumnRule | undefined>>({
+        PatID: {
+          column: 'PatID',
+          output_name: 'patient_id',
+          action: 'tokenize',
+          classification: 'pii',
+        },
+        AcctBalAmt: {
+          column: 'AcctBalAmt',
+          action: 'keep',
+          classification: 'public',
+        },
+        SSN_Num: {
+          column: 'SSN_Num',
+          action: 'drop',
+          classification: 'phi.direct',
+        },
+      });
+      const colNames = ['PatID', 'AcctBalAmt', 'SSN_Num'];
+      return (
+        <div className="h-[320px]">
+          <PolicyColumnGrid
+            scrollContainerTestId="output-name-grid"
+            scrollContainerAriaLabel="Output name grid"
+            scrollContainerClassName="h-[320px]"
+            tableAriaLabelledBy="output-name-heading"
+            rowCount={colNames.length}
+            estimateRowHeight={56}
+            initialRect={{ width: 1100, height: 320 }}
+            rowHeightDataKey={rules}
+            getRow={(index) => {
+              const name = colNames[index];
+              if (!name) return undefined;
+              const rule = rules[name];
+              return {
+                rowKey: name,
+                tableKey: 'dbo.Patients',
+                name,
+                ariaLabelName: name,
+                catalogLabel: rule?.classification ?? null,
+                rule,
+                tableIncluded: true,
+                selected: false,
+                isPreviewing: false,
+                isConfiguring: false,
+              };
+            }}
+            allVisibleSelected={false}
+            someVisibleSelected={false}
+            onToggleSelectAllVisible={() => {}}
+            editable
+            environment="prod-analytics"
+            canPreview={false}
+            presetsById={new Map()}
+            onToggleSelectRow={() => {}}
+            onSetColumn={() => {}}
+            onPatchColumn={(tKey, columnName, patch) => {
+              patchSpy(tKey, columnName, patch);
+              setRules((prev) => ({
+                ...prev,
+                [columnName]: prev[columnName]
+                  ? { ...prev[columnName], ...patch }
+                  : prev[columnName],
+              }));
+            }}
+          />
+        </div>
+      );
+    }
+
+    render(<OutputNameHarness />);
+
+    expect(screen.getByRole('columnheader', { name: 'Output name' })).toBeInTheDocument();
+
+    const patIdInput = screen.getByLabelText<HTMLInputElement>('Output name for PatID');
+    const balInput = screen.getByLabelText<HTMLInputElement>('Output name for AcctBalAmt');
+    const ssnInput = screen.getByLabelText<HTMLInputElement>('Output name for SSN_Num');
+
+    expect(patIdInput.value).toBe('patient_id');
+    expect(balInput.value).toBe('');
+    expect(balInput).toHaveAttribute('placeholder', 'AcctBalAmt');
+    expect(ssnInput).toBeDisabled();
+
+    // Typing a colliding alias on AcctBalAmt triggers onPatchColumn and renders inline duplicate alerts on both rows.
+    fireEvent.change(balInput, { target: { value: 'patient_id' } });
+    expect(patchSpy).toHaveBeenCalledWith('dbo.Patients', 'AcctBalAmt', {
+      output_name: 'patient_id',
+    });
+    expect(screen.getByTestId('output-name-conflict-dbo.Patients-PatID')).toHaveTextContent(
+      'Duplicate output name "patient_id"',
+    );
+    expect(screen.getByTestId('output-name-conflict-dbo.Patients-AcctBalAmt')).toHaveTextContent(
+      'Duplicate output name "patient_id"',
+    );
+    expect(balInput).toHaveAttribute('aria-invalid', 'true');
+
+    // Clicking the inline reset button clears the alias back to undefined and clears the conflict.
+    await user.click(screen.getByRole('button', { name: 'Reset output name for AcctBalAmt' }));
+    expect(patchSpy).toHaveBeenCalledWith('dbo.Patients', 'AcctBalAmt', {
+      output_name: undefined,
+    });
+    expect(screen.queryByTestId('output-name-conflict-dbo.Patients-PatID')).toBeNull();
+    expect(balInput.value).toBe('');
+
+    // Entering the source column name normalizes output_name to undefined.
+    fireEvent.change(balInput, { target: { value: 'AcctBalAmt' } });
+    expect(patchSpy).toHaveBeenLastCalledWith('dbo.Patients', 'AcctBalAmt', {
+      output_name: undefined,
+    });
+  });
 });

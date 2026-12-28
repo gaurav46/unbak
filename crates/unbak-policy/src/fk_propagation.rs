@@ -1400,6 +1400,7 @@ mod tests {
 
         let make_col_policy = |name: String, rule: ColumnRule| ColumnPolicy {
             name,
+            output_name: None,
             rule,
             fk_override: false,
             entity_override: None,

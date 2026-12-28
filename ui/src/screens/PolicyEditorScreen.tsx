@@ -6149,9 +6149,27 @@ function TableRuleEditor({
     },
     [visible, fkInheritanceByColumn, currentTableRef],
   );
+  const outputNameConflictByColumn = useMemo(() => {
+    const counts = new Map<string, number>();
+    const resolvedByCol = new Map<string, string>();
+    for (const c of rule.columns) {
+      if (c.action === 'drop') continue;
+      const trimmed = c.output_name?.trim();
+      const resolved = trimmed && trimmed.length > 0 ? trimmed : c.column;
+      counts.set(resolved, (counts.get(resolved) ?? 0) + 1);
+      resolvedByCol.set(c.column, resolved);
+    }
+    const conflicts = new Map<string, string>();
+    for (const [colName, resolved] of resolvedByCol) {
+      if ((counts.get(resolved) ?? 0) > 1) {
+        conflicts.set(colName, `Duplicate output name "${resolved}"`);
+      }
+    }
+    return conflicts;
+  }, [rule.columns]);
   const tableRowHeightDataKey = useMemo(
-    () => ({ visible, fkInheritanceByColumn }),
-    [visible, fkInheritanceByColumn],
+    () => ({ visible, fkInheritanceByColumn, outputNameConflictByColumn }),
+    [visible, fkInheritanceByColumn, outputNameConflictByColumn],
   );
   const visibleSelectedNames = useMemo(
     () => visible.filter((r) => selectedColumns.has(r.name)).map((r) => r.name),
@@ -6865,6 +6883,7 @@ function TableRuleEditor({
                     ),
                     fkInheritance: fkInheritanceByColumn?.get(fkKey),
                     keyRole: keyRoleByColumn?.get(fkKey),
+                    outputNameConflict: outputNameConflictByColumn.get(name),
                   };
                 }}
                 allVisibleSelected={allVisibleSelected}

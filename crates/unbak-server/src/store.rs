@@ -4242,6 +4242,18 @@ pub fn normalize_policy_column_comment(raw: Option<&str>) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// Normalize an optional per-column output alias by trimming whitespace and collapsing
+/// whitespace-only values or aliases equal to `source_column` to `None`.
+#[must_use]
+pub fn normalize_policy_column_output_name(
+    source_column: &str,
+    raw: Option<&str>,
+) -> Option<String> {
+    raw.map(str::trim)
+        .filter(|s| !s.is_empty() && *s != source_column)
+        .map(str::to_owned)
+}
+
 /// Validate a declarative [`PolicyDefinition`] using a borrowed-key lookup closure for reviewed
 /// catalog classifications.
 ///
@@ -4300,6 +4312,7 @@ pub(crate) fn validate_policy_definition_with_lookup(
         }
 
         let mut seen_cols = BTreeSet::new();
+        let mut seen_output_names = BTreeSet::new();
         let mut col_info: BTreeMap<&str, (Option<ClassificationLabel>, ColumnAction)> =
             BTreeMap::new();
         enum PolicyLinkGroup {
@@ -4330,6 +4343,31 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 return Err(ServerError::Validation(format!(
                     "duplicate column `{}` in table `{table_key}`",
                     col.column
+                )));
+            }
+            let resolved_output_name = match col.output_name.as_deref() {
+                Some(raw) => {
+                    let trimmed = raw.trim();
+                    if trimmed.is_empty() {
+                        return Err(ServerError::Validation(format!(
+                            "column `{table_key}.{}` output_name must not be blank",
+                            col.column
+                        )));
+                    }
+                    if !unbak_policy::is_valid_output_column_name(trimmed) {
+                        return Err(ServerError::Validation(format!(
+                            "column `{table_key}.{}` output_name `{trimmed}` must be a valid identifier (1..={} ASCII letters, digits, or `_`, starting with a letter or `_`)",
+                            col.column,
+                            unbak_policy::MAX_OUTPUT_COLUMN_NAME_LEN
+                        )));
+                    }
+                    trimmed
+                }
+                None => col.column.as_str(),
+            };
+            if col.action != ColumnAction::Drop && !seen_output_names.insert(resolved_output_name) {
+                return Err(ServerError::Validation(format!(
+                    "duplicate output column name `{resolved_output_name}` in table `{table_key}`"
                 )));
             }
             if let Some(comment) = col.comment.as_deref()
@@ -9207,6 +9245,7 @@ mod tests {
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
                     column: "col_a".to_owned(),
+                    output_name: None,
                     classification,
                     action,
                     entity_type: None,
@@ -9634,6 +9673,7 @@ mod tests {
                         entity_key_column: None,
                         columns: vec![PolicyColumnRule {
                             column: "customer_id".to_owned(),
+                            output_name: None,
                             classification: Some(ClassificationLabel::Public),
                             action: ColumnAction::Keep,
                             entity_type: None,
@@ -9654,6 +9694,7 @@ mod tests {
                         entity_key_column: None,
                         columns: vec![PolicyColumnRule {
                             column: "log_id".to_owned(),
+                            output_name: None,
                             classification: Some(ClassificationLabel::Public),
                             action: ColumnAction::Keep,
                             entity_type: None,
@@ -10438,6 +10479,7 @@ mod tests {
                         .into_iter()
                         .map(|column| PolicyColumnRule {
                             column: column.to_owned(),
+                            output_name: None,
                             classification: Some(ClassificationLabel::Public),
                             action: ColumnAction::Keep,
                             entity_type: None,
@@ -12289,6 +12331,7 @@ mod tests {
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
                     column: "mrn".to_owned(),
+                    output_name: None,
                     classification: Some(ClassificationLabel::PhiDirect),
                     action: ColumnAction::Tokenize,
                     entity_type: None,
@@ -12364,6 +12407,7 @@ mod tests {
                 entity_key_column: None,
                 columns: vec![PolicyColumnRule {
                     column: "status".to_owned(),
+                    output_name: None,
                     classification: None,
                     action: ColumnAction::Keep,
                     entity_type: None,
@@ -12993,6 +13037,7 @@ mod tests {
                     entity_key_column: None,
                     columns: vec![PolicyColumnRule {
                         column: "patient_id".to_owned(),
+                        output_name: None,
                         classification: Some(ClassificationLabel::PhiDirect),
                         action: ColumnAction::Tokenize,
                         entity_type: None,
@@ -13013,6 +13058,7 @@ mod tests {
                     entity_key_column: None,
                     columns: vec![PolicyColumnRule {
                         column: "patient_id".to_owned(),
+                        output_name: None,
                         classification: Some(ClassificationLabel::PhiDirect),
                         action: ColumnAction::Tokenize,
                         entity_type: None,
@@ -13284,5 +13330,104 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn validate_policy_definition_validates_output_name_identifiers_and_uniqueness() {
+        let make_col =
+            |column: &str, action: ColumnAction, output_name: Option<&str>| PolicyColumnRule {
+                column: column.to_owned(),
+                output_name: output_name.map(str::to_owned),
+                classification: Some(ClassificationLabel::Public),
+                action,
+                entity_type: None,
+                key_name: None,
+                transform_params: None,
+                preset_id: None,
+                comment: None,
+                fk_override: false,
+            };
+        let make_def = |columns: Vec<PolicyColumnRule>| PolicyDefinition {
+            tables: vec![PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                mode: crate::models::TableMode::DeIdentify,
+                entity_type: None,
+                entity_key_column: None,
+                columns,
+                rows: Vec::new(),
+                incremental: None,
+            }],
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+        };
+
+        assert_eq!(
+            normalize_policy_column_output_name("PatID", Some("  patient_id  ")),
+            Some("patient_id".to_owned())
+        );
+        assert_eq!(
+            normalize_policy_column_output_name("PatID", Some("PatID")),
+            None
+        );
+        assert_eq!(
+            normalize_policy_column_output_name("PatID", Some("   ")),
+            None
+        );
+
+        // Valid aliases pass validation.
+        let valid = make_def(vec![
+            make_col("PatID", ColumnAction::Keep, Some("patient_id")),
+            make_col("PatMRN", ColumnAction::Keep, Some("patient_mrn")),
+        ]);
+        validate_policy_definition(PolicyEnvironment::LowerEnv, &valid)
+            .expect("valid aliases must pass");
+
+        // Blank output_name rejected.
+        let blank = make_def(vec![make_col("PatID", ColumnAction::Keep, Some("   "))]);
+        let err = validate_policy_definition(PolicyEnvironment::LowerEnv, &blank)
+            .expect_err("blank output_name must fail")
+            .to_string();
+        assert!(err.contains("output_name must not be blank"), "{err}");
+
+        // Invalid identifier rejected.
+        for invalid in ["1patient", "patient-id", "patient id"] {
+            let bad = make_def(vec![make_col("PatID", ColumnAction::Keep, Some(invalid))]);
+            let err = validate_policy_definition(PolicyEnvironment::LowerEnv, &bad)
+                .expect_err("invalid identifier must fail")
+                .to_string();
+            assert!(err.contains("must be a valid identifier"), "{err}");
+        }
+
+        // Duplicate aliased output names rejected.
+        let dup_alias = make_def(vec![
+            make_col("PatID", ColumnAction::Keep, Some("id")),
+            make_col("PatMRN", ColumnAction::Keep, Some("id")),
+        ]);
+        let err = validate_policy_definition(PolicyEnvironment::LowerEnv, &dup_alias)
+            .expect_err("duplicate output_name must fail")
+            .to_string();
+        assert!(err.contains("duplicate output column name `id`"), "{err}");
+
+        // Alias colliding with an unrenamed column's source name rejected.
+        let collide = make_def(vec![
+            make_col("PatID", ColumnAction::Keep, None),
+            make_col("PatMRN", ColumnAction::Keep, Some("PatID")),
+        ]);
+        let err = validate_policy_definition(PolicyEnvironment::LowerEnv, &collide)
+            .expect_err("collision with unrenamed column must fail")
+            .to_string();
+        assert!(
+            err.contains("duplicate output column name `PatID`"),
+            "{err}"
+        );
+
+        // Dropped column's source name can be reused by another column's output_name.
+        let reuse_dropped = make_def(vec![
+            make_col("PatID", ColumnAction::Keep, Some("LegacyID")),
+            make_col("LegacyID", ColumnAction::Drop, None),
+        ]);
+        validate_policy_definition(PolicyEnvironment::LowerEnv, &reuse_dropped)
+            .expect("reusing dropped column name must pass");
     }
 }

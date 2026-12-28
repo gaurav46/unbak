@@ -4440,6 +4440,7 @@ mod tests {
             selection: Selection::new(table.clone(), proj),
             output_columns: vec![CompiledColumnPlan {
                 name: "order_id".to_owned(),
+                output_name: "order_id".to_owned(),
                 source_type: LogicalType::Int64,
                 output_type: LogicalType::Int64,
                 nullable: false,
