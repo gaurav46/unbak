@@ -63,6 +63,7 @@ services:
       - ../migrations/0028_audit_log_status_and_error.up.sql:/docker-entrypoint-initdb.d/0028_audit_log_status_and_error.up.sql:ro
       - ../migrations/0029_pipeline_memory_limit.up.sql:/docker-entrypoint-initdb.d/0029_pipeline_memory_limit.up.sql:ro
       - ../migrations/0030_diagnostic_run_logs.up.sql:/docker-entrypoint-initdb.d/0030_diagnostic_run_logs.up.sql:ro
+      - ../migrations/0031_pipeline_destination_metadata_columns.up.sql:/docker-entrypoint-initdb.d/0031_pipeline_destination_metadata_columns.up.sql:ro
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U ${UNBAK_PG_USER:-unbak_dev} -d ${UNBAK_PG_DB:-unbak}"]
       interval: 5s

@@ -176,6 +176,7 @@ async fn setup_run(store: &InMemoryStore, partitions: u32) -> (Uuid, String) {
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
+                include_destination_metadata_columns: false,
                 tag_ids: Vec::new(),
             },
         )

@@ -9,7 +9,8 @@ use arrow_schema::{Field, Schema, SchemaRef};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use serde::{Deserialize, Serialize};
 use unbak_core::{
-    Error, Result, RunIdHyphenPolicy, TargetSchema, WriteMode, validate_target_schema,
+    DESTINATION_METADATA_EXTRACTED_AT_COLUMN, Error, Result, RunIdHyphenPolicy, TargetSchema,
+    WriteMode, validate_target_schema,
 };
 use unbak_types::{LogicalType, TypeError, TypeMapper};
 
@@ -228,7 +229,13 @@ impl IcebergTypeMapper {
                 }
             };
             let required = !nullable;
-            let field_type = self.to_sink_ddl(&logical, nullable)?;
+            let field_type = if field.name() == DESTINATION_METADATA_EXTRACTED_AT_COLUMN
+                && logical == LogicalType::TimestampMicrosecond
+            {
+                IcebergPrimitiveType::Timestamptz.as_iceberg_type()
+            } else {
+                self.to_sink_ddl(&logical, nullable)?
+            };
 
             field_id_by_name.insert(field.name().as_str(), (id, required));
             fields.push(IcebergField {
@@ -671,5 +678,77 @@ mod tests {
             sanitize_run_id_segment("run_2026-01").expect("valid run"),
             "run_2026-01"
         );
+    }
+
+    #[test]
+    fn destination_metadata_columns_map_with_deterministic_field_ids() {
+        let mapper = IcebergTypeMapper;
+        let base = Arc::new(Schema::new(vec![
+            LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+            LogicalType::Utf8
+                .to_arrow_field("status", true)
+                .expect("status"),
+        ]));
+        let with_meta =
+            unbak_core::append_destination_metadata_fields(&base).expect("append metadata fields");
+        let schema = TargetSchema {
+            table: TableId::new("public", "orders"),
+            arrow_schema: Arc::clone(&with_meta),
+            primary_key: vec!["id".to_owned()],
+            destination_naming: None,
+        };
+
+        let raw_iceberg = mapper
+            .build_iceberg_schema(&schema, WriteMode::Raw)
+            .expect("raw iceberg schema");
+        assert_eq!(raw_iceberg.fields.len(), 4);
+        assert_eq!(raw_iceberg.fields[2].id, 3);
+        assert_eq!(raw_iceberg.fields[2].name, "_unbak_run_id");
+        assert_eq!(raw_iceberg.fields[2].field_type, "string");
+        assert!(raw_iceberg.fields[2].required);
+        assert_eq!(raw_iceberg.fields[3].id, 4);
+        assert_eq!(raw_iceberg.fields[3].name, "_unbak_extracted_at");
+        assert_eq!(raw_iceberg.fields[3].field_type, "timestamptz");
+        assert!(raw_iceberg.fields[3].required);
+
+        let annotated =
+            IcebergTypeMapper::annotate_arrow_schema_with_field_ids(&with_meta, &raw_iceberg)
+                .expect("annotate field ids");
+        assert_eq!(
+            annotated
+                .field(2)
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("3")
+        );
+        assert_eq!(
+            annotated
+                .field(3)
+                .metadata()
+                .get(PARQUET_FIELD_ID_META_KEY)
+                .map(String::as_str),
+            Some("4")
+        );
+
+        for mode in [WriteMode::Lake, WriteMode::Incremental] {
+            let iceberg = mapper
+                .build_iceberg_schema(&schema, mode)
+                .expect("lake/incremental iceberg schema");
+            assert_eq!(iceberg.fields[2].id, 3);
+            assert_eq!(iceberg.fields[2].name, "_unbak_run_id");
+            assert_eq!(iceberg.fields[2].field_type, "string");
+            assert!(
+                !iceberg.fields[2].required,
+                "mode {mode:?} should keep _unbak_run_id optional"
+            );
+            assert_eq!(iceberg.fields[3].id, 4);
+            assert_eq!(iceberg.fields[3].name, "_unbak_extracted_at");
+            assert_eq!(iceberg.fields[3].field_type, "timestamptz");
+            assert!(
+                !iceberg.fields[3].required,
+                "mode {mode:?} should keep _unbak_extracted_at optional"
+            );
+        }
     }
 }

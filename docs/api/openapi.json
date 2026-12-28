@@ -1215,6 +1215,9 @@
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
           },
+          "include_destination_metadata_columns": {
+            "type": "boolean"
+          },
           "name": {
             "type": "string"
           },
@@ -2405,6 +2408,9 @@
           },
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
+          },
+          "include_destination_metadata_columns": {
+            "type": "boolean"
           },
           "max_concurrent_partitions": {
             "maximum": 1000,
@@ -5017,6 +5023,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "include_destination_metadata_columns": {
+            "type": "boolean"
+          },
           "last_scheduled_at": {
             "format": "date-time",
             "type": [
@@ -5260,6 +5269,9 @@
           "failure_warning_window_hours": {
             "minimum": 1,
             "type": "integer"
+          },
+          "include_destination_metadata_columns": {
+            "type": "boolean"
           },
           "max_concurrent_partitions": {
             "maximum": 1000,
@@ -8879,6 +8891,9 @@
             "format": "uuid",
             "type": "string"
           },
+          "include_destination_metadata_columns": {
+            "type": "boolean"
+          },
           "key_versions": {
             "additionalProperties": {
               "type": "integer"
@@ -11609,6 +11624,9 @@
           },
           "drift_policy": {
             "$ref": "#/components/schemas/DriftPolicy"
+          },
+          "include_destination_metadata_columns": {
+            "type": "boolean"
           },
           "max_concurrent_partitions": {
             "maximum": 1000,

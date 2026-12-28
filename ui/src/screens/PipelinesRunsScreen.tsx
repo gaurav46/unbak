@@ -5594,6 +5594,9 @@ function ClonePipelineModal({
     () => source?.destination_namespace_format ?? '',
   );
   const [tablePrefix, setTablePrefix] = useState(() => source?.destination_table_prefix ?? '');
+  const [includeMetadataColumns, setIncludeMetadataColumns] = useState(() =>
+    Boolean(source?.include_destination_metadata_columns),
+  );
   const { tagIds, setTagIds, removedDeletedTagCount, dismissRemovedDeletedTagNotice } =
     useReconciledPipelineTagIds({
       initialTagIds: (source?.tags ?? []).map((t) => t.id),
@@ -5711,6 +5714,7 @@ function ClonePipelineModal({
           destination_namespace_format:
             effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
           destination_table_prefix: namingDraft.tablePrefix.trim() || null,
+          include_destination_metadata_columns: includeMetadataColumns,
           tag_ids: tagIds,
         },
       },
@@ -5970,6 +5974,11 @@ function ClonePipelineModal({
                 setTablePrefix(next.tablePrefix);
                 setError(null);
               }}
+              includeMetadataColumns={includeMetadataColumns}
+              onIncludeMetadataColumnsChange={(next) => {
+                setIncludeMetadataColumns(next);
+                setError(null);
+              }}
               otherPipelines={allPipelines}
               isPipelinesLoading={pipelinesQuery.isLoading}
               pipelinesError={pipelinesQuery.error}
@@ -6090,6 +6099,7 @@ function EditPipelineForm({
       format: pipeline.destination_namespace_format ?? '',
       tablePrefix: pipeline.destination_table_prefix ?? '',
     } satisfies DestinationNamingDraft,
+    includeMetadataColumns: Boolean(pipeline.include_destination_metadata_columns),
     postJobScripts: postJobScriptsToDrafts(pipeline.post_job_scripts ?? []),
     tagIds: (pipeline.tags ?? []).map((t) => t.id),
   }));
@@ -6135,6 +6145,9 @@ function EditPipelineForm({
   const initialScheduleCount = initialSerializedSchedules.length;
   const [namingDraft, setNamingDraft] = useState<DestinationNamingDraft>(
     () => initialBaseline.namingDraft,
+  );
+  const [includeMetadataColumns, setIncludeMetadataColumns] = useState<boolean>(
+    () => initialBaseline.includeMetadataColumns,
   );
   const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>(
     () => initialBaseline.postJobScripts,
@@ -6214,6 +6227,7 @@ function EditPipelineForm({
     namingDraft.mode !== initialBaseline.namingDraft.mode ||
     namingDraft.format !== initialBaseline.namingDraft.format ||
     namingDraft.tablePrefix !== initialBaseline.namingDraft.tablePrefix ||
+    includeMetadataColumns !== initialBaseline.includeMetadataColumns ||
     !arePostJobScriptDraftsEqual(postJobScripts, initialBaseline.postJobScripts) ||
     !sameStringSet(tagIds, reconciledInitialTagIds);
 
@@ -6297,6 +6311,7 @@ function EditPipelineForm({
           destination_namespace_format:
             namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
           destination_table_prefix: namingDraft.tablePrefix.trim() || null,
+          include_destination_metadata_columns: includeMetadataColumns,
           post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
           tag_ids: tagIds,
         },
@@ -6330,6 +6345,7 @@ function EditPipelineForm({
     schedulesChanged,
     currentSerializedSchedules,
     namingDraft,
+    includeMetadataColumns,
     tagIds,
     onRegisterDirtyGuard,
     onDone,
@@ -6520,6 +6536,11 @@ function EditPipelineForm({
               draft={namingDraft}
               onChange={(next) => {
                 setNamingDraft(next);
+                setError(null);
+              }}
+              includeMetadataColumns={includeMetadataColumns}
+              onIncludeMetadataColumnsChange={(next) => {
+                setIncludeMetadataColumns(next);
                 setError(null);
               }}
               otherPipelines={allPipelines}
@@ -8396,6 +8417,7 @@ function CreatePipelineForm({
   >(null);
   const [namingFormat, setNamingFormat] = useState('');
   const [tablePrefix, setTablePrefix] = useState('');
+  const [includeMetadataColumns, setIncludeMetadataColumns] = useState(false);
   const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>([]);
   const { tagIds, setTagIds, removedDeletedTagCount, dismissRemovedDeletedTagNotice } =
     useReconciledPipelineTagIds({
@@ -8576,6 +8598,7 @@ function CreatePipelineForm({
           destination_namespace_format:
             effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
           destination_table_prefix: namingDraft.tablePrefix.trim() || null,
+          include_destination_metadata_columns: includeMetadataColumns,
           post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
           ...(tagIds.length > 0 ? { tag_ids: tagIds } : {}),
         },
@@ -8863,6 +8886,11 @@ function CreatePipelineForm({
               setNamingModeOverride(next.mode);
               setNamingFormat(next.format);
               setTablePrefix(next.tablePrefix);
+              setError(null);
+            }}
+            includeMetadataColumns={includeMetadataColumns}
+            onIncludeMetadataColumnsChange={(next) => {
+              setIncludeMetadataColumns(next);
               setError(null);
             }}
             otherPipelines={allPipelines}

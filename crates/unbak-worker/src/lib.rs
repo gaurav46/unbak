@@ -51,8 +51,9 @@ pub use runner::{
 };
 pub use ssh::{SshLoopbackForwarder, SshTunnelCredentials, SshTunnelError, SshTunnelSession};
 pub use subset::{
-    DEFAULT_KEPT_KEY_MEMORY_BUDGET, FilterCombineMode, ForeignKeyFilterTransform, KeptKeyStore,
-    KeyDigest, MultiTableExecutionReport, RootSampleTransform, TableExecutionReport,
+    DEFAULT_KEPT_KEY_MEMORY_BUDGET, DestinationMetadataTransform, FilterCombineMode,
+    ForeignKeyFilterTransform, KeptKeyStore, KeyDigest, MultiTableExecutionReport,
+    RootSampleTransform, TableExecutionReport,
 };
 pub use watermark::{
     InMemoryWatermarkStore, TableWatermarkState, WatermarkFilterAndTrackTransform, WatermarkStore,
