@@ -9705,6 +9705,7 @@ export const handlers: HttpHandler[] = [
         max_concurrent_partitions: pipe.max_concurrent_partitions ?? null,
         run_timeout_secs: pipe.run_timeout_secs ?? null,
         partition_timeout_secs: pipe.partition_timeout_secs ?? null,
+        memory_limit_bytes: pipe.memory_limit_bytes ?? null,
         destination_namespace_mode: pipe.destination_namespace_mode,
         destination_namespace_format: pipe.destination_namespace_format ?? null,
         destination_table_prefix: pipe.destination_table_prefix ?? null,
@@ -9933,6 +9934,7 @@ export const handlers: HttpHandler[] = [
         max_concurrent_partitions: cfg.max_concurrent_partitions ?? null,
         run_timeout_secs: cfg.run_timeout_secs ?? null,
         partition_timeout_secs: cfg.partition_timeout_secs ?? null,
+        memory_limit_bytes: cfg.memory_limit_bytes ?? null,
         destination_namespace_mode: cfg.destination_namespace_mode ?? 'destination_defined',
         destination_namespace_format: cfg.destination_namespace_format ?? null,
         destination_table_prefix: cfg.destination_table_prefix ?? null,
@@ -10203,6 +10205,7 @@ export const handlers: HttpHandler[] = [
         max_concurrent_partitions: source.max_concurrent_partitions ?? null,
         run_timeout_secs: source.run_timeout_secs ?? null,
         partition_timeout_secs: source.partition_timeout_secs ?? null,
+        memory_limit_bytes: source.memory_limit_bytes ?? null,
         destination_namespace_mode: nextDestMode,
         destination_namespace_format: nextDestMode === 'custom' ? nextDestFormat : null,
         destination_table_prefix: nextDestPrefix,
@@ -10315,6 +10318,7 @@ export const handlers: HttpHandler[] = [
       const maxConcurrentPartitions = body.max_concurrent_partitions ?? null;
       const runTimeoutSecs = body.run_timeout_secs ?? null;
       const partitionTimeoutSecs = body.partition_timeout_secs ?? null;
+      const memoryLimitBytes = body.memory_limit_bytes ?? null;
       if (
         maxConcurrentPartitions !== null &&
         (!Number.isInteger(maxConcurrentPartitions) ||
@@ -10343,6 +10347,14 @@ export const handlers: HttpHandler[] = [
         partitionTimeoutSecs > runTimeoutSecs
       ) {
         throw validation('partition_timeout_secs must not exceed run_timeout_secs');
+      }
+      if (
+        memoryLimitBytes !== null &&
+        (!Number.isInteger(memoryLimitBytes) ||
+          memoryLimitBytes < 1_048_576 ||
+          memoryLimitBytes > 4_294_967_295)
+      ) {
+        throw validation('memory_limit_bytes must be between 1048576 and 4294967295');
       }
       const driftPolicy =
         body.drift_policy ?? (policy.environment === 'lower-env' ? 'block_breaking' : 'warn');
@@ -10422,6 +10434,7 @@ export const handlers: HttpHandler[] = [
         max_concurrent_partitions: maxConcurrentPartitions,
         run_timeout_secs: runTimeoutSecs,
         partition_timeout_secs: partitionTimeoutSecs,
+        memory_limit_bytes: memoryLimitBytes,
         destination_namespace_mode: destMode,
         destination_namespace_format: destFormat,
         destination_table_prefix: destPrefix,
@@ -10669,6 +10682,9 @@ export const handlers: HttpHandler[] = [
     const nextPartitionTimeoutSecs = Object.hasOwn(body, 'partition_timeout_secs')
       ? (body.partition_timeout_secs ?? null)
       : (existing.partition_timeout_secs ?? null);
+    const nextMemoryLimitBytes = Object.hasOwn(body, 'memory_limit_bytes')
+      ? (body.memory_limit_bytes ?? null)
+      : (existing.memory_limit_bytes ?? null);
     if (
       nextMaxConcurrentPartitions !== null &&
       (!Number.isInteger(nextMaxConcurrentPartitions) ||
@@ -10699,6 +10715,14 @@ export const handlers: HttpHandler[] = [
       nextPartitionTimeoutSecs > nextRunTimeoutSecs
     ) {
       throw validation('partition_timeout_secs must not exceed run_timeout_secs');
+    }
+    if (
+      nextMemoryLimitBytes !== null &&
+      (!Number.isInteger(nextMemoryLimitBytes) ||
+        nextMemoryLimitBytes < 1_048_576 ||
+        nextMemoryLimitBytes > 4_294_967_295)
+    ) {
+      throw validation('memory_limit_bytes must be between 1048576 and 4294967295');
     }
 
     const sink = state.sinks.find((s) => s.id === nextSinkId);
@@ -10757,6 +10781,7 @@ export const handlers: HttpHandler[] = [
     existing.max_concurrent_partitions = nextMaxConcurrentPartitions;
     existing.run_timeout_secs = nextRunTimeoutSecs;
     existing.partition_timeout_secs = nextPartitionTimeoutSecs;
+    existing.memory_limit_bytes = nextMemoryLimitBytes;
     existing.destination_namespace_mode = nextDestMode;
     existing.destination_namespace_format = nextDestMode === 'custom' ? nextDestFormat : null;
     existing.destination_table_prefix = nextDestPrefix;
@@ -11096,6 +11121,9 @@ export const handlers: HttpHandler[] = [
     const nextPartitionTimeoutSecs = Object.hasOwn(body, 'partition_timeout_secs')
       ? (body.partition_timeout_secs ?? null)
       : (pipe.partition_timeout_secs ?? null);
+    const nextMemoryLimitBytes = Object.hasOwn(body, 'memory_limit_bytes')
+      ? (body.memory_limit_bytes ?? null)
+      : (pipe.memory_limit_bytes ?? null);
     if (
       nextMaxConcurrentPartitions !== null &&
       (!Number.isInteger(nextMaxConcurrentPartitions) ||
@@ -11127,6 +11155,14 @@ export const handlers: HttpHandler[] = [
     ) {
       throw validation('partition_timeout_secs must not exceed run_timeout_secs');
     }
+    if (
+      nextMemoryLimitBytes !== null &&
+      (!Number.isInteger(nextMemoryLimitBytes) ||
+        nextMemoryLimitBytes < 1_048_576 ||
+        nextMemoryLimitBytes > 4_294_967_295)
+    ) {
+      throw validation('memory_limit_bytes must be between 1048576 and 4294967295');
+    }
 
     const wasEnabled = pipe.schedule_enabled;
     const wasAutoDisabled = Boolean(pipe.auto_disabled_at);
@@ -11147,6 +11183,7 @@ export const handlers: HttpHandler[] = [
     pipe.max_concurrent_partitions = nextMaxConcurrentPartitions;
     pipe.run_timeout_secs = nextRunTimeoutSecs;
     pipe.partition_timeout_secs = nextPartitionTimeoutSecs;
+    pipe.memory_limit_bytes = nextMemoryLimitBytes;
 
     if (nextCron === null) {
       pipe.auto_disabled_at = null;

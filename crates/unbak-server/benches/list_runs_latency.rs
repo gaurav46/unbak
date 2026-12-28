@@ -74,6 +74,7 @@ async fn run_benchmark() {
                 finished_at: None,
                 wave_index: None,
                 attempt_history: Vec::new(),
+                memory_limit_bytes: None,
             });
         }
         let run_ts = base_ts + SignedDuration::from_secs(i64::from(run_idx));

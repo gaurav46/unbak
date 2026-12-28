@@ -14232,6 +14232,66 @@ describe('PipelinesRunsScreen', () => {
     });
   });
 
+  it('validates, saves, and clears Memory budget (MiB) in InlineScheduleEditor', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(
+      screen.getByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const form = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    const memoryInput = within(form).getByLabelText(/memory budget \(mib\)/i);
+    expect(memoryInput).toHaveValue(null);
+    expect(within(form).getByText(/blank uses worker default \(64 mib\)/i)).toBeInTheDocument();
+
+    // Below minimum (0 MiB) disables save and shows validation error.
+    await user.type(memoryInput, '0');
+    expect(
+      within(form).getByText(/memory budget must be an integer between 1 and 4095 mib/i),
+    ).toBeInTheDocument();
+    expect(within(form).getByRole('button', { name: /save schedule/i })).toBeDisabled();
+
+    // Above maximum (4096 MiB > u32::MAX) disables save and shows validation error.
+    await user.clear(memoryInput);
+    await user.type(memoryInput, '4096');
+    expect(
+      within(form).getByText(/memory budget must be an integer between 1 and 4095 mib/i),
+    ).toBeInTheDocument();
+    expect(within(form).getByRole('button', { name: /save schedule/i })).toBeDisabled();
+
+    // Valid value (256 MiB) updates live preview and saves bytes (268435456) + badge.
+    await user.clear(memoryInput);
+    await user.type(memoryInput, '256');
+    expect(
+      within(form).getByText('Up to 4 workers · 256 MiB memory · 60m run / 10m partition'),
+    ).toBeInTheDocument();
+    await user.click(within(form).getByRole('button', { name: /save schedule/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Cap: 4 · Mem: 256 MiB · Timeout: 60m')).toBeInTheDocument();
+    });
+
+    // Clearing Memory budget back to blank restores worker default and removes Mem from badge.
+    await user.click(
+      screen.getByRole('button', { name: /edit schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const form2 = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    const memoryInput2 = within(form2).getByLabelText(/memory budget \(mib\)/i);
+    expect(memoryInput2).toHaveValue(256);
+    await user.clear(memoryInput2);
+    expect(
+      within(form2).getByText('Up to 4 workers · 60m run / 10m partition'),
+    ).toBeInTheDocument();
+    await user.click(within(form2).getByRole('button', { name: /save schedule/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Cap: 4 · Timeout: 60m')).toBeInTheDocument();
+    });
+  });
+
   it('displays explicit timeout failure_reason on failed run rows and in RunDetail', async () => {
     const user = userEvent.setup();
     const timedOutRunId = '00000000-0000-4000-8099-000000009999';

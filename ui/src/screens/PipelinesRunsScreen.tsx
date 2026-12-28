@@ -5268,10 +5268,16 @@ function formatExecutionTimeoutCompact(secs: number): string {
   return `${secs / 60}m`;
 }
 
+const BYTES_PER_MIB = 1_048_576;
+const MAX_MEMORY_BUDGET_MIB = 4095;
+
 function formatPipelineExecutionLimitsBadge(pipe: Pipeline): string | null {
   const parts: string[] = [];
   if (pipe.max_concurrent_partitions != null) {
     parts.push(`Cap: ${pipe.max_concurrent_partitions}`);
+  }
+  if (pipe.memory_limit_bytes != null) {
+    parts.push(`Mem: ${Math.max(1, Math.round(pipe.memory_limit_bytes / BYTES_PER_MIB))} MiB`);
   }
   if (pipe.run_timeout_secs != null) {
     parts.push(`Timeout: ${formatExecutionTimeoutCompact(pipe.run_timeout_secs)}`);
@@ -5283,6 +5289,7 @@ function formatPipelineExecutionLimitsBadge(pipe: Pipeline): string | null {
 
 function formatExecutionLimitsPreview(
   maxConcurrent: number | null,
+  memoryBudgetMib: number | null,
   runTimeoutSecs: number | null,
   partitionTimeoutSecs: number | null,
 ): string {
@@ -5292,6 +5299,7 @@ function formatExecutionLimitsPreview(
         ? 'Up to 1 worker'
         : `Up to ${maxConcurrent} workers`
       : 'Unlimited workers';
+  const memoryPart = memoryBudgetMib !== null ? `${memoryBudgetMib} MiB memory` : null;
   let timeoutPart = 'no timeout';
   if (runTimeoutSecs !== null && partitionTimeoutSecs !== null) {
     timeoutPart = `${formatExecutionTimeoutCompact(runTimeoutSecs)} run / ${formatExecutionTimeoutCompact(partitionTimeoutSecs)} partition`;
@@ -5300,7 +5308,9 @@ function formatExecutionLimitsPreview(
   } else if (partitionTimeoutSecs !== null) {
     timeoutPart = `${formatExecutionTimeoutCompact(partitionTimeoutSecs)} partition timeout`;
   }
-  return `${workerPart} · ${timeoutPart}`;
+  return memoryPart !== null
+    ? `${workerPart} · ${memoryPart} · ${timeoutPart}`
+    : `${workerPart} · ${timeoutPart}`;
 }
 
 function formatBackoffSchedulePreview(
@@ -6153,6 +6163,11 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const [maxConcurrentInput, setMaxConcurrentInput] = useState(
     pipeline.max_concurrent_partitions != null ? String(pipeline.max_concurrent_partitions) : '',
   );
+  const [memoryBudgetMibInput, setMemoryBudgetMibInput] = useState(
+    pipeline.memory_limit_bytes != null
+      ? String(Math.max(1, Math.round(pipeline.memory_limit_bytes / BYTES_PER_MIB)))
+      : '',
+  );
   const [runTimeoutMinsInput, setRunTimeoutMinsInput] = useState(
     pipeline.run_timeout_secs != null ? String(Math.round(pipeline.run_timeout_secs / 60)) : '',
   );
@@ -6175,6 +6190,19 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
       ? null
       : /^\d+$/.test(trimmedMaxConcurrent)
         ? Number.parseInt(trimmedMaxConcurrent, 10)
+        : Number.NaN;
+  const trimmedMemoryBudgetMib = memoryBudgetMibInput.trim();
+  const parsedMemoryBudgetMib =
+    trimmedMemoryBudgetMib === ''
+      ? null
+      : /^\d+$/.test(trimmedMemoryBudgetMib)
+        ? Number.parseInt(trimmedMemoryBudgetMib, 10)
+        : Number.NaN;
+  const parsedMemoryLimitBytes =
+    parsedMemoryBudgetMib === null
+      ? null
+      : Number.isInteger(parsedMemoryBudgetMib)
+        ? parsedMemoryBudgetMib * BYTES_PER_MIB
         : Number.NaN;
   const trimmedRunTimeoutMins = runTimeoutMinsInput.trim();
   const parsedRunTimeoutMins =
@@ -6207,6 +6235,8 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   const retryMultiplierId = `inline-schedule-retry-multiplier-${pipeline.id}`;
   const retryMaxDelayId = `inline-schedule-retry-max-delay-${pipeline.id}`;
   const maxConcurrentId = `inline-schedule-max-concurrent-${pipeline.id}`;
+  const memoryBudgetMibId = `inline-schedule-memory-budget-mib-${pipeline.id}`;
+  const memoryBudgetHintId = `inline-schedule-memory-budget-hint-${pipeline.id}`;
   const runTimeoutMinsId = `inline-schedule-run-timeout-mins-${pipeline.id}`;
   const partitionTimeoutSecsId = `inline-schedule-partition-timeout-secs-${pipeline.id}`;
 
@@ -6276,6 +6306,11 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     (!Number.isInteger(parsedMaxConcurrent) ||
       parsedMaxConcurrent < 1 ||
       parsedMaxConcurrent > 1000);
+  const memoryBudgetInvalid =
+    parsedMemoryBudgetMib !== null &&
+    (!Number.isInteger(parsedMemoryBudgetMib) ||
+      parsedMemoryBudgetMib < 1 ||
+      parsedMemoryBudgetMib > MAX_MEMORY_BUDGET_MIB);
   const runTimeoutInvalidBase =
     parsedRunTimeoutMins !== null &&
     (!Number.isInteger(parsedRunTimeoutMins) ||
@@ -6298,6 +6333,8 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
   let executionLimitsError: string | null = null;
   if (maxConcurrentInvalid) {
     executionLimitsError = 'Max concurrent partitions must be an integer between 1 and 1000.';
+  } else if (memoryBudgetInvalid) {
+    executionLimitsError = `Memory budget must be an integer between 1 and ${MAX_MEMORY_BUDGET_MIB} MiB.`;
   } else if (runTimeoutInvalidBase) {
     executionLimitsError = 'Run timeout must be between 1 and 10080 minutes (7 days).';
   } else if (partitionTimeoutInvalidBase) {
@@ -6326,11 +6363,13 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
                     ? retryMaxDelayId
                     : maxConcurrentInvalid
                       ? maxConcurrentId
-                      : runTimeoutInvalidBase
-                        ? runTimeoutMinsId
-                        : partitionTimeoutInvalid
-                          ? partitionTimeoutSecsId
-                          : null;
+                      : memoryBudgetInvalid
+                        ? memoryBudgetMibId
+                        : runTimeoutInvalidBase
+                          ? runTimeoutMinsId
+                          : partitionTimeoutInvalid
+                            ? partitionTimeoutSecsId
+                            : null;
 
   const backoffPreview = formatBackoffSchedulePreview(
     parsedRetryMaxAttempts,
@@ -6341,6 +6380,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
 
   const executionLimitsPreview = formatExecutionLimitsPreview(
     !maxConcurrentInvalid ? parsedMaxConcurrent : null,
+    !memoryBudgetInvalid ? parsedMemoryBudgetMib : null,
     !runTimeoutInvalidBase ? parsedRunTimeoutSecs : null,
     !partitionTimeoutInvalidBase ? parsedPartitionTimeoutSecs : null,
   );
@@ -6405,6 +6445,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
           max_concurrent_partitions: parsedMaxConcurrent,
           run_timeout_secs: parsedRunTimeoutSecs,
           partition_timeout_secs: parsedPartitionTimeoutSecs,
+          memory_limit_bytes: parsedMemoryLimitBytes,
         },
       },
       {
@@ -6639,30 +6680,58 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
                 Execution Limits
               </span>
               <span className="text-[11px] text-emerald-700 font-medium">
-                Worker cap &amp; timeouts
+                Worker cap, memory &amp; timeouts
               </span>
             </div>
 
-            <label className="flex flex-col justify-between gap-1">
-              <span className="text-slate-600 font-medium">Max concurrent partitions</span>
-              <TextInput
-                id={maxConcurrentId}
-                type="number"
-                min={1}
-                max={1000}
-                placeholder="Leave blank for unlimited"
-                invalid={maxConcurrentInvalid}
-                aria-describedby={maxConcurrentInvalid ? formErrorSummaryId : undefined}
-                value={maxConcurrentInput}
-                onChange={(e) => {
-                  setMaxConcurrentInput(e.target.value);
-                  setError(null);
-                }}
-                className="w-full rounded-md px-2.5 py-1.5 text-xs"
-              />
-            </label>
-
             <div className="grid grid-cols-2 gap-2.5">
+              <label className="flex flex-col justify-start gap-1">
+                <span className="text-slate-600 font-medium">Max concurrent partitions</span>
+                <TextInput
+                  id={maxConcurrentId}
+                  type="number"
+                  min={1}
+                  max={1000}
+                  placeholder="Unlimited"
+                  invalid={maxConcurrentInvalid}
+                  aria-describedby={maxConcurrentInvalid ? formErrorSummaryId : undefined}
+                  value={maxConcurrentInput}
+                  onChange={(e) => {
+                    setMaxConcurrentInput(e.target.value);
+                    setError(null);
+                  }}
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
+                />
+              </label>
+
+              <div className="flex flex-col justify-start gap-1">
+                <label className="flex flex-col gap-1" htmlFor={memoryBudgetMibId}>
+                  <span className="text-slate-600 font-medium">Memory budget (MiB)</span>
+                  <TextInput
+                    id={memoryBudgetMibId}
+                    type="number"
+                    min={1}
+                    max={MAX_MEMORY_BUDGET_MIB}
+                    placeholder="Worker default"
+                    invalid={memoryBudgetInvalid}
+                    aria-describedby={
+                      memoryBudgetInvalid
+                        ? `${memoryBudgetHintId} ${formErrorSummaryId}`
+                        : memoryBudgetHintId
+                    }
+                    value={memoryBudgetMibInput}
+                    onChange={(e) => {
+                      setMemoryBudgetMibInput(e.target.value);
+                      setError(null);
+                    }}
+                    className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
+                  />
+                </label>
+                <span id={memoryBudgetHintId} className="text-[11px] text-slate-500">
+                  Blank uses worker default (64 MiB)
+                </span>
+              </div>
+
               <label className="flex flex-col justify-between gap-1">
                 <span className="text-slate-600 font-medium">Run timeout (min)</span>
                 <TextInput
@@ -6678,7 +6747,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
                     setRunTimeoutMinsInput(e.target.value);
                     setError(null);
                   }}
-                  className="w-full rounded-md px-2.5 py-1.5 text-xs"
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
                 />
               </label>
               <label className="flex flex-col justify-between gap-1">
@@ -6696,7 +6765,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
                     setPartitionTimeoutSecsInput(e.target.value);
                     setError(null);
                   }}
-                  className="w-full rounded-md px-2.5 py-1.5 text-xs"
+                  className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
                 />
               </label>
             </div>

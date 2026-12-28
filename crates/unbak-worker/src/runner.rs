@@ -19,8 +19,8 @@ use unbak_core::channel::{
     send_cancellable_blocking,
 };
 use unbak_core::{
-    BudgetPermit, ByteBudget, CheckpointTracker, CommitInfo, Ctx, Error, Partition,
-    PartitionCheckpoint, SendableBatchStream, Sink, Source, StageHandle, Transform,
+    BudgetPermit, ByteBudget, CheckpointTracker, CommitInfo, Ctx, Error, MAX_BUDGET_CAPACITY,
+    Partition, PartitionCheckpoint, SendableBatchStream, Sink, Source, StageHandle, Transform,
 };
 use unbak_keys::KekProvider;
 use unbak_server::models::{
@@ -1122,6 +1122,43 @@ pub fn parse_partition_checkpoint(
 }
 
 impl WorkerRunner {
+    fn resolve_partition_budget(
+        &self,
+        partition_id: &str,
+        override_bytes: Option<u64>,
+    ) -> Result<(Arc<ByteBudget>, usize, bool)> {
+        let (effective_bytes, is_override) = match override_bytes {
+            Some(0) => {
+                tracing::warn!(
+                    worker_id = %self.config.worker_id,
+                    partition_id = %partition_id,
+                    fallback_bytes = self.config.byte_budget_bytes,
+                    "ignoring zero partition memory_limit_bytes override; falling back to worker default"
+                );
+                (self.config.byte_budget_bytes, false)
+            }
+            Some(raw) => {
+                let max_cap = MAX_BUDGET_CAPACITY as u64;
+                let clamped = if raw > max_cap {
+                    tracing::warn!(
+                        worker_id = %self.config.worker_id,
+                        partition_id = %partition_id,
+                        requested_bytes = raw,
+                        clamped_bytes = MAX_BUDGET_CAPACITY,
+                        "clamping oversized partition memory_limit_bytes override to MAX_BUDGET_CAPACITY"
+                    );
+                    MAX_BUDGET_CAPACITY
+                } else {
+                    usize::try_from(raw).unwrap_or(MAX_BUDGET_CAPACITY)
+                };
+                (clamped, true)
+            }
+            None => (self.config.byte_budget_bytes, false),
+        };
+        let budget = Arc::new(ByteBudget::new(effective_bytes).map_err(WorkerError::Core)?);
+        Ok((budget, effective_bytes, is_override))
+    }
+
     #[cfg(test)]
     async fn execute_leased_partition<C, F, Fut>(
         &self,
@@ -1139,7 +1176,7 @@ impl WorkerRunner {
             client,
             part,
             cancel,
-            &mut |p, token, _tracker| executor(p, token),
+            &mut |p, token, _tracker, _budget| executor(p, token),
         )
         .await
     }
@@ -1157,6 +1194,7 @@ impl WorkerRunner {
             unbak_server::models::RunPartition,
             tokio_util::sync::CancellationToken,
             Arc<CheckpointTracker>,
+            Arc<ByteBudget>,
         ) -> Fut,
         Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
     {
@@ -1168,6 +1206,13 @@ impl WorkerRunner {
         let initial_checkpoint =
             parse_partition_checkpoint(part.checkpoint.as_ref(), &partition_id);
         let checkpoint_tracker = Arc::new(CheckpointTracker::new(initial_checkpoint));
+        let (partition_budget, effective_budget_bytes, budget_overridden) =
+            self.resolve_partition_budget(&partition_id, part.memory_limit_bytes)?;
+        let budget_source = if budget_overridden {
+            "pipeline override"
+        } else {
+            "worker default"
+        };
 
         let mut log_shipper = PartitionLogShipper::new(row_id, &self.config.worker_id);
         log_shipper.record(
@@ -1181,7 +1226,9 @@ impl WorkerRunner {
         log_shipper.record(
             RunLogLevel::Info,
             "execute",
-            &format!("Starting partition execution for {partition_id} ({table_ref})"),
+            &format!(
+                "Starting partition execution for {partition_id} ({table_ref}; memory budget {effective_budget_bytes} bytes, {budget_source})"
+            ),
         );
         if log_shipper.is_at_capacity() {
             log_shipper.flush(client).await;
@@ -1198,6 +1245,7 @@ impl WorkerRunner {
                 part,
                 partition_cancel.clone(),
                 Arc::clone(&checkpoint_tracker),
+                Arc::clone(&partition_budget),
             );
             tokio::pin!(exec_fut);
 
@@ -1528,7 +1576,7 @@ impl WorkerRunner {
             run_id,
             cancel,
             max_idle_polls,
-            move |part, part_cancel, _tracker| executor(part, part_cancel),
+            move |part, part_cancel, _tracker, _budget| executor(part, part_cancel),
         )
         .await
     }
@@ -1555,6 +1603,7 @@ impl WorkerRunner {
             unbak_server::models::RunPartition,
             tokio_util::sync::CancellationToken,
             Arc<CheckpointTracker>,
+            Arc<ByteBudget>,
         ) -> Fut,
         Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
     {
@@ -1703,9 +1752,10 @@ impl WorkerRunner {
         Ok(PollStepOutcome::Worked(worked))
     }
 
-    /// Checkpoint-aware variant of [`Self::run_lease_loop_with_discovery`] that supplies each
-    /// leased partition's [`CheckpointTracker`] to `executor` so sink flush boundaries are
-    /// automatically published on every lease heartbeat.
+    /// Checkpoint- and budget-aware variant of [`Self::run_lease_loop_with_discovery`] that supplies
+    /// each leased partition's [`CheckpointTracker`] and partition-scoped [`ByteBudget`] to
+    /// `executor` so sink flush boundaries are automatically published on every lease heartbeat and
+    /// per-pipeline memory overrides are enforced per partition.
     pub async fn run_lease_loop_with_checkpoints<C, F, Fut>(
         &self,
         client: &C,
@@ -1720,6 +1770,7 @@ impl WorkerRunner {
             unbak_server::models::RunPartition,
             tokio_util::sync::CancellationToken,
             Arc<CheckpointTracker>,
+            Arc<ByteBudget>,
         ) -> Fut,
         Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
     {
@@ -2347,6 +2398,7 @@ mod tests {
             finished_at: None,
             wave_index: None,
             attempt_history: Vec::new(),
+            memory_limit_bytes: None,
         }
     }
 
@@ -2775,7 +2827,7 @@ mod tests {
                 &client,
                 sample_run_partition("ckpt-part"),
                 &cancel,
-                &mut |part, _part_cancel, tracker| {
+                &mut |part, _part_cancel, tracker, _budget| {
                     let wait_hb = Arc::clone(&hb_notify);
                     async move {
                         tracker.record_source_batch_cursor(CheckpointCursor::KeyRangeOffset {
@@ -3114,5 +3166,147 @@ mod tests {
             *sink.committed_ids.lock().expect("lock"),
             vec![1, 2, 3, 4, 5, 6]
         );
+    }
+
+    struct RecordingLogClient {
+        logs: Mutex<Vec<String>>,
+    }
+
+    impl PartitionLeaseClient for RecordingLogClient {
+        async fn lease_next(
+            &self,
+            _worker_id: &str,
+            _run_id: Option<uuid::Uuid>,
+            _lease_ttl_secs: i64,
+        ) -> Result<Option<unbak_server::models::RunPartition>> {
+            Ok(None)
+        }
+
+        async fn heartbeat(
+            &self,
+            _partition_row_id: uuid::Uuid,
+            _worker_id: &str,
+            _lease_ttl_secs: i64,
+            _checkpoint: Option<serde_json::Value>,
+        ) -> Result<unbak_server::models::RunPartition> {
+            Ok(sample_run_partition("hb"))
+        }
+
+        async fn complete_with_logs(
+            &self,
+            _partition_row_id: uuid::Uuid,
+            _worker_id: &str,
+            _manifest: PartitionWriteManifest,
+            _lineage: Vec<ReportedLineageEdge>,
+            logs: Vec<PushPartitionLogItem>,
+        ) -> Result<unbak_server::models::RunPartition> {
+            let mut guard = self.logs.lock().expect("logs lock");
+            guard.extend(logs.into_iter().map(|item| item.message));
+            Ok(sample_run_partition("done"))
+        }
+
+        async fn fail_with_logs(
+            &self,
+            _partition_row_id: uuid::Uuid,
+            _worker_id: &str,
+            _error_kind: &str,
+            _error_detail: &str,
+            _retryable: bool,
+            _logs: Vec<PushPartitionLogItem>,
+        ) -> Result<unbak_server::models::RunPartition> {
+            Ok(sample_run_partition("fail"))
+        }
+
+        async fn push_partition_logs(
+            &self,
+            _partition_row_id: uuid::Uuid,
+            _worker_id: &str,
+            entries: Vec<PushPartitionLogItem>,
+        ) -> Result<unbak_server::models::PushPartitionLogsResponse> {
+            let count = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+            let mut guard = self.logs.lock().expect("logs lock");
+            guard.extend(entries.into_iter().map(|item| item.message));
+            Ok(unbak_server::models::PushPartitionLogsResponse {
+                accepted: count,
+                truncated: false,
+                total_retained: count,
+            })
+        }
+    }
+
+    async fn run_partition_capturing_budget(
+        runner: &WorkerRunner,
+        part: unbak_server::models::RunPartition,
+    ) -> (usize, Vec<String>) {
+        let cancel = CancellationToken::new();
+        let client = RecordingLogClient {
+            logs: Mutex::new(Vec::new()),
+        };
+        let mut observed = None;
+        let ok = runner
+            .execute_leased_partition_with_checkpoints(
+                &client,
+                part,
+                &cancel,
+                &mut |part, _cancel, _tracker, budget| {
+                    observed = Some(budget.stats().capacity);
+                    async move {
+                        Ok((
+                            PartitionWriteManifest {
+                                partition_id: part.partition_id,
+                                rows_in: 1,
+                                rows_out: 1,
+                                bytes_written: 64,
+                                artifact_ids: vec!["a".to_owned()],
+                            },
+                            vec![],
+                        ))
+                    }
+                },
+            )
+            .await
+            .expect("partition completed");
+        assert!(ok);
+        let logs = client.logs.lock().expect("logs lock").clone();
+        (observed.expect("budget observed"), logs)
+    }
+
+    #[tokio::test]
+    async fn execute_leased_partition_scopes_byte_budget_and_clamps_oversized_wire_value() {
+        let default_budget = 32 * 1024 * 1024;
+        let mut cfg = WorkerConfig::new("w-mem-scope");
+        cfg.byte_budget_bytes = default_budget;
+        let runner = WorkerRunner::new(cfg).expect("runner");
+
+        // 1. Explicit pipeline override (128 MiB).
+        let mut part_override = sample_run_partition("part-override");
+        part_override.memory_limit_bytes = Some(128 * 1024 * 1024);
+        let (cap_override, logs_override) =
+            run_partition_capturing_budget(&runner, part_override).await;
+        assert_eq!(cap_override, 128 * 1024 * 1024);
+        assert!(
+            logs_override
+                .iter()
+                .any(|m| m.contains("134217728 bytes, pipeline override")),
+            "expected override budget log, got: {logs_override:?}"
+        );
+
+        // 2. Absent override falls back to worker default (32 MiB).
+        let part_default = sample_run_partition("part-default");
+        let (cap_default, logs_default) =
+            run_partition_capturing_budget(&runner, part_default).await;
+        assert_eq!(cap_default, default_budget);
+        assert!(
+            logs_default
+                .iter()
+                .any(|m| m.contains("33554432 bytes, worker default")),
+            "expected default budget log, got: {logs_default:?}"
+        );
+
+        // 3. Oversized wire value (> MAX_BUDGET_CAPACITY) clamps safely to MAX_BUDGET_CAPACITY.
+        let mut part_oversized = sample_run_partition("part-oversized");
+        part_oversized.memory_limit_bytes = Some((MAX_BUDGET_CAPACITY as u64) + 4096);
+        let (cap_oversized, _) = run_partition_capturing_budget(&runner, part_oversized).await;
+        assert_eq!(cap_oversized, MAX_BUDGET_CAPACITY);
     }
 }

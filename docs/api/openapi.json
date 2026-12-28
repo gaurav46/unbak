@@ -2278,6 +2278,14 @@
               "null"
             ]
           },
+          "memory_limit_bytes": {
+            "maximum": 4294967295,
+            "minimum": 1048576,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -4804,6 +4812,14 @@
               "null"
             ]
           },
+          "memory_limit_bytes": {
+            "maximum": 4294967295,
+            "minimum": 1048576,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -5028,6 +5044,14 @@
           "max_concurrent_partitions": {
             "maximum": 1000,
             "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "memory_limit_bytes": {
+            "maximum": 4294967295,
+            "minimum": 1048576,
             "type": [
               "integer",
               "null"
@@ -8930,6 +8954,14 @@
             "minimum": 1,
             "type": "integer"
           },
+          "memory_limit_bytes": {
+            "maximum": 4294967295,
+            "minimum": 1048576,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "next_attempt_at": {
             "format": "date-time",
             "type": [
@@ -10919,6 +10951,14 @@
               "null"
             ]
           },
+          "memory_limit_bytes": {
+            "maximum": 4294967295,
+            "minimum": 1048576,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -11044,6 +11084,14 @@
           "max_concurrent_partitions": {
             "maximum": 1000,
             "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "memory_limit_bytes": {
+            "maximum": 4294967295,
+            "minimum": 1048576,
             "type": [
               "integer",
               "null"

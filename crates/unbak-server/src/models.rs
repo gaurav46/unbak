@@ -5126,6 +5126,9 @@ pub struct Pipeline {
     /// Optional per-partition lease execution timeout in seconds (`30..=86400`, `None` = unlimited).
     #[serde(default)]
     pub partition_timeout_secs: Option<u32>,
+    /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`, `None` = worker default).
+    #[serde(default)]
+    pub memory_limit_bytes: Option<u64>,
     /// Destination namespace resolution strategy (`destination_defined`, `source_defined`, or `custom`).
     #[serde(default)]
     pub destination_namespace_mode: DestinationNamespaceMode,
@@ -5208,6 +5211,9 @@ pub struct CreatePipelineRequest {
     /// Optional per-partition lease execution timeout in seconds (`30..=86400`, `None` = unlimited).
     #[serde(default)]
     pub partition_timeout_secs: Option<u32>,
+    /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`, `None` = worker default).
+    #[serde(default)]
+    pub memory_limit_bytes: Option<u64>,
     /// Optional destination namespace mode (`destination_defined`, `source_defined`, or `custom`).
     /// Defaults to `destination_defined` for ClickHouse sinks and `source_defined` for Iceberg sinks.
     #[serde(default)]
@@ -5311,6 +5317,13 @@ pub struct UpdatePipelineRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub partition_timeout_secs: Option<Option<u32>>,
+    /// Optional updated per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`; `null` clears to worker default; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub memory_limit_bytes: Option<Option<u64>>,
     /// Optional updated destination namespace mode (omitted leaves unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_namespace_mode: Option<DestinationNamespaceMode>,
@@ -5451,6 +5464,9 @@ pub struct PipelineExportConfig {
     /// Optional per-partition lease execution timeout in seconds (`30..=86400`, `None` = unlimited).
     #[serde(default)]
     pub partition_timeout_secs: Option<u32>,
+    /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`, `None` = worker default).
+    #[serde(default)]
+    pub memory_limit_bytes: Option<u64>,
     /// Destination namespace resolution strategy.
     #[serde(default)]
     pub destination_namespace_mode: DestinationNamespaceMode,
@@ -5626,6 +5642,13 @@ pub struct UpdatePipelineScheduleRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub partition_timeout_secs: Option<Option<u32>>,
+    /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`; `null` clears to worker default; omitted preserves existing).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub memory_limit_bytes: Option<Option<u64>>,
 }
 
 /// Outcome recorded by the scheduler timeout watchdog when an active run or leased partition
@@ -6095,6 +6118,9 @@ pub struct RunPartition {
     /// Bounded history of per-attempt lease intervals recorded for this partition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempt_history: Vec<PartitionAttemptInterval>,
+    /// Optional per-pipeline worker memory budget override in bytes propagated on partition lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit_bytes: Option<u64>,
 }
 
 /// Resolved destination namespace and table name snapshotted at run start.

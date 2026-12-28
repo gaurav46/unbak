@@ -543,6 +543,7 @@ mod tests {
             max_concurrent_partitions: None,
             run_timeout_secs: Some(300),
             partition_timeout_secs: Some(60),
+            memory_limit_bytes: None,
             destination_namespace_mode: DestinationNamespaceMode::default(),
             destination_namespace_format: None,
             destination_table_prefix: None,
@@ -617,6 +618,7 @@ mod tests {
             finished_at: None,
             wave_index: None,
             attempt_history: Vec::new(),
+            memory_limit_bytes: None,
         }
     }
 

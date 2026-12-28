@@ -307,6 +307,7 @@ mod tests {
             finished_at: None,
             wave_index: None,
             attempt_history: Vec::new(),
+            memory_limit_bytes: None,
         };
         let mut done_part = part.clone();
         done_part.status = PartitionStatus::Completed;
@@ -475,6 +476,7 @@ mod tests {
             finished_at: None,
             wave_index: None,
             attempt_history: Vec::new(),
+            memory_limit_bytes: None,
         };
         let mut done_part = part.clone();
         done_part.status = PartitionStatus::Completed;
