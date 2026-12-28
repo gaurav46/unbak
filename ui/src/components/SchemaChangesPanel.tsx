@@ -1,4 +1,5 @@
 import {
+  Suspense,
   memo,
   useCallback,
   useEffect,
@@ -44,6 +45,7 @@ import type {
 } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { formatChangeKindLabel } from '../lib/presentation';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
@@ -52,15 +54,24 @@ import {
   type FilterAnnouncementMode,
 } from '../lib/useFilteredResultAnnouncement';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
-import { ApplyDriftToDraftDrawer } from './ApplyDriftToDraftDrawer';
 import { AsyncSection } from './AsyncSection';
 import { DetailPopover } from './DetailPopover';
+import { DialogErrorBoundary } from './DialogErrorBoundary';
 import { EmptyState } from './EmptyState';
 import { ActionButton, Checkbox, OutlinedButton, Select, TextInput, Heading } from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
+import { LazyModalLoadingFallback } from './LazyModalLoadingFallback';
 import { LiveStatusRegion, LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
+
+const ApplyDriftToDraftDrawer = lazyWithRetry(
+  () =>
+    import('./ApplyDriftToDraftDrawer').then((m) => ({
+      default: m.ApplyDriftToDraftDrawer,
+    })),
+  { id: 'apply-drift-to-draft-drawer' },
+);
 
 const MAX_NOTE_BYTES = 1024;
 const LONG_RESOLUTION_NOTE_THRESHOLD = 140;
@@ -240,6 +251,7 @@ export function SchemaChangesPanel({
 
   const selectAllRef = useRef<HTMLInputElement | null>(null);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
+  const applyDrawerTriggerRef = useRef<HTMLElement | null>(null);
   const rowActionRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
   const visibleTriageableIdSetRef = useRef<Set<string>>(new Set());
   const prevTriagingRowRef = useRef<{
@@ -470,8 +482,16 @@ export function SchemaChangesPanel({
     [applyDrawerState, activePolicies],
   );
 
+  useEffect(() => {
+    return () => {
+      ApplyDriftToDraftDrawer.resetIfFailed();
+    };
+  }, []);
+
   const handleOpenApplyDrawer = useCallback(
     (changes: readonly SchemaChange[], fromBulk: boolean) => {
+      applyDrawerTriggerRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setActionError(null);
       setApplyDrawerState((prev) => ({
         openKey: (prev?.openKey ?? 0) + 1,
@@ -481,6 +501,11 @@ export function SchemaChangesPanel({
     },
     [],
   );
+
+  const handleCloseApplyDrawer = useCallback(() => {
+    ApplyDriftToDraftDrawer.resetIfFailed();
+    setApplyDrawerState(null);
+  }, []);
 
   const handleApplyRowToDraft = useCallback(
     (change: SchemaChange) => {
@@ -1331,15 +1356,40 @@ export function SchemaChangesPanel({
           </AsyncSection>
         )}
       </div>
-      <ApplyDriftToDraftDrawer
-        open={Boolean(applyDrawerState)}
-        openKey={applyDrawerState?.openKey ?? 0}
-        changes={applyDrawerState?.changes ?? []}
-        candidatePolicies={activeDrawerTarget.policies}
-        defaultPolicyId={activeDrawerTarget.defaultPolicyId}
-        onClose={() => setApplyDrawerState(null)}
-        onStaged={handleDraftStaged}
-      />
+      {applyDrawerState !== null && (
+        <DialogErrorBoundary
+          title="Unable to open Apply to Draft"
+          chunkDescription="The drift staging drawer could not be loaded after a brief network interruption. Your current schema changes and session are still intact."
+          description="Something went wrong while opening the drift staging drawer. Your current schema changes and session are still intact."
+          dismissLabel="Close"
+          returnFocusRef={applyDrawerTriggerRef}
+          onReset={() => {
+            ApplyDriftToDraftDrawer.reset();
+          }}
+          onDismiss={handleCloseApplyDrawer}
+        >
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                title="Apply schema changes to draft"
+                loadingLabel="Loading apply to draft drawer…"
+                returnFocusRef={applyDrawerTriggerRef}
+                onClose={handleCloseApplyDrawer}
+              />
+            }
+          >
+            <ApplyDriftToDraftDrawer
+              open={true}
+              openKey={applyDrawerState.openKey}
+              changes={applyDrawerState.changes}
+              candidatePolicies={activeDrawerTarget.policies}
+              defaultPolicyId={activeDrawerTarget.defaultPolicyId}
+              onClose={handleCloseApplyDrawer}
+              onStaged={handleDraftStaged}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
+      )}
     </section>
   );
 }
