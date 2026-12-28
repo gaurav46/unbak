@@ -44,6 +44,7 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   sequential_integer: 'Sequential Integer',
   random_number: 'Random Number',
   template: 'Template',
+  continuous: 'Continuous',
 };
 
 const TABLE_MODE_LABELS: Record<TableMode, string> = {

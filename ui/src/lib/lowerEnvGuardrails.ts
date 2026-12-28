@@ -2,6 +2,7 @@ import type {
   ClassificationLabel,
   ColumnAction,
   PolicyEnvironment,
+  TransformParams,
   TransformPresetRecord,
 } from '../api/types';
 import { POLICY_COLUMN_ACTIONS } from './policyJson';
@@ -17,8 +18,15 @@ export function isLowerEnvActionForbidden(
   environment: PolicyEnvironment,
   label: ClassificationLabel | null | undefined,
   action: ColumnAction,
+  transformParams?: TransformParams | null,
 ): boolean {
   if (environment !== 'lower-env' || !label) return false;
+  if (action === 'continuous' && transformParams !== undefined) {
+    if (label === 'phi.direct' || label === 'free_text_possible_phi' || label === 'secret') {
+      return transformParams?.differential_privacy !== true;
+    }
+    return false;
+  }
   if (label === 'phi.direct' || label === 'free_text_possible_phi') {
     return (
       action === 'keep' ||
@@ -133,6 +141,11 @@ export function getLowerEnvForbiddenActionReason(
       ? 'Blocked in lower-env: resampling can leak real secrets'
       : 'Blocked in lower-env: resampling can leak real PHI';
   }
+  if (action === 'continuous') {
+    return label === 'secret'
+      ? 'Blocked in lower-env: enable Differential privacy for continuous on secret'
+      : 'Blocked in lower-env: enable Differential privacy for continuous on direct PHI';
+  }
   const labelText = label ?? 'sensitive';
   return `Blocked in lower-env: \`${action}\` is not allowed for ${labelText}`;
 }
@@ -146,7 +159,9 @@ function getPresetLowerEnvBlockReasonForLabel(
   label: ClassificationLabel,
   preset: Pick<TransformPresetRecord, 'action' | 'transform_params'>,
 ): string | null {
-  if (isLowerEnvActionForbidden(environment, label, preset.action)) {
+  if (
+    isLowerEnvActionForbidden(environment, label, preset.action, preset.transform_params ?? null)
+  ) {
     return getLowerEnvForbiddenActionReason(preset.action, label);
   }
 

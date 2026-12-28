@@ -53,6 +53,7 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'sequential_integer',
   'random_number',
   'template',
+  'continuous',
 ];
 
 export const POLICY_ROW_OVERRIDE_ACTIONS: readonly ColumnAction[] = POLICY_COLUMN_ACTIONS.filter(
@@ -118,6 +119,9 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'max_partitions',
   'template',
   'on_null_reference',
+  'differential_privacy',
+  'epsilon',
+  'min_partition_size',
 ]);
 const ALLOWED_ROW_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
   'action',
@@ -714,6 +718,37 @@ function validateTransformParams(
       };
     }
     params.on_null_reference = raw.on_null_reference;
+  }
+  if (raw.differential_privacy !== undefined && raw.differential_privacy !== null) {
+    if (typeof raw.differential_privacy !== 'boolean') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.differential_privacy for ${context}: expected a boolean.`,
+      };
+    }
+    params.differential_privacy = raw.differential_privacy;
+  }
+  if (raw.epsilon !== undefined && raw.epsilon !== null) {
+    if (typeof raw.epsilon !== 'number' || !Number.isFinite(raw.epsilon) || raw.epsilon <= 0) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.epsilon for ${context}: expected a finite number greater than 0.`,
+      };
+    }
+    params.epsilon = raw.epsilon;
+  }
+  if (raw.min_partition_size !== undefined && raw.min_partition_size !== null) {
+    if (
+      typeof raw.min_partition_size !== 'number' ||
+      !Number.isInteger(raw.min_partition_size) ||
+      raw.min_partition_size < 1
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.min_partition_size for ${context}: expected an integer >= 1.`,
+      };
+    }
+    params.min_partition_size = raw.min_partition_size;
   }
   return { ok: true, value: Object.keys(params).length > 0 ? params : null };
 }

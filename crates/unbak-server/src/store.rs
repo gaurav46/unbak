@@ -4010,6 +4010,34 @@ pub(crate) const fn is_lower_env_action_forbidden(
     }
 }
 
+/// Check whether `action` (together with optional `transform_params`) is forbidden for a column
+/// with `label` in a `lower-env` policy.
+///
+/// In addition to [`is_lower_env_action_forbidden`], non-DP `continuous` is blocked on
+/// `phi.direct`, `free_text_possible_phi`, and `secret`, whereas DP-enabled `continuous`
+/// (`differential_privacy == Some(true)`) is allowed.
+#[must_use]
+pub(crate) fn is_lower_env_action_forbidden_with_params(
+    label: ClassificationLabel,
+    action: ColumnAction,
+    params: Option<&TransformParams>,
+) -> bool {
+    if is_lower_env_action_forbidden(label, action) {
+        return true;
+    }
+    if action == ColumnAction::Continuous
+        && matches!(
+            label,
+            ClassificationLabel::PhiDirect
+                | ClassificationLabel::FreeTextPossiblePhi
+                | ClassificationLabel::Secret
+        )
+    {
+        return params.and_then(|p| p.differential_privacy) != Some(true);
+    }
+    false
+}
+
 /// Return the authoritative list of [`ColumnAction`] values forbidden for a column with `label`
 /// in `environment`, derived directly from [`ColumnAction::ALL`] and [`is_lower_env_action_forbidden`].
 #[must_use]
@@ -4121,7 +4149,24 @@ pub(crate) fn validate_policy_definition_with_lookup(
         let mut seen_cols = BTreeSet::new();
         let mut col_info: BTreeMap<&str, (Option<ClassificationLabel>, ColumnAction)> =
             BTreeMap::new();
-        let mut link_groups: BTreeMap<String, (String, Option<String>, String)> = BTreeMap::new();
+        enum PolicyLinkGroup {
+            Fake {
+                first_col: String,
+                key_name: Option<String>,
+                entity_type: String,
+            },
+            Continuous {
+                first_col: String,
+                partition_by: Vec<String>,
+                differential_privacy: bool,
+                epsilon: Option<u64>,
+                min_partition_size: Option<usize>,
+                consistent: bool,
+                key_name: Option<String>,
+                consistent_with: Option<String>,
+            },
+        }
+        let mut link_groups: BTreeMap<String, PolicyLinkGroup> = BTreeMap::new();
         for col in &table.columns {
             if col.column.trim().is_empty() {
                 return Err(ServerError::Validation(format!(
@@ -4165,9 +4210,18 @@ pub(crate) fn validate_policy_definition_with_lookup(
                         col.column
                     )));
                 };
-                if is_lower_env_action_forbidden(label, col.action) {
+                if is_lower_env_action_forbidden_with_params(
+                    label,
+                    col.action,
+                    col.transform_params.as_ref(),
+                ) {
+                    let dp_hint = if col.action == ColumnAction::Continuous {
+                        " unless `transform_params.differential_privacy: true` is enabled"
+                    } else {
+                        ""
+                    };
                     return Err(ServerError::Validation(format!(
-                        "lower-env policy forbids `{}` on {} column `{table_key}.{}`",
+                        "lower-env policy forbids `{}` on {} column `{table_key}.{}`{dp_hint}",
                         col.action.as_str(),
                         label.as_str(),
                         col.column
@@ -4185,6 +4239,7 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     | ColumnAction::Categorical
                     | ColumnAction::CustomCategorical
                     | ColumnAction::RandomNumber
+                    | ColumnAction::Continuous
             ) && let Some(key) = col.key_name.as_deref()
                 && !key.trim().is_empty()
                 && !action_supports_key_name_with_params(col.action, col.transform_params.as_ref())
@@ -4227,23 +4282,132 @@ pub(crate) fn validate_policy_definition_with_lookup(
                         .filter(|s| !s.is_empty())
                         .unwrap_or("patient")
                         .to_owned();
-                    if let Some((first_col, expected_key, expected_entity)) =
-                        link_groups.get(&group)
-                    {
-                        if eff_key != *expected_key {
-                            return Err(ServerError::Validation(format!(
-                                "link_group `{group}` on `{table_key}` requires matching `key_name`: `{}` uses {:?}, but `{first_col}` uses {expected_key:?}",
-                                col.column, eff_key
-                            )));
+                    match link_groups.get(&group) {
+                        Some(PolicyLinkGroup::Fake {
+                            first_col,
+                            key_name: expected_key,
+                            entity_type: expected_entity,
+                        }) => {
+                            if eff_key != *expected_key {
+                                return Err(ServerError::Validation(format!(
+                                    "link_group `{group}` on `{table_key}` requires matching `key_name`: `{}` uses {:?}, but `{first_col}` uses {expected_key:?}",
+                                    col.column, eff_key
+                                )));
+                            }
+                            if eff_entity != *expected_entity {
+                                return Err(ServerError::Validation(format!(
+                                    "link_group `{group}` on `{table_key}` requires matching `entity_type`: `{}` uses `{eff_entity}`, but `{first_col}` uses `{expected_entity}`",
+                                    col.column
+                                )));
+                            }
                         }
-                        if eff_entity != *expected_entity {
+                        Some(PolicyLinkGroup::Continuous { first_col, .. }) => {
                             return Err(ServerError::Validation(format!(
-                                "link_group `{group}` on `{table_key}` requires matching `entity_type`: `{}` uses `{eff_entity}`, but `{first_col}` uses `{expected_entity}`",
+                                "link_group `{group}` on `{table_key}` cannot mix `fake` column `{}` with `continuous` column `{first_col}`",
                                 col.column
                             )));
                         }
-                    } else {
-                        link_groups.insert(group, (col.column.clone(), eff_key, eff_entity));
+                        None => {
+                            link_groups.insert(
+                                group,
+                                PolicyLinkGroup::Fake {
+                                    first_col: col.column.clone(),
+                                    key_name: eff_key,
+                                    entity_type: eff_entity,
+                                },
+                            );
+                        }
+                    }
+                } else if col.action == ColumnAction::Continuous
+                    && let Some(raw_group) = params.link_group.as_deref()
+                {
+                    let group = unbak_policy::validate_link_group(raw_group).map_err(|reason| {
+                        ServerError::Validation(format!(
+                            "column `{table_key}.{}` {reason}",
+                            col.column
+                        ))
+                    })?;
+                    let eff_part: Vec<String> = params
+                        .partition_by
+                        .as_deref()
+                        .unwrap_or(&[])
+                        .iter()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let eff_dp = params.differential_privacy.unwrap_or(false);
+                    let eff_eps = params.epsilon.map(|e| e.get().to_bits());
+                    let eff_min_part = params.min_partition_size;
+                    let eff_consistent = params.consistent.unwrap_or(false);
+                    let eff_key = col
+                        .key_name
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let eff_cwith = params
+                        .consistent_with
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    match link_groups.get(&group) {
+                        Some(PolicyLinkGroup::Continuous {
+                            first_col,
+                            partition_by,
+                            differential_privacy,
+                            epsilon,
+                            min_partition_size,
+                            consistent,
+                            key_name,
+                            consistent_with,
+                        }) => {
+                            if eff_part != *partition_by {
+                                return Err(ServerError::Validation(format!(
+                                    "continuous link_group `{group}` on `{table_key}` requires matching `partition_by` between `{}` and `{first_col}`",
+                                    col.column
+                                )));
+                            }
+                            if eff_dp != *differential_privacy
+                                || eff_eps != *epsilon
+                                || eff_min_part != *min_partition_size
+                            {
+                                return Err(ServerError::Validation(format!(
+                                    "continuous link_group `{group}` on `{table_key}` requires matching differential privacy settings between `{}` and `{first_col}`",
+                                    col.column
+                                )));
+                            }
+                            if eff_consistent != *consistent
+                                || eff_key != *key_name
+                                || eff_cwith != *consistent_with
+                            {
+                                return Err(ServerError::Validation(format!(
+                                    "continuous link_group `{group}` on `{table_key}` requires matching consistency settings between `{}` and `{first_col}`",
+                                    col.column
+                                )));
+                            }
+                        }
+                        Some(PolicyLinkGroup::Fake { first_col, .. }) => {
+                            return Err(ServerError::Validation(format!(
+                                "link_group `{group}` on `{table_key}` cannot mix `continuous` column `{}` with `fake` column `{first_col}`",
+                                col.column
+                            )));
+                        }
+                        None => {
+                            link_groups.insert(
+                                group,
+                                PolicyLinkGroup::Continuous {
+                                    first_col: col.column.clone(),
+                                    partition_by: eff_part,
+                                    differential_privacy: eff_dp,
+                                    epsilon: eff_eps,
+                                    min_partition_size: eff_min_part,
+                                    consistent: eff_consistent,
+                                    key_name: eff_key,
+                                    consistent_with: eff_cwith,
+                                },
+                            );
+                        }
                     }
                 }
             } else if matches!(col.action, ColumnAction::JsonMask | ColumnAction::XmlMask) {
@@ -4298,7 +4462,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 }
                 if environment == PolicyEnvironment::LowerEnv
                     && let Some(label) = label_opt
-                    && is_lower_env_action_forbidden(label, override_action)
+                    && is_lower_env_action_forbidden_with_params(
+                        label,
+                        override_action,
+                        override_spec.transform_params(),
+                    )
                 {
                     return Err(ServerError::Validation(format!(
                         "lower-env row rule forbids `{}` override on {} column `{table_key}.{col_name}`",
@@ -4708,6 +4876,7 @@ pub fn validate_transform_params(
         SequentialInteger,
         RandomNumber,
         Template,
+        Continuous,
     }
 
     let allowed_group = match action {
@@ -4728,15 +4897,21 @@ pub fn validate_transform_params(
         ColumnAction::SequentialInteger => Some(ParamGroup::SequentialInteger),
         ColumnAction::RandomNumber => Some(ParamGroup::RandomNumber),
         ColumnAction::Template => Some(ParamGroup::Template),
+        ColumnAction::Continuous => Some(ParamGroup::Continuous),
     };
 
-    let fake_field = match (params.kind.is_some(), params.link_group.is_some()) {
+    let link_group_disallowed = params.link_group.is_some()
+        && !matches!(
+            allowed_group,
+            Some(ParamGroup::Fake | ParamGroup::Continuous)
+        );
+    let fake_field = match (params.kind.is_some(), link_group_disallowed) {
         (true, true) => Some("kind/link_group"),
         (true, false) => Some("kind"),
         (false, true) => Some("link_group"),
         (false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 15] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 16] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -4789,10 +4964,7 @@ pub fn validate_transform_params(
         ),
         (
             ParamGroup::Categorical,
-            (params.max_categories.is_some()
-                || params.partition_by.is_some()
-                || params.max_partitions.is_some())
-            .then_some("max_categories/partition_by/max_partitions"),
+            params.max_categories.is_some().then_some("max_categories"),
         ),
         (
             ParamGroup::CustomCategorical,
@@ -4807,6 +4979,13 @@ pub fn validate_transform_params(
             (params.template.is_some() || params.on_null_reference.is_some())
                 .then_some("template/on_null_reference"),
         ),
+        (
+            ParamGroup::Continuous,
+            (params.differential_privacy.is_some()
+                || params.epsilon.is_some()
+                || params.min_partition_size.is_some())
+            .then_some("differential_privacy/epsilon/min_partition_size"),
+        ),
     ];
 
     let wrong_field = match allowed_group {
@@ -4815,8 +4994,16 @@ pub fn validate_transform_params(
             .into_iter()
             .find_map(|(group, field)| if group != allowed { field } else { None })
             .or_else(|| {
+                ((params.partition_by.is_some() || params.max_partitions.is_some())
+                    && !matches!(allowed, ParamGroup::Categorical | ParamGroup::Continuous))
+                .then_some("partition_by/max_partitions")
+            })
+            .or_else(|| {
                 ((params.min.is_some() || params.max.is_some())
-                    && !matches!(allowed, ParamGroup::Noise | ParamGroup::RandomNumber))
+                    && !matches!(
+                        allowed,
+                        ParamGroup::Noise | ParamGroup::RandomNumber | ParamGroup::Continuous
+                    ))
                 .then_some("min/max")
             })
             .or_else(|| {
@@ -4828,6 +5015,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Categorical
                             | ParamGroup::CustomCategorical
                             | ParamGroup::RandomNumber
+                            | ParamGroup::Continuous
                     ))
                 .then_some("consistent")
             })
@@ -4842,6 +5030,7 @@ pub fn validate_transform_params(
                             | ParamGroup::RandomNumber
                             | ParamGroup::DateShift
                             | ParamGroup::Fake
+                            | ParamGroup::Continuous
                     ))
                 .then_some("consistent_with")
             })
@@ -4854,6 +5043,7 @@ pub fn validate_transform_params(
                             | ParamGroup::SequentialInteger
                             | ParamGroup::RandomNumber
                             | ParamGroup::Template
+                            | ParamGroup::Continuous
                     ))
                 .then_some("preserve_nulls")
             }),
@@ -4971,6 +5161,7 @@ pub fn validate_transform_params(
                 | ColumnAction::Categorical
                 | ColumnAction::CustomCategorical
                 | ColumnAction::RandomNumber
+                | ColumnAction::Continuous
         ) && params.consistent != Some(true)
         {
             return Err(ServerError::Validation(format!(
@@ -5000,6 +5191,25 @@ pub fn validate_transform_params(
 
     if let Err(reason) = unbak_policy::validate_max_partitions(params.max_partitions) {
         return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+    }
+
+    if action == ColumnAction::Continuous {
+        if let (Some(min), Some(max)) = (params.min, params.max)
+            && min.get() >= max.get()
+        {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `continuous` requires `min` ({}) to be strictly less than `max` ({})",
+                min.get(),
+                max.get()
+            )));
+        }
+        if let Err(reason) = unbak_policy::validate_continuous_dp_params(
+            params.differential_privacy.unwrap_or(false),
+            params.epsilon.map(unbak_policy::FiniteF64::get),
+            params.min_partition_size,
+        ) {
+            return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+        }
     }
 
     if let Some(partition_cols) = params.partition_by.as_ref() {
@@ -5233,6 +5443,7 @@ const fn semi_structured_leaf_action(
         ColumnAction::SequentialInteger => SemiStructuredLeafAction::SequentialInteger,
         ColumnAction::RandomNumber => SemiStructuredLeafAction::RandomNumber,
         ColumnAction::Template => SemiStructuredLeafAction::Template,
+        ColumnAction::Continuous => SemiStructuredLeafAction::Continuous,
     }
 }
 
@@ -5290,6 +5501,15 @@ fn map_semi_structured_validation_error(
         } => {
             format!(
                 "{target_desc} path_rules[{index}] cannot use `categorical` inside `{}`; use `custom_categorical` instead",
+                outer_format.rule_label()
+            )
+        }
+        SemiStructuredValidationError::NestedContinuousForbidden {
+            outer_format,
+            index,
+        } => {
+            format!(
+                "{target_desc} path_rules[{index}] cannot use `continuous` inside `{}`; use `noise` or `random_number` instead",
                 outer_format.rule_label()
             )
         }
@@ -7146,7 +7366,8 @@ pub const fn action_supports_key_name_with_params(
         | ColumnAction::Noise
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
-        | ColumnAction::RandomNumber => match params {
+        | ColumnAction::RandomNumber
+        | ColumnAction::Continuous => match params {
             Some(p) => matches!(p.consistent, Some(true)),
             None => false,
         },
@@ -7325,7 +7546,8 @@ pub fn action_supports_consistent_with(
         | ColumnAction::Noise
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
-        | ColumnAction::RandomNumber => params.is_some_and(|p| p.consistent == Some(true)),
+        | ColumnAction::RandomNumber
+        | ColumnAction::Continuous => params.is_some_and(|p| p.consistent == Some(true)),
         _ => false,
     }
 }
@@ -7411,7 +7633,7 @@ pub fn apply_preset_params_preserving_consistent_with(
         let target = next.get_or_insert_with(TransformParams::default);
         target.consistent_with = Some(binding.to_owned());
     }
-    if action == ColumnAction::Categorical
+    if matches!(action, ColumnAction::Categorical | ColumnAction::Continuous)
         && let Some(existing_partitions) = existing_params.and_then(|p| p.partition_by.as_ref())
     {
         let cleaned_partitions: Vec<String> = existing_partitions
@@ -10422,6 +10644,9 @@ mod tests {
             step: None,
             template: None,
             on_null_reference: None,
+            differential_privacy: None,
+            epsilon: None,
+            min_partition_size: None,
         };
 
         // For JsonMask, peel off each preceding disallowed group in exact precedence order.

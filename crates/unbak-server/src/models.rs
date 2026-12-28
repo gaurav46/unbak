@@ -2666,11 +2666,13 @@ pub enum ColumnAction {
     RandomNumber,
     /// DAG-ordered Liquid-subset text template generator referencing already-transformed sibling columns.
     Template,
+    /// Two-pass partitioned multivariate Gaussian continuous numeric generator with optional Differential Privacy.
+    Continuous,
 }
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -2691,6 +2693,7 @@ impl ColumnAction {
         Self::SequentialInteger,
         Self::RandomNumber,
         Self::Template,
+        Self::Continuous,
     ];
 
     /// Canonical snake_case wire representation.
@@ -2716,6 +2719,7 @@ impl ColumnAction {
             Self::SequentialInteger => "sequential_integer",
             Self::RandomNumber => "random_number",
             Self::Template => "template",
+            Self::Continuous => "continuous",
         }
     }
 }
@@ -2964,6 +2968,15 @@ pub struct TransformParams {
     /// Behavior when a referenced sibling column value is `NULL` for `template` (`empty` or `propagate_null`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_null_reference: Option<NullReferenceBehavior>,
+    /// Enable Differential Privacy (clipping, Laplace noise, small-partition suppression) for `continuous`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub differential_privacy: Option<bool>,
+    /// Privacy budget `epsilon` (`> 0.0`, default `1.0`) for DP-enabled `continuous`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epsilon: Option<FiniteF64>,
+    /// Minimum partition size threshold (`>= 1`, default `10`) for DP-enabled `continuous`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_partition_size: Option<usize>,
 }
 
 impl TransformParams {
@@ -3001,6 +3014,9 @@ impl TransformParams {
             && self.max_partitions.is_none()
             && self.template.is_none()
             && self.on_null_reference.is_none()
+            && self.differential_privacy.is_none()
+            && self.epsilon.is_none()
+            && self.min_partition_size.is_none()
     }
 }
 
@@ -4068,6 +4084,45 @@ pub struct CategoricalPartitionPreviewSummary {
     pub smallest_group_size: usize,
 }
 
+/// Scrubbed pairwise Pearson correlation summary between two linked `continuous` columns.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContinuousCorrelationSummary {
+    /// First column name in the linked pair.
+    pub column_a: String,
+    /// Second column name in the linked pair.
+    pub column_b: String,
+    /// Fitted Pearson correlation coefficient in `[-1.0, 1.0]`.
+    pub correlation: FiniteF64,
+}
+
+/// Scrubbed distribution summary for a `continuous` column preview.
+///
+/// Contains only aggregate fitted moments, partition counts, and pairwise correlations — never
+/// raw source rows or raw partition keys.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContinuousDistributionPreviewSummary {
+    /// Number of distinct partitions observed in the preview sample.
+    pub observed_partitions: usize,
+    /// Effective `max_partitions` cap configured for the column.
+    pub max_partitions: usize,
+    /// Number of partitions suppressed due to Differential Privacy `min_partition_size`.
+    pub suppressed_partitions: usize,
+    /// Fitted mean of the column (or `None` if all partitions were empty or suppressed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean: Option<FiniteF64>,
+    /// Fitted standard deviation of the column (or `None` if all partitions were empty or suppressed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub std_dev: Option<FiniteF64>,
+    /// Whether Differential Privacy was enabled when fitting the distribution.
+    pub differential_privacy: bool,
+    /// Privacy budget `epsilon` used when `differential_privacy` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epsilon: Option<FiniteF64>,
+    /// Pairwise Pearson correlations with linked columns in the same `link_group`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub correlations: Vec<ContinuousCorrelationSummary>,
+}
+
 /// Side-by-side preview result for a single column rule.
 ///
 /// Custom [`fmt::Debug`] redacts sample inputs and outputs so sample values never appear in logs.
@@ -4095,6 +4150,9 @@ pub struct ColumnPreviewResult {
     /// `partition_by` is non-empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition_summary: Option<CategoricalPartitionPreviewSummary>,
+    /// Scrubbed distribution summary when `action == ColumnAction::Continuous`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuous_summary: Option<ContinuousDistributionPreviewSummary>,
 }
 
 impl fmt::Debug for ColumnPreviewResult {
@@ -4110,6 +4168,7 @@ impl fmt::Debug for ColumnPreviewResult {
             .field("dropped", &self.dropped)
             .field("warnings", &self.warnings)
             .field("partition_summary", &self.partition_summary)
+            .field("continuous_summary", &self.continuous_summary)
             .finish()
     }
 }
@@ -8307,6 +8366,7 @@ mod tests {
                 ColumnAction::SequentialInteger => 17,
                 ColumnAction::RandomNumber => 18,
                 ColumnAction::Template => 19,
+                ColumnAction::Continuous => 20,
             }
         }
 

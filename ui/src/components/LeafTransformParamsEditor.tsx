@@ -11,6 +11,7 @@ import {
 import type {
   CategoricalPartitionPreviewSummary,
   ColumnAction,
+  ContinuousDistributionPreviewSummary,
   CustomCategoryValue,
   FakeKind,
   GeneralizeMode,
@@ -26,7 +27,7 @@ import {
   SIMPLE_CAST_TYPES,
 } from '../lib/transformParams';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
-import { Checkbox, FieldError, FormField, Select, TextInput } from './FormControls';
+import { Checkbox, FieldError, FormField, Select, Switch, TextInput } from './FormControls';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 
 type TemporalGeneralizeModeKey =
@@ -249,6 +250,8 @@ export interface LeafTransformParamsEditorProps {
   onChange: (nextParams: TransformParams | null) => void;
   /** Optional extra content rendered inside the `fake` section (e.g., top-level link group controls). */
   extraFakeContent?: ReactNode;
+  /** Optional extra content rendered inside the `continuous` section (e.g., top-level link group controls). */
+  extraContinuousContent?: ReactNode;
   /** Optional ref populated with a flush callback that resolves & clears pending numeric drafts. */
   flushRef?: RefObject<(() => TransformParams | null) | null>;
   /** All columns in the current table (including hidden/catalog columns) for `consistent_with` and `partition_by` selection. */
@@ -257,6 +260,8 @@ export interface LeafTransformParamsEditorProps {
   currentColumnName?: string;
   /** Live scrubbed partition cardinality summary from preview response when `categorical` has `partition_by`. */
   partitionSummary?: CategoricalPartitionPreviewSummary | null;
+  /** Live scrubbed distribution summary from preview response when `action === 'continuous'`. */
+  continuousSummary?: ContinuousDistributionPreviewSummary | null;
 }
 
 const MAX_SHIFT_DAYS = 3650;
@@ -267,6 +272,7 @@ interface ConsistentWithSelectorProps {
     | 'character_scramble'
     | 'noise'
     | 'categorical'
+    | 'continuous'
     | 'custom_categorical'
     | 'random_number'
     | 'date_shift'
@@ -299,13 +305,15 @@ function ConsistentWithSelector({
   const outputNoun =
     action === 'noise'
       ? 'deterministic noise'
-      : action === 'random_number'
-        ? 'deterministic random numbers'
-        : action === 'date_shift'
-          ? 'deterministic date shift'
-          : action === 'fake'
-            ? 'deterministic fake values'
-            : 'deterministic output';
+      : action === 'continuous'
+        ? 'deterministic continuous samples'
+        : action === 'random_number'
+          ? 'deterministic random numbers'
+          : action === 'date_shift'
+            ? 'deterministic date shift'
+            : action === 'fake'
+              ? 'deterministic fake values'
+              : 'deterministic output';
 
   return (
     <div
@@ -537,10 +545,12 @@ export function LeafTransformParamsEditor({
   compact = false,
   onChange,
   extraFakeContent,
+  extraContinuousContent,
   flushRef,
   tableColumns = [],
   currentColumnName,
   partitionSummary = null,
+  continuousSummary = null,
 }: LeafTransformParamsEditorProps) {
   const [keepLastDraft, setKeepLastDraft] = useState<NumericDraft | null>(null);
   const [maxDaysDraft, setMaxDaysDraft] = useState<NumericDraft | null>(null);
@@ -553,6 +563,11 @@ export function LeafTransformParamsEditor({
   const [noiseMaxDraft, setNoiseMaxDraft] = useState<NumericDraft | null>(null);
   const [maxCategoriesDraft, setMaxCategoriesDraft] = useState<NumericDraft | null>(null);
   const [maxPartitionsDraft, setMaxPartitionsDraft] = useState<NumericDraft | null>(null);
+  const [continuousEpsilonDraft, setContinuousEpsilonDraft] = useState<NumericDraft | null>(null);
+  const [continuousMinPartitionSizeDraft, setContinuousMinPartitionSizeDraft] =
+    useState<NumericDraft | null>(null);
+  const [continuousMinDraft, setContinuousMinDraft] = useState<NumericDraft | null>(null);
+  const [continuousMaxDraft, setContinuousMaxDraft] = useState<NumericDraft | null>(null);
   const [categoryWeightDrafts, setCategoryWeightDrafts] = useState<IndexedDraftMap | null>(null);
   const [seqStartDraft, setSeqStartDraft] = useState<NumericDraft | null>(null);
   const [seqStepDraft, setSeqStepDraft] = useState<NumericDraft | null>(null);
@@ -577,7 +592,7 @@ export function LeafTransformParamsEditor({
       fallbackRefs: [addCategoryValueBtnRef],
     });
   const selectedPartitionBy =
-    action === 'categorical' && Array.isArray(params?.partition_by)
+    (action === 'categorical' || action === 'continuous') && Array.isArray(params?.partition_by)
       ? params.partition_by.map((col) => col.trim()).filter((col) => col.length > 0)
       : [];
   const { armRemovalFocus: armPartitionRemovalFocus, getItemRef: getPartitionRemoveBtnRef } =
@@ -668,6 +683,30 @@ export function LeafTransformParamsEditor({
       ? maxPartitionsDraft.value
       : params?.max_partitions !== undefined && params?.max_partitions !== null
         ? String(params.max_partitions)
+        : '';
+  const displayedContinuousEpsilon =
+    continuousEpsilonDraft && continuousEpsilonDraft.source === fullDraftSourceKey
+      ? continuousEpsilonDraft.value
+      : params?.epsilon !== undefined && params?.epsilon !== null
+        ? String(params.epsilon)
+        : '';
+  const displayedContinuousMinPartitionSize =
+    continuousMinPartitionSizeDraft && continuousMinPartitionSizeDraft.source === fullDraftSourceKey
+      ? continuousMinPartitionSizeDraft.value
+      : params?.min_partition_size !== undefined && params?.min_partition_size !== null
+        ? String(params.min_partition_size)
+        : '';
+  const displayedContinuousMin =
+    continuousMinDraft && continuousMinDraft.source === fullDraftSourceKey
+      ? continuousMinDraft.value
+      : params?.min !== undefined && params?.min !== null
+        ? String(params.min)
+        : '';
+  const displayedContinuousMax =
+    continuousMaxDraft && continuousMaxDraft.source === fullDraftSourceKey
+      ? continuousMaxDraft.value
+      : params?.max !== undefined && params?.max !== null
+        ? String(params.max)
         : '';
   const activeCategoryWeightDrafts =
     categoryWeightDrafts && categoryWeightDrafts.source === fullDraftSourceKey
@@ -878,7 +917,7 @@ export function LeafTransformParamsEditor({
       }
 
       if (
-        action === 'categorical' &&
+        (action === 'categorical' || action === 'continuous') &&
         maxPartitionsDraft &&
         maxPartitionsDraft.source === fullDraftSourceKey
       ) {
@@ -895,6 +934,64 @@ export function LeafTransformParamsEditor({
         }
       }
 
+      if (action === 'continuous') {
+        if (continuousEpsilonDraft && continuousEpsilonDraft.source === fullDraftSourceKey) {
+          const trimmed = continuousEpsilonDraft.value.trim();
+          if (!trimmed) {
+            const copy: TransformParams = { ...nextParams };
+            delete copy.epsilon;
+            nextParams = Object.keys(copy).length > 0 ? copy : null;
+          } else {
+            const parsed = parseFiniteNumberDraft(trimmed);
+            if (parsed !== null && parsed > 0 && parsed !== params?.epsilon) {
+              nextParams = { ...nextParams, epsilon: parsed };
+            }
+          }
+        }
+        if (
+          continuousMinPartitionSizeDraft &&
+          continuousMinPartitionSizeDraft.source === fullDraftSourceKey
+        ) {
+          const trimmed = continuousMinPartitionSizeDraft.value.trim();
+          if (!trimmed) {
+            const copy: TransformParams = { ...nextParams };
+            delete copy.min_partition_size;
+            nextParams = Object.keys(copy).length > 0 ? copy : null;
+          } else {
+            const parsed = parseIntegerDraft(trimmed);
+            if (parsed !== null && parsed >= 1 && parsed !== params?.min_partition_size) {
+              nextParams = { ...nextParams, min_partition_size: parsed };
+            }
+          }
+        }
+        if (continuousMinDraft && continuousMinDraft.source === fullDraftSourceKey) {
+          const trimmed = continuousMinDraft.value.trim();
+          if (!trimmed) {
+            const copy: TransformParams = { ...nextParams };
+            delete copy.min;
+            nextParams = Object.keys(copy).length > 0 ? copy : null;
+          } else {
+            const parsed = parseFiniteNumberDraft(trimmed);
+            if (parsed !== null && parsed !== params?.min) {
+              nextParams = { ...nextParams, min: parsed };
+            }
+          }
+        }
+        if (continuousMaxDraft && continuousMaxDraft.source === fullDraftSourceKey) {
+          const trimmed = continuousMaxDraft.value.trim();
+          if (!trimmed) {
+            const copy: TransformParams = { ...nextParams };
+            delete copy.max;
+            nextParams = Object.keys(copy).length > 0 ? copy : null;
+          } else {
+            const parsed = parseFiniteNumberDraft(trimmed);
+            if (parsed !== null && parsed !== params?.max) {
+              nextParams = { ...nextParams, max: parsed };
+            }
+          }
+        }
+      }
+
       setKeepLastDraft(null);
       setMaxDaysDraft(null);
       setBucketWidthDraft(null);
@@ -906,6 +1003,10 @@ export function LeafTransformParamsEditor({
       setNoiseMaxDraft(null);
       setMaxCategoriesDraft(null);
       setMaxPartitionsDraft(null);
+      setContinuousEpsilonDraft(null);
+      setContinuousMinPartitionSizeDraft(null);
+      setContinuousMinDraft(null);
+      setContinuousMaxDraft(null);
       setCategoryWeightDrafts(null);
       setSeqStartDraft(null);
       setSeqStepDraft(null);
@@ -944,6 +1045,10 @@ export function LeafTransformParamsEditor({
     randMinDraft,
     randMaxDraft,
     maxPartitionsDraft,
+    continuousEpsilonDraft,
+    continuousMinPartitionSizeDraft,
+    continuousMinDraft,
+    continuousMaxDraft,
   ]);
 
   const inputClass = compact
@@ -2195,6 +2300,580 @@ export function LeafTransformParamsEditor({
         <p className="text-[11px] text-slate-500 leading-snug">
           Preserves observed column frequencies and NULL rates via two-pass profiling.
         </p>
+      </div>
+    );
+  }
+
+  if (action === 'continuous') {
+    const dpEnabled = Boolean(params?.differential_privacy);
+    const trimmedMaxPartitions = displayedMaxPartitions.trim();
+    const parsedMaxPartitions = parseIntegerDraft(displayedMaxPartitions);
+    const maxPartitionsError =
+      trimmedMaxPartitions !== '' &&
+      (parsedMaxPartitions === null || parsedMaxPartitions < 1 || parsedMaxPartitions > 10000)
+        ? 'Max partitions must be a whole number between 1 and 10000.'
+        : null;
+    const maxPartitionsErrorId = `${editorIdPrefix}-continuous-max-partitions-error`;
+
+    const trimmedEpsilon = displayedContinuousEpsilon.trim();
+    const parsedEpsilon = parseFiniteNumberDraft(displayedContinuousEpsilon);
+    const epsilonError =
+      dpEnabled && trimmedEpsilon !== '' && (parsedEpsilon === null || parsedEpsilon <= 0)
+        ? 'Epsilon must be a finite number greater than 0.'
+        : null;
+    const epsilonErrorId = `${editorIdPrefix}-continuous-epsilon-error`;
+
+    const trimmedMinPartSize = displayedContinuousMinPartitionSize.trim();
+    const parsedMinPartSize = parseIntegerDraft(displayedContinuousMinPartitionSize);
+    const minPartSizeError =
+      dpEnabled &&
+      trimmedMinPartSize !== '' &&
+      (parsedMinPartSize === null || parsedMinPartSize < 1)
+        ? 'Min partition size must be a whole number of at least 1.'
+        : null;
+    const minPartSizeErrorId = `${editorIdPrefix}-continuous-min-part-size-error`;
+
+    const trimmedMin = displayedContinuousMin.trim();
+    const parsedMin = parseFiniteNumberDraft(displayedContinuousMin);
+    const trimmedMax = displayedContinuousMax.trim();
+    const parsedMax = parseFiniteNumberDraft(displayedContinuousMax);
+    let boundsError: string | null = null;
+    if (trimmedMin !== '' && parsedMin === null) {
+      boundsError = 'Min bound must be a finite number.';
+    } else if (trimmedMax !== '' && parsedMax === null) {
+      boundsError = 'Max bound must be a finite number.';
+    } else if (
+      trimmedMin !== '' &&
+      trimmedMax !== '' &&
+      parsedMin !== null &&
+      parsedMax !== null &&
+      parsedMin >= parsedMax
+    ) {
+      boundsError = 'Min bound must be strictly less than max bound.';
+    } else if (dpEnabled && (trimmedMin === '' || trimmedMax === '')) {
+      boundsError = 'Differential privacy requires finite min clip and max clip bounds.';
+    }
+    const boundsErrorId = `${editorIdPrefix}-continuous-bounds-error`;
+    const partitionSelectId = `${editorIdPrefix}-continuous-partition-by-add`;
+    const dpSwitchId = `${editorIdPrefix}-continuous-dp-switch`;
+
+    const selectedPartitionSet = new Set(selectedPartitionBy);
+    const eligiblePartitionColumns = tableColumns.filter(
+      (col) =>
+        col.name !== currentColumnName &&
+        !selectedPartitionSet.has(col.name) &&
+        (col.action === undefined || col.action === 'keep' || col.action === 'categorical'),
+    );
+
+    const handleAddPartitionColumn = (colName: string) => {
+      const trimmed = colName.trim();
+      if (!trimmed || selectedPartitionSet.has(trimmed)) return;
+      onChange({
+        ...params,
+        partition_by: [...selectedPartitionBy, trimmed],
+      });
+    };
+
+    const handleRemovePartitionColumn = (colName: string, index: number) => {
+      armPartitionRemovalFocus(index);
+      const remaining = selectedPartitionBy.filter((c) => c !== colName);
+      const next: TransformParams = { ...params };
+      if (remaining.length > 0) {
+        next.partition_by = remaining;
+      } else {
+        delete next.partition_by;
+      }
+      onChange(Object.keys(next).length > 0 ? next : null);
+    };
+
+    const handleToggleDp = () => {
+      if (!editable) return;
+      if (dpEnabled) {
+        const next: TransformParams = { ...params };
+        delete next.differential_privacy;
+        delete next.epsilon;
+        delete next.min_partition_size;
+        onChange(Object.keys(next).length > 0 ? next : null);
+      } else {
+        onChange({
+          ...params,
+          differential_privacy: true,
+          epsilon: params?.epsilon ?? 1.0,
+          min_partition_size: params?.min_partition_size ?? 25,
+        });
+      }
+    };
+
+    const showPartitionControls = tableColumns.length > 0 || selectedPartitionBy.length > 0;
+    const partitionRatio =
+      continuousSummary && continuousSummary.max_partitions > 0
+        ? continuousSummary.observed_partitions / continuousSummary.max_partitions
+        : 0;
+    const isNearPartitionCap = continuousSummary !== null && partitionRatio >= 0.8;
+    const partitionPercent = Math.min(100, Math.round(partitionRatio * 100));
+    const numberFormatter = new Intl.NumberFormat(undefined, {
+      maximumFractionDigits: 2,
+    });
+
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        <p className="text-[11px] text-slate-500 leading-snug">
+          Fits a statistical distribution per partition and samples correlated numeric values.
+        </p>
+
+        {extraContinuousContent}
+
+        <div className={compact ? 'space-y-2' : 'grid grid-cols-1 gap-3 sm:grid-cols-[1fr_112px]'}>
+          {showPartitionControls && (
+            <div className="space-y-1.5">
+              <label htmlFor={partitionSelectId} className={labelClass}>
+                Partition by
+              </label>
+
+              {selectedPartitionBy.length > 0 && (
+                <div
+                  className="flex flex-wrap items-center gap-1.5"
+                  role="list"
+                  aria-label="Selected partition columns"
+                >
+                  {selectedPartitionBy.map((colName, index) => (
+                    <span
+                      key={colName}
+                      role="listitem"
+                      className="inline-flex items-center gap-1 rounded-md border border-teal-200 bg-teal-50 px-2 py-0.5 text-xs font-medium text-teal-900"
+                    >
+                      <span className="font-mono text-[11px]">{colName}</span>
+                      {editable && (
+                        <button
+                          ref={getPartitionRemoveBtnRef(index)}
+                          type="button"
+                          onClick={() => handleRemovePartitionColumn(colName, index)}
+                          aria-label={`Remove partition column ${colName}`}
+                          className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-teal-700 hover:bg-teal-100 hover:text-teal-950 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-teal-500"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <Select
+                ref={partitionAddSelectRef}
+                id={partitionSelectId}
+                disabled={!editable || eligiblePartitionColumns.length === 0}
+                value=""
+                aria-label="Add partition column"
+                onChange={(e) => {
+                  if (e.target.value) {
+                    handleAddPartitionColumn(e.target.value);
+                  }
+                }}
+                className={selectClass}
+              >
+                <option value="">
+                  {eligiblePartitionColumns.length > 0
+                    ? '+ Add column…'
+                    : 'No additional eligible columns'}
+                </option>
+                {eligiblePartitionColumns.map((col) => (
+                  <option key={col.name} value={col.name}>
+                    {col.name}
+                    {col.action === undefined ? ' (hidden)' : ` (${col.action})`}
+                    {col.dataType ? ` · ${col.dataType}` : ''}
+                  </option>
+                ))}
+              </Select>
+            </div>
+          )}
+
+          <div>
+            <label className={labelClass}>
+              Max partitions
+              <TextInput
+                disabled={!editable}
+                invalid={Boolean(maxPartitionsError)}
+                aria-describedby={maxPartitionsError ? maxPartitionsErrorId : undefined}
+                type="number"
+                min={1}
+                max={10000}
+                placeholder="1024"
+                value={displayedMaxPartitions}
+                onChange={(e) => {
+                  const raw = e.target.value;
+                  setMaxPartitionsDraft({ source: fullDraftSourceKey, value: raw });
+                  const trimmed = raw.trim();
+                  if (!trimmed) {
+                    const next: TransformParams = { ...params };
+                    delete next.max_partitions;
+                    onChange(Object.keys(next).length > 0 ? next : null);
+                    return;
+                  }
+                  const parsed = parseIntegerDraft(trimmed);
+                  if (parsed !== null && parsed >= 1 && parsed <= 10000) {
+                    onChange({
+                      ...params,
+                      max_partitions: parsed,
+                    });
+                  }
+                }}
+                onBlur={() => {
+                  const trimmed = displayedMaxPartitions.trim();
+                  if (!trimmed) {
+                    setMaxPartitionsDraft(null);
+                    return;
+                  }
+                  const parsed = parseIntegerDraft(trimmed);
+                  if (parsed !== null && parsed >= 1 && parsed <= 10000) {
+                    setMaxPartitionsDraft(null);
+                    if (parsed !== params?.max_partitions) {
+                      onChange({
+                        ...params,
+                        max_partitions: parsed,
+                      });
+                    }
+                  }
+                }}
+                className={`${inputClass} font-mono`}
+              />
+            </label>
+            {maxPartitionsError && (
+              <p
+                id={maxPartitionsErrorId}
+                role="alert"
+                className="mt-1 text-[11px] font-medium text-rose-700"
+              >
+                {maxPartitionsError}
+              </p>
+            )}
+          </div>
+        </div>
+
+        <div className="border-t border-slate-200 pt-3 space-y-3">
+          <div className="flex items-center justify-between gap-2">
+            <label htmlFor={dpSwitchId} className="text-xs font-medium text-slate-800">
+              Differential privacy
+            </label>
+            <Switch
+              id={dpSwitchId}
+              size="sm"
+              checked={dpEnabled}
+              disabled={!editable}
+              onClick={handleToggleDp}
+              aria-label="Differential privacy"
+            />
+          </div>
+
+          {dpEnabled && (
+            <div className={compact ? 'space-y-2' : 'grid grid-cols-1 gap-3 sm:grid-cols-2'}>
+              <div>
+                <label className={labelClass}>
+                  Epsilon
+                  <TextInput
+                    disabled={!editable}
+                    invalid={Boolean(epsilonError)}
+                    aria-describedby={epsilonError ? epsilonErrorId : undefined}
+                    type="number"
+                    step="any"
+                    min={0.0001}
+                    placeholder="1.0"
+                    value={displayedContinuousEpsilon}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setContinuousEpsilonDraft({ source: fullDraftSourceKey, value: raw });
+                      const trimmed = raw.trim();
+                      if (!trimmed) {
+                        const next: TransformParams = { ...params };
+                        delete next.epsilon;
+                        onChange(Object.keys(next).length > 0 ? next : null);
+                        return;
+                      }
+                      const parsed = parseFiniteNumberDraft(trimmed);
+                      if (parsed !== null && parsed > 0) {
+                        onChange({ ...params, epsilon: parsed });
+                      }
+                    }}
+                    onBlur={() => {
+                      const trimmed = displayedContinuousEpsilon.trim();
+                      if (!trimmed) {
+                        setContinuousEpsilonDraft(null);
+                        return;
+                      }
+                      const parsed = parseFiniteNumberDraft(trimmed);
+                      if (parsed !== null && parsed > 0) {
+                        setContinuousEpsilonDraft(null);
+                        if (parsed !== params?.epsilon) {
+                          onChange({ ...params, epsilon: parsed });
+                        }
+                      }
+                    }}
+                    className={`${inputClass} font-mono`}
+                  />
+                </label>
+                {epsilonError && (
+                  <p
+                    id={epsilonErrorId}
+                    role="alert"
+                    className="mt-1 text-[11px] font-medium text-rose-700"
+                  >
+                    {epsilonError}
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label className={labelClass}>
+                  Min partition size
+                  <TextInput
+                    disabled={!editable}
+                    invalid={Boolean(minPartSizeError)}
+                    aria-describedby={minPartSizeError ? minPartSizeErrorId : undefined}
+                    type="number"
+                    min={1}
+                    placeholder="25"
+                    value={displayedContinuousMinPartitionSize}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setContinuousMinPartitionSizeDraft({
+                        source: fullDraftSourceKey,
+                        value: raw,
+                      });
+                      const trimmed = raw.trim();
+                      if (!trimmed) {
+                        const next: TransformParams = { ...params };
+                        delete next.min_partition_size;
+                        onChange(Object.keys(next).length > 0 ? next : null);
+                        return;
+                      }
+                      const parsed = parseIntegerDraft(trimmed);
+                      if (parsed !== null && parsed >= 1) {
+                        onChange({ ...params, min_partition_size: parsed });
+                      }
+                    }}
+                    onBlur={() => {
+                      const trimmed = displayedContinuousMinPartitionSize.trim();
+                      if (!trimmed) {
+                        setContinuousMinPartitionSizeDraft(null);
+                        return;
+                      }
+                      const parsed = parseIntegerDraft(trimmed);
+                      if (parsed !== null && parsed >= 1) {
+                        setContinuousMinPartitionSizeDraft(null);
+                        if (parsed !== params?.min_partition_size) {
+                          onChange({ ...params, min_partition_size: parsed });
+                        }
+                      }
+                    }}
+                    className={`${inputClass} font-mono`}
+                  />
+                </label>
+                {minPartSizeError && (
+                  <p
+                    id={minPartSizeErrorId}
+                    role="alert"
+                    className="mt-1 text-[11px] font-medium text-rose-700"
+                  >
+                    {minPartSizeError}
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          <div className={compact ? 'space-y-2' : 'grid grid-cols-1 gap-3 sm:grid-cols-2'}>
+            <div>
+              <label className={labelClass}>
+                {dpEnabled ? 'Min clip' : 'Min bound'}
+                <TextInput
+                  disabled={!editable}
+                  invalid={Boolean(boundsError)}
+                  aria-describedby={boundsError ? boundsErrorId : undefined}
+                  type="number"
+                  step="any"
+                  placeholder={dpEnabled ? '30000' : 'Optional'}
+                  value={displayedContinuousMin}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setContinuousMinDraft({ source: fullDraftSourceKey, value: raw });
+                    const trimmed = raw.trim();
+                    if (!trimmed) {
+                      const next: TransformParams = { ...params };
+                      delete next.min;
+                      onChange(Object.keys(next).length > 0 ? next : null);
+                      return;
+                    }
+                    const parsed = parseFiniteNumberDraft(trimmed);
+                    if (parsed !== null) {
+                      onChange({ ...params, min: parsed });
+                    }
+                  }}
+                  onBlur={() => {
+                    const trimmed = displayedContinuousMin.trim();
+                    if (!trimmed) {
+                      setContinuousMinDraft(null);
+                      return;
+                    }
+                    const parsed = parseFiniteNumberDraft(trimmed);
+                    if (parsed !== null) {
+                      setContinuousMinDraft(null);
+                      if (parsed !== params?.min) {
+                        onChange({ ...params, min: parsed });
+                      }
+                    }
+                  }}
+                  className={`${inputClass} font-mono`}
+                />
+              </label>
+            </div>
+
+            <div>
+              <label className={labelClass}>
+                {dpEnabled ? 'Max clip' : 'Max bound'}
+                <TextInput
+                  disabled={!editable}
+                  invalid={Boolean(boundsError)}
+                  aria-describedby={boundsError ? boundsErrorId : undefined}
+                  type="number"
+                  step="any"
+                  placeholder={dpEnabled ? '400000' : 'Optional'}
+                  value={displayedContinuousMax}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setContinuousMaxDraft({ source: fullDraftSourceKey, value: raw });
+                    const trimmed = raw.trim();
+                    if (!trimmed) {
+                      const next: TransformParams = { ...params };
+                      delete next.max;
+                      onChange(Object.keys(next).length > 0 ? next : null);
+                      return;
+                    }
+                    const parsed = parseFiniteNumberDraft(trimmed);
+                    if (parsed !== null) {
+                      onChange({ ...params, max: parsed });
+                    }
+                  }}
+                  onBlur={() => {
+                    const trimmed = displayedContinuousMax.trim();
+                    if (!trimmed) {
+                      setContinuousMaxDraft(null);
+                      return;
+                    }
+                    const parsed = parseFiniteNumberDraft(trimmed);
+                    if (parsed !== null) {
+                      setContinuousMaxDraft(null);
+                      if (parsed !== params?.max) {
+                        onChange({ ...params, max: parsed });
+                      }
+                    }
+                  }}
+                  className={`${inputClass} font-mono`}
+                />
+              </label>
+            </div>
+          </div>
+
+          {boundsError && (
+            <p id={boundsErrorId} role="alert" className="text-[11px] font-medium text-rose-700">
+              {boundsError}
+            </p>
+          )}
+        </div>
+
+        <div className="flex flex-wrap items-start gap-x-5 gap-y-2 pt-0.5">
+          <ConsistentControlSection
+            action="continuous"
+            params={params}
+            compact={compact}
+            compactLabel="Consistent per entity"
+            fullLabel="Consistent per entity"
+            tableColumns={tableColumns}
+            currentColumnName={currentColumnName}
+            editable={editable}
+            onChange={onChange}
+          />
+          <label className="inline-flex items-center gap-2 text-xs text-slate-700">
+            <Checkbox
+              disabled={!editable}
+              checked={params?.preserve_nulls !== false}
+              onChange={(e) =>
+                onChange({
+                  ...params,
+                  preserve_nulls: e.target.checked,
+                })
+              }
+            />
+            Preserve nulls
+          </label>
+        </div>
+
+        {continuousSummary && (
+          <div
+            data-testid="continuous-distribution-preview"
+            className={`rounded-lg border p-3 text-xs ${
+              isNearPartitionCap
+                ? 'border-amber-300 bg-amber-50/80 text-amber-950'
+                : 'border-slate-200 bg-slate-50/90 text-slate-800'
+            }`}
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="font-semibold text-[11px] tracking-tight text-slate-900">
+                Distribution preview (scrubbed)
+              </span>
+              <span className="font-mono text-[11px] font-medium text-slate-600 tabular-nums">
+                Observed partitions: {continuousSummary.observed_partitions} /{' '}
+                {continuousSummary.max_partitions}
+              </span>
+            </div>
+            <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+              <div
+                className={`h-full rounded-full transition-all ${
+                  isNearPartitionCap ? 'bg-amber-500' : 'bg-teal-700'
+                }`}
+                style={{ width: `${Math.max(partitionPercent, 4)}%` }}
+              />
+            </div>
+            <div className="mt-2.5 grid grid-cols-2 gap-2 sm:grid-cols-3">
+              <div className="rounded-md border border-slate-200 bg-white px-2.5 py-2">
+                <div className="text-[11px] text-slate-500">Fitted mean</div>
+                <div className="mt-0.5 font-mono text-xs font-semibold text-slate-900 tabular-nums">
+                  {continuousSummary.mean !== undefined && continuousSummary.mean !== null
+                    ? numberFormatter.format(continuousSummary.mean)
+                    : '—'}
+                </div>
+              </div>
+              <div className="rounded-md border border-slate-200 bg-white px-2.5 py-2">
+                <div className="text-[11px] text-slate-500">Std dev</div>
+                <div className="mt-0.5 font-mono text-xs font-semibold text-slate-900 tabular-nums">
+                  {continuousSummary.std_dev !== undefined && continuousSummary.std_dev !== null
+                    ? numberFormatter.format(continuousSummary.std_dev)
+                    : '—'}
+                </div>
+              </div>
+              {(continuousSummary.correlations ?? []).map((corr) => (
+                <div
+                  key={`${corr.column_a}:${corr.column_b}`}
+                  className="rounded-md border border-slate-200 bg-white px-2.5 py-2"
+                >
+                  <div className="text-[11px] text-slate-500 truncate">
+                    Linked r({corr.column_a}, {corr.column_b})
+                  </div>
+                  <div className="mt-0.5 font-mono text-xs font-semibold text-slate-900 tabular-nums">
+                    {corr.correlation.toFixed(2)}
+                  </div>
+                </div>
+              ))}
+            </div>
+            {continuousSummary.suppressed_partitions > 0 && (
+              <p className="mt-2 text-[11px] text-slate-600">
+                {continuousSummary.suppressed_partitions}{' '}
+                {continuousSummary.suppressed_partitions === 1 ? 'partition' : 'partitions'}{' '}
+                suppressed below min partition size.
+              </p>
+            )}
+            <p className="mt-2 text-[11px] text-slate-500">No raw source rows shown.</p>
+          </div>
+        )}
       </div>
     );
   }

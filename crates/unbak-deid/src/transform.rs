@@ -16,8 +16,9 @@ use futures::stream::{self, StreamExt as _, TryStreamExt as _};
 use unbak_core::{KeyProvider, SecretBytes, Transform};
 use unbak_policy::{
     BoundPredicate, ColumnRule, CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan,
-    CompiledTemplate, DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS,
-    EntityType, ParsedConstant, RowPredicate, TableMode,
+    CompiledTemplate, DEFAULT_CONTINUOUS_EPSILON, DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE,
+    DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityType,
+    ParsedConstant, RowPredicate, TableMode,
 };
 use unbak_types::LogicalType;
 use zeroize::Zeroizing;
@@ -31,6 +32,10 @@ use crate::character_scramble::{
 };
 use crate::composite_string::CompositeStringExecCtx;
 use crate::constant::{constant_array, constant_array_parsed, parse_constant_for_column};
+use crate::continuous::{
+    CompiledContinuousPrefixes, ContinuousProfile, ContinuousProfiler, ContinuousProfilerConfig,
+    sample_continuous_group_partitioned,
+};
 use crate::csprng::CsprngStream;
 #[cfg(test)]
 use crate::date_shift::DateShiftLookupStats;
@@ -92,6 +97,7 @@ enum CompiledColumnRuleHmac {
     CustomCategorical(CompiledCategoricalPrefixes),
     CharacterScramble(CompiledCharacterScramblePrefixes),
     RandomNumber(CompiledRandomNumberPrefixes),
+    Continuous(CompiledContinuousPrefixes),
 }
 
 struct BoundSchemaCache {
@@ -160,6 +166,7 @@ struct BatchDeidContext<'a> {
     categorical_rng: CsprngStream,
     noise_rng: NoiseScratch,
     scramble_scratch: ScrambleScratch,
+    continuous_group_outputs: BTreeMap<String, Vec<ArrayRef>>,
     #[cfg(test)]
     stats: BatchDeidStats,
 }
@@ -176,6 +183,7 @@ impl<'a> BatchDeidContext<'a> {
             categorical_rng: CsprngStream::default(),
             noise_rng: NoiseScratch::default(),
             scramble_scratch: ScrambleScratch::default(),
+            continuous_group_outputs: BTreeMap::new(),
             #[cfg(test)]
             stats: BatchDeidStats::default(),
         }
@@ -185,6 +193,23 @@ impl<'a> BatchDeidContext<'a> {
 struct RegisteredCategoricalProfiler {
     profiler: CategoricalProfiler,
     partition_by: Vec<String>,
+}
+
+#[derive(Clone)]
+struct RegisteredContinuousGroup {
+    columns: Vec<String>,
+    bounds: Vec<(Option<f64>, Option<f64>)>,
+    preserve_nulls: Vec<bool>,
+    partition_by: Vec<String>,
+    max_partitions: usize,
+    differential_privacy: bool,
+    epsilon: f64,
+    min_partition_size: usize,
+}
+
+struct RegisteredContinuousProfiler {
+    meta: RegisteredContinuousGroup,
+    profiler: ContinuousProfiler,
 }
 
 /// Arrow-native deterministic de-identification transform executing a compiled
@@ -224,6 +249,9 @@ pub struct DeidTransform {
     column_eval_order: Vec<usize>,
     categorical_profilers: BTreeMap<String, RegisteredCategoricalProfiler>,
     categorical_profiles: BTreeMap<String, CategoricalProfile>,
+    continuous_profilers: BTreeMap<String, RegisteredContinuousProfiler>,
+    continuous_groups: BTreeMap<String, RegisteredContinuousGroup>,
+    continuous_profiles: BTreeMap<String, ContinuousProfile>,
     entity_links: Option<EntityLinkMap>,
     date_ref: DateShiftRef,
 }
@@ -296,6 +324,7 @@ impl DeidTransform {
         )?;
 
         let column_eval_order = compute_column_eval_order(&plan, &output_col_indices);
+        let (continuous_profilers, continuous_groups) = build_continuous_profilers(&plan);
         let owned_output_col_indices: BTreeMap<String, usize> = output_col_indices
             .into_iter()
             .map(|(k, v)| (k.to_owned(), v))
@@ -329,6 +358,9 @@ impl DeidTransform {
             column_eval_order,
             categorical_profilers,
             categorical_profiles: BTreeMap::new(),
+            continuous_profilers,
+            continuous_groups,
+            continuous_profiles: BTreeMap::new(),
             entity_links: None,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
         })
@@ -357,26 +389,35 @@ impl DeidTransform {
     }
 
     /// Returns `true` when at least one column or conditional rule in the compiled plan uses
-    /// two-pass [`ColumnRule::Categorical`] profiling.
+    /// two-pass [`ColumnRule::Categorical`] or [`ColumnRule::Continuous`] profiling.
     #[must_use]
     pub fn needs_categorical_profiling(&self) -> bool {
-        !self.categorical_profilers.is_empty()
+        !self.categorical_profilers.is_empty() || !self.continuous_profilers.is_empty()
     }
 
-    /// Pass 1 for [`ColumnRule::Categorical`]: observe an input Arrow [`RecordBatch`] (after
-    /// applying row exclusion predicates) to accumulate per-column category frequencies while
-    /// enforcing each column's `max_categories` limit.
+    /// Returns `true` when at least one column or conditional rule in the compiled plan uses
+    /// two-pass [`ColumnRule::Continuous`] profiling.
+    #[must_use]
+    pub fn needs_continuous_profiling(&self) -> bool {
+        !self.continuous_profilers.is_empty()
+    }
+
+    /// Pass 1 for [`ColumnRule::Categorical`] and [`ColumnRule::Continuous`]: observe an input
+    /// Arrow [`RecordBatch`] (after applying row exclusion predicates) to accumulate per-column
+    /// category frequencies and online continuous distribution moments while enforcing configured
+    /// cardinality/partition limits.
     ///
     /// Call once per batch in a multi-batch stream, then call
-    /// [`Self::finalize_categorical_profiles`] before streaming batches through
-    /// [`Transform::apply`].
+    /// [`Self::finalize_categorical_profiles`] (or [`Self::finalize_continuous_profiles`]) before
+    /// streaming batches through [`Transform::apply`].
     ///
     /// # Errors
-    /// Returns [`DeidError::CategoricalCardinalityExceeded`] if any categorical column exceeds its
-    /// distinct value limit, or [`DeidError::MissingColumn`] / [`DeidError::UnsupportedType`] if
-    /// the batch schema does not match the compiled plan.
+    /// Returns [`DeidError::CategoricalCardinalityExceeded`] or
+    /// [`DeidError::ContinuousPartitionLimitExceeded`] if limits are exceeded, or
+    /// [`DeidError::MissingColumn`] / [`DeidError::UnsupportedType`] if the batch schema does not
+    /// match the compiled plan.
     pub fn profile_batch(&mut self, batch: &RecordBatch) -> Result<()> {
-        if self.categorical_profilers.is_empty() {
+        if self.categorical_profilers.is_empty() && self.continuous_profilers.is_empty() {
             return Ok(());
         }
         let schema_index = index_schema_fields(batch.schema_ref().as_ref());
@@ -424,17 +465,59 @@ impl DeidTransform {
                 &partition_arrays,
             )?;
         }
+
+        for entry in self.continuous_profilers.values_mut() {
+            let mut target_arrays: Vec<&dyn Array> = Vec::with_capacity(entry.meta.columns.len());
+            for col_name in &entry.meta.columns {
+                let col_idx = filtered_index
+                    .get(col_name.as_str())
+                    .copied()
+                    .ok_or_else(|| DeidError::MissingColumn {
+                        column: col_name.clone(),
+                    })?;
+                target_arrays.push(filtered.column(col_idx).as_ref());
+            }
+            let mut partition_arrays: Vec<&dyn Array> =
+                Vec::with_capacity(entry.meta.partition_by.len());
+            for part_col in &entry.meta.partition_by {
+                let part_idx = filtered_index
+                    .get(part_col.as_str())
+                    .copied()
+                    .ok_or_else(|| DeidError::MissingColumn {
+                        column: part_col.clone(),
+                    })?;
+                partition_arrays.push(filtered.column(part_idx).as_ref());
+            }
+            entry
+                .profiler
+                .observe_arrays_with_partitions(&target_arrays, &partition_arrays)?;
+        }
         Ok(())
     }
 
-    /// Finalize accumulated Pass 1 frequency profiles into immutable [`CategoricalProfile`]s for
-    /// Pass 2 deterministic resampling inside [`Transform::apply`].
+    /// Finalize accumulated Pass 1 frequency and continuous profiles into immutable profiles for
+    /// Pass 2 synthesis inside [`Transform::apply`].
     pub fn finalize_categorical_profiles(&mut self) {
         let profilers = std::mem::take(&mut self.categorical_profilers);
         for (col_name, entry) in profilers {
             self.categorical_profiles
                 .insert(col_name, entry.profiler.finish());
         }
+        let _ = self.finalize_continuous_profiles();
+    }
+
+    /// Finalize accumulated Pass 1 [`ContinuousProfiler`]s into immutable [`ContinuousProfile`]s
+    /// (applying optional Differential Privacy perturbation and Cholesky factorization).
+    ///
+    /// # Errors
+    /// Returns [`DeidError::RngFailed`] if OS CSPRNG fails while sampling DP noise.
+    pub fn finalize_continuous_profiles(&mut self) -> Result<()> {
+        let profilers = std::mem::take(&mut self.continuous_profilers);
+        for (group_key, entry) in profilers {
+            self.continuous_profiles
+                .insert(group_key, entry.profiler.finish()?);
+        }
+        Ok(())
     }
 
     fn apply_inner(&self, batch: &RecordBatch) -> Result<RecordBatch> {
@@ -1443,6 +1526,185 @@ impl DeidTransform {
                     key_ctx.use_ref_domain,
                 )
             }
+            ColumnRule::Continuous {
+                link_group,
+                partition_by,
+                max_partitions,
+                min,
+                max,
+                differential_privacy,
+                epsilon,
+                min_partition_size,
+                consistent,
+                key_ref,
+                preserve_nulls,
+                ..
+            } => {
+                let group_key = continuous_group_key(&col_plan.name, link_group.as_deref());
+                let group_meta = self.continuous_groups.get(&group_key);
+
+                if row_indices.is_none()
+                    && let Some(meta) = group_meta
+                    && let Some(cached) = ctx.continuous_group_outputs.get(&group_key)
+                    && let Some(pos) = meta.columns.iter().position(|c| c == &col_plan.name)
+                {
+                    return Ok(Arc::clone(&cached[pos]));
+                }
+
+                let key_ctx = self.resolve_optional_consistent_key_context(
+                    *consistent,
+                    key_ref.as_deref(),
+                    entity_type,
+                    entity_key_column,
+                    consistency_key_column,
+                    ctx.batch,
+                    &mut ctx.entity_keys,
+                )?;
+                let mut partition_arrays: Vec<&dyn Array> = Vec::with_capacity(partition_by.len());
+                for part_col in partition_by {
+                    if let Some(evaluated) = ctx.evaluated_outputs.get(part_col.as_str()) {
+                        partition_arrays.push(evaluated.as_ref());
+                    } else if let Some(col_arr) = ctx.batch.column_by_name(part_col) {
+                        partition_arrays.push(col_arr.as_ref());
+                    } else {
+                        return Err(DeidError::MissingColumn {
+                            column: part_col.clone(),
+                        });
+                    }
+                }
+
+                let precompiled = match compiled_column_hmac {
+                    Some(CompiledColumnRuleHmac::Continuous(p)) => Some(p),
+                    _ => None,
+                };
+                #[cfg(test)]
+                if *consistent && precompiled.is_none() {
+                    ctx.stats.column_hmac_runtime_rebuilds += 1;
+                }
+
+                if row_indices.is_none()
+                    && let Some(meta) = group_meta
+                    && meta.columns.len() > 1
+                {
+                    let mut group_src_arrays: Vec<&dyn Array> =
+                        Vec::with_capacity(meta.columns.len());
+                    for member_col in &meta.columns {
+                        let arr = ctx.batch.column_by_name(member_col).ok_or_else(|| {
+                            DeidError::MissingColumn {
+                                column: member_col.clone(),
+                            }
+                        })?;
+                        group_src_arrays.push(arr.as_ref());
+                    }
+                    let owned_profile;
+                    let profile = if let Some(p) = self.continuous_profiles.get(&group_key) {
+                        p
+                    } else {
+                        let mut profiler = ContinuousProfiler::new(ContinuousProfilerConfig {
+                            columns: meta.columns.clone(),
+                            bounds: meta.bounds.clone(),
+                            max_partitions: meta.max_partitions,
+                            differential_privacy: meta.differential_privacy,
+                            epsilon: meta.epsilon,
+                            min_partition_size: meta.min_partition_size,
+                        });
+                        let mut src_part_arrays: Vec<&dyn Array> =
+                            Vec::with_capacity(meta.partition_by.len());
+                        for part_col in &meta.partition_by {
+                            let arr = ctx.batch.column_by_name(part_col).ok_or_else(|| {
+                                DeidError::MissingColumn {
+                                    column: part_col.clone(),
+                                }
+                            })?;
+                            src_part_arrays.push(arr.as_ref());
+                        }
+                        profiler
+                            .observe_arrays_with_partitions(&group_src_arrays, &src_part_arrays)?;
+                        owned_profile = profiler.finish()?;
+                        &owned_profile
+                    };
+                    let label = link_group.as_deref().unwrap_or(&col_plan.name);
+                    let outputs = sample_continuous_group_partitioned(
+                        label,
+                        &group_src_arrays,
+                        profile,
+                        &partition_arrays,
+                        &meta.bounds,
+                        &meta.preserve_nulls,
+                        key_ctx.entity_type,
+                        key_ctx.entity_keys,
+                        key_ctx.key,
+                        true,
+                        key_ctx.use_ref_domain,
+                        None,
+                        precompiled,
+                        &mut ctx.categorical_rng,
+                    )?;
+                    let pos = meta
+                        .columns
+                        .iter()
+                        .position(|c| c == &col_plan.name)
+                        .unwrap_or(0);
+                    let result = Arc::clone(&outputs[pos]);
+                    ctx.continuous_group_outputs.insert(group_key, outputs);
+                    return Ok(result);
+                }
+
+                // Univariate (or conditional subset) path.
+                let bounds = [(
+                    min.map(unbak_policy::FiniteF64::get),
+                    max.map(unbak_policy::FiniteF64::get),
+                )];
+                let preserve = [*preserve_nulls];
+                let owned_profile;
+                let profile = if let Some(p) = self.continuous_profiles.get(&group_key)
+                    && p.columns().len() == 1
+                {
+                    p
+                } else {
+                    let mut profiler =
+                        ContinuousProfiler::new(ContinuousProfilerConfig::univariate(
+                            col_plan.name.clone(),
+                            bounds[0].0,
+                            bounds[0].1,
+                            *max_partitions,
+                            *differential_privacy,
+                            epsilon.map(unbak_policy::FiniteF64::get),
+                            *min_partition_size,
+                        ));
+                    let mut src_part_arrays: Vec<&dyn Array> =
+                        Vec::with_capacity(partition_by.len());
+                    for part_col in partition_by {
+                        let arr = ctx.batch.column_by_name(part_col).ok_or_else(|| {
+                            DeidError::MissingColumn {
+                                column: part_col.clone(),
+                            }
+                        })?;
+                        src_part_arrays.push(arr.as_ref());
+                    }
+                    profiler
+                        .observe_arrays_with_partitions(&[src_arr.as_ref()], &src_part_arrays)?;
+                    owned_profile = profiler.finish()?;
+                    &owned_profile
+                };
+                let mut outputs = sample_continuous_group_partitioned(
+                    &col_plan.name,
+                    &[src_arr.as_ref()],
+                    profile,
+                    &partition_arrays,
+                    &bounds,
+                    &preserve,
+                    key_ctx.entity_type,
+                    key_ctx.entity_keys,
+                    key_ctx.key,
+                    false,
+                    key_ctx.use_ref_domain,
+                    row_indices,
+                    precompiled,
+                    &mut ctx.categorical_rng,
+                )?;
+                Ok(outputs.swap_remove(0))
+            }
             ColumnRule::CustomCategorical {
                 values,
                 consistent,
@@ -1864,6 +2126,91 @@ fn register_categorical_profiler(
     }
 }
 
+fn continuous_group_key(column: &str, link_group: Option<&str>) -> String {
+    match link_group.map(str::trim).filter(|g| !g.is_empty()) {
+        Some(group) => format!("link:{group}"),
+        None => format!("col:{column}"),
+    }
+}
+
+fn build_continuous_profilers(
+    plan: &CompiledTablePlan,
+) -> (
+    BTreeMap<String, RegisteredContinuousProfiler>,
+    BTreeMap<String, RegisteredContinuousGroup>,
+) {
+    let mut groups: BTreeMap<String, RegisteredContinuousGroup> = BTreeMap::new();
+    let mut register = |col_name: &str, rule: &ColumnRule| {
+        if let ColumnRule::Continuous {
+            link_group,
+            partition_by,
+            max_partitions,
+            min,
+            max,
+            differential_privacy,
+            epsilon,
+            min_partition_size,
+            preserve_nulls,
+            ..
+        } = rule
+        {
+            let key = continuous_group_key(col_name, link_group.as_deref());
+            let bounds = (
+                min.map(unbak_policy::FiniteF64::get),
+                max.map(unbak_policy::FiniteF64::get),
+            );
+            let entry = groups
+                .entry(key)
+                .or_insert_with(|| RegisteredContinuousGroup {
+                    columns: Vec::new(),
+                    bounds: Vec::new(),
+                    preserve_nulls: Vec::new(),
+                    partition_by: partition_by.clone(),
+                    max_partitions: max_partitions
+                        .unwrap_or(unbak_policy::DEFAULT_MAX_CATEGORICAL_PARTITIONS),
+                    differential_privacy: *differential_privacy,
+                    epsilon: epsilon
+                        .map_or(DEFAULT_CONTINUOUS_EPSILON, unbak_policy::FiniteF64::get),
+                    min_partition_size: min_partition_size
+                        .unwrap_or(DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE),
+                });
+            if !entry.columns.iter().any(|c| c == col_name) {
+                entry.columns.push(col_name.to_owned());
+                entry.bounds.push(bounds);
+                entry.preserve_nulls.push(*preserve_nulls);
+            }
+        }
+    };
+
+    for col_plan in &plan.output_columns {
+        register(&col_plan.name, &col_plan.rule);
+    }
+    for cond in &plan.conditional_rules {
+        register(&cond.column, &cond.rule);
+    }
+
+    let mut profilers = BTreeMap::new();
+    for (key, meta) in &groups {
+        let profiler = ContinuousProfiler::new(ContinuousProfilerConfig {
+            columns: meta.columns.clone(),
+            bounds: meta.bounds.clone(),
+            max_partitions: meta.max_partitions,
+            differential_privacy: meta.differential_privacy,
+            epsilon: meta.epsilon,
+            min_partition_size: meta.min_partition_size,
+        });
+        profilers.insert(
+            key.clone(),
+            RegisteredContinuousProfiler {
+                meta: meta.clone(),
+                profiler,
+            },
+        );
+    }
+
+    (profilers, groups)
+}
+
 fn compute_column_eval_order(
     plan: &CompiledTablePlan,
     output_col_indices: &HashMap<&str, usize>,
@@ -1884,7 +2231,8 @@ fn compute_column_eval_order(
     let mut deps: Vec<Vec<usize>> = vec![Vec::new(); n];
     let mut has_any_dep = false;
     let mut add_deps_for = |idx: usize, rule: &ColumnRule| match rule {
-        ColumnRule::Categorical { partition_by, .. } => {
+        ColumnRule::Categorical { partition_by, .. }
+        | ColumnRule::Continuous { partition_by, .. } => {
             for part_col in partition_by {
                 if let Some(&dep_idx) = output_col_indices.get(part_col.as_str())
                     && dep_idx != idx
@@ -1929,6 +2277,7 @@ fn compute_column_eval_order(
     order
 }
 
+#[expect(clippy::too_many_lines)]
 fn compile_column_rule_hmac(
     column: &str,
     rule: &ColumnRule,
@@ -1987,6 +2336,19 @@ fn compile_column_rule_hmac(
                     key,
                     cross_column,
                 ),
+            ))
+        }
+        ColumnRule::Continuous {
+            consistent: true,
+            key_ref,
+            link_group,
+            ..
+        } => {
+            let key = keys.get(key_ref.as_deref().unwrap_or(""))?;
+            let linked = link_group.is_some();
+            let label = link_group.as_deref().unwrap_or(column);
+            Some(CompiledColumnRuleHmac::Continuous(
+                CompiledContinuousPrefixes::compile(label, entity_type, key, linked, cross_column),
             ))
         }
         ColumnRule::CustomCategorical {
@@ -7688,5 +8050,221 @@ mod tests {
             format!(".{}@example.test", lasts.value(2).to_lowercase())
         );
         assert!(summaries.is_null(2));
+    }
+
+    #[tokio::test]
+    #[expect(
+        clippy::too_many_lines,
+        clippy::cast_possible_wrap,
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation
+    )]
+    async fn continuous_two_pass_linked_partitioned_and_consistent_end_to_end() {
+        let keys = test_keys().await;
+        let table = TableId::new("hr", "employees");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col_meta(0, "emp_id", LogicalType::Int64, false),
+                col_meta(1, "department", LogicalType::Utf8, false),
+                col_meta(2, "salary", LogicalType::Float64, true),
+                col_meta(
+                    3,
+                    "bonus",
+                    LogicalType::Decimal {
+                        precision: 10,
+                        scale: 2,
+                    },
+                    true,
+                ),
+            ],
+            primary_key: vec!["emp_id".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let policy = PolicySpec {
+            id: "pol-cont-e2e".into(),
+            virtual_foreign_keys: vec![],
+            version: 1,
+            environment: EnvironmentTag::LowerEnv,
+            state: PolicyState::Approved,
+            subsetting: None,
+            tables: vec![TablePolicy {
+                table: table.clone(),
+                mode: unbak_policy::TableMode::DeIdentify,
+                incremental: None,
+                columns: vec![
+                    ColumnPolicy::new("emp_id", ColumnRule::Keep),
+                    ColumnPolicy::new("department", ColumnRule::Keep),
+                    ColumnPolicy::new(
+                        "salary",
+                        ColumnRule::Continuous {
+                            link_group: Some("comp_pair".into()),
+                            partition_by: vec!["department".into()],
+                            max_partitions: Some(64),
+                            min: Some(unbak_policy::FiniteF64::new(30_000.0).unwrap()),
+                            max: Some(unbak_policy::FiniteF64::new(300_000.0).unwrap()),
+                            differential_privacy: false,
+                            epsilon: None,
+                            min_partition_size: None,
+                            consistent: true,
+                            key_ref: Some("k-fake".into()),
+                            consistent_with: None,
+                            preserve_nulls: true,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "bonus",
+                        ColumnRule::Continuous {
+                            link_group: Some("comp_pair".into()),
+                            partition_by: vec!["department".into()],
+                            max_partitions: Some(64),
+                            min: Some(unbak_policy::FiniteF64::new(0.0).unwrap()),
+                            max: Some(unbak_policy::FiniteF64::new(80_000.0).unwrap()),
+                            differential_privacy: false,
+                            epsilon: None,
+                            min_partition_size: None,
+                            consistent: true,
+                            key_ref: Some("k-fake".into()),
+                            consistent_with: None,
+                            preserve_nulls: true,
+                        },
+                    ),
+                ],
+                row_rules: vec![],
+                entity_binding: Some(EntityBinding {
+                    table: table.clone(),
+                    primary_entity: EntityType::custom("employee").unwrap(),
+                    key_column: "emp_id".into(),
+                    link_entity: None,
+                }),
+                extra_entity_keys: BTreeMap::new(),
+            }],
+        };
+        let classifications = BTreeMap::from([
+            ("emp_id".to_owned(), ClassificationLabel::Public),
+            ("department".to_owned(), ClassificationLabel::Public),
+            ("salary".to_owned(), ClassificationLabel::PhiQuasi),
+            ("bonus".to_owned(), ClassificationLabel::PhiQuasi),
+        ]);
+        let plan = PolicyCompiler::compile(&policy, &meta, &classifications).expect("compile");
+        let mut transform = DeidTransform::from_plan(plan, &keys)
+            .await
+            .expect("from_plan");
+        assert!(transform.needs_continuous_profiling());
+        assert!(transform.needs_categorical_profiling());
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("emp_id", DataType::Int64, false),
+            Field::new("department", DataType::Utf8, false),
+            Field::new("salary", DataType::Float64, true),
+            Field::new("bonus", DataType::Decimal128(10, 2), true),
+        ]));
+
+        let build_batch = |offset: i64, n: usize| -> RecordBatch {
+            let mut emp_ids = Vec::with_capacity(n);
+            let mut depts = Vec::with_capacity(n);
+            let mut salaries = Vec::with_capacity(n);
+            let mut bonuses = Vec::with_capacity(n);
+            for i in 0..n {
+                emp_ids.push(offset + i as i64);
+                let is_eng = i % 2 == 0;
+                depts.push(if is_eng { "Engineering" } else { "Support" });
+                if i % 25 == 0 {
+                    salaries.push(None);
+                    bonuses.push(None);
+                } else {
+                    let t = (i % 40) as f64 - 20.0;
+                    let base = if is_eng { 150_000.0 } else { 70_000.0 };
+                    let sal = base + t * 1_200.0;
+                    let bon = if is_eng { 20_000.0 } else { 6_000.0 } + t * 250.0;
+                    salaries.push(Some(sal));
+                    bonuses.push(Some((bon * 100.0).round() as i128));
+                }
+            }
+            let bonus_arr = arrow_array::Decimal128Array::from(bonuses)
+                .with_precision_and_scale(10, 2)
+                .unwrap();
+            RecordBatch::try_new(
+                Arc::clone(&schema),
+                vec![
+                    Arc::new(Int64Array::from(emp_ids)),
+                    Arc::new(StringArray::from(depts)),
+                    Arc::new(arrow_array::Float64Array::from(salaries)),
+                    Arc::new(bonus_arr),
+                ],
+            )
+            .unwrap()
+        };
+
+        let b1 = build_batch(0, 400);
+        let b2 = build_batch(400, 400);
+        transform.profile_batch(&b1).expect("profile b1");
+        transform.profile_batch(&b2).expect("profile b2");
+        transform.finalize_continuous_profiles().expect("finalize");
+
+        let out1 = transform.apply_inner(&b1).expect("apply b1");
+        let out1_repeat = transform.apply_inner(&b1).expect("apply b1 repeat");
+
+        let s1 = out1
+            .column(2)
+            .as_any()
+            .downcast_ref::<arrow_array::Float64Array>()
+            .unwrap();
+        let s1_rep = out1_repeat
+            .column(2)
+            .as_any()
+            .downcast_ref::<arrow_array::Float64Array>()
+            .unwrap();
+        let b_out = out1
+            .column(3)
+            .as_any()
+            .downcast_ref::<arrow_array::Decimal128Array>()
+            .unwrap();
+        assert_eq!(b_out.data_type(), &DataType::Decimal128(10, 2));
+
+        // Consistent determinism & null preservation + bounds + correlation check.
+        let mut eng_s = Vec::new();
+        let mut eng_b = Vec::new();
+        let mut sup_s = Vec::new();
+        for i in 0..400 {
+            if i % 25 == 0 {
+                assert!(s1.is_null(i));
+                assert!(b_out.is_null(i));
+                continue;
+            }
+            assert!(!s1.is_null(i));
+            assert!(!b_out.is_null(i));
+            assert_eq!(s1.value(i).to_bits(), s1_rep.value(i).to_bits());
+            let sv = s1.value(i);
+            let bv = b_out.value(i) as f64 / 100.0;
+            assert!((30_000.0..=300_000.0).contains(&sv));
+            assert!((0.0..=80_000.0).contains(&bv));
+            if i % 2 == 0 {
+                eng_s.push(sv);
+                eng_b.push(bv);
+            } else {
+                sup_s.push(sv);
+            }
+        }
+        let mean_eng: f64 = eng_s.iter().sum::<f64>() / eng_s.len() as f64;
+        let mean_sup: f64 = sup_s.iter().sum::<f64>() / sup_s.len() as f64;
+        assert!(
+            mean_eng > mean_sup + 40_000.0,
+            "expected Engineering mean ({mean_eng}) >> Support mean ({mean_sup})"
+        );
+        // Check positive correlation in Engineering partition.
+        let mb = eng_b.iter().sum::<f64>() / eng_b.len() as f64;
+        let mut cov = 0.0;
+        let mut vs = 0.0;
+        let mut vb = 0.0;
+        for (&x, &y) in eng_s.iter().zip(&eng_b) {
+            cov += (x - mean_eng) * (y - mb);
+            vs += (x - mean_eng).powi(2);
+            vb += (y - mb).powi(2);
+        }
+        let r = cov / (vs * vb).sqrt();
+        assert!(r > 0.7, "expected strong positive correlation, got r={r}");
     }
 }

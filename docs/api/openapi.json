@@ -1318,7 +1318,8 @@
           "custom_categorical",
           "sequential_integer",
           "random_number",
-          "template"
+          "template",
+          "continuous"
         ],
         "type": "string"
       },
@@ -1400,6 +1401,16 @@
           },
           "column": {
             "type": "string"
+          },
+          "continuous_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContinuousDistributionPreviewSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "dropped": {
             "type": "boolean"
@@ -2048,6 +2059,80 @@
           "status",
           "total_latency_ms",
           "steps"
+        ],
+        "type": "object"
+      },
+      "ContinuousCorrelationSummary": {
+        "properties": {
+          "column_a": {
+            "type": "string"
+          },
+          "column_b": {
+            "type": "string"
+          },
+          "correlation": {
+            "maximum": 1.0,
+            "minimum": -1.0,
+            "type": "number"
+          }
+        },
+        "required": [
+          "column_a",
+          "column_b",
+          "correlation"
+        ],
+        "type": "object"
+      },
+      "ContinuousDistributionPreviewSummary": {
+        "properties": {
+          "correlations": {
+            "items": {
+              "$ref": "#/components/schemas/ContinuousCorrelationSummary"
+            },
+            "type": "array"
+          },
+          "differential_privacy": {
+            "type": "boolean"
+          },
+          "epsilon": {
+            "exclusiveMinimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "max_partitions": {
+            "maximum": 10000,
+            "minimum": 1,
+            "type": "integer"
+          },
+          "mean": {
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "observed_partitions": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "std_dev": {
+            "minimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "suppressed_partitions": {
+            "minimum": 0,
+            "type": "integer"
+          }
+        },
+        "required": [
+          "observed_partitions",
+          "max_partitions",
+          "suppressed_partitions",
+          "differential_privacy"
         ],
         "type": "object"
       },
@@ -10221,6 +10306,19 @@
               "null"
             ]
           },
+          "differential_privacy": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "epsilon": {
+            "exclusiveMinimum": 0,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
           "format_preserving": {
             "type": [
               "boolean",
@@ -10298,6 +10396,13 @@
           "min": {
             "type": [
               "number",
+              "null"
+            ]
+          },
+          "min_partition_size": {
+            "minimum": 1,
+            "type": [
+              "integer",
               "null"
             ]
           },

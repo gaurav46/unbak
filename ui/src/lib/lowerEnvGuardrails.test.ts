@@ -37,6 +37,7 @@ const EXHAUSTIVE_COLUMN_ACTIONS: Record<ColumnAction, true> = {
   sequential_integer: true,
   random_number: true,
   template: true,
+  continuous: true,
 };
 
 describe('lowerEnvGuardrails', () => {
@@ -149,6 +150,35 @@ describe('lowerEnvGuardrails', () => {
     );
     expect(getLowerEnvForbiddenActionReason('categorical', 'secret')).toBe(
       'Blocked in lower-env: resampling can leak real secrets',
+    );
+    expect(getLowerEnvForbiddenActionReason('continuous', 'phi.direct')).toBe(
+      'Blocked in lower-env: enable Differential privacy for continuous on direct PHI',
+    );
+    expect(getLowerEnvForbiddenActionReason('continuous', 'secret')).toBe(
+      'Blocked in lower-env: enable Differential privacy for continuous on secret',
+    );
+  });
+
+  it('blocks non-DP continuous on restricted labels in lower-env but allows DP-enabled continuous', () => {
+    for (const label of ['phi.direct', 'free_text_possible_phi', 'secret'] as const) {
+      expect(isLowerEnvActionForbidden('lower-env', label, 'continuous', null)).toBe(true);
+      expect(
+        isLowerEnvActionForbidden('lower-env', label, 'continuous', {
+          differential_privacy: false,
+        }),
+      ).toBe(true);
+      expect(
+        isLowerEnvActionForbidden('lower-env', label, 'continuous', {
+          differential_privacy: true,
+          epsilon: 1.0,
+          min: 0,
+          max: 100,
+        }),
+      ).toBe(false);
+    }
+    expect(isLowerEnvActionForbidden('lower-env', 'confidential', 'continuous', null)).toBe(false);
+    expect(isLowerEnvActionForbidden('prod-analytics', 'phi.direct', 'continuous', null)).toBe(
+      false,
     );
   });
 

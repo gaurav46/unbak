@@ -178,11 +178,19 @@ pub const DEFAULT_MAX_CATEGORICAL_DISTINCT: usize = 10_000;
 /// Hard upper bound for `max_categories` on [`ColumnRule::Categorical`].
 pub const MAX_CATEGORICAL_DISTINCT_LIMIT: usize = 100_000;
 
-/// Default maximum distinct partition tuples tracked during partitioned [`ColumnRule::Categorical`] profiling.
+/// Default maximum distinct partition tuples tracked during partitioned [`ColumnRule::Categorical`]
+/// and [`ColumnRule::Continuous`] profiling.
 pub const DEFAULT_MAX_CATEGORICAL_PARTITIONS: usize = 1_024;
 
-/// Hard upper bound for `max_partitions` on [`ColumnRule::Categorical`].
+/// Hard upper bound for `max_partitions` on [`ColumnRule::Categorical`] and
+/// [`ColumnRule::Continuous`].
 pub const MAX_CATEGORICAL_PARTITIONS_LIMIT: usize = 10_000;
+
+/// Default Differential Privacy budget (`epsilon`) for [`ColumnRule::Continuous`] when DP is enabled.
+pub const DEFAULT_CONTINUOUS_EPSILON: f64 = 1.0;
+
+/// Default minimum partition row count for [`ColumnRule::Continuous`] when Differential Privacy is enabled.
+pub const DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE: usize = 25;
 
 /// Maximum number of custom category entries allowed in [`ColumnRule::CustomCategorical`].
 pub const MAX_CUSTOM_CATEGORIES: usize = 1_024;
@@ -261,7 +269,8 @@ pub fn validate_max_categories(
     Ok(limit)
 }
 
-/// Validate optional `max_partitions` bound for [`ColumnRule::Categorical`].
+/// Validate optional `max_partitions` bound for [`ColumnRule::Categorical`] or
+/// [`ColumnRule::Continuous`].
 ///
 /// # Errors
 /// Returns an actionable validation error string when `max_partitions` is `0` or exceeds
@@ -271,14 +280,38 @@ pub fn validate_max_partitions(
 ) -> std::result::Result<usize, String> {
     let limit = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
     if limit == 0 {
-        return Err("`categorical` max_partitions must be >= 1 (got 0)".to_owned());
+        return Err("max_partitions must be >= 1 (got 0)".to_owned());
     }
     if limit > MAX_CATEGORICAL_PARTITIONS_LIMIT {
         return Err(format!(
-            "`categorical` max_partitions must be <= {MAX_CATEGORICAL_PARTITIONS_LIMIT} (got {limit})"
+            "max_partitions must be <= {MAX_CATEGORICAL_PARTITIONS_LIMIT} (got {limit})"
         ));
     }
     Ok(limit)
+}
+
+/// Validate optional `epsilon` and `min_partition_size` bounds for [`ColumnRule::Continuous`].
+///
+/// # Errors
+/// Returns an actionable validation error string when `epsilon` is `<= 0.0` or non-finite, or when
+/// `min_partition_size` is `0`.
+pub fn validate_continuous_dp_params(
+    differential_privacy: bool,
+    epsilon: Option<f64>,
+    min_partition_size: Option<usize>,
+) -> std::result::Result<(), String> {
+    if let Some(eps) = epsilon
+        && (!eps.is_finite() || eps <= 0.0)
+    {
+        return Err(format!(
+            "`continuous` `epsilon` must be finite and > 0.0 (got {eps})"
+        ));
+    }
+    if let Some(0) = min_partition_size {
+        return Err("`continuous` `min_partition_size` must be >= 1 (got 0)".to_owned());
+    }
+    let _ = differential_privacy;
+    Ok(())
 }
 
 /// Synthetic data category produced by [`ColumnRule::Fake`].
@@ -798,6 +831,60 @@ pub enum ColumnRule {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         consistent_with: Option<String>,
     },
+    /// Two-pass partitioned multivariate Gaussian distribution fitting and synthesis for numeric
+    /// columns (`Int8`, `Int16`, `Int32`, `Int64`, `UInt8`, `Float32`, `Float64`, and `Decimal128`),
+    /// with optional cross-column `link_group` covariance preservation and Differential Privacy.
+    ///
+    /// Non-DP `continuous` is forbidden on `phi.direct`, `free_text_possible_phi`, and `secret`
+    /// columns in `lower-env`; enabling `differential_privacy: true` satisfies the lower-env
+    /// guardrail. Always permitted on `phi.quasi`, `pii`, `confidential`, and `public` columns.
+    Continuous {
+        /// Optional intra-table link group name so correlated numeric columns jointly fit and
+        /// sample a multivariate distribution.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        link_group: Option<String>,
+        /// Optional list of sibling column names used to partition distribution fitting.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        partition_by: Vec<String>,
+        /// Optional maximum number of distinct partition tuples tracked during profiling
+        /// (defaults to [`DEFAULT_MAX_CATEGORICAL_PARTITIONS`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_partitions: Option<usize>,
+        /// Optional inclusive lower clamp / DP clipping bound.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min: Option<FiniteF64>,
+        /// Optional inclusive upper clamp / DP clipping bound.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max: Option<FiniteF64>,
+        /// Enable Differential Privacy perturbation of sufficient statistics and small-partition
+        /// suppression when `true` (default: `false`).
+        #[serde(default)]
+        differential_privacy: bool,
+        /// Strictly positive finite Differential Privacy budget (`epsilon > 0.0`, defaults to
+        /// [`DEFAULT_CONTINUOUS_EPSILON`] when `differential_privacy` is `true`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        epsilon: Option<FiniteF64>,
+        /// Minimum number of rows required in a partition before emitting synthetic values when
+        /// `differential_privacy` is `true` (defaults to [`DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        min_partition_size: Option<usize>,
+        /// Produce deterministic per-entity output via HMAC-SHA256 using `key_ref` when `true`
+        /// (default: `false`).
+        #[serde(default)]
+        consistent: bool,
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`]; required when
+        /// `consistent` is `true`, omitted when `consistent` is `false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_ref: Option<String>,
+        /// Optional reference column in the same table used to seed deterministic sampling when
+        /// `consistent` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
+        /// Preserve existing `NULL` values when `true` (default: `true`); synthesize values for
+        /// `NULL` rows when `false` (except in DP-suppressed small partitions).
+        #[serde(default = "default_true")]
+        preserve_nulls: bool,
+    },
     /// Compose a string value from transformed sibling columns in the same row using a compiled
     /// Liquid-subset template expression.
     Template {
@@ -818,6 +905,7 @@ pub enum ColumnRule {
 /// Row-level filtering or conditional column override rule (plan §3.3).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[expect(clippy::large_enum_variant)]
 pub enum RowRule {
     /// Drop any row for which the predicate evaluates to `true`.
     ExcludeWhen(RowPredicate),

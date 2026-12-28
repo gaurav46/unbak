@@ -83,6 +83,8 @@ pub enum SemiStructuredLeafAction {
     SequentialInteger,
     /// Data-free bounded uniform random number generator (`random_number`).
     RandomNumber,
+    /// Two-pass `continuous` multivariate numeric synthesis (forbidden inside a semi-structured mask).
+    Continuous,
     /// Cross-column `template` composition (forbidden as a semi-structured leaf action).
     Template,
 }
@@ -111,6 +113,7 @@ impl SemiStructuredLeafAction {
             Self::CustomCategorical => "custom_categorical",
             Self::SequentialInteger => "sequential_integer",
             Self::RandomNumber => "random_number",
+            Self::Continuous => "continuous",
             Self::Template => "template",
         }
     }
@@ -151,6 +154,7 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
             ColumnRule::CustomCategorical { .. } => Self::CustomCategorical,
             ColumnRule::SequentialInteger { .. } => Self::SequentialInteger,
             ColumnRule::RandomNumber { .. } => Self::RandomNumber,
+            ColumnRule::Continuous { .. } => Self::Continuous,
             ColumnRule::Template { .. } => Self::Template,
         }
     }
@@ -200,6 +204,13 @@ pub enum SemiStructuredValidationError {
     },
     /// A path sub-rule attempted to use two-pass `categorical` inside a semi-structured mask.
     NestedCategoricalForbidden {
+        /// Outer semi-structured format (`Json` or `Xml`).
+        outer_format: SemiStructuredFormat,
+        /// Zero-based index into `path_rules`.
+        index: usize,
+    },
+    /// A path sub-rule attempted to use two-pass `continuous` inside a semi-structured mask.
+    NestedContinuousForbidden {
         /// Outer semi-structured format (`Json` or `Xml`).
         outer_format: SemiStructuredFormat,
         /// Zero-based index into `path_rules`.
@@ -287,6 +298,16 @@ impl fmt::Display for SemiStructuredValidationError {
                 write!(
                     f,
                     "cannot use `categorical` inside `{}` at path_rules[{index}]; use `custom_categorical` instead",
+                    outer_format.rule_label()
+                )
+            }
+            Self::NestedContinuousForbidden {
+                outer_format,
+                index,
+            } => {
+                write!(
+                    f,
+                    "cannot use `continuous` inside `{}` at path_rules[{index}]; use `noise` or `random_number` instead",
                     outer_format.rule_label()
                 )
             }
@@ -394,6 +415,12 @@ pub fn validate_semi_structured_path_entry(
     }
     if matches!(action, SemiStructuredLeafAction::Categorical) {
         return Err(SemiStructuredValidationError::NestedCategoricalForbidden {
+            outer_format: format,
+            index,
+        });
+    }
+    if matches!(action, SemiStructuredLeafAction::Continuous) {
+        return Err(SemiStructuredValidationError::NestedContinuousForbidden {
             outer_format: format,
             index,
         });

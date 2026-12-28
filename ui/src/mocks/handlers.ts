@@ -7535,6 +7535,99 @@ export const handlers: HttpHandler[] = [
       const partitionBy = colRule?.transform_params?.partition_by?.filter(
         (c) => c.trim().length > 0,
       );
+      if (colRule?.action === 'continuous') {
+        const maxPartitions = colRule.transform_params?.max_partitions ?? 1024;
+        const partitionCounts = new Map<string, number>();
+        if (partitionBy && partitionBy.length > 0) {
+          for (const row of sourceRows) {
+            const keyParts = partitionBy.map((partCol) => {
+              const val = row[partCol];
+              return val === undefined || val === null ? '\0NULL' : `\x01${val.length}:${val}`;
+            });
+            const tupleKey = keyParts.join('|');
+            partitionCounts.set(tupleKey, (partitionCounts.get(tupleKey) ?? 0) + 1);
+          }
+        }
+        const observedPartitions =
+          partitionBy && partitionBy.length > 0
+            ? partitionCounts.size
+            : sourceRows.length > 0
+              ? 1
+              : 0;
+        const dpEnabled = Boolean(colRule.transform_params?.differential_privacy);
+        const minPartSize = colRule.transform_params?.min_partition_size ?? 25;
+        let suppressedPartitions = 0;
+        if (dpEnabled && partitionBy && partitionBy.length > 0) {
+          for (const count of partitionCounts.values()) {
+            if (count < minPartSize) suppressedPartitions += 1;
+          }
+        }
+        const numericValues = sourceRows
+          .map((row) => Number(row[colRes.column]))
+          .filter((v) => Number.isFinite(v));
+        const mean =
+          numericValues.length > 0
+            ? numericValues.reduce((acc, v) => acc + v, 0) / numericValues.length
+            : 0;
+        const variance =
+          numericValues.length > 1
+            ? numericValues.reduce((acc, v) => acc + (v - mean) * (v - mean), 0) /
+              (numericValues.length - 1)
+            : 0;
+        const stdDev = Math.sqrt(Math.max(0, variance));
+        const linkGroup = colRule.transform_params?.link_group?.trim();
+        const correlations: { column_a: string; column_b: string; correlation: number }[] = [];
+        if (linkGroup) {
+          const siblingCols = tableRule.columns.filter(
+            (c) =>
+              c.column !== colRes.column &&
+              c.action === 'continuous' &&
+              c.transform_params?.link_group?.trim() === linkGroup,
+          );
+          for (const sib of siblingCols) {
+            const pairs: [number, number][] = [];
+            for (const row of sourceRows) {
+              const a = Number(row[colRes.column]);
+              const b = Number(row[sib.column]);
+              if (Number.isFinite(a) && Number.isFinite(b)) {
+                pairs.push([a, b]);
+              }
+            }
+            if (pairs.length >= 2) {
+              const meanA = pairs.reduce((acc, [a]) => acc + a, 0) / pairs.length;
+              const meanB = pairs.reduce((acc, [, b]) => acc + b, 0) / pairs.length;
+              let num = 0;
+              let denA = 0;
+              let denB = 0;
+              for (const [a, b] of pairs) {
+                const da = a - meanA;
+                const db = b - meanB;
+                num += da * db;
+                denA += da * da;
+                denB += db * db;
+              }
+              const denom = Math.sqrt(denA * denB);
+              const r = denom > 0 ? Math.max(-1, Math.min(1, num / denom)) : 0;
+              correlations.push({ column_a: colRes.column, column_b: sib.column, correlation: r });
+            } else {
+              correlations.push({ column_a: colRes.column, column_b: sib.column, correlation: 0 });
+            }
+          }
+        }
+        return {
+          ...colRes,
+          continuous_summary: {
+            observed_partitions: observedPartitions,
+            max_partitions: maxPartitions,
+            suppressed_partitions: suppressedPartitions,
+            mean: numericValues.length > 0 ? mean : null,
+            std_dev: numericValues.length > 0 ? stdDev : null,
+            differential_privacy: dpEnabled,
+            epsilon: dpEnabled ? (colRule.transform_params?.epsilon ?? 1.0) : null,
+            correlations,
+          },
+        };
+      }
       if (colRule?.action !== 'categorical' || !partitionBy || partitionBy.length === 0) {
         return colRes;
       }
@@ -14105,6 +14198,37 @@ function mockTransformSamples(
           : `${policyId}|${tableRef}|${column}|${input}|row-${idx}`;
         const pickIdx = Number.parseInt(deterministicHex(seed, 8), 16) % inputs.length;
         return { input, output: inputs[pickIdx] ?? inputs[0] ?? input };
+      }
+      case 'continuous': {
+        const numericInputs = inputs.map((v) => Number(v)).filter((v) => Number.isFinite(v));
+        const mean =
+          numericInputs.length > 0
+            ? numericInputs.reduce((acc, v) => acc + v, 0) / numericInputs.length
+            : 50;
+        const std =
+          numericInputs.length > 1
+            ? Math.sqrt(
+                numericInputs.reduce((acc, v) => acc + (v - mean) * (v - mean), 0) /
+                  (numericInputs.length - 1),
+              )
+            : 10;
+        const consistent = Boolean(params?.consistent);
+        const seed = consistent
+          ? `${policyId}|${keyName}|${tableRef}|${column}|${input}`
+          : `${policyId}|${tableRef}|${column}|${input}|row-${idx}`;
+        const u1 = Math.max(
+          1e-6,
+          (Number.parseInt(deterministicHex(seed, 8), 16) + 1) / 0x100000001,
+        );
+        const u2 = (Number.parseInt(deterministicHex(`${seed}:b`, 8), 16) + 1) / 0x100000001;
+        const z = Math.sqrt(-2 * Math.log(u1)) * Math.cos(2 * Math.PI * u2);
+        let sample = mean + z * std;
+        if (params?.min !== undefined && params.min !== null) sample = Math.max(params.min, sample);
+        if (params?.max !== undefined && params.max !== null) sample = Math.min(params.max, sample);
+        return {
+          input,
+          output: Number.isInteger(Number(input)) ? String(Math.round(sample)) : sample.toFixed(2),
+        };
       }
       case 'custom_categorical': {
         const entries = params?.values ?? [];

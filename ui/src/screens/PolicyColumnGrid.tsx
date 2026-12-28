@@ -148,7 +148,12 @@ export function computePolicyColumnRowHeight(
     fkStatus === 'inherited' && fkInheritance ? fkInheritance.inherited_action : col.action;
   const isForbidden =
     hasLowerEnvGuardrail &&
-    isLowerEnvActionForbidden(environment, col.classification, effectiveAction);
+    isLowerEnvActionForbidden(
+      environment,
+      col.classification,
+      effectiveAction,
+      col.transform_params,
+    );
 
   if (hasFkBadge) {
     if (isForbidden) return Math.max(estimateRowHeight, 96);
