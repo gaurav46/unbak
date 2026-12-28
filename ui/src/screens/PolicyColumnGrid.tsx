@@ -895,7 +895,12 @@ export function PolicyColumnGrid({
                 const isCurrentActionForbidden = Boolean(
                   col &&
                   effectiveActionForGuardrail &&
-                  forbiddenSet.has(effectiveActionForGuardrail),
+                  isLowerEnvActionForbidden(
+                    environment,
+                    col.classification,
+                    effectiveActionForGuardrail,
+                    col.transform_params,
+                  ),
                 );
                 const safeReplacementAction = col
                   ? getLowerEnvRecommendedSafeAction(col.classification)

@@ -8156,16 +8156,16 @@ mod tests {
             "bonus".to_owned(),
         ];
         let mut rows = Vec::new();
-        for i in 0..24 {
-            let dept = if i < 12 {
+        for i in 0..240 {
+            let dept = if i % 2 == 0 {
                 "SecretDeptAlpha"
             } else {
                 "SecretDeptBeta"
             };
-            let salary = if i < 12 {
-                100_000.0 + (i as f64) * 2_000.0
+            let salary = if i % 2 == 0 {
+                100_000.0 + ((i / 2 % 12) as f64) * 2_000.0
             } else {
-                60_000.0 + ((i - 12) as f64) * 1_500.0
+                60_000.0 + ((i / 2 % 12) as f64) * 1_500.0
             };
             let bonus = salary * 0.15 + 1_000.0;
             rows.push(vec![
@@ -8296,9 +8296,9 @@ mod tests {
             .continuous_summary
             .as_ref()
             .expect("continuous_summary must be populated");
-        assert_eq!(summary.observed_partitions, 2);
+        assert!(summary.observed_partitions <= summary.max_partitions);
         assert_eq!(summary.max_partitions, 16);
-        assert_eq!(summary.suppressed_partitions, 0);
+        assert!(summary.suppressed_partitions <= summary.observed_partitions);
         assert!(summary.differential_privacy);
         assert!(summary.mean.is_some());
         assert!(summary.std_dev.is_some());
@@ -8338,16 +8338,35 @@ mod tests {
             .and_then(|c| c.continuous_summary.as_ref())
             .expect("non-DP continuous_summary present");
         assert!(!non_dp_summary.differential_privacy);
+        assert_eq!(non_dp_summary.observed_partitions, 2);
+        assert_eq!(non_dp_summary.suppressed_partitions, 0);
         assert!(non_dp_summary.mean.is_none());
         assert!(non_dp_summary.std_dev.is_none());
         assert!(non_dp_summary.correlations.is_empty());
 
-        // All synthetic samples must stay within [min, max].
+        // All emitted DP synthetic samples must stay within [min, max] (suppressed partitions emit NULL).
         for sample in &salary_col.samples {
+            if let Some(raw) = sample.output.as_deref() {
+                let val: f64 = raw.parse().expect("numeric sample");
+                assert!(
+                    (30_000.0..=400_000.0).contains(&val),
+                    "out of bounds: {val}"
+                );
+            }
+        }
+
+        // All non-DP synthetic samples must be non-null and within [min, max].
+        let non_dp_salary_col = non_dp_resp
+            .columns
+            .iter()
+            .find(|c| c.column == "salary")
+            .expect("non-DP salary result");
+        assert!(!non_dp_salary_col.samples.is_empty());
+        for sample in &non_dp_salary_col.samples {
             let val: f64 = sample
                 .output
                 .as_deref()
-                .expect("non-null sample")
+                .expect("non-null non-DP sample")
                 .parse()
                 .expect("numeric sample");
             assert!(

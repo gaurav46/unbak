@@ -50,7 +50,7 @@ describe('lowerEnvGuardrails', () => {
     expect(new Set(POLICY_COLUMN_ACTIONS).size).toBe(allSchemaActions.length);
   });
 
-  it('forbids keep, generalize, cast, find_and_replace, noise, categorical, and non-DP continuous for phi.direct and free_text_possible_phi in lower-env', () => {
+  it('forbids keep, generalize, cast, find_and_replace, noise, and categorical unconditionally for phi.direct and free_text_possible_phi in lower-env', () => {
     expect(getLowerEnvForbiddenActions('lower-env', 'phi.direct')).toEqual([
       'keep',
       'generalize',
@@ -58,7 +58,6 @@ describe('lowerEnvGuardrails', () => {
       'find_and_replace',
       'noise',
       'categorical',
-      'continuous',
     ]);
     expect(getLowerEnvForbiddenActions('lower-env', 'free_text_possible_phi')).toEqual([
       'keep',
@@ -67,7 +66,6 @@ describe('lowerEnvGuardrails', () => {
       'find_and_replace',
       'noise',
       'categorical',
-      'continuous',
     ]);
   });
 
@@ -110,9 +108,19 @@ describe('lowerEnvGuardrails', () => {
       expect(getLowerEnvForbiddenActions('prod-analytics', label)).toEqual([]);
       for (const action of POLICY_COLUMN_ACTIONS) {
         expect(isLowerEnvActionForbidden('prod-analytics', label, action)).toBe(false);
-        expect(getLowerEnvForbiddenActions('lower-env', label).includes(action)).toBe(
-          isLowerEnvActionForbidden('lower-env', label, action),
-        );
+        // `continuous` is conditionally allowed on `phi.direct` / `free_text_possible_phi` when DP is enabled,
+        // so it is omitted from the unconditional `getLowerEnvForbiddenActions` list (matching server `forbidden_actions`),
+        // while `isLowerEnvActionForbidden(..., 'continuous')` without DP params still returns `true`.
+        const isConditionallyAllowedContinuous =
+          action === 'continuous' && (label === 'phi.direct' || label === 'free_text_possible_phi');
+        if (isConditionallyAllowedContinuous) {
+          expect(getLowerEnvForbiddenActions('lower-env', label).includes(action)).toBe(false);
+          expect(isLowerEnvActionForbidden('lower-env', label, action)).toBe(true);
+        } else {
+          expect(getLowerEnvForbiddenActions('lower-env', label).includes(action)).toBe(
+            isLowerEnvActionForbidden('lower-env', label, action),
+          );
+        }
       }
     }
   });
@@ -125,7 +133,6 @@ describe('lowerEnvGuardrails', () => {
       'find_and_replace',
       'noise',
       'categorical',
-      'continuous',
     ]);
     expect(getUnionLowerEnvForbiddenActions('lower-env', ['phi.direct', 'secret'])).toEqual([
       'keep',

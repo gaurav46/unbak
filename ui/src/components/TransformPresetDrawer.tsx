@@ -59,6 +59,7 @@ import {
   getLowerEnvForbiddenActions,
   getLowerEnvRecommendedSafeAction,
   getPresetLowerEnvBlockReason,
+  isLowerEnvActionForbidden,
 } from '../lib/lowerEnvGuardrails';
 import { POLICY_COLUMN_ACTIONS, POLICY_ROW_OVERRIDE_ACTIONS } from '../lib/policyJson';
 import { isModifiedClick, serializeRoute } from '../lib/router';
@@ -416,7 +417,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     () => new Set<ColumnAction>(lowerEnvForbiddenActions),
     [lowerEnvForbiddenActions],
   );
-  const isCurrentActionForbidden = lowerEnvForbiddenSet.has(effectiveRule.action);
+  const isCurrentActionForbidden = isLowerEnvActionForbidden(
+    environment,
+    effectiveRule.classification,
+    effectiveRule.action,
+    effectiveRule.transform_params,
+  );
   const safeReplacementAction = getLowerEnvRecommendedSafeAction(effectiveRule.classification);
   const blockedActionsHint = formatLowerEnvBlockedHint(lowerEnvForbiddenActions);
   const forbiddenActionReason = isCurrentActionForbidden

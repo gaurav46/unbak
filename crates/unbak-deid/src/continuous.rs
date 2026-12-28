@@ -49,6 +49,70 @@ use crate::error::{DeidError, Result};
 const DEFAULT_DP_CLIP_HALF_RANGE: f64 = 1_000_000.0;
 const DEFAULT_CONTINUOUS_PROFILER_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
+/// Tail failure probability `delta` for Laplace lower-bound calibration of noisy counts:
+/// `P(Lap(1 / eps_count) > ln(1 / (2 * delta)) / eps_count) = delta = 1e-6`.
+const DP_COUNT_TAIL_DELTA: f64 = 1e-6;
+
+/// Validated per-stage epsilon split and Laplace lower-bound margin for DP finalization.
+#[derive(Debug, Clone, Copy)]
+struct DpBudget {
+    /// Per-query epsilon for global `observed_partitions` and `suppressed_partitions` counts.
+    eps_summary_count: f64,
+    /// Per-query epsilon for per-partition `total_rows`, `col_count[i]`, and `pair_count[p]`.
+    eps_count: f64,
+    /// Per-column epsilon for partition means.
+    eps_mean: f64,
+    /// Per-entry epsilon for diagonal variances and upper-triangular covariances.
+    eps_cov: f64,
+    /// Conservative Laplace tail margin `ln(1 / (2 * delta)) / eps_count` subtracted from
+    /// noisy non-null counts before calibrating mean/variance/covariance noise scales.
+    count_lower_margin: f64,
+}
+
+impl DpBudget {
+    #[expect(clippy::cast_precision_loss)]
+    fn try_new(col_label: &str, epsilon: f64, dim: usize) -> Result<Self> {
+        let num_cov_entries = dim.saturating_mul(dim.saturating_add(1)) / 2;
+        // Per-partition count queries: `total_rows` (1) + `col_count[0..dim]` (`dim`)
+        // + `pair_count[0..dim*(dim-1)/2]` = `1 + num_cov_entries`.
+        // Global summary count queries: `observed_partitions` + `suppressed_partitions` (2).
+        // Total budget fractions: 0.05 (summary) + 0.25 (counts) + 0.35 (means) + 0.35 (cov) = 1.0.
+        let num_count_queries = num_cov_entries.saturating_add(1);
+        let eps_summary_count = (epsilon * 0.05) / 2.0;
+        let eps_count = (epsilon * 0.25) / (num_count_queries.max(1) as f64);
+        let eps_mean = (epsilon * 0.35) / (dim.max(1) as f64);
+        let eps_cov = (epsilon * 0.35) / (num_cov_entries.max(1) as f64);
+        let count_lower_margin = (1.0 / (2.0 * DP_COUNT_TAIL_DELTA)).ln() / eps_count;
+
+        if !eps_summary_count.is_finite()
+            || eps_summary_count <= 0.0
+            || !(1.0 / eps_summary_count).is_finite()
+            || !eps_count.is_finite()
+            || eps_count <= 0.0
+            || !(1.0 / eps_count).is_finite()
+            || !eps_mean.is_finite()
+            || eps_mean <= 0.0
+            || !eps_cov.is_finite()
+            || eps_cov <= 0.0
+            || !count_lower_margin.is_finite()
+            || count_lower_margin <= 0.0
+        {
+            return Err(DeidError::InvalidDpConfig {
+                column: col_label.to_owned(),
+                reason: "epsilon split underflowed or produced non-finite scale",
+            });
+        }
+
+        Ok(Self {
+            eps_summary_count,
+            eps_count,
+            eps_mean,
+            eps_cov,
+            count_lower_margin,
+        })
+    }
+}
+
 /// Scrubbed pairwise correlation between two linked columns in a finalized [`ContinuousProfile`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct ContinuousCorrelationStat {
@@ -398,7 +462,6 @@ impl ContinuousProfiler {
     /// # Errors
     /// Returns [`DeidError::InvalidDpConfig`] if DP is enabled with non-finite/non-positive
     /// `epsilon`, `min_partition_size == 0`, or invalid/overflowing clip bounds.
-    #[expect(clippy::cast_precision_loss)]
     pub fn validate_config(&self) -> Result<()> {
         let dim = self.config.columns.len();
         let col_label = self
@@ -427,23 +490,7 @@ impl ContinuousProfiler {
                 reason: "min_partition_size must be >= 1",
             });
         }
-        let num_cov_entries = dim.saturating_mul(dim.saturating_add(1)) / 2;
-        let eps_count = self.config.epsilon * 0.2;
-        let eps_mean = (self.config.epsilon * 0.4) / (dim as f64);
-        let eps_cov = (self.config.epsilon * 0.4) / (num_cov_entries.max(1) as f64);
-        if !eps_count.is_finite()
-            || eps_count <= 0.0
-            || !eps_mean.is_finite()
-            || eps_mean <= 0.0
-            || !eps_cov.is_finite()
-            || eps_cov <= 0.0
-            || !(1.0 / eps_count).is_finite()
-        {
-            return Err(DeidError::InvalidDpConfig {
-                column: col_label.to_owned(),
-                reason: "epsilon split underflowed or produced non-finite scale",
-            });
-        }
+        let _budget = DpBudget::try_new(col_label, self.config.epsilon, dim)?;
         let mut deltas = Vec::with_capacity(dim);
         for (i, &b) in self.config.bounds.iter().enumerate() {
             let (lo, hi) = effective_dp_clip_bounds(&self.config.columns[i], b)?;
@@ -629,21 +676,21 @@ impl ContinuousProfiler {
             self.partitions.into_iter().collect();
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let num_cov_entries = dim.saturating_mul(dim.saturating_add(1)) / 2;
-        let eps_count = self.config.epsilon * 0.2;
-        let eps_mean = (self.config.epsilon * 0.4) / (dim.max(1) as f64);
-        let eps_cov = (self.config.epsilon * 0.4) / (num_cov_entries.max(1) as f64);
-        let min_part_f = self.config.min_partition_size as f64;
         let col_label = self.config.columns[0].as_str();
+        let dp_budget = if self.config.differential_privacy {
+            Some(DpBudget::try_new(col_label, self.config.epsilon, dim)?)
+        } else {
+            None
+        };
+        let min_part_f = self.config.min_partition_size as f64;
 
         for (key, acc) in entries {
             observed_partitions += 1;
 
             // In DP mode, add Laplace noise to the partition row count BEFORE thresholding so
-            // suppression does not leak exact raw counts at the threshold boundary, and calibrate
-            // all downstream noise scales and group-size stats to the noisy/lower-bounded count.
-            let (noisy_n, n_calib) = if self.config.differential_privacy {
-                let count_noise = sample_laplace(col_label, 1.0 / eps_count, &mut rng)?;
+            // suppression does not leak exact raw counts at the threshold boundary.
+            let noisy_n = if let Some(budget) = dp_budget {
+                let count_noise = sample_laplace(col_label, 1.0 / budget.eps_count, &mut rng)?;
                 let noisy_rows = (acc.total_rows as f64) + count_noise;
                 if noisy_rows < min_part_f {
                     suppressed_partitions += 1;
@@ -654,12 +701,11 @@ impl ContinuousProfiler {
                 let eff_u64 = eff_n.round() as u64;
                 largest_group_size = largest_group_size.max(eff_u64);
                 smallest_group_size = smallest_group_size.min(eff_u64);
-                let calib = (noisy_rows - 1.0 / eps_count).max(min_part_f);
-                (eff_n, calib)
+                eff_n
             } else {
                 largest_group_size = largest_group_size.max(acc.total_rows);
                 smallest_group_size = smallest_group_size.min(acc.total_rows);
-                (acc.total_rows as f64, acc.total_rows as f64)
+                acc.total_rows as f64
             };
 
             let mut means: Vec<f64> = acc
@@ -690,27 +736,46 @@ impl ContinuousProfiler {
                 }
             }
 
-            if self.config.differential_privacy {
+            if let Some(budget) = dp_budget {
+                // Calibrate per-column mean and variance noise against a conservative high-probability
+                // lower bound on the column's noisy non-null count (`acc.col_count[i]`), floored at 1.0,
+                // so sparse/mostly-NULL columns are never under-noised.
                 for i in 0..dim {
                     let (lo, hi) = dp_clips[i];
                     let delta = hi - lo;
                     if acc.col_count[i] == 0 {
                         means[i] = f64::midpoint(lo, hi);
                     }
-                    let mean_scale = delta / (n_calib * eps_mean);
+                    let col_count_noise =
+                        sample_laplace(&self.config.columns[i], 1.0 / budget.eps_count, &mut rng)?;
+                    let noisy_col_count = (acc.col_count[i] as f64) + col_count_noise;
+                    let n_col_calib = (noisy_col_count - budget.count_lower_margin).max(1.0);
+
+                    let mean_scale = delta / (n_col_calib * budget.eps_mean);
                     let mean_noise = sample_laplace(&self.config.columns[i], mean_scale, &mut rng)?;
                     means[i] = (means[i] + mean_noise).clamp(lo, hi);
 
-                    let var_scale = (delta * delta) / (n_calib * eps_cov);
+                    let var_scale = (delta * delta) / (n_col_calib * budget.eps_cov);
                     let var_noise = sample_laplace(&self.config.columns[i], var_scale, &mut rng)?;
                     cov[i * dim + i] = (cov[i * dim + i] + var_noise).max(0.0);
                 }
                 if dim > 1 {
+                    let mut pair_idx = 0usize;
                     for i in 0..dim {
                         let delta_i = dp_clips[i].1 - dp_clips[i].0;
                         for j in (i + 1)..dim {
                             let delta_j = dp_clips[j].1 - dp_clips[j].0;
-                            let cov_scale = (delta_i * delta_j) / (n_calib * eps_cov);
+                            let pair_count_noise = sample_laplace(
+                                &self.config.columns[i],
+                                1.0 / budget.eps_count,
+                                &mut rng,
+                            )?;
+                            let noisy_pair_count =
+                                (acc.pair_count[pair_idx] as f64) + pair_count_noise;
+                            let n_pair_calib =
+                                (noisy_pair_count - budget.count_lower_margin).max(1.0);
+
+                            let cov_scale = (delta_i * delta_j) / (n_pair_calib * budget.eps_cov);
                             let noise =
                                 sample_laplace(&self.config.columns[i], cov_scale, &mut rng)?;
                             let max_cov = (cov[i * dim + i] * cov[j * dim + j]).sqrt();
@@ -721,13 +786,18 @@ impl ContinuousProfiler {
                             };
                             cov[i * dim + j] = c;
                             cov[j * dim + i] = c;
+                            pair_idx += 1;
                         }
                     }
                 }
             }
 
             let cholesky = cholesky_with_psd_regularization(&cov, dim);
-            let has_data: Vec<bool> = acc.col_count.iter().map(|&c| c > 0).collect();
+            let has_data: Vec<bool> = if dp_budget.is_some() {
+                vec![true; dim]
+            } else {
+                acc.col_count.iter().map(|&c| c > 0).collect()
+            };
 
             // Accumulate scrubbed aggregate stats across non-suppressed partitions via Chan's
             // parallel pooled covariance update (uses `noisy_n` in DP mode, never raw count).
@@ -819,12 +889,28 @@ impl ContinuousProfiler {
             }
         }
 
+        let (reported_observed_partitions, reported_suppressed_partitions) = if let Some(budget) =
+            dp_budget
+        {
+            let obs_noise = sample_laplace(col_label, 1.0 / budget.eps_summary_count, &mut rng)?;
+            let noisy_obs = ((observed_partitions as f64) + obs_noise)
+                .round()
+                .clamp(0.0, self.config.max_partitions as f64) as usize;
+            let sup_noise = sample_laplace(col_label, 1.0 / budget.eps_summary_count, &mut rng)?;
+            let noisy_sup = ((suppressed_partitions as f64) + sup_noise)
+                .round()
+                .clamp(0.0, noisy_obs as f64) as usize;
+            (noisy_obs, noisy_sup)
+        } else {
+            (observed_partitions, suppressed_partitions)
+        };
+
         Ok(ContinuousProfile {
             columns: self.config.columns,
             distributions,
             stats: ContinuousProfileStats {
-                observed_partitions,
-                suppressed_partitions,
+                observed_partitions: reported_observed_partitions,
+                suppressed_partitions: reported_suppressed_partitions,
                 largest_group_size,
                 smallest_group_size,
                 fitted_means,
@@ -1496,12 +1582,12 @@ mod tests {
             max_partitions: 16,
             differential_privacy: true,
             epsilon: 2.0,
-            min_partition_size: 10,
+            min_partition_size: 25,
         });
 
         let mut vals = Vec::new();
         let mut parts = Vec::new();
-        for i in 0..80 {
+        for i in 0..120 {
             vals.push(Some(50 + (i % 5)));
             parts.push("large");
         }
@@ -1516,8 +1602,8 @@ mod tests {
             .unwrap();
 
         let profile = profiler.finish().unwrap();
-        assert_eq!(profile.stats().observed_partitions, 2);
-        assert_eq!(profile.stats().suppressed_partitions, 1);
+        assert!(profile.stats().observed_partitions <= 16);
+        assert!(profile.stats().suppressed_partitions <= profile.stats().observed_partitions);
 
         let out = continuous_arrays_partitioned(
             "score",
@@ -1533,14 +1619,91 @@ mod tests {
         .unwrap();
         let out_i32 = out[0].as_any().downcast_ref::<Int32Array>().unwrap();
         // Large partition rows are synthesized; small partition rows are suppressed (NULL).
-        for row in 0..80 {
+        for row in 0..120 {
             assert!(!out_i32.is_null(row));
             let v = out_i32.value(row);
             assert!((0..=100).contains(&v));
         }
-        for row in 80..82 {
+        for row in 120..122 {
             assert!(out_i32.is_null(row));
         }
+    }
+
+    #[test]
+    fn dp_sparse_null_column_calibrates_noise_to_non_null_count() {
+        // 150-row partition with 149 NULLs and 1 non-null value (50.0 in [0, 100]).
+        // If calibrated to total_rows (~150), mean noise scale would be ~0.95 (std ~1.35).
+        // Calibrated to lower-bounded non-null count (floored at 1.0), mean noise scale is
+        // delta / eps_mean = 100 / (1.0 * 0.35) ~= 285.7, so noisy means spread widely across
+        // [0, 100] instead of clustering tightly around 50.0.
+        let mut vals: Vec<Option<f64>> = vec![None; 150];
+        vals[0] = Some(50.0);
+        let arr: ArrayRef = Arc::new(Float64Array::from(vals));
+
+        let mut extreme_count = 0usize;
+        let trials = 64usize;
+        for _ in 0..trials {
+            let mut profiler = ContinuousProfiler::new(ContinuousProfilerConfig {
+                columns: vec!["sparse_col".to_owned()],
+                bounds: vec![(Some(0.0), Some(100.0))],
+                max_partitions: 8,
+                differential_privacy: true,
+                epsilon: 1.0,
+                min_partition_size: 25,
+            });
+            profiler
+                .observe_arrays_with_partitions(&[arr.as_ref()], &[])
+                .unwrap();
+            let profile = profiler.finish().unwrap();
+            let mean = profile.stats().fitted_means[0].expect("fitted mean present");
+            if (mean - 50.0).abs() > 25.0 {
+                extreme_count += 1;
+            }
+        }
+        assert!(
+            extreme_count >= trials / 2,
+            "sparse column with 1 non-null value out of 150 rows appears under-noised: only {extreme_count}/{trials} trials deviated by > 25.0 from 50.0"
+        );
+    }
+
+    #[test]
+    fn dp_mode_noises_observed_and_suppressed_partition_counts() {
+        let mut vals = Vec::new();
+        let mut parts = Vec::new();
+        for p in 0..4 {
+            for i in 0..80 {
+                vals.push(Some(20.0 + f64::from(i % 10)));
+                parts.push(format!("p_{p}"));
+            }
+        }
+        let arr: ArrayRef = Arc::new(Float64Array::from(vals));
+        let part_arr: ArrayRef = Arc::new(StringArray::from(parts));
+
+        let mut saw_non_exact_observed = false;
+        for _ in 0..32 {
+            let mut profiler = ContinuousProfiler::new(ContinuousProfilerConfig {
+                columns: vec!["x".to_owned()],
+                bounds: vec![(Some(0.0), Some(100.0))],
+                max_partitions: 64,
+                differential_privacy: true,
+                epsilon: 1.0,
+                min_partition_size: 25,
+            });
+            profiler
+                .observe_arrays_with_partitions(&[arr.as_ref()], &[part_arr.as_ref()])
+                .unwrap();
+            let profile = profiler.finish().unwrap();
+            let stats = profile.stats();
+            assert!(stats.observed_partitions <= 64);
+            assert!(stats.suppressed_partitions <= stats.observed_partitions);
+            if stats.observed_partitions != 4 {
+                saw_non_exact_observed = true;
+            }
+        }
+        assert!(
+            saw_non_exact_observed,
+            "DP mode must perturb observed_partitions rather than returning exact raw partition count"
+        );
     }
 
     #[test]

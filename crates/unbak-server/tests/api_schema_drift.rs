@@ -1728,7 +1728,7 @@ async fn preview_schema_changes_for_draft_authoritative_rules_and_apply_parity()
         ]
     );
 
-    // Secret: default Drop, forbids Keep, Redact, Generalize, Cast, Noise, Categorical.
+    // Secret: default Drop, forbids Keep, Redact, Generalize, Cast, FindAndReplace, Noise, Categorical, Continuous.
     let secret_row = row_by_col("signing_secret");
     assert_eq!(secret_row.classification, Some(ClassificationLabel::Secret));
     assert_eq!(secret_row.default_action, Some(ColumnAction::Drop));
@@ -1742,6 +1742,7 @@ async fn preview_schema_changes_for_draft_authoritative_rules_and_apply_parity()
             ColumnAction::FindAndReplace,
             ColumnAction::Noise,
             ColumnAction::Categorical,
+            ColumnAction::Continuous,
         ]
     );
 

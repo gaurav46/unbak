@@ -16,41 +16,21 @@ const MIN_LOWER_ENV_CONTINUOUS_PARTITION_SIZE = 25;
 const DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE = 25;
 
 /**
- * Authoritative lower-env forbidden actions per classification label, mirroring
- * `is_lower_env_action_forbidden_with_params` and `forbidden_actions_for_column` in
- * `crates/unbak-server/src/store.rs` and `enforce_lower_env_rule` in
- * `crates/unbak-policy/src/compiler.rs`.
+ * Actions that are unconditionally forbidden for `label` in `lower-env` regardless of
+ * `transform_params`, mirroring `is_lower_env_action_forbidden` and
+ * `forbidden_actions_for_column` in `crates/unbak-server/src/store.rs`.
+ *
+ * Note: `continuous` is conditionally allowed on `phi.direct` and `free_text_possible_phi`
+ * when Differential Privacy is enabled with valid `lower-env` bounds, so it is only
+ * unconditionally forbidden on `secret`.
  */
-export function isLowerEnvActionForbidden(
+function isLowerEnvActionUnconditionallyForbidden(
   environment: PolicyEnvironment,
   label: ClassificationLabel | null | undefined,
   action: ColumnAction,
-  transformParams?: TransformParams | null,
 ): boolean {
   if (environment !== 'lower-env' || !label) return false;
   if (label === 'phi.direct' || label === 'free_text_possible_phi') {
-    if (action === 'continuous') {
-      if (transformParams?.differential_privacy !== true) {
-        return true;
-      }
-      const eps = transformParams.epsilon ?? DEFAULT_CONTINUOUS_EPSILON;
-      const minPart = transformParams.min_partition_size ?? DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE;
-      if (
-        !Number.isFinite(eps) ||
-        eps < MIN_CONTINUOUS_EPSILON ||
-        eps > MAX_LOWER_ENV_CONTINUOUS_EPSILON
-      ) {
-        return true;
-      }
-      if (
-        !Number.isInteger(minPart) ||
-        minPart < MIN_LOWER_ENV_CONTINUOUS_PARTITION_SIZE ||
-        minPart > MAX_CONTINUOUS_PARTITION_SIZE
-      ) {
-        return true;
-      }
-      return false;
-    }
     return (
       action === 'keep' ||
       action === 'generalize' ||
@@ -75,23 +55,66 @@ export function isLowerEnvActionForbidden(
   return false;
 }
 
+/**
+ * Authoritative lower-env forbidden check for `(label, action, transformParams)`, mirroring
+ * `is_lower_env_action_forbidden_with_params` in `crates/unbak-server/src/store.rs` and
+ * `enforce_lower_env_rule` in `crates/unbak-policy/src/compiler.rs`.
+ */
+export function isLowerEnvActionForbidden(
+  environment: PolicyEnvironment,
+  label: ClassificationLabel | null | undefined,
+  action: ColumnAction,
+  transformParams?: TransformParams | null,
+): boolean {
+  if (isLowerEnvActionUnconditionallyForbidden(environment, label, action)) {
+    return true;
+  }
+  if (
+    environment === 'lower-env' &&
+    action === 'continuous' &&
+    (label === 'phi.direct' || label === 'free_text_possible_phi')
+  ) {
+    if (transformParams?.differential_privacy !== true) {
+      return true;
+    }
+    const eps = transformParams.epsilon ?? DEFAULT_CONTINUOUS_EPSILON;
+    const minPart = transformParams.min_partition_size ?? DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE;
+    if (
+      !Number.isFinite(eps) ||
+      eps < MIN_CONTINUOUS_EPSILON ||
+      eps > MAX_LOWER_ENV_CONTINUOUS_EPSILON
+    ) {
+      return true;
+    }
+    if (
+      !Number.isInteger(minPart) ||
+      minPart < MIN_LOWER_ENV_CONTINUOUS_PARTITION_SIZE ||
+      minPart > MAX_CONTINUOUS_PARTITION_SIZE
+    ) {
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
 const EMPTY_FORBIDDEN_ACTIONS: readonly ColumnAction[] = Object.freeze([]);
 
 const LOWER_ENV_FORBIDDEN_BY_LABEL: Readonly<Record<ClassificationLabel, readonly ColumnAction[]>> =
   {
     'phi.direct': Object.freeze(
       POLICY_COLUMN_ACTIONS.filter((action) =>
-        isLowerEnvActionForbidden('lower-env', 'phi.direct', action),
+        isLowerEnvActionUnconditionallyForbidden('lower-env', 'phi.direct', action),
       ),
     ),
     free_text_possible_phi: Object.freeze(
       POLICY_COLUMN_ACTIONS.filter((action) =>
-        isLowerEnvActionForbidden('lower-env', 'free_text_possible_phi', action),
+        isLowerEnvActionUnconditionallyForbidden('lower-env', 'free_text_possible_phi', action),
       ),
     ),
     secret: Object.freeze(
       POLICY_COLUMN_ACTIONS.filter((action) =>
-        isLowerEnvActionForbidden('lower-env', 'secret', action),
+        isLowerEnvActionUnconditionallyForbidden('lower-env', 'secret', action),
       ),
     ),
     'phi.quasi': EMPTY_FORBIDDEN_ACTIONS,

@@ -11553,6 +11553,7 @@ mod tests {
                 ColumnAction::FindAndReplace,
                 ColumnAction::Noise,
                 ColumnAction::Categorical,
+                ColumnAction::Continuous,
             ]
         );
 
