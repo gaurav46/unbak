@@ -496,6 +496,7 @@ cargo bench -p source-mssql-bak --bench selective_windowed_backpressure
 cargo bench -p source-mssql-bak --bench multi_partition_range_read
 cargo bench -p source-postgres --bench pgcopy_stream_decode
 cargo bench -p source-postgres --bench spawn_blocking_decode
+cargo bench -p source-postgres --bench wal_cdc_spawn_blocking
 cargo bench -p sink-clickhouse --bench coalescing_throughput
 cargo bench -p sink-iceberg --bench distributed_commit_throughput
 cargo bench -p sink-iceberg --bench partition_writer_throughput

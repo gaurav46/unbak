@@ -22,7 +22,9 @@ use arrow_array::{ArrayRef, BooleanArray, Int64Array, OffsetSizeTrait, RecordBat
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use futures::Stream;
 use tokio_util::sync::CancellationToken;
-use unbak_core::{ByteBudget, TableId, format_pg_lsn};
+use unbak_core::{
+    BudgetPermit, ByteBudget, Error as CoreError, Result as CoreResult, TableId, format_pg_lsn,
+};
 use unbak_policy::WalDeleteMode;
 
 use crate::copy_binary::MAX_FIELD_BYTES;
@@ -743,7 +745,7 @@ pub struct WalCdcBatchDecoder {
     /// Shared worker `ByteBudget` enforcing bounded WAL memory.
     budget: Arc<ByteBudget>,
     /// Budget permits held for currently buffered rows (dropped on flush).
-    held_permits: Vec<unbak_core::BudgetPermit>,
+    held_permits: Vec<BudgetPermit>,
 }
 
 struct RelationBinding {
@@ -821,29 +823,7 @@ impl WalCdcBatchDecoder {
                 columns,
                 ..
             } => {
-                if !self.relations.contains_key(&relation_id)
-                    && self.relations.len() >= MAX_WAL_RELATIONS
-                {
-                    return Err(PgSourceError::LimitExceeded {
-                        offset: 0,
-                        reason: format!(
-                            "pgoutput relation cache exceeded maximum of {MAX_WAL_RELATIONS} entries"
-                        ),
-                    });
-                }
-                let rel_table = TableId::new(namespace, name);
-                let col_indices = self
-                    .projected_columns
-                    .iter()
-                    .map(|proj_name| columns.iter().position(|c| c.name == *proj_name))
-                    .collect();
-                self.relations.insert(
-                    relation_id,
-                    RelationBinding {
-                        table: rel_table,
-                        col_indices,
-                    },
-                );
+                self.handle_relation(relation_id, namespace, name, &columns)?;
                 Ok(Vec::new())
             }
             PgOutputMessage::Insert { relation_id, tuple } => {
@@ -888,19 +868,179 @@ impl WalCdcBatchDecoder {
                     .await
             }
             PgOutputMessage::Truncate { relation_ids, .. } => {
-                if relation_ids.iter().any(|rel_id| {
-                    self.relations
-                        .get(rel_id)
-                        .is_some_and(|binding| binding.table == self.table)
-                }) {
-                    return Err(PgSourceError::UnsupportedWalTruncate {
-                        table: self.table.to_string(),
-                    });
-                }
+                self.handle_truncate(&relation_ids)?;
                 Ok(Vec::new())
             }
             PgOutputMessage::Begin { .. } | PgOutputMessage::Commit { .. } => Ok(Vec::new()),
         }
+    }
+
+    /// Blocking variant of [`Self::push_message`] intended for execution inside a dedicated
+    /// `tokio::task::spawn_blocking` worker thread.
+    ///
+    /// Takes ownership of `msg` and its raw payload `msg_permit` so raw wire bytes are freed
+    /// immediately after `pgoutput` decoding and `msg_permit` is released before any FIFO
+    /// `ByteBudget` wait or downstream batch emit (`on_batch`).
+    ///
+    /// Returns `Ok(true)` to continue streaming or `Ok(false)` if `on_batch` indicated the
+    /// downstream channel closed or was cancelled.
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn push_message_blocking<F>(
+        &mut self,
+        handle: &tokio::runtime::Handle,
+        msg: PgWalMessage,
+        mut msg_permit: Option<BudgetPermit>,
+        chunk_permit: &mut Option<BudgetPermit>,
+        remaining_chunk_bytes: usize,
+        cancel: &CancellationToken,
+        mut on_batch: F,
+    ) -> CoreResult<bool>
+    where
+        F: FnMut(RecordBatch, u64) -> CoreResult<bool>,
+    {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let lsn = msg.lsn;
+        let decoded = decode_pgoutput_message(&msg.payload).map_err(CoreError::from)?;
+        drop(msg);
+
+        match decoded {
+            PgOutputMessage::Relation {
+                relation_id,
+                namespace,
+                name,
+                columns,
+                ..
+            } => {
+                drop(msg_permit);
+                self.handle_relation(relation_id, namespace, name, &columns)
+                    .map_err(CoreError::from)?;
+                Ok(true)
+            }
+            PgOutputMessage::Insert { relation_id, tuple } => self.buffer_tuple_blocking(
+                handle,
+                relation_id,
+                &tuple,
+                None,
+                lsn,
+                false,
+                &mut msg_permit,
+                chunk_permit,
+                remaining_chunk_bytes,
+                cancel,
+                &mut on_batch,
+            ),
+            PgOutputMessage::Update {
+                relation_id,
+                old_tuple,
+                new_tuple,
+                ..
+            } => {
+                if let Some(ref old) = old_tuple
+                    && self.primary_key_changed(relation_id, old, &new_tuple)
+                    && !self.buffer_tuple_blocking(
+                        handle,
+                        relation_id,
+                        old,
+                        None,
+                        lsn,
+                        true,
+                        &mut msg_permit,
+                        chunk_permit,
+                        remaining_chunk_bytes,
+                        cancel,
+                        &mut on_batch,
+                    )?
+                {
+                    return Ok(false);
+                }
+                self.buffer_tuple_blocking(
+                    handle,
+                    relation_id,
+                    &new_tuple,
+                    old_tuple.as_deref(),
+                    lsn,
+                    false,
+                    &mut msg_permit,
+                    chunk_permit,
+                    remaining_chunk_bytes,
+                    cancel,
+                    &mut on_batch,
+                )
+            }
+            PgOutputMessage::Delete {
+                relation_id,
+                old_tuple,
+                ..
+            } => self.buffer_tuple_blocking(
+                handle,
+                relation_id,
+                &old_tuple,
+                None,
+                lsn,
+                true,
+                &mut msg_permit,
+                chunk_permit,
+                remaining_chunk_bytes,
+                cancel,
+                &mut on_batch,
+            ),
+            PgOutputMessage::Truncate { relation_ids, .. } => {
+                drop(msg_permit);
+                self.handle_truncate(&relation_ids)
+                    .map_err(CoreError::from)?;
+                Ok(true)
+            }
+            PgOutputMessage::Begin { .. } | PgOutputMessage::Commit { .. } => {
+                drop(msg_permit);
+                Ok(true)
+            }
+        }
+    }
+
+    fn handle_relation(
+        &mut self,
+        relation_id: u32,
+        namespace: String,
+        name: String,
+        columns: &[PgOutputColumn],
+    ) -> PgResult<()> {
+        if !self.relations.contains_key(&relation_id) && self.relations.len() >= MAX_WAL_RELATIONS {
+            return Err(PgSourceError::LimitExceeded {
+                offset: 0,
+                reason: format!(
+                    "pgoutput relation cache exceeded maximum of {MAX_WAL_RELATIONS} entries"
+                ),
+            });
+        }
+        let rel_table = TableId::new(namespace, name);
+        let col_indices = self
+            .projected_columns
+            .iter()
+            .map(|proj_name| columns.iter().position(|c| c.name == *proj_name))
+            .collect();
+        self.relations.insert(
+            relation_id,
+            RelationBinding {
+                table: rel_table,
+                col_indices,
+            },
+        );
+        Ok(())
+    }
+
+    fn handle_truncate(&self, relation_ids: &[u32]) -> PgResult<()> {
+        if relation_ids.iter().any(|rel_id| {
+            self.relations
+                .get(rel_id)
+                .is_some_and(|binding| binding.table == self.table)
+        }) {
+            return Err(PgSourceError::UnsupportedWalTruncate {
+                table: self.table.to_string(),
+            });
+        }
+        Ok(())
     }
 
     /// Flush any remaining buffered WAL rows into a final `(RecordBatch, max_lsn)`.
@@ -946,20 +1086,19 @@ impl WalCdcBatchDecoder {
         })
     }
 
-    async fn buffer_tuple(
-        &mut self,
+    fn prepare_buffered_row(
+        &self,
         relation_id: u32,
         tuple: &[PgTupleColumn],
         fallback_old_tuple: Option<&[PgTupleColumn]>,
         lsn: u64,
         is_deleted: bool,
-        cancel: &CancellationToken,
-    ) -> PgResult<Vec<(RecordBatch, u64)>> {
+    ) -> PgResult<Option<(DecodedWalRow, usize)>> {
         let Some(binding) = self.relations.get(&relation_id) else {
-            return Ok(Vec::new());
+            return Ok(None);
         };
         if binding.table != self.table {
-            return Ok(Vec::new());
+            return Ok(None);
         }
         let version = i64::try_from(lsn).map_err(|_| PgSourceError::MalformedWalMessage {
             offset: 0,
@@ -996,6 +1135,31 @@ impl WalCdcBatchDecoder {
             projected_vals.push(val);
         }
 
+        Ok(Some((
+            DecodedWalRow {
+                values: projected_vals,
+                lsn: version,
+                is_deleted,
+            },
+            row_bytes,
+        )))
+    }
+
+    async fn buffer_tuple(
+        &mut self,
+        relation_id: u32,
+        tuple: &[PgTupleColumn],
+        fallback_old_tuple: Option<&[PgTupleColumn]>,
+        lsn: u64,
+        is_deleted: bool,
+        cancel: &CancellationToken,
+    ) -> PgResult<Vec<(RecordBatch, u64)>> {
+        let Some((row, row_bytes)) =
+            self.prepare_buffered_row(relation_id, tuple, fallback_old_tuple, lsn, is_deleted)?
+        else {
+            return Ok(Vec::new());
+        };
+
         let mut flushed = Vec::new();
         let permit = if let Some(permit) = self.budget.try_acquire(row_bytes)? {
             permit
@@ -1010,11 +1174,7 @@ impl WalCdcBatchDecoder {
             self.budget.acquire_cancellable(row_bytes, cancel).await?
         };
         self.held_permits.push(permit);
-        self.buffered_rows.push(DecodedWalRow {
-            values: projected_vals,
-            lsn: version,
-            is_deleted,
-        });
+        self.buffered_rows.push(row);
         self.buffered_bytes = self.buffered_bytes.saturating_add(row_bytes);
         self.last_buffered_lsn = Some(self.last_buffered_lsn.map_or(lsn, |prev| prev.max(lsn)));
 
@@ -1024,6 +1184,125 @@ impl WalCdcBatchDecoder {
             flushed.push(batch);
         }
         Ok(flushed)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn buffer_tuple_blocking<F>(
+        &mut self,
+        handle: &tokio::runtime::Handle,
+        relation_id: u32,
+        tuple: &[PgTupleColumn],
+        fallback_old_tuple: Option<&[PgTupleColumn]>,
+        lsn: u64,
+        is_deleted: bool,
+        msg_permit: &mut Option<BudgetPermit>,
+        chunk_permit: &mut Option<BudgetPermit>,
+        remaining_chunk_bytes: usize,
+        cancel: &CancellationToken,
+        on_batch: &mut F,
+    ) -> CoreResult<bool>
+    where
+        F: FnMut(RecordBatch, u64) -> CoreResult<bool>,
+    {
+        let Some((row, row_bytes)) = self
+            .prepare_buffered_row(relation_id, tuple, fallback_old_tuple, lsn, is_deleted)
+            .map_err(CoreError::from)?
+        else {
+            return Ok(true);
+        };
+
+        let Some(permit) = self.acquire_row_permit_blocking(
+            handle,
+            row_bytes,
+            msg_permit,
+            chunk_permit,
+            remaining_chunk_bytes,
+            cancel,
+            on_batch,
+        )?
+        else {
+            return Ok(false);
+        };
+
+        self.held_permits.push(permit);
+        self.buffered_rows.push(row);
+        self.buffered_bytes = self.buffered_bytes.saturating_add(row_bytes);
+        self.last_buffered_lsn = Some(self.last_buffered_lsn.map_or(lsn, |prev| prev.max(lsn)));
+
+        if self.buffered_bytes >= self.target_batch_bytes
+            && let Some((batch, max_lsn)) = self.flush_buffered().map_err(CoreError::from)?
+        {
+            // Release all raw message permits before awaiting downstream batch permits.
+            drop(msg_permit.take());
+            drop(chunk_permit.take());
+            if !on_batch(batch, max_lsn)? {
+                return Ok(false);
+            }
+            if remaining_chunk_bytes > 0 {
+                *chunk_permit = Some(
+                    handle.block_on(
+                        self.budget
+                            .acquire_cancellable(remaining_chunk_bytes, cancel),
+                    )?,
+                );
+            }
+        }
+        Ok(true)
+    }
+
+    #[expect(clippy::too_many_arguments)]
+    fn acquire_row_permit_blocking<F>(
+        &mut self,
+        handle: &tokio::runtime::Handle,
+        row_bytes: usize,
+        msg_permit: &mut Option<BudgetPermit>,
+        chunk_permit: &mut Option<BudgetPermit>,
+        remaining_chunk_bytes: usize,
+        cancel: &CancellationToken,
+        on_batch: &mut F,
+    ) -> CoreResult<Option<BudgetPermit>>
+    where
+        F: FnMut(RecordBatch, u64) -> CoreResult<bool>,
+    {
+        if let Some(mut permit) = msg_permit.take() {
+            if permit.bytes() >= row_bytes {
+                let excess = permit.bytes() - row_bytes;
+                if excess > 0 {
+                    permit.release(excess)?;
+                }
+                return Ok(Some(permit));
+            }
+            let shortfall = row_bytes - permit.bytes();
+            if let Some(extra) = self.budget.try_acquire(shortfall)? {
+                permit.merge(extra)?;
+                return Ok(Some(permit));
+            }
+            // Drop raw message permit before flushing or blocking on the FIFO ByteBudget.
+            drop(permit);
+        } else if let Some(permit) = self.budget.try_acquire(row_bytes)? {
+            return Ok(Some(permit));
+        }
+
+        // Release remaining chunk permit before flushing or blocking to prevent FIFO hold-and-wait.
+        drop(chunk_permit.take());
+
+        if !self.buffered_rows.is_empty()
+            && let Some((batch, max_lsn)) = self.flush_buffered().map_err(CoreError::from)?
+            && !on_batch(batch, max_lsn)?
+        {
+            return Ok(None);
+        }
+
+        if remaining_chunk_bytes == 0 {
+            let permit = handle.block_on(self.budget.acquire_cancellable(row_bytes, cancel))?;
+            return Ok(Some(permit));
+        }
+
+        let total = row_bytes.saturating_add(remaining_chunk_bytes);
+        let mut combined = handle.block_on(self.budget.acquire_cancellable(total, cancel))?;
+        let row_permit = combined.split(row_bytes)?;
+        *chunk_permit = Some(combined);
+        Ok(Some(row_permit))
     }
 
     fn flush_buffered(&mut self) -> PgResult<Option<(RecordBatch, u64)>> {
