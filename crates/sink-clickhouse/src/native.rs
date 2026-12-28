@@ -19,7 +19,7 @@ use arrow_array::types::{BinaryType, ByteArrayType, LargeBinaryType, LargeUtf8Ty
 use arrow_array::{
     Array, ArrowPrimitiveType, BooleanArray, Date32Array, Decimal128Array, FixedSizeBinaryArray,
     Float32Array, Float64Array, GenericByteArray, Int8Array, Int16Array, Int32Array, Int64Array,
-    PrimitiveArray, RecordBatch, Time64NanosecondArray, TimestampMicrosecondArray,
+    OffsetSizeTrait, PrimitiveArray, RecordBatch, Time64NanosecondArray, TimestampMicrosecondArray,
     TimestampNanosecondArray, UInt8Array,
 };
 use arrow_schema::{Field, SchemaRef};
@@ -892,28 +892,250 @@ fn validate_fixed_size_binary<'a>(
     Ok((arr, width))
 }
 
-fn compute_varlen_payload_len<T>(
+#[cold]
+#[inline(never)]
+fn invalid_varlen_offset_err(col_name: &str) -> Error {
+    Error::data(
+        "encode_record_batch",
+        format!("column `{col_name}` has invalid or out-of-bounds byte offsets"),
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn short_varlen_column_err(col_name: &str, actual_len: usize, num_rows: usize) -> Error {
+    Error::data(
+        "encode_record_batch",
+        format!("column `{col_name}` has fewer rows ({actual_len}) than expected ({num_rows})"),
+    )
+}
+
+#[inline]
+fn offset_to_isize<O: OffsetSizeTrait>(offset: O) -> isize {
+    offset.to_isize().unwrap_or(-1)
+}
+
+#[inline]
+fn offset_to_usize<O: OffsetSizeTrait>(offset: O, col_name: &str) -> Result<usize> {
+    offset
+        .to_isize()
+        .and_then(|v| usize::try_from(v).ok())
+        .ok_or_else(|| invalid_varlen_offset_err(col_name))
+}
+
+#[cold]
+#[inline(never)]
+fn write_varlen_slice_long(slice: &[u8], out: &mut Vec<u8>) {
+    write_leb128_u64(slice.len() as u64, out);
+    out.extend_from_slice(slice);
+}
+
+#[inline]
+fn write_varlen_slice_reserved(slice: &[u8], out: &mut Vec<u8>) {
+    let len = slice.len();
+    if let Ok(short_len) = u8::try_from(len)
+        && short_len < 0x80
+    {
+        out.push(short_len);
+        out.extend_from_slice(slice);
+    } else {
+        write_varlen_slice_long(slice, out);
+    }
+}
+
+fn compute_varlen_payload_len_for_array<T: ByteArrayType>(
+    arr: &GenericByteArray<T>,
+    col_name: &str,
+    num_rows: usize,
+    len_label: &'static str,
+) -> Result<usize> {
+    if num_rows == 0 {
+        return Ok(0);
+    }
+
+    let null_count = arr.null_count();
+    if arr.len() == num_rows && null_count == num_rows {
+        return Ok(num_rows);
+    }
+
+    let offsets = arr
+        .value_offsets()
+        .get(..=num_rows)
+        .ok_or_else(|| short_varlen_column_err(col_name, arr.len(), num_rows))?;
+    let data_len = arr.value_data().len();
+
+    let first = offsets
+        .first()
+        .copied()
+        .ok_or_else(|| Error::bug("validated varlen offsets slice is empty"))?;
+    let last = offsets
+        .last()
+        .copied()
+        .ok_or_else(|| Error::bug("validated varlen offsets slice is empty"))?;
+    let first_pos = offset_to_usize(first, col_name)?;
+    let last_pos = offset_to_usize(last, col_name)?;
+    if last_pos > data_len || first_pos > last_pos {
+        return Err(invalid_varlen_offset_err(col_name));
+    }
+
+    let starts = offsets.get(..num_rows).unwrap_or(&[]);
+    let ends = offsets.get(1..=num_rows).unwrap_or(&[]);
+    let last_isize = isize::try_from(last_pos).map_err(|_| invalid_varlen_offset_err(col_name))?;
+
+    if let Some(nulls) = arr.nulls().filter(|_| null_count > 0) {
+        let mut bad = false;
+        let mut any_ge_16k = false;
+        let mut valid_data_bytes = 0usize;
+        let mut ge_128_count = 0usize;
+
+        let sliced_nulls;
+        let bit_buf = if arr.len() == num_rows {
+            nulls.inner()
+        } else {
+            sliced_nulls = nulls.inner().slice(0, num_rows);
+            &sliced_nulls
+        };
+        let chunks = bit_buf.bit_chunks();
+        let mut row_base = 0usize;
+        for word in chunks.iter() {
+            let Some(c_starts) = starts.get(row_base..row_base + 64) else {
+                break;
+            };
+            let Some(c_ends) = ends.get(row_base..row_base + 64) else {
+                break;
+            };
+            if word == 0 {
+                if let Some(&last_off) = c_ends.last() {
+                    let end = offset_to_isize(last_off);
+                    bad |= (end < 0) | (end > last_isize);
+                }
+                row_base += 64;
+                continue;
+            }
+            if word == u64::MAX {
+                for (&start_off, &end_off) in c_starts.iter().zip(c_ends) {
+                    let start = offset_to_isize(start_off);
+                    let end = offset_to_isize(end_off);
+                    bad |= (start < 0) | (end < start) | (end > last_isize);
+                    let diff = end.wrapping_sub(start);
+                    ge_128_count += usize::from(diff >= 0x80);
+                    any_ge_16k |= diff >= 0x4000;
+                }
+                let chunk_first = c_starts.first().copied().map(offset_to_isize).unwrap_or(0);
+                let chunk_last = c_ends.last().copied().map(offset_to_isize).unwrap_or(0);
+                valid_data_bytes =
+                    valid_data_bytes.wrapping_add(chunk_last.wrapping_sub(chunk_first) as usize);
+            } else {
+                let mut bits = word;
+                for (&start_off, &end_off) in c_starts.iter().zip(c_ends) {
+                    let is_valid = (bits & 1) as usize;
+                    bits >>= 1;
+                    let start = offset_to_isize(start_off);
+                    let end = offset_to_isize(end_off);
+                    bad |= (start < 0) | (end < start) | (end > last_isize);
+                    let diff = end.wrapping_sub(start);
+                    let valid_diff = (diff as usize).wrapping_mul(is_valid);
+                    valid_data_bytes = valid_data_bytes.wrapping_add(valid_diff);
+                    ge_128_count += usize::from(valid_diff >= 0x80);
+                    any_ge_16k |= valid_diff >= 0x4000;
+                }
+            }
+            row_base += 64;
+        }
+
+        if row_base < num_rows {
+            let mut bits = chunks.remainder_bits();
+            let r_starts = starts.get(row_base..num_rows).unwrap_or(&[]);
+            let r_ends = ends.get(row_base..num_rows).unwrap_or(&[]);
+            for (&start_off, &end_off) in r_starts.iter().zip(r_ends) {
+                let is_valid = (bits & 1) as usize;
+                bits >>= 1;
+                let start = offset_to_isize(start_off);
+                let end = offset_to_isize(end_off);
+                bad |= (start < 0) | (end < start) | (end > last_isize);
+                let diff = end.wrapping_sub(start);
+                let valid_diff = (diff as usize).wrapping_mul(is_valid);
+                valid_data_bytes = valid_data_bytes.wrapping_add(valid_diff);
+                ge_128_count += usize::from(valid_diff >= 0x80);
+                any_ge_16k |= valid_diff >= 0x4000;
+            }
+        }
+
+        if bad {
+            return Err(invalid_varlen_offset_err(col_name));
+        }
+
+        let extra_header_bytes = if any_ge_16k {
+            let mut extra = 0usize;
+            for (i, (&start_off, &end_off)) in starts.iter().zip(ends).enumerate() {
+                if nulls.is_valid(i) {
+                    let start = offset_to_usize(start_off, col_name)?;
+                    let end = offset_to_usize(end_off, col_name)?;
+                    let byte_len = end - start;
+                    if byte_len >= 0x80 {
+                        let add = leb128_u64_len(usize_to_u64(byte_len, len_label)?) - 1;
+                        extra = checked_add_bytes(extra, add)?;
+                    }
+                }
+            }
+            extra
+        } else {
+            ge_128_count
+        };
+
+        let header_bytes = checked_add_bytes(num_rows, extra_header_bytes)?;
+        return checked_add_bytes(header_bytes, valid_data_bytes);
+    }
+
+    // Non-null fast path: scan adjacent offset pairs in a branch-light, vectorizable pass.
+    // Every row has at least a 1-byte LEB128 header plus the telescoping total byte span
+    // (`last_pos - first_pos`). Rows in `0x80..0x4000` add 1 extra header byte; if any row
+    // is `>= 0x4000` (3+ byte LEB128), fall back to exact LEB128 summation.
+    let mut bad = false;
+    let mut any_ge_16k = false;
+    let mut ge_128_count = 0usize;
+
+    for (&start_off, &end_off) in starts.iter().zip(ends) {
+        let start = offset_to_isize(start_off);
+        let end = offset_to_isize(end_off);
+        bad |= (start < 0) | (end < start) | (end > last_isize);
+        let diff = end.wrapping_sub(start);
+        ge_128_count += usize::from(diff >= 0x80);
+        any_ge_16k |= diff >= 0x4000;
+    }
+
+    if bad {
+        return Err(invalid_varlen_offset_err(col_name));
+    }
+
+    let extra_header_bytes = if any_ge_16k {
+        let mut extra = 0usize;
+        for (&start_off, &end_off) in starts.iter().zip(ends) {
+            let start = offset_to_usize(start_off, col_name)?;
+            let end = offset_to_usize(end_off, col_name)?;
+            let byte_len = end - start;
+            if byte_len >= 0x80 {
+                let add = leb128_u64_len(usize_to_u64(byte_len, len_label)?) - 1;
+                extra = checked_add_bytes(extra, add)?;
+            }
+        }
+        extra
+    } else {
+        ge_128_count
+    };
+
+    let header_bytes = checked_add_bytes(num_rows, extra_header_bytes)?;
+    checked_add_bytes(header_bytes, last_pos - first_pos)
+}
+
+fn compute_varlen_payload_len<T: ByteArrayType>(
     col: &ColumnPlan<'_>,
     num_rows: usize,
     expected: &'static str,
     len_label: &'static str,
-) -> Result<usize>
-where
-    T: ByteArrayType,
-    T::Native: AsRef<[u8]>,
-{
+) -> Result<usize> {
     let arr = downcast_array::<GenericByteArray<T>>(col, expected)?;
-    let mut sum = 0usize;
-    for i in 0..num_rows {
-        let row_bytes = if arr.is_null(i) {
-            1usize
-        } else {
-            let byte_len = arr.value(i).as_ref().len();
-            checked_add_bytes(leb128_u64_len(usize_to_u64(byte_len, len_label)?), byte_len)?
-        };
-        sum = checked_add_bytes(sum, row_bytes)?;
-    }
-    Ok(sum)
+    compute_varlen_payload_len_for_array(arr, col.name, num_rows, len_label)
 }
 
 fn compute_block_byte_len(columns: &[ColumnPlan<'_>], num_rows: usize) -> Result<usize> {
@@ -1388,25 +1610,115 @@ fn write_varlen_column_bounded<T: ByteArrayType>(
     expected: &'static str,
     label: &'static str,
     writer: &mut BoundedWriter<'_>,
-) -> std::result::Result<(), EncodeStepError>
-where
-    T::Native: AsRef<[u8]>,
-{
+) -> std::result::Result<(), EncodeStepError> {
+    if num_rows == 0 {
+        return Ok(());
+    }
+
     let arr = downcast_array::<GenericByteArray<T>>(col, expected)?;
-    if arr.null_count() == 0 {
-        for i in 0..num_rows {
-            writer.write_bytes_with_len(arr.value(i).as_ref(), label)?;
-        }
-    } else {
-        for i in 0..num_rows {
-            if arr.is_null(i) {
-                writer.ensure_additional(1)?;
-                writer.out.push(0u8);
+    let null_count = arr.null_count();
+    if arr.len() == num_rows && null_count == num_rows {
+        writer.ensure_additional(num_rows)?;
+        let new_len = checked_add_bytes(writer.out.len(), num_rows)?;
+        writer.out.resize(new_len, 0u8);
+        return Ok(());
+    }
+
+    let exact_len = compute_varlen_payload_len_for_array(arr, col.name, num_rows, label)?;
+    writer.ensure_additional(exact_len)?;
+
+    let offsets = arr
+        .value_offsets()
+        .get(..=num_rows)
+        .ok_or_else(|| short_varlen_column_err(col.name, arr.len(), num_rows))?;
+    let first_pos = offset_to_usize(
+        offsets
+            .first()
+            .copied()
+            .ok_or_else(|| Error::bug("validated varlen offsets slice is empty"))?,
+        col.name,
+    )?;
+    let tail_offsets = offsets.get(1..=num_rows).unwrap_or(&[]);
+    let data = arr.value_data();
+    let out = &mut *writer.out;
+
+    if let Some(nulls) = arr.nulls().filter(|_| null_count > 0) {
+        let sliced_nulls;
+        let bit_buf = if arr.len() == num_rows {
+            nulls.inner()
+        } else {
+            sliced_nulls = nulls.inner().slice(0, num_rows);
+            &sliced_nulls
+        };
+        let chunks = bit_buf.bit_chunks();
+        let mut row_base = 0usize;
+        let mut prev = first_pos;
+        for word in chunks.iter() {
+            let Some(c_ends) = tail_offsets.get(row_base..row_base + 64) else {
+                break;
+            };
+            if word == 0 {
+                out.resize(out.len() + 64, 0u8);
+                if let Some(&last_end) = c_ends.last() {
+                    prev = offset_to_usize(last_end, col.name)?;
+                }
+            } else if word == u64::MAX {
+                for &end_off in c_ends {
+                    let end = offset_to_usize(end_off, col.name)?;
+                    let Some(slice) = data.get(prev..end) else {
+                        return Err(invalid_varlen_offset_err(col.name).into());
+                    };
+                    write_varlen_slice_reserved(slice, out);
+                    prev = end;
+                }
             } else {
-                writer.write_bytes_with_len(arr.value(i).as_ref(), label)?;
+                let mut bits = word;
+                for &end_off in c_ends {
+                    let end = offset_to_usize(end_off, col.name)?;
+                    if (bits & 1) != 0 {
+                        let Some(slice) = data.get(prev..end) else {
+                            return Err(invalid_varlen_offset_err(col.name).into());
+                        };
+                        write_varlen_slice_reserved(slice, out);
+                    } else {
+                        out.push(0u8);
+                    }
+                    prev = end;
+                    bits >>= 1;
+                }
+            }
+            row_base += 64;
+        }
+
+        if row_base < num_rows {
+            let mut bits = chunks.remainder_bits();
+            let r_ends = tail_offsets.get(row_base..num_rows).unwrap_or(&[]);
+            for &end_off in r_ends {
+                let end = offset_to_usize(end_off, col.name)?;
+                if (bits & 1) != 0 {
+                    let Some(slice) = data.get(prev..end) else {
+                        return Err(invalid_varlen_offset_err(col.name).into());
+                    };
+                    write_varlen_slice_reserved(slice, out);
+                } else {
+                    out.push(0u8);
+                }
+                prev = end;
+                bits >>= 1;
             }
         }
+    } else {
+        let mut prev = first_pos;
+        for &end_off in tail_offsets {
+            let end = offset_to_usize(end_off, col.name)?;
+            let Some(slice) = data.get(prev..end) else {
+                return Err(invalid_varlen_offset_err(col.name).into());
+            };
+            write_varlen_slice_reserved(slice, out);
+            prev = end;
+        }
     }
+
     Ok(())
 }
 
@@ -3527,5 +3839,352 @@ mod tests {
             other => panic!("expected InvalidInput, got {other:?}"),
         }
         assert_eq!(buf64, vec![0x33u8; 5]);
+    }
+
+    fn build_varlen_test_batch(
+        rows: usize,
+        nullable: bool,
+        is_null_fn: impl Fn(usize) -> bool,
+        include_16k: bool,
+    ) -> RecordBatch {
+        use arrow_schema::DataType;
+
+        let schema = Arc::new(Schema::new(vec![
+            Field::new("c_utf8", DataType::Utf8, nullable),
+            Field::new("c_large_utf8", DataType::LargeUtf8, nullable),
+            Field::new("c_bin", DataType::Binary, nullable),
+            Field::new("c_large_bin", DataType::LargeBinary, nullable),
+        ]));
+
+        let make_str = |i: usize| -> String {
+            if include_16k && i == rows.saturating_sub(1) {
+                "x".repeat(17_000)
+            } else if i.is_multiple_of(17) {
+                String::new()
+            } else if i.is_multiple_of(13) {
+                // Boundary 128 bytes (2-byte LEB128)
+                "a".repeat(128)
+            } else if i.is_multiple_of(19) {
+                // Longer 2-byte LEB128
+                format!("long_row_{i:04}_").repeat(20)
+            } else {
+                format!("s_{i}")
+            }
+        };
+
+        let make_bin = |i: usize| -> Vec<u8> {
+            if include_16k && i == rows.saturating_sub(1) {
+                vec![0xABu8; 16_500]
+            } else if i.is_multiple_of(15) {
+                Vec::new()
+            } else if i.is_multiple_of(11) {
+                vec![(i & 0xFF) as u8; 128]
+            } else if i.is_multiple_of(23) {
+                vec![(i & 0xFF) as u8; 300]
+            } else {
+                vec![(i & 0xFF) as u8; 1 + (i % 19)]
+            }
+        };
+
+        let utf8_vals: Vec<Option<String>> = (0..rows)
+            .map(|i| {
+                if nullable && is_null_fn(i) {
+                    None
+                } else {
+                    Some(make_str(i))
+                }
+            })
+            .collect();
+        let bin_vals: Vec<Option<Vec<u8>>> = (0..rows)
+            .map(|i| {
+                if nullable && is_null_fn(i) {
+                    None
+                } else {
+                    Some(make_bin(i))
+                }
+            })
+            .collect();
+
+        let c_utf8 = StringArray::from(utf8_vals.iter().map(|v| v.as_deref()).collect::<Vec<_>>());
+        let c_large_utf8 =
+            LargeStringArray::from(utf8_vals.iter().map(|v| v.as_deref()).collect::<Vec<_>>());
+        let c_bin = BinaryArray::from(bin_vals.iter().map(|v| v.as_deref()).collect::<Vec<_>>());
+        let c_large_bin =
+            LargeBinaryArray::from(bin_vals.iter().map(|v| v.as_deref()).collect::<Vec<_>>());
+
+        RecordBatch::try_new(
+            schema,
+            vec![
+                Arc::new(c_utf8),
+                Arc::new(c_large_utf8),
+                Arc::new(c_bin),
+                Arc::new(c_large_bin),
+            ],
+        )
+        .unwrap()
+    }
+
+    fn encode_varlen_batch_reference(batch: &RecordBatch) -> Vec<u8> {
+        use arrow_schema::DataType;
+
+        let mut out = Vec::new();
+        let num_rows = batch.num_rows();
+        write_leb128_u64(batch.num_columns() as u64, &mut out);
+        write_leb128_u64(num_rows as u64, &mut out);
+
+        for (idx, field) in batch.schema().fields().iter().enumerate() {
+            write_str_binary(field.name(), &mut out).unwrap();
+            let ch_type = if field.is_nullable() {
+                "Nullable(String)"
+            } else {
+                "String"
+            };
+            write_str_binary(ch_type, &mut out).unwrap();
+            if num_rows == 0 {
+                continue;
+            }
+            let col = batch.column(idx);
+            if field.is_nullable() {
+                for i in 0..num_rows {
+                    out.push(u8::from(col.is_null(i)));
+                }
+            }
+            match field.data_type() {
+                DataType::Utf8 => {
+                    let arr = col.as_any().downcast_ref::<StringArray>().unwrap();
+                    for i in 0..num_rows {
+                        if arr.is_null(i) {
+                            out.push(0);
+                        } else {
+                            let bytes = arr.value(i).as_bytes();
+                            write_leb128_u64(bytes.len() as u64, &mut out);
+                            out.extend_from_slice(bytes);
+                        }
+                    }
+                }
+                DataType::LargeUtf8 => {
+                    let arr = col.as_any().downcast_ref::<LargeStringArray>().unwrap();
+                    for i in 0..num_rows {
+                        if arr.is_null(i) {
+                            out.push(0);
+                        } else {
+                            let bytes = arr.value(i).as_bytes();
+                            write_leb128_u64(bytes.len() as u64, &mut out);
+                            out.extend_from_slice(bytes);
+                        }
+                    }
+                }
+                DataType::Binary => {
+                    let arr = col.as_any().downcast_ref::<BinaryArray>().unwrap();
+                    for i in 0..num_rows {
+                        if arr.is_null(i) {
+                            out.push(0);
+                        } else {
+                            let bytes = arr.value(i);
+                            write_leb128_u64(bytes.len() as u64, &mut out);
+                            out.extend_from_slice(bytes);
+                        }
+                    }
+                }
+                DataType::LargeBinary => {
+                    let arr = col.as_any().downcast_ref::<LargeBinaryArray>().unwrap();
+                    for i in 0..num_rows {
+                        if arr.is_null(i) {
+                            out.push(0);
+                        } else {
+                            let bytes = arr.value(i);
+                            write_leb128_u64(bytes.len() as u64, &mut out);
+                            out.extend_from_slice(bytes);
+                        }
+                    }
+                }
+                other => panic!("unexpected varlen test type: {other:?}"),
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn varlen_columns_match_reference_across_empty_short_multibyte_nullable_all_null_and_sliced() {
+        type Pattern = (&'static str, bool, fn(usize) -> bool, bool);
+        let lengths = [0usize, 1, 7, 63, 64, 65, 135, 200];
+        let patterns: [Pattern; 6] = [
+            ("non_null_short_and_2byte", false, |_| false, false),
+            ("non_null_with_16k", false, |_| false, true),
+            ("nullable_zero_null", true, |_| false, false),
+            ("nullable_all_null", true, |_| true, false),
+            (
+                "nullable_mixed_word_runs",
+                true,
+                |i| {
+                    // Covers all-null 64-row chunk (64..128), all-valid 64-row chunk (0..64),
+                    // and mixed remainder (128..).
+                    (64..128).contains(&i) || (i >= 128 && i.is_multiple_of(3))
+                },
+                false,
+            ),
+            ("nullable_with_16k", true, |i| i.is_multiple_of(7), true),
+        ];
+
+        for (name, nullable, is_null_fn, include_16k) in patterns {
+            for &len in &lengths {
+                let batch = build_varlen_test_batch(len, nullable, is_null_fn, include_16k);
+                let expected = encode_varlen_batch_reference(&batch);
+
+                let prepared = PreparedNativeBlock::prepare(&batch, WriteMode::Raw, &[]).unwrap();
+                let mut via_prepared = Vec::new();
+                let written = prepared.append_to(&mut via_prepared).unwrap();
+                assert_eq!(written, prepared.encoded_bytes(), "case `{name}` len={len}");
+                assert_eq!(
+                    via_prepared, expected,
+                    "PreparedNativeBlock mismatch for `{name}` len={len}"
+                );
+
+                let cached =
+                    CachedNativeSchema::prepare(batch.schema_ref(), WriteMode::Raw, &[]).unwrap();
+                let mut via_bounded = Vec::new();
+                let outcome = cached
+                    .append_batch_bounded(&batch, &mut via_bounded, expected.len())
+                    .unwrap();
+                assert_eq!(
+                    outcome,
+                    AppendBoundedOutcome::Appended {
+                        bytes_written: expected.len(),
+                        rows: len as u64,
+                    },
+                    "case `{name}` len={len}"
+                );
+                assert_eq!(
+                    via_bounded, via_prepared,
+                    "append_batch_bounded vs PreparedNativeBlock mismatch for `{name}` len={len}"
+                );
+            }
+        }
+
+        // Sliced arrays (`arr.offset() > 0`) across non-null and nullable batches, including
+        // non-byte-aligned bit offsets.
+        for nullable in [false, true] {
+            let full = build_varlen_test_batch(
+                210,
+                nullable,
+                |i| (70..140).contains(&i) || i.is_multiple_of(5),
+                true,
+            );
+            for (offset, slice_len) in [(1, 0), (1, 15), (3, 70), (7, 133), (67, 143)] {
+                let sliced = full.slice(offset, slice_len);
+                let expected = encode_varlen_batch_reference(&sliced);
+
+                let prepared = PreparedNativeBlock::prepare(&sliced, WriteMode::Raw, &[]).unwrap();
+                let mut via_prepared = Vec::new();
+                let written = prepared.append_to(&mut via_prepared).unwrap();
+                assert_eq!(written, expected.len());
+                assert_eq!(via_prepared, expected);
+
+                let cached =
+                    CachedNativeSchema::prepare(sliced.schema_ref(), WriteMode::Raw, &[]).unwrap();
+                let mut via_bounded = Vec::new();
+                let outcome = cached
+                    .append_batch_bounded(&sliced, &mut via_bounded, expected.len())
+                    .unwrap();
+                assert_eq!(
+                    outcome,
+                    AppendBoundedOutcome::Appended {
+                        bytes_written: expected.len(),
+                        rows: slice_len as u64,
+                    }
+                );
+                assert_eq!(via_bounded, via_prepared);
+            }
+        }
+    }
+
+    #[test]
+    fn varlen_tight_limit_rollback_partial_rows_and_short_column_rejection() {
+        // Tight-limit LimitExceeded rollback keeps `out` unchanged and `capacity <= max_total_bytes`.
+        let non_null_batch = build_varlen_test_batch(140, false, |_| false, false);
+        let nullable_batch = build_varlen_test_batch(140, true, |i| i.is_multiple_of(4), false);
+        let all_null_batch = build_varlen_test_batch(140, true, |_| true, false);
+        let sliced_batch = nullable_batch.slice(5, 100);
+
+        for batch in [
+            &non_null_batch,
+            &nullable_batch,
+            &all_null_batch,
+            &sliced_batch,
+        ] {
+            let cached =
+                CachedNativeSchema::prepare(batch.schema_ref(), WriteMode::Raw, &[]).unwrap();
+            let prepared = PreparedNativeBlock::prepare_with_schema(batch, &cached).unwrap();
+            let exact = prepared.encoded_bytes();
+            let prefix = vec![0xDEu8; 12];
+            for max_total_bytes in [prefix.len() + 24, prefix.len() + exact - 1] {
+                let mut buf = prefix.clone();
+                let outcome = cached
+                    .append_batch_bounded(batch, &mut buf, max_total_bytes)
+                    .unwrap();
+                assert_eq!(outcome, AppendBoundedOutcome::LimitExceeded);
+                assert_eq!(buf, prefix);
+                assert!(
+                    buf.capacity() <= max_total_bytes,
+                    "capacity {} exceeded limit {max_total_bytes}",
+                    buf.capacity()
+                );
+            }
+        }
+
+        // Partial `num_rows < arr.len()` on a nullable array (> 64 rows) encodes the first `num_rows`
+        // rows accurately, and requesting `num_rows > arr.len()` returns `InvalidInput` without
+        // mutating `out`.
+        let arr = StringArray::from(
+            (0usize..75)
+                .map(|i| {
+                    if i.is_multiple_of(2) {
+                        None
+                    } else {
+                        Some(format!("val_{i}"))
+                    }
+                })
+                .collect::<Vec<_>>(),
+        );
+        let col = ColumnPlan {
+            name: "c_utf8",
+            logical: LogicalType::Utf8,
+            target_nullable: true,
+            ch_type: Cow::Borrowed("Nullable(String)"),
+            array: &arr,
+        };
+        let expected_partial_len =
+            compute_varlen_payload_len::<Utf8Type>(&col, 5, "StringArray", "utf8_len").unwrap();
+        let mut partial_out = Vec::new();
+        let mut writer = BoundedWriter::new(&mut partial_out, expected_partial_len);
+        write_varlen_column_bounded::<Utf8Type>(&col, 5, "StringArray", "string_len", &mut writer)
+            .unwrap();
+        assert_eq!(partial_out.len(), expected_partial_len);
+
+        let mut expected_bytes = Vec::new();
+        for i in 0..5 {
+            if arr.is_null(i) {
+                expected_bytes.push(0);
+            } else {
+                let b = arr.value(i).as_bytes();
+                write_leb128_u64(b.len() as u64, &mut expected_bytes);
+                expected_bytes.extend_from_slice(b);
+            }
+        }
+        assert_eq!(partial_out, expected_bytes);
+
+        let mut short_out = vec![0xEEu8; 6];
+        let mut short_writer = BoundedWriter::new(&mut short_out, 1024);
+        assert!(matches!(
+            write_varlen_column_bounded::<Utf8Type>(
+                &col,
+                76,
+                "StringArray",
+                "string_len",
+                &mut short_writer,
+            ),
+            Err(EncodeStepError::Fatal(Error::InvalidInput { .. }))
+        ));
+        assert_eq!(short_out, vec![0xEEu8; 6]);
     }
 }
