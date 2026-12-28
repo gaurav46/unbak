@@ -605,9 +605,16 @@ describe('PipelinesRunsScreen', () => {
     const detail = await screen.findByRole('article', { name: `Run ${failedRunId}` });
     expect(within(detail).getByText('failed (data)')).toBeInTheDocument();
     expect(within(detail).getByText('unsupported column type on dbo.Patients')).toBeInTheDocument();
-    expect(within(detail).getByRole('button', { name: /re-run pipeline/i })).toBeDisabled();
-    expect(within(detail).getByRole('button', { name: /retry failed partitions/i })).toBeDisabled();
-    expect(within(detail).getByRole('button', { name: /retry partition part-04/i })).toBeDisabled();
+    expect(within(detail).getByRole('button', { name: /re-run pipeline/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(
+      within(detail).getByRole('button', { name: /retry failed partitions/i }),
+    ).toHaveAttribute('aria-disabled', 'true');
+    expect(
+      within(detail).getByRole('button', { name: /retry partition part-04/i }),
+    ).toHaveAttribute('aria-disabled', 'true');
   });
 
   it('lets an operator retry all failed partitions or a single failed partition in place', async () => {
@@ -1043,7 +1050,7 @@ describe('PipelinesRunsScreen', () => {
       within(auditorDetail).getByRole('button', { name: /retry failed partitions \(1\)/i }),
       within(auditorDetail).getByRole('button', { name: /retry partition dbo\.Encounters#0/i }),
     ]) {
-      expect(btn).toBeDisabled();
+      expect(btn).toHaveAttribute('aria-disabled', 'true');
       expect(btn).toHaveAttribute('title', roleReason);
       expect(btn).toHaveAccessibleDescription(roleReason);
     }
@@ -1058,7 +1065,7 @@ describe('PipelinesRunsScreen', () => {
       within(operatorDetail).getByRole('button', { name: /retry failed partitions \(1\)/i }),
       within(operatorDetail).getByRole('button', { name: /retry partition dbo\.Encounters#0/i }),
     ]) {
-      expect(btn).toBeDisabled();
+      expect(btn).toHaveAttribute('aria-disabled', 'true');
       expect(btn).toHaveAttribute('title', stageReason);
       expect(btn).toHaveAccessibleDescription(stageReason);
     }
@@ -1378,7 +1385,7 @@ describe('PipelinesRunsScreen', () => {
     const viewerView = renderAppAs('pat.viewer', 'pipelines');
     expect(await screen.findByRole('heading', { name: /no pipelines yet/i })).toBeInTheDocument();
     const disabledNewPipeline = screen.getByRole('button', { name: /new pipeline/i });
-    expect(disabledNewPipeline).toBeDisabled();
+    expect(disabledNewPipeline).toHaveAttribute('aria-disabled', 'true');
     expect(disabledNewPipeline).toHaveAttribute(
       'title',
       'Creating pipelines requires the Operator or Admin role.',
@@ -1823,10 +1830,10 @@ describe('PipelinesRunsScreen', () => {
 
     expect(
       await screen.findByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }),
-    ).toBeDisabled();
+    ).toHaveAttribute('aria-disabled', 'true');
     expect(
       screen.getByRole('button', { name: /delete clinical-lowerenv-to-clickhouse/i }),
-    ).toBeDisabled();
+    ).toHaveAttribute('aria-disabled', 'true');
   });
 
   it('validates 5-field UTC cron expressions live in CreatePipelineForm and shows next run preview', async () => {
@@ -2107,7 +2114,7 @@ describe('PipelinesRunsScreen', () => {
     expect(notice).toHaveTextContent(/view only/i);
 
     const newPipelineBtn = screen.getByRole('button', { name: /new pipeline/i });
-    expect(newPipelineBtn).toBeDisabled();
+    expect(newPipelineBtn).toHaveAttribute('aria-disabled', 'true');
     expect(newPipelineBtn).toHaveAttribute(
       'title',
       'Creating pipelines requires the Operator or Admin role.',
@@ -2117,7 +2124,7 @@ describe('PipelinesRunsScreen', () => {
     );
 
     const editBtn = screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i });
-    expect(editBtn).toBeDisabled();
+    expect(editBtn).toHaveAttribute('aria-disabled', 'true');
     expect(editBtn).toHaveAccessibleDescription(
       'Editing pipelines requires the Operator or Admin role.',
     );
@@ -2125,7 +2132,7 @@ describe('PipelinesRunsScreen', () => {
     const deleteBtn = screen.getByRole('button', {
       name: /delete clinical-lowerenv-to-clickhouse/i,
     });
-    expect(deleteBtn).toBeDisabled();
+    expect(deleteBtn).toHaveAttribute('aria-disabled', 'true');
     expect(deleteBtn).toHaveAccessibleDescription(
       'Deleting pipelines requires the Operator or Admin role.',
     );
@@ -2133,7 +2140,7 @@ describe('PipelinesRunsScreen', () => {
     const dryRunBtn = screen.getByRole('button', {
       name: /dry run \(plan\) clinical-lowerenv-to-clickhouse/i,
     });
-    expect(dryRunBtn).toBeDisabled();
+    expect(dryRunBtn).toHaveAttribute('aria-disabled', 'true');
     expect(dryRunBtn).toHaveAttribute(
       'title',
       'Running a dry-run plan requires the Data Steward, Operator, or Admin role.',
@@ -2145,7 +2152,7 @@ describe('PipelinesRunsScreen', () => {
     const startRunBtn = screen.getByRole('button', {
       name: /start run clinical-lowerenv-to-clickhouse/i,
     });
-    expect(startRunBtn).toBeDisabled();
+    expect(startRunBtn).toHaveAttribute('aria-disabled', 'true');
     expect(startRunBtn).toHaveAttribute(
       'title',
       'Starting a run requires the Operator or Admin role.',
@@ -2165,7 +2172,7 @@ describe('PipelinesRunsScreen', () => {
     await user.type(screen.getByLabelText(/open run by id/i), failedRunId);
     await user.click(screen.getByRole('button', { name: /^open$/i }));
     const rerunBtn = await screen.findByRole('button', { name: /re-run pipeline/i });
-    expect(rerunBtn).toBeDisabled();
+    expect(rerunBtn).toHaveAttribute('aria-disabled', 'true');
     expect(rerunBtn).toHaveAttribute(
       'title',
       'Re-running a pipeline requires the Operator or Admin role.',
@@ -2193,10 +2200,13 @@ describe('PipelinesRunsScreen', () => {
       name: /dry run \(plan\) clinical-lowerenv-to-clickhouse/i,
     });
     expect(dryRunBtn).toBeEnabled();
-    expect(screen.getByRole('button', { name: /new pipeline/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /new pipeline/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
     expect(
       screen.getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i }),
-    ).toBeDisabled();
+    ).toHaveAttribute('aria-disabled', 'true');
   });
 
   it('shows no permission notice when every pipeline action is allowed', async () => {
@@ -3121,10 +3131,13 @@ describe('PipelinesRunsScreen', () => {
     renderAppAs('pat.viewer', 'pipelines');
 
     await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
-    expect(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
     expect(
       screen.getByRole('button', { name: /run with options claims-to-iceberg-lake/i }),
-    ).toBeDisabled();
+    ).toHaveAttribute('aria-disabled', 'true');
     expect(screen.getByLabelText(/select pipeline claims-to-iceberg-lake/i)).toBeDisabled();
     expect(
       screen.queryByRole('region', { name: /bulk schedule actions/i }),
@@ -10570,7 +10583,7 @@ describe('PipelinesRunsScreen', () => {
 
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     const clearCardBtn = screen.getByTestId(`clear-destination-btn-${PIPELINE_CLINICAL}`);
-    expect(clearCardBtn).toBeDisabled();
+    expect(clearCardBtn).toHaveAttribute('aria-disabled', 'true');
     expect(clearCardBtn).toHaveAttribute(
       'title',
       'Clearing destination tables requires the Operator or Admin role.',
@@ -10581,7 +10594,7 @@ describe('PipelinesRunsScreen', () => {
     });
     await user.click(statusToggle);
     const tableClearBtn = await screen.findByTestId('clear-table-btn-dbo.Patients');
-    expect(tableClearBtn).toBeDisabled();
+    expect(tableClearBtn).toHaveAttribute('aria-disabled', 'true');
     expect(tableClearBtn).toHaveAttribute(
       'title',
       'Clearing destination tables requires the Operator or Admin role.',
@@ -10729,7 +10742,7 @@ describe('PipelinesRunsScreen', () => {
       window.history.replaceState(null, '', `/pipelines?runId=${deletedPipelineClearRunId}`);
       const thirdRender = renderAppAs('riley.operator');
       const deletedRetryBtn = await screen.findByTestId('run-detail-retry-clear-btn');
-      expect(deletedRetryBtn).toBeDisabled();
+      expect(deletedRetryBtn).toHaveAttribute('aria-disabled', 'true');
       expect(deletedRetryBtn).toHaveAttribute(
         'title',
         'Cannot retry clearing because the parent pipeline was deleted.',
@@ -10740,7 +10753,7 @@ describe('PipelinesRunsScreen', () => {
       window.history.replaceState(null, '', `/pipelines?runId=${abortedFullClearRunId}`);
       const fourthRender = renderAppAs('pat.viewer');
       const viewerRetryBtn = await screen.findByTestId('run-detail-retry-clear-btn');
-      expect(viewerRetryBtn).toBeDisabled();
+      expect(viewerRetryBtn).toHaveAttribute('aria-disabled', 'true');
       expect(viewerRetryBtn).toHaveAttribute(
         'title',
         'Clearing destination tables requires the Operator or Admin role.',
@@ -14231,6 +14244,117 @@ describe('PipelinesRunsScreen', () => {
     await waitFor(() => {
       expect(screen.queryByText('Cap: 8 · Timeout: 90m')).not.toBeInTheDocument();
     });
+  });
+
+  it('validates, saves, and clears Memory budget (MiB) in InlineScheduleEditor', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(
+      screen.getByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const form = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    const memoryInput = within(form).getByLabelText(/memory budget \(mib\)/i);
+    expect(memoryInput).toHaveValue(null);
+    expect(within(form).getByText(/blank uses worker default \(64 mib\)/i)).toBeInTheDocument();
+
+    // Below minimum (0 MiB) disables save and shows validation error.
+    await user.type(memoryInput, '0');
+    expect(
+      within(form).getByText(/memory budget must be an integer between 1 and 4095 mib/i),
+    ).toBeInTheDocument();
+    expect(within(form).getByRole('button', { name: /save schedule/i })).toBeDisabled();
+
+    // Above maximum (4096 MiB > u32::MAX) disables save and shows validation error.
+    await user.clear(memoryInput);
+    await user.type(memoryInput, '4096');
+    expect(
+      within(form).getByText(/memory budget must be an integer between 1 and 4095 mib/i),
+    ).toBeInTheDocument();
+    expect(within(form).getByRole('button', { name: /save schedule/i })).toBeDisabled();
+
+    // Valid value (256 MiB) updates live preview and saves bytes (268435456) + badge.
+    await user.clear(memoryInput);
+    await user.type(memoryInput, '256');
+    expect(
+      within(form).getByText('Up to 4 workers · 256 MiB memory · 60m run / 10m partition'),
+    ).toBeInTheDocument();
+    await user.click(within(form).getByRole('button', { name: /save schedule/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Cap: 4 · Mem: 256 MiB · Timeout: 60m')).toBeInTheDocument();
+    });
+
+    // Clearing Memory budget back to blank restores worker default and removes Mem from badge.
+    await user.click(
+      screen.getByRole('button', { name: /edit schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const form2 = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    const memoryInput2 = within(form2).getByLabelText(/memory budget \(mib\)/i);
+    expect(memoryInput2).toHaveValue(256);
+    await user.clear(memoryInput2);
+    expect(
+      within(form2).getByText('Up to 4 workers · 60m run / 10m partition'),
+    ).toBeInTheDocument();
+    await user.click(within(form2).getByRole('button', { name: /save schedule/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Cap: 4 · Timeout: 60m')).toBeInTheDocument();
+    });
+  });
+
+  it('preserves non-MiB-aligned memory_limit_bytes when saving unrelated fields in InlineScheduleEditor', async () => {
+    const user = userEvent.setup();
+    const exactNonAlignedBytes = 1_500_000;
+    const savedBodies: Array<Record<string, unknown>> = [];
+    const seededPipelines = createInitialMockState().pipelines.map((p) =>
+      p.id === PIPELINE_CLINICAL ? { ...p, memory_limit_bytes: exactNonAlignedBytes } : p,
+    );
+    const clinicalPipe = seededPipelines.find((p) => p.id === PIPELINE_CLINICAL)!;
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(seededPipelines)),
+      http.patch(`${API_BASE}/pipelines/${PIPELINE_CLINICAL}/schedule`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        savedBodies.push(body);
+        return HttpResponse.json({
+          ...clinicalPipe,
+          memory_limit_bytes: body.memory_limit_bytes ?? null,
+          max_concurrent_partitions: body.max_concurrent_partitions ?? null,
+          run_timeout_secs: body.run_timeout_secs ?? null,
+          partition_timeout_secs: body.partition_timeout_secs ?? null,
+          schedule_cron: body.schedule_cron ?? null,
+          schedule_timezone: body.schedule_timezone ?? null,
+          schedule_enabled: Boolean(body.schedule_enabled),
+          schedules: body.schedules ?? [],
+        });
+      }),
+    );
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(
+      screen.getByRole('button', { name: /add schedule for clinical-lowerenv-to-clickhouse/i }),
+    );
+    const form = screen.getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    const memoryInput = within(form).getByLabelText(/memory budget \(mib\)/i);
+    expect(memoryInput).toHaveValue(1);
+
+    // Edit an unrelated field (Max concurrent partitions) and save without touching Memory budget.
+    const maxConcurrentInput = within(form).getByLabelText(/max concurrent partitions/i);
+    await user.clear(maxConcurrentInput);
+    await user.type(maxConcurrentInput, '6');
+    await user.click(within(form).getByRole('button', { name: /save schedule/i }));
+
+    await waitFor(() => {
+      expect(savedBodies).toHaveLength(1);
+    });
+    expect(savedBodies[0]?.memory_limit_bytes).toBe(exactNonAlignedBytes);
   });
 
   it('displays explicit timeout failure_reason on failed run rows and in RunDetail', async () => {

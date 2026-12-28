@@ -7,6 +7,8 @@ export type ClassificationTab = 'queue' | 'rules';
 export type KeysTab = 'secrets' | 'pqc';
 export type PolicyPanel = 'recommendations';
 export type KeysUnusedParam = 'true';
+export type PipelineWizardParam = 'setup';
+export type PipelineWizardStepParam = '1' | '2' | '3' | '4' | '5';
 
 const MAX_ROUTE_PARAM_LENGTH = 256;
 
@@ -17,6 +19,7 @@ interface RouteParams {
   policyId?: string;
   presetId?: string;
   versionId?: string;
+  version?: string;
   table?: string;
   column?: string;
   runId?: string;
@@ -29,6 +32,8 @@ interface RouteParams {
   tab?: AccessTab | ClassificationTab | KeysTab;
   view?: CatalogView;
   panel?: PolicyPanel;
+  wizard?: PipelineWizardParam;
+  step?: PipelineWizardStepParam;
 }
 
 export type RouteParamsPatch = {
@@ -121,7 +126,17 @@ const ALLOWED_PARAMS_BY_SCREEN: Record<ScreenId, readonly (keyof RouteParams)[]>
   policies: ['policyId', 'table', 'panel'],
   presets: ['presetId'],
   approvals: ['policyId', 'versionId'],
-  pipelines: ['runId', 'pipelineId', 'policyId'],
+  pipelines: [
+    'runId',
+    'pipelineId',
+    'policyId',
+    'wizard',
+    'step',
+    'connectionId',
+    'sinkId',
+    'snapshotId',
+    'version',
+  ],
   usage: ['pipelineId', 'connectionId', 'sinkId'],
   keys: ['tab', 'secretId', 'purpose', 'unused'],
   users: ['tab', 'userId', 'roleId'],
@@ -154,6 +169,8 @@ const VALID_KEYS_TABS = new Set<KeysTab>(['secrets', 'pqc']);
 const VALID_CATALOG_VIEWS = new Set<CatalogView>(['tree', 'changes']);
 const VALID_POLICY_PANELS = new Set<PolicyPanel>(['recommendations']);
 const VALID_KEYS_UNUSED = new Set<KeysUnusedParam>(['true']);
+const VALID_PIPELINE_WIZARDS = new Set<PipelineWizardParam>(['setup']);
+const VALID_PIPELINE_WIZARD_STEPS = new Set<PipelineWizardStepParam>(['1', '2', '3', '4', '5']);
 
 export function isScreenId(value: string): value is ScreenId {
   return VALID_SCREENS.has(value as ScreenId);
@@ -212,6 +229,18 @@ function setValidatedParam(
   } else if (key === 'unused') {
     if (VALID_KEYS_UNUSED.has(raw as KeysUnusedParam)) {
       params.unused = raw as KeysUnusedParam;
+    }
+  } else if (key === 'wizard') {
+    if (VALID_PIPELINE_WIZARDS.has(raw as PipelineWizardParam)) {
+      params.wizard = raw as PipelineWizardParam;
+    }
+  } else if (key === 'step') {
+    if (VALID_PIPELINE_WIZARD_STEPS.has(raw as PipelineWizardStepParam)) {
+      params.step = raw as PipelineWizardStepParam;
+    }
+  } else if (key === 'version') {
+    if (/^[1-9]\d*$/.test(raw)) {
+      params.version = raw;
     }
   } else {
     params[key] = raw;

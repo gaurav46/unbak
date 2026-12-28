@@ -505,7 +505,8 @@ describe('TemplateEditorDrawer', () => {
     const disabledApplyBtn = within(invalidDialog).getByRole('button', {
       name: /Apply and close/i,
     });
-    expect(disabledApplyBtn).toBeDisabled();
+    expect(disabledApplyBtn).not.toBeDisabled();
+    expect(disabledApplyBtn).toHaveAttribute('aria-disabled', 'true');
     expect(disabledApplyBtn).toHaveAccessibleDescription(/Lower-env guardrail/i);
     expect(
       within(invalidDialog).getAllByText(/Lower-env guardrail/i).length,

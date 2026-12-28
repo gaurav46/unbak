@@ -96,7 +96,7 @@ describe('PolicyEditorScreen', () => {
       expect(await screen.findByRole('heading', { name: /no policies yet/i })).toBeInTheDocument();
 
       const newPolicyBtn = screen.getByRole('button', { name: /new policy/i });
-      expect(newPolicyBtn).toBeDisabled();
+      expect(newPolicyBtn).toHaveAttribute('aria-disabled', 'true');
       expect(newPolicyBtn).toHaveAttribute(
         'title',
         'Creating policies requires the Data Steward or Admin role.',
@@ -1266,7 +1266,7 @@ describe('PolicyEditorScreen', () => {
 
     expect(screen.getByRole('button', { name: /^export json$/i })).toBeEnabled();
     const importBtn = screen.getByRole('button', { name: /import json/i });
-    expect(importBtn).toBeDisabled();
+    expect(importBtn).toHaveAttribute('aria-disabled', 'true');
     expect(importBtn).toHaveAccessibleDescription(
       'Importing policy JSON requires the Data Steward or Admin role.',
     );
@@ -1278,7 +1278,7 @@ describe('PolicyEditorScreen', () => {
     expect(within(sidebar).getByRole('note')).toHaveTextContent(/read-only policy view/i);
 
     const newPolicyBtn = within(sidebar).getByRole('button', { name: /new policy/i });
-    expect(newPolicyBtn).toBeDisabled();
+    expect(newPolicyBtn).toHaveAttribute('aria-disabled', 'true');
     expect(newPolicyBtn).toHaveAttribute(
       'title',
       'Creating policies requires the Data Steward or Admin role.',
@@ -1288,7 +1288,7 @@ describe('PolicyEditorScreen', () => {
     );
 
     const submitBtn = screen.getByRole('button', { name: /submit v3 for approval/i });
-    expect(submitBtn).toBeDisabled();
+    expect(submitBtn).toHaveAttribute('aria-disabled', 'true');
     expect(submitBtn).toHaveAccessibleDescription(
       'Submitting policy versions for approval requires the Data Steward or Admin role.',
     );
@@ -1307,7 +1307,7 @@ describe('PolicyEditorScreen', () => {
       /only draft versions can be submitted for approval\./i,
     );
     const submitV3 = screen.getByRole('button', { name: /submit v3 for approval/i });
-    expect(submitV3).toBeDisabled();
+    expect(submitV3).toHaveAttribute('aria-disabled', 'true');
     expect(submitV3).toHaveAccessibleDescription(
       'Only draft versions can be submitted for approval.',
     );
@@ -1320,7 +1320,7 @@ describe('PolicyEditorScreen', () => {
     expect(screen.getByTestId('policy-workflow-helper')).toHaveTextContent(
       /save or discard draft changes before submitting for approval\./i,
     );
-    expect(submitV3).toBeDisabled();
+    expect(submitV3).toHaveAttribute('aria-disabled', 'true');
     expect(submitV3).toHaveAccessibleDescription(
       'Save or discard draft changes before submitting for approval.',
     );
@@ -1826,8 +1826,14 @@ describe('PolicyEditorScreen', () => {
       await screen.findByRole('heading', { name: 'Legacy Billing Masking' }),
     ).toBeInTheDocument();
     expect(screen.getByText(/this policy is archived and read-only/i)).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /import json/i })).toBeDisabled();
-    expect(screen.getByRole('button', { name: /save as v2 \(draft\)/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /import json/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(screen.getByRole('button', { name: /save as v2 \(draft\)/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
 
     // 4. Restore Legacy Billing Masking.
     await user.click(screen.getByRole('button', { name: /^restore$/i }));
@@ -5350,14 +5356,21 @@ describe('PolicyEditorScreen', () => {
     await user.click(await screen.findByRole('checkbox', { name: /select column mrn/i }));
     const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
     const bulkActionSelect = within(bulkBar).getByLabelText(/bulk action/i);
-    for (const action of ['keep', 'generalize', 'cast', 'noise', 'categorical']) {
+    for (const action of [
+      'keep',
+      'generalize',
+      'cast',
+      'find_and_replace',
+      'noise',
+      'event_timestamps',
+    ]) {
       expect(
         within(bulkActionSelect).getByRole('option', { name: new RegExp(`^${action}\\b`) }),
       ).toBeDisabled();
     }
     expect(within(bulkActionSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
     const bulkHint = within(bulkBar).getByText(
-      /blocked in lower-env: keep, generalize, cast, find_and_replace, noise, categorical/i,
+      /blocked in lower-env: keep, generalize, cast, find_and_replace, noise, event_timestamps/i,
     );
     expect(bulkHint).toBeInTheDocument();
     expect(bulkActionSelect).toHaveAttribute('aria-describedby', bulkHint.id);
@@ -5367,14 +5380,14 @@ describe('PolicyEditorScreen', () => {
     await user.selectOptions(within(rowRulesSection).getByLabelText(/row rule kind/i), 'when');
     await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
     const overrideActionSelect = within(rowRulesSection).getByLabelText(/override action/i);
-    for (const action of ['keep', 'generalize', 'cast', 'noise', 'categorical']) {
+    for (const action of ['keep', 'generalize', 'cast', 'find_and_replace', 'noise']) {
       expect(
         within(overrideActionSelect).getByRole('option', { name: new RegExp(`^${action}\\b`) }),
       ).toBeDisabled();
     }
     expect(within(overrideActionSelect).getByRole('option', { name: 'tokenize' })).toBeEnabled();
     const overrideHint = within(rowRulesSection).getByText(
-      /blocked in lower-env: keep, generalize, cast, find_and_replace, noise, categorical/i,
+      /blocked in lower-env: keep, generalize, cast, find_and_replace, noise, event_timestamps/i,
     );
     expect(overrideHint).toBeInTheDocument();
     expect(overrideActionSelect).toHaveAttribute('aria-describedby', overrideHint.id);
@@ -5624,7 +5637,7 @@ describe('PolicyEditorScreen', () => {
     // 3. Successful save disables the Save button and hands focus to Submit v{N} for Approval.
     await user.click(saveBtn);
     await waitFor(() => {
-      expect(saveBtn).toBeDisabled();
+      expect(saveBtn).toHaveAttribute('aria-disabled', 'true');
     });
     const submitBtn = screen.getByRole('button', { name: /submit v\d+ for approval/i });
     await waitFor(() => {
