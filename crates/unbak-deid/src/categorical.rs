@@ -38,6 +38,38 @@ use crate::error::{DeidError, Result};
 const PARTITION_VALUE_NULL_TAG: u8 = 0;
 const PARTITION_VALUE_PRESENT_TAG: u8 = 1;
 
+/// Maximum number of distinct keys memoized per batch in consistent categorical resampling.
+///
+/// Prevents unbounded memory growth on high-cardinality columns while capturing repeated
+/// categories or entity keys within a batch.
+const MAX_BATCH_CATEGORICAL_CACHE_ENTRIES: usize = 4_096;
+
+#[cfg(test)]
+std::thread_local! {
+    static CATEGORICAL_HMAC_FINALIZATIONS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn reset_categorical_hmac_finalizations() {
+    CATEGORICAL_HMAC_FINALIZATIONS.with(|count| count.set(0));
+}
+
+#[cfg(test)]
+fn categorical_hmac_finalizations() -> usize {
+    CATEGORICAL_HMAC_FINALIZATIONS.with(std::cell::Cell::get)
+}
+
+#[inline]
+fn finalize_categorical_hmac(
+    prefix: &FramedHmacPrefix,
+    key_bytes: &[u8],
+    col_bytes: &[u8],
+) -> [u8; 32] {
+    #[cfg(test)]
+    CATEGORICAL_HMAC_FINALIZATIONS.with(|count| count.set(count.get().saturating_add(1)));
+    prefix.finalize_with(&[key_bytes, col_bytes])
+}
+
 enum PartitionKeyColumn<'a> {
     Utf8(&'a GenericStringArray<i32>),
     LargeUtf8(&'a GenericStringArray<i64>),
@@ -1121,27 +1153,44 @@ where
                 CompiledCategoricalPrefixes::compile(column, domain, entity_type, secret);
             &owned_prefixes
         };
+        let mut cache: HashMap<&str, &'a str> = HashMap::new();
+        let mut absent_value: Option<&'a str> = None;
 
         for i in 0..len {
             if arr.is_null(i) {
                 builder.append_null();
                 continue;
             }
-            let seed = if let Some(keys) = entity_keys {
+            let input_key = if let Some(keys) = entity_keys {
                 let row_idx = row_indices.map_or(i, |idxs| idxs[i]);
-                match keys.get(row_idx) {
-                    Some(ekey) => prefixes
-                        .present_prefix
-                        .finalize_with(&[ekey.as_bytes(), col_bytes]),
-                    None => *prefixes.absent_seed,
-                }
+                keys.get(row_idx)
             } else {
-                prefixes
-                    .present_prefix
-                    .finalize_with(&[arr.value(i).as_bytes(), col_bytes])
+                Some(arr.value(i))
             };
-            let draw = uniform_u64_from_seed(&seed, total_weight);
-            builder.append_value(pick_fn(draw));
+            let picked = match input_key {
+                Some(lookup_key) => {
+                    if let Some(&cached) = cache.get(lookup_key) {
+                        cached
+                    } else {
+                        let seed = finalize_categorical_hmac(
+                            &prefixes.present_prefix,
+                            lookup_key.as_bytes(),
+                            col_bytes,
+                        );
+                        let draw = uniform_u64_from_seed(&seed, total_weight);
+                        let val = pick_fn(draw);
+                        if cache.len() < MAX_BATCH_CATEGORICAL_CACHE_ENTRIES {
+                            cache.insert(lookup_key, val);
+                        }
+                        val
+                    }
+                }
+                None => *absent_value.get_or_insert_with(|| {
+                    let draw = uniform_u64_from_seed(&prefixes.absent_seed, total_weight);
+                    pick_fn(draw)
+                }),
+            };
+            builder.append_value(picked);
         }
     } else {
         for i in 0..len {
@@ -1155,6 +1204,126 @@ where
     }
 
     Ok(builder.finish())
+}
+
+#[expect(clippy::too_many_arguments)]
+fn resample_partitioned_consistent_encoded<O: OffsetSizeTrait>(
+    col_bytes: &[u8],
+    arr: &GenericStringArray<O>,
+    profile: &CategoricalProfile,
+    encoded: &EncodedPartitionKeys,
+    entity_keys: Option<&EntityKeyColumn<'_>>,
+    row_indices: Option<&[usize]>,
+    prefixes: &CompiledCategoricalPrefixes,
+    builder: &mut GenericStringBuilder<O>,
+) {
+    let mut cache: HashMap<(&[u8], Option<&str>), Option<&str>> = HashMap::new();
+
+    for i in 0..arr.len() {
+        if arr.is_null(i) {
+            builder.append_null();
+            continue;
+        }
+        let row_idx = row_indices.map_or(i, |idxs| idxs[i]);
+        let part_key = encoded.row_key(row_idx);
+        let input_key = if let Some(keys) = entity_keys {
+            keys.get(row_idx)
+        } else {
+            Some(arr.value(i))
+        };
+        let resolved = if let Some(&cached) = cache.get(&(part_key, input_key)) {
+            cached
+        } else {
+            let computed = match profile.partitions.get(part_key) {
+                Some(part) if part.total_weight > 0 => {
+                    let seed = match input_key {
+                        Some(lookup_key) => finalize_categorical_hmac(
+                            &prefixes.present_prefix,
+                            lookup_key.as_bytes(),
+                            col_bytes,
+                        ),
+                        None => *prefixes.absent_seed,
+                    };
+                    let draw = uniform_u64_from_seed(&seed, part.total_weight);
+                    part.pick(draw)
+                }
+                _ => None,
+            };
+            if cache.len() < MAX_BATCH_CATEGORICAL_CACHE_ENTRIES {
+                cache.insert((part_key, input_key), computed);
+            }
+            computed
+        };
+        if let Some(val) = resolved {
+            builder.append_value(val);
+        } else {
+            builder.append_null();
+        }
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
+fn resample_partitioned_consistent_direct<O: OffsetSizeTrait>(
+    col_bytes: &[u8],
+    arr: &GenericStringArray<O>,
+    profile: &CategoricalProfile,
+    key_cols: &[PartitionKeyColumn<'_>],
+    entity_keys: Option<&EntityKeyColumn<'_>>,
+    row_indices: Option<&[usize]>,
+    prefixes: &CompiledCategoricalPrefixes,
+    key_buf: &mut Vec<u8>,
+    scratch: &mut String,
+    builder: &mut GenericStringBuilder<O>,
+) -> Result<()> {
+    let mut seed_cache: HashMap<&str, Zeroizing<[u8; 32]>> = HashMap::new();
+
+    for i in 0..arr.len() {
+        if arr.is_null(i) {
+            builder.append_null();
+            continue;
+        }
+        let row_idx = row_indices.map_or(i, |idxs| idxs[i]);
+        encode_partition_key_into(key_cols, row_idx, key_buf, scratch)?;
+        let key_slice = key_buf.as_slice();
+        let Some(part) = profile.partitions.get(key_slice) else {
+            builder.append_null();
+            continue;
+        };
+        if part.total_weight == 0 {
+            builder.append_null();
+            continue;
+        }
+        let input_key = if let Some(keys) = entity_keys {
+            keys.get(row_idx)
+        } else {
+            Some(arr.value(i))
+        };
+        let seed = match input_key {
+            Some(lookup_key) => {
+                if let Some(cached) = seed_cache.get(lookup_key) {
+                    **cached
+                } else {
+                    let computed = finalize_categorical_hmac(
+                        &prefixes.present_prefix,
+                        lookup_key.as_bytes(),
+                        col_bytes,
+                    );
+                    if seed_cache.len() < MAX_BATCH_CATEGORICAL_CACHE_ENTRIES {
+                        seed_cache.insert(lookup_key, Zeroizing::new(computed));
+                    }
+                    computed
+                }
+            }
+            None => *prefixes.absent_seed,
+        };
+        let draw = uniform_u64_from_seed(&seed, part.total_weight);
+        if let Some(val) = part.pick(draw) {
+            builder.append_value(val);
+        } else {
+            builder.append_null();
+        }
+    }
+    Ok(())
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1188,44 +1357,30 @@ fn resample_partitioned_string_array<O: OffsetSizeTrait>(
             &owned_prefixes
         };
 
-        for i in 0..len {
-            if arr.is_null(i) {
-                builder.append_null();
-                continue;
-            }
-            let row_idx = row_indices.map_or(i, |idxs| idxs[i]);
-            let key_slice = if let Some(encoded) = encoded_partitions {
-                encoded.row_key(row_idx)
-            } else {
-                encode_partition_key_into(key_cols, row_idx, &mut key_buf, &mut scratch)?;
-                key_buf.as_slice()
-            };
-            let Some(part) = profile.partitions.get(key_slice) else {
-                builder.append_null();
-                continue;
-            };
-            if part.total_weight == 0 {
-                builder.append_null();
-                continue;
-            }
-            let seed = if let Some(keys) = entity_keys {
-                match keys.get(row_idx) {
-                    Some(ekey) => prefixes
-                        .present_prefix
-                        .finalize_with(&[ekey.as_bytes(), col_bytes]),
-                    None => *prefixes.absent_seed,
-                }
-            } else {
-                prefixes
-                    .present_prefix
-                    .finalize_with(&[arr.value(i).as_bytes(), col_bytes])
-            };
-            let draw = uniform_u64_from_seed(&seed, part.total_weight);
-            if let Some(val) = part.pick(draw) {
-                builder.append_value(val);
-            } else {
-                builder.append_null();
-            }
+        if let Some(encoded) = encoded_partitions {
+            resample_partitioned_consistent_encoded(
+                col_bytes,
+                arr,
+                profile,
+                encoded,
+                entity_keys,
+                row_indices,
+                prefixes,
+                &mut builder,
+            );
+        } else {
+            resample_partitioned_consistent_direct(
+                col_bytes,
+                arr,
+                profile,
+                key_cols,
+                entity_keys,
+                row_indices,
+                prefixes,
+                &mut key_buf,
+                &mut scratch,
+                &mut builder,
+            )?;
         }
     } else {
         for i in 0..len {
@@ -2108,5 +2263,584 @@ mod tests {
                 } if column == "diagnosis_code"
             ));
         }
+    }
+
+    fn expected_uncached_pick<'a>(
+        column: &str,
+        domain: &[u8],
+        entity_type: &EntityType,
+        secret: &SecretBytes,
+        total_weight: u64,
+        pick_fn: impl Fn(u64) -> &'a str,
+        lookup_key: Option<&str>,
+    ) -> &'a str {
+        let prefixes = CompiledCategoricalPrefixes::compile(column, domain, entity_type, secret);
+        let seed = match lookup_key {
+            Some(k) => prefixes
+                .present_prefix
+                .finalize_with(&[k.as_bytes(), column.as_bytes()]),
+            None => *prefixes.absent_seed,
+        };
+        let draw = uniform_u64_from_seed(&seed, total_weight);
+        pick_fn(draw)
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn consistent_categorical_batch_cache_matches_uncached_and_deduplicates_hmac() {
+        let secret = test_secret();
+        let vals: Vec<Option<&str>> = (0..64)
+            .map(|i| match i % 4 {
+                0 => Some("ALPHA"),
+                1 => Some("BETA"),
+                2 => Some("GAMMA"),
+                _ => None,
+            })
+            .collect();
+
+        let utf8_arr: ArrayRef = Arc::new(StringArray::from(vals.clone()));
+        let large_arr: ArrayRef = Arc::new(LargeStringArray::from(vals.clone()));
+
+        let mut profiler = CategoricalProfiler::new(16);
+        profiler
+            .observe_array("plan_tier", utf8_arr.as_ref())
+            .expect("observe");
+        let profile = profiler.finish();
+
+        let table = WeightedCategoryTable::from_entries(
+            "dbo.t",
+            "plan_tier",
+            &[
+                CustomCategoryValue {
+                    value: "TIER_1".to_owned(),
+                    weight: Some(5),
+                },
+                CustomCategoryValue {
+                    value: "TIER_2".to_owned(),
+                    weight: Some(3),
+                },
+                CustomCategoryValue {
+                    value: "TIER_3".to_owned(),
+                    weight: Some(2),
+                },
+            ],
+        )
+        .expect("table");
+
+        for (label, arr) in [("Utf8", &utf8_arr), ("LargeUtf8", &large_arr)] {
+            reset_categorical_hmac_finalizations();
+            let mut rng = CsprngStream::default();
+            let cat_out = categorical_array_with_profile(
+                "plan_tier",
+                arr.as_ref(),
+                &profile,
+                &[],
+                None,
+                &EntityType::Patient,
+                None,
+                None,
+                Some(&secret),
+                None,
+                &mut rng,
+                false,
+            )
+            .expect("categorical resample");
+            assert_eq!(
+                categorical_hmac_finalizations(),
+                3,
+                "{label} categorical should finalize HMAC once per distinct value"
+            );
+
+            reset_categorical_hmac_finalizations();
+            let custom_out = custom_categorical_array_with_table(
+                "plan_tier",
+                arr.as_ref(),
+                &table,
+                &EntityType::Patient,
+                None,
+                None,
+                Some(&secret),
+                None,
+                &mut rng,
+                false,
+            )
+            .expect("custom categorical resample");
+            assert_eq!(
+                categorical_hmac_finalizations(),
+                3,
+                "{label} custom_categorical should finalize HMAC once per distinct value"
+            );
+
+            for (i, raw) in vals.iter().enumerate() {
+                match raw {
+                    None => {
+                        assert!(cat_out.is_null(i), "{label} cat null at {i}");
+                        assert!(custom_out.is_null(i), "{label} custom null at {i}");
+                    }
+                    Some(v) => {
+                        let exp_cat = expected_uncached_pick(
+                            "plan_tier",
+                            DOMAIN_CATEGORICAL,
+                            &EntityType::Patient,
+                            &secret,
+                            profile.total_weight(),
+                            |d| profile.pick(d).unwrap_or(""),
+                            Some(v),
+                        );
+                        let exp_custom = expected_uncached_pick(
+                            "plan_tier",
+                            DOMAIN_CUSTOM_CATEGORICAL,
+                            &EntityType::Patient,
+                            &secret,
+                            table.total_weight(),
+                            |d| table.pick(d),
+                            Some(v),
+                        );
+                        if label == "Utf8" {
+                            let s = cat_out
+                                .as_any()
+                                .downcast_ref::<StringArray>()
+                                .expect("StringArray");
+                            let cs = custom_out
+                                .as_any()
+                                .downcast_ref::<StringArray>()
+                                .expect("StringArray");
+                            assert_eq!(s.value(i), exp_cat);
+                            assert_eq!(cs.value(i), exp_custom);
+                        } else {
+                            let s = cat_out
+                                .as_any()
+                                .downcast_ref::<LargeStringArray>()
+                                .expect("LargeStringArray");
+                            let cs = custom_out
+                                .as_any()
+                                .downcast_ref::<LargeStringArray>()
+                                .expect("LargeStringArray");
+                            assert_eq!(s.value(i), exp_cat);
+                            assert_eq!(cs.value(i), exp_custom);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn consistent_categorical_batch_cache_entity_keys_null_keys_and_row_indices() {
+        let secret = test_secret();
+        let table = WeightedCategoryTable::from_entries(
+            "dbo.t",
+            "plan_tier",
+            &[
+                CustomCategoryValue {
+                    value: "GOLD".to_owned(),
+                    weight: Some(4),
+                },
+                CustomCategoryValue {
+                    value: "SILVER".to_owned(),
+                    weight: Some(4),
+                },
+                CustomCategoryValue {
+                    value: "BRONZE".to_owned(),
+                    weight: Some(2),
+                },
+            ],
+        )
+        .expect("table");
+
+        let ekeys = vec![
+            Some(Sensitive::new("P-1".to_owned())),
+            Some(Sensitive::new("P-2".to_owned())),
+            None,
+            Some(Sensitive::new("P-1".to_owned())),
+            None,
+            Some(Sensitive::new("P-2".to_owned())),
+            Some(Sensitive::new("P-3".to_owned())),
+            None,
+        ];
+        let ek_col = EntityKeyColumn::from_slice(&ekeys);
+        let vals = vec![
+            Some("v0"),
+            Some("v1"),
+            Some("v2"),
+            None, // NULL target cell must not trigger HMAC
+            Some("v4"),
+            Some("v5"),
+            Some("v6"),
+            Some("v7"),
+        ];
+        let arr: ArrayRef = Arc::new(StringArray::from(vals.clone()));
+
+        reset_categorical_hmac_finalizations();
+        let mut rng = CsprngStream::default();
+        let out = custom_categorical_array_with_table(
+            "plan_tier",
+            arr.as_ref(),
+            &table,
+            &EntityType::Patient,
+            Some(&ek_col),
+            None,
+            Some(&secret),
+            None,
+            &mut rng,
+            false,
+        )
+        .expect("resample");
+        // Distinct present entity keys on non-null rows: P-1, P-2, P-3 -> 3 finalizations.
+        assert_eq!(categorical_hmac_finalizations(), 3);
+
+        let out_str = out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        for i in 0..vals.len() {
+            if vals[i].is_none() {
+                assert!(out_str.is_null(i));
+            } else {
+                let lookup = ekeys[i].as_ref().map(|s| s.expose_secret().as_str());
+                let exp = expected_uncached_pick(
+                    "plan_tier",
+                    DOMAIN_CUSTOM_CATEGORICAL,
+                    &EntityType::Patient,
+                    &secret,
+                    table.total_weight(),
+                    |d| table.pick(d),
+                    lookup,
+                );
+                assert_eq!(out_str.value(i), exp, "mismatch at row {i}");
+            }
+        }
+
+        // All-null entity keys should perform zero present_prefix HMAC finalizations.
+        let all_null_ekeys: Vec<Option<Sensitive<String>>> = (0..16).map(|_| None).collect();
+        let all_null_col = EntityKeyColumn::from_slice(&all_null_ekeys);
+        let non_null_arr: ArrayRef = Arc::new(StringArray::from(vec![Some("x"); 16]));
+        reset_categorical_hmac_finalizations();
+        let absent_out = custom_categorical_array_with_table(
+            "plan_tier",
+            non_null_arr.as_ref(),
+            &table,
+            &EntityType::Patient,
+            Some(&all_null_col),
+            None,
+            Some(&secret),
+            None,
+            &mut rng,
+            false,
+        )
+        .expect("absent resample");
+        assert_eq!(categorical_hmac_finalizations(), 0);
+        let absent_str = absent_out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        let exp_absent = expected_uncached_pick(
+            "plan_tier",
+            DOMAIN_CUSTOM_CATEGORICAL,
+            &EntityType::Patient,
+            &secret,
+            table.total_weight(),
+            |d| table.pick(d),
+            None,
+        );
+        for i in 0..16 {
+            assert_eq!(absent_str.value(i), exp_absent);
+        }
+
+        // row_indices slicing with repeated entity keys and null entity keys.
+        let slice_arr: ArrayRef = Arc::new(LargeStringArray::from(vec![
+            Some("a"),
+            Some("b"),
+            Some("c"),
+            Some("d"),
+            Some("e"),
+        ]));
+        let row_indices = [0_usize, 2, 3, 4, 5]; // keys: P-1, None, P-1, None, P-2
+        reset_categorical_hmac_finalizations();
+        let sliced = custom_categorical_array_with_table(
+            "plan_tier",
+            slice_arr.as_ref(),
+            &table,
+            &EntityType::Patient,
+            Some(&ek_col),
+            Some(&row_indices),
+            Some(&secret),
+            None,
+            &mut rng,
+            false,
+        )
+        .expect("sliced resample");
+        assert_eq!(categorical_hmac_finalizations(), 2); // P-1, P-2
+        let sliced_str = sliced
+            .as_any()
+            .downcast_ref::<LargeStringArray>()
+            .expect("LargeStringArray");
+        assert_eq!(sliced_str.value(0), out_str.value(0));
+        assert_eq!(sliced_str.value(1), out_str.value(2));
+        assert_eq!(sliced_str.value(2), out_str.value(0));
+        assert_eq!(sliced_str.value(3), out_str.value(4));
+        assert_eq!(sliced_str.value(4), out_str.value(5));
+    }
+
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn consistent_partitioned_categorical_batch_cache_encoded_and_unencoded() {
+        let secret = test_secret();
+        let profile_target: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("DX_A"),
+            Some("DX_B"),
+            Some("DX_C"),
+            Some("DX_X"),
+            Some("DX_Y"),
+        ]));
+        let profile_dept: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("CARD"),
+            Some("CARD"),
+            Some("CARD"),
+            Some("ONC"),
+            Some("ONC"),
+        ]));
+        let mut profiler = CategoricalProfiler::new_partitioned(16, 16);
+        profiler
+            .observe_array_with_partitions("dx", profile_target.as_ref(), &[profile_dept.as_ref()])
+            .expect("profile");
+        let profile = profiler.finish();
+
+        // Batch with repeated partitions, repeated keys, null entity keys, NULL cells,
+        // and an unseen partition ("UNSEEN") that must yield NULL without HMAC.
+        let batch_vals = vec![
+            Some("V1"),
+            Some("V1"),
+            Some("V1"),
+            Some("V2"),
+            Some("V1"),
+            None,
+            Some("V1"),
+            Some("V2"),
+        ];
+        let batch_depts = vec![
+            Some("CARD"),
+            Some("CARD"),
+            Some("ONC"),
+            Some("ONC"),
+            Some("UNSEEN"),
+            Some("CARD"),
+            Some("CARD"),
+            Some("ONC"),
+        ];
+        let batch_ekeys = vec![
+            Some(Sensitive::new("E1".to_owned())),
+            Some(Sensitive::new("E1".to_owned())),
+            Some(Sensitive::new("E1".to_owned())),
+            None,
+            Some(Sensitive::new("E_UNSEEN".to_owned())),
+            Some(Sensitive::new("E_NULL_CELL".to_owned())),
+            None,
+            None,
+        ];
+        let ek_col = EntityKeyColumn::from_slice(&batch_ekeys);
+
+        let target_utf8: ArrayRef = Arc::new(StringArray::from(batch_vals.clone()));
+        let target_large: ArrayRef = Arc::new(LargeStringArray::from(batch_vals));
+        let dept_arr: ArrayRef = Arc::new(StringArray::from(batch_depts));
+        let encoded = EncodedPartitionKeys::encode("dx", &[dept_arr.as_ref()], target_utf8.len())
+            .expect("encode");
+
+        for (label, target) in [("Utf8", &target_utf8), ("LargeUtf8", &target_large)] {
+            // 1. Value-keyed (entity_keys = None)
+            reset_categorical_hmac_finalizations();
+            let mut rng = CsprngStream::default();
+            let encoded_val_out = categorical_array_with_profile(
+                "dx",
+                target.as_ref(),
+                &profile,
+                &[],
+                Some(&encoded),
+                &EntityType::Patient,
+                None,
+                None,
+                Some(&secret),
+                None,
+                &mut rng,
+                false,
+            )
+            .expect("encoded value-keyed");
+            // Distinct (partition, value) in known partitions:
+            // (CARD, V1), (ONC, V1), (ONC, V2) -> 3 finalizations.
+            assert_eq!(
+                categorical_hmac_finalizations(),
+                3,
+                "{label} encoded value-keyed finalizations"
+            );
+
+            reset_categorical_hmac_finalizations();
+            let direct_val_out = categorical_array_with_profile(
+                "dx",
+                target.as_ref(),
+                &profile,
+                &[dept_arr.as_ref()],
+                None,
+                &EntityType::Patient,
+                None,
+                None,
+                Some(&secret),
+                None,
+                &mut rng,
+                false,
+            )
+            .expect("direct value-keyed");
+            // Distinct present values in known partitions: V1, V2 -> 2 seed finalizations.
+            assert_eq!(
+                categorical_hmac_finalizations(),
+                2,
+                "{label} direct value-keyed finalizations"
+            );
+            assert_eq!(encoded_val_out.as_ref(), direct_val_out.as_ref());
+            assert!(encoded_val_out.is_null(4), "unseen partition -> null");
+            assert!(encoded_val_out.is_null(5), "null cell -> null");
+
+            // 2. Entity-keyed (with repeated keys + null entity keys + unseen partition)
+            reset_categorical_hmac_finalizations();
+            let encoded_ek_out = categorical_array_with_profile(
+                "dx",
+                target.as_ref(),
+                &profile,
+                &[],
+                Some(&encoded),
+                &EntityType::Patient,
+                Some(&ek_col),
+                None,
+                Some(&secret),
+                None,
+                &mut rng,
+                false,
+            )
+            .expect("encoded entity-keyed");
+            // Distinct (partition, present_key) in known partitions:
+            // (CARD, E1), (ONC, E1) -> 2 finalizations. None keys & UNSEEN partition use 0.
+            assert_eq!(
+                categorical_hmac_finalizations(),
+                2,
+                "{label} encoded entity-keyed finalizations"
+            );
+
+            reset_categorical_hmac_finalizations();
+            let direct_ek_out = categorical_array_with_profile(
+                "dx",
+                target.as_ref(),
+                &profile,
+                &[dept_arr.as_ref()],
+                None,
+                &EntityType::Patient,
+                Some(&ek_col),
+                None,
+                Some(&secret),
+                None,
+                &mut rng,
+                false,
+            )
+            .expect("direct entity-keyed");
+            // Distinct present entity key in known partitions: E1 -> 1 seed finalization.
+            assert_eq!(
+                categorical_hmac_finalizations(),
+                1,
+                "{label} direct entity-keyed finalizations"
+            );
+            assert_eq!(encoded_ek_out.as_ref(), direct_ek_out.as_ref());
+            assert!(encoded_ek_out.is_null(4));
+            assert!(encoded_ek_out.is_null(5));
+        }
+
+        // 3. row_indices slicing with encoded partitions + entity keys
+        let slice_arr: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("a"),
+            Some("b"),
+            Some("c"),
+            Some("d"),
+        ]));
+        let row_indices = [0_usize, 1, 3, 7]; // (CARD, E1), (CARD, E1), (ONC, None), (ONC, None)
+        reset_categorical_hmac_finalizations();
+        let mut rng = CsprngStream::default();
+        let sliced = categorical_array_with_profile(
+            "dx",
+            slice_arr.as_ref(),
+            &profile,
+            &[],
+            Some(&encoded),
+            &EntityType::Patient,
+            Some(&ek_col),
+            Some(&row_indices),
+            Some(&secret),
+            None,
+            &mut rng,
+            false,
+        )
+        .expect("sliced partitioned");
+        assert_eq!(categorical_hmac_finalizations(), 1); // only (CARD, E1)
+        let sliced_str = sliced
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        assert_eq!(sliced_str.value(0), sliced_str.value(1));
+        assert_eq!(sliced_str.value(2), sliced_str.value(3));
+    }
+
+    #[test]
+    fn consistent_categorical_batch_cache_enforces_entry_cap() {
+        let secret = test_secret();
+        let table = WeightedCategoryTable::from_entries(
+            "dbo.t",
+            "high_card",
+            &[
+                CustomCategoryValue {
+                    value: "A".to_owned(),
+                    weight: Some(1),
+                },
+                CustomCategoryValue {
+                    value: "B".to_owned(),
+                    weight: Some(1),
+                },
+                CustomCategoryValue {
+                    value: "C".to_owned(),
+                    weight: Some(1),
+                },
+            ],
+        )
+        .expect("table");
+
+        let distinct = MAX_BATCH_CATEGORICAL_CACHE_ENTRIES + 8;
+        let mut values: Vec<String> = (0..distinct).map(|i| format!("unique_{i:05}")).collect();
+        // Repeat an entry that fit inside the cap (hit) and one past the cap (miss).
+        values.push(values[0].clone());
+        values.push(values[distinct - 1].clone());
+
+        let arr: ArrayRef = Arc::new(StringArray::from(values.clone()));
+        reset_categorical_hmac_finalizations();
+        let mut rng = CsprngStream::default();
+        let out = custom_categorical_array_with_table(
+            "high_card",
+            arr.as_ref(),
+            &table,
+            &EntityType::Patient,
+            None,
+            None,
+            Some(&secret),
+            None,
+            &mut rng,
+            false,
+        )
+        .expect("high-card resample");
+
+        // All `distinct` initial values finalize once; repeat of values[0] hits cache;
+        // repeat of values[distinct - 1] was not cached due to cap so it finalizes again.
+        assert_eq!(categorical_hmac_finalizations(), distinct + 1);
+
+        let out_str = out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        assert_eq!(out_str.value(0), out_str.value(distinct));
+        assert_eq!(out_str.value(distinct - 1), out_str.value(distinct + 1));
     }
 }

@@ -2106,10 +2106,11 @@ fn build_categorical_batch(rows: usize, distinct_categories: usize) -> (TableMet
     (meta, batch)
 }
 
-async fn build_unkeyed_categorical_transform(
+async fn build_categorical_transform(
     meta: &TableMeta,
     keys: &EnvelopeKeyProvider,
     max_categories: usize,
+    consistent: bool,
 ) -> DeidTransform {
     let policy = PolicySpec {
         virtual_foreign_keys: Vec::new(),
@@ -2127,8 +2128,8 @@ async fn build_unkeyed_categorical_transform(
                 ColumnPolicy::new(
                     "category",
                     ColumnRule::Categorical {
-                        consistent: false,
-                        key_ref: None,
+                        consistent,
+                        key_ref: consistent.then(|| KEY_TOKENIZE.to_owned()),
                         max_categories: Some(max_categories),
                         consistent_with: None,
                         partition_by: Vec::new(),
@@ -2151,10 +2152,11 @@ async fn build_unkeyed_categorical_transform(
         .expect("from_plan")
 }
 
-async fn build_unkeyed_custom_categorical_transform(
+async fn build_custom_categorical_transform(
     meta: &TableMeta,
     keys: &EnvelopeKeyProvider,
     num_categories: usize,
+    consistent: bool,
 ) -> DeidTransform {
     let values: Vec<CustomCategoryValue> = (0..num_categories)
         .map(|i| CustomCategoryValue {
@@ -2179,8 +2181,8 @@ async fn build_unkeyed_custom_categorical_transform(
                     "category",
                     ColumnRule::CustomCategorical {
                         values,
-                        consistent: false,
-                        key_ref: None,
+                        consistent,
+                        key_ref: consistent.then(|| KEY_TOKENIZE.to_owned()),
                         consistent_with: None,
                     },
                 ),
@@ -2361,10 +2363,11 @@ fn build_partitioned_multi_col_categorical_batch(rows: usize) -> (TableMeta, Rec
 async fn build_partitioned_multi_col_categorical_transform(
     meta: &TableMeta,
     keys: &EnvelopeKeyProvider,
+    consistent: bool,
 ) -> DeidTransform {
     let make_rule = || ColumnRule::Categorical {
-        consistent: false,
-        key_ref: None,
+        consistent,
+        key_ref: consistent.then(|| KEY_TOKENIZE.to_owned()),
         max_categories: Some(64),
         consistent_with: None,
         partition_by: vec!["region".to_owned(), "dept".to_owned()],
@@ -2417,7 +2420,7 @@ async fn bench_partitioned_profile_batch_scenario(
     batch: &RecordBatch,
 ) {
     for _ in 0..WARMUP_ITERS {
-        let mut t = build_partitioned_multi_col_categorical_transform(meta, keys).await;
+        let mut t = build_partitioned_multi_col_categorical_transform(meta, keys, false).await;
         t.profile_batch(batch).expect("warmup profile_batch");
         t.finalize_categorical_profiles();
         black_box(&t);
@@ -2425,7 +2428,7 @@ async fn bench_partitioned_profile_batch_scenario(
 
     let mut iter_secs = Vec::with_capacity(BENCH_ITERS);
     for _ in 0..BENCH_ITERS {
-        let mut t = build_partitioned_multi_col_categorical_transform(meta, keys).await;
+        let mut t = build_partitioned_multi_col_categorical_transform(meta, keys, false).await;
         let start = Instant::now();
         t.profile_batch(batch).expect("bench profile_batch");
         t.finalize_categorical_profiles();
@@ -2448,19 +2451,38 @@ async fn bench_partitioned_profile_batch_scenario(
 
 async fn run_categorical_benches(keys: &EnvelopeKeyProvider) {
     let (meta_cat64, batch_cat64) = build_categorical_batch(ROWS_PER_BATCH, 64);
-    let mut t_cat = build_unkeyed_categorical_transform(&meta_cat64, keys, 128).await;
+    let mut t_cat = build_categorical_transform(&meta_cat64, keys, 128, false).await;
     t_cat.profile_batch(&batch_cat64).expect("profile");
     t_cat.finalize_categorical_profiles();
     bench_scenario("categorical_unkeyed_64cats", &t_cat, &batch_cat64);
 
-    let t_cc_256 = build_unkeyed_custom_categorical_transform(&meta_cat64, keys, 256).await;
+    let mut t_cat_consistent = build_categorical_transform(&meta_cat64, keys, 128, true).await;
+    t_cat_consistent
+        .profile_batch(&batch_cat64)
+        .expect("profile consistent");
+    t_cat_consistent.finalize_categorical_profiles();
+    bench_scenario(
+        "categorical_consistent_64cats",
+        &t_cat_consistent,
+        &batch_cat64,
+    );
+
+    let t_cc_256 = build_custom_categorical_transform(&meta_cat64, keys, 256, false).await;
     bench_scenario(
         "custom_categorical_unkeyed_256cats",
         &t_cc_256,
         &batch_cat64,
     );
 
-    let t_cc_1024 = build_unkeyed_custom_categorical_transform(&meta_cat64, keys, 1_024).await;
+    let t_cc_256_consistent =
+        build_custom_categorical_transform(&meta_cat64, keys, 256, true).await;
+    bench_scenario(
+        "custom_categorical_consistent_256cats",
+        &t_cc_256_consistent,
+        &batch_cat64,
+    );
+
+    let t_cc_1024 = build_custom_categorical_transform(&meta_cat64, keys, 1_024, false).await;
     bench_scenario(
         "custom_categorical_unkeyed_1024cats",
         &t_cc_1024,
@@ -2486,10 +2508,23 @@ async fn run_categorical_benches(keys: &EnvelopeKeyProvider) {
         &batch_part,
     )
     .await;
-    let mut t_part = build_partitioned_multi_col_categorical_transform(&meta_part, keys).await;
+    let mut t_part =
+        build_partitioned_multi_col_categorical_transform(&meta_part, keys, false).await;
     t_part.profile_batch(&batch_part).expect("profile part");
     t_part.finalize_categorical_profiles();
     bench_scenario("categorical_apply_pass2_part_4cols", &t_part, &batch_part);
+
+    let mut t_part_consistent =
+        build_partitioned_multi_col_categorical_transform(&meta_part, keys, true).await;
+    t_part_consistent
+        .profile_batch(&batch_part)
+        .expect("profile part consistent");
+    t_part_consistent.finalize_categorical_profiles();
+    bench_scenario(
+        "categorical_apply_pass2_part_4cols_consist",
+        &t_part_consistent,
+        &batch_part,
+    );
 }
 
 fn build_constant_batch(rows: usize) -> (TableMeta, RecordBatch) {
