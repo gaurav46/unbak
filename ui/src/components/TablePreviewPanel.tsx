@@ -11,9 +11,12 @@ import {
 } from 'lucide-react';
 import { errorMessage } from '../api/client';
 import type {
+  CatalogTable,
+  ClassificationLabel,
   PolicyColumnRule,
   PolicyEnvironment,
   PolicyTableRule,
+  PolicyVirtualForeignKey,
   TransformPresetRecord,
 } from '../api/types';
 import { useSession } from '../context/SessionContext';
@@ -47,6 +50,14 @@ export interface TablePreviewPanelProps {
   onUpdateColumn: (columnName: string, patch: Partial<PolicyColumnRule>) => void;
   /** Optional full catalog column list for this table (including hidden/unselected columns). */
   catalogColumns?: readonly TableColumnOption[];
+  /** Optional catalog classification labels by column name (used for template & numeric lower-env guardrails). */
+  catalogClassifications?: ReadonlyMap<string, ClassificationLabel>;
+  /** All policy tables (used for `cross_table_sum` child table discovery and validation). */
+  allTables?: readonly PolicyTableRule[];
+  /** Catalog tables keyed by `schema.table` (used for `cross_table_sum` FK discovery and numeric types). */
+  catalogTables?: ReadonlyMap<string, CatalogTable>;
+  /** Policy-scoped virtual foreign keys (used for `cross_table_sum` join discovery). */
+  virtualForeignKeys?: readonly PolicyVirtualForeignKey[];
   onManagePresets?: () => void;
 }
 
@@ -124,6 +135,10 @@ export function TablePreviewPanel({
   canPreview,
   onUpdateColumn,
   catalogColumns,
+  catalogClassifications,
+  allTables,
+  catalogTables,
+  virtualForeignKeys,
   onManagePresets,
 }: TablePreviewPanelProps) {
   const { hasPermission } = useSession();
@@ -764,6 +779,10 @@ export function TablePreviewPanel({
           onManagePresets={onManagePresets}
           returnFocusRef={drawerReturnFocusRef}
           catalogColumns={catalogColumns}
+          catalogClassifications={catalogClassifications}
+          allTables={allTables}
+          catalogTables={catalogTables}
+          virtualForeignKeys={virtualForeignKeys}
         />
       )}
     </div>
