@@ -294,6 +294,32 @@ export function ConnectionsSnapshotsScreen({
   const [removeSampleError, setRemoveSampleError] = useState<RemoveSampleErrorState>({
     kind: 'none',
   });
+  // Delete confirmation dialog state
+  const [deleteTarget, setDeleteTarget] = useState<
+    | { kind: 'connection'; id: string; name: string }
+    | { kind: 'sink'; id: string; name: string }
+    | null
+  >(null);
+  const [deleteError, setDeleteError] = useState<string | null>(null);
+  const deleteTriggerRef = useRef<HTMLElement | null>(null);
+
+  const openDeleteDialog = (
+    target:
+      { kind: 'connection'; id: string; name: string } | { kind: 'sink'; id: string; name: string },
+  ) => {
+    deleteTriggerRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setDeleteError(null);
+    DeleteResourceDialog.resetIfFailed();
+    setDeleteTarget(target);
+  };
+
+  const handleCloseDeleteDialog = () => {
+    DeleteResourceDialog.resetIfFailed();
+    setDeleteTarget(null);
+    setDeleteError(null);
+  };
+
   const removalPoliciesQuery = usePolicies(canReadCatalog && removeSampleDialogOpen, {
     includeArchived: true,
   });
@@ -920,32 +946,6 @@ export function ConnectionsSnapshotsScreen({
     sinkCrud.addValidationError,
     addingSinkName,
   ]);
-
-  // Delete confirmation dialog state
-  const [deleteTarget, setDeleteTarget] = useState<
-    | { kind: 'connection'; id: string; name: string }
-    | { kind: 'sink'; id: string; name: string }
-    | null
-  >(null);
-  const [deleteError, setDeleteError] = useState<string | null>(null);
-  const deleteTriggerRef = useRef<HTMLElement | null>(null);
-
-  const openDeleteDialog = (
-    target:
-      { kind: 'connection'; id: string; name: string } | { kind: 'sink'; id: string; name: string },
-  ) => {
-    deleteTriggerRef.current =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    setDeleteError(null);
-    DeleteResourceDialog.resetIfFailed();
-    setDeleteTarget(target);
-  };
-
-  const handleCloseDeleteDialog = () => {
-    DeleteResourceDialog.resetIfFailed();
-    setDeleteTarget(null);
-    setDeleteError(null);
-  };
 
   // Shared inline "+ New Secret" dialog target
   type SecretDialogTarget =
