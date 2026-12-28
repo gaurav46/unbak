@@ -2018,4 +2018,86 @@ describe('TransformPresetsScreen', () => {
       expect(within(inspector).getByText(item.preservedParamRegex)).toBeInTheDocument();
     }
   });
+
+  it('preserves composite Policy Editor guidance and transform_params for html_mask and csv_mask presets', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'presets');
+    await screen.findByRole('button', { name: /Clinical Patient Token/i });
+
+    await user.click(screen.getByRole('button', { name: /import json/i }));
+    const importDialog = await screen.findByRole('dialog');
+    fireEvent.change(within(importDialog).getByLabelText(/preset bundle json/i), {
+      target: {
+        value: JSON.stringify({
+          schema_version: 1,
+          presets: [
+            {
+              name: 'Imported HTML Mask Preset',
+              description: 'Initial html mask',
+              action: 'html_mask',
+              key_name: null,
+              transform_params: {
+                path_rules: [{ path: '//span[@class="ssn"]', action: 'redact' }],
+              },
+            },
+            {
+              name: 'Imported CSV Mask Preset',
+              description: 'Initial csv mask',
+              action: 'csv_mask',
+              key_name: null,
+              transform_params: {
+                delimiter: ',',
+                index_rules: [{ index: 1, action: 'redact' }],
+              },
+            },
+          ],
+        }),
+      },
+    });
+    await user.click(within(importDialog).getByRole('button', { name: /import presets/i }));
+    expect(await within(importDialog).findByText(/2 created/i)).toBeInTheDocument();
+    await user.click(within(importDialog).getByRole('button', { name: /^close$/i }));
+
+    const inspector = screen.getByRole('complementary', {
+      name: /preset details and usage audit/i,
+    });
+
+    for (const item of [
+      {
+        name: 'Imported HTML Mask Preset',
+        action: 'html_mask',
+        nextDesc: 'Updated html mask metadata',
+        preservedParamRegex: /\/\/span/i,
+      },
+      {
+        name: 'Imported CSV Mask Preset',
+        action: 'csv_mask',
+        nextDesc: 'Updated csv mask metadata',
+        preservedParamRegex: /"index":1/i,
+      },
+    ]) {
+      await user.click(await screen.findByRole('button', { name: new RegExp(item.name, 'i') }));
+      await user.click(within(inspector).getByRole('button', { name: /^edit$/i }));
+
+      const editDialog = await screen.findByRole('dialog');
+      const actionSelect = within(editDialog).getByLabelText(/transform action/i);
+      expect(actionSelect).toBeDisabled();
+      expect(actionSelect).toHaveValue(item.action);
+      expect(
+        within(editDialog).getByText(
+          /composite transform rules .* must be edited in the policy editor drawer/i,
+        ),
+      ).toBeInTheDocument();
+
+      await user.clear(within(editDialog).getByLabelText(/description/i));
+      await user.type(within(editDialog).getByLabelText(/description/i), item.nextDesc);
+      await user.click(within(editDialog).getByRole('button', { name: /save changes/i }));
+
+      await waitFor(() => {
+        expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+      });
+      expect(within(inspector).getByText(item.nextDesc)).toBeInTheDocument();
+      expect(within(inspector).getByText(item.preservedParamRegex)).toBeInTheDocument();
+    }
+  });
 });
