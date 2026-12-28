@@ -761,18 +761,18 @@ export function ManagePipelineTagsModal({
     );
   };
 
-  const activeConfirmDeleteId = tags.some((t) => t.id === confirmDeleteId) ? confirmDeleteId : null;
-  const activeDeletingTagId = tags.some((t) => t.id === deletingTagId) ? deletingTagId : null;
-
   const handleConfirmDelete = (tag: PipelineTag, index: number) => {
     const { id: tagId, name: tagName } = tag;
-    if (activeDeletingTagId === tagId) return;
+    if (deletingTagId === tagId) return;
     setDeleteError(null);
     setStatusMessage(null);
     armRemovalFocus(index);
     setDeletingTagId(tagId);
     deleteTag.mutate(tagId, {
       onSuccess: () => {
+        setDeletingTagId((prev) => (prev === tagId ? null : prev));
+        setConfirmDeleteId((prev) => (prev === tagId ? null : prev));
+        focusHandoff.requestFocus([`delete-btn:${tagId}`]);
         if (editingId === tagId) {
           setEditingId(null);
           setEditError(null);
@@ -893,8 +893,8 @@ export function ManagePipelineTagsModal({
             {tags.map((tag, index) => {
               const count = usageCounts.get(tag.id) ?? 0;
               const isEditing = editingId === tag.id;
-              const isConfirmingDelete = activeConfirmDeleteId === tag.id;
-              const isDeletingTag = deleteTag.isPending || activeDeletingTagId === tag.id;
+              const isConfirmingDelete = confirmDeleteId === tag.id;
+              const isDeletingTag = deleteTag.isPending || deletingTagId === tag.id;
               const editBtnHandoffRef = focusHandoff.register(`edit-btn:${tag.id}`);
               const itemRemovalRef = getItemRef(index);
               return (

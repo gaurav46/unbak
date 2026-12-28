@@ -700,6 +700,53 @@ describe('useListRemovalFocus', () => {
     await user.keyboard('{Enter}');
     expect(screen.getByRole('button', { name: 'Add rule' })).toHaveFocus();
   });
+
+  it('uses updated fallbackRef on same-commit prop changes when restoring focus', async () => {
+    const user = userEvent.setup();
+
+    function SameCommitFallbackHarness() {
+      const [items, setItems] = useState(['Only']);
+      const [useSecondFallback, setUseSecondFallback] = useState(false);
+      const firstFallbackRef = useRef<HTMLButtonElement | null>(null);
+      const secondFallbackRef = useRef<HTMLButtonElement | null>(null);
+      const { armRemovalFocus, getItemRef } = useListRemovalFocus({
+        itemCount: items.length,
+        fallbackRef: useSecondFallback ? secondFallbackRef : firstFallbackRef,
+        fallbackToMainContent: false,
+      });
+
+      return (
+        <div>
+          <button ref={firstFallbackRef} type="button">
+            First fallback
+          </button>
+          <button ref={secondFallbackRef} type="button">
+            Second fallback
+          </button>
+          {items.map((label, idx) => (
+            <button
+              key={label}
+              ref={getItemRef(idx)}
+              type="button"
+              onClick={() => {
+                armRemovalFocus(idx);
+                setUseSecondFallback(true);
+                setItems([]);
+              }}
+            >
+              Remove {label}
+            </button>
+          ))}
+        </div>
+      );
+    }
+
+    render(<SameCommitFallbackHarness />);
+    const removeBtn = screen.getByRole('button', { name: 'Remove Only' });
+    removeBtn.focus();
+    await user.keyboard('{Enter}');
+    expect(screen.getByRole('button', { name: 'Second fallback' })).toHaveFocus();
+  });
 });
 
 function ListReorderHarness({

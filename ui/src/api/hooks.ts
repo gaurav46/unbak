@@ -54,6 +54,7 @@ import type {
   Pipeline,
   PipelineHealthStatus,
   PipelineScheduleStatus,
+  PipelineTag,
   PolicyDefinition,
   PolicyExport,
   PolicyPreviewRequest,
@@ -1807,7 +1808,10 @@ export function useDeletePipelineTag() {
   return useMutation({
     mutationFn: (tagId: string) =>
       apiCall('delete', '/pipeline-tags/{id}', { path: { id: tagId } }),
-    onSuccess: () => {
+    onSuccess: (_data, tagId) => {
+      queryClient.setQueryData<PipelineTag[]>(['pipeline-tags'], (prev) =>
+        prev ? prev.filter((tag) => tag.id !== tagId) : prev,
+      );
       void queryClient.invalidateQueries({ queryKey: ['pipeline-tags'] });
       void queryClient.invalidateQueries({ queryKey: ['pipelines'] });
     },

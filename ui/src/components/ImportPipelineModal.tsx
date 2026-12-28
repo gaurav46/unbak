@@ -365,8 +365,18 @@ function ImportPipelineModalBody({
     setSummaryFocusRequestSeq((seq) => seq + 1);
   };
 
+  const clearPendingSummaryFocus = () => {
+    pendingSummaryFocusRef.current = false;
+  };
+
   useLayoutEffect(() => {
-    if (!isLoadedSummaryVisible || !pendingSummaryFocusRef.current) return;
+    if (!isLoadedSummaryVisible) {
+      if (showPasteEditor || Boolean(parsed.error)) {
+        pendingSummaryFocusRef.current = false;
+      }
+      return;
+    }
+    if (!pendingSummaryFocusRef.current) return;
     pendingSummaryFocusRef.current = false;
     const target = summaryActionRef.current;
     if (target && target.isConnected && !target.disabled) {
@@ -374,7 +384,7 @@ function ImportPipelineModalBody({
       if (document.activeElement === target) return;
     }
     modalFocus?.restoreModalFocus();
-  }, [isLoadedSummaryVisible, summaryFocusRequestSeq, modalFocus]);
+  }, [isLoadedSummaryVisible, showPasteEditor, parsed.error, summaryFocusRequestSeq, modalFocus]);
 
   const keepUploadTriggerFocus = () => {
     const trigger = isLoadedSummaryVisible ? summaryActionRef.current : uploadTriggerRef.current;
@@ -408,6 +418,7 @@ function ImportPipelineModalBody({
     if (!file) return;
     onClearFileAndSubmitErrors();
     if (file.size > MAX_IMPORT_BYTES) {
+      clearPendingSummaryFocus();
       onFileError('Selected file exceeds the 1 MiB maximum import size.');
       keepUploadTriggerFocus();
       return;
@@ -420,6 +431,7 @@ function ImportPipelineModalBody({
       const text = typeof reader.result === 'string' ? reader.result : '';
       const nextParsed = parsePipelineExportJson(text);
       if (nextParsed.error || !nextParsed.exportBundle) {
+        clearPendingSummaryFocus();
         onFileError(nextParsed.error ?? 'Upload or paste a valid v1 pipeline JSON file first.');
         keepUploadTriggerFocus();
         return;
@@ -432,6 +444,7 @@ function ImportPipelineModalBody({
     };
     reader.onerror = () => {
       if (!isMountedRef.current || fileReadSeqRef.current !== readSeq) return;
+      clearPendingSummaryFocus();
       onFileError('Could not read the selected file.');
       keepUploadTriggerFocus();
     };
@@ -539,6 +552,7 @@ function ImportPipelineModalBody({
               <button
                 type="button"
                 onClick={() => {
+                  clearPendingSummaryFocus();
                   armEditorFocus();
                   onShowPasteEditorChange(true);
                 }}
@@ -598,6 +612,7 @@ function ImportPipelineModalBody({
                 <OutlinedButton
                   type="button"
                   onClick={() => {
+                    clearPendingSummaryFocus();
                     armEditorFocus();
                     onShowPasteEditorChange(true);
                   }}

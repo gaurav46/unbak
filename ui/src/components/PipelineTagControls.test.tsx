@@ -889,4 +889,32 @@ describe('ManagePipelineTagsModal', () => {
     expect(createInput).not.toHaveAttribute('aria-invalid', 'true');
     expect(createInput).not.toHaveAttribute('aria-describedby');
   });
+
+  it('clears the Deleting pending state on delete success even if tags refetch stalls or fails', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.delete(`*${API_BASE}/pipeline-tags/:id`, () => new HttpResponse(null, { status: 204 })),
+    );
+
+    renderWithQueryClient(
+      <ManagePipelineTagsModal
+        open
+        tags={[makeTag(1)]}
+        usageCounts={new Map()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const dialog = screen.getByTestId('manage-pipeline-tags-modal');
+    await user.click(within(dialog).getByRole('button', { name: 'Delete tag tag-1' }));
+    await user.click(within(dialog).getByRole('button', { name: /^delete$/i }));
+
+    await waitFor(() => {
+      expect(within(dialog).getByTestId('manage-pipeline-tags-status')).toHaveTextContent(
+        'Tag "tag-1" deleted.',
+      );
+    });
+    expect(within(dialog).queryByRole('button', { name: /deleting/i })).not.toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: 'Delete tag tag-1' })).toBeInTheDocument();
+  });
 });
