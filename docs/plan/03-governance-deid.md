@@ -29,7 +29,7 @@ includes it can be approved.
 A policy version is immutable once approved. It holds:
 
 - **Table and column selection.** An allow-list. Anything not listed is excluded.
-- **Column rules**: `keep | drop | null | redact(mask) | character_scramble | tokenize | fake | date_shift | generalize | cast | json_mask | xml_mask | regex_mask | noise | constant | categorical | custom_categorical | sequential_integer | random_number | template`.
+- **Column rules**: `keep | drop | null | redact(mask) | character_scramble | tokenize | fake | date_shift | generalize | cast | json_mask | xml_mask | html_mask | csv_mask | regex_mask | find_and_replace | noise | constant | categorical | custom_categorical | sequential_integer | random_number | continuous | template | algebraic | cross_table_sum | event_timestamps`.
 - **Row rules**: an exclusion predicate, or a conditional column rule. Example for a feature-key table:
 
 ```yaml
@@ -49,11 +49,15 @@ columns:
   be added. A table can carry both, for example a claim with `patient_id` and `member_id`. Each
   de-identified column then says which entity it follows (default: the table's primary entity).
 - **Target**: sink, database/namespace, RAW or LAKE type mode, environment tag (`prod-analytics`,
-  `lower-env`). Lower-env policies forbid `keep`, `cast`, `generalize`, `categorical`, `noise`, and
-  `redact` with `keep_last > 4` on `phi.direct` / `free_text_possible_phi` columns (and additionally
-  forbid any `redact` on `secret` columns), as well as unsafe
-  `on_parse_error` / `on_no_match` fallbacks or leaf rules inside `json_mask`, `xml_mask`, and
-  `regex_mask`. Violations are compile-time validation errors, not warnings.
+  `lower-env`). Lower-env policies forbid `keep`, `cast`, `generalize`, `noise`, `find_and_replace`,
+  `event_timestamps`, and `redact` with `keep_last > 4` on `phi.direct` / `free_text_possible_phi`
+  columns; allow `categorical` on `phi.direct` / `free_text_possible_phi` only with differential
+  privacy enabled (`dp_min_category_count >= 15`, `dp_epsilon <= 2.0`) and `continuous` only with
+  differential privacy enabled (`min_partition_size >= 25`, `epsilon <= 2.0`); unconditionally
+  forbid `redact`, `categorical` (even with DP), and `continuous` (even with DP) on `secret`
+  columns alongside the other banned rules; and reject unsafe `on_parse_error` / `on_no_match`
+  fallbacks, `default_rule`s, or leaf rules inside `json_mask`, `xml_mask`, `html_mask`, `csv_mask`,
+  and `regex_mask`. Violations are compile-time validation errors, not warnings.
 
 ## 3.4 De-identification techniques
 
@@ -63,15 +67,20 @@ columns:
 | Realistic fake | A seeded generator (`HMAC(key, entity key, column)` or shared `link_group` persona) across 16 `FakeKind` categories (`first_name`, `last_name`, `full_name`, `email`, `phone`, `address`, `mrn`, `city`, `company`, `ssn`, `credit_card`, `ip_address`, `uuid`, `state`, `zip`, `country`) producing validator-friendly synthetic data | Consistency per entity (the same patient gets the same fake persona everywhere), plausible UI data |
 | Date shift | Offset = HMAC(key, entity key) mod ±N days (default ±180), applied to all date/datetime columns tagged for the entity. Optional generalize-to-year for DOB, and ages over 89 bucketed | Intervals within an entity, day-of-week optional |
 | Null / redact / generalize / cast | All-null, partial mask (`***-**-1234`), ZIP→3 digits (with the 17 Safe Harbor low-population ZIP3 prefixes → `000`), year-only date generalization, numeric floor-bucketing, and Arrow type casting | Schema shape |
-| Semi-structured path masking (`json_mask`, `xml_mask`) | Ordered `JSONPath` / `XPath` leaf transforms compiled into a single-pass path trie automaton (`path_automaton.rs`) with bounded traversal (`MAX_PATH_TRAVERSAL_STEPS`) and configurable `ParseErrorFallback` | Document structure and unselected fields |
+| Semi-structured path & delimited masking (`json_mask`, `xml_mask`, `html_mask`, `csv_mask`) | Ordered `JSONPath` / `XPath` leaf transforms compiled into a single-pass path trie automaton (`path_automaton.rs`) for JSON, XML, and HTML5 with bounded traversal (`MAX_PATH_TRAVERSAL_STEPS`), plus RFC 4180 zero-based field-index CSV masking (`mask_csv_array`, `default_rule`), all with configurable `ParseErrorFallback` and `lower-env` leaf/fallback validation | Document or delimited-cell structure and unselected fields |
 | Character-class scrambling (`character_scramble`) | Replaces ASCII/Unicode letters with letters and digits with digits in place (optional `preserve_case`), using unkeyed OS CSPRNG by default or keyed HMAC-SHA256 when `consistent == true` | Punctuation, whitespace, symbols, and length |
 | Capture-group regex masking (`regex_mask`) | Evaluates ordered linear-time `regex` patterns, applies per-capture-group leaf rules on the first matching pattern (`replace_all` or first match), with `NoMatchFallback` | Surrounding non-sensitive text structure |
+| Find and replace (`find_and_replace`) | Replaces every non-overlapping literal substring or linear-time `regex` match with literal replacement text (`regex::NoExpand`), leaving unmatched cells and `NULL`s untouched (bounded to `1 MiB` per cell; forbidden on sensitive `lower-env` columns) | Unmatched text and `NULL` values |
 | Numeric noise perturbation (`noise`) | Additive or multiplicative perturbation on integer, floating-point, and `Decimal128` columns with optional `[min, max]` clamping (unkeyed CSPRNG or keyed deterministic HMAC-SHA256) | Approximate numeric distributions and schema types |
 | Typed constant replacement (`constant`) | Parses a typed literal via `unbak_policy::parse_constant_literal` once per batch and fills the column (optionally preserving `NULL`s) | Schema type and optional `NULL` pattern |
-| Categorical & custom categorical sampling (`categorical`, `custom_categorical`) | Two-pass frequency-preserving resampling with `max_categories` cap (`categorical`) or single-pass weighted sampling from approved custom values (`custom_categorical`), unkeyed or entity-consistent | Category distributions and `NULL` rates |
+| Categorical & custom categorical sampling (`categorical`, `custom_categorical`) | Two-pass frequency-preserving resampling with `max_categories` cap and optional differential privacy (`differential_privacy`, `dp_epsilon`, `dp_min_category_count`, Laplace noise + small-category suppression; DP mode with `dp_min_category_count >= 15` and `dp_epsilon <= 2.0` is permitted on `lower-env` PHI, while `secret` remains unconditionally forbidden), or single-pass weighted sampling from approved custom values (`custom_categorical`), unkeyed or entity-consistent | Category distributions and `NULL` rates |
 | Sequential integer (`sequential_integer`) | Emits monotonically increasing integers (`start`, `step >= 1`, optional `preserve_nulls`) per partition (`DeidTransform` instance; restarts at `start` on each partition or retry, not globally unique across multi-partition runs; permitted on sensitive `lower-env` columns) | Schema integer type, source row order, and optional `NULL` pattern |
 | Bounded random number (`random_number`) | Data-free uniform numeric generation in `[min, max)` auto-adapting to integer, floating-point, and `Decimal128` Arrow types, using unkeyed CSPRNG or keyed deterministic HMAC-SHA256 (`consistent`, optional `consistent_with`, `preserve_nulls`; permitted on sensitive `lower-env` columns) | Numeric schema type, configured `[min, max)` range, and optional `NULL` pattern |
+| Multivariate continuous Gaussian synthesis (`continuous`) | Two-pass partitioned online Welford mean/variance/co-moment profiling and Cholesky-factored Gaussian sampling across linked numeric columns with optional approximate `(ε, δ)`-Differential Privacy clipping, Laplace noise, and small-partition suppression (DP mode with `min_partition_size >= 25` and `epsilon <= 2.0` is permitted on `lower-env` PHI; unconditionally forbidden on `secret`) | Marginal distributions, pairwise correlations within `link_group`, and optional `NULL` pattern |
 | Sibling column template (`template`) | Compiles a Liquid-subset template expression referencing transformed sibling columns in the same row (for example `{{ first_name \| downcase }}.{{ last_name \| downcase }}@staging.example`) with configurable `preserve_nulls` and `on_null_reference` (`empty` or `propagate_null`) | Derived string formatting and cross-column consistency within each row |
+| Sibling column algebraic formula (`algebraic`) | Compiles a bounded arithmetic AST (`+`, `-`, `*`, `/`, unary `+`/`-`, parentheses, literals, sibling columns) and evaluates over transformed sibling columns in exact checked scaled `i128` arithmetic for integers/`Decimal128` and finite `f64` for floats | Cross-column numeric invariants (e.g. `subtotal + tax - discount`) |
+| Cross-table sum rollup (`cross_table_sum`) | Multi-wave child-before-parent aggregation (`AggregateExport` / `AggregateImport` in `subset.rs`) recomputing a parent rollup column from masked child numeric values, injected via `AGGREGATE_INJECTED_METADATA_KEY` with configurable `EmptyGroupFallback` and `preserve_nulls` | Parent-child financial/numeric sum consistency after child masking |
+| Empirical event timestamp synthesis (`event_timestamps`) | Two-pass bounded histogram profiling and linked multi-column sequence synthesis (`stage[i] <= stage[i+1]`) across `Date32`, `TimestampMicrosecond`, and `TimestampNanosecond` columns, breaking exact source `b - a` intervals (forbidden on sensitive `lower-env` columns) | Temporal ordering, Arrow type/timezone, and empirical stage-duration distributions |
 
 Key management ([ADR 0008](../adr/0008-keys-in-metadata-db.md)): tokenization, date-shift and fake-seed
 keys are generated by unbak and stored **encrypted in the metadata DB** (envelope encryption: a

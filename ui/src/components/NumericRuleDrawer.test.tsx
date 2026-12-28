@@ -14,6 +14,7 @@ import { NumericRuleDrawer } from './NumericRuleDrawer';
 vi.mock('../api/hooks', () => ({
   previewPolicyColumns: vi.fn(),
 }));
+const mockedPreviewPolicyColumns = vi.mocked(previewPolicyColumns);
 
 function makePreviewResponse(
   overrides: Partial<PolicyPreviewResponse> = {},
@@ -298,6 +299,70 @@ describe('NumericRuleDrawer', () => {
 
     expect(onClose).toHaveBeenCalledTimes(1);
     expect(screen.queryByRole('dialog', { name: /Discard numeric rule changes\?/i })).toBeNull();
+  });
+
+  it('blocks Apply rule and renders alert when algebraic expression or cross-table join is invalid', () => {
+    const onApply = vi.fn();
+    const onClose = vi.fn();
+    const totalSalesCol = customersTable.columns[3]!;
+
+    const { unmount } = render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="lower-env"
+        tableRule={customersTable}
+        columnRule={{
+          ...totalSalesCol,
+          action: 'algebraic',
+          transform_params: { expression: 'total_sales + 1' },
+        }}
+        allTables={[customersTable, transactionsTable]}
+        catalogTables={catalogTables}
+        editable
+        canPreview
+        onApply={onApply}
+        onClose={onClose}
+      />,
+    );
+
+    expect(screen.getByRole('alert').textContent).toMatch(/self-cycle/i);
+    const applyBtn = screen.getByRole<HTMLButtonElement>('button', { name: 'Apply rule' });
+    expect(applyBtn.disabled).toBe(true);
+    fireEvent.click(applyBtn);
+    expect(onApply).not.toHaveBeenCalled();
+
+    unmount();
+
+    render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="lower-env"
+        tableRule={customersTable}
+        columnRule={{
+          ...totalSalesCol,
+          action: 'cross_table_sum',
+          transform_params: {
+            child_table: '',
+            child_column: '',
+            child_key_columns: [],
+            parent_key_columns: [],
+          },
+        }}
+        allTables={[customersTable]}
+        catalogTables={new Map()}
+        editable
+        canPreview
+        onApply={onApply}
+        onClose={onClose}
+      />,
+    );
+
+    expect(screen.getByRole('alert').textContent).toMatch(/select a child table/i);
+    expect(screen.getByRole<HTMLButtonElement>('button', { name: 'Apply rule' }).disabled).toBe(
+      true,
+    );
   });
 
   it('opens UnsavedChangesDialog with Apply and close disabled and validation error shown when closing an invalid draft', () => {
@@ -919,6 +984,166 @@ describe('NumericRuleDrawer', () => {
 
     expect(await screen.findByText('Synthetic sample · lower-env')).toBeTruthy();
     expect(screen.queryByText(/Sampled from staging/i)).toBeNull();
+  });
+
+  it('renders truthful preview status, accessible table caption/scopes, and destination/formula copy', async () => {
+    mockedPreviewPolicyColumns.mockResolvedValueOnce(
+      makePreviewResponse({
+        sample_source: 'catalog_masked',
+        columns: [
+          {
+            column: 'total_sales',
+            action: 'cross_table_sum',
+            classification: 'pii',
+            dropped: false,
+            key_name: null,
+            logical_type: 'Decimal(12,2)',
+            sample_source: 'catalog_masked',
+            samples: [],
+            warnings: ['cross_table_sum preview output omitted in single-table preview'],
+          },
+        ],
+        rows: [
+          {
+            row_index: 0,
+            excluded: false,
+            cells: {
+              customer_id: { input: 'C-100', output: 'C-100', dropped: false, overridden: false },
+              total_sales: { input: '999.99', output: null, dropped: false, overridden: false },
+            },
+          },
+        ],
+      }),
+    );
+
+    const totalSalesCol = customersTable.columns[3]!;
+    render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="lower-env"
+        tableRule={customersTable}
+        columnRule={totalSalesCol}
+        allTables={[customersTable, transactionsTable]}
+        catalogTables={catalogTables}
+        editable
+        canPreview
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByText('Runs before masked data is written to your destination.'),
+    ).toBeTruthy();
+    expect(screen.queryByText(/ClickHouse|Iceberg/i)).toBeNull();
+
+    await waitFor(() => {
+      expect(screen.getByText('Catalog masked · lower-env')).toBeTruthy();
+    });
+    expect(screen.queryByText(/Sampled from staging/i)).toBeNull();
+    expect(screen.queryByText(/MASKED CHILD COUNT/i)).toBeNull();
+    expect(screen.getByText('Run-time rollup')).toBeTruthy();
+    expect(
+      screen.getByText(
+        /Cross-table sum aggregates child rows during pipeline execution\. Live preview shows source rows without rollup totals\./i,
+      ),
+    ).toBeTruthy();
+
+    const table = screen.getByRole('table', {
+      name: /Cross-table sum live preview for customers\.total_sales/i,
+    });
+    const headers = table.querySelectorAll('th[scope="col"]');
+    expect(headers).toHaveLength(3);
+
+    // Switch to Algebraic mode -> stale preview rows are cleared and updated formula copy renders
+    fireEvent.click(screen.getByRole('tab', { name: /Algebraic/i }));
+    expect(screen.queryByText('C-100')).toBeNull();
+    expect(screen.queryByText('Run-time rollup')).toBeNull();
+    expect(
+      screen.getByText('Computes exact values from masked numeric columns in this table.'),
+    ).toBeTruthy();
+    expect(screen.queryByText(/Evaluated natively in Arrow/i)).toBeNull();
+  });
+
+  it('wires aria-invalid and aria-describedby on invalid inputs and uses SoftDisabledButton while refreshing preview', async () => {
+    let resolvePreview: (value: PolicyPreviewResponse) => void = () => {};
+    mockedPreviewPolicyColumns.mockImplementation(
+      () =>
+        new Promise<PolicyPreviewResponse>((resolve) => {
+          resolvePreview = resolve;
+        }),
+    );
+
+    const totalSalesCol = customersTable.columns[3]!;
+    const { unmount } = render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="lower-env"
+        tableRule={customersTable}
+        columnRule={totalSalesCol}
+        allTables={[customersTable, transactionsTable]}
+        catalogTables={catalogTables}
+        editable
+        canPreview
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    await waitFor(() => {
+      expect(mockedPreviewPolicyColumns).toHaveBeenCalledTimes(1);
+    });
+
+    const refreshingButton = screen.getByRole<HTMLButtonElement>('button', {
+      name: 'Refreshing preview',
+    });
+    expect(refreshingButton.getAttribute('aria-disabled')).toBe('true');
+    expect(refreshingButton.disabled).toBe(false);
+
+    resolvePreview(
+      makePreviewResponse({
+        sample_source: 'synthetic',
+        matched_rows: 0,
+        total_cached_rows: 0,
+        rows: [],
+      }),
+    );
+
+    await waitFor(() => {
+      expect(screen.getByText('Synthetic sample · lower-env')).toBeTruthy();
+    });
+    expect(screen.getByText('No sample rows returned.')).toBeTruthy();
+
+    unmount();
+
+    render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="lower-env"
+        tableRule={customersTable}
+        columnRule={{
+          ...totalSalesCol,
+          action: 'algebraic',
+          transform_params: { expression: 'total_sales + 1' },
+        }}
+        allTables={[customersTable, transactionsTable]}
+        catalogTables={catalogTables}
+        editable
+        canPreview={false}
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const textarea = screen.getByLabelText('Arithmetic formula');
+    expect(textarea.getAttribute('aria-invalid')).toBe('true');
+    const describedBy = textarea.getAttribute('aria-describedby') ?? '';
+    expect(describedBy).toContain('-expr-hint');
+    expect(describedBy).toContain('-errors');
+    expect(screen.getByText('Preview permission required')).toBeTruthy();
   });
 
   it('surfaces backend cross_table_sum preview omission warning without rendering 0.00 or fabricated cells', async () => {

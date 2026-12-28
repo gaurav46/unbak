@@ -5750,49 +5750,22 @@ pub fn validate_transform_params(
             validate_semi_structured_path_entry(format, idx, &sub.path, leaf)
                 .map_err(|err| map_semi_structured_validation_error(err, action, target_desc))?;
 
-            if let Some(key) = sub.key_name.as_deref() {
-                if !action_supports_key_name_with_params(
-                    sub.action,
-                    sub.transform_params.as_deref(),
-                ) {
-                    return Err(unsupported_key_name_error(&sub_desc, sub.action));
-                }
-                if key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
-                    return Err(ServerError::Validation(format!(
-                        "{sub_desc} `key_name` exceeds maximum of {MAX_TRANSFORM_PRESET_KEY_NAME_LEN} bytes"
-                    )));
-                }
-            }
-
-            if environment == Some(PolicyEnvironment::LowerEnv)
-                && let Some(label) = effective_label
-            {
-                validate_lower_env_semi_structured_sub_rule(label, idx, leaf).map_err(|err| {
-                    map_semi_structured_validation_error(err, action, target_desc)
-                })?;
-            }
-
-            if let Some(sub_params) = sub.transform_params.as_deref() {
-                validate_transform_params(
-                    sub.action,
-                    sub_params,
-                    environment,
-                    effective_label,
-                    &sub_desc,
-                )?;
-            } else if sub.action == ColumnAction::CustomCategorical {
-                return Err(ServerError::Validation(format!(
-                    "{sub_desc} `custom_categorical` requires `transform_params.values` with at least one category value"
-                )));
-            } else if sub.action == ColumnAction::RandomNumber {
-                return Err(ServerError::Validation(format!(
-                    "{sub_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
-                )));
-            } else if sub.action == ColumnAction::FindAndReplace {
-                return Err(ServerError::Validation(format!(
-                    "{sub_desc} `find_and_replace` requires non-empty `transform_params.find`"
-                )));
-            }
+            validate_composite_leaf_rule(
+                CompositeLeafRule {
+                    action: sub.action,
+                    key_name: sub.key_name.as_deref(),
+                    transform_params: sub.transform_params.as_deref(),
+                    sub_desc: &sub_desc,
+                },
+                environment,
+                effective_label,
+                true,
+                |label| {
+                    validate_lower_env_semi_structured_sub_rule(label, idx, leaf).map_err(|err| {
+                        map_semi_structured_validation_error(err, action, target_desc)
+                    })
+                },
+            )?;
         }
     }
 
@@ -5837,48 +5810,21 @@ pub fn validate_transform_params(
                 validate_regex_group_leaf_action(rule_idx, group_idx, leaf)
                     .map_err(|err| map_regex_mask_validation_error(err, target_desc))?;
 
-                if let Some(key) = group.key_name.as_deref() {
-                    if !action_supports_key_name_with_params(
-                        group.action,
-                        group.transform_params.as_deref(),
-                    ) {
-                        return Err(unsupported_key_name_error(&sub_desc, group.action));
-                    }
-                    if key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
-                        return Err(ServerError::Validation(format!(
-                            "{sub_desc} `key_name` exceeds maximum of {MAX_TRANSFORM_PRESET_KEY_NAME_LEN} bytes"
-                        )));
-                    }
-                }
-
-                if environment == Some(PolicyEnvironment::LowerEnv)
-                    && let Some(label) = effective_label
-                {
-                    validate_lower_env_regex_sub_rule(label, rule_idx, group_idx, leaf)
-                        .map_err(|err| map_regex_mask_validation_error(err, target_desc))?;
-                }
-
-                if let Some(sub_params) = group.transform_params.as_deref() {
-                    validate_transform_params(
-                        group.action,
-                        sub_params,
-                        environment,
-                        effective_label,
-                        &sub_desc,
-                    )?;
-                } else if group.action == ColumnAction::CustomCategorical {
-                    return Err(ServerError::Validation(format!(
-                        "{sub_desc} `custom_categorical` requires `transform_params.values` with at least one category value"
-                    )));
-                } else if group.action == ColumnAction::RandomNumber {
-                    return Err(ServerError::Validation(format!(
-                        "{sub_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
-                    )));
-                } else if group.action == ColumnAction::FindAndReplace {
-                    return Err(ServerError::Validation(format!(
-                        "{sub_desc} `find_and_replace` requires non-empty `transform_params.find`"
-                    )));
-                }
+                validate_composite_leaf_rule(
+                    CompositeLeafRule {
+                        action: group.action,
+                        key_name: group.key_name.as_deref(),
+                        transform_params: group.transform_params.as_deref(),
+                        sub_desc: &sub_desc,
+                    },
+                    environment,
+                    effective_label,
+                    true,
+                    |label| {
+                        validate_lower_env_regex_sub_rule(label, rule_idx, group_idx, leaf)
+                            .map_err(|err| map_regex_mask_validation_error(err, target_desc))
+                    },
+                )?;
             }
         }
     }
@@ -5896,6 +5842,63 @@ pub fn validate_transform_params(
             use_regex,
         )
         .map_err(|reason| ServerError::Validation(format!("{target_desc} {reason}")))?;
+    }
+
+    Ok(())
+}
+
+struct CompositeLeafRule<'a> {
+    action: ColumnAction,
+    key_name: Option<&'a str>,
+    transform_params: Option<&'a TransformParams>,
+    sub_desc: &'a str,
+}
+
+fn validate_composite_leaf_rule(
+    rule: CompositeLeafRule<'_>,
+    environment: Option<PolicyEnvironment>,
+    effective_label: Option<ClassificationLabel>,
+    require_find_and_replace_params: bool,
+    validate_lower_env: impl FnOnce(ClassificationLabel) -> Result<()>,
+) -> Result<()> {
+    let CompositeLeafRule {
+        action,
+        key_name,
+        transform_params,
+        sub_desc,
+    } = rule;
+
+    if let Some(key) = key_name {
+        if !action_supports_key_name_with_params(action, transform_params) {
+            return Err(unsupported_key_name_error(sub_desc, action));
+        }
+        if key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
+            return Err(ServerError::Validation(format!(
+                "{sub_desc} `key_name` exceeds maximum of {MAX_TRANSFORM_PRESET_KEY_NAME_LEN} bytes"
+            )));
+        }
+    }
+
+    if environment == Some(PolicyEnvironment::LowerEnv)
+        && let Some(label) = effective_label
+    {
+        validate_lower_env(label)?;
+    }
+
+    if let Some(sub_params) = transform_params {
+        validate_transform_params(action, sub_params, environment, effective_label, sub_desc)?;
+    } else if action == ColumnAction::CustomCategorical {
+        return Err(ServerError::Validation(format!(
+            "{sub_desc} `custom_categorical` requires `transform_params.values` with at least one category value"
+        )));
+    } else if action == ColumnAction::RandomNumber {
+        return Err(ServerError::Validation(format!(
+            "{sub_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
+        )));
+    } else if require_find_and_replace_params && action == ColumnAction::FindAndReplace {
+        return Err(ServerError::Validation(format!(
+            "{sub_desc} `find_and_replace` requires non-empty `transform_params.find`"
+        )));
     }
 
     Ok(())
@@ -5968,42 +5971,22 @@ fn validate_csv_mask_params(
             map_semi_structured_validation_error(err, ColumnAction::CsvMask, target_desc)
         })?;
 
-        if let Some(key) = sub.key_name.as_deref() {
-            if !action_supports_key_name_with_params(sub.action, sub.transform_params.as_deref()) {
-                return Err(unsupported_key_name_error(&sub_desc, sub.action));
-            }
-            if key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
-                return Err(ServerError::Validation(format!(
-                    "{sub_desc} `key_name` exceeds maximum of {MAX_TRANSFORM_PRESET_KEY_NAME_LEN} bytes"
-                )));
-            }
-        }
-
-        if environment == Some(PolicyEnvironment::LowerEnv)
-            && let Some(label) = effective_label
-        {
-            validate_lower_env_semi_structured_sub_rule(label, pos, leaf).map_err(|err| {
-                map_semi_structured_validation_error(err, ColumnAction::CsvMask, target_desc)
-            })?;
-        }
-
-        if let Some(sub_params) = sub.transform_params.as_deref() {
-            validate_transform_params(
-                sub.action,
-                sub_params,
-                environment,
-                effective_label,
-                &sub_desc,
-            )?;
-        } else if sub.action == ColumnAction::CustomCategorical {
-            return Err(ServerError::Validation(format!(
-                "{sub_desc} `custom_categorical` requires `transform_params.values` with at least one category value"
-            )));
-        } else if sub.action == ColumnAction::RandomNumber {
-            return Err(ServerError::Validation(format!(
-                "{sub_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
-            )));
-        }
+        validate_composite_leaf_rule(
+            CompositeLeafRule {
+                action: sub.action,
+                key_name: sub.key_name.as_deref(),
+                transform_params: sub.transform_params.as_deref(),
+                sub_desc: &sub_desc,
+            },
+            environment,
+            effective_label,
+            false,
+            |label| {
+                validate_lower_env_semi_structured_sub_rule(label, pos, leaf).map_err(|err| {
+                    map_semi_structured_validation_error(err, ColumnAction::CsvMask, target_desc)
+                })
+            },
+        )?;
     }
 
     if let Some(def) = params.default_rule.as_deref() {
@@ -6016,52 +5999,35 @@ fn validate_csv_mask_params(
             map_semi_structured_validation_error(err, ColumnAction::CsvMask, target_desc)
         })?;
 
-        if let Some(key) = def.key_name.as_deref() {
-            if !action_supports_key_name_with_params(def.action, def.transform_params.as_deref()) {
-                return Err(unsupported_key_name_error(&def_desc, def.action));
-            }
-            if key.len() > MAX_TRANSFORM_PRESET_KEY_NAME_LEN {
-                return Err(ServerError::Validation(format!(
-                    "{def_desc} `key_name` exceeds maximum of {MAX_TRANSFORM_PRESET_KEY_NAME_LEN} bytes"
-                )));
-            }
-        }
-
-        if environment == Some(PolicyEnvironment::LowerEnv)
-            && let Some(label) = effective_label
-            && let Err(SemiStructuredValidationError::LowerEnvSubRuleForbidden {
-                label,
-                action: leaf_action,
-                ..
-            }) = validate_lower_env_semi_structured_sub_rule(label, 0, leaf)
-        {
-            return Err(map_semi_structured_validation_error(
-                SemiStructuredValidationError::LowerEnvDefaultRuleForbidden {
+        validate_composite_leaf_rule(
+            CompositeLeafRule {
+                action: def.action,
+                key_name: def.key_name.as_deref(),
+                transform_params: def.transform_params.as_deref(),
+                sub_desc: &def_desc,
+            },
+            environment,
+            effective_label,
+            false,
+            |label| {
+                if let Err(SemiStructuredValidationError::LowerEnvSubRuleForbidden {
                     label,
                     action: leaf_action,
-                },
-                ColumnAction::CsvMask,
-                target_desc,
-            ));
-        }
-
-        if let Some(def_params) = def.transform_params.as_deref() {
-            validate_transform_params(
-                def.action,
-                def_params,
-                environment,
-                effective_label,
-                &def_desc,
-            )?;
-        } else if def.action == ColumnAction::CustomCategorical {
-            return Err(ServerError::Validation(format!(
-                "{def_desc} `custom_categorical` requires `transform_params.values` with at least one category value"
-            )));
-        } else if def.action == ColumnAction::RandomNumber {
-            return Err(ServerError::Validation(format!(
-                "{def_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
-            )));
-        }
+                    ..
+                }) = validate_lower_env_semi_structured_sub_rule(label, 0, leaf)
+                {
+                    return Err(map_semi_structured_validation_error(
+                        SemiStructuredValidationError::LowerEnvDefaultRuleForbidden {
+                            label,
+                            action: leaf_action,
+                        },
+                        ColumnAction::CsvMask,
+                        target_desc,
+                    ));
+                }
+                Ok(())
+            },
+        )?;
     } else if environment == Some(PolicyEnvironment::LowerEnv)
         && let Some(label) = effective_label
         && let Err(SemiStructuredValidationError::LowerEnvSubRuleForbidden {
@@ -13303,6 +13269,227 @@ mod tests {
                     let msg = run(act, key, &raw, ov, LowerEnv, peer.as_deref()).expect_err(&want).to_string();
                     assert!(msg.contains(&want), "expected `{want}` in `{msg}`");
                 }
+            }
+        }
+    }
+
+    fn build_composite_leaf_case(
+        kind: &str,
+        action: ColumnAction,
+        key_name: Option<String>,
+        transform_params: Option<Box<TransformParams>>,
+    ) -> (ColumnAction, TransformParams, &'static str) {
+        match kind {
+            "path_rules" => (
+                ColumnAction::JsonMask,
+                TransformParams {
+                    path_rules: Some(vec![crate::models::PathRuleParam {
+                        path: "$.field".to_owned(),
+                        action,
+                        key_name,
+                        transform_params,
+                    }]),
+                    on_parse_error: Some(unbak_policy::ParseErrorFallback::Null),
+                    ..TransformParams::default()
+                },
+                "column `dbo.items.payload` path_rules[0]",
+            ),
+            "regex_rules" => (
+                ColumnAction::RegexMask,
+                TransformParams {
+                    regex_rules: Some(vec![crate::models::RegexRuleParam {
+                        pattern: "val:([A-Z]+)".to_owned(),
+                        groups: vec![crate::models::RegexCaptureGroupParam {
+                            action,
+                            key_name,
+                            transform_params,
+                        }],
+                    }]),
+                    on_no_match: Some(unbak_policy::NoMatchFallback::Null),
+                    ..TransformParams::default()
+                },
+                "column `dbo.items.payload` regex_rules[0].groups[0]",
+            ),
+            "csv_index" => (
+                ColumnAction::CsvMask,
+                TransformParams {
+                    index_rules: Some(vec![crate::models::CsvIndexRuleParam {
+                        index: 0,
+                        action,
+                        key_name,
+                        transform_params,
+                    }]),
+                    default_rule: Some(Box::new(crate::models::CsvDefaultRuleParam {
+                        action: ColumnAction::Null,
+                        key_name: None,
+                        transform_params: None,
+                    })),
+                    on_parse_error: Some(unbak_policy::ParseErrorFallback::Null),
+                    ..TransformParams::default()
+                },
+                "column `dbo.items.payload` index_rules[0]",
+            ),
+            "csv_default" => (
+                ColumnAction::CsvMask,
+                TransformParams {
+                    default_rule: Some(Box::new(crate::models::CsvDefaultRuleParam {
+                        action,
+                        key_name,
+                        transform_params,
+                    })),
+                    on_parse_error: Some(unbak_policy::ParseErrorFallback::Null),
+                    ..TransformParams::default()
+                },
+                "column `dbo.items.payload` default_rule",
+            ),
+            other => panic!("unexpected composite leaf kind: {other}"),
+        }
+    }
+
+    #[test]
+    fn validate_composite_leaf_rule_enforces_key_name_checks_across_all_paths() {
+        let oversized_key = "k".repeat(MAX_TRANSFORM_PRESET_KEY_NAME_LEN + 1);
+        for kind in ["path_rules", "regex_rules", "csv_index", "csv_default"] {
+            let (outer, unsupported_params, expected_sub_desc) =
+                build_composite_leaf_case(kind, ColumnAction::Redact, Some("k1".to_owned()), None);
+            let err = validate_transform_params(
+                outer,
+                &unsupported_params,
+                Some(PolicyEnvironment::ProdAnalytics),
+                None,
+                "column `dbo.items.payload`",
+            )
+            .expect_err("unsupported key_name must fail");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expected_sub_desc) && msg.contains("`key_name`"),
+                "kind={kind} unexpected error: {msg}"
+            );
+
+            let (outer, long_key_params, expected_sub_desc) = build_composite_leaf_case(
+                kind,
+                ColumnAction::Tokenize,
+                Some(oversized_key.clone()),
+                None,
+            );
+            let err = validate_transform_params(
+                outer,
+                &long_key_params,
+                Some(PolicyEnvironment::ProdAnalytics),
+                None,
+                "column `dbo.items.payload`",
+            )
+            .expect_err("oversized key_name must fail");
+            let expected = format!(
+                "{expected_sub_desc} `key_name` exceeds maximum of {MAX_TRANSFORM_PRESET_KEY_NAME_LEN} bytes"
+            );
+            assert!(
+                err.to_string().contains(&expected),
+                "kind={kind} expected `{expected}` in `{err}`"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_composite_leaf_rule_enforces_lower_env_guards_and_default_remapping() {
+        let cases = [
+            (
+                "path_rules",
+                "lower-env policy forbids `keep` sub-rule in `json_mask` on phi.direct column `dbo.items.payload` path_rules[0]",
+            ),
+            (
+                "regex_rules",
+                "lower-env policy forbids `keep` sub-rule in `regex_mask` on phi.direct column `dbo.items.payload` regex_rules[0].groups[0]",
+            ),
+            (
+                "csv_index",
+                "lower-env policy forbids `keep` sub-rule in `csv_mask` on phi.direct column `dbo.items.payload` path_rules[0]",
+            ),
+            (
+                "csv_default",
+                "lower-env policy forbids `keep` default_rule in `csv_mask` on phi.direct column `dbo.items.payload`",
+            ),
+        ];
+
+        for (kind, expected_msg) in cases {
+            let (outer, params, _) =
+                build_composite_leaf_case(kind, ColumnAction::Keep, None, None);
+            let err = validate_transform_params(
+                outer,
+                &params,
+                Some(PolicyEnvironment::LowerEnv),
+                Some(ClassificationLabel::PhiDirect),
+                "column `dbo.items.payload`",
+            )
+            .expect_err("lower-env keep leaf must fail");
+            assert!(
+                err.to_string().contains(expected_msg),
+                "kind={kind} expected `{expected_msg}` in `{err}`"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_composite_leaf_rule_missing_transform_params_behavior_across_all_paths() {
+        for kind in ["path_rules", "regex_rules", "csv_index", "csv_default"] {
+            let (outer, cat_params, sub_desc) =
+                build_composite_leaf_case(kind, ColumnAction::CustomCategorical, None, None);
+            let err = validate_transform_params(
+                outer,
+                &cat_params,
+                Some(PolicyEnvironment::ProdAnalytics),
+                None,
+                "column `dbo.items.payload`",
+            )
+            .expect_err("missing custom_categorical params must fail");
+            let want = format!(
+                "{sub_desc} `custom_categorical` requires `transform_params.values` with at least one category value"
+            );
+            assert!(
+                err.to_string().contains(&want),
+                "kind={kind} expected `{want}` in `{err}`"
+            );
+
+            let (outer, rand_params, sub_desc) =
+                build_composite_leaf_case(kind, ColumnAction::RandomNumber, None, None);
+            let err = validate_transform_params(
+                outer,
+                &rand_params,
+                Some(PolicyEnvironment::ProdAnalytics),
+                None,
+                "column `dbo.items.payload`",
+            )
+            .expect_err("missing random_number params must fail");
+            let want = format!(
+                "{sub_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
+            );
+            assert!(
+                err.to_string().contains(&want),
+                "kind={kind} expected `{want}` in `{err}`"
+            );
+
+            let (outer, far_params, sub_desc) =
+                build_composite_leaf_case(kind, ColumnAction::FindAndReplace, None, None);
+            let far_result = validate_transform_params(
+                outer,
+                &far_params,
+                Some(PolicyEnvironment::ProdAnalytics),
+                None,
+                "column `dbo.items.payload`",
+            );
+            if matches!(kind, "path_rules" | "regex_rules") {
+                let err = far_result.expect_err("missing find_and_replace params must fail");
+                let want = format!(
+                    "{sub_desc} `find_and_replace` requires non-empty `transform_params.find`"
+                );
+                assert!(
+                    err.to_string().contains(&want),
+                    "kind={kind} expected `{want}` in `{err}`"
+                );
+            } else {
+                far_result.expect(
+                    "CSV leaf paths preserve existing missing find_and_replace params behavior",
+                );
             }
         }
     }

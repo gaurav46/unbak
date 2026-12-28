@@ -193,7 +193,7 @@ omitted, treats blank env values as unset, and fails closed on malformed origins
 `policies:approve` and `samples:unmask` under strict separation of duties),
 `--bootstrap-worker-user` + `--bootstrap-worker-password-file` (paired; provisions a worker account
 with the built-in `operator` role: `catalog:read`, `connections:manage`, `pipelines:manage`,
-`pipelines:dry_run`, `runs:execute`, and `notifications:manage`), `--allowed-backup-dir` (explicit
+`pipelines:dry_run`, `runs:execute`, `runs:diagnostic_logs`, and `notifications:manage`), `--allowed-backup-dir` (explicit
 allowed directory prefix for absolute local `mssql-bak` connection paths),
 `--probe-allow-private-networks` (allows control-plane pre-flight hostname checks and outbound
 notification webhooks to target RFC 1918, CGNAT, and IPv6 ULA private networks while keeping

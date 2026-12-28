@@ -394,79 +394,37 @@ impl AggregateStore {
         self.spill_dir.join(format!("{prefix}-{seq:08}.agg"))
     }
 
-    /// Accumulate a batch of `(child_key_columns, masked_values)` into `agg_id`.
-    ///
-    /// Pre-aggregates per batch before acquiring the store mutex, reserves exact
-    /// [`AGGREGATE_ENTRY_BYTES`] permits from [`ByteBudget`] for new keys, and spills sorted runs
-    /// to disk whenever memory pressure exceeds budget.
-    ///
-    /// # Errors
-    /// Returns [`unbak_core::Error`] on type mismatch, checked overflow, post-seal accumulation,
-    /// or spill I/O failure.
-    pub fn accumulate_batch(
-        &self,
-        agg_id: &AggregateId,
-        key_batch: &RecordBatch,
-        key_columns: &[String],
-        values: &dyn Array,
-    ) -> unbak_core::Result<()> {
-        let n = key_batch.num_rows();
-        if n == 0 {
-            return Ok(());
-        }
-        if values.len() != n {
-            return Err(Error::data(
-                "aggregate_accumulate",
-                format!(
-                    "child value array length ({}) does not match key batch rows ({n})",
-                    values.len()
-                ),
-            ));
-        }
-
-        let key_indices = resolve_col_indices(key_batch.schema_ref(), key_columns)?;
-        let encoder = BatchKeyEncoder::try_new(key_batch, &key_indices)?;
-        let mut key_buf = Vec::new();
-        let mut local: BTreeMap<KeyDigest, AggregateAccum> = BTreeMap::new();
-
-        accumulate_arrow_column(
-            &encoder,
-            values,
-            &mut key_buf,
-            |buf| self.hash_key(buf),
-            &mut local,
-        )?;
-
-        if local.is_empty() {
-            return Ok(());
-        }
-
-        self.insert_local_map(agg_id, local)
-    }
-
-    /// Insert a pre-aggregated map of `(KeyDigest, AggregateAccum)` entries into `agg_id`,
-    /// spilling sorted runs to disk whenever [`ByteBudget`] reservations are full.
-    ///
-    /// # Errors
-    /// Returns [`unbak_core::Error`] on lock poisoning, post-seal insertion, overflow, or spill I/O.
-    pub fn insert_local_map(
-        &self,
-        agg_id: &AggregateId,
-        local: BTreeMap<KeyDigest, AggregateAccum>,
-    ) -> unbak_core::Result<()> {
-        if local.is_empty() {
-            return Ok(());
-        }
-        let pending: Vec<(KeyDigest, AggregateAccum)> = local.into_iter().collect();
-        self.insert_sorted_entries(agg_id, pending)
-    }
-
     /// Insert pre-sorted, deduplicated `(KeyDigest, AggregateAccum)` entries into `agg_id`,
     /// spilling sorted runs to disk whenever [`ByteBudget`] reservations are full.
     ///
     /// # Errors
     /// Returns [`unbak_core::Error`] on lock poisoning, post-seal insertion, overflow, or spill I/O.
+    #[cfg(not(feature = "test-support"))]
     pub(crate) fn insert_sorted_entries(
+        &self,
+        agg_id: &AggregateId,
+        pending: Vec<(KeyDigest, AggregateAccum)>,
+    ) -> unbak_core::Result<()> {
+        self.insert_sorted_entries_inner(agg_id, pending)
+    }
+
+    /// Insert pre-sorted, deduplicated `(KeyDigest, AggregateAccum)` entries into `agg_id`,
+    /// spilling sorted runs to disk whenever [`ByteBudget`] reservations are full.
+    ///
+    /// Exposed as `pub` only when the `test-support` feature is enabled.
+    ///
+    /// # Errors
+    /// Returns [`unbak_core::Error`] on lock poisoning, post-seal insertion, overflow, or spill I/O.
+    #[cfg(feature = "test-support")]
+    pub fn insert_sorted_entries(
+        &self,
+        agg_id: &AggregateId,
+        pending: Vec<(KeyDigest, AggregateAccum)>,
+    ) -> unbak_core::Result<()> {
+        self.insert_sorted_entries_inner(agg_id, pending)
+    }
+
+    fn insert_sorted_entries_inner(
         &self,
         agg_id: &AggregateId,
         mut pending: Vec<(KeyDigest, AggregateAccum)>,
@@ -1065,7 +1023,7 @@ fn binary_search_aggregate_page(
     let mut low = *lo;
     let mut hi = record_count;
     while low < hi {
-        let mid = low + (hi - low) / 2;
+        let mid = low.midpoint(hi);
         let start = mid.saturating_mul(AGGREGATE_ENTRY_BYTES);
         let key_end = start.saturating_add(KEY_DIGEST_BYTES);
         let Some(key_slice) = page_bytes.get(start..key_end) else {
@@ -1184,7 +1142,7 @@ fn positional_binary_search_aggregate(
     let stride = u64::try_from(AGGREGATE_ENTRY_BYTES).unwrap_or(64);
 
     while low < hi {
-        let mid = low + (hi - low) / 2;
+        let mid = low.midpoint(hi);
         let byte_offset = mid.checked_mul(stride).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "spill offset overflow")
         })?;
@@ -1202,151 +1160,6 @@ fn positional_binary_search_aggregate(
     }
     *lo = low;
     Ok(None)
-}
-
-fn accumulate_arrow_column<F>(
-    encoder: &BatchKeyEncoder<'_>,
-    values: &dyn Array,
-    key_buf: &mut Vec<u8>,
-    hash_fn: F,
-    local: &mut BTreeMap<KeyDigest, AggregateAccum>,
-) -> unbak_core::Result<()>
-where
-    F: Fn(&[u8]) -> KeyDigest,
-{
-    let n = values.len();
-    macro_rules! acc_int {
-        ($arr_ty:ty) => {{
-            let arr = values.as_any().downcast_ref::<$arr_ty>().ok_or_else(|| {
-                Error::data("aggregate_accumulate", "unexpected integer array downcast")
-            })?;
-            for row in 0..n {
-                if arr.is_null(row) || !encoder.encode_row_into(row, key_buf)? {
-                    continue;
-                }
-                let digest = hash_fn(key_buf);
-                let val = AggregateAccum::Exact {
-                    sum: i128::from(arr.value(row)),
-                    scale: 0,
-                    non_null_count: 1,
-                };
-                match local.get_mut(&digest) {
-                    Some(existing) => {
-                        *existing = existing.checked_merge(val, "aggregate_accumulate")?;
-                    }
-                    None => {
-                        local.insert(digest, val);
-                    }
-                }
-            }
-        }};
-    }
-
-    match values.data_type() {
-        DataType::Int8 => acc_int!(Int8Array),
-        DataType::Int16 => acc_int!(Int16Array),
-        DataType::Int32 => acc_int!(Int32Array),
-        DataType::Int64 => acc_int!(Int64Array),
-        DataType::UInt8 => acc_int!(UInt8Array),
-        DataType::UInt16 => acc_int!(UInt16Array),
-        DataType::UInt32 => acc_int!(UInt32Array),
-        DataType::UInt64 => acc_int!(UInt64Array),
-        DataType::Float32 => {
-            let arr = values
-                .as_any()
-                .downcast_ref::<Float32Array>()
-                .ok_or_else(|| Error::data("aggregate_accumulate", "Float32 downcast failed"))?;
-            for row in 0..n {
-                if arr.is_null(row) || !encoder.encode_row_into(row, key_buf)? {
-                    continue;
-                }
-                let v = f64::from(arr.value(row));
-                if !v.is_finite() {
-                    return Err(Error::data(
-                        "aggregate_accumulate",
-                        "non-finite float in cross-table sum child column",
-                    ));
-                }
-                let digest = hash_fn(key_buf);
-                let val = AggregateAccum::Float {
-                    sum: v,
-                    non_null_count: 1,
-                };
-                match local.get_mut(&digest) {
-                    Some(existing) => {
-                        *existing = existing.checked_merge(val, "aggregate_accumulate")?;
-                    }
-                    None => {
-                        local.insert(digest, val);
-                    }
-                }
-            }
-        }
-        DataType::Float64 => {
-            let arr = values
-                .as_any()
-                .downcast_ref::<Float64Array>()
-                .ok_or_else(|| Error::data("aggregate_accumulate", "Float64 downcast failed"))?;
-            for row in 0..n {
-                if arr.is_null(row) || !encoder.encode_row_into(row, key_buf)? {
-                    continue;
-                }
-                let v = arr.value(row);
-                if !v.is_finite() {
-                    return Err(Error::data(
-                        "aggregate_accumulate",
-                        "non-finite float in cross-table sum child column",
-                    ));
-                }
-                let digest = hash_fn(key_buf);
-                let val = AggregateAccum::Float {
-                    sum: v,
-                    non_null_count: 1,
-                };
-                match local.get_mut(&digest) {
-                    Some(existing) => {
-                        *existing = existing.checked_merge(val, "aggregate_accumulate")?;
-                    }
-                    None => {
-                        local.insert(digest, val);
-                    }
-                }
-            }
-        }
-        DataType::Decimal128(_, scale) => {
-            let scale = *scale;
-            let arr = values
-                .as_any()
-                .downcast_ref::<Decimal128Array>()
-                .ok_or_else(|| Error::data("aggregate_accumulate", "Decimal128 downcast failed"))?;
-            for row in 0..n {
-                if arr.is_null(row) || !encoder.encode_row_into(row, key_buf)? {
-                    continue;
-                }
-                let digest = hash_fn(key_buf);
-                let val = AggregateAccum::Exact {
-                    sum: arr.value(row),
-                    scale,
-                    non_null_count: 1,
-                };
-                match local.get_mut(&digest) {
-                    Some(existing) => {
-                        *existing = existing.checked_merge(val, "aggregate_accumulate")?;
-                    }
-                    None => {
-                        local.insert(digest, val);
-                    }
-                }
-            }
-        }
-        other => {
-            return Err(Error::data(
-                "aggregate_accumulate",
-                format!("unsupported numeric child column type `{other:?}` for cross-table sum"),
-            ));
-        }
-    }
-    Ok(())
 }
 
 fn accumulate_sorted_arrow_column(
@@ -2061,8 +1874,14 @@ mod tests {
     #[test]
     fn aggregate_store_spills_under_tight_byte_budget_and_merges_exact_sums() {
         // Tiny budget: only 4 entries (256 bytes) fit in RAM at once!
-        let store = AggregateStore::in_temp_dir(4 * AGGREGATE_ENTRY_BYTES).unwrap();
+        let store = Arc::new(AggregateStore::in_temp_dir(4 * AGGREGATE_ENTRY_BYTES).unwrap());
         let agg_id = test_agg_id();
+        let transform = AggregateAccumulatingTransform::new(
+            Vec::new(),
+            Vec::new(),
+            vec![AggregateExport { id: agg_id.clone() }],
+            Arc::clone(&store),
+        );
 
         let schema = Arc::new(Schema::new(vec![
             Field::new("customer_id", DataType::Int64, false),
@@ -2088,14 +1907,8 @@ mod tests {
                 ],
             )
             .unwrap();
-            store
-                .accumulate_batch(
-                    &agg_id,
-                    &batch,
-                    &["customer_id".to_owned()],
-                    batch.column(1).as_ref(),
-                )
-                .unwrap();
+            let out = transform.apply(batch).unwrap();
+            assert_eq!(out.num_rows(), 20);
         }
 
         assert!(
@@ -2197,7 +2010,9 @@ mod tests {
                     .and_modify(|e| *e = e.checked_merge(accum, "test").unwrap())
                     .or_insert(accum);
             }
-            store.insert_local_map(&agg_id, local).unwrap();
+            store
+                .insert_sorted_entries(&agg_id, local.into_iter().collect())
+                .unwrap();
         }
 
         assert!(store.spill_count() > 0);
@@ -2297,7 +2112,10 @@ mod tests {
             expected_by_digest.insert(digest, accum);
         }
         store
-            .insert_local_map(&agg_id, expected_by_digest.clone())
+            .insert_sorted_entries(
+                &agg_id,
+                expected_by_digest.iter().map(|(&k, &v)| (k, v)).collect(),
+            )
             .unwrap();
         assert!(store.spill_count() > 0);
         store.seal_aggregate(&agg_id).unwrap();
@@ -2359,7 +2177,10 @@ mod tests {
             );
         }
         store
-            .insert_local_map(&agg_id, expected_by_digest.clone())
+            .insert_sorted_entries(
+                &agg_id,
+                expected_by_digest.iter().map(|(&k, &v)| (k, v)).collect(),
+            )
             .unwrap();
         assert!(store.spill_count() > 0);
 

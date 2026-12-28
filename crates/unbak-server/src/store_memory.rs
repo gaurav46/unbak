@@ -3457,9 +3457,39 @@ struct DraftTargetPolicy {
     base_version: Option<u32>,
 }
 
-struct RunLogBuffer {
+trait RunLogBufferEntry {
+    fn set_seq(&mut self, seq: u64);
+    fn partition_id(&self) -> &str;
+    fn attempt(&self) -> u32;
+    fn approx_byte_size(&self) -> usize;
+}
+
+impl RunLogBufferEntry for RunLogEntry {
+    fn set_seq(&mut self, seq: u64) {
+        self.seq = seq;
+    }
+
+    fn partition_id(&self) -> &str {
+        &self.partition_id
+    }
+
+    fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
+    fn approx_byte_size(&self) -> usize {
+        self.partition_id
+            .len()
+            .saturating_add(self.worker_id.len())
+            .saturating_add(self.stage.len())
+            .saturating_add(self.message.len())
+            .saturating_add(64)
+    }
+}
+
+struct RunLogBuffer<T> {
     next_seq: u64,
-    entries: VecDeque<RunLogEntry>,
+    entries: VecDeque<T>,
     approx_bytes: usize,
     truncated: bool,
     dropped_count: u64,
@@ -3467,7 +3497,7 @@ struct RunLogBuffer {
     attempt_counts: BTreeMap<u32, usize>,
 }
 
-impl Default for RunLogBuffer {
+impl<T> Default for RunLogBuffer<T> {
     fn default() -> Self {
         Self {
             next_seq: 1,
@@ -3481,20 +3511,21 @@ impl Default for RunLogBuffer {
     }
 }
 
-impl RunLogBuffer {
-    fn push_and_evict(&mut self, mut entry: RunLogEntry) {
+impl<T: RunLogBufferEntry> RunLogBuffer<T> {
+    fn push_and_evict(&mut self, mut entry: T) {
         let seq = self.next_seq;
         self.next_seq = self.next_seq.saturating_add(1);
-        entry.seq = seq;
-        let entry_bytes = run_log_entry_byte_size(&entry);
+        entry.set_seq(seq);
+        let entry_bytes = entry.approx_byte_size();
         self.approx_bytes = self.approx_bytes.saturating_add(entry_bytes);
 
-        if let Some(count) = self.partition_counts.get_mut(&entry.partition_id) {
+        if let Some(count) = self.partition_counts.get_mut(entry.partition_id()) {
             *count = count.saturating_add(1);
         } else {
-            self.partition_counts.insert(entry.partition_id.clone(), 1);
+            self.partition_counts
+                .insert(entry.partition_id().to_owned(), 1);
         }
-        let attempt_count = self.attempt_counts.entry(entry.attempt).or_insert(0);
+        let attempt_count = self.attempt_counts.entry(entry.attempt()).or_insert(0);
         *attempt_count = attempt_count.saturating_add(1);
 
         self.entries.push_back(entry);
@@ -3503,22 +3534,20 @@ impl RunLogBuffer {
             || (self.approx_bytes > MAX_RUN_LOG_BYTES_PER_RUN && self.entries.len() > 1)
         {
             if let Some(evicted) = self.entries.pop_front() {
-                self.approx_bytes = self
-                    .approx_bytes
-                    .saturating_sub(run_log_entry_byte_size(&evicted));
+                self.approx_bytes = self.approx_bytes.saturating_sub(evicted.approx_byte_size());
                 self.truncated = true;
                 self.dropped_count = self.dropped_count.saturating_add(1);
 
-                if let Some(count) = self.partition_counts.get_mut(&evicted.partition_id) {
+                if let Some(count) = self.partition_counts.get_mut(evicted.partition_id()) {
                     if *count <= 1 {
-                        self.partition_counts.remove(&evicted.partition_id);
+                        self.partition_counts.remove(evicted.partition_id());
                     } else {
                         *count -= 1;
                     }
                 }
-                if let Some(count) = self.attempt_counts.get_mut(&evicted.attempt) {
+                if let Some(count) = self.attempt_counts.get_mut(&evicted.attempt()) {
                     if *count <= 1 {
-                        self.attempt_counts.remove(&evicted.attempt);
+                        self.attempt_counts.remove(&evicted.attempt());
                     } else {
                         *count -= 1;
                     }
@@ -3530,14 +3559,28 @@ impl RunLogBuffer {
     }
 }
 
-fn run_log_entry_byte_size(entry: &RunLogEntry) -> usize {
-    entry
-        .partition_id
-        .len()
-        .saturating_add(entry.worker_id.len())
-        .saturating_add(entry.stage.len())
-        .saturating_add(entry.message.len())
-        .saturating_add(64)
+fn empty_run_logs_response(
+    run_id: Uuid,
+    mode: RunLogMode,
+    diagnostic_enabled: bool,
+    diagnostic_expired: bool,
+    diagnostic_expires_at: Option<Timestamp>,
+) -> RunLogsResponse {
+    RunLogsResponse {
+        run_id,
+        mode,
+        diagnostic_enabled,
+        diagnostic_expired,
+        diagnostic_expires_at,
+        entries: Vec::new(),
+        total_retained: 0,
+        total_matching: 0,
+        truncated: false,
+        dropped_count: 0,
+        next_cursor: None,
+        available_partitions: Vec::new(),
+        available_attempts: Vec::new(),
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -3591,6 +3634,34 @@ async fn decrypt_diagnostic_log_entry(
 }
 
 impl DiagnosticRunLogEntry {
+    fn into_run_log_entry(self, message: String) -> RunLogEntry {
+        RunLogEntry {
+            seq: self.seq,
+            timestamp: self.timestamp,
+            run_id: self.run_id,
+            partition_id: self.partition_id,
+            attempt: self.attempt,
+            worker_id: self.worker_id,
+            level: self.level,
+            stage: self.stage,
+            message,
+        }
+    }
+}
+
+impl RunLogBufferEntry for DiagnosticRunLogEntry {
+    fn set_seq(&mut self, seq: u64) {
+        self.seq = seq;
+    }
+
+    fn partition_id(&self) -> &str {
+        &self.partition_id
+    }
+
+    fn attempt(&self) -> u32 {
+        self.attempt
+    }
+
     fn approx_byte_size(&self) -> usize {
         self.partition_id
             .len()
@@ -3598,77 +3669,6 @@ impl DiagnosticRunLogEntry {
             .saturating_add(self.stage.len())
             .saturating_add(self.plaintext_len)
             .saturating_add(64)
-    }
-}
-
-struct DiagnosticRunLogBuffer {
-    next_seq: u64,
-    entries: VecDeque<DiagnosticRunLogEntry>,
-    approx_bytes: usize,
-    truncated: bool,
-    dropped_count: u64,
-    partition_counts: BTreeMap<String, usize>,
-    attempt_counts: BTreeMap<u32, usize>,
-}
-
-impl Default for DiagnosticRunLogBuffer {
-    fn default() -> Self {
-        Self {
-            next_seq: 1,
-            entries: VecDeque::new(),
-            approx_bytes: 0,
-            truncated: false,
-            dropped_count: 0,
-            partition_counts: BTreeMap::new(),
-            attempt_counts: BTreeMap::new(),
-        }
-    }
-}
-
-impl DiagnosticRunLogBuffer {
-    fn push_and_evict(&mut self, mut entry: DiagnosticRunLogEntry) {
-        let seq = self.next_seq;
-        self.next_seq = self.next_seq.saturating_add(1);
-        entry.seq = seq;
-        let entry_bytes = entry.approx_byte_size();
-        self.approx_bytes = self.approx_bytes.saturating_add(entry_bytes);
-
-        if let Some(count) = self.partition_counts.get_mut(&entry.partition_id) {
-            *count = count.saturating_add(1);
-        } else {
-            self.partition_counts.insert(entry.partition_id.clone(), 1);
-        }
-        let attempt_count = self.attempt_counts.entry(entry.attempt).or_insert(0);
-        *attempt_count = attempt_count.saturating_add(1);
-
-        self.entries.push_back(entry);
-
-        while self.entries.len() > MAX_RUN_LOGS_PER_RUN
-            || (self.approx_bytes > MAX_RUN_LOG_BYTES_PER_RUN && self.entries.len() > 1)
-        {
-            if let Some(evicted) = self.entries.pop_front() {
-                self.approx_bytes = self.approx_bytes.saturating_sub(evicted.approx_byte_size());
-                self.truncated = true;
-                self.dropped_count = self.dropped_count.saturating_add(1);
-
-                if let Some(count) = self.partition_counts.get_mut(&evicted.partition_id) {
-                    if *count <= 1 {
-                        self.partition_counts.remove(&evicted.partition_id);
-                    } else {
-                        *count -= 1;
-                    }
-                }
-                if let Some(count) = self.attempt_counts.get_mut(&evicted.attempt) {
-                    if *count <= 1 {
-                        self.attempt_counts.remove(&evicted.attempt);
-                    } else {
-                        *count -= 1;
-                    }
-                }
-            } else {
-                break;
-            }
-        }
     }
 }
 
@@ -10242,8 +10242,8 @@ pub struct InMemoryStore {
     pqc_rotate_lock: Arc<AsyncMutex<()>>,
     kek_provider: Arc<dyn KekProvider>,
     audit_log: Arc<RwLock<AuditLogState>>,
-    run_logs: Arc<RwLock<BTreeMap<Uuid, RunLogBuffer>>>,
-    diagnostic_run_logs: Arc<RwLock<BTreeMap<Uuid, DiagnosticRunLogBuffer>>>,
+    run_logs: Arc<RwLock<BTreeMap<Uuid, RunLogBuffer<RunLogEntry>>>>,
+    diagnostic_run_logs: Arc<RwLock<BTreeMap<Uuid, RunLogBuffer<DiagnosticRunLogEntry>>>>,
     audit_tx: mpsc::Sender<AuditQueueItem>,
     audit_worker_rx: Arc<StdMutex<Option<mpsc::Receiver<AuditQueueItem>>>>,
     audit_verify_semaphore: Arc<Semaphore>,
@@ -11855,13 +11855,17 @@ impl InMemoryStore {
         Ok((matched, total, verify_snapshot))
     }
 
-    fn run_logs_read(&self) -> Result<RwLockReadGuard<'_, BTreeMap<Uuid, RunLogBuffer>>> {
+    fn run_logs_read(
+        &self,
+    ) -> Result<RwLockReadGuard<'_, BTreeMap<Uuid, RunLogBuffer<RunLogEntry>>>> {
         self.run_logs
             .read()
             .map_err(|_| ServerError::Internal("run logs lock poisoned".to_owned()))
     }
 
-    fn run_logs_write(&self) -> Result<RwLockWriteGuard<'_, BTreeMap<Uuid, RunLogBuffer>>> {
+    fn run_logs_write(
+        &self,
+    ) -> Result<RwLockWriteGuard<'_, BTreeMap<Uuid, RunLogBuffer<RunLogEntry>>>> {
         self.run_logs
             .write()
             .map_err(|_| ServerError::Internal("run logs lock poisoned".to_owned()))
@@ -11869,7 +11873,7 @@ impl InMemoryStore {
 
     fn diagnostic_run_logs_read(
         &self,
-    ) -> Result<RwLockReadGuard<'_, BTreeMap<Uuid, DiagnosticRunLogBuffer>>> {
+    ) -> Result<RwLockReadGuard<'_, BTreeMap<Uuid, RunLogBuffer<DiagnosticRunLogEntry>>>> {
         self.diagnostic_run_logs
             .read()
             .map_err(|_| ServerError::Internal("diagnostic run logs lock poisoned".to_owned()))
@@ -11877,7 +11881,7 @@ impl InMemoryStore {
 
     fn diagnostic_run_logs_write(
         &self,
-    ) -> Result<RwLockWriteGuard<'_, BTreeMap<Uuid, DiagnosticRunLogBuffer>>> {
+    ) -> Result<RwLockWriteGuard<'_, BTreeMap<Uuid, RunLogBuffer<DiagnosticRunLogEntry>>>> {
         self.diagnostic_run_logs
             .write()
             .map_err(|_| ServerError::Internal("diagnostic run logs lock poisoned".to_owned()))
@@ -28553,21 +28557,13 @@ impl MetadataStore for InMemoryStore {
                 if diagnostic_expired {
                     self.diagnostic_run_logs_write()?.remove(&run_id);
                 }
-                return Ok(RunLogsResponse {
+                return Ok(empty_run_logs_response(
                     run_id,
-                    mode: RunLogMode::Diagnostic,
+                    RunLogMode::Diagnostic,
                     diagnostic_enabled,
                     diagnostic_expired,
                     diagnostic_expires_at,
-                    entries: Vec::new(),
-                    total_retained: 0,
-                    total_matching: 0,
-                    truncated: false,
-                    dropped_count: 0,
-                    next_cursor: None,
-                    available_partitions: Vec::new(),
-                    available_attempts: Vec::new(),
-                });
+                ));
             }
 
             let snapshot = {
@@ -28591,21 +28587,13 @@ impl MetadataStore for InMemoryStore {
                 available_attempts,
             )) = snapshot
             else {
-                return Ok(RunLogsResponse {
+                return Ok(empty_run_logs_response(
                     run_id,
-                    mode: RunLogMode::Diagnostic,
+                    RunLogMode::Diagnostic,
                     diagnostic_enabled,
-                    diagnostic_expired: false,
+                    false,
                     diagnostic_expires_at,
-                    entries: Vec::new(),
-                    total_retained: 0,
-                    total_matching: 0,
-                    truncated: false,
-                    dropped_count: 0,
-                    next_cursor: None,
-                    available_partitions: Vec::new(),
-                    available_attempts: Vec::new(),
-                });
+                ));
             };
 
             let total_retained = u32::try_from(raw_entries.len()).unwrap_or(u32::MAX);
@@ -28635,6 +28623,7 @@ impl MetadataStore for InMemoryStore {
                     continue;
                 }
 
+                let mut decrypted_message = None;
                 if let Some(ref finder) = search_finder {
                     let message = decrypt_diagnostic_log_entry(&cipher, &raw).await?;
                     let matched = finder.is_match(&message)
@@ -28644,55 +28633,25 @@ impl MetadataStore for InMemoryStore {
                     if !matched {
                         continue;
                     }
+                    decrypted_message = Some(message);
+                }
 
-                    total_matching = total_matching.saturating_add(1);
+                total_matching = total_matching.saturating_add(1);
 
-                    if let Some(cursor) = params.cursor
-                        && raw.seq <= cursor
-                    {
-                        continue;
-                    }
+                if let Some(cursor) = params.cursor
+                    && raw.seq <= cursor
+                {
+                    continue;
+                }
 
-                    if page.len() < limit {
-                        page.push(RunLogEntry {
-                            seq: raw.seq,
-                            timestamp: raw.timestamp,
-                            run_id: raw.run_id,
-                            partition_id: raw.partition_id,
-                            attempt: raw.attempt,
-                            worker_id: raw.worker_id,
-                            level: raw.level,
-                            stage: raw.stage,
-                            message,
-                        });
-                    } else {
-                        has_more = true;
-                    }
+                if page.len() < limit {
+                    let message = match decrypted_message {
+                        Some(msg) => msg,
+                        None => decrypt_diagnostic_log_entry(&cipher, &raw).await?,
+                    };
+                    page.push(raw.into_run_log_entry(message));
                 } else {
-                    total_matching = total_matching.saturating_add(1);
-
-                    if let Some(cursor) = params.cursor
-                        && raw.seq <= cursor
-                    {
-                        continue;
-                    }
-
-                    if page.len() < limit {
-                        let message = decrypt_diagnostic_log_entry(&cipher, &raw).await?;
-                        page.push(RunLogEntry {
-                            seq: raw.seq,
-                            timestamp: raw.timestamp,
-                            run_id: raw.run_id,
-                            partition_id: raw.partition_id,
-                            attempt: raw.attempt,
-                            worker_id: raw.worker_id,
-                            level: raw.level,
-                            stage: raw.stage,
-                            message,
-                        });
-                    } else {
-                        has_more = true;
-                    }
+                    has_more = true;
                 }
             }
 
@@ -28721,21 +28680,13 @@ impl MetadataStore for InMemoryStore {
 
         let run_logs = self.run_logs_read()?;
         let Some(buf) = run_logs.get(&run_id) else {
-            return Ok(RunLogsResponse {
+            return Ok(empty_run_logs_response(
                 run_id,
-                mode: RunLogMode::Redacted,
+                RunLogMode::Redacted,
                 diagnostic_enabled,
                 diagnostic_expired,
                 diagnostic_expires_at,
-                entries: Vec::new(),
-                total_retained: 0,
-                total_matching: 0,
-                truncated: false,
-                dropped_count: 0,
-                next_cursor: None,
-                available_partitions: Vec::new(),
-                available_attempts: Vec::new(),
-            });
+            ));
         };
 
         let available_partitions: Vec<String> = buf.partition_counts.keys().cloned().collect();
@@ -28895,17 +28846,7 @@ impl MetadataStore for InMemoryStore {
             let mut entries = Vec::with_capacity(raw_entries.len());
             for raw in raw_entries {
                 let message = decrypt_diagnostic_log_entry(&cipher, &raw).await?;
-                entries.push(RunLogEntry {
-                    seq: raw.seq,
-                    timestamp: raw.timestamp,
-                    run_id: raw.run_id,
-                    partition_id: raw.partition_id,
-                    attempt: raw.attempt,
-                    worker_id: raw.worker_id,
-                    level: raw.level,
-                    stage: raw.stage,
-                    message,
-                });
+                entries.push(raw.into_run_log_entry(message));
             }
 
             return Ok(RunLogDownloadResult {
@@ -50895,6 +50836,94 @@ mod tests {
             byte_buf.attempt_counts.get(&4),
             Some(&byte_buf.entries.len())
         );
+    }
+
+    #[tokio::test]
+    async fn diagnostic_run_log_buffer_eviction_updates_facets_and_respects_plaintext_len() {
+        let store = InMemoryStore::new();
+        let cipher = EnvelopeCipher::new(Arc::clone(&store.kek_provider));
+        let now = Timestamp::now();
+        let run_id = Uuid::new_v4();
+        let wrapped = Arc::new(Sensitive::new(
+            cipher
+                .wrap_secret(
+                    "diag-buffer-unit-test".to_owned(),
+                    DIAGNOSTIC_RUN_LOG_PURPOSE,
+                    b"sample diagnostic payload",
+                )
+                .await
+                .expect("wrap diagnostic sample"),
+        ));
+
+        let make_entry =
+            |partition: &str, attempt: u32, plaintext_len: usize| DiagnosticRunLogEntry {
+                entry_id: Uuid::new_v4(),
+                seq: 0,
+                timestamp: now,
+                run_id,
+                partition_id: partition.to_owned(),
+                attempt,
+                worker_id: "worker-1".to_owned(),
+                level: crate::models::RunLogLevel::Info,
+                stage: "decode".to_owned(),
+                wrapped_message: Arc::clone(&wrapped),
+                plaintext_len,
+            };
+
+        // 1. Eviction past MAX_RUN_LOGS_PER_RUN drops stale partitions and attempts.
+        let mut count_buf: RunLogBuffer<DiagnosticRunLogEntry> = RunLogBuffer::default();
+        count_buf.push_and_evict(make_entry("p-old", 1, 16));
+        count_buf.push_and_evict(make_entry("p-old", 1, 16));
+        count_buf.push_and_evict(make_entry("p-mid", 2, 16));
+        for _ in 0..MAX_RUN_LOGS_PER_RUN {
+            count_buf.push_and_evict(make_entry("p-new", 3, 16));
+        }
+        assert!(count_buf.truncated);
+        assert_eq!(count_buf.entries.len(), MAX_RUN_LOGS_PER_RUN);
+        assert_eq!(count_buf.dropped_count, 3);
+        assert_eq!(
+            count_buf.partition_counts,
+            BTreeMap::from([("p-new".to_owned(), MAX_RUN_LOGS_PER_RUN)])
+        );
+        assert_eq!(
+            count_buf.attempt_counts,
+            BTreeMap::from([(3, MAX_RUN_LOGS_PER_RUN)])
+        );
+
+        // 2. Eviction past MAX_RUN_LOG_BYTES_PER_RUN uses plaintext_len and updates facets.
+        let mut byte_buf: RunLogBuffer<DiagnosticRunLogEntry> = RunLogBuffer::default();
+        byte_buf.push_and_evict(make_entry("p-alpha", 1, 2_048));
+        byte_buf.push_and_evict(make_entry("p-beta", 2, 2_048));
+        for _ in 0..600 {
+            byte_buf.push_and_evict(make_entry("p-gamma", 4, 2_048));
+        }
+        assert!(byte_buf.truncated);
+        assert!(byte_buf.entries.len() < 602);
+        assert!(byte_buf.approx_bytes <= MAX_RUN_LOG_BYTES_PER_RUN);
+        assert_eq!(
+            byte_buf.partition_counts,
+            BTreeMap::from([("p-gamma".to_owned(), byte_buf.entries.len())])
+        );
+        assert_eq!(
+            byte_buf.attempt_counts,
+            BTreeMap::from([(4, byte_buf.entries.len())])
+        );
+
+        // 3. A single entry larger than MAX_RUN_LOG_BYTES_PER_RUN is still retained.
+        let mut oversized_buf: RunLogBuffer<DiagnosticRunLogEntry> = RunLogBuffer::default();
+        oversized_buf.push_and_evict(make_entry(
+            "p-huge",
+            5,
+            MAX_RUN_LOG_BYTES_PER_RUN.saturating_add(1_024),
+        ));
+        assert!(!oversized_buf.truncated);
+        assert_eq!(oversized_buf.dropped_count, 0);
+        assert_eq!(oversized_buf.entries.len(), 1);
+        assert_eq!(
+            oversized_buf.partition_counts,
+            BTreeMap::from([("p-huge".to_owned(), 1)])
+        );
+        assert_eq!(oversized_buf.attempt_counts, BTreeMap::from([(5, 1)]));
     }
 
     #[tokio::test]
