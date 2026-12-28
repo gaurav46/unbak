@@ -1510,7 +1510,10 @@ describe('IncrementalTableModeConfig WAL CDC (pgoutput) mode', () => {
     expect(screen.getByTestId('wal-cdc-publication-value')).toHaveTextContent('Not configured');
     expect(screen.queryByText('unbak_orders_slot')).not.toBeInTheDocument();
     expect(screen.queryByText('unbak_pub')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Verify WAL CDC' })).toBeDisabled();
+    expect(screen.getByRole('button', { name: 'Verify WAL CDC' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
 
     await user.click(
       screen.getByRole('button', { name: /Configure replication settings in Connections/i }),

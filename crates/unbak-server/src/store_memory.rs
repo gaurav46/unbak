@@ -10141,6 +10141,8 @@ impl WorkerRegistry {
                         });
                         worker.activity_kind = WorkerActivityKind::Idle;
                         worker.active_job_id = None;
+                        worker.default_memory_limit_bytes = None;
+                        worker.effective_memory_ceiling_bytes = None;
                     }
                     WorkerHealthStatus::Online => {}
                 }

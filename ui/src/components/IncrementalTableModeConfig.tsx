@@ -536,8 +536,8 @@ export function IncrementalTableModeConfig({
     [watermarksQuery.data, rule.schema_name, rule.table_name],
   );
 
-  const resolvedWalSlot = walSlot ?? tableWatermark?.replication_slot?.trim() ?? null;
-  const resolvedWalPublication = walPublication ?? tableWatermark?.publication_name?.trim() ?? null;
+  const resolvedWalSlot = walSlot ?? null;
+  const resolvedWalPublication = walPublication ?? null;
   const walProbeContextKey = `${sourceConnection?.id ?? ''}\0${walSlot ?? ''}\0${walPublication ?? ''}`;
   const walProbeContextKeyRef = useRef(walProbeContextKey);
   useEffect(() => {
@@ -1136,12 +1136,9 @@ export function IncrementalTableModeConfig({
                   <OutlinedButton
                     size="sm"
                     tone="neutral"
-                    disabled={
-                      !hasValidWalConfig ||
-                      !canManageConnections ||
-                      walVerificationState.kind === 'checking'
-                    }
-                    title={
+                    pending={walVerificationState.kind === 'checking'}
+                    disabled={!hasValidWalConfig || !canManageConnections}
+                    disabledReason={
                       !hasValidWalConfig
                         ? 'Configure replication_slot and publication_name on the source connection first.'
                         : !canManageConnections
@@ -1182,7 +1179,7 @@ export function IncrementalTableModeConfig({
                 Runs PostgreSQL preflight checks for{' '}
                 <code className="font-mono text-slate-700">wal_level = logical</code>,{' '}
                 <code className="font-mono text-slate-700">REPLICATION</code> privilege, and
-                publication access.
+                publication existence.
               </p>
             </div>
 
@@ -1230,8 +1227,7 @@ export function IncrementalTableModeConfig({
               {deleteMode === 'tombstone' ? (
                 <p id={deleteModeHelperId} className="text-[11px] text-slate-500">
                   Marks deleted rows with <code className="font-mono">_is_deleted = true</code> and
-                  LSN <code className="font-mono">_version</code> for ReplacingMergeTree / Iceberg
-                  v2.
+                  LSN <code className="font-mono">_version</code> for downstream deduplication.
                 </p>
               ) : (
                 <p id={deleteModeHelperId} className="text-[11px] text-slate-500">
