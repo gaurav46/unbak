@@ -501,10 +501,12 @@ pub(crate) struct LinkedFakeSeedCacheKey<'a> {
 /// indexed by entity key string.
 ///
 /// Tracks entry presence via [`HashMap`] membership rather than an all-zero sentinel so a genuine
-/// all-zero digest can never trigger a false cache miss.
+/// all-zero digest can never trigger a false cache miss. Each seed is heap-boxed inside
+/// `Box<Zeroizing<[u8; 32]>>` so [`HashMap`] resizing only moves pointers and never copies and
+/// frees raw HMAC seed bytes without zeroizing (ADR 0008).
 #[derive(Default)]
 pub(crate) struct LinkedFakeSeedCache {
-    seeds: HashMap<ZeroizingKey, Zeroizing<[u8; 32]>>,
+    seeds: HashMap<ZeroizingKey, Box<Zeroizing<[u8; 32]>>>,
 }
 
 impl fmt::Debug for LinkedFakeSeedCache {
@@ -521,12 +523,14 @@ impl LinkedFakeSeedCache {
     }
 
     pub(crate) fn get(&self, entity_key: &str) -> Option<[u8; 32]> {
-        self.seeds.get(entity_key).map(|seed| **seed)
+        self.seeds.get(entity_key).map(|seed| ***seed)
     }
 
     pub(crate) fn insert(&mut self, entity_key: &str, seed: [u8; 32]) {
-        self.seeds
-            .insert(ZeroizingKey::new(entity_key), Zeroizing::new(seed));
+        self.seeds.insert(
+            ZeroizingKey::new(entity_key),
+            Box::new(Zeroizing::new(seed)),
+        );
     }
 }
 
