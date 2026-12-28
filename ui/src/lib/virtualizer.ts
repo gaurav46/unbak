@@ -8,33 +8,52 @@ import {
 
 /**
  * Returns a `@tanstack/react-virtual` `rangeExtractor` that delegates to
- * `defaultRangeExtractor` and ensures the currently pinned index (if valid)
- * remains included in ascending order without duplicates.
+ * `defaultRangeExtractor` and ensures every valid pinned index remains
+ * included in ascending order without duplicates.
  */
-export function createFocusPinnedRangeExtractor(
-  getPinnedIndex: () => number | null,
+export function createPinnedRangeExtractor(
+  getPinnedIndices: () => Iterable<number | null | undefined>,
 ): (range: Range) => number[] {
   return (range) => {
     if (range.count <= 0) {
       return [];
     }
     const indexes = defaultRangeExtractor(range);
-    const pinnedIndex = getPinnedIndex();
-    if (
-      pinnedIndex === null ||
-      !Number.isInteger(pinnedIndex) ||
-      pinnedIndex < 0 ||
-      pinnedIndex >= range.count
-    ) {
+    let merged: Set<number> | null = null;
+    for (const pinnedIndex of getPinnedIndices()) {
+      if (
+        pinnedIndex === null ||
+        pinnedIndex === undefined ||
+        !Number.isInteger(pinnedIndex) ||
+        pinnedIndex < 0 ||
+        pinnedIndex >= range.count
+      ) {
+        continue;
+      }
+      if (merged === null) {
+        if (indexes.includes(pinnedIndex)) {
+          continue;
+        }
+        merged = new Set<number>(indexes);
+      }
+      merged.add(pinnedIndex);
+    }
+    if (merged === null) {
       return indexes;
     }
-    if (indexes.includes(pinnedIndex)) {
-      return indexes;
-    }
-    const next = [...indexes, pinnedIndex];
-    next.sort((a, b) => a - b);
-    return next;
+    return Array.from(merged).sort((a, b) => a - b);
   };
+}
+
+/**
+ * Returns a `@tanstack/react-virtual` `rangeExtractor` that delegates to
+ * `defaultRangeExtractor` and ensures the currently pinned index (if valid)
+ * remains included in ascending order without duplicates.
+ */
+export function createFocusPinnedRangeExtractor(
+  getPinnedIndex: () => number | null,
+): (range: Range) => number[] {
+  return createPinnedRangeExtractor(() => [getPinnedIndex()]);
 }
 
 /**
