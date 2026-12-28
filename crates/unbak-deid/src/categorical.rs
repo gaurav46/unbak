@@ -129,10 +129,19 @@ fn encode_partition_key_into(
 /// Batch-level pre-encoded framed partition keys stored in one flat byte buffer with per-row
 /// offsets, enabling reuse across multiple categorical columns and conditional slices sharing the
 /// same `partition_by` columns.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub(crate) struct EncodedPartitionKeys {
     bytes: Vec<u8>,
     offsets: Vec<usize>,
+}
+
+impl fmt::Debug for EncodedPartitionKeys {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("EncodedPartitionKeys")
+            .field("rows", &self.len())
+            .field("bytes_len", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
 }
 
 impl EncodedPartitionKeys {
@@ -180,10 +189,10 @@ impl EncodedPartitionKeys {
     }
 
     #[must_use]
-    pub(crate) fn row_key(&self, row: usize) -> &[u8] {
-        let start = self.offsets[row];
-        let end = self.offsets[row + 1];
-        &self.bytes[start..end]
+    pub(crate) fn row_key(&self, row: usize) -> Option<&[u8]> {
+        let &start = self.offsets.get(row)?;
+        let &end = self.offsets.get(row.checked_add(1)?)?;
+        self.bytes.get(start..end)
     }
 }
 
@@ -382,7 +391,14 @@ impl CategoricalProfiler {
     ) -> Result<()> {
         for i in 0..arr.len() {
             let val = (!arr.is_null(i)).then(|| arr.value(i));
-            self.observe_partitioned_row(column, encoded_partitions.row_key(i), val)?;
+            let key = encoded_partitions
+                .row_key(i)
+                .ok_or_else(|| DeidError::LengthMismatch {
+                    column: column.to_owned(),
+                    expected: arr.len(),
+                    actual: encoded_partitions.len(),
+                })?;
+            self.observe_partitioned_row(column, key, val)?;
         }
         Ok(())
     }
@@ -736,6 +752,71 @@ impl CompiledCategoricalPrefixes {
     }
 }
 
+fn validate_partitioned_inputs(
+    column: &str,
+    array_len: usize,
+    partition_arrays: &[&dyn Array],
+    encoded_partitions: Option<&EncodedPartitionKeys>,
+    entity_keys: Option<&EntityKeyColumn<'_>>,
+    row_indices: Option<&[usize]>,
+) -> Result<()> {
+    if let Some(idxs) = row_indices {
+        if idxs.len() != array_len {
+            return Err(DeidError::LengthMismatch {
+                column: column.to_owned(),
+                expected: array_len,
+                actual: idxs.len(),
+            });
+        }
+        if let Some(keys) = entity_keys {
+            keys.validate_len(column, array_len, Some(idxs))?;
+        }
+        if let Some(encoded) = encoded_partitions {
+            if let Some(&oob) = idxs.iter().find(|&&idx| idx >= encoded.len()) {
+                return Err(DeidError::LengthMismatch {
+                    column: column.to_owned(),
+                    expected: oob.saturating_add(1),
+                    actual: encoded.len(),
+                });
+            }
+        } else {
+            for part_arr in partition_arrays {
+                if let Some(&oob) = idxs.iter().find(|&&idx| idx >= part_arr.len()) {
+                    return Err(DeidError::LengthMismatch {
+                        column: column.to_owned(),
+                        expected: oob.saturating_add(1),
+                        actual: part_arr.len(),
+                    });
+                }
+            }
+        }
+    } else {
+        if let Some(keys) = entity_keys {
+            keys.validate_len(column, array_len, None)?;
+        }
+        if let Some(encoded) = encoded_partitions {
+            if encoded.len() != array_len {
+                return Err(DeidError::LengthMismatch {
+                    column: column.to_owned(),
+                    expected: array_len,
+                    actual: encoded.len(),
+                });
+            }
+        } else {
+            for part_arr in partition_arrays {
+                if part_arr.len() != array_len {
+                    return Err(DeidError::LengthMismatch {
+                        column: column.to_owned(),
+                        expected: array_len,
+                        actual: part_arr.len(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Resample an Arrow `Utf8` or `LargeUtf8` array from a finalized [`CategoricalProfile`],
 /// preserving `NULL` cells verbatim.
 ///
@@ -779,30 +860,14 @@ pub(crate) fn categorical_array_with_profile(
             rng,
         );
     }
-    if row_indices.is_none() {
-        if let Some(keys) = entity_keys {
-            keys.validate_len(column, array.len(), None)?;
-        }
-        if let Some(encoded) = encoded_partitions {
-            if encoded.len() != array.len() {
-                return Err(DeidError::LengthMismatch {
-                    column: column.to_owned(),
-                    expected: array.len(),
-                    actual: encoded.len(),
-                });
-            }
-        } else {
-            for part_arr in partition_arrays {
-                if part_arr.len() != array.len() {
-                    return Err(DeidError::LengthMismatch {
-                        column: column.to_owned(),
-                        expected: array.len(),
-                        actual: part_arr.len(),
-                    });
-                }
-            }
-        }
-    }
+    validate_partitioned_inputs(
+        column,
+        array.len(),
+        partition_arrays,
+        encoded_partitions,
+        entity_keys,
+        row_indices,
+    )?;
     let key_cols: Vec<PartitionKeyColumn<'_>> = if encoded_partitions.is_some() {
         Vec::new()
     } else {
@@ -1156,7 +1221,13 @@ fn resample_partitioned_string_array<O: OffsetSizeTrait>(
             }
             let row_idx = row_indices.map_or(i, |idxs| idxs[i]);
             let key_slice = if let Some(encoded) = encoded_partitions {
-                encoded.row_key(row_idx)
+                encoded
+                    .row_key(row_idx)
+                    .ok_or_else(|| DeidError::LengthMismatch {
+                        column: column.to_owned(),
+                        expected: row_idx.saturating_add(1),
+                        actual: encoded.len(),
+                    })?
             } else {
                 encode_partition_key_into(key_cols, row_idx, &mut key_buf, &mut scratch)?;
                 key_buf.as_slice()
@@ -1196,7 +1267,13 @@ fn resample_partitioned_string_array<O: OffsetSizeTrait>(
             }
             let row_idx = row_indices.map_or(i, |idxs| idxs[i]);
             let key_slice = if let Some(encoded) = encoded_partitions {
-                encoded.row_key(row_idx)
+                encoded
+                    .row_key(row_idx)
+                    .ok_or_else(|| DeidError::LengthMismatch {
+                        column: column.to_owned(),
+                        expected: row_idx.saturating_add(1),
+                        actual: encoded.len(),
+                    })?
             } else {
                 encode_partition_key_into(key_cols, row_idx, &mut key_buf, &mut scratch)?;
                 key_buf.as_slice()
@@ -2069,5 +2146,119 @@ mod tests {
                 } if column == "diagnosis_code"
             ));
         }
+    }
+
+    #[test]
+    fn encoded_partition_keys_debug_is_redacted_and_row_indices_are_bounds_checked() {
+        let dept: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("SECRET_DEPT_ALPHA"),
+            Some("SECRET_DEPT_BETA"),
+        ]));
+        let target: ArrayRef = Arc::new(StringArray::from(vec![Some("DX_1"), Some("DX_2")]));
+        let encoded =
+            EncodedPartitionKeys::encode("diagnosis_code", &[dept.as_ref()], target.len())
+                .expect("encode");
+
+        // Debug must redact raw partition key bytes and emit only structural counts.
+        let dbg = format!("{encoded:?}");
+        assert!(dbg.contains("EncodedPartitionKeys"), "got: {dbg}");
+        assert!(dbg.contains("rows: 2"), "got: {dbg}");
+        assert!(
+            !dbg.contains("SECRET_DEPT_ALPHA") && !dbg.contains("SECRET_DEPT_BETA"),
+            "raw partition key leaked into Debug output: {dbg}"
+        );
+
+        // Direct row_key access returns None for out-of-bounds indices instead of panicking.
+        assert!(encoded.row_key(0).is_some());
+        assert!(encoded.row_key(1).is_some());
+        assert!(encoded.row_key(2).is_none());
+        assert!(encoded.row_key(usize::MAX).is_none());
+
+        let mut prof = CategoricalProfiler::new_partitioned(64, 16);
+        prof.observe_array_with_encoded_partitions("diagnosis_code", target.as_ref(), &encoded)
+            .expect("observe");
+        let profile = prof.finish();
+        let secret = test_secret();
+        let mut rng = CsprngStream::default();
+
+        // Out-of-bounds row_indices against encoded.len() must return LengthMismatch.
+        let slice_arr: ArrayRef = Arc::new(StringArray::from(vec![Some("DX_1"), Some("DX_2")]));
+        let oob_indices = [0_usize, 2];
+        let err = categorical_array_with_profile(
+            "diagnosis_code",
+            slice_arr.as_ref(),
+            &profile,
+            &[],
+            Some(&encoded),
+            &EntityType::Patient,
+            None,
+            Some(&oob_indices),
+            Some(&secret),
+            None,
+            &mut rng,
+            false,
+        )
+        .expect_err("oob row_indices must fail");
+        assert!(matches!(
+            err,
+            DeidError::LengthMismatch {
+                ref column,
+                expected: 3,
+                actual: 2,
+            } if column == "diagnosis_code"
+        ));
+
+        // Even an all-null slice must fail upfront on out-of-bounds row_indices.
+        let null_slice: ArrayRef = Arc::new(StringArray::from(vec![None::<&str>]));
+        let oob_single = [5_usize];
+        let err_null = categorical_array_with_profile(
+            "diagnosis_code",
+            null_slice.as_ref(),
+            &profile,
+            &[],
+            Some(&encoded),
+            &EntityType::Patient,
+            None,
+            Some(&oob_single),
+            None,
+            None,
+            &mut rng,
+            false,
+        )
+        .expect_err("oob row_indices on null slice must fail");
+        assert!(matches!(
+            err_null,
+            DeidError::LengthMismatch {
+                ref column,
+                expected: 6,
+                actual: 2,
+            } if column == "diagnosis_code"
+        ));
+
+        // Mismatched row_indices.len() vs array.len() must return LengthMismatch.
+        let short_indices = [0_usize];
+        let err_short = categorical_array_with_profile(
+            "diagnosis_code",
+            slice_arr.as_ref(),
+            &profile,
+            &[],
+            Some(&encoded),
+            &EntityType::Patient,
+            None,
+            Some(&short_indices),
+            Some(&secret),
+            None,
+            &mut rng,
+            false,
+        )
+        .expect_err("short row_indices must fail");
+        assert!(matches!(
+            err_short,
+            DeidError::LengthMismatch {
+                ref column,
+                expected: 2,
+                actual: 1,
+            } if column == "diagnosis_code"
+        ));
     }
 }
