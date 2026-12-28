@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useId, useMemo, useRef, useState, type RefObject } from 'react';
-import { ArrowRight, CircleExclamationPoint, ShieldCheck } from 'lucide-react';
+import { ArrowRight, CircleExclamationPoint, Info, ShieldCheck } from 'lucide-react';
 import { previewPolicyColumns } from '../api/hooks';
 import type {
   AlgebraicNullPolicy,
@@ -8,10 +8,12 @@ import type {
   DivisionByZeroBehavior,
   EmptyGroupFallback,
   PolicyColumnRule,
+  PolicyEnvironment,
   PolicyPreviewRequest,
   PolicyPreviewResponse,
   PolicyTableRule,
   PolicyVirtualForeignKey,
+  PreviewSampleSource,
   TransformParams,
 } from '../api/types';
 import {
@@ -20,7 +22,9 @@ import {
   type CrossTableSumValidationResult,
 } from '../lib/algebraicParser';
 import { compactRowOverride, formatColumnActionLabel } from '../lib/transformParams';
+import { Select, TextArea } from './FormControls';
 import type { TableColumnOption } from './LeafTransformParamsEditor';
+import { LiveStatusRegion } from './LiveStatusRegion';
 
 export type NumericRuleMode = 'cross_table_sum' | 'algebraic';
 
@@ -64,6 +68,8 @@ export interface ChildNumericColumnOption {
 interface PreviewState {
   dataKey: string | null;
   rows: PolicyPreviewResponse['rows'] | null;
+  sampleSource: PreviewSampleSource | null;
+  warnings: string[];
   error: string | null;
   fetching: boolean;
 }
@@ -71,12 +77,56 @@ interface PreviewState {
 const INITIAL_PREVIEW: PreviewState = {
   dataKey: null,
   rows: null,
+  sampleSource: null,
+  warnings: [],
   error: null,
   fetching: false,
 };
 
 const OPERATORS: readonly string[] = ['+', '-', '*', '/', '(', ')'];
 const PREVIEW_DEBOUNCE_MS = 280;
+
+function formatSampleSourceLabel(source: PreviewSampleSource): string {
+  switch (source) {
+    case 'catalog_masked':
+      return 'Catalog masked';
+    case 'catalog_unmasked':
+      return 'Catalog unmasked';
+    case 'synthetic':
+      return 'Synthetic sample';
+    default: {
+      const _exhaustive: never = source;
+      return _exhaustive;
+    }
+  }
+}
+
+function isCrossTableSumOmittedWarning(warning: string): boolean {
+  const lower = warning.toLowerCase();
+  return lower.includes('cross_table_sum') && lower.includes('preview output omitted');
+}
+
+function formatPreviewHeaderStatus(params: {
+  canPreview: boolean;
+  isValid: boolean;
+  fetching: boolean;
+  hasCurrentPreview: boolean;
+  error: string | null;
+  sampleSource: PreviewSampleSource | null;
+  environment?: PolicyEnvironment;
+}): string {
+  if (!params.canPreview) return 'Preview permission required';
+  if (!params.isValid) return 'Waiting for valid rule';
+  if (params.fetching || (!params.hasCurrentPreview && params.error === null)) {
+    return 'Computing…';
+  }
+  if (params.error !== null) return 'Preview unavailable';
+  if (params.sampleSource !== null) {
+    const sourceLabel = formatSampleSourceLabel(params.sampleSource);
+    return params.environment ? `${sourceLabel} · ${params.environment}` : sourceLabel;
+  }
+  return params.environment ?? 'Preview ready';
+}
 
 export function formatNumericTableKey(schema: string, table: string): string {
   return `${schema}.${table}`;
@@ -298,6 +348,7 @@ function buildNumericPreviewRequest(options: {
 export interface NumericRuleEditorSectionProps {
   policyId: string;
   snapshotId: string | null;
+  environment?: PolicyEnvironment;
   tableRule: PolicyTableRule;
   columnRule: PolicyColumnRule;
   mode: NumericRuleMode;
@@ -314,6 +365,8 @@ export interface NumericRuleEditorSectionProps {
    * (e.g. in docked Table Preview mode where `TablePreviewPanel` already drives live preview).
    */
   showLivePreview?: boolean;
+  /** When true, displays a hint pointing to an external Refresh preview button on preview error. */
+  showRefreshHint?: boolean;
   /** Optional external nonce to force-refresh the inline live preview. */
   previewRefreshNonce?: number;
   /** Optional callback notifying parent when inline live preview fetching state changes. */
@@ -333,6 +386,7 @@ export interface NumericRuleEditorSectionProps {
 export function NumericRuleEditorSection({
   policyId,
   snapshotId,
+  environment,
   tableRule,
   columnRule,
   mode,
@@ -345,6 +399,7 @@ export function NumericRuleEditorSection({
   editable,
   canPreview,
   showLivePreview = true,
+  showRefreshHint = false,
   previewRefreshNonce = 0,
   onPreviewFetchingChange,
   conditionalOverridePreview,
@@ -448,7 +503,10 @@ export function NumericRuleEditorSection({
     const controller = new AbortController();
     const timer = window.setTimeout(() => {
       void (async () => {
-        setPreviewState((prev) => ({ ...prev, fetching: true, error: null }));
+        setPreviewState({
+          ...INITIAL_PREVIEW,
+          fetching: true,
+        });
         onPreviewFetchingChange?.(true);
         try {
           const req = buildNumericPreviewRequest({
@@ -461,9 +519,14 @@ export function NumericRuleEditorSection({
           });
           const resp = await previewPolicyColumns(policyId, req, controller.signal);
           if (!controller.signal.aborted) {
+            const targetColResult = (resp.columns ?? []).find(
+              (c) => c.column === columnRule.column,
+            );
             setPreviewState({
               dataKey: previewDraftKey,
               rows: resp.rows ?? [],
+              sampleSource: resp.sample_source ?? null,
+              warnings: targetColResult?.warnings ?? [],
               error: null,
               fetching: false,
             });
@@ -474,6 +537,8 @@ export function NumericRuleEditorSection({
             setPreviewState({
               dataKey: previewDraftKey,
               rows: null,
+              sampleSource: null,
+              warnings: [],
               error: err instanceof Error ? err.message : 'Preview unavailable',
               fetching: false,
             });
@@ -486,6 +551,7 @@ export function NumericRuleEditorSection({
     return () => {
       window.clearTimeout(timer);
       controller.abort();
+      setPreviewState(INITIAL_PREVIEW);
       onPreviewFetchingChange?.(false);
     };
   }, [
@@ -532,6 +598,7 @@ export function NumericRuleEditorSection({
     [activeExprInputRef, onChangeValues, values.expression],
   );
 
+  const parentTableKey = formatNumericTableKey(tableRule.schema_name, tableRule.table_name);
   const childTableDisplay =
     childTableOptions.find((o) => o.fullKey === values.childTable)?.shortName ||
     values.childTable ||
@@ -542,6 +609,78 @@ export function NumericRuleEditorSection({
     joinsForSelectedChild.find((j) => j.foreignKeyName === values.foreignKeyName)?.id ??
     joinsForSelectedChild[0]?.id ??
     '';
+
+  const errorsId = `${idPrefix}-errors`;
+  const warningsId = `${idPrefix}-warnings`;
+  const exprHintId = `${idPrefix}-expr-hint`;
+
+  const hasAlgebraicErrors = algebraicValidation.errors.length > 0;
+  const hasAlgebraicWarnings = algebraicValidation.warnings.length > 0 && !hasAlgebraicErrors;
+  const exprDescribedBy = [
+    exprHintId,
+    hasAlgebraicErrors ? errorsId : null,
+    hasAlgebraicWarnings ? warningsId : null,
+  ]
+    .filter(Boolean)
+    .join(' ');
+
+  const hasCrossTableErrors = crossTableValidation.errors.length > 0;
+  const hasCrossTableWarnings = crossTableValidation.warnings.length > 0 && !hasCrossTableErrors;
+  const childTableInvalid =
+    hasCrossTableErrors &&
+    (!values.childTable.trim() || values.childTable.trim() === parentTableKey);
+  const joinInvalid =
+    hasCrossTableErrors &&
+    (values.childKeyColumns.length === 0 ||
+      values.parentKeyColumns.length === 0 ||
+      values.childKeyColumns.length !== values.parentKeyColumns.length);
+  const childColInvalid =
+    hasCrossTableErrors &&
+    (!values.childColumn.trim() ||
+      crossTableValidation.errors.some((e) => /child column|column ".*?" does not exist/i.test(e)));
+
+  const childTableDescribedBy =
+    [childTableInvalid ? errorsId : null, hasCrossTableWarnings ? warningsId : null]
+      .filter(Boolean)
+      .join(' ') || undefined;
+  const joinDescribedBy =
+    [joinInvalid ? errorsId : null, hasCrossTableWarnings ? warningsId : null]
+      .filter(Boolean)
+      .join(' ') || undefined;
+  const childColDescribedBy =
+    [childColInvalid ? errorsId : null, hasCrossTableWarnings ? warningsId : null]
+      .filter(Boolean)
+      .join(' ') || undefined;
+
+  const warningMessage =
+    activeWarnings.length > 0 && activeErrors.length === 0 ? activeWarnings.join(' ') : null;
+
+  const hasCurrentPreview = canPreview && isValid && previewState.dataKey === previewDraftKey;
+  const activePreviewError = hasCurrentPreview ? previewState.error : null;
+  const visiblePreviewRows =
+    hasCurrentPreview && activePreviewError === null ? (previewState.rows ?? []) : null;
+  const activePreviewWarnings =
+    hasCurrentPreview && activePreviewError === null ? previewState.warnings : [];
+  const activeSampleSource =
+    hasCurrentPreview && activePreviewError === null ? previewState.sampleSource : null;
+  const hasCrossTableOmittedWarning =
+    mode === 'cross_table_sum' && activePreviewWarnings.some(isCrossTableSumOmittedWarning);
+  const hasPrimaryKeyCell =
+    visiblePreviewRows !== null &&
+    visiblePreviewRows.slice(0, 4).some((row) => {
+      const pkCell = row.cells[parentKeyDisplay];
+      const pkValue = pkCell?.output ?? pkCell?.input;
+      return pkValue !== null && pkValue !== undefined && pkValue !== '';
+    });
+  const previewHeaderStatus = formatPreviewHeaderStatus({
+    canPreview,
+    isValid,
+    fetching: previewState.fetching,
+    hasCurrentPreview,
+    error: activePreviewError,
+    sampleSource: activeSampleSource,
+    environment,
+  });
 
   return (
     <div data-testid="numeric-rule-editor-section" className="space-y-4">
@@ -554,15 +693,15 @@ export function NumericRuleEditorSection({
                 <span className="h-1.5 w-1.5 rounded-full bg-brand" />
                 Wave 1: {childTableDisplay} (masked)
               </span>
-              <ArrowRight className="h-3.5 w-3.5 text-ink-muted" />
+              <ArrowRight className="h-3.5 w-3.5 text-ink-muted" aria-hidden="true" />
               <span className="inline-flex items-center gap-1.5 rounded-md bg-emerald-100 px-2.5 py-1 font-medium text-emerald-950">
                 <span className="h-1.5 w-1.5 rounded-full bg-emerald-700" />
                 Wave 2: {tableRule.table_name} (rollup)
               </span>
             </div>
             <p className="mt-2.5 flex items-center gap-1.5 text-xs text-ink-muted">
-              <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-700" />
-              Runs before sink write on ClickHouse and Iceberg
+              <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-700" aria-hidden="true" />
+              Runs before masked data is written to your destination.
             </p>
           </div>
 
@@ -574,12 +713,14 @@ export function NumericRuleEditorSection({
             >
               Child table
             </label>
-            <select
+            <Select
               id={`${idPrefix}-child-table`}
               value={values.childTable}
               disabled={!editable || childTableOptions.length === 0}
+              invalid={childTableInvalid}
+              aria-describedby={childTableDescribedBy}
               onChange={(e) => onSelectChildTable(e.target.value)}
-              className="w-full rounded-md border border-outline bg-white px-3 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20 disabled:bg-surface-muted"
+              className="w-full rounded-md px-3 py-2 font-mono text-xs text-ink"
             >
               {childTableOptions.length === 0 ? (
                 <option value="">No child tables with FK to {tableRule.table_name}</option>
@@ -590,7 +731,7 @@ export function NumericRuleEditorSection({
                   </option>
                 ))
               )}
-            </select>
+            </Select>
           </div>
 
           {/* Join relationship */}
@@ -601,12 +742,14 @@ export function NumericRuleEditorSection({
             >
               Join relationship
             </label>
-            <select
+            <Select
               id={`${idPrefix}-join-fk`}
               value={selectedJoinId}
               disabled={!editable || joinsForSelectedChild.length === 0}
+              invalid={joinInvalid}
+              aria-describedby={joinDescribedBy}
               onChange={(e) => onSelectJoin(e.target.value)}
-              className="w-full rounded-md border border-outline bg-white px-3 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20 disabled:bg-surface-muted"
+              className="w-full rounded-md px-3 py-2 font-mono text-xs text-ink"
             >
               {joinsForSelectedChild.length === 0 ? (
                 <option value="">
@@ -621,7 +764,7 @@ export function NumericRuleEditorSection({
                   </option>
                 ))
               )}
-            </select>
+            </Select>
           </div>
 
           {/* Child numeric column */}
@@ -632,12 +775,14 @@ export function NumericRuleEditorSection({
             >
               Child numeric column
             </label>
-            <select
+            <Select
               id={`${idPrefix}-child-col`}
               value={values.childColumn}
               disabled={!editable || childNumericColumns.length === 0}
+              invalid={childColInvalid}
+              aria-describedby={childColDescribedBy}
               onChange={(e) => onChangeValues({ childColumn: e.target.value })}
-              className="w-full rounded-md border border-outline bg-white px-3 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20 disabled:bg-surface-muted"
+              className="w-full rounded-md px-3 py-2 font-mono text-xs text-ink"
             >
               {childNumericColumns.length === 0 ? (
                 <option value="">No numeric columns available</option>
@@ -648,7 +793,7 @@ export function NumericRuleEditorSection({
                   </option>
                 ))
               )}
-            </select>
+            </Select>
           </div>
 
           {/* Empty group fallback */}
@@ -692,20 +837,21 @@ export function NumericRuleEditorSection({
             >
               Arithmetic formula
             </label>
-            <textarea
+            <TextArea
               ref={activeExprInputRef}
               id={`${idPrefix}-expr`}
               rows={3}
               value={values.expression}
               disabled={!editable}
+              invalid={hasAlgebraicErrors}
+              aria-describedby={exprDescribedBy}
               onChange={(e) => onChangeValues({ expression: e.target.value })}
               placeholder="e.g. subtotal + tax"
               spellCheck={false}
-              className="w-full rounded-md border border-outline bg-white px-3 py-2 font-mono text-xs text-ink placeholder:text-ink-muted/60 focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20 disabled:bg-surface-muted"
+              className="w-full rounded-md px-3 py-2 font-mono text-xs text-ink"
             />
-            <p className="mt-1 text-[11px] text-ink-muted">
-              Evaluated natively in Arrow using checked exact arithmetic on post-masked sibling
-              columns.
+            <p id={exprHintId} className="mt-1 text-[11px] text-ink-muted">
+              Computes exact values from masked numeric columns in this table.
             </p>
           </div>
 
@@ -755,18 +901,18 @@ export function NumericRuleEditorSection({
               >
                 On NULL sibling
               </label>
-              <select
+              <Select
                 id={`${idPrefix}-alg-null`}
                 value={values.algebraicOnNull}
                 disabled={!editable}
                 onChange={(e) =>
                   onChangeValues({ algebraicOnNull: e.target.value as AlgebraicNullPolicy })
                 }
-                className="w-full rounded-md border border-outline bg-white px-2.5 py-2 text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20"
+                className="w-full rounded-md px-2.5 py-2 text-xs text-ink"
               >
                 <option value="propagate_null">Propagate NULL</option>
                 <option value="zero">Treat NULL as 0</option>
-              </select>
+              </Select>
             </div>
             <div>
               <label
@@ -775,18 +921,18 @@ export function NumericRuleEditorSection({
               >
                 On divide by zero
               </label>
-              <select
+              <Select
                 id={`${idPrefix}-div-zero`}
                 value={values.onDivideByZero}
                 disabled={!editable}
                 onChange={(e) =>
                   onChangeValues({ onDivideByZero: e.target.value as DivisionByZeroBehavior })
                 }
-                className="w-full rounded-md border border-outline bg-white px-2.5 py-2 text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20"
+                className="w-full rounded-md px-2.5 py-2 text-xs text-ink"
               >
                 <option value="null">Return NULL</option>
                 <option value="error">Fail run</option>
-              </select>
+              </Select>
             </div>
           </div>
         </>
@@ -807,11 +953,15 @@ export function NumericRuleEditorSection({
       {/* Validation errors / warnings */}
       {activeErrors.length > 0 && (
         <div
+          id={errorsId}
           role="alert"
           className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-900"
         >
           <div className="flex items-start gap-2">
-            <CircleExclamationPoint className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+            <CircleExclamationPoint
+              className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
+              aria-hidden="true"
+            />
             <ul className="space-y-1">
               {activeErrors.map((err) => (
                 <li key={err}>{err}</li>
@@ -820,115 +970,205 @@ export function NumericRuleEditorSection({
           </div>
         </div>
       )}
-      {activeWarnings.length > 0 && activeErrors.length === 0 && (
-        <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-          {activeWarnings.map((w) => (
-            <p key={w}>{w}</p>
-          ))}
-        </div>
-      )}
+      <div id={warningsId}>
+        <LiveStatusRegion
+          tone="warning"
+          variant="compact"
+          message={warningMessage}
+          className="w-full"
+        />
+      </div>
 
       {/* Live preview table */}
       {showLivePreview && (
         <div data-testid="numeric-rule-live-preview">
-          <div className="mb-2 flex items-center justify-between">
+          <div className="mb-2 flex items-center justify-between gap-2">
             <span className="text-xs font-medium text-ink">Live preview</span>
-            <span className="text-[11px] text-ink-muted">
-              {previewState.fetching ? 'Computing…' : 'Sampled from staging'}
-            </span>
+            <LiveStatusRegion
+              variant="inline"
+              tone="info"
+              message={previewHeaderStatus}
+              className="text-[11px] text-ink-muted"
+            />
           </div>
 
-          <div className="overflow-hidden rounded-lg border border-outline bg-white">
-            {mode === 'cross_table_sum' ? (
-              <table className="w-full border-collapse text-left font-mono text-xs">
-                <thead>
-                  <tr className="border-b border-outline bg-surface-muted/70 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
-                    <th className="px-3 py-2">{parentKeyDisplay.toUpperCase()}</th>
-                    <th className="px-3 py-2">MASKED CHILD COUNT</th>
-                    <th className="px-3 py-2 text-right">
-                      RECOMPUTED {columnRule.column.toUpperCase()}
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-outline/60 tabular-nums">
-                  {previewState.rows && previewState.rows.length > 0 ? (
-                    previewState.rows.slice(0, 4).map((row, idx) => {
-                      const pkCell = row.cells[parentKeyDisplay];
-                      const targetCell = row.cells[columnRule.column];
-                      return (
-                        <tr key={idx}>
-                          <td className="px-3 py-2 text-ink">
-                            {pkCell?.output ?? pkCell?.input ?? `${1042 + idx * 47}`}
-                          </td>
-                          <td className="px-3 py-2 text-ink-muted">
-                            {targetCell?.output === null || targetCell?.output === '0.00'
-                              ? '0 rows'
-                              : `${Math.max(1, 4 - idx)} rows`}
-                          </td>
-                          <td className="px-3 py-2 text-right font-medium text-ink">
-                            {targetCell?.output ??
-                              (values.onEmptyGroup === 'null' ? 'NULL' : '0.00')}
+          {!canPreview ? (
+            <p className="rounded-lg border border-outline bg-surface-subtle/40 px-3 py-2.5 text-xs text-ink-muted">
+              Preview permission is required to inspect row-aligned sample outputs.
+            </p>
+          ) : !isValid ? (
+            <p className="rounded-lg border border-outline bg-surface-subtle/40 px-3 py-2.5 text-xs text-ink-muted">
+              {mode === 'cross_table_sum'
+                ? activeErrors.length > 0
+                  ? 'Fix validation errors above to preview cross-table sum sample rows.'
+                  : 'Configure join and child column to preview cross-table sum sample rows.'
+                : activeErrors.length > 0
+                  ? 'Fix formula validation errors above to preview computed values.'
+                  : 'Enter a valid formula to preview computed values.'}
+            </p>
+          ) : activePreviewError !== null ? (
+            <div
+              role="alert"
+              className="rounded-lg border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-700"
+            >
+              <p>Preview unavailable: {activePreviewError}</p>
+              {showRefreshHint && (
+                <p className="mt-1 text-rose-700/80">Use Refresh preview below to try again.</p>
+              )}
+            </div>
+          ) : (
+            <>
+              {activePreviewWarnings.length > 0 && (
+                <div
+                  role="status"
+                  className="mb-2 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900"
+                >
+                  <Info className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700" aria-hidden="true" />
+                  <div className="space-y-1">
+                    {activePreviewWarnings.map((warning) => (
+                      <p key={warning}>
+                        {isCrossTableSumOmittedWarning(warning)
+                          ? 'Cross-table sum aggregates child rows during pipeline execution. Live preview shows source rows without rollup totals.'
+                          : warning}
+                      </p>
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              <div className="overflow-hidden rounded-lg border border-outline bg-white">
+                {mode === 'cross_table_sum' ? (
+                  <table className="w-full border-collapse text-left font-mono text-xs">
+                    <caption className="sr-only">
+                      {`Cross-table sum live preview for ${tableRule.table_name}.${columnRule.column}`}
+                    </caption>
+                    <thead>
+                      <tr className="border-b border-outline bg-surface-muted/70 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
+                        <th scope="col" className="px-3 py-2">
+                          {hasPrimaryKeyCell ? parentKeyDisplay.toUpperCase() : 'ROW'}
+                        </th>
+                        <th scope="col" className="px-3 py-2">
+                          SOURCE {columnRule.column.toUpperCase()}
+                        </th>
+                        <th scope="col" className="px-3 py-2 text-right">
+                          RECOMPUTED {columnRule.column.toUpperCase()}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-outline/60 tabular-nums">
+                      {visiblePreviewRows === null ? (
+                        <tr>
+                          <td
+                            colSpan={3}
+                            className="px-3 py-4 text-center font-sans text-xs text-ink-muted"
+                          >
+                            Computing preview…
                           </td>
                         </tr>
-                      );
-                    })
-                  ) : (
-                    <tr>
-                      <td
-                        colSpan={3}
-                        className="px-3 py-4 text-center font-sans text-xs text-ink-muted"
-                      >
-                        {previewState.error
-                          ? previewState.error
-                          : 'Configure join and child column to preview recomputed rollups.'}
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            ) : (
-              <table className="w-full border-collapse text-left font-mono text-xs">
-                <thead>
-                  <tr className="border-b border-outline bg-surface-muted/70 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
-                    <th className="px-3 py-2">ROW</th>
-                    <th className="px-3 py-2">SOURCE {columnRule.column.toUpperCase()}</th>
-                    <th className="px-3 py-2 text-right">
-                      COMPUTED {columnRule.column.toUpperCase()}
-                    </th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-outline/60 tabular-nums">
-                  {previewState.rows && previewState.rows.length > 0 ? (
-                    previewState.rows.slice(0, 4).map((row, idx) => {
-                      const targetCell = row.cells[columnRule.column];
-                      return (
-                        <tr key={idx}>
-                          <td className="px-3 py-2 text-ink-muted">#{idx + 1}</td>
-                          <td className="px-3 py-2 text-ink-muted">
-                            {targetCell?.input ?? 'NULL'}
-                          </td>
-                          <td className="px-3 py-2 text-right font-medium text-ink">
-                            {targetCell?.output ?? 'NULL'}
+                      ) : visiblePreviewRows.length === 0 ? (
+                        <tr>
+                          <td
+                            colSpan={3}
+                            className="px-3 py-4 text-center font-sans text-xs text-ink-muted"
+                          >
+                            No sample rows returned.
                           </td>
                         </tr>
-                      );
-                    })
-                  ) : (
-                    <tr>
-                      <td
-                        colSpan={3}
-                        className="px-3 py-4 text-center font-sans text-xs text-ink-muted"
-                      >
-                        {previewState.error
-                          ? previewState.error
-                          : 'Enter a valid formula to preview recomputed values.'}
-                      </td>
-                    </tr>
-                  )}
-                </tbody>
-              </table>
-            )}
-          </div>
+                      ) : (
+                        visiblePreviewRows.slice(0, 4).map((row, idx) => {
+                          const pkCell = row.cells[parentKeyDisplay];
+                          const pkValue = pkCell?.output ?? pkCell?.input;
+                          const rowLabel =
+                            pkValue !== null && pkValue !== undefined && pkValue !== ''
+                              ? pkValue
+                              : `#${(row.row_index ?? idx) + 1}`;
+                          const targetCell = row.cells[columnRule.column];
+                          const hasOutput =
+                            targetCell?.output !== null && targetCell?.output !== undefined;
+                          return (
+                            <tr key={row.row_index ?? idx}>
+                              <td className="px-3 py-2 text-ink">{rowLabel}</td>
+                              <td className="px-3 py-2 text-ink-muted">
+                                {targetCell?.input ?? 'NULL'}
+                              </td>
+                              <td className="px-3 py-2 text-right font-medium text-ink">
+                                {hasOutput ? (
+                                  targetCell.output
+                                ) : hasCrossTableOmittedWarning ? (
+                                  <span className="font-normal text-ink-muted">
+                                    Run-time rollup
+                                  </span>
+                                ) : (
+                                  <span className="font-normal text-ink-muted">NULL</span>
+                                )}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                ) : (
+                  <table className="w-full border-collapse text-left font-mono text-xs">
+                    <caption className="sr-only">
+                      {`Algebraic formula live preview for ${tableRule.table_name}.${columnRule.column}`}
+                    </caption>
+                    <thead>
+                      <tr className="border-b border-outline bg-surface-muted/70 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
+                        <th scope="col" className="px-3 py-2">
+                          ROW
+                        </th>
+                        <th scope="col" className="px-3 py-2">
+                          SOURCE {columnRule.column.toUpperCase()}
+                        </th>
+                        <th scope="col" className="px-3 py-2 text-right">
+                          COMPUTED {columnRule.column.toUpperCase()}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-outline/60 tabular-nums">
+                      {visiblePreviewRows === null ? (
+                        <tr>
+                          <td
+                            colSpan={3}
+                            className="px-3 py-4 text-center font-sans text-xs text-ink-muted"
+                          >
+                            Computing preview…
+                          </td>
+                        </tr>
+                      ) : visiblePreviewRows.length === 0 ? (
+                        <tr>
+                          <td
+                            colSpan={3}
+                            className="px-3 py-4 text-center font-sans text-xs text-ink-muted"
+                          >
+                            No sample rows returned.
+                          </td>
+                        </tr>
+                      ) : (
+                        visiblePreviewRows.slice(0, 4).map((row, idx) => {
+                          const targetCell = row.cells[columnRule.column];
+                          return (
+                            <tr key={row.row_index ?? idx}>
+                              <td className="px-3 py-2 text-ink-muted">
+                                #{(row.row_index ?? idx) + 1}
+                              </td>
+                              <td className="px-3 py-2 text-ink-muted">
+                                {targetCell?.input ?? 'NULL'}
+                              </td>
+                              <td className="px-3 py-2 text-right font-medium text-ink">
+                                {targetCell?.output ?? 'NULL'}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      )}
+                    </tbody>
+                  </table>
+                )}
+              </div>
+            </>
+          )}
         </div>
       )}
     </div>

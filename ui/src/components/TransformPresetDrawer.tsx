@@ -2871,6 +2871,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         <NumericRuleEditorSection
           policyId={policyId}
           snapshotId={snapshotId}
+          environment={environment}
           tableRule={tableRule}
           columnRule={effectiveRule}
           mode={numericMode}

@@ -12,7 +12,7 @@ import type {
   PolicyVirtualForeignKey,
 } from '../api/types';
 import { validateAlgebraicExpression, validateCrossTableSumConfig } from '../lib/algebraicParser';
-import { ActionButton, OutlinedButton } from './FormControls';
+import { ActionButton, OutlinedButton, SoftDisabledButton } from './FormControls';
 import {
   buildNumericTransformParams,
   buildParentCatalogColumnsMap,
@@ -315,7 +315,7 @@ export function NumericRuleDrawer({
               aria-label="Close numeric rule drawer"
               className="rounded-md p-1 text-ink-muted transition-colors hover:bg-surface-muted hover:text-ink"
             >
-              <X className="h-4 w-4" />
+              <X className="h-4 w-4" aria-hidden="true" />
             </button>
           </div>
 
@@ -337,7 +337,7 @@ export function NumericRuleDrawer({
                   : 'text-ink-muted hover:text-ink'
               }`}
             >
-              <Sigma className="h-3.5 w-3.5" />
+              <Sigma className="h-3.5 w-3.5" aria-hidden="true" />
               Cross-Table Sum
             </button>
             <button
@@ -352,7 +352,7 @@ export function NumericRuleDrawer({
                   : 'text-ink-muted hover:text-ink'
               }`}
             >
-              <Calculator className="h-3.5 w-3.5" />
+              <Calculator className="h-3.5 w-3.5" aria-hidden="true" />
               Algebraic
             </button>
           </div>
@@ -363,6 +363,7 @@ export function NumericRuleDrawer({
           <NumericRuleEditorSection
             policyId={policyId}
             snapshotId={snapshotId}
+            environment={environment}
             tableRule={tableRule}
             columnRule={columnRule}
             mode={mode}
@@ -375,6 +376,7 @@ export function NumericRuleDrawer({
             editable={editable}
             canPreview={canPreview}
             showLivePreview
+            showRefreshHint
             previewRefreshNonce={previewRefreshNonce}
             onPreviewFetchingChange={setPreviewFetching}
             exprInputRef={exprInputRef}
@@ -386,15 +388,19 @@ export function NumericRuleDrawer({
 
         {/* Sticky footer */}
         <div className="flex items-center justify-between border-t border-outline bg-white px-5 py-3.5">
-          <button
-            type="button"
-            disabled={!canPreview || !isValid || previewFetching}
+          <SoftDisabledButton
+            pending={previewFetching}
+            disabled={!canPreview || !isValid}
+            pendingAriaLabel="Refreshing preview"
             onClick={() => setPreviewRefreshNonce((n) => n + 1)}
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-800 transition-colors hover:text-emerald-950 disabled:opacity-40"
+            className="inline-flex items-center gap-1.5 text-xs font-medium text-emerald-800 transition-colors hover:text-emerald-950"
           >
-            <RefreshCw className={`h-3.5 w-3.5 ${previewFetching ? 'animate-spin' : ''}`} />
+            <RefreshCw
+              className={`h-3.5 w-3.5 ${previewFetching ? 'animate-spin' : ''}`}
+              aria-hidden="true"
+            />
             Refresh preview
-          </button>
+          </SoftDisabledButton>
           <div className="flex items-center gap-2">
             <OutlinedButton onClick={handleRequestClose}>Cancel</OutlinedButton>
             <ActionButton onClick={handleApply} disabled={!editable || !isValid}>
