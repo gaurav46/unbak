@@ -449,7 +449,7 @@ describe('ConnectorResourceSection', () => {
     );
 
     const readOnlyRowTest = screen.getByRole('button', { name: 'Test prod-clinical-pg' });
-    expect(readOnlyRowTest).toBeDisabled();
+    expect(readOnlyRowTest).toHaveAttribute('aria-disabled', 'true');
     expect(readOnlyRowTest).toHaveAccessibleDescription(
       'Testing source connections requires the Operator or Admin role.',
     );
@@ -464,14 +464,14 @@ describe('ConnectorResourceSection', () => {
     );
 
     const sampleRowTest = screen.getByRole('button', { name: 'Test sample-clinical-pg' });
-    expect(sampleRowTest).toBeDisabled();
+    expect(sampleRowTest).toHaveAttribute('aria-disabled', 'true');
     expect(sampleRowTest).toHaveAccessibleDescription(
       'Synthetic sample connectors use local fixtures and cannot run live probes.',
     );
 
     await user.click(screen.getByRole('button', { name: 'Edit sample-clinical-pg' }));
     const sampleEditTest = screen.getByRole('button', { name: 'Test Connection' });
-    expect(sampleEditTest).toBeDisabled();
+    expect(sampleEditTest).toHaveAttribute('aria-disabled', 'true');
     expect(sampleEditTest).toHaveAccessibleDescription(
       'Synthetic sample connectors use local fixtures and cannot run live probes.',
     );

@@ -466,7 +466,7 @@ describe('AccountScreen', () => {
 
     const profileCard = await screen.findByRole('region', { name: /account profile/i });
     const toggle = within(profileCard).getByRole('button', {
-      name: /personal api tokens can be scoped to any subset of your 6 effective permissions/i,
+      name: /personal api tokens can be scoped to any subset of your 7 effective permissions/i,
     });
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
     expect(within(profileCard).queryByText('catalog:read')).not.toBeInTheDocument();
@@ -481,6 +481,7 @@ describe('AccountScreen', () => {
       'notifications:manage',
       'pipelines:manage',
       'pipelines:dry_run',
+      'runs:diagnostic_logs',
       'runs:execute',
     ]) {
       expect(within(permList).getByText(perm)).toBeVisible();
