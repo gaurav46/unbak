@@ -101,7 +101,9 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     (`1.0..=10.0`, default `2.0`), along with optional per-pipeline execution limits
     (`max_concurrent_partitions` in `1..=1000`, `run_timeout_secs` in `60..=604800`, and
     `partition_timeout_secs` in `30..=86400`, with `partition_timeout_secs <= run_timeout_secs`;
-    added in `migrations/0026_pipeline_execution_limits.up.sql`). `POST /api/pipelines` (`CreatePipelineRequest`),
+    added in `migrations/0026_pipeline_execution_limits.up.sql`, plus optional per-pipeline
+    `memory_limit_bytes` in `1_048_576..=4_294_967_295` added in
+    `migrations/0029_pipeline_memory_limit.up.sql`). `POST /api/pipelines` (`CreatePipelineRequest`),
     `PATCH /api/pipelines/{id}` (`UpdatePipelineRequest`), `PATCH /api/pipelines/{id}/schedule`
     (`UpdatePipelineScheduleRequest`), `POST /api/pipelines/{id}/clone` (`ClonePipelineRequest`),
     and v1 `PipelineExport` bundles (`GET /api/pipelines/{id}/export` and

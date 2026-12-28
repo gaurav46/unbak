@@ -74,22 +74,21 @@ use crate::models::{
     ResetTableWatermarkResponse, ResolveSchemaChangeRequest, RetryFailedPartitionsRequest,
     ReviewClassificationRequest, RevokeApiTokenResponse, RevokeSessionResponse,
     RevokeSessionsResponse, RevokeUserInvitationResponse, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
-    RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus,
-    SchemaChangesSummary, SecretRef, SeedSampleDatasetResponse, SetTableWatermarkRequest,
-    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
-    SuggestionStatus, SystemStatusResponse, TableWatermark, TableWatermarkListResponse,
-    TestConnectionRequest, TestNotificationChannelDraftRequest,
-    TestNotificationChannelDraftResponse, TestSinkRequest, TestWorkspaceSmtpSettingsRequest,
-    TestWorkspaceSmtpSettingsResponse, TransformPresetExportBundle, TransformPresetRecord,
-    TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
-    UpsertDocRequest, UsageExportRow, UsageSummaryResponse, UserProfile,
-    ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind, WorkerStatus,
-    WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
+    RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunPartition,
+    RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary,
+    SecretRef, SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry,
+    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus,
+    SystemStatusResponse, TableWatermark, TableWatermarkListResponse, TestConnectionRequest,
+    TestNotificationChannelDraftRequest, TestNotificationChannelDraftResponse, TestSinkRequest,
+    TestWorkspaceSmtpSettingsRequest, TestWorkspaceSmtpSettingsResponse,
+    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportRow, UsageSummaryResponse,
+    UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
+    WorkerStatus, WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
@@ -4704,6 +4703,9 @@ async fn start_run(
     ApiJson(req): ApiJson<StartRunRequest>,
 ) -> Result<(StatusCode, Json<Run>)> {
     user.require_permission(Permission::RunsExecute)?;
+    if req.diagnostic_logging {
+        user.require_permission(Permission::RunsDiagnosticLogs)?;
+    }
     let run = state.store.start_run(&user, pipeline_id, req).await?;
     emit_event(
         &state,
@@ -4999,6 +5001,7 @@ async fn get_run_lineage(
 
 #[derive(Debug, Deserialize)]
 struct ListRunLogsQuery {
+    mode: Option<String>,
     partition_id: Option<String>,
     attempt: Option<u32>,
     level: Option<String>,
@@ -5007,13 +5010,28 @@ struct ListRunLogsQuery {
     limit: Option<usize>,
 }
 
+fn parse_run_log_mode(raw: Option<&str>) -> Result<RunLogMode> {
+    match raw.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Ok(RunLogMode::Redacted),
+        Some(token) => RunLogMode::parse_str(token).ok_or_else(|| {
+            ServerError::BadRequest(
+                "invalid log mode; expected `redacted` or `diagnostic`".to_owned(),
+            )
+        }),
+    }
+}
+
 async fn list_run_logs(
     user: AuthUser,
     State(state): State<AppState>,
     ApiPath(run_id): ApiPath<Uuid>,
     ApiQuery(query): ApiQuery<ListRunLogsQuery>,
-) -> Result<Json<RunLogsResponse>> {
+) -> Result<Response> {
     user.require_permission(Permission::CatalogRead)?;
+    let mode = parse_run_log_mode(query.mode.as_deref())?;
+    if mode == RunLogMode::Diagnostic {
+        user.require_permission(Permission::RunsDiagnosticLogs)?;
+    }
     let level = match query
         .level
         .as_deref()
@@ -5032,6 +5050,7 @@ async fn list_run_logs(
         .list_run_logs(
             run_id,
             RunLogListParams {
+                mode,
                 partition_id: query.partition_id,
                 attempt: query.attempt,
                 level,
@@ -5041,12 +5060,36 @@ async fn list_run_logs(
             },
         )
         .await?;
-    Ok(Json(resp))
+    if mode == RunLogMode::Diagnostic {
+        state
+            .store
+            .append_audit(AuditEvent {
+                actor_id: Some(user.id()),
+                actor_role: user.primary_role_label(),
+                action: "run.diagnostic_logs.view".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: run_id.to_string(),
+                metadata: json!({
+                    "run_id": run_id,
+                    "mode": mode.as_str(),
+                    "diagnostic_enabled": resp.diagnostic_enabled,
+                    "diagnostic_expired": resp.diagnostic_expired,
+                    "returned_entries": resp.entries.len(),
+                }),
+                ..Default::default()
+            })
+            .await?;
+        let mut headers = HeaderMap::new();
+        headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
+        return Ok((StatusCode::OK, headers, Json(resp)).into_response());
+    }
+    Ok(Json(resp).into_response())
 }
 
 #[derive(Debug, Deserialize)]
 struct DownloadRunLogsQuery {
     format: Option<String>,
+    mode: Option<String>,
 }
 
 fn estimated_run_log_text_entry_bytes(entries: &[RunLogEntry]) -> usize {
@@ -5130,6 +5173,10 @@ async fn download_run_logs(
     ApiQuery(query): ApiQuery<DownloadRunLogsQuery>,
 ) -> Result<Response> {
     user.require_permission(Permission::CatalogRead)?;
+    let mode = parse_run_log_mode(query.mode.as_deref())?;
+    if mode == RunLogMode::Diagnostic {
+        user.require_permission(Permission::RunsDiagnosticLogs)?;
+    }
     let format_raw = query.format.as_deref().unwrap_or("text").trim();
     let is_jsonl = match format_raw.to_ascii_lowercase().as_str() {
         "" | "text" | "txt" | "log" => false,
@@ -5141,7 +5188,30 @@ async fn download_run_logs(
         }
     };
 
-    let (entries, ring_truncated) = state.store.list_run_logs_for_download(run_id).await?;
+    let download = state.store.list_run_logs_for_download(run_id, mode).await?;
+    if mode == RunLogMode::Diagnostic {
+        state
+            .store
+            .append_audit(AuditEvent {
+                actor_id: Some(user.id()),
+                actor_role: user.primary_role_label(),
+                action: "run.diagnostic_logs.download".to_owned(),
+                resource_kind: "run".to_owned(),
+                resource_id: run_id.to_string(),
+                metadata: json!({
+                    "run_id": run_id,
+                    "mode": mode.as_str(),
+                    "format": if is_jsonl { "jsonl" } else { "text" },
+                    "diagnostic_enabled": download.diagnostic_enabled,
+                    "diagnostic_expired": download.diagnostic_expired,
+                    "entry_count": download.entries.len(),
+                }),
+                ..Default::default()
+            })
+            .await?;
+    }
+    let entries = download.entries;
+    let ring_truncated = download.truncated;
     #[cfg(test)]
     let blocking_gate = state
         .run_log_download_blocking_gate
@@ -5166,15 +5236,20 @@ async fn download_run_logs(
 
     let run_str = run_id.to_string();
     let short_id = &run_str[..8];
+    let mode_suffix = if mode == RunLogMode::Diagnostic {
+        "-diagnostic"
+    } else {
+        ""
+    };
     let (content_type, filename) = if is_jsonl {
         (
             HeaderValue::from_static("application/x-ndjson; charset=utf-8"),
-            format!("attachment; filename=\"unbak-run-{short_id}.jsonl\""),
+            format!("attachment; filename=\"unbak-run-{short_id}{mode_suffix}.jsonl\""),
         )
     } else {
         (
             HeaderValue::from_static("text/plain; charset=utf-8"),
-            format!("attachment; filename=\"unbak-run-{short_id}.log\""),
+            format!("attachment; filename=\"unbak-run-{short_id}{mode_suffix}.log\""),
         )
     };
     let disposition = HeaderValue::from_str(&filename)
@@ -5187,6 +5262,18 @@ async fn download_run_logs(
     headers.insert(
         header::HeaderName::from_static("x-run-logs-truncated"),
         HeaderValue::from_static(if truncated { "true" } else { "false" }),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-run-logs-mode"),
+        HeaderValue::from_static(mode.as_str()),
+    );
+    headers.insert(
+        header::HeaderName::from_static("x-run-logs-diagnostic-expired"),
+        HeaderValue::from_static(if download.diagnostic_expired {
+            "true"
+        } else {
+            "false"
+        }),
     );
     Ok((StatusCode::OK, headers, body).into_response())
 }

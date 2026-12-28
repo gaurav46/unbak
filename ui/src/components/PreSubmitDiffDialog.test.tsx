@@ -342,7 +342,8 @@ describe('PreSubmitDiffDialog', () => {
     expect(attempts).toBe(1);
 
     const submitButton = within(dialog).getByRole('button', { name: /confirm & submit v4/i });
-    expect(submitButton).toBeDisabled();
+    expect(submitButton).not.toBeDisabled();
+    expect(submitButton).toHaveAttribute('aria-disabled', 'true');
     expect(submitButton).toHaveAttribute(
       'title',
       'Retry loading the baseline diff before submitting.',
@@ -371,7 +372,8 @@ describe('PreSubmitDiffDialog', () => {
     expect(document.activeElement).not.toBe(document.body);
     expect(dialog.contains(document.activeElement)).toBe(true);
     expect(within(dialog).getByRole('button', { name: /^cancel$/i })).toHaveFocus();
-    expect(submitButton).toBeDisabled();
+    expect(submitButton).not.toBeDisabled();
+    expect(submitButton).toHaveAttribute('aria-disabled', 'true');
     expect(submitButton).toHaveAttribute(
       'title',
       'Wait for the baseline diff to finish loading before submitting.',
@@ -427,7 +429,8 @@ describe('PreSubmitDiffDialog', () => {
       name: /review changes before submitting v4/i,
     });
     const submitButton = within(dialog).getByRole('button', { name: /confirm & submit v4/i });
-    expect(submitButton).toBeDisabled();
+    expect(submitButton).not.toBeDisabled();
+    expect(submitButton).toHaveAttribute('aria-disabled', 'true');
     expect(submitButton).toHaveAttribute(
       'title',
       'Wait for the baseline diff to finish loading before submitting.',
@@ -506,7 +509,8 @@ describe('PreSubmitDiffDialog', () => {
         /wait for the baseline diff to finish loading before submitting\./i,
       );
     });
-    expect(submitButton).toBeDisabled();
+    expect(submitButton).not.toBeDisabled();
+    expect(submitButton).toHaveAttribute('aria-disabled', 'true');
     expect(within(dialog).getByText('3 changes')).toBeInTheDocument();
     expect(within(dialog).getByTestId('pre-submit-diff-table')).toBeInTheDocument();
     expect(within(dialog).getByText('column dob')).toBeInTheDocument();
@@ -568,7 +572,8 @@ describe('PreSubmitDiffDialog', () => {
     expect(alert).toHaveTextContent(/unable to load baseline version for diff preview\./i);
     expect(within(dialog).queryByTestId('pre-submit-diff-table')).not.toBeInTheDocument();
     const submitButton = within(dialog).getByRole('button', { name: /confirm & submit v3/i });
-    expect(submitButton).toBeDisabled();
+    expect(submitButton).not.toBeDisabled();
+    expect(submitButton).toHaveAttribute('aria-disabled', 'true');
     expect(within(dialog).getByTestId('pre-submit-footer-status')).toHaveTextContent(
       /retry loading the baseline diff before submitting\./i,
     );

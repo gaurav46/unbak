@@ -44,7 +44,7 @@ export interface PathRuleDiffEntry {
 const key = (t: PolicyTableRule) => `${t.schema_name}.${t.table_name}`;
 
 function isSemiStructuredAction(action: PolicyColumnRule['action']): boolean {
-  return action === 'json_mask' || action === 'xml_mask';
+  return action === 'json_mask' || action === 'xml_mask' || action === 'html_mask';
 }
 
 function indexPathRules(
@@ -202,8 +202,16 @@ export function describeIncrementalConfig(
   cfg: PolicyIncrementalConfig | null | undefined,
 ): string | null {
   if (!cfg) return null;
+  if (cfg.replication_method === 'wal_cdc') {
+    const parts = [
+      'method=wal_cdc',
+      `deletes=${cfg.delete_mode ?? 'tombstone'}`,
+      `strategy=${formatIncrementalWriteStrategy(cfg.write_strategy)}`,
+    ];
+    return parts.join(' · ');
+  }
   const parts = [
-    `watermark=${cfg.watermark_column}`,
+    `watermark=${cfg.watermark_column ?? ''}`,
     `strategy=${formatIncrementalWriteStrategy(cfg.write_strategy)}`,
   ];
   if (

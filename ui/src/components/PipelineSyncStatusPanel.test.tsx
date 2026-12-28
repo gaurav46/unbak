@@ -540,8 +540,10 @@ describe('PipelineSyncStatusPanel', () => {
     );
 
     const disabledBtn = screen.getByTestId('clear-table-btn-dbo.Patients');
-    expect(disabledBtn).toBeDisabled();
+    expect(disabledBtn).not.toBeDisabled();
+    expect(disabledBtn).toHaveAttribute('aria-disabled', 'true');
     expect(disabledBtn).toHaveAttribute('title', 'Requires Operator or Admin role');
+    expect(disabledBtn).toHaveAccessibleDescription('Requires Operator or Admin role');
   });
 
   it('shows full-panel error banner on initial load failure without cached data and recovers on Retry', async () => {

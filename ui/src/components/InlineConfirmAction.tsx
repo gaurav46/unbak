@@ -24,6 +24,8 @@ export interface InlineConfirmActionProps {
   triggerTitle?: string;
   /** Disables the initial trigger button (e.g. self-lockout or in-use role protection). */
   triggerDisabled?: boolean;
+  /** Plain-language explanation surfaced via `aria-describedby` and focus/hover tooltip when `triggerDisabled` is true. */
+  triggerDisabledReason?: string;
   /** Label of the destructive confirm button. Defaults to "Confirm delete". */
   confirmLabel?: string;
   /** Optional accessible label forwarded to `aria-label` on the confirm button. */
@@ -72,6 +74,7 @@ export function InlineConfirmAction({
   triggerIcon,
   triggerTitle,
   triggerDisabled = false,
+  triggerDisabledReason,
   confirmLabel = 'Confirm delete',
   confirmAriaLabel,
   confirmPendingLabel,
@@ -160,7 +163,12 @@ export function InlineConfirmAction({
         active !== null && groupRef.current !== null && groupRef.current.contains(active);
 
       if (dismissedByEscape || focusLostToBody || focusInsideGroup) {
-        if (triggerRef.current && triggerRef.current.isConnected && !triggerRef.current.disabled) {
+        if (
+          triggerRef.current &&
+          triggerRef.current.isConnected &&
+          !triggerRef.current.disabled &&
+          triggerRef.current.getAttribute('aria-disabled') !== 'true'
+        ) {
           triggerRef.current.focus();
         } else {
           focusFallback();
@@ -234,10 +242,11 @@ export function InlineConfirmAction({
 
   if (!confirming) {
     return (
-      <button
+      <SoftDisabledButton
         ref={triggerRef}
         type="button"
         disabled={triggerDisabled}
+        disabledReason={triggerDisabledReason}
         title={triggerTitle}
         aria-label={triggerAriaLabel}
         onClick={() => {
@@ -250,7 +259,7 @@ export function InlineConfirmAction({
       >
         {triggerIcon}
         {triggerLabel}
-      </button>
+      </SoftDisabledButton>
     );
   }
 

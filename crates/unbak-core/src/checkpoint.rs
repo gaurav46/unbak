@@ -47,6 +47,40 @@ pub enum CheckpointCursor {
         /// One-based tuple offset number within the heap block.
         offset: u16,
     },
+    /// Last durably flushed PostgreSQL WAL logical sequence number (LSN) for a WAL CDC
+    /// (`pgoutput`) stream. Strictly structural — never stores raw row payloads or PII
+    /// (ADR 0006/0008).
+    PgWalLsn {
+        /// Monotonic 64-bit PostgreSQL WAL byte offset (`X/Y` when formatted).
+        lsn: u64,
+    },
+}
+
+/// Format a 64-bit PostgreSQL WAL LSN as canonical uppercase `X/Y` hexadecimal (e.g. `0/1A4F8B20`).
+#[must_use]
+pub fn format_pg_lsn(lsn: u64) -> String {
+    let hi = lsn >> 32;
+    let lo = lsn & 0xFFFF_FFFF;
+    format!("{hi:X}/{lo:X}")
+}
+
+/// Parse a PostgreSQL WAL LSN string (`X/Y` hexadecimal) into its 64-bit offset.
+#[must_use]
+pub fn parse_pg_lsn(raw: &str) -> Option<u64> {
+    let trimmed = raw.trim();
+    let (hi_str, lo_str) = trimmed.split_once('/')?;
+    if hi_str.is_empty()
+        || lo_str.is_empty()
+        || hi_str.len() > 8
+        || lo_str.len() > 8
+        || !hi_str.bytes().all(|b| b.is_ascii_hexdigit())
+        || !lo_str.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    let hi = u64::from_str_radix(hi_str, 16).ok()?;
+    let lo = u64::from_str_radix(lo_str, 16).ok()?;
+    Some((hi << 32) | lo)
 }
 
 /// Value-free partition progress checkpoint persisted on worker lease heartbeats.
@@ -84,6 +118,12 @@ impl PartitionCheckpoint {
             return Err(Error::data(
                 "PartitionCheckpoint::validate",
                 "pg_ctid tuple offset must be >= 1",
+            ));
+        }
+        if let CheckpointCursor::PgWalLsn { lsn: 0 } = self.cursor {
+            return Err(Error::data(
+                "PartitionCheckpoint::validate",
+                "pg_wal_lsn must be > 0",
             ));
         }
         if self.staged_artifacts.len() > MAX_CHECKPOINT_ARTIFACTS {
@@ -531,5 +571,44 @@ mod tests {
         tracker.mark_fallback_reset();
         assert!(tracker.initial_checkpoint().is_none());
         assert_eq!(tracker.fallback_artifacts(), vec!["part-00000.parquet"]);
+    }
+
+    #[test]
+    fn pg_wal_lsn_cursor_validates_formats_and_tracks_flushes() {
+        assert_eq!(format_pg_lsn(0x0000_0000_1A4F_8B20), "0/1A4F8B20");
+        assert_eq!(parse_pg_lsn("0/1A4F8B20"), Some(0x0000_0000_1A4F_8B20));
+        assert_eq!(parse_pg_lsn("1/000000FF"), Some(0x0000_0001_0000_00FF));
+        assert_eq!(parse_pg_lsn("invalid"), None);
+        assert_eq!(parse_pg_lsn("0/"), None);
+        assert_eq!(parse_pg_lsn("+0/1"), None);
+        assert_eq!(parse_pg_lsn("0/+1"), None);
+        assert_eq!(parse_pg_lsn("-0/1"), None);
+
+        let zero_lsn = PartitionCheckpoint {
+            cursor: CheckpointCursor::PgWalLsn { lsn: 0 },
+            rows_processed: 0,
+            bytes_processed: 0,
+            staged_artifacts: Vec::new(),
+        };
+        assert!(zero_lsn.validate().is_err());
+
+        let valid_lsn = PartitionCheckpoint {
+            cursor: CheckpointCursor::PgWalLsn { lsn: 0x1A4F_8B20 },
+            rows_processed: 42,
+            bytes_processed: 2048,
+            staged_artifacts: vec!["wal-000001.parquet".to_owned()],
+        };
+        assert!(valid_lsn.validate().is_ok());
+
+        let tracker = CheckpointTracker::new(None);
+        tracker.record_source_batch_cursor(CheckpointCursor::PgWalLsn { lsn: 0x100 });
+        tracker.commit_source_batch_to_sink(10);
+        // Before sink flush, LSN must NOT advance.
+        assert_eq!(tracker.latest_checkpoint(), None);
+        tracker.record_sink_flush(10, 512, "wal-part-0.parquet".to_owned());
+        let cp = tracker
+            .latest_checkpoint()
+            .expect("wal checkpoint published");
+        assert_eq!(cp.cursor, CheckpointCursor::PgWalLsn { lsn: 0x100 });
     }
 }

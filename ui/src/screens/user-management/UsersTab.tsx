@@ -55,6 +55,7 @@ import {
   FormField,
   OutlinedButton,
   Select,
+  SoftDisabledButton,
   TextInput,
   focusFieldById,
   focusFirstCheckbox,
@@ -1329,42 +1330,47 @@ function UserRowActionMenu({
           </button>
           <div role="separator" className="my-1 border-t border-slate-200" />
           {user.active ? (
-            <button
+            <SoftDisabledButton
               type="button"
               role="menuitem"
               disabled={isSelf}
-              title={isSelf ? 'Self-lockout protection prevents deactivating yourself' : undefined}
+              disabledReason={
+                isSelf ? 'Self-lockout protection prevents deactivating yourself' : undefined
+              }
               onClick={() => runItem(onDeactivate)}
-              className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-indigo-50/70 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-45"
+              className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-indigo-50/70 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-disabled:hover:bg-transparent"
             >
               Deactivate
-            </button>
+            </SoftDisabledButton>
           ) : (
-            <button
+            <SoftDisabledButton
               type="button"
               role="menuitem"
-              disabled={isSelf || activatePending}
-              title={
+              disabled={isSelf}
+              pending={activatePending}
+              disabledReason={
                 isSelf
                   ? 'Self-lockout protection prevents changing your own active state'
                   : undefined
               }
               onClick={() => runItem(onActivate)}
-              className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-indigo-50/70 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-45"
+              className="w-full px-3.5 py-2 text-left text-xs font-medium text-slate-700 hover:bg-slate-50 focus:bg-indigo-50/70 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-disabled:hover:bg-transparent"
             >
               Activate
-            </button>
+            </SoftDisabledButton>
           )}
-          <button
+          <SoftDisabledButton
             type="button"
             role="menuitem"
             disabled={isSelf}
-            title={isSelf ? 'Self-lockout protection prevents deleting yourself' : undefined}
+            disabledReason={
+              isSelf ? 'Self-lockout protection prevents deleting yourself' : undefined
+            }
             onClick={() => runItem(onDelete)}
-            className="w-full px-3.5 py-2 text-left text-xs font-medium text-rose-700 hover:bg-rose-50 focus:bg-rose-50 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary disabled:cursor-not-allowed disabled:opacity-45"
+            className="w-full px-3.5 py-2 text-left text-xs font-medium text-rose-700 hover:bg-rose-50 focus:bg-rose-50 focus-visible:outline-2 focus-visible:outline-offset-[-2px] focus-visible:outline-primary aria-disabled:hover:bg-transparent"
           >
             Delete
-          </button>
+          </SoftDisabledButton>
         </div>
       )}
     </div>
@@ -1776,49 +1782,64 @@ function CreateUserForm({
             Loading roles…
           </LoadingStatus>
         ) : (
-          <div className="flex flex-wrap gap-2 pt-1">
-            {roles.map((r) => {
+          (() => {
+            const roleEntries = roles.map((r) => {
               const checked = rbac.selectedRoles.includes(r.name);
               const missing = missingGrantablePermissions(callerPermissions, r.permissions, false);
               const disabled = !checked && missing.length > 0;
               const delegated = isDelegatedApproverRole(r, callerPermissions, false);
-              return (
-                <div key={r.id} className="inline-flex items-center gap-1.5">
-                  <label
-                    title={
-                      disabled
-                        ? `Cannot assign role: caller lacks non-delegable permission(s) [${missing.join(', ')}]`
-                        : undefined
-                    }
-                    className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium ${
-                      disabled
-                        ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
-                        : checked
-                          ? 'border-indigo-500 bg-indigo-50 text-indigo-900 cursor-pointer'
-                          : 'border-slate-200 bg-slate-50 text-slate-700 cursor-pointer'
-                    }`}
-                  >
-                    <Checkbox
-                      checked={checked}
-                      disabled={disabled}
-                      onChange={() => rbac.toggleRole(r.name)}
-                    />
-                    <span>{r.display_name}</span>
-                    {!r.built_in && (
-                      <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-indigo-700 border border-indigo-200">
-                        Custom
-                      </span>
-                    )}
-                  </label>
-                  {delegated && (
-                    <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
-                      Delegated
-                    </span>
-                  )}
+              return { r, checked, missing, disabled, delegated };
+            });
+            const blockedRoles = roleEntries.filter((entry) => entry.disabled);
+            const nonDelegableNoteId = 'create-user-non-delegable-roles-note';
+
+            return (
+              <>
+                <div className="flex flex-wrap gap-2 pt-1">
+                  {roleEntries.map(({ r, checked, disabled, delegated }) => (
+                    <div key={r.id} className="inline-flex items-center gap-1.5">
+                      <label
+                        className={`inline-flex items-center gap-2 rounded-xl border px-3 py-1.5 text-xs font-medium ${
+                          disabled
+                            ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+                            : checked
+                              ? 'border-indigo-500 bg-indigo-50 text-indigo-900 cursor-pointer'
+                              : 'border-slate-200 bg-slate-50 text-slate-700 cursor-pointer'
+                        }`}
+                      >
+                        <Checkbox
+                          checked={checked}
+                          disabled={disabled}
+                          aria-describedby={disabled ? nonDelegableNoteId : undefined}
+                          onChange={() => rbac.toggleRole(r.name)}
+                        />
+                        <span>{r.display_name}</span>
+                        {!r.built_in && (
+                          <span className="rounded bg-white px-1.5 py-0.5 text-[10px] text-indigo-700 border border-indigo-200">
+                            Custom
+                          </span>
+                        )}
+                      </label>
+                      {delegated && (
+                        <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                          Delegated
+                        </span>
+                      )}
+                    </div>
+                  ))}
                 </div>
-              );
-            })}
-          </div>
+                {blockedRoles.length > 0 && (
+                  <p id={nonDelegableNoteId} className="mt-1.5 text-[11px] text-slate-600">
+                    Cannot assign role(s) because your account lacks non-delegable permission(s):{' '}
+                    {blockedRoles
+                      .map(({ r, missing }) => `${r.display_name} [${missing.join(', ')}]`)
+                      .join('; ')}
+                    .
+                  </p>
+                )}
+              </>
+            );
+          })()
         )}
       </CheckboxGroup>
 
@@ -2331,8 +2352,8 @@ function EditUserAccessPanel({
               Loading roles…
             </LoadingStatus>
           ) : (
-            <div className="flex flex-wrap gap-1.5 pt-1">
-              {roles.map((r) => {
+            (() => {
+              const roleEntries = roles.map((r) => {
                 const checked = rbac.selectedRoles.includes(r.name);
                 const missing = missingGrantablePermissions(
                   callerPermissions,
@@ -2341,42 +2362,57 @@ function EditUserAccessPanel({
                 );
                 const disabled = deletedByOtherAdmin || (!checked && missing.length > 0);
                 const delegated = isDelegatedApproverRole(r, callerPermissions, isSelf);
-                return (
-                  <div key={r.id} className="inline-flex items-center gap-1">
-                    <label
-                      title={
-                        deletedByOtherAdmin
-                          ? 'This user was deleted by another administrator'
-                          : disabled
-                            ? isSelf
-                              ? `Separation of duties: cannot self-assign ${r.display_name} or unheld permission(s) [${missing.join(', ')}]`
-                              : `Cannot assign role: caller lacks non-delegable permission(s) [${missing.join(', ')}]`
-                            : undefined
-                      }
-                      className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
-                        disabled
-                          ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
-                          : checked
-                            ? 'border-indigo-500 bg-indigo-50 text-indigo-900 font-medium cursor-pointer'
-                            : 'border-slate-200 bg-slate-50 text-slate-700 cursor-pointer'
-                      }`}
-                    >
-                      <Checkbox
-                        checked={checked}
-                        disabled={disabled}
-                        onChange={() => rbac.toggleRole(r.name)}
-                      />
-                      <span>{r.display_name}</span>
-                    </label>
-                    {delegated && (
-                      <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
-                        Delegated
-                      </span>
-                    )}
+                return { r, checked, missing, disabled, delegated };
+              });
+              const blockedRoles = roleEntries.filter((entry) => entry.disabled);
+              const roleNoteId = `edit-user-non-delegable-roles-note-${user.id}`;
+
+              return (
+                <>
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {roleEntries.map(({ r, checked, disabled, delegated }) => (
+                      <div key={r.id} className="inline-flex items-center gap-1">
+                        <label
+                          className={`inline-flex items-center gap-1.5 rounded-lg border px-2.5 py-1 text-xs ${
+                            disabled
+                              ? 'border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed'
+                              : checked
+                                ? 'border-indigo-500 bg-indigo-50 text-indigo-900 font-medium cursor-pointer'
+                                : 'border-slate-200 bg-slate-50 text-slate-700 cursor-pointer'
+                          }`}
+                        >
+                          <Checkbox
+                            checked={checked}
+                            disabled={disabled}
+                            aria-describedby={disabled ? roleNoteId : undefined}
+                            onChange={() => rbac.toggleRole(r.name)}
+                          />
+                          <span>{r.display_name}</span>
+                        </label>
+                        {delegated && (
+                          <span className="rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[10px] font-medium text-slate-600">
+                            Delegated
+                          </span>
+                        )}
+                      </div>
+                    ))}
                   </div>
-                );
-              })}
-            </div>
+                  {blockedRoles.length > 0 && (
+                    <p id={roleNoteId} className="mt-1.5 text-[11px] text-slate-600">
+                      {deletedByOtherAdmin
+                        ? 'This user was deleted by another administrator.'
+                        : isSelf
+                          ? `Separation of duties prevents self-assigning role(s) with unheld permission(s): ${blockedRoles
+                              .map(({ r, missing }) => `${r.display_name} [${missing.join(', ')}]`)
+                              .join('; ')}.`
+                          : `Cannot assign role(s) because your account lacks non-delegable permission(s): ${blockedRoles
+                              .map(({ r, missing }) => `${r.display_name} [${missing.join(', ')}]`)
+                              .join('; ')}.`}
+                    </p>
+                  )}
+                </>
+              );
+            })()
           )}
           {isSelf && (
             <p className="mt-2 text-[11px] text-slate-600">
