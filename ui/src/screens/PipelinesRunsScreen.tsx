@@ -9,6 +9,8 @@ import {
   useRef,
   useState,
   type Dispatch,
+  type FocusEvent,
+  type ReactNode,
   type RefObject,
   type SetStateAction,
   type SubmitEvent,
@@ -204,7 +206,11 @@ import { useFocusHandoff } from '../lib/useFocusHandoff';
 import { usePendingSet } from '../lib/usePendingSet';
 import { useSubmissionLock } from '../lib/useSubmissionLock';
 import { useWindowVirtualizerGeometry } from '../lib/useWindowVirtualizerGeometry';
-import { observeElementRectWithFallback, observeWindowRectWithFallback } from '../lib/virtualizer';
+import {
+  createFocusPinnedRangeExtractor,
+  observeElementRectWithFallback,
+  observeWindowRectWithFallback,
+} from '../lib/virtualizer';
 import {
   DEFAULT_PRESET_CRON,
   SCHEDULE_INTERVAL_PRESETS,
@@ -2772,6 +2778,7 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
   const gridRef = useRef<HTMLDivElement | null>(null);
   const measureVirtualizerRef = useRef<(() => void) | null>(null);
   const [isTwoColumn, setIsTwoColumn] = useState<boolean>(readIsTwoColumnViewport);
+  const [focusedPipelineId, setFocusedPipelineId] = useState<string | null>(null);
 
   useEffect(() => {
     const syncViewportColumns = () => {
@@ -2811,6 +2818,37 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
     },
   });
 
+  const focusedRowIndex = useMemo(() => {
+    if (!focusedPipelineId) return null;
+    const rowIndex = visualRows.findIndex((row) =>
+      row.pipelines.some((pipe) => pipe.id === focusedPipelineId),
+    );
+    return rowIndex >= 0 ? rowIndex : null;
+  }, [focusedPipelineId, visualRows]);
+
+  const rangeExtractor = useMemo(
+    () => createFocusPinnedRangeExtractor(() => focusedRowIndex),
+    [focusedRowIndex],
+  );
+
+  const handleFocusCapture = useCallback((event: FocusEvent<HTMLDivElement>) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const cardWrapper = target.closest<HTMLElement>('[role="listitem"][data-pipeline-id]');
+    if (!cardWrapper || !gridRef.current?.contains(cardWrapper)) return;
+    const pipelineId = cardWrapper.getAttribute('data-pipeline-id');
+    if (pipelineId) {
+      setFocusedPipelineId(pipelineId);
+    }
+  }, []);
+
+  const handleBlurCapture = useCallback((event: FocusEvent<HTMLDivElement>) => {
+    const nextTarget = event.relatedTarget;
+    if (!(nextTarget instanceof Node) || !gridRef.current?.contains(nextTarget)) {
+      setFocusedPipelineId(null);
+    }
+  }, []);
+
   const virtualizer = useWindowVirtualizer({
     count: visualRows.length,
     getItemKey: (index) => {
@@ -2826,6 +2864,7 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
     },
     measureElement: measurePipelineRowElement,
     observeElementRect: observeWindowRectWithFallback,
+    rangeExtractor,
     initialRect: PIPELINE_GRID_FALLBACK_RECT,
     overscan: PIPELINE_GRID_OVERSCAN,
     gap: PIPELINE_GRID_ROW_GAP_PX,
@@ -2900,6 +2939,8 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
       aria-label="Pipelines"
       data-testid="virtualized-pipelines-grid"
       data-scroll-margin={scrollMargin}
+      onFocusCapture={handleFocusCapture}
+      onBlurCapture={handleBlurCapture}
       style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative' }}
     >
       {virtualItems.flatMap((virtualRow) => {
@@ -2919,6 +2960,7 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
               role="listitem"
               aria-setsize={pipelines.length}
               aria-posinset={rowStartIndex + colIndex + 1}
+              data-pipeline-id={pipe.id}
               data-index={isPrimaryInRow ? virtualRow.index : undefined}
               data-row-index={virtualRow.index}
               data-row-kind={row.kind}

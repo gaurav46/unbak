@@ -1,6 +1,7 @@
-import { Virtualizer, type Rect } from '@tanstack/react-virtual';
+import { Virtualizer, type Range, type Rect } from '@tanstack/react-virtual';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  createFocusPinnedRangeExtractor,
   measureDocumentOffsetTop,
   observeElementRectWithFallback,
   observeWindowRectWithFallback,
@@ -301,5 +302,57 @@ describe('measureDocumentOffsetTop', () => {
     setOffsetGeometry(child, 85, svg);
 
     expect(measureDocumentOffsetTop(child)).toBe(85);
+  });
+});
+
+describe('createFocusPinnedRangeExtractor', () => {
+  const baseRange: Range = {
+    startIndex: 10,
+    endIndex: 12,
+    overscan: 2,
+    count: 30,
+  };
+
+  it('matches defaultRangeExtractor when pinned index is null', () => {
+    const extract = createFocusPinnedRangeExtractor(() => null);
+    expect(extract(baseRange)).toEqual([8, 9, 10, 11, 12, 13, 14]);
+  });
+
+  it('inserts a pinned index before the visible range in ascending order', () => {
+    const extract = createFocusPinnedRangeExtractor(() => 2);
+    expect(extract(baseRange)).toEqual([2, 8, 9, 10, 11, 12, 13, 14]);
+  });
+
+  it('does not duplicate a pinned index already inside the visible or overscan range', () => {
+    const extract = createFocusPinnedRangeExtractor(() => 10);
+    expect(extract(baseRange)).toEqual([8, 9, 10, 11, 12, 13, 14]);
+  });
+
+  it('inserts a pinned index after the visible range in ascending order', () => {
+    const extract = createFocusPinnedRangeExtractor(() => 25);
+    expect(extract(baseRange)).toEqual([8, 9, 10, 11, 12, 13, 14, 25]);
+  });
+
+  it('ignores out-of-bounds and non-integer pinned indices', () => {
+    expect(createFocusPinnedRangeExtractor(() => -1)(baseRange)).toEqual([
+      8, 9, 10, 11, 12, 13, 14,
+    ]);
+    expect(createFocusPinnedRangeExtractor(() => 30)(baseRange)).toEqual([
+      8, 9, 10, 11, 12, 13, 14,
+    ]);
+    expect(createFocusPinnedRangeExtractor(() => 100)(baseRange)).toEqual([
+      8, 9, 10, 11, 12, 13, 14,
+    ]);
+    expect(createFocusPinnedRangeExtractor(() => Number.NaN)(baseRange)).toEqual([
+      8, 9, 10, 11, 12, 13, 14,
+    ]);
+    expect(createFocusPinnedRangeExtractor(() => 2.5)(baseRange)).toEqual([
+      8, 9, 10, 11, 12, 13, 14,
+    ]);
+  });
+
+  it('returns an empty array when range count is zero', () => {
+    const emptyRange: Range = { startIndex: 0, endIndex: 0, overscan: 2, count: 0 };
+    expect(createFocusPinnedRangeExtractor(() => 0)(emptyRange)).toEqual([]);
   });
 });

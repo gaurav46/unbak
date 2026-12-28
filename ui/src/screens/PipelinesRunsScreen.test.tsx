@@ -15906,4 +15906,181 @@ describe('PipelinesRunsScreen', () => {
     expect(shiftedRowOneTop).toBeGreaterThan(initialRowOneTop);
     expect(shiftedRowOneTop).toBeGreaterThan(expandedRowZeroTop);
   });
+
+  it('keeps the focused pipeline card mounted while scrolling past overscan and unmounts it after focus leaves the grid', async () => {
+    const baseState = createInitialMockState();
+    const templatePipeline = baseState.pipelines.find((p) => p.id === PIPELINE_CLINICAL)!;
+    const totalPipelines = 120;
+    const manyPipelines: Pipeline[] = Array.from({ length: totalPipelines }, (_, index) => ({
+      ...templatePipeline,
+      id: `00000000-0000-4000-8098-${String(index + 1).padStart(12, '0')}`,
+      name: `pipeline-focus-scroll-${String(index + 1).padStart(3, '0')}`,
+    }));
+
+    let currentScrollY = 0;
+    const scrollYSpy = vi.spyOn(window, 'scrollY', 'get').mockImplementation(() => currentScrollY);
+    const pageYOffsetSpy = vi
+      .spyOn(window, 'pageYOffset', 'get')
+      .mockImplementation(() => currentScrollY);
+
+    try {
+      server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(manyPipelines)));
+
+      renderAppAs('riley.operator', 'pipelines');
+      await screen.findByRole('heading', { name: 'pipeline-focus-scroll-001' });
+
+      const firstPipeline = manyPipelines[0]!;
+      const unfocusedRowOnePipeline = manyPipelines[2]!;
+      const firstCard = screen.getByTestId(`pipeline-card-${firstPipeline.id}`);
+      const statusToggle = within(firstCard).getByTestId(
+        `pipeline-status-toggle-${firstPipeline.id}`,
+      );
+
+      act(() => {
+        statusToggle.focus();
+      });
+      expect(document.activeElement).toBe(statusToggle);
+
+      // Scroll far past row 0 + overscan so early rows virtualize out.
+      currentScrollY = 8000;
+      act(() => {
+        window.dispatchEvent(new Event('scroll'));
+      });
+
+      const grid = screen.getByTestId('virtualized-pipelines-grid');
+      await waitFor(() => {
+        // An unfocused early row has unmounted while later rows are rendered.
+        expect(
+          screen.queryByTestId(`pipeline-card-${unfocusedRowOnePipeline.id}`),
+        ).not.toBeInTheDocument();
+        expect(grid.querySelectorAll('[role="listitem"]').length).toBeGreaterThan(2);
+      });
+
+      // The focused card remains mounted and retains activeElement.
+      expect(screen.getByTestId(`pipeline-card-${firstPipeline.id}`)).toBeInTheDocument();
+      expect(document.activeElement).toBe(statusToggle);
+
+      // Rendered listitems stay in ascending row order so DOM order matches aria-posinset.
+      const rowIndices = Array.from(grid.querySelectorAll<HTMLElement>('[role="listitem"]')).map(
+        (el) => Number(el.getAttribute('data-row-index')),
+      );
+      expect(rowIndices[0]).toBe(0);
+      for (let i = 1; i < rowIndices.length; i += 1) {
+        expect(rowIndices[i]!).toBeGreaterThanOrEqual(rowIndices[i - 1]!);
+      }
+
+      // Moving focus outside the grid unpins and unmounts the offscreen row.
+      const newPipelineButton = screen.getByRole('button', { name: /new pipeline/i });
+      act(() => {
+        newPipelineButton.focus();
+      });
+      expect(document.activeElement).toBe(newPipelineButton);
+
+      await waitFor(() => {
+        expect(screen.queryByTestId(`pipeline-card-${firstPipeline.id}`)).not.toBeInTheDocument();
+      });
+    } finally {
+      scrollYSpy.mockRestore();
+      pageYOffsetSpy.mockRestore();
+    }
+  });
+
+  it('keeps the focused pipeline card mounted across two-column to single-column viewport resize', async () => {
+    const baseState = createInitialMockState();
+    const templatePipeline = baseState.pipelines.find((p) => p.id === PIPELINE_CLINICAL)!;
+    const totalPipelines = 60;
+    const manyPipelines: Pipeline[] = Array.from({ length: totalPipelines }, (_, index) => ({
+      ...templatePipeline,
+      id: `00000000-0000-4000-8097-${String(index + 1).padStart(12, '0')}`,
+      name: `pipeline-focus-resize-${String(index + 1).padStart(3, '0')}`,
+    }));
+
+    let isWideViewport = true;
+    let currentScrollY = 0;
+    const mediaListeners = new Set<EventListener>();
+    const scrollYSpy = vi.spyOn(window, 'scrollY', 'get').mockImplementation(() => currentScrollY);
+    const pageYOffsetSpy = vi
+      .spyOn(window, 'pageYOffset', 'get')
+      .mockImplementation(() => currentScrollY);
+
+    const matchMediaSpy = vi.spyOn(window, 'matchMedia').mockImplementation((query: string) => {
+      const matches = query.includes('min-width: 1024px') ? isWideViewport : false;
+      return {
+        matches,
+        media: query,
+        onchange: null,
+        addEventListener: (_type: string, listener: EventListenerOrEventListenerObject) => {
+          if (typeof listener === 'function') {
+            mediaListeners.add(listener);
+          }
+        },
+        removeEventListener: (_type: string, listener: EventListenerOrEventListenerObject) => {
+          if (typeof listener === 'function') {
+            mediaListeners.delete(listener);
+          }
+        },
+        addListener: () => {},
+        removeListener: () => {},
+        dispatchEvent: () => true,
+      };
+    });
+
+    try {
+      server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(manyPipelines)));
+
+      renderAppAs('riley.operator', 'pipelines');
+      await screen.findByRole('heading', { name: 'pipeline-focus-resize-001' });
+
+      // Pipeline index 3 (4th card) starts in row 1, col 1 under 2-column layout.
+      const targetPipeline = manyPipelines[3]!;
+      const targetCard = screen.getByTestId(`pipeline-card-${targetPipeline.id}`);
+      const statusToggle = within(targetCard).getByTestId(
+        `pipeline-status-toggle-${targetPipeline.id}`,
+      );
+
+      act(() => {
+        statusToggle.focus();
+      });
+      expect(document.activeElement).toBe(statusToggle);
+
+      // Scroll far down so row 1 (and row 3 after reflow) is outside the viewport and overscan.
+      currentScrollY = 6000;
+      act(() => {
+        window.dispatchEvent(new Event('scroll'));
+      });
+
+      const grid = screen.getByTestId('virtualized-pipelines-grid');
+      await waitFor(() => {
+        expect(
+          screen.queryByTestId(`pipeline-card-${manyPipelines[0]!.id}`),
+        ).not.toBeInTheDocument();
+      });
+      expect(screen.getByTestId(`pipeline-card-${targetPipeline.id}`)).toBeInTheDocument();
+      expect(document.activeElement).toBe(statusToggle);
+
+      // Resize viewport below 1024px to trigger 2-column -> 1-column reflow.
+      isWideViewport = false;
+      act(() => {
+        for (const listener of mediaListeners) {
+          listener({ matches: false, media: '(min-width: 1024px)' } as MediaQueryListEvent);
+        }
+        window.dispatchEvent(new Event('resize'));
+      });
+
+      await waitFor(() => {
+        const wrapper = grid.querySelector<HTMLElement>(
+          `[role="listitem"][data-pipeline-id="${targetPipeline.id}"]`,
+        );
+        expect(wrapper).not.toBeNull();
+        expect(wrapper).toHaveAttribute('data-row-kind', 'full');
+        expect(wrapper).toHaveAttribute('data-row-index', '3');
+      });
+
+      expect(document.activeElement).toBe(statusToggle);
+    } finally {
+      matchMediaSpy.mockRestore();
+      scrollYSpy.mockRestore();
+      pageYOffsetSpy.mockRestore();
+    }
+  });
 });
