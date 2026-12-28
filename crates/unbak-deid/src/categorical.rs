@@ -967,6 +967,71 @@ impl CompiledCategoricalPrefixes {
         };
         Self::compile(column, domain, entity_type, key)
     }
+
+    #[must_use]
+    #[expect(clippy::inline_always)]
+    #[inline(always)]
+    fn derive_seed(
+        &self,
+        entity_keys: Option<&EntityKeyColumn<'_>>,
+        row_indices: Option<&[usize]>,
+        row_idx: usize,
+        raw_value: &str,
+        col_bytes: &[u8],
+    ) -> [u8; 32] {
+        if let Some(keys) = entity_keys {
+            let key_row = row_indices.map_or(row_idx, |idxs| idxs[row_idx]);
+            match keys.get(key_row) {
+                Some(ekey) => self
+                    .present_prefix
+                    .finalize_with(&[ekey.as_bytes(), col_bytes]),
+                None => *self.absent_seed,
+            }
+        } else {
+            self.present_prefix
+                .finalize_with(&[raw_value.as_bytes(), col_bytes])
+        }
+    }
+}
+
+enum ResolvedCategoricalPrefixes<'a> {
+    Borrowed(&'a CompiledCategoricalPrefixes),
+    Owned(CompiledCategoricalPrefixes),
+}
+
+impl fmt::Debug for ResolvedCategoricalPrefixes<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("ResolvedCategoricalPrefixes(<redacted>)")
+    }
+}
+
+impl<'a> ResolvedCategoricalPrefixes<'a> {
+    #[must_use]
+    fn resolve(
+        precompiled: Option<&'a CompiledCategoricalPrefixes>,
+        column: &str,
+        domain: &[u8],
+        entity_type: &EntityType,
+        key: &SecretBytes,
+    ) -> Self {
+        match precompiled {
+            Some(compiled) => Self::Borrowed(compiled),
+            None => Self::Owned(CompiledCategoricalPrefixes::compile(
+                column,
+                domain,
+                entity_type,
+                key,
+            )),
+        }
+    }
+
+    #[must_use]
+    fn as_compiled(&self) -> &CompiledCategoricalPrefixes {
+        match self {
+            Self::Borrowed(prefixes) => prefixes,
+            Self::Owned(prefixes) => prefixes,
+        }
+    }
 }
 
 fn validate_categorical_lengths(
@@ -1306,6 +1371,31 @@ pub fn custom_categorical_array(
     )
 }
 
+fn resample_string_loop<'a, O, P, D>(
+    arr: &GenericStringArray<O>,
+    pick_fn: P,
+    mut next_draw: D,
+) -> Result<GenericStringArray<O>>
+where
+    O: OffsetSizeTrait,
+    P: Fn(u64) -> &'a str,
+    D: FnMut(usize) -> Result<u64>,
+{
+    let len = arr.len();
+    let mut builder = GenericStringBuilder::<O>::with_capacity(len, arr.value_data().len());
+
+    for i in 0..len {
+        if arr.is_null(i) {
+            builder.append_null();
+            continue;
+        }
+        let draw = next_draw(i)?;
+        builder.append_value(pick_fn(draw));
+    }
+
+    Ok(builder.finish())
+}
+
 #[expect(clippy::too_many_arguments)]
 fn resample_string_array<'a, O, F>(
     column: &str,
@@ -1326,9 +1416,8 @@ where
     F: Fn(u64) -> &'a str,
 {
     let len = arr.len();
-    let mut builder = GenericStringBuilder::<O>::with_capacity(len, arr.value_data().len());
-
     if total_weight == 0 {
+        let mut builder = GenericStringBuilder::<O>::with_capacity(len, 0);
         for _ in 0..len {
             builder.append_null();
         }
@@ -1337,44 +1426,62 @@ where
 
     if let Some(secret) = key {
         let col_bytes = column.as_bytes();
-        let owned_prefixes;
-        let prefixes = if let Some(compiled) = precompiled {
-            compiled
-        } else {
-            owned_prefixes =
-                CompiledCategoricalPrefixes::compile(column, domain, entity_type, secret);
-            &owned_prefixes
-        };
-
-        for i in 0..len {
-            if arr.is_null(i) {
-                builder.append_null();
-                continue;
-            }
-            let seed = if let Some(keys) = entity_keys {
-                let row_idx = row_indices.map_or(i, |idxs| idxs[i]);
-                match keys.get(row_idx) {
-                    Some(ekey) => prefixes
-                        .present_prefix
-                        .finalize_with(&[ekey.as_bytes(), col_bytes]),
-                    None => *prefixes.absent_seed,
-                }
-            } else {
-                prefixes
-                    .present_prefix
-                    .finalize_with(&[arr.value(i).as_bytes(), col_bytes])
-            };
-            let draw = uniform_u64_from_seed(&seed, total_weight);
-            builder.append_value(pick_fn(draw));
-        }
+        let resolved =
+            ResolvedCategoricalPrefixes::resolve(precompiled, column, domain, entity_type, secret);
+        let prefixes = resolved.as_compiled();
+        resample_string_loop(arr, pick_fn, |i| {
+            let seed = prefixes.derive_seed(entity_keys, row_indices, i, arr.value(i), col_bytes);
+            Ok(uniform_u64_from_seed(&seed, total_weight))
+        })
     } else {
-        for i in 0..len {
-            if arr.is_null(i) {
-                builder.append_null();
-                continue;
-            }
-            let draw = sample_uniform_u64(rng, total_weight, column, operation)?;
-            builder.append_value(pick_fn(draw));
+        resample_string_loop(arr, pick_fn, |_i| {
+            sample_uniform_u64(rng, total_weight, column, operation)
+        })
+    }
+}
+
+fn resample_partitioned_loop<O, F>(
+    arr: &GenericStringArray<O>,
+    profile: &CategoricalProfile,
+    key_cols: &[PartitionKeyColumn<'_>],
+    encoded_partitions: Option<&EncodedPartitionKeys>,
+    row_indices: Option<&[usize]>,
+    mut next_draw: F,
+) -> Result<GenericStringArray<O>>
+where
+    O: OffsetSizeTrait,
+    F: FnMut(usize, usize, u64) -> Result<u64>,
+{
+    let len = arr.len();
+    let mut builder = GenericStringBuilder::<O>::with_capacity(len, arr.value_data().len());
+    let mut key_buf = Vec::new();
+    let mut scratch = String::new();
+
+    for i in 0..len {
+        if arr.is_null(i) {
+            builder.append_null();
+            continue;
+        }
+        let row_idx = row_indices.map_or(i, |idxs| idxs[i]);
+        let key_slice = if let Some(encoded) = encoded_partitions {
+            encoded.row_key(row_idx)
+        } else {
+            encode_partition_key_into(key_cols, row_idx, &mut key_buf, &mut scratch)?;
+            key_buf.as_slice()
+        };
+        let Some(part) = profile.partitions.get(key_slice) else {
+            builder.append_null();
+            continue;
+        };
+        if part.total_weight == 0 {
+            builder.append_null();
+            continue;
+        }
+        let draw = next_draw(i, row_idx, part.total_weight)?;
+        if let Some(val) = part.pick(draw) {
+            builder.append_value(val);
+        } else {
+            builder.append_null();
         }
     }
 
@@ -1396,92 +1503,35 @@ fn resample_partitioned_string_array<O: OffsetSizeTrait>(
     precompiled: Option<&CompiledCategoricalPrefixes>,
     rng: &mut CsprngStream,
 ) -> Result<GenericStringArray<O>> {
-    let len = arr.len();
-    let mut builder = GenericStringBuilder::<O>::with_capacity(len, arr.value_data().len());
-    let mut key_buf = Vec::new();
-    let mut scratch = String::new();
-
     if let Some(secret) = key {
         let col_bytes = column.as_bytes();
-        let owned_prefixes;
-        let prefixes = if let Some(compiled) = precompiled {
-            compiled
-        } else {
-            owned_prefixes =
-                CompiledCategoricalPrefixes::compile(column, domain, entity_type, secret);
-            &owned_prefixes
-        };
-
-        for i in 0..len {
-            if arr.is_null(i) {
-                builder.append_null();
-                continue;
-            }
-            let row_idx = row_indices.map_or(i, |idxs| idxs[i]);
-            let key_slice = if let Some(encoded) = encoded_partitions {
-                encoded.row_key(row_idx)
-            } else {
-                encode_partition_key_into(key_cols, row_idx, &mut key_buf, &mut scratch)?;
-                key_buf.as_slice()
-            };
-            let Some(part) = profile.partitions.get(key_slice) else {
-                builder.append_null();
-                continue;
-            };
-            if part.total_weight == 0 {
-                builder.append_null();
-                continue;
-            }
-            let seed = if let Some(keys) = entity_keys {
-                match keys.get(row_idx) {
-                    Some(ekey) => prefixes
-                        .present_prefix
-                        .finalize_with(&[ekey.as_bytes(), col_bytes]),
-                    None => *prefixes.absent_seed,
-                }
-            } else {
-                prefixes
-                    .present_prefix
-                    .finalize_with(&[arr.value(i).as_bytes(), col_bytes])
-            };
-            let draw = uniform_u64_from_seed(&seed, part.total_weight);
-            if let Some(val) = part.pick(draw) {
-                builder.append_value(val);
-            } else {
-                builder.append_null();
-            }
-        }
+        let resolved =
+            ResolvedCategoricalPrefixes::resolve(precompiled, column, domain, entity_type, secret);
+        let prefixes = resolved.as_compiled();
+        resample_partitioned_loop(
+            arr,
+            profile,
+            key_cols,
+            encoded_partitions,
+            row_indices,
+            |i, row_idx, total_weight| {
+                let seed =
+                    prefixes.derive_seed(entity_keys, None, row_idx, arr.value(i), col_bytes);
+                Ok(uniform_u64_from_seed(&seed, total_weight))
+            },
+        )
     } else {
-        for i in 0..len {
-            if arr.is_null(i) {
-                builder.append_null();
-                continue;
-            }
-            let row_idx = row_indices.map_or(i, |idxs| idxs[i]);
-            let key_slice = if let Some(encoded) = encoded_partitions {
-                encoded.row_key(row_idx)
-            } else {
-                encode_partition_key_into(key_cols, row_idx, &mut key_buf, &mut scratch)?;
-                key_buf.as_slice()
-            };
-            let Some(part) = profile.partitions.get(key_slice) else {
-                builder.append_null();
-                continue;
-            };
-            if part.total_weight == 0 {
-                builder.append_null();
-                continue;
-            }
-            let draw = sample_uniform_u64(rng, part.total_weight, column, "categorical")?;
-            if let Some(val) = part.pick(draw) {
-                builder.append_value(val);
-            } else {
-                builder.append_null();
-            }
-        }
+        resample_partitioned_loop(
+            arr,
+            profile,
+            key_cols,
+            encoded_partitions,
+            row_indices,
+            |_i, _row_idx, total_weight| {
+                sample_uniform_u64(rng, total_weight, column, "categorical")
+            },
+        )
     }
-
-    Ok(builder.finish())
 }
 
 /// Sample a single custom categorical string for a leaf sub-rule (`json_mask`, `xml_mask`, or
@@ -2556,5 +2606,48 @@ mod tests {
                 } if column == "diagnosis_code"
             ));
         }
+    }
+
+    #[test]
+    fn resolved_prefixes_debug_is_redacted_and_derive_seed_is_lazy_on_row_indices() {
+        let key = test_secret();
+        let entity_type = EntityType::custom("patient").expect("valid entity type");
+        let compiled =
+            CompiledCategoricalPrefixes::compile("status", DOMAIN_CATEGORICAL, &entity_type, &key);
+
+        let borrowed = ResolvedCategoricalPrefixes::resolve(
+            Some(&compiled),
+            "status",
+            DOMAIN_CATEGORICAL,
+            &entity_type,
+            &key,
+        );
+        let owned = ResolvedCategoricalPrefixes::resolve(
+            None,
+            "status",
+            DOMAIN_CATEGORICAL,
+            &entity_type,
+            &key,
+        );
+
+        assert_eq!(
+            format!("{borrowed:?}"),
+            "ResolvedCategoricalPrefixes(<redacted>)"
+        );
+        assert_eq!(
+            format!("{owned:?}"),
+            "ResolvedCategoricalPrefixes(<redacted>)"
+        );
+
+        // When entity_keys is None, derive_seed must not index row_indices (even if empty).
+        let empty_indices: &[usize] = &[];
+        let seed_borrowed =
+            borrowed
+                .as_compiled()
+                .derive_seed(None, Some(empty_indices), 5, "ACTIVE", b"status");
+        let seed_owned = owned
+            .as_compiled()
+            .derive_seed(None, None, 0, "ACTIVE", b"status");
+        assert_eq!(seed_borrowed, seed_owned);
     }
 }
