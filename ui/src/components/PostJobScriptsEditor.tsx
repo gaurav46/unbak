@@ -44,6 +44,7 @@ import {
   OutlinedButton,
   ReorderButtons,
   Select,
+  SoftDisabledButton,
   Switch,
   TextInput,
 } from './FormControls';
@@ -708,21 +709,21 @@ export function PostJobScriptsEditor({
             succeeds. Script errors never roll back committed snapshots.
           </p>
         </div>
-        <button
+        <SoftDisabledButton
           ref={addScriptBtnRef}
           type="button"
           onClick={addScript}
           disabled={disabled || atScriptLimit}
-          title={
+          disabledReason={
             atScriptLimit
               ? `Maximum of ${MAX_POST_JOB_SCRIPTS_PER_PIPELINE} post-job scripts reached`
               : undefined
           }
-          className="inline-flex items-center gap-1.5 rounded-lg border border-outline bg-white px-2.5 py-1.5 text-xs font-semibold text-indigo-700 shadow-xs transition hover:bg-indigo-50 disabled:cursor-not-allowed disabled:opacity-50"
+          className="inline-flex items-center gap-1.5 rounded-lg border border-outline bg-white px-2.5 py-1.5 text-xs font-semibold text-indigo-700 shadow-xs transition hover:bg-indigo-50"
         >
           <Plus className="h-3.5 w-3.5" aria-hidden="true" />
           Add Script
-        </button>
+        </SoftDisabledButton>
       </div>
 
       {validation?.listError && (

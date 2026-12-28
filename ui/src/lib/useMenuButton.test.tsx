@@ -78,7 +78,16 @@ function MenuButtonHarness({
             <button type="button" role="menuitem" disabled>
               Native disabled
             </button>
-            <button type="button" role="menuitem" aria-disabled="true">
+            <button
+              type="button"
+              role="menuitem"
+              disabled={allDisabled}
+              aria-disabled="true"
+              onClick={() => {
+                close();
+                onAction?.('aria-disabled');
+              }}
+            >
               Aria disabled
             </button>
             <button
@@ -113,20 +122,32 @@ function MenuButtonHarness({
 }
 
 describe('useMenuButton', () => {
-  it('opens on first enabled item via click and skips disabled and aria-disabled items with ArrowDown, ArrowUp, Home, and End', async () => {
+  it('opens on first focusable item via click, skips native disabled items, and visits aria-disabled items with ArrowDown, ArrowUp, Home, and End', async () => {
     const user = userEvent.setup();
-    render(<MenuButtonHarness />);
+    const onAction = vi.fn();
+    render(<MenuButtonHarness onAction={onAction} />);
 
     const trigger = screen.getByRole('button', { name: 'Actions' });
     await user.click(trigger);
 
     const first = screen.getByRole('menuitem', { name: 'First action' });
+    const ariaDisabled = screen.getByRole('menuitem', { name: 'Aria disabled' });
     const second = screen.getByRole('menuitem', { name: 'Second action' });
     const third = screen.getByRole('menuitem', { name: 'Third action' });
 
     expect(first).toHaveFocus();
 
-    // ArrowDown skips both native disabled and aria-disabled="true" items.
+    // ArrowDown skips native disabled items and lands on aria-disabled="true" items.
+    await user.keyboard('{ArrowDown}');
+    expect(ariaDisabled).toHaveFocus();
+
+    // Enter, Space, and click on an aria-disabled="true" item do not activate or close the menu.
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    await user.click(ariaDisabled);
+    expect(onAction).not.toHaveBeenCalled();
+    expect(screen.getByRole('menu', { name: 'Test actions' })).toBeInTheDocument();
+
     await user.keyboard('{ArrowDown}');
     expect(second).toHaveFocus();
 
@@ -141,13 +162,15 @@ describe('useMenuButton', () => {
     await user.keyboard('{ArrowUp}');
     expect(third).toHaveFocus();
 
-    // ArrowUp skips disabled and aria-disabled="true" items going backwards.
+    // ArrowUp visits aria-disabled="true" items and skips native disabled items going backwards.
     await user.keyboard('{ArrowUp}');
     expect(second).toHaveFocus();
     await user.keyboard('{ArrowUp}');
+    expect(ariaDisabled).toHaveFocus();
+    await user.keyboard('{ArrowUp}');
     expect(first).toHaveFocus();
 
-    // End and Home jump to last and first enabled items.
+    // End and Home jump to last and first focusable items.
     await user.keyboard('{End}');
     expect(third).toHaveFocus();
     await user.keyboard('{Home}');

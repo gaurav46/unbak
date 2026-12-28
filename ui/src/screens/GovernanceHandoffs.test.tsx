@@ -471,7 +471,7 @@ describe('Governance stage handoffs', () => {
     const { unmount } = renderAppAs('casey.admin', 'connections');
     const emptyBar = await screen.findByTestId('stage-handoff-bar');
     const disabledOpenCatalog = within(emptyBar).getByRole('button', { name: /open catalog/i });
-    expect(disabledOpenCatalog).toBeDisabled();
+    expect(disabledOpenCatalog).toHaveAttribute('aria-disabled', 'true');
     expect(disabledOpenCatalog).toHaveAttribute(
       'title',
       expect.stringMatching(/register a source connection and discover a snapshot/i),

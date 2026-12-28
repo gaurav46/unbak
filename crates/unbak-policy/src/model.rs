@@ -172,6 +172,34 @@ pub fn validate_link_group(raw: &str) -> std::result::Result<String, &'static st
     Ok(trimmed.to_owned())
 }
 
+/// Default number of bounded histogram bins per partition and stage during
+/// [`ColumnRule::EventTimestamps`] Pass 1 profiling.
+pub const DEFAULT_EVENT_TIMESTAMP_BINS: usize = 64;
+
+/// Validate and normalize an [`ColumnRule::EventTimestamps`] `sequence_group` name.
+///
+/// # Errors
+/// Returns a static error reason if the trimmed name is empty, longer than
+/// [`MAX_LINK_GROUP_LEN`], or contains disallowed characters.
+pub fn validate_sequence_group(raw: &str) -> std::result::Result<String, &'static str> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("`event_timestamps` sequence_group must be non-empty");
+    }
+    if trimmed.len() > MAX_LINK_GROUP_LEN {
+        return Err("`event_timestamps` sequence_group must be at most 64 characters");
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+    {
+        return Err(
+            "`event_timestamps` sequence_group must contain only ASCII alphanumeric, underscore, or hyphen characters",
+        );
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Default maximum distinct category values tracked during [`ColumnRule::Categorical`] profiling.
 pub const DEFAULT_MAX_CATEGORICAL_DISTINCT: usize = 10_000;
 
@@ -183,6 +211,31 @@ pub const DEFAULT_MAX_CATEGORICAL_PARTITIONS: usize = 1_024;
 
 /// Hard upper bound for `max_partitions` on [`ColumnRule::Categorical`].
 pub const MAX_CATEGORICAL_PARTITIONS_LIMIT: usize = 10_000;
+
+/// Default differential privacy budget (`epsilon`) for [`ColumnRule::Categorical`].
+pub const DEFAULT_CATEGORICAL_DP_EPSILON: f64 = 1.0;
+
+/// Minimum allowed differential privacy budget (`epsilon`) for [`ColumnRule::Categorical`].
+pub const MIN_CATEGORICAL_DP_EPSILON: f64 = 0.1;
+
+/// Maximum allowed differential privacy budget (`epsilon`) for [`ColumnRule::Categorical`].
+pub const MAX_CATEGORICAL_DP_EPSILON: f64 = 10.0;
+
+/// Maximum `dp_epsilon` permitted on `phi.direct` / `free_text_possible_phi` columns in `lower-env`.
+pub const MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON: f64 = 2.0;
+
+/// Default minimum observed category count before suppression for differentially private
+/// [`ColumnRule::Categorical`].
+pub const DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT: usize = 15;
+
+/// Minimum allowed `dp_min_category_count` for [`ColumnRule::Categorical`].
+pub const MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT: usize = 2;
+
+/// Maximum allowed `dp_min_category_count` for [`ColumnRule::Categorical`].
+pub const MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT: usize = 10_000;
+
+/// Minimum `dp_min_category_count` required on `phi.direct` / `free_text_possible_phi` columns in `lower-env`.
+pub const MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT: usize = 15;
 
 /// Maximum number of custom category entries allowed in [`ColumnRule::CustomCategorical`].
 pub const MAX_CUSTOM_CATEGORIES: usize = 1_024;
@@ -279,6 +332,72 @@ pub fn validate_max_partitions(
         ));
     }
     Ok(limit)
+}
+
+/// Validate differential privacy parameters for [`ColumnRule::Categorical`].
+///
+/// Rejects `dp_epsilon` or `dp_min_category_count` when `differential_privacy` is `false`, and
+/// enforces allowed ranges (`0.1..=10.0` for `dp_epsilon`, `2..=10_000` for
+/// `dp_min_category_count`) when `differential_privacy` is `true`.
+///
+/// # Errors
+/// Returns an actionable validation error string when any constraint is violated.
+pub fn validate_categorical_dp(
+    differential_privacy: bool,
+    dp_epsilon: Option<FiniteF64>,
+    dp_min_category_count: Option<usize>,
+) -> std::result::Result<(f64, usize), String> {
+    if !differential_privacy {
+        if dp_epsilon.is_some() {
+            return Err(
+                "`categorical` `dp_epsilon` requires `differential_privacy: true`".to_owned(),
+            );
+        }
+        if dp_min_category_count.is_some() {
+            return Err(
+                "`categorical` `dp_min_category_count` requires `differential_privacy: true`"
+                    .to_owned(),
+            );
+        }
+        return Ok((
+            DEFAULT_CATEGORICAL_DP_EPSILON,
+            DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+        ));
+    }
+    let epsilon = dp_epsilon.map_or(DEFAULT_CATEGORICAL_DP_EPSILON, FiniteF64::get);
+    if !(MIN_CATEGORICAL_DP_EPSILON..=MAX_CATEGORICAL_DP_EPSILON).contains(&epsilon) {
+        return Err(format!(
+            "`categorical` `dp_epsilon` must be between {MIN_CATEGORICAL_DP_EPSILON} and {MAX_CATEGORICAL_DP_EPSILON} (got {epsilon})"
+        ));
+    }
+    let min_count = dp_min_category_count.unwrap_or(DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT);
+    if !(MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT..=MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT)
+        .contains(&min_count)
+    {
+        return Err(format!(
+            "`categorical` `dp_min_category_count` must be between {MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT} and {MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT} (got {min_count})"
+        ));
+    }
+    Ok((epsilon, min_count))
+}
+
+/// Returns `true` when a [`ColumnRule::Categorical`] rule's differential privacy settings satisfy
+/// `lower-env` guardrails for `phi.direct` and `free_text_possible_phi` columns
+/// (`differential_privacy: true`, `dp_min_category_count >= 15`, `dp_epsilon <= 2.0`).
+#[must_use]
+pub fn is_categorical_dp_lower_env_safe(
+    differential_privacy: bool,
+    dp_epsilon: Option<FiniteF64>,
+    dp_min_category_count: Option<usize>,
+) -> bool {
+    if !differential_privacy {
+        return false;
+    }
+    let epsilon = dp_epsilon.map_or(DEFAULT_CATEGORICAL_DP_EPSILON, FiniteF64::get);
+    let min_count = dp_min_category_count.unwrap_or(DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT);
+    (MIN_CATEGORICAL_DP_EPSILON..=MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON).contains(&epsilon)
+        && (MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT..=MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT)
+            .contains(&min_count)
 }
 
 /// Synthetic data category produced by [`ColumnRule::Fake`].
@@ -511,6 +630,24 @@ const fn default_true() -> bool {
     true
 }
 
+const fn default_csv_delimiter() -> char {
+    ','
+}
+
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "serde default function for Option<char> field"
+)]
+const fn default_csv_quote_char() -> Option<char> {
+    Some('"')
+}
+
+/// Maximum number of ordered zero-based field index sub-rules permitted in [`ColumnRule::CsvMask`].
+pub const MAX_CSV_INDEX_RULES: usize = 64;
+
+/// Exclusive upper bound on zero-based field index targeted by [`CsvIndexMaskRule`].
+pub const MAX_CSV_FIELD_INDEX: usize = 1_024;
+
 const fn default_step_one() -> i64 {
     1
 }
@@ -611,15 +748,28 @@ impl EmptyGroupFallback {
     }
 }
 
-/// A single path-targeted sub-rule inside [`ColumnRule::JsonMask`] or [`ColumnRule::XmlMask`].
+/// A single path-targeted sub-rule inside [`ColumnRule::JsonMask`], [`ColumnRule::XmlMask`], or
+/// [`ColumnRule::HtmlMask`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathMaskRule {
-    /// `JSONPath` (for `json_mask`, e.g. `$.patient.mrn`) or `XPath` (for `xml_mask`, e.g.
-    /// `//patient/mrn` or `//patient/@mrn`) expression targeting leaf values.
+    /// `JSONPath` (for `json_mask`, e.g. `$.patient.mrn`) or `XPath` (for `xml_mask`/`html_mask`,
+    /// e.g. `//patient/mrn`, `//span[@class='patient-name']`, or `//a/@href`) expression targeting
+    /// leaf values.
     pub path: String,
     /// Leaf scalar transformation rule applied to every matched value.
-    /// Nested [`ColumnRule::JsonMask`], [`ColumnRule::XmlMask`], and [`ColumnRule::RegexMask`]
-    /// rules are forbidden.
+    /// Nested [`ColumnRule::JsonMask`], [`ColumnRule::XmlMask`], [`ColumnRule::HtmlMask`],
+    /// [`ColumnRule::CsvMask`], and [`ColumnRule::RegexMask`] rules are forbidden.
+    pub rule: Box<ColumnRule>,
+}
+
+/// A single zero-based field index sub-rule inside [`ColumnRule::CsvMask`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CsvIndexMaskRule {
+    /// Zero-based delimited field index (must be `< MAX_CSV_FIELD_INDEX`).
+    pub index: usize,
+    /// Leaf scalar transformation rule applied to the targeted field.
+    /// Nested composite rules (`json_mask`, `xml_mask`, `html_mask`, `csv_mask`, `regex_mask`),
+    /// two-pass `categorical`, and cross-column `template` are forbidden.
     pub rule: Box<ColumnRule>,
 }
 
@@ -722,6 +872,35 @@ pub enum ColumnRule {
         #[serde(default)]
         on_parse_error: ParseErrorFallback,
     },
+    /// Path-targeted masking of HTML5 fragments and documents using ordered `XPath` sub-rules.
+    HtmlMask {
+        /// Ordered `XPath` leaf transformation rules (at least one required).
+        path_rules: Vec<PathMaskRule>,
+        /// Fallback applied when a row's HTML5 payload fails to parse.
+        #[serde(default)]
+        on_parse_error: ParseErrorFallback,
+    },
+    /// Delimited-text (RFC 4180 CSV) field masking by zero-based field index.
+    CsvMask {
+        /// Single-character field delimiter (default: `','`).
+        #[serde(default = "default_csv_delimiter")]
+        delimiter: char,
+        /// Optional quote character (default: `Some('"')`; `None` disables quoting).
+        #[serde(default = "default_csv_quote_char")]
+        quote_char: Option<char>,
+        /// Preserve original field quoting when `true` (default: `true`); when `false`, quote only
+        /// fields that require quoting per RFC 4180.
+        #[serde(default = "default_true")]
+        preserve_quotes: bool,
+        /// Ordered zero-based field index leaf transformation rules.
+        index_rules: Vec<CsvIndexMaskRule>,
+        /// Optional default leaf transformation rule applied to unmapped field indices.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        default_rule: Option<Box<ColumnRule>>,
+        /// Fallback applied when a row's CSV cell fails to parse.
+        #[serde(default)]
+        on_parse_error: ParseErrorFallback,
+    },
     /// Ordered regex capture-group masking using linear-time regular expressions and per-group
     /// leaf sub-generators.
     RegexMask {
@@ -792,8 +971,9 @@ pub enum ColumnRule {
     /// Two-pass frequency-preserving categorical resampling that keeps observed category
     /// frequencies and exact `NULL` rates while reassigning values across rows.
     ///
-    /// Forbidden on `phi.direct`, `free_text_possible_phi`, and `secret` columns in `lower-env`
-    /// because resampled outputs retain real observed category strings.
+    /// Forbidden on `secret` columns in `lower-env`, and forbidden on `phi.direct` /
+    /// `free_text_possible_phi` columns in `lower-env` unless `differential_privacy` is `true`
+    /// with `dp_min_category_count >= 15` and `dp_epsilon <= 2.0`.
     Categorical {
         /// Produce deterministic per-entity output using `key_ref` when `true` (default: `false`).
         #[serde(default)]
@@ -817,6 +997,18 @@ pub enum ColumnRule {
         /// (defaults to [`DEFAULT_MAX_CATEGORICAL_PARTITIONS`]).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         max_partitions: Option<usize>,
+        /// Enable differential privacy (Laplace count noise and rare-category suppression)
+        /// during profiling (default: `false`).
+        #[serde(default)]
+        differential_privacy: bool,
+        /// Optional differential privacy budget `epsilon` (`0.1..=10.0`, default: `1.0`);
+        /// only valid when `differential_privacy` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dp_epsilon: Option<FiniteF64>,
+        /// Optional minimum observed count per category before suppression (`2..=10_000`,
+        /// default: `15`); only valid when `differential_privacy` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dp_min_category_count: Option<usize>,
     },
     /// Single-pass weighted sampling from an approved ordered list of custom category values.
     CustomCategorical {
@@ -935,6 +1127,46 @@ pub enum ColumnRule {
         on_empty_group: EmptyGroupFallback,
         /// Preserve existing `NULL` values in the target column when `true` (default: `false`).
         #[serde(default)]
+        preserve_nulls: bool,
+    },
+    /// Two-pass empirical event timestamp synthesizer supporting multi-column ordered sequences
+    /// and sibling-column partitioning.
+    ///
+    /// Pass 1 profiles bounded empirical root-timestamp distributions and adjacent-stage duration
+    /// histograms per partition tuple (`O(partitions * bins)` memory). Pass 2 synthesizes ordered
+    /// timestamps (`stage[i] <= stage[i+1]`) while resampling inter-stage durations independently
+    /// from the profiled distribution rather than copying source `b - a` intervals.
+    EventTimestamps {
+        /// Optional sequence group name linking multiple temporal columns in the same table into
+        /// a chronologically ordered chain.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence_group: Option<String>,
+        /// 1-based stage order within `sequence_group` (required when `sequence_group` is set,
+        /// forbidden otherwise; must be unique within each `sequence_group`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sequence_order: Option<u16>,
+        /// Optional list of sibling column names (`keep` or `categorical`) used to partition
+        /// Pass 1 temporal distribution profiling.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        partition_by: Vec<String>,
+        /// Optional maximum number of distinct partition tuples tracked during Pass 1 profiling
+        /// (defaults to [`DEFAULT_MAX_CATEGORICAL_PARTITIONS`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_partitions: Option<usize>,
+        /// Produce deterministic per-entity output using `key_ref` when `true` (default: `false`).
+        #[serde(default)]
+        consistent: bool,
+        /// Logical key identifier resolved via [`unbak_core::KeyProvider`]; required when
+        /// `consistent` is `true`, omitted when `consistent` is `false`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        key_ref: Option<String>,
+        /// Optional reference column in the same table used to seed deterministic synthesis when
+        /// `consistent` is `true`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        consistent_with: Option<String>,
+        /// Preserve existing `NULL` values when `true` (default: `true`); synthesize timestamps
+        /// for `NULL` rows when `false`.
+        #[serde(default = "default_true")]
         preserve_nulls: bool,
     },
 }
@@ -1092,12 +1324,61 @@ impl fmt::Display for IncrementalWriteStrategy {
     }
 }
 
-/// Watermark-based incremental refresh configuration for a [`TablePolicy`] in
+/// Replication mechanism used for [`TableMode::Incremental`] tables.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum IncrementalReplicationMethod {
+    /// Track incremental deltas via a monotonic source `watermark_column` (default).
+    #[default]
+    Watermark,
+    /// Stream changes via PostgreSQL logical replication WAL (`pgoutput`) with LSN checkpoints.
+    WalCdc,
+}
+
+impl fmt::Display for IncrementalReplicationMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Watermark => f.write_str("watermark"),
+            Self::WalCdc => f.write_str("wal_cdc"),
+        }
+    }
+}
+
+/// Delete propagation strategy for WAL CDC (`pgoutput`) incremental tables.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WalDeleteMode {
+    /// Emit deleted rows as soft-delete tombstones (`_is_deleted = true` with LSN `_version`).
+    #[default]
+    Tombstone,
+    /// Propagate hard deletes by primary key (requires primary key or `REPLICA IDENTITY FULL`).
+    HardDelete,
+}
+
+impl fmt::Display for WalDeleteMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tombstone => f.write_str("tombstone"),
+            Self::HardDelete => f.write_str("hard_delete"),
+        }
+    }
+}
+
+/// Incremental synchronization configuration for a [`TablePolicy`] in
 /// [`TableMode::Incremental`] mode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IncrementalTableConfig {
+    /// Replication method (`watermark` or `wal_cdc`).
+    #[serde(default)]
+    pub replication_method: IncrementalReplicationMethod,
     /// Source catalog column of an orderable type (timestamp, date, or integer) tracked as the
-    /// high-watermark in the control plane.
+    /// high-watermark in the control plane. Required when `replication_method == Watermark`;
+    /// optional/unused when `replication_method == WalCdc`.
+    #[serde(default)]
     pub watermark_column: String,
     /// How delta rows are written into the destination sink (`upsert` or `append_only`).
     #[serde(default)]
@@ -1106,6 +1387,9 @@ pub struct IncrementalTableConfig {
     /// recurring runs to tolerate late-arriving transactions.
     #[serde(default)]
     pub lookback_seconds: u64,
+    /// How source `DELETE` events are propagated when `replication_method == WalCdc`.
+    #[serde(default)]
+    pub delete_mode: WalDeleteMode,
 }
 
 /// Strategy for upstream lookup tables referenced by subsetted tables.

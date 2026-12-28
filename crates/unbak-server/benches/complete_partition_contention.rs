@@ -167,6 +167,7 @@ async fn setup_multi_table_pipeline(
                 max_concurrent_partitions: None,
                 run_timeout_secs: None,
                 partition_timeout_secs: None,
+                memory_limit_bytes: None,
                 destination_namespace_mode: None,
                 destination_namespace_format: None,
                 destination_table_prefix: None,
@@ -205,6 +206,8 @@ async fn bench_case(table_count: usize, partitions_per_table: u32) {
                 snapshot_id: None,
                 partition_count: Some(8),
                 selected_tables: None,
+                diagnostic_logging: false,
+                diagnostic_reason: None,
             },
         )
         .await
@@ -225,6 +228,8 @@ async fn bench_case(table_count: usize, partitions_per_table: u32) {
                 snapshot_id: None,
                 partition_count: Some(partitions_per_table),
                 selected_tables: None,
+                diagnostic_logging: false,
+                diagnostic_reason: None,
             },
         )
         .await

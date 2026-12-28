@@ -138,7 +138,8 @@ describe('PqcKeyManagementPanel', () => {
     await user.click(kemCheckbox);
     await user.click(dsaCheckbox);
 
-    expect(rotateBtn).toBeDisabled();
+    expect(rotateBtn).not.toBeDisabled();
+    expect(rotateBtn).toHaveAttribute('aria-disabled', 'true');
     expect(rotateBtn).toHaveAttribute('title', 'Select at least one key family to rotate.');
     expect(rotateBtn).toHaveAttribute('aria-describedby');
     expect(rotateBtn).toHaveAccessibleDescription('Select at least one key family to rotate.');

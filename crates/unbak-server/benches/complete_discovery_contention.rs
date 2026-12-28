@@ -190,6 +190,8 @@ async fn bench_case(label: &str, iterations: usize, concurrent_policy_approvals:
                 snapshot_id: None,
                 partition_count: Some(1),
                 selected_tables: None,
+                diagnostic_logging: false,
+                diagnostic_reason: None,
             },
         )
         .await

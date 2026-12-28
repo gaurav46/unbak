@@ -2133,6 +2133,9 @@ async fn build_unkeyed_categorical_transform(
                         consistent_with: None,
                         partition_by: Vec::new(),
                         max_partitions: None,
+                        differential_privacy: false,
+                        dp_epsilon: None,
+                        dp_min_category_count: None,
                     },
                 ),
             ],
@@ -2369,6 +2372,9 @@ async fn build_partitioned_multi_col_categorical_transform(
         consistent_with: None,
         partition_by: vec!["region".to_owned(), "dept".to_owned()],
         max_partitions: Some(256),
+        differential_privacy: false,
+        dp_epsilon: None,
+        dp_min_category_count: None,
     };
     let policy = PolicySpec {
         virtual_foreign_keys: Vec::new(),
@@ -2419,7 +2425,8 @@ async fn bench_partitioned_profile_batch_scenario(
     for _ in 0..WARMUP_ITERS {
         let mut t = build_partitioned_multi_col_categorical_transform(meta, keys).await;
         t.profile_batch(batch).expect("warmup profile_batch");
-        t.finalize_categorical_profiles();
+        t.finalize_categorical_profiles()
+            .expect("warmup finalize_categorical_profiles");
         black_box(&t);
     }
 
@@ -2428,7 +2435,8 @@ async fn bench_partitioned_profile_batch_scenario(
         let mut t = build_partitioned_multi_col_categorical_transform(meta, keys).await;
         let start = Instant::now();
         t.profile_batch(batch).expect("bench profile_batch");
-        t.finalize_categorical_profiles();
+        t.finalize_categorical_profiles()
+            .expect("bench finalize_categorical_profiles");
         black_box(&t);
         iter_secs.push(start.elapsed().as_secs_f64());
     }
@@ -2450,7 +2458,9 @@ async fn run_categorical_benches(keys: &EnvelopeKeyProvider) {
     let (meta_cat64, batch_cat64) = build_categorical_batch(ROWS_PER_BATCH, 64);
     let mut t_cat = build_unkeyed_categorical_transform(&meta_cat64, keys, 128).await;
     t_cat.profile_batch(&batch_cat64).expect("profile");
-    t_cat.finalize_categorical_profiles();
+    t_cat
+        .finalize_categorical_profiles()
+        .expect("finalize categorical profiles");
     bench_scenario("categorical_unkeyed_64cats", &t_cat, &batch_cat64);
 
     let t_cc_256 = build_unkeyed_custom_categorical_transform(&meta_cat64, keys, 256).await;
@@ -2488,7 +2498,9 @@ async fn run_categorical_benches(keys: &EnvelopeKeyProvider) {
     .await;
     let mut t_part = build_partitioned_multi_col_categorical_transform(&meta_part, keys).await;
     t_part.profile_batch(&batch_part).expect("profile part");
-    t_part.finalize_categorical_profiles();
+    t_part
+        .finalize_categorical_profiles()
+        .expect("finalize partitioned categorical profiles");
     bench_scenario("categorical_apply_pass2_part_4cols", &t_part, &batch_part);
 }
 
@@ -2803,6 +2815,9 @@ async fn build_wide_small_batch_keyed_hmac_transform(
                 consistent_with: None,
                 partition_by: Vec::new(),
                 max_partitions: None,
+                differential_privacy: false,
+                dp_epsilon: None,
+                dp_min_category_count: None,
             },
         ));
         columns.push(ColumnPolicy::new(
@@ -2856,7 +2871,9 @@ async fn build_wide_small_batch_keyed_hmac_transform(
         .await
         .expect("build wide small keyed transform");
     transform.profile_batch(batch).expect("profile batch");
-    transform.finalize_categorical_profiles();
+    transform
+        .finalize_categorical_profiles()
+        .expect("finalize categorical profiles");
     transform
 }
 
