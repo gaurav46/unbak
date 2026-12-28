@@ -3239,6 +3239,144 @@ async fn run_template_benches(keys: &EnvelopeKeyProvider) {
     );
 }
 
+fn build_find_and_replace_batch(rows: usize) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "find_and_replace_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "patient_id", LogicalType::Int64, false),
+            col_meta(1, "webhook_url", LogicalType::Utf8, false),
+            col_meta(2, "audit_note", LogicalType::Utf8, false),
+        ],
+        primary_key: vec!["patient_id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("patient_id", DataType::Int64, false),
+        Field::new("webhook_url", DataType::Utf8, false),
+        Field::new("audit_note", DataType::Utf8, false),
+    ]));
+
+    let ids: Vec<i64> = (0..rows)
+        .map(|i| i64::try_from(100_000 + i).expect("i64"))
+        .collect();
+    let urls: Vec<String> = (0..rows)
+        .map(|i| {
+            if i % 10 == 0 {
+                format!("https://partner.example.org/events/{i:06}")
+            } else {
+                format!("https://prod.example.test/hooks/{i:06}/prod.example.test/events")
+            }
+        })
+        .collect();
+    let notes: Vec<String> = (0..rows)
+        .map(|i| {
+            if i % 10 == 0 {
+                format!("routine status check #{i:06} completed")
+            } else {
+                format!(
+                    "order-{:06} synced with order-{:06} at clinic-north",
+                    i,
+                    i + 1_000
+                )
+            }
+        })
+        .collect();
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(StringArray::from(urls)),
+            Arc::new(StringArray::from(notes)),
+        ],
+    )
+    .expect("find_and_replace bench batch");
+
+    (meta, batch)
+}
+
+async fn build_find_and_replace_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    use_regex: bool,
+) -> DeidTransform {
+    let table_id = meta.id.clone();
+    let columns = if use_regex {
+        vec![
+            ColumnPolicy::new("patient_id", ColumnRule::Keep),
+            ColumnPolicy::new("webhook_url", ColumnRule::Keep),
+            ColumnPolicy::new(
+                "audit_note",
+                ColumnRule::FindAndReplace {
+                    find: r"order-(\d+)".to_owned(),
+                    replace: "order-REDACTED".to_owned(),
+                    use_regex: true,
+                },
+            ),
+        ]
+    } else {
+        vec![
+            ColumnPolicy::new("patient_id", ColumnRule::Keep),
+            ColumnPolicy::new(
+                "webhook_url",
+                ColumnRule::FindAndReplace {
+                    find: "prod.example.test".to_owned(),
+                    replace: "staging.example.test".to_owned(),
+                    use_regex: false,
+                },
+            ),
+            ColumnPolicy::new("audit_note", ColumnRule::Keep),
+        ]
+    };
+
+    let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
+        subsetting: None,
+        id: if use_regex {
+            "pol-bench-find-and-replace-regex".to_owned()
+        } else {
+            "pol-bench-find-and-replace-literal".to_owned()
+        },
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            incremental: None,
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: table_id,
+            columns,
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let classifications: BTreeMap<String, ClassificationLabel> = meta
+        .columns
+        .iter()
+        .map(|c| (c.name.clone(), ClassificationLabel::Public))
+        .collect();
+
+    let plan = PolicyCompiler::compile(&policy, meta, &classifications)
+        .expect("compile find_and_replace policy");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build find_and_replace transform")
+}
+
+async fn run_find_and_replace_benches(keys: &EnvelopeKeyProvider) {
+    let (meta, batch) = build_find_and_replace_batch(ROWS_PER_BATCH);
+    let t_literal = build_find_and_replace_transform(&meta, keys, false).await;
+    bench_scenario("find_and_replace_literal_4096", &t_literal, &batch);
+
+    let t_regex = build_find_and_replace_transform(&meta, keys, true).await;
+    bench_scenario("find_and_replace_regex_4096", &t_regex, &batch);
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -3467,5 +3605,8 @@ fn main() {
 
         // 14. Multi-placeholder ColumnRule::Template with Liquid filters on 4,096-row batches.
         run_template_benches(&keys).await;
+
+        // 15. Literal and regex ColumnRule::FindAndReplace on 4,096-row batches.
+        run_find_and_replace_benches(&keys).await;
     });
 }
