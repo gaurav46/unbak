@@ -18,6 +18,7 @@ import type {
   GeneralizeMode,
   LogicalTypeParam,
   NoiseMode,
+  PolicyEnvironment,
   SecretRef,
   TransformParams,
 } from '../api/types';
@@ -293,6 +294,8 @@ export interface LeafTransformParamsEditorProps {
   editable: boolean;
   maxKeepLast: number;
   isLowerEnvPhiDirect?: boolean;
+  /** Policy environment for environment-scoped guardrails (e.g. `event_timestamps` `partition_by`). */
+  environment?: PolicyEnvironment;
   draftSourceKey: string;
   compact?: boolean;
   onChange: (nextParams: TransformParams | null) => void;

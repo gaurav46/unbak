@@ -226,6 +226,7 @@ describe('CompositeLeafSubRuleControls', () => {
       action: 'redact',
       keyName: undefined,
       transformParams: { mask_char: '*', keep_last: 2 },
+      environment: 'lower-env',
     });
 
     const maskCharInput = screen.getByLabelText('Mask char');

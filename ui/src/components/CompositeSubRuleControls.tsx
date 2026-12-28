@@ -4,6 +4,7 @@ import type {
   ClassificationLabel,
   ColumnAction,
   ParseErrorFallback,
+  PolicyEnvironment,
   SecretRef,
   TransformParams,
 } from '../api/types';
@@ -77,6 +78,8 @@ export interface CompositeLeafSubRuleControlsProps {
   editable: boolean;
   maxKeepLast: number;
   isLowerEnvPhiDirect: boolean;
+  /** Policy environment for environment-scoped guardrails forwarded to `LeafTransformParamsEditor`. */
+  environment?: PolicyEnvironment;
   draftSourceKey: string;
   /**
    * Optional control placed in the first column of the two-column grid alongside `Leaf action`
@@ -102,6 +105,7 @@ export function CompositeLeafSubRuleControls({
   editable,
   maxKeepLast,
   isLowerEnvPhiDirect,
+  environment,
   draftSourceKey,
   leadingGridControl,
   onChange,
@@ -199,6 +203,7 @@ export function CompositeLeafSubRuleControls({
         editable={editable}
         maxKeepLast={maxKeepLast}
         isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+        environment={environment}
         draftSourceKey={draftSourceKey}
         compact
         onChange={(nextSubParams) =>

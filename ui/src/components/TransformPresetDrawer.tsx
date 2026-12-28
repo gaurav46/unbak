@@ -2921,6 +2921,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                     editable={editable}
                     maxKeepLast={maxKeepLast}
                     isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+                    environment={environment}
                     draftSourceKey={`${draftSourceKey}:path-${idx}`}
                     onChange={(patch) => handleUpdatePathRule(idx, patch)}
                   />
@@ -3167,6 +3168,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                     editable={editable}
                     maxKeepLast={maxKeepLast}
                     isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+                    environment={environment}
                     draftSourceKey={`${draftSourceKey}:csv-${idx}`}
                     leadingGridControl={
                       <FormField
