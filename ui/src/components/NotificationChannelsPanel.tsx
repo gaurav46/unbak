@@ -2531,6 +2531,7 @@ export function NotificationChannelsPanel({
                         <ActionButton
                           tone="outlined"
                           aria-label={`Send test for ${channel.name}`}
+                          pendingAriaLabel={`Sending… test for ${channel.name}`}
                           icon={<Send className="h-3 w-3" aria-hidden="true" />}
                           pending={isTesting}
                           pendingLabel="Sending…"

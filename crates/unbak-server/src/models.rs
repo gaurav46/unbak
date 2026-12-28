@@ -2653,6 +2653,8 @@ pub enum ColumnAction {
     CharacterScramble,
     /// Ordered regular expression masking with per-capture-group leaf sub-generators.
     RegexMask,
+    /// Substring or linear-time regex find-and-replace leaving unmatched rows and `NULL`s intact.
+    FindAndReplace,
     /// Numeric perturbation (`additive` or `multiplicative`) with optional bounds and keyed consistency.
     Noise,
     /// Fixed typed constant literal replacement with optional null preservation.
@@ -2667,11 +2669,15 @@ pub enum ColumnAction {
     RandomNumber,
     /// DAG-ordered Liquid-subset text template generator referencing already-transformed sibling columns.
     Template,
+    /// Checked Arrow-native arithmetic formula referencing already-transformed numeric sibling columns.
+    Algebraic,
+    /// Multi-wave cross-table sum aggregating a masked numeric child column into a parent column.
+    CrossTableSum,
 }
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 23] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -2685,6 +2691,7 @@ impl ColumnAction {
         Self::XmlMask,
         Self::CharacterScramble,
         Self::RegexMask,
+        Self::FindAndReplace,
         Self::Noise,
         Self::Constant,
         Self::Categorical,
@@ -2692,6 +2699,8 @@ impl ColumnAction {
         Self::SequentialInteger,
         Self::RandomNumber,
         Self::Template,
+        Self::Algebraic,
+        Self::CrossTableSum,
     ];
 
     /// Canonical snake_case wire representation.
@@ -2710,6 +2719,7 @@ impl ColumnAction {
             Self::XmlMask => "xml_mask",
             Self::CharacterScramble => "character_scramble",
             Self::RegexMask => "regex_mask",
+            Self::FindAndReplace => "find_and_replace",
             Self::Noise => "noise",
             Self::Constant => "constant",
             Self::Categorical => "categorical",
@@ -2717,6 +2727,8 @@ impl ColumnAction {
             Self::SequentialInteger => "sequential_integer",
             Self::RandomNumber => "random_number",
             Self::Template => "template",
+            Self::Algebraic => "algebraic",
+            Self::CrossTableSum => "cross_table_sum",
         }
     }
 }
@@ -2921,6 +2933,15 @@ pub struct TransformParams {
     /// Fallback behavior when no ordered rule in `regex_rules` matches a non-null cell (default: `null`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_no_match: Option<NoMatchFallback>,
+    /// Non-empty literal substring or regular expression pattern to search for in `find_and_replace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub find: Option<String>,
+    /// Replacement string for `find_and_replace` (defaults to `""` to delete matches; literal even in regex mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace: Option<String>,
+    /// Interpret `find` as a linear-time Rust `regex` pattern when `true` (default: `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_regex: Option<bool>,
     /// Perturbation mode for `noise` (`additive` or `multiplicative`, default: `additive`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub noise_mode: Option<NoiseMode>,
@@ -2965,6 +2986,33 @@ pub struct TransformParams {
     /// Behavior when a referenced sibling column value is `NULL` for `template` (`empty` or `propagate_null`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_null_reference: Option<NullReferenceBehavior>,
+    /// Arithmetic expression for `algebraic` (e.g. `"subtotal + tax - discount"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+    /// Behavior when a referenced sibling numeric column is `NULL` for `algebraic` (`propagate_null` or `zero`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub algebraic_on_null: Option<unbak_policy::AlgebraicNullPolicy>,
+    /// Behavior when dividing by zero in `algebraic` (`null` or `error`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_divide_by_zero: Option<unbak_policy::DivisionByZeroBehavior>,
+    /// Child table (`schema.table` or `table`) aggregated by `cross_table_sum`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_table: Option<String>,
+    /// Numeric child column summed by `cross_table_sum`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_column: Option<String>,
+    /// Optional explicit child foreign-key columns for `cross_table_sum`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub child_key_columns: Option<Vec<String>>,
+    /// Optional explicit parent key columns for `cross_table_sum`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_key_columns: Option<Vec<String>>,
+    /// Optional explicit foreign-key constraint or virtual FK name for `cross_table_sum`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub foreign_key_name: Option<String>,
+    /// Fallback value when a parent row has zero matching child rows in `cross_table_sum` (`zero` or `null`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub on_empty_group: Option<unbak_policy::EmptyGroupFallback>,
 }
 
 impl TransformParams {
@@ -2988,6 +3036,9 @@ impl TransformParams {
             && self.regex_rules.is_none()
             && self.replace_all.is_none()
             && self.on_no_match.is_none()
+            && self.find.is_none()
+            && self.replace.is_none()
+            && self.use_regex.is_none()
             && self.noise_mode.is_none()
             && self.scale.is_none()
             && self.min.is_none()
@@ -3002,6 +3053,15 @@ impl TransformParams {
             && self.max_partitions.is_none()
             && self.template.is_none()
             && self.on_null_reference.is_none()
+            && self.expression.is_none()
+            && self.algebraic_on_null.is_none()
+            && self.on_divide_by_zero.is_none()
+            && self.child_table.is_none()
+            && self.child_column.is_none()
+            && self.child_key_columns.is_none()
+            && self.parent_key_columns.is_none()
+            && self.foreign_key_name.is_none()
+            && self.on_empty_group.is_none()
     }
 }
 
@@ -5665,11 +5725,17 @@ pub struct UpdatePipelineScheduleRequest {
 
 /// Outcome recorded by the scheduler timeout watchdog when an active run or leased partition
 /// exceeds its configured pipeline timeout.
+///
+/// Both variants carry lightweight top-level [`Run`] snapshots with `run.partitions` left empty
+/// (matching the unhydrated representation stored in the metadata store), because watchdog
+/// consumers only read top-level run metadata and the affected partition is provided directly in
+/// [`TimeoutWatchdogOutcome::PartitionTimedOut::partition`].
 #[derive(Debug, Clone)]
 pub enum TimeoutWatchdogOutcome {
     /// An active run exceeded its pipeline's `run_timeout_secs` and transitioned to `Failed`.
     RunTimedOut {
-        /// Updated run snapshot (`status == RunStatus::Failed`, `failure_reason` populated).
+        /// Updated top-level run snapshot (`status == RunStatus::Failed`, `failure_reason`
+        /// populated, `partitions` intentionally empty).
         run: Run,
         /// Owning pipeline snapshot, if still present.
         pipeline: Option<Pipeline>,
@@ -5684,7 +5750,7 @@ pub enum TimeoutWatchdogOutcome {
     PartitionTimedOut {
         /// Updated partition snapshot (`Pending` if retrying, `Failed` if attempts exhausted).
         partition: Box<RunPartition>,
-        /// Updated parent run snapshot.
+        /// Updated top-level parent run snapshot (`partitions` intentionally empty).
         run: Run,
         /// Owning pipeline snapshot, if still present.
         pipeline: Option<Pipeline>,
@@ -5955,7 +6021,7 @@ pub enum ScheduledTickOutcome {
 }
 
 /// Planned read mode (mirrors `unbak_core::ReadMode`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PlannedReadMode {
     /// Streaming stripe/block scan.
@@ -5964,6 +6030,18 @@ pub enum PlannedReadMode {
     Selective,
     /// Columnstore rowgroup reads.
     Columnstore,
+}
+
+impl PlannedReadMode {
+    /// Canonical lowercase wire string for this read mode.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Streaming => "streaming",
+            Self::Selective => "selective",
+            Self::Columnstore => "columnstore",
+        }
+    }
 }
 
 /// Dry-run response returned by `POST /api/pipelines/{id}/dry-run`.
@@ -6009,6 +6087,22 @@ pub enum RunStatus {
     Failed,
     /// Explicitly aborted before commit.
     Aborted,
+}
+
+impl RunStatus {
+    /// Canonical lowercase wire string for this run status.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Planned => "planned",
+            Self::Running => "running",
+            Self::Committing => "committing",
+            Self::PostJob => "post_job",
+            Self::Committed => "committed",
+            Self::Failed => "failed",
+            Self::Aborted => "aborted",
+        }
+    }
 }
 
 /// Execution status of a single `run_partitions` queue row.
@@ -8085,6 +8179,121 @@ pub struct NotificationDelivery {
     pub attempted_at: Timestamp,
 }
 
+/// Per-pipeline usage rollup aggregated on demand from run counters.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PipelineUsageRollup {
+    /// Active pipeline UUID (`None` when the pipeline was deleted after runs completed).
+    pub pipeline_id: Option<Uuid>,
+    /// Pipeline display name (snapshotted at run start so deleted pipelines remain attributed).
+    pub pipeline_name: String,
+    /// Whether the underlying pipeline has been deleted.
+    pub deleted: bool,
+    /// Source connection UUID associated with the pipeline's runs, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub connection_id: Option<Uuid>,
+    /// Target sink UUID associated with the pipeline's runs, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sink_id: Option<Uuid>,
+    /// Planned read mode of the most recent matching run.
+    pub read_mode: PlannedReadMode,
+    /// Number of matching runs included in this rollup.
+    pub run_count: u64,
+    /// Total rows read across matching runs.
+    pub rows_in: u64,
+    /// Total rows written across matching runs.
+    pub rows_out: u64,
+    /// Total bytes written across matching runs.
+    pub bytes_written: u64,
+    /// UTC timestamp of the most recent matching run.
+    pub last_run_at: Option<Timestamp>,
+}
+
+/// Per-table usage rollup aggregated on demand from partition write manifests.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TableUsageRollup {
+    /// Source table schema name.
+    pub table_schema: String,
+    /// Source table name.
+    pub table_name: String,
+    /// Planned read mode for matching runs.
+    pub read_mode: PlannedReadMode,
+    /// Number of distinct matching runs that processed this table.
+    pub run_count: u64,
+    /// Total rows read for this table across matching runs.
+    pub rows_in: u64,
+    /// Total rows written for this table across matching runs.
+    pub rows_out: u64,
+    /// Total bytes written for this table across matching runs.
+    pub bytes_written: u64,
+    /// UTC timestamp of the most recent matching run that processed this table.
+    pub last_run_at: Option<Timestamp>,
+}
+
+/// Workspace usage summary returned by `GET /api/usage/summary`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsageSummaryResponse {
+    /// Inclusive UTC start timestamp of the aggregated window.
+    pub from: Timestamp,
+    /// Inclusive UTC end timestamp of the aggregated window.
+    pub to: Timestamp,
+    /// Whether non-committed runs were included in the aggregation.
+    pub include_non_committed: bool,
+    /// Total number of matching runs in the window.
+    pub total_runs: u64,
+    /// Total rows read across all matching runs.
+    pub rows_in: u64,
+    /// Total rows written across all matching runs.
+    pub rows_out: u64,
+    /// Total bytes written across all matching runs.
+    pub bytes_written: u64,
+    /// Per-pipeline usage rollups sorted by bytes written descending.
+    pub pipelines: Vec<PipelineUsageRollup>,
+    /// Per-table usage rollups sorted by bytes written descending.
+    pub tables: Vec<TableUsageRollup>,
+}
+
+/// Single flat row emitted by `GET /api/usage/export`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UsageExportRow {
+    /// Run UUID.
+    pub run_id: Uuid,
+    /// Snapshotted pipeline name.
+    pub pipeline_name: String,
+    /// Planned read mode for this run.
+    pub read_mode: PlannedReadMode,
+    /// Source table schema name (empty for runs without partition manifests).
+    pub table_schema: String,
+    /// Source table name (empty for runs without partition manifests).
+    pub table_name: String,
+    /// Run execution status.
+    pub status: RunStatus,
+    /// Run start timestamp in UTC.
+    pub started_at: Timestamp,
+    /// Run completion timestamp in UTC, if finished.
+    pub finished_at: Option<Timestamp>,
+    /// Total rows read for this run/table entry.
+    pub rows_in: u64,
+    /// Total rows written for this run/table entry.
+    pub rows_out: u64,
+    /// Total bytes written for this run/table entry.
+    pub bytes_written: u64,
+}
+
+/// Bounded usage export result returned by [`crate::store::MetadataStore::list_usage_export`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UsageExportResult {
+    /// Export rows capped at the requested row limit.
+    pub rows: Vec<UsageExportRow>,
+    /// Total number of matching export rows before capping.
+    pub total_matching: usize,
+    /// Whether `rows` was truncated by the row cap.
+    pub truncated: bool,
+    /// Effective normalized inclusive start timestamp.
+    pub from: Timestamp,
+    /// Effective normalized inclusive end timestamp.
+    pub to: Timestamp,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -8335,13 +8544,16 @@ mod tests {
                 ColumnAction::XmlMask => 10,
                 ColumnAction::CharacterScramble => 11,
                 ColumnAction::RegexMask => 12,
-                ColumnAction::Noise => 13,
-                ColumnAction::Constant => 14,
-                ColumnAction::Categorical => 15,
-                ColumnAction::CustomCategorical => 16,
-                ColumnAction::SequentialInteger => 17,
-                ColumnAction::RandomNumber => 18,
-                ColumnAction::Template => 19,
+                ColumnAction::FindAndReplace => 13,
+                ColumnAction::Noise => 14,
+                ColumnAction::Constant => 15,
+                ColumnAction::Categorical => 16,
+                ColumnAction::CustomCategorical => 17,
+                ColumnAction::SequentialInteger => 18,
+                ColumnAction::RandomNumber => 19,
+                ColumnAction::Template => 20,
+                ColumnAction::Algebraic => 21,
+                ColumnAction::CrossTableSum => 22,
             }
         }
 

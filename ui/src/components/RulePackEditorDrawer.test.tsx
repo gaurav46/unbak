@@ -700,9 +700,16 @@ describe('RulePackEditorDrawer', () => {
     };
 
     let shouldFailCreate = true;
+    let createRequestCount = 0;
+    const pendingCreate: { resolve: (() => void) | null } = { resolve: null };
     server.use(
       http.get(`${API_BASE}/transform-presets`, () => HttpResponse.json([])),
-      http.post(`${API_BASE}/transform-presets`, () => {
+      http.post(`${API_BASE}/transform-presets`, async () => {
+        createRequestCount += 1;
+        await new Promise<void>((resolve) => {
+          pendingCreate.resolve = resolve;
+        });
+        pendingCreate.resolve = null;
         if (shouldFailCreate) {
           return HttpResponse.json(
             { error: { code: 'CONFLICT', message: 'Preset name already exists.' } },
@@ -776,22 +783,52 @@ describe('RulePackEditorDrawer', () => {
     expect(fieldErrorEl).toHaveAttribute('role', 'alert');
     expect(fieldErrorEl).toHaveTextContent('Preset name is required.');
 
-    // Typing clears the field error; API failure renders FormErrorSummary without marking input invalid.
+    // Typing clears the field error; while in flight, Save & Bind stays focusable with aria-disabled and aria-busy.
     await user.type(presetNameInput, 'Clinical MRN Token');
     expect(presetNameInput).not.toHaveAttribute('aria-invalid', 'true');
-    await user.click(within(reopenedCard).getByRole('button', { name: /save & bind/i }));
+    const saveBindBtn = within(reopenedCard).getByRole('button', { name: /save & bind/i });
+    saveBindBtn.focus();
+    await user.keyboard('{Enter}');
 
+    await waitFor(() => {
+      expect(saveBindBtn).toHaveTextContent('Creating…');
+    });
+    expect(saveBindBtn).toHaveFocus();
+    expect(saveBindBtn).not.toBeDisabled();
+    expect(saveBindBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(saveBindBtn).toHaveAttribute('aria-busy', 'true');
+    expect(createRequestCount).toBe(1);
+
+    // Duplicate activation while pending is blocked without firing a second request.
+    await user.click(saveBindBtn);
+    expect(createRequestCount).toBe(1);
+
+    // API failure renders FormErrorSummary without marking input invalid and retains focus on Save & Bind.
+    pendingCreate.resolve?.();
     const apiAlert = await within(reopenedCard).findByRole('alert');
     expect(apiAlert).toHaveTextContent(/preset name already exists|failed to create/i);
     expect(presetNameInput).not.toHaveAttribute('aria-invalid', 'true');
+    expect(saveBindBtn).toHaveTextContent('Save & Bind');
+    expect(saveBindBtn).not.toBeDisabled();
+    expect(saveBindBtn).not.toHaveAttribute('aria-disabled');
+    expect(saveBindBtn).not.toHaveAttribute('aria-busy');
+    expect(saveBindBtn).toHaveFocus();
 
-    // Retry succeeds -> closes panel, restores focus to preset select, and announces via live-announcer.
+    // Retry succeeds -> stays focused while pending, then closes panel, restores focus to preset select, and announces.
     shouldFailCreate = false;
-    await user.click(within(reopenedCard).getByRole('button', { name: /save & bind/i }));
+    await user.keyboard('{Enter}');
+    await waitFor(() => {
+      expect(saveBindBtn).toHaveTextContent('Creating…');
+    });
+    expect(saveBindBtn).toHaveFocus();
+    expect(saveBindBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(saveBindBtn).toHaveAttribute('aria-busy', 'true');
 
+    pendingCreate.resolve?.();
     await waitFor(() => {
       expect(screen.queryByTestId('rule-quick-create-preset-0')).not.toBeInTheDocument();
     });
+    expect(createRequestCount).toBe(2);
     expect(presetSelect).toHaveValue(createdPreset.id);
     expect(presetSelect).toHaveFocus();
     expect(dialog.contains(document.activeElement)).toBe(true);

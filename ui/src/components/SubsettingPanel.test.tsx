@@ -4084,4 +4084,309 @@ describe('SubsettingPanel', () => {
     await user.click(within(preview).getByRole('button', { name: /^All \(3\)$/ }));
     expect(announcer).toHaveTextContent('Showing 3 of 3 tables.');
   });
+
+  it('wires id, aria-invalid, aria-describedby, FieldError, and focus movement on inline VFK validation errors', async () => {
+    const user = userEvent.setup();
+    const vfkTables: PolicyTableRule[] = [
+      { schema_name: 'dbo', table_name: 'customers', mode: 'de_identify', columns: [], rows: [] },
+      { schema_name: 'dbo', table_name: 'orders', mode: 'de_identify', columns: [], rows: [] },
+    ];
+    const vfkCatalog: CatalogTable[] = [
+      {
+        id: 't-vfk-err-1',
+        schema_name: 'dbo',
+        table_name: 'customers',
+        primary_key: ['id'],
+        columns: [
+          {
+            id: 'c-vfk-err-1',
+            name: 'id',
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            ordinal: 1,
+            is_primary_key: true,
+          },
+          {
+            id: 'c-vfk-err-2',
+            name: 'tenant_id',
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            ordinal: 2,
+            is_primary_key: false,
+          },
+        ],
+        foreign_keys: [],
+      },
+      {
+        id: 't-vfk-err-2',
+        schema_name: 'dbo',
+        table_name: 'orders',
+        primary_key: ['id'],
+        columns: [
+          {
+            id: 'c-vfk-err-3',
+            name: 'id',
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            ordinal: 1,
+            is_primary_key: true,
+          },
+          {
+            id: 'c-vfk-err-4',
+            name: 'tenant_id',
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            ordinal: 2,
+            is_primary_key: false,
+          },
+          {
+            id: 'c-vfk-err-5',
+            name: 'customer_id',
+            native_type: 'bigint',
+            logical_type: 'int64',
+            nullable: false,
+            ordinal: 3,
+            is_primary_key: false,
+          },
+        ],
+        foreign_keys: [],
+      },
+    ];
+
+    function VfkValidationHarness() {
+      const [subsetting, setSubsetting] = useState<PolicySubsettingConfig | null>({
+        targets: [
+          {
+            target_schema: 'dbo',
+            target_table: 'customers',
+            sample_percent: 10,
+            root_predicate: null,
+          },
+        ],
+        seed_ref: 'vfk-error-a11y-seed',
+        lookup_mode: 'full',
+        cycle_break_edges: [],
+        virtual_foreign_keys: [
+          {
+            name: 'vfk_existing_edge',
+            child_schema: 'dbo',
+            child_table: 'orders',
+            child_columns: ['customer_id'],
+            parent_schema: 'dbo',
+            parent_table: 'customers',
+            parent_columns: ['id'],
+          },
+        ],
+      });
+      return (
+        <SubsettingPanel
+          tables={vfkTables}
+          catalogTables={vfkCatalog}
+          subsetting={subsetting}
+          editable={true}
+          onChange={setSubsetting}
+        />
+      );
+    }
+
+    render(<VfkValidationHarness />);
+
+    await user.click(screen.getByRole('button', { name: /add virtual fk/i }));
+    const editor = screen.getByTestId('virtual-fk-editor');
+    const edgeNameInput = within(editor).getByRole('textbox', { name: 'Edge name' });
+    const childColInput = within(editor).getByRole('combobox', { name: 'Child column' });
+    const parentColInput = within(editor).getByRole('combobox', { name: 'Parent column' });
+    const saveBtn = within(editor).getByRole('button', { name: 'Save' });
+
+    // Before any validation error: inputs have stable IDs and no dangling aria-describedby or aria-invalid.
+    expect(edgeNameInput.id).toBeTruthy();
+    expect(childColInput.id).toBeTruthy();
+    expect(parentColInput.id).toBeTruthy();
+    expect(edgeNameInput).not.toHaveAttribute('aria-invalid');
+    expect(edgeNameInput).not.toHaveAttribute('aria-describedby');
+    expect(childColInput).not.toHaveAttribute('aria-invalid');
+    expect(childColInput).not.toHaveAttribute('aria-describedby');
+    expect(parentColInput).not.toHaveAttribute('aria-invalid');
+    expect(parentColInput).not.toHaveAttribute('aria-describedby');
+    expect(within(editor).queryByRole('alert')).not.toBeInTheDocument();
+
+    // 1. Empty Edge name
+    await user.clear(edgeNameInput);
+    await user.click(saveBtn);
+    let errorAlert = within(editor).getByRole('alert');
+    expect(errorAlert.id).toBeTruthy();
+    expect(errorAlert.querySelector('svg[aria-hidden="true"]')).toBeInTheDocument();
+    expect(errorAlert).toHaveTextContent('Virtual FK edge name is required.');
+    expect(edgeNameInput).toHaveAttribute('aria-invalid', 'true');
+    expect(edgeNameInput).toHaveAttribute('aria-describedby', errorAlert.id);
+    expect(edgeNameInput).toHaveAccessibleDescription('Virtual FK edge name is required.');
+    expect(edgeNameInput).toHaveFocus();
+    expect(childColInput).not.toHaveAttribute('aria-invalid');
+    expect(childColInput).not.toHaveAttribute('aria-describedby');
+
+    // Editing Edge name clears error and removes aria-invalid + aria-describedby.
+    await user.type(edgeNameInput, 'vfk_existing_edge');
+    expect(within(editor).queryByRole('alert')).not.toBeInTheDocument();
+    expect(edgeNameInput).not.toHaveAttribute('aria-invalid');
+    expect(edgeNameInput).not.toHaveAttribute('aria-describedby');
+
+    // 2. Duplicate Edge name
+    await user.click(saveBtn);
+    errorAlert = within(editor).getByRole('alert');
+    expect(errorAlert).toHaveTextContent(
+      'A virtual foreign key named "vfk_existing_edge" already exists.',
+    );
+    expect(edgeNameInput).toHaveAttribute('aria-invalid', 'true');
+    expect(edgeNameInput).toHaveAttribute('aria-describedby', errorAlert.id);
+    expect(edgeNameInput).toHaveFocus();
+
+    // Fix Edge name to a unique value.
+    await user.clear(edgeNameInput);
+    await user.type(edgeNameInput, 'vfk_composite_test');
+
+    // 3. Empty Child column (single pair)
+    await user.click(saveBtn);
+    errorAlert = within(editor).getByRole('alert');
+    expect(errorAlert).toHaveTextContent(
+      'Every column pair must specify both a child column and a parent column.',
+    );
+    expect(childColInput).toHaveAttribute('aria-invalid', 'true');
+    expect(childColInput).toHaveAttribute('aria-describedby', errorAlert.id);
+    expect(childColInput).toHaveFocus();
+    expect(parentColInput).not.toHaveAttribute('aria-invalid');
+    expect(edgeNameInput).not.toHaveAttribute('aria-invalid');
+
+    // 4. Empty Parent column (single pair)
+    await user.type(childColInput, 'tenant_id');
+    expect(within(editor).queryByRole('alert')).not.toBeInTheDocument();
+    expect(childColInput).not.toHaveAttribute('aria-invalid');
+    await user.click(saveBtn);
+    errorAlert = within(editor).getByRole('alert');
+    expect(parentColInput).toHaveAttribute('aria-invalid', 'true');
+    expect(parentColInput).toHaveAttribute('aria-describedby', errorAlert.id);
+    expect(parentColInput).toHaveFocus();
+    expect(childColInput).not.toHaveAttribute('aria-invalid');
+
+    // 5. Nonexistent catalog columns (child and parent)
+    await user.type(parentColInput, 'no_such_parent_col');
+    await user.click(saveBtn);
+    errorAlert = within(editor).getByRole('alert');
+    expect(errorAlert).toHaveTextContent(
+      'Column "no_such_parent_col" does not exist on dbo.customers.',
+    );
+    expect(parentColInput).toHaveAttribute('aria-invalid', 'true');
+    expect(parentColInput).toHaveAttribute('aria-describedby', errorAlert.id);
+    expect(parentColInput).toHaveFocus();
+
+    await user.clear(parentColInput);
+    await user.type(parentColInput, 'tenant_id');
+    await user.clear(childColInput);
+    await user.type(childColInput, 'no_such_child_col');
+    await user.click(saveBtn);
+    errorAlert = within(editor).getByRole('alert');
+    expect(errorAlert).toHaveTextContent(
+      'Column "no_such_child_col" does not exist on dbo.orders.',
+    );
+    expect(childColInput).toHaveAttribute('aria-invalid', 'true');
+    expect(childColInput).toHaveAttribute('aria-describedby', errorAlert.id);
+    expect(childColInput).toHaveFocus();
+
+    // Fix row 1 and add a second column pair to test multi-pair targeting.
+    await user.clear(childColInput);
+    await user.type(childColInput, 'tenant_id');
+    await user.click(within(editor).getByRole('button', { name: /column pair/i }));
+    const childCol2Input = within(editor).getByRole('combobox', { name: 'Child column 2' });
+    const parentCol2Input = within(editor).getByRole('combobox', { name: 'Parent column 2' });
+    expect(childCol2Input.id).toBeTruthy();
+    expect(childCol2Input.id).not.toBe(childColInput.id);
+    expect(parentCol2Input.id).toBeTruthy();
+    expect(parentCol2Input.id).not.toBe(parentColInput.id);
+
+    // 6. Empty Child column 2 only marks & focuses pair 2 child input.
+    await user.click(saveBtn);
+    errorAlert = within(editor).getByRole('alert');
+    expect(childCol2Input).toHaveAttribute('aria-invalid', 'true');
+    expect(childCol2Input).toHaveAttribute('aria-describedby', errorAlert.id);
+    expect(childCol2Input).toHaveFocus();
+    expect(childColInput).not.toHaveAttribute('aria-invalid');
+    expect(parentColInput).not.toHaveAttribute('aria-invalid');
+    expect(parentCol2Input).not.toHaveAttribute('aria-invalid');
+
+    // 7. Empty Parent column 2 only marks & focuses pair 2 parent input.
+    await user.type(childCol2Input, 'customer_id');
+    await user.click(saveBtn);
+    errorAlert = within(editor).getByRole('alert');
+    expect(parentCol2Input).toHaveAttribute('aria-invalid', 'true');
+    expect(parentCol2Input).toHaveAttribute('aria-describedby', errorAlert.id);
+    expect(parentCol2Input).toHaveFocus();
+    expect(childCol2Input).not.toHaveAttribute('aria-invalid');
+
+    // Removing pair 2 clears any lingering error on pair 2.
+    await user.click(within(editor).getByRole('button', { name: 'Remove column pair 2' }));
+    expect(within(editor).queryByRole('alert')).not.toBeInTheDocument();
+  });
+
+  it('merges allow-list and submit error IDs in aria-describedby and focuses missing table select on submit', async () => {
+    const user = userEvent.setup();
+    render(
+      <SubsettingPanel
+        tables={TABLES}
+        catalogTables={CATALOG}
+        subsetting={{
+          targets: [
+            {
+              target_schema: 'dbo',
+              target_table: 'Patients',
+              sample_percent: 10,
+              root_predicate: null,
+            },
+          ],
+          seed_ref: 'vfk-missing-table-submit',
+          lookup_mode: 'full',
+          cycle_break_edges: [],
+          virtual_foreign_keys: [
+            {
+              name: 'vfk_orphan_submit',
+              child_schema: 'dbo',
+              child_table: 'BillingClaims',
+              child_columns: ['patient_id'],
+              parent_schema: 'dbo',
+              parent_table: 'Patients',
+              parent_columns: ['patient_id'],
+            },
+          ],
+        }}
+        editable={true}
+        onChange={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Edit virtual FK vfk_orphan_submit' }));
+    const editor = screen.getByTestId('virtual-fk-editor');
+    const childSelect = within(editor).getByRole('combobox', { name: 'Child table' });
+    const saveBtn = within(editor).getByRole('button', { name: 'Save' });
+
+    const initialDescribedBy = childSelect.getAttribute('aria-describedby');
+    expect(initialDescribedBy).toBeTruthy();
+
+    await user.click(saveBtn);
+    const alerts = within(editor).getAllByRole('alert');
+    const submitAlert = alerts.find((el) =>
+      el.textContent?.includes(
+        'Choose both a child table and a parent table from the policy allow-list.',
+      ),
+    );
+    expect(submitAlert).toBeDefined();
+    expect(submitAlert!.id).toBeTruthy();
+
+    const mergedTokens = (childSelect.getAttribute('aria-describedby') ?? '').split(/\s+/);
+    expect(mergedTokens).toContain(initialDescribedBy);
+    expect(mergedTokens).toContain(submitAlert!.id);
+    expect(childSelect).toHaveAttribute('aria-invalid', 'true');
+    expect(childSelect).toHaveFocus();
+  });
 });
