@@ -6,6 +6,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, State};
 use axum::http::request::Parts;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -4339,65 +4340,59 @@ async fn export_pipeline(
     Ok(Json(exported))
 }
 
-fn sanitize_import_deser_error(err: &serde_json::Error, resource: &str) -> String {
-    let msg = err.to_string();
-    if let Some(rest) = msg.strip_prefix("unknown field `")
+fn sanitize_import_deser_error(msg: &str, resource: &str) -> String {
+    if let Some((_, rest)) = msg.split_once("unknown field `")
         && let Some(field) = rest.split('`').next()
     {
         return format!("unknown field `{field}` is not allowed in {resource} import payload");
     }
-    if let Some(rest) = msg.strip_prefix("missing field `")
+    if let Some((_, rest)) = msg.split_once("missing field `")
         && let Some(field) = rest.split('`').next()
     {
+        if field == "export_version" {
+            return "export_version: missing required field `export_version`".to_owned();
+        }
         return format!("missing required field `{field}` in {resource} import payload");
     }
     format!("request body does not match the v1 {resource} import JSON schema")
 }
 
-fn parse_import_pipeline_bytes(bytes: &[u8]) -> Result<ImportPipelineRequest> {
-    if bytes.len() > PIPELINE_IMPORT_MAX_BODY_BYTES {
-        return Err(ServerError::BadRequest(
-            "pipeline import payload exceeds the 1 MiB limit".to_owned(),
-        ));
-    }
-    #[derive(serde::Deserialize)]
-    struct ExportVersionHeader {
-        export: Option<ExportVersionInner>,
-    }
-    #[derive(serde::Deserialize)]
-    struct ExportVersionInner {
-        export_version: Option<String>,
-    }
-    if let Ok(header) = serde_json::from_slice::<ExportVersionHeader>(bytes)
-        && let Some(export) = header.export
-    {
-        match export.export_version.as_deref() {
-            Some(v) if v == PIPELINE_EXPORT_VERSION => {}
-            Some(_) => {
-                return Err(ServerError::BadRequest(format!(
-                    "export_version: unsupported pipeline export version (expected \"{PIPELINE_EXPORT_VERSION}\")"
-                )));
-            }
-            None => {
-                return Err(ServerError::BadRequest(
-                    "export_version: missing required field `export_version`".to_owned(),
-                ));
-            }
-        }
-    }
-    serde_json::from_slice::<ImportPipelineRequest>(bytes)
-        .map_err(|err| ServerError::BadRequest(sanitize_import_deser_error(&err, "pipeline")))
-}
-
 async fn import_pipeline(
     user: AuthUser,
     State(state): State<AppState>,
-    body: axum::body::Bytes,
-) -> Result<(StatusCode, Json<Pipeline>)> {
-    user.require_permission(Permission::PipelinesManage)?;
-    let req = parse_import_pipeline_bytes(&body)?;
+    payload: std::result::Result<Json<ImportPipelineRequest>, JsonRejection>,
+) -> std::result::Result<(StatusCode, Json<Pipeline>), Response> {
+    user.require_permission(Permission::PipelinesManage)
+        .map_err(IntoResponse::into_response)?;
+    let Json(req) = payload.map_err(|err| {
+        if err.status() == StatusCode::PAYLOAD_TOO_LARGE {
+            (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(json!({
+                    "error": {
+                        "code": "payload_too_large",
+                        "message": "pipeline import payload exceeds the 1 MiB limit",
+                    }
+                })),
+            )
+                .into_response()
+        } else {
+            ServerError::BadRequest(sanitize_import_deser_error(&err.body_text(), "pipeline"))
+                .into_response()
+        }
+    })?;
+    if req.export.export_version != PIPELINE_EXPORT_VERSION {
+        return Err(ServerError::BadRequest(format!(
+            "export_version: unsupported pipeline export version (expected \"{PIPELINE_EXPORT_VERSION}\")"
+        ))
+        .into_response());
+    }
     let mode = req.mode;
-    let imported = state.store.import_pipeline(&user, req).await?;
+    let imported = state
+        .store
+        .import_pipeline(&user, req)
+        .await
+        .map_err(IntoResponse::into_response)?;
     match mode {
         PipelineImportMode::Create => {
             emit_event(
