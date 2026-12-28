@@ -249,7 +249,7 @@ describe('FormControls', () => {
     await user.click(pendingWithDisabledBtn);
     expect(onClick).not.toHaveBeenCalled();
 
-    // Passing preserveFocusWhenPending={false} alongside disabled and pending applies native disabled.
+    // Passing preserveFocusWhenPending={false} alongside disabled and pending with disabledReason keeps aria-disabled="true" so the reason remains focusable.
     rerender(
       <OutlinedButton
         disabled
@@ -264,11 +264,13 @@ describe('FormControls', () => {
     );
 
     const disabledBtn = screen.getByRole('button', { name: 'Export CSV' });
-    expect(disabledBtn).toBeDisabled();
-    expect(disabledBtn).not.toHaveAttribute('aria-disabled');
+    expect(disabledBtn).not.toBeDisabled();
+    expect(disabledBtn).toHaveAttribute('aria-disabled', 'true');
     expect(disabledBtn).toHaveAttribute('aria-busy', 'true');
     expect(disabledBtn).toHaveAttribute('title', 'Requires valid date range.');
     expect(disabledBtn).toHaveAccessibleDescription('Requires valid date range.');
+    await user.click(disabledBtn);
+    expect(onClick).not.toHaveBeenCalled();
   });
 
   it('blocks duplicate form submissions on pending type="submit" OutlinedButton while keeping focus', async () => {
@@ -391,13 +393,18 @@ describe('FormControls', () => {
     );
   });
 
-  it('wires title, sr-only span, and aria-describedby when ActionButton or OutlinedButton is disabled with disabledReason', () => {
+  it('keeps ActionButton and OutlinedButton focusable with aria-disabled="true", aria-describedby, visible focus/hover tooltip, and activation blocking when disabled with disabledReason', async () => {
+    const user = userEvent.setup();
+    const onStart = vi.fn();
+    const onSubmit = vi.fn((e: React.SubmitEvent<HTMLFormElement>) => e.preventDefault());
     const { rerender } = render(
-      <div>
+      <form onSubmit={onSubmit}>
         <ActionButton
+          type="submit"
           disabled
           disabledReason="Starting a run requires the Operator or Admin role."
           aria-describedby="extra-hint"
+          onClick={onStart}
         >
           Start Run
         </ActionButton>
@@ -405,11 +412,12 @@ describe('FormControls', () => {
         <OutlinedButton disabled disabledReason="Rotating keys requires the Admin role.">
           Rotate
         </OutlinedButton>
-      </div>,
+      </form>,
     );
 
     const startBtn = screen.getByRole('button', { name: 'Start Run' });
-    expect(startBtn).toBeDisabled();
+    expect(startBtn).not.toBeDisabled();
+    expect(startBtn).toHaveAttribute('aria-disabled', 'true');
     expect(startBtn).toHaveAttribute(
       'title',
       'Starting a run requires the Operator or Admin role.',
@@ -418,8 +426,40 @@ describe('FormControls', () => {
       'Extra context Starting a run requires the Operator or Admin role.',
     );
 
+    // Focusing reveals a visible WCAG 1.4.13 tooltip linked by aria-describedby, dismissible with Escape.
+    fireEvent.focus(startBtn);
+    expect(screen.getByRole('tooltip')).toHaveTextContent(
+      'Starting a run requires the Operator or Admin role.',
+    );
+    expect(startBtn).toHaveAccessibleDescription(
+      'Extra context Starting a run requires the Operator or Admin role.',
+    );
+
+    // Clicking, Enter, and Space do not invoke onClick or submit the form.
+    await user.click(startBtn);
+    await user.keyboard('{Enter}');
+    await user.keyboard(' ');
+    expect(onStart).not.toHaveBeenCalled();
+    expect(onSubmit).not.toHaveBeenCalled();
+
+    // Pressing Escape dismisses the visible tooltip while preserving aria-describedby.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('tooltip')).not.toBeInTheDocument();
+    expect(startBtn).toHaveAccessibleDescription(
+      'Extra context Starting a run requires the Operator or Admin role.',
+    );
+
+    // Hovering opens the tooltip and moving pointer onto the tooltip keeps it open.
+    fireEvent.blur(startBtn);
+    fireEvent.mouseEnter(startBtn);
+    const hoverTooltip = screen.getByRole('tooltip');
+    fireEvent.mouseLeave(startBtn);
+    fireEvent.mouseEnter(hoverTooltip);
+    expect(screen.getByRole('tooltip')).toBeInTheDocument();
+
     const rotateBtn = screen.getByRole('button', { name: 'Rotate' });
-    expect(rotateBtn).toBeDisabled();
+    expect(rotateBtn).not.toBeDisabled();
+    expect(rotateBtn).toHaveAttribute('aria-disabled', 'true');
     expect(rotateBtn).toHaveAttribute('title', 'Rotating keys requires the Admin role.');
     expect(rotateBtn).toHaveAccessibleDescription('Rotating keys requires the Admin role.');
 
@@ -524,7 +564,7 @@ describe('FormControls', () => {
     fireEvent.click(pendingWithDisabledBtn);
     expect(onClick).not.toHaveBeenCalled();
 
-    // Passing preserveFocusWhenPending={false} alongside disabled and pending applies native disabled.
+    // Passing preserveFocusWhenPending={false} alongside disabled and pending with disabledReason keeps aria-disabled="true".
     rerender(
       <ActionButton
         tone="outlined-primary"
@@ -540,8 +580,8 @@ describe('FormControls', () => {
     );
 
     const nativeDisabledBothBtn = screen.getByRole('button', { name: 'Refreshing…' });
-    expect(nativeDisabledBothBtn).toBeDisabled();
-    expect(nativeDisabledBothBtn).not.toHaveAttribute('aria-disabled');
+    expect(nativeDisabledBothBtn).not.toBeDisabled();
+    expect(nativeDisabledBothBtn).toHaveAttribute('aria-disabled', 'true');
     expect(nativeDisabledBothBtn).toHaveAttribute('aria-busy', 'true');
     expect(nativeDisabledBothBtn).toHaveAttribute('title', 'Precondition not met.');
 
@@ -755,7 +795,8 @@ describe('FormControls', () => {
     );
 
     const disabledToggle = screen.getByRole('switch', { name: 'Enable custom rule pack' });
-    expect(disabledToggle).toBeDisabled();
+    expect(disabledToggle).not.toBeDisabled();
+    expect(disabledToggle).toHaveAttribute('aria-disabled', 'true');
     expect(disabledToggle).toHaveAttribute(
       'title',
       'Managing custom rule packs requires the Data Steward or Admin role.',
@@ -851,7 +892,7 @@ describe('FormControls', () => {
     await user.click(pendingWithDisabledToggle);
     expect(onClick).not.toHaveBeenCalled();
 
-    // Passing preserveFocusWhenPending={false} alongside disabled and pending applies native disabled.
+    // Passing preserveFocusWhenPending={false} alongside disabled and pending with disabledReason keeps aria-disabled="true".
     rerender(
       <Switch
         checked={false}
@@ -865,8 +906,8 @@ describe('FormControls', () => {
     );
 
     const nativeDisabledBothToggle = screen.getByRole('switch', { name: 'Enable Slack channel' });
-    expect(nativeDisabledBothToggle).toBeDisabled();
-    expect(nativeDisabledBothToggle).not.toHaveAttribute('aria-disabled');
+    expect(nativeDisabledBothToggle).not.toBeDisabled();
+    expect(nativeDisabledBothToggle).toHaveAttribute('aria-disabled', 'true');
     expect(nativeDisabledBothToggle).toHaveAttribute('aria-busy', 'true');
     expect(nativeDisabledBothToggle).toHaveAttribute('title', 'Precondition not met.');
 

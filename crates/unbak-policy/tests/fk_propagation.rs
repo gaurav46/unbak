@@ -783,9 +783,11 @@ fn incremental_clinical_classifications() -> BTreeMap<TableId, BTreeMap<String, 
 
 fn inc_cfg(mode: TableMode) -> Option<IncrementalTableConfig> {
     (mode == TableMode::Incremental).then(|| IncrementalTableConfig {
+        replication_method: unbak_policy::IncrementalReplicationMethod::Watermark,
         watermark_column: "updated_at".to_owned(),
         write_strategy: IncrementalWriteStrategy::Upsert,
         lookback_seconds: 0,
+        delete_mode: unbak_policy::WalDeleteMode::Tombstone,
     })
 }
 

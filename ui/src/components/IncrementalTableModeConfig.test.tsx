@@ -1275,3 +1275,160 @@ describe('IncrementalTableModeConfig loading skeletons, retry alerts, and scoped
     ).not.toBeInTheDocument();
   });
 });
+
+describe('IncrementalTableModeConfig WAL CDC (pgoutput) mode', () => {
+  it('switches to WAL CDC without requiring a watermark column, displays LSN checkpoint & slot lag, and resets LSN', async () => {
+    const user = userEvent.setup();
+    let deleteCalled = false;
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json([makeMockPipeline('pipe-wal', 'pg-orders-cdc', 'policy-wal-1')]),
+      ),
+      http.get(`${API_BASE}/pipelines/pipe-wal/watermarks`, () =>
+        HttpResponse.json({
+          pipeline_id: 'pipe-wal',
+          items: deleteCalled
+            ? []
+            : [
+                {
+                  pipeline_id: 'pipe-wal',
+                  schema_name: 'public',
+                  table_name: 'orders',
+                  watermark_column: '_lsn',
+                  watermark_value: '0/1A4F8B20',
+                  watermark_type: 'pg_wal_lsn',
+                  last_delta_rows: 14820,
+                  updated_at: '2026-12-26T18:40:00Z',
+                  replication_method: 'wal_cdc',
+                  committed_lsn: '0/1A4F8B20',
+                  slot_lag_bytes: 1258291,
+                  replication_slot: 'unbak_orders_slot',
+                  publication_name: 'unbak_pub',
+                },
+              ],
+        }),
+      ),
+      http.delete(`${API_BASE}/pipelines/pipe-wal/watermarks/public/orders`, () => {
+        deleteCalled = true;
+        return new HttpResponse(null, { status: 204 });
+      }),
+    );
+
+    const catalog: CatalogTable = {
+      id: 'tbl-orders',
+      schema_name: 'public',
+      table_name: 'orders',
+      estimated_rows: 1000,
+      estimated_bytes: 65536,
+      primary_key: ['order_id'],
+      foreign_keys: [],
+      columns: [
+        {
+          id: 'col-order-id',
+          name: 'order_id',
+          ordinal: 0,
+          logical_type: 'int64',
+          native_type: 'bigint',
+          nullable: false,
+          is_primary_key: true,
+          classification_label: 'public',
+        },
+        {
+          id: 'col-status',
+          name: 'status',
+          ordinal: 1,
+          logical_type: 'utf8',
+          native_type: 'text',
+          nullable: true,
+          is_primary_key: false,
+          classification_label: 'public',
+        },
+      ],
+    };
+    const rule: PolicyTableRule = {
+      schema_name: 'public',
+      table_name: 'orders',
+      mode: 'incremental',
+      incremental: {
+        replication_method: 'wal_cdc',
+        watermark_column: '',
+        write_strategy: 'upsert',
+        delete_mode: 'tombstone',
+      },
+      columns: [
+        { column: 'order_id', action: 'keep', classification: 'public' },
+        { column: 'status', action: 'keep', classification: 'public' },
+      ],
+    };
+
+    const { onChange } = renderBoundIncrementalConfig('policy-wal-1', rule, catalog);
+
+    expect(screen.getByTestId('wal-cdc-config-grid')).toBeInTheDocument();
+    expect(screen.getByText('wal_level = logical verified')).toBeInTheDocument();
+    expect(screen.getByText('unbak_orders_slot')).toBeInTheDocument();
+    expect(screen.getByText('unbak_pub')).toBeInTheDocument();
+    expect(screen.getByText('Key: order_id')).toBeInTheDocument();
+
+    const strip = screen.getByTestId('watermark-status-strip');
+    await waitFor(() => {
+      expect(strip).toHaveTextContent(
+        'Last committed LSN: 0/1A4F8B20 · Slot lag: 1.2 MB · 14,820 changes on last run',
+      );
+    });
+
+    await user.click(screen.getByRole('button', { name: 'Hard delete' }));
+    expect(onChange).toHaveBeenCalledWith(
+      expect.objectContaining({ replication_method: 'wal_cdc', delete_mode: 'hard_delete' }),
+    );
+
+    await user.click(within(strip).getByRole('button', { name: 'Reset LSN checkpoint' }));
+    await user.click(within(strip).getByRole('button', { name: 'Confirm reset' }));
+    await waitFor(() => {
+      expect(deleteCalled).toBe(true);
+      expect(within(strip).getByTestId('watermark-reset-status')).toHaveTextContent(
+        /LSN checkpoint cleared for public\.orders/i,
+      );
+    });
+  });
+
+  it('requires a primary key for Hard delete in WAL CDC mode', () => {
+    const catalog: CatalogTable = {
+      id: 'tbl-events',
+      schema_name: 'public',
+      table_name: 'events',
+      estimated_rows: 100,
+      estimated_bytes: 4096,
+      primary_key: [],
+      foreign_keys: [],
+      columns: [
+        {
+          id: 'col-payload',
+          name: 'payload',
+          ordinal: 0,
+          logical_type: 'utf8',
+          native_type: 'text',
+          nullable: true,
+          is_primary_key: false,
+          classification_label: 'public',
+        },
+      ],
+    };
+    const rule: PolicyTableRule = {
+      schema_name: 'public',
+      table_name: 'events',
+      mode: 'incremental',
+      incremental: {
+        replication_method: 'wal_cdc',
+        watermark_column: '',
+        write_strategy: 'append_only',
+        delete_mode: 'hard_delete',
+      },
+      columns: [{ column: 'payload', action: 'keep', classification: 'public' }],
+    };
+    const validation = evaluateIncrementalWatermarkValidation(rule, catalog);
+    expect(validation.watermarkError).toBeNull();
+    expect(validation.isMissingPrimaryKeyForHardDelete).toBe(true);
+    expect(validation.isReady).toBe(false);
+  });
+});

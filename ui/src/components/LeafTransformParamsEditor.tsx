@@ -9,6 +9,7 @@ import {
   type RefObject,
 } from 'react';
 import type {
+  CategoricalDpPreviewSummary,
   CategoricalPartitionPreviewSummary,
   ColumnAction,
   CustomCategoryValue,
@@ -24,13 +25,25 @@ import {
   FAKE_KINDS,
   formatFakeKind,
   SIMPLE_CAST_TYPES,
+  validateSequenceGroupName,
 } from '../lib/transformParams';
+import {
+  DEFAULT_CATEGORICAL_DP_EPSILON,
+  DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+  MAX_CATEGORICAL_DP_EPSILON,
+  MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+  MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON,
+  MIN_CATEGORICAL_DP_EPSILON,
+  MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+  MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+} from '../lib/lowerEnvGuardrails';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import {
   Checkbox,
   FieldError,
   FormField,
   Select,
+  Switch,
   TextInput,
   mergeDescribedBy,
 } from './FormControls';
@@ -266,6 +279,10 @@ export interface TableColumnOption {
   dataType?: string;
   /** Configured policy action when present in table rules; omitted for hidden catalog columns. */
   action?: ColumnAction;
+  /** Configured sequence_group when `action === 'event_timestamps'`. */
+  sequence_group?: string | null;
+  /** Configured sequence_order when `action === 'event_timestamps'`. */
+  sequence_order?: number | null;
 }
 
 export interface LeafTransformParamsEditorProps {
@@ -287,6 +304,8 @@ export interface LeafTransformParamsEditorProps {
   currentColumnName?: string;
   /** Live scrubbed partition cardinality summary from preview response when `categorical` has `partition_by`. */
   partitionSummary?: CategoricalPartitionPreviewSummary | null;
+  /** Live scrubbed Differential Privacy suppression summary from preview response when `categorical` has `differential_privacy: true`. */
+  dpSummary?: CategoricalDpPreviewSummary | null;
 }
 
 const MAX_SHIFT_DAYS = 3650;
@@ -300,7 +319,8 @@ interface ConsistentWithSelectorProps {
     | 'custom_categorical'
     | 'random_number'
     | 'date_shift'
-    | 'fake';
+    | 'fake'
+    | 'event_timestamps';
   value: string | null | undefined;
   tableColumns: readonly TableColumnOption[];
   currentColumnName?: string;
@@ -335,7 +355,9 @@ function ConsistentWithSelector({
           ? 'deterministic date shift'
           : action === 'fake'
             ? 'deterministic fake values'
-            : 'deterministic output';
+            : action === 'event_timestamps'
+              ? 'deterministic event timestamps'
+              : 'deterministic output';
 
   return (
     <div
@@ -557,6 +579,335 @@ function PreserveNullsCheckbox({
   );
 }
 
+interface FlushLeafTransformDraftsInput {
+  action: ColumnAction;
+  params: TransformParams | null | undefined;
+  maxKeepLast: number;
+  gModeKey: GeneralizeModeKey;
+  cTypeKey: CastTypeKey;
+  currentBucketWidth: number;
+  currentDecimalPrecision: number;
+  currentDecimalScale: number;
+  currentFixedLen: number;
+  fullDraftSourceKey: string;
+  keepLastDraft: NumericDraft | null;
+  maxDaysDraft: NumericDraft | null;
+  bucketWidthDraft: NumericDraft | null;
+  precisionDraft: NumericDraft | null;
+  scaleDraft: NumericDraft | null;
+  fixedLenDraft: NumericDraft | null;
+  noiseScaleDraft: NumericDraft | null;
+  noiseMinDraft: NumericDraft | null;
+  noiseMaxDraft: NumericDraft | null;
+  maxCategoriesDraft: NumericDraft | null;
+  maxPartitionsDraft: NumericDraft | null;
+  dpEpsilonDraft: NumericDraft | null;
+  dpMinCategoryCountDraft: NumericDraft | null;
+  seqStartDraft: NumericDraft | null;
+  seqStepDraft: NumericDraft | null;
+  randMinDraft: NumericDraft | null;
+  randMaxDraft: NumericDraft | null;
+  sequenceGroupDraft: NumericDraft | null;
+  sequenceOrderDraft: NumericDraft | null;
+}
+
+function clearOptionalParam<K extends keyof TransformParams>(
+  current: TransformParams | null,
+  key: K,
+): TransformParams | null {
+  const copy: TransformParams = { ...current };
+  delete copy[key];
+  return Object.keys(copy).length > 0 ? copy : null;
+}
+
+function computeFlushedLeafTransformParams({
+  action,
+  params,
+  maxKeepLast,
+  gModeKey,
+  cTypeKey,
+  currentBucketWidth,
+  currentDecimalPrecision,
+  currentDecimalScale,
+  currentFixedLen,
+  fullDraftSourceKey,
+  keepLastDraft,
+  maxDaysDraft,
+  bucketWidthDraft,
+  precisionDraft,
+  scaleDraft,
+  fixedLenDraft,
+  noiseScaleDraft,
+  noiseMinDraft,
+  noiseMaxDraft,
+  maxCategoriesDraft,
+  maxPartitionsDraft,
+  dpEpsilonDraft,
+  dpMinCategoryCountDraft,
+  seqStartDraft,
+  seqStepDraft,
+  randMinDraft,
+  randMaxDraft,
+  sequenceGroupDraft,
+  sequenceOrderDraft,
+}: FlushLeafTransformDraftsInput): TransformParams | null {
+  let nextParams: TransformParams | null = params ?? null;
+
+  if (action === 'redact' && keepLastDraft && keepLastDraft.source === fullDraftSourceKey) {
+    const parsed = parseIntegerDraft(keepLastDraft.value);
+    if (parsed !== null) {
+      const clamped = Math.min(maxKeepLast, Math.max(0, parsed));
+      if (clamped !== params?.keep_last) {
+        nextParams = { ...nextParams, keep_last: clamped };
+      }
+    }
+  }
+
+  if (action === 'date_shift' && maxDaysDraft && maxDaysDraft.source === fullDraftSourceKey) {
+    const parsed = parseIntegerDraft(maxDaysDraft.value);
+    if (parsed !== null) {
+      const clamped = Math.min(MAX_SHIFT_DAYS, Math.max(1, parsed));
+      if (clamped !== params?.max_days) {
+        nextParams = { ...nextParams, max_days: clamped };
+      }
+    }
+  }
+
+  if (
+    action === 'generalize' &&
+    gModeKey === 'bucket' &&
+    bucketWidthDraft &&
+    bucketWidthDraft.source === fullDraftSourceKey
+  ) {
+    const parsed = parseIntegerDraft(bucketWidthDraft.value);
+    if (parsed !== null) {
+      const clamped = Math.max(2, parsed);
+      if (clamped !== currentBucketWidth) {
+        nextParams = { ...nextParams, mode: { bucket: clamped } };
+      }
+    }
+  }
+
+  if (action === 'cast' && cTypeKey === 'decimal') {
+    let nextPrecision = currentDecimalPrecision;
+    let nextScale = currentDecimalScale;
+    let changed = false;
+
+    if (precisionDraft && precisionDraft.source === fullDraftSourceKey) {
+      const parsed = parseIntegerDraft(precisionDraft.value);
+      if (parsed !== null) {
+        const clamped = Math.min(38, Math.max(1, parsed));
+        if (clamped !== nextPrecision) {
+          nextPrecision = clamped;
+          changed = true;
+        }
+      }
+    }
+
+    if (scaleDraft && scaleDraft.source === fullDraftSourceKey) {
+      const parsed = parseIntegerDraft(scaleDraft.value);
+      if (parsed !== null) {
+        const clamped = Math.min(nextPrecision, Math.max(0, parsed));
+        if (clamped !== nextScale) {
+          nextScale = clamped;
+          changed = true;
+        }
+      }
+    }
+
+    if (nextScale > nextPrecision) {
+      nextScale = nextPrecision;
+      changed = true;
+    }
+
+    if (changed) {
+      nextParams = {
+        ...nextParams,
+        target_type: {
+          decimal: {
+            precision: nextPrecision,
+            scale: nextScale,
+          },
+        },
+      };
+    }
+  }
+
+  if (
+    action === 'cast' &&
+    cTypeKey === 'fixed_size_binary' &&
+    fixedLenDraft &&
+    fixedLenDraft.source === fullDraftSourceKey
+  ) {
+    const parsed = parseIntegerDraft(fixedLenDraft.value);
+    if (parsed !== null) {
+      const clamped = Math.max(1, parsed);
+      if (clamped !== currentFixedLen) {
+        nextParams = { ...nextParams, target_type: { fixed_size_binary: clamped } };
+      }
+    }
+  }
+
+  if (action === 'noise') {
+    if (noiseScaleDraft && noiseScaleDraft.source === fullDraftSourceKey) {
+      const parsed = parseFiniteNumberDraft(noiseScaleDraft.value);
+      if (parsed !== null && parsed > 0 && parsed !== params?.scale) {
+        nextParams = { ...nextParams, scale: parsed };
+      }
+    }
+    if (noiseMinDraft && noiseMinDraft.source === fullDraftSourceKey) {
+      const trimmed = noiseMinDraft.value.trim();
+      if (!trimmed) {
+        nextParams = { ...nextParams, min: undefined };
+      } else {
+        const parsed = parseFiniteNumberDraft(trimmed);
+        if (parsed !== null && parsed !== params?.min) {
+          nextParams = { ...nextParams, min: parsed };
+        }
+      }
+    }
+    if (noiseMaxDraft && noiseMaxDraft.source === fullDraftSourceKey) {
+      const trimmed = noiseMaxDraft.value.trim();
+      if (!trimmed) {
+        nextParams = { ...nextParams, max: undefined };
+      } else {
+        const parsed = parseFiniteNumberDraft(trimmed);
+        if (parsed !== null && parsed !== params?.max) {
+          nextParams = { ...nextParams, max: parsed };
+        }
+      }
+    }
+  }
+
+  if (
+    action === 'categorical' &&
+    maxCategoriesDraft &&
+    maxCategoriesDraft.source === fullDraftSourceKey
+  ) {
+    const trimmed = maxCategoriesDraft.value.trim();
+    if (!trimmed) {
+      nextParams = clearOptionalParam(nextParams, 'max_categories');
+    } else {
+      const parsed = parseIntegerDraft(trimmed);
+      if (parsed !== null && parsed >= 1 && parsed <= 100000) {
+        nextParams = { ...nextParams, max_categories: parsed };
+      }
+    }
+  }
+
+  if (action === 'sequential_integer') {
+    if (seqStartDraft && seqStartDraft.source === fullDraftSourceKey) {
+      const parsed = parseIntegerDraft(seqStartDraft.value);
+      if (parsed !== null && parsed !== params?.start) {
+        nextParams = { ...nextParams, start: parsed };
+      }
+    }
+    if (seqStepDraft && seqStepDraft.source === fullDraftSourceKey) {
+      const parsed = parseIntegerDraft(seqStepDraft.value);
+      if (parsed !== null && parsed >= 1 && parsed !== params?.step) {
+        nextParams = { ...nextParams, step: parsed };
+      }
+    }
+  }
+
+  if (action === 'random_number') {
+    if (randMinDraft && randMinDraft.source === fullDraftSourceKey) {
+      const parsed = parseFiniteNumberDraft(randMinDraft.value);
+      if (parsed !== null && parsed !== params?.min) {
+        nextParams = { ...nextParams, min: parsed };
+      }
+    }
+    if (randMaxDraft && randMaxDraft.source === fullDraftSourceKey) {
+      const parsed = parseFiniteNumberDraft(randMaxDraft.value);
+      if (parsed !== null && parsed !== params?.max) {
+        nextParams = { ...nextParams, max: parsed };
+      }
+    }
+  }
+
+  if (
+    (action === 'categorical' || action === 'event_timestamps') &&
+    maxPartitionsDraft &&
+    maxPartitionsDraft.source === fullDraftSourceKey
+  ) {
+    const trimmed = maxPartitionsDraft.value.trim();
+    if (!trimmed) {
+      nextParams = clearOptionalParam(nextParams, 'max_partitions');
+    } else {
+      const parsed = parseIntegerDraft(trimmed);
+      if (parsed !== null && parsed >= 1 && parsed <= 10000) {
+        nextParams = { ...nextParams, max_partitions: parsed };
+      }
+    }
+  }
+
+  if (action === 'event_timestamps') {
+    if (sequenceGroupDraft && sequenceGroupDraft.source === fullDraftSourceKey) {
+      const trimmed = sequenceGroupDraft.value.trim();
+      if (!trimmed) {
+        nextParams = clearOptionalParam(nextParams, 'sequence_group');
+      } else if (validateSequenceGroupName(trimmed) === null) {
+        nextParams = { ...nextParams, sequence_group: trimmed };
+      }
+    }
+    if (sequenceOrderDraft && sequenceOrderDraft.source === fullDraftSourceKey) {
+      const trimmed = sequenceOrderDraft.value.trim();
+      if (!trimmed) {
+        nextParams = clearOptionalParam(nextParams, 'sequence_order');
+      } else {
+        const parsed = parseIntegerDraft(trimmed);
+        if (parsed !== null && parsed >= 1 && parsed <= 65535) {
+          nextParams = { ...nextParams, sequence_order: parsed };
+        }
+      }
+    }
+  }
+
+  if (
+    action === 'categorical' &&
+    dpEpsilonDraft &&
+    dpEpsilonDraft.source === fullDraftSourceKey &&
+    nextParams?.differential_privacy === true
+  ) {
+    const trimmed = dpEpsilonDraft.value.trim();
+    if (!trimmed) {
+      nextParams = clearOptionalParam(nextParams, 'dp_epsilon');
+    } else {
+      const parsed = Number(trimmed);
+      if (
+        Number.isFinite(parsed) &&
+        parsed >= MIN_CATEGORICAL_DP_EPSILON &&
+        parsed <= MAX_CATEGORICAL_DP_EPSILON
+      ) {
+        nextParams = { ...nextParams, dp_epsilon: parsed };
+      }
+    }
+  }
+
+  if (
+    action === 'categorical' &&
+    dpMinCategoryCountDraft &&
+    dpMinCategoryCountDraft.source === fullDraftSourceKey &&
+    nextParams?.differential_privacy === true
+  ) {
+    const trimmed = dpMinCategoryCountDraft.value.trim();
+    if (!trimmed) {
+      nextParams = clearOptionalParam(nextParams, 'dp_min_category_count');
+    } else {
+      const parsed = parseIntegerDraft(trimmed);
+      if (
+        parsed !== null &&
+        parsed >= MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT &&
+        parsed <= MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT
+      ) {
+        nextParams = { ...nextParams, dp_min_category_count: parsed };
+      }
+    }
+  }
+
+  return nextParams;
+}
+
 export function LeafTransformParamsEditor({
   action,
   params,
@@ -571,6 +922,7 @@ export function LeafTransformParamsEditor({
   tableColumns = [],
   currentColumnName,
   partitionSummary = null,
+  dpSummary = null,
 }: LeafTransformParamsEditorProps) {
   const [keepLastDraft, setKeepLastDraft] = useState<NumericDraft | null>(null);
   const [maxDaysDraft, setMaxDaysDraft] = useState<NumericDraft | null>(null);
@@ -583,11 +935,15 @@ export function LeafTransformParamsEditor({
   const [noiseMaxDraft, setNoiseMaxDraft] = useState<NumericDraft | null>(null);
   const [maxCategoriesDraft, setMaxCategoriesDraft] = useState<NumericDraft | null>(null);
   const [maxPartitionsDraft, setMaxPartitionsDraft] = useState<NumericDraft | null>(null);
+  const [dpEpsilonDraft, setDpEpsilonDraft] = useState<NumericDraft | null>(null);
+  const [dpMinCategoryCountDraft, setDpMinCategoryCountDraft] = useState<NumericDraft | null>(null);
   const [categoryWeightDrafts, setCategoryWeightDrafts] = useState<IndexedDraftMap | null>(null);
   const [seqStartDraft, setSeqStartDraft] = useState<NumericDraft | null>(null);
   const [seqStepDraft, setSeqStepDraft] = useState<NumericDraft | null>(null);
   const [randMinDraft, setRandMinDraft] = useState<NumericDraft | null>(null);
   const [randMaxDraft, setRandMaxDraft] = useState<NumericDraft | null>(null);
+  const [sequenceGroupDraft, setSequenceGroupDraft] = useState<NumericDraft | null>(null);
+  const [sequenceOrderDraft, setSequenceOrderDraft] = useState<NumericDraft | null>(null);
   const editorIdPrefix = useId();
   const noiseModeLabelId = useId();
   const noiseBoundsErrorId = useId();
@@ -607,7 +963,8 @@ export function LeafTransformParamsEditor({
       fallbackRefs: [addCategoryValueBtnRef],
     });
   const selectedPartitionBy =
-    action === 'categorical' && Array.isArray(params?.partition_by)
+    (action === 'categorical' || action === 'event_timestamps') &&
+    Array.isArray(params?.partition_by)
       ? params.partition_by.map((col) => col.trim()).filter((col) => col.length > 0)
       : [];
   const { armRemovalFocus: armPartitionRemovalFocus, getItemRef: getPartitionRemoveBtnRef } =
@@ -699,6 +1056,18 @@ export function LeafTransformParamsEditor({
       : params?.max_partitions !== undefined && params?.max_partitions !== null
         ? String(params.max_partitions)
         : '';
+  const displayedDpEpsilon =
+    dpEpsilonDraft && dpEpsilonDraft.source === fullDraftSourceKey
+      ? dpEpsilonDraft.value
+      : params?.dp_epsilon !== undefined && params?.dp_epsilon !== null
+        ? String(params.dp_epsilon)
+        : '';
+  const displayedDpMinCategoryCount =
+    dpMinCategoryCountDraft && dpMinCategoryCountDraft.source === fullDraftSourceKey
+      ? dpMinCategoryCountDraft.value
+      : params?.dp_min_category_count !== undefined && params?.dp_min_category_count !== null
+        ? String(params.dp_min_category_count)
+        : '';
   const activeCategoryWeightDrafts =
     categoryWeightDrafts && categoryWeightDrafts.source === fullDraftSourceKey
       ? categoryWeightDrafts.values
@@ -727,203 +1096,51 @@ export function LeafTransformParamsEditor({
       : params?.max !== undefined && params?.max !== null
         ? String(params.max)
         : '';
+  const displayedSequenceGroup =
+    sequenceGroupDraft && sequenceGroupDraft.source === fullDraftSourceKey
+      ? sequenceGroupDraft.value
+      : (params?.sequence_group ?? '');
+  const displayedSequenceOrder =
+    sequenceOrderDraft && sequenceOrderDraft.source === fullDraftSourceKey
+      ? sequenceOrderDraft.value
+      : params?.sequence_order !== undefined && params?.sequence_order !== null
+        ? String(params.sequence_order)
+        : '';
 
   useEffect(() => {
     if (!flushRef) return;
     flushRef.current = () => {
-      let nextParams: TransformParams | null = params ?? null;
-
-      if (action === 'redact' && keepLastDraft && keepLastDraft.source === fullDraftSourceKey) {
-        const parsed = parseIntegerDraft(keepLastDraft.value);
-        if (parsed !== null) {
-          const clamped = Math.min(maxKeepLast, Math.max(0, parsed));
-          if (clamped !== params?.keep_last) {
-            nextParams = { ...nextParams, keep_last: clamped };
-          }
-        }
-      }
-
-      if (action === 'date_shift' && maxDaysDraft && maxDaysDraft.source === fullDraftSourceKey) {
-        const parsed = parseIntegerDraft(maxDaysDraft.value);
-        if (parsed !== null) {
-          const clamped = Math.min(MAX_SHIFT_DAYS, Math.max(1, parsed));
-          if (clamped !== params?.max_days) {
-            nextParams = { ...nextParams, max_days: clamped };
-          }
-        }
-      }
-
-      if (
-        action === 'generalize' &&
-        gModeKey === 'bucket' &&
-        bucketWidthDraft &&
-        bucketWidthDraft.source === fullDraftSourceKey
-      ) {
-        const parsed = parseIntegerDraft(bucketWidthDraft.value);
-        if (parsed !== null) {
-          const clamped = Math.max(2, parsed);
-          if (clamped !== currentBucketWidth) {
-            nextParams = { ...nextParams, mode: { bucket: clamped } };
-          }
-        }
-      }
-
-      if (action === 'cast' && cTypeKey === 'decimal') {
-        let nextPrecision = currentDecimal.precision;
-        let nextScale = currentDecimal.scale;
-        let changed = false;
-
-        if (precisionDraft && precisionDraft.source === fullDraftSourceKey) {
-          const parsed = parseIntegerDraft(precisionDraft.value);
-          if (parsed !== null) {
-            const clamped = Math.min(38, Math.max(1, parsed));
-            if (clamped !== nextPrecision) {
-              nextPrecision = clamped;
-              changed = true;
-            }
-          }
-        }
-
-        if (scaleDraft && scaleDraft.source === fullDraftSourceKey) {
-          const parsed = parseIntegerDraft(scaleDraft.value);
-          if (parsed !== null) {
-            const clamped = Math.min(nextPrecision, Math.max(0, parsed));
-            if (clamped !== nextScale) {
-              nextScale = clamped;
-              changed = true;
-            }
-          }
-        }
-
-        if (nextScale > nextPrecision) {
-          nextScale = nextPrecision;
-          changed = true;
-        }
-
-        if (changed) {
-          nextParams = {
-            ...nextParams,
-            target_type: {
-              decimal: {
-                precision: nextPrecision,
-                scale: nextScale,
-              },
-            },
-          };
-        }
-      }
-
-      if (
-        action === 'cast' &&
-        cTypeKey === 'fixed_size_binary' &&
-        fixedLenDraft &&
-        fixedLenDraft.source === fullDraftSourceKey
-      ) {
-        const parsed = parseIntegerDraft(fixedLenDraft.value);
-        if (parsed !== null) {
-          const clamped = Math.max(1, parsed);
-          if (clamped !== currentFixedLen) {
-            nextParams = { ...nextParams, target_type: { fixed_size_binary: clamped } };
-          }
-        }
-      }
-
-      if (action === 'noise') {
-        if (noiseScaleDraft && noiseScaleDraft.source === fullDraftSourceKey) {
-          const parsed = parseFiniteNumberDraft(noiseScaleDraft.value);
-          if (parsed !== null && parsed > 0 && parsed !== params?.scale) {
-            nextParams = { ...nextParams, scale: parsed };
-          }
-        }
-        if (noiseMinDraft && noiseMinDraft.source === fullDraftSourceKey) {
-          const trimmed = noiseMinDraft.value.trim();
-          if (!trimmed) {
-            nextParams = { ...nextParams, min: undefined };
-          } else {
-            const parsed = parseFiniteNumberDraft(trimmed);
-            if (parsed !== null && parsed !== params?.min) {
-              nextParams = { ...nextParams, min: parsed };
-            }
-          }
-        }
-        if (noiseMaxDraft && noiseMaxDraft.source === fullDraftSourceKey) {
-          const trimmed = noiseMaxDraft.value.trim();
-          if (!trimmed) {
-            nextParams = { ...nextParams, max: undefined };
-          } else {
-            const parsed = parseFiniteNumberDraft(trimmed);
-            if (parsed !== null && parsed !== params?.max) {
-              nextParams = { ...nextParams, max: parsed };
-            }
-          }
-        }
-      }
-
-      if (
-        action === 'categorical' &&
-        maxCategoriesDraft &&
-        maxCategoriesDraft.source === fullDraftSourceKey
-      ) {
-        const trimmed = maxCategoriesDraft.value.trim();
-        if (!trimmed) {
-          const copy: TransformParams = { ...nextParams };
-          delete copy.max_categories;
-          nextParams = Object.keys(copy).length > 0 ? copy : null;
-        } else {
-          const parsed = parseIntegerDraft(trimmed);
-          if (parsed !== null && parsed >= 1 && parsed <= 100000) {
-            nextParams = { ...nextParams, max_categories: parsed };
-          }
-        }
-      }
-
-      if (action === 'sequential_integer') {
-        if (seqStartDraft && seqStartDraft.source === fullDraftSourceKey) {
-          const parsed = parseIntegerDraft(seqStartDraft.value);
-          if (parsed !== null && parsed !== params?.start) {
-            nextParams = { ...nextParams, start: parsed };
-          }
-        }
-        if (seqStepDraft && seqStepDraft.source === fullDraftSourceKey) {
-          const parsed = parseIntegerDraft(seqStepDraft.value);
-          if (parsed !== null && parsed >= 1 && parsed !== params?.step) {
-            nextParams = { ...nextParams, step: parsed };
-          }
-        }
-      }
-
-      if (action === 'random_number') {
-        if (randMinDraft && randMinDraft.source === fullDraftSourceKey) {
-          const parsed = parseFiniteNumberDraft(randMinDraft.value);
-          if (parsed !== null && parsed !== params?.min) {
-            nextParams = { ...nextParams, min: parsed };
-          }
-        }
-        if (randMaxDraft && randMaxDraft.source === fullDraftSourceKey) {
-          const parsed = parseFiniteNumberDraft(randMaxDraft.value);
-          if (parsed !== null && parsed !== params?.max) {
-            nextParams = { ...nextParams, max: parsed };
-          }
-        }
-      }
-
-      if (
-        action === 'categorical' &&
-        maxPartitionsDraft &&
-        maxPartitionsDraft.source === fullDraftSourceKey
-      ) {
-        const trimmed = maxPartitionsDraft.value.trim();
-        if (!trimmed) {
-          const copy: TransformParams = { ...nextParams };
-          delete copy.max_partitions;
-          nextParams = Object.keys(copy).length > 0 ? copy : null;
-        } else {
-          const parsed = parseIntegerDraft(trimmed);
-          if (parsed !== null && parsed >= 1 && parsed <= 10000) {
-            nextParams = { ...nextParams, max_partitions: parsed };
-          }
-        }
-      }
+      const nextParams = computeFlushedLeafTransformParams({
+        action,
+        params,
+        maxKeepLast,
+        gModeKey,
+        cTypeKey,
+        currentBucketWidth,
+        currentDecimalPrecision: currentDecimal.precision,
+        currentDecimalScale: currentDecimal.scale,
+        currentFixedLen,
+        fullDraftSourceKey,
+        keepLastDraft,
+        maxDaysDraft,
+        bucketWidthDraft,
+        precisionDraft,
+        scaleDraft,
+        fixedLenDraft,
+        noiseScaleDraft,
+        noiseMinDraft,
+        noiseMaxDraft,
+        maxCategoriesDraft,
+        maxPartitionsDraft,
+        dpEpsilonDraft,
+        dpMinCategoryCountDraft,
+        seqStartDraft,
+        seqStepDraft,
+        randMinDraft,
+        randMaxDraft,
+        sequenceGroupDraft,
+        sequenceOrderDraft,
+      });
 
       setKeepLastDraft(null);
       setMaxDaysDraft(null);
@@ -936,11 +1153,15 @@ export function LeafTransformParamsEditor({
       setNoiseMaxDraft(null);
       setMaxCategoriesDraft(null);
       setMaxPartitionsDraft(null);
+      setDpEpsilonDraft(null);
+      setDpMinCategoryCountDraft(null);
       setCategoryWeightDrafts(null);
       setSeqStartDraft(null);
       setSeqStepDraft(null);
       setRandMinDraft(null);
       setRandMaxDraft(null);
+      setSequenceGroupDraft(null);
+      setSequenceOrderDraft(null);
 
       return nextParams;
     };
@@ -974,6 +1195,10 @@ export function LeafTransformParamsEditor({
     randMinDraft,
     randMaxDraft,
     maxPartitionsDraft,
+    sequenceGroupDraft,
+    sequenceOrderDraft,
+    dpEpsilonDraft,
+    dpMinCategoryCountDraft,
   ]);
 
   const inputClass = compact
@@ -2082,6 +2307,63 @@ export function LeafTransformParamsEditor({
     const isNearPartitionCap = partitionSummary !== null && partitionRatio >= 0.8;
     const partitionPercent = Math.min(100, Math.round(partitionRatio * 100));
 
+    const dpEnabled = params?.differential_privacy === true;
+    const dpSwitchId = `${editorIdPrefix}-dp-toggle`;
+    const dpEpsilonErrorId = `${editorIdPrefix}-dp-epsilon-error`;
+    const dpMinCountErrorId = `${editorIdPrefix}-dp-min-count-error`;
+
+    const trimmedDpEpsilon = displayedDpEpsilon.trim();
+    const parsedDpEpsilon = trimmedDpEpsilon === '' ? null : Number(trimmedDpEpsilon);
+    const dpEpsilonError = !dpEnabled
+      ? null
+      : trimmedDpEpsilon !== '' &&
+          (parsedDpEpsilon === null ||
+            !Number.isFinite(parsedDpEpsilon) ||
+            parsedDpEpsilon < MIN_CATEGORICAL_DP_EPSILON ||
+            parsedDpEpsilon > MAX_CATEGORICAL_DP_EPSILON)
+        ? `Privacy budget (epsilon) must be between ${MIN_CATEGORICAL_DP_EPSILON} and ${MAX_CATEGORICAL_DP_EPSILON}.`
+        : isLowerEnvPhiDirect &&
+            (parsedDpEpsilon ?? DEFAULT_CATEGORICAL_DP_EPSILON) >
+              MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON
+          ? `Lower-env PHI requires epsilon ≤ ${MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON}.`
+          : null;
+
+    const trimmedDpMinCount = displayedDpMinCategoryCount.trim();
+    const parsedDpMinCount = parseIntegerDraft(displayedDpMinCategoryCount);
+    const dpMinCountError = !dpEnabled
+      ? null
+      : trimmedDpMinCount !== '' &&
+          (parsedDpMinCount === null ||
+            parsedDpMinCount < MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT ||
+            parsedDpMinCount > MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT)
+        ? `Min category count must be a whole number between ${MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT} and ${MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT}.`
+        : isLowerEnvPhiDirect &&
+            (parsedDpMinCount ?? DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT) <
+              MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT
+          ? `Lower-env PHI requires min category count ≥ ${MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT}.`
+          : null;
+
+    const handleToggleDp = () => {
+      if (!editable) return;
+      setDpEpsilonDraft(null);
+      setDpMinCategoryCountDraft(null);
+      if (dpEnabled) {
+        const next: TransformParams = { ...params };
+        delete next.differential_privacy;
+        delete next.dp_epsilon;
+        delete next.dp_min_category_count;
+        onChange(Object.keys(next).length > 0 ? next : null);
+      } else {
+        onChange({
+          ...params,
+          differential_privacy: true,
+          dp_epsilon: params?.dp_epsilon ?? DEFAULT_CATEGORICAL_DP_EPSILON,
+          dp_min_category_count:
+            params?.dp_min_category_count ?? DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+        });
+      }
+    };
+
     return (
       <div className={compact ? 'space-y-2' : 'space-y-3'}>
         <ConsistentControlSection
@@ -2095,6 +2377,231 @@ export function LeafTransformParamsEditor({
           editable={editable}
           onChange={onChange}
         />
+
+        <div className="rounded-md border border-slate-200 bg-slate-50/60 p-2.5 space-y-2.5">
+          <div className="flex items-start justify-between gap-3">
+            <div className="min-w-0">
+              <label
+                htmlFor={dpSwitchId}
+                className="block text-xs font-semibold text-slate-800 cursor-pointer"
+              >
+                Differential privacy
+              </label>
+              <p className="mt-0.5 text-[11px] leading-snug text-slate-500">
+                Suppress rare categories and add calibrated Laplace frequency noise.
+              </p>
+            </div>
+            <Switch
+              id={dpSwitchId}
+              size="sm"
+              checked={dpEnabled}
+              disabled={!editable}
+              onClick={handleToggleDp}
+            />
+          </div>
+
+          {dpEnabled && (
+            <div className={compact ? 'space-y-2' : 'grid grid-cols-1 gap-3 sm:grid-cols-2'}>
+              <div>
+                <label className={labelClass}>
+                  Privacy budget (epsilon)
+                  <TextInput
+                    disabled={!editable}
+                    invalid={Boolean(dpEpsilonError)}
+                    aria-describedby={dpEpsilonError ? dpEpsilonErrorId : undefined}
+                    type="number"
+                    step="0.1"
+                    min={MIN_CATEGORICAL_DP_EPSILON}
+                    max={MAX_CATEGORICAL_DP_EPSILON}
+                    placeholder={String(DEFAULT_CATEGORICAL_DP_EPSILON)}
+                    value={displayedDpEpsilon}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setDpEpsilonDraft({ source: fullDraftSourceKey, value: raw });
+                      const trimmed = raw.trim();
+                      if (!trimmed) {
+                        const next: TransformParams = { ...params };
+                        delete next.dp_epsilon;
+                        onChange(Object.keys(next).length > 0 ? next : null);
+                        return;
+                      }
+                      const parsed = Number(trimmed);
+                      if (
+                        Number.isFinite(parsed) &&
+                        parsed >= MIN_CATEGORICAL_DP_EPSILON &&
+                        parsed <= MAX_CATEGORICAL_DP_EPSILON
+                      ) {
+                        onChange({
+                          ...params,
+                          differential_privacy: true,
+                          dp_epsilon: parsed,
+                        });
+                      }
+                    }}
+                    onBlur={() => {
+                      const trimmed = displayedDpEpsilon.trim();
+                      if (!trimmed) {
+                        setDpEpsilonDraft(null);
+                        return;
+                      }
+                      const parsed = Number(trimmed);
+                      if (
+                        Number.isFinite(parsed) &&
+                        parsed >= MIN_CATEGORICAL_DP_EPSILON &&
+                        parsed <= MAX_CATEGORICAL_DP_EPSILON
+                      ) {
+                        setDpEpsilonDraft(null);
+                        if (parsed !== params?.dp_epsilon) {
+                          onChange({
+                            ...params,
+                            differential_privacy: true,
+                            dp_epsilon: parsed,
+                          });
+                        }
+                      }
+                    }}
+                    className={inputClass}
+                  />
+                </label>
+                {dpEpsilonError && (
+                  <p
+                    id={dpEpsilonErrorId}
+                    role="alert"
+                    className="mt-1 text-[11px] font-medium text-rose-700"
+                  >
+                    {dpEpsilonError}
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label className={labelClass}>
+                  Min category count
+                  <TextInput
+                    disabled={!editable}
+                    invalid={Boolean(dpMinCountError)}
+                    aria-describedby={dpMinCountError ? dpMinCountErrorId : undefined}
+                    type="number"
+                    min={MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT}
+                    max={MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT}
+                    placeholder={String(DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT)}
+                    value={displayedDpMinCategoryCount}
+                    onChange={(e) => {
+                      const raw = e.target.value;
+                      setDpMinCategoryCountDraft({ source: fullDraftSourceKey, value: raw });
+                      const trimmed = raw.trim();
+                      if (!trimmed) {
+                        const next: TransformParams = { ...params };
+                        delete next.dp_min_category_count;
+                        onChange(Object.keys(next).length > 0 ? next : null);
+                        return;
+                      }
+                      const parsed = parseIntegerDraft(trimmed);
+                      if (
+                        parsed !== null &&
+                        parsed >= MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT &&
+                        parsed <= MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT
+                      ) {
+                        onChange({
+                          ...params,
+                          differential_privacy: true,
+                          dp_min_category_count: parsed,
+                        });
+                      }
+                    }}
+                    onBlur={() => {
+                      const trimmed = displayedDpMinCategoryCount.trim();
+                      if (!trimmed) {
+                        setDpMinCategoryCountDraft(null);
+                        return;
+                      }
+                      const parsed = parseIntegerDraft(trimmed);
+                      if (
+                        parsed !== null &&
+                        parsed >= MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT &&
+                        parsed <= MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT
+                      ) {
+                        setDpMinCategoryCountDraft(null);
+                        if (parsed !== params?.dp_min_category_count) {
+                          onChange({
+                            ...params,
+                            differential_privacy: true,
+                            dp_min_category_count: parsed,
+                          });
+                        }
+                      }
+                    }}
+                    className={inputClass}
+                  />
+                </label>
+                {dpMinCountError && (
+                  <p
+                    id={dpMinCountErrorId}
+                    role="alert"
+                    className="mt-1 text-[11px] font-medium text-rose-700"
+                  >
+                    {dpMinCountError}
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          {dpEnabled && dpSummary && (
+            <div
+              data-testid="dp-suitability-preview"
+              className={`rounded-md border p-2.5 text-xs ${
+                dpSummary.unsuitable
+                  ? 'border-amber-300 bg-amber-50/90 text-amber-950'
+                  : 'border-slate-200 bg-white text-slate-800'
+              }`}
+            >
+              <div className="flex items-center justify-between gap-2">
+                <span className="font-semibold text-[11px] tracking-tight">
+                  DP suitability preview
+                </span>
+                <span
+                  className={`rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
+                    dpSummary.unsuitable
+                      ? 'bg-amber-100 text-amber-900'
+                      : 'bg-emerald-50 text-emerald-800'
+                  }`}
+                >
+                  {dpSummary.surviving_categories === 0
+                    ? '0 surviving (NULL output)'
+                    : dpSummary.unsuitable
+                      ? `${dpSummary.surviving_categories} surviving (low utility)`
+                      : `${dpSummary.surviving_categories} surviving`}
+                </span>
+              </div>
+              <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]">
+                <div className="flex items-center justify-between gap-1.5">
+                  <dt className="text-slate-600">Surviving categories</dt>
+                  <dd className="shrink-0 whitespace-nowrap font-mono font-medium tabular-nums">
+                    {dpSummary.surviving_categories}
+                  </dd>
+                </div>
+                <div className="flex items-center justify-between gap-1.5">
+                  <dt className="text-slate-600">Effective threshold</dt>
+                  <dd className="shrink-0 whitespace-nowrap font-mono font-medium tabular-nums">
+                    ≥ {dpSummary.effective_threshold}
+                  </dd>
+                </div>
+              </dl>
+              <p
+                className={`mt-1.5 text-[11px] leading-snug ${
+                  dpSummary.unsuitable ? 'font-medium text-amber-900' : 'text-slate-500'
+                }`}
+              >
+                {dpSummary.surviving_categories === 0
+                  ? `No categories survived noisy thresholding (threshold ≥ ${dpSummary.effective_threshold}); output will be NULL. Consider tokenize, fake, or custom_categorical for high-cardinality columns.`
+                  : dpSummary.unsuitable
+                    ? `Only 1 category survived noisy thresholding (threshold ≥ ${dpSummary.effective_threshold}); output collapses to a single value. Consider tokenize, fake, or custom_categorical for high-cardinality columns.`
+                    : `Laplace noise is added before thresholding at ≥ ${dpSummary.effective_threshold} so rare categories are suppressed without leaking exact counts.`}
+              </p>
+            </div>
+          )}
+        </div>
 
         {showPartitionControls && (
           <div className="space-y-1.5">
@@ -2825,6 +3332,507 @@ export function LeafTransformParamsEditor({
           editable={editable}
           onChange={onChange}
         />
+      </div>
+    );
+  }
+
+  if (action === 'event_timestamps') {
+    const trimmedGroup = displayedSequenceGroup.trim();
+    const sequenceGroupError = trimmedGroup ? validateSequenceGroupName(trimmedGroup) : null;
+    const sequenceGroupErrorId = `${editorIdPrefix}-sequence-group-error`;
+    const sequenceGroupDatalistId = `${editorIdPrefix}-sequence-group-list`;
+
+    const trimmedOrder = displayedSequenceOrder.trim();
+    const parsedOrder = parseIntegerDraft(displayedSequenceOrder);
+    const sequenceOrderError =
+      trimmedOrder !== '' && (parsedOrder === null || parsedOrder < 1 || parsedOrder > 65535)
+        ? 'Stage order must be a whole number between 1 and 65535.'
+        : null;
+    const sequenceOrderErrorId = `${editorIdPrefix}-sequence-order-error`;
+
+    const hasGroup = trimmedGroup.length > 0;
+    const hasOrder = trimmedOrder.length > 0;
+    const pairingWarning =
+      hasGroup && !hasOrder
+        ? 'Enter a stage order (1, 2, 3…) to link this column into the sequence.'
+        : !hasGroup && hasOrder
+          ? 'Enter a sequence group name to link this stage with sibling columns.'
+          : null;
+
+    const existingSequenceGroups = Array.from(
+      new Set(
+        tableColumns
+          .filter((col) => col.action === 'event_timestamps' && col.sequence_group?.trim())
+          .map((col) => col.sequence_group!.trim()),
+      ),
+    ).sort();
+
+    // Build ordered chain for the active sequence group
+    const chainStages: { name: string; order: number; isCurrent: boolean }[] = [];
+    if (hasGroup && !sequenceGroupError) {
+      for (const col of tableColumns) {
+        if (col.name === currentColumnName) continue;
+        if (
+          col.action === 'event_timestamps' &&
+          col.sequence_group?.trim() === trimmedGroup &&
+          col.sequence_order !== undefined &&
+          col.sequence_order !== null
+        ) {
+          chainStages.push({
+            name: col.name,
+            order: col.sequence_order,
+            isCurrent: false,
+          });
+        }
+      }
+      if (currentColumnName && parsedOrder !== null && parsedOrder >= 1) {
+        chainStages.push({
+          name: currentColumnName,
+          order: parsedOrder,
+          isCurrent: true,
+        });
+      }
+      chainStages.sort((a, b) => a.order - b.order || a.name.localeCompare(b.name));
+    }
+
+    const duplicateOrderConflict =
+      parsedOrder !== null && chainStages.filter((s) => s.order === parsedOrder).length > 1;
+
+    const trimmedMaxPartitions = displayedMaxPartitions.trim();
+    const parsedMaxPartitions = parseIntegerDraft(displayedMaxPartitions);
+    const maxPartitionsError =
+      trimmedMaxPartitions !== '' &&
+      (parsedMaxPartitions === null || parsedMaxPartitions < 1 || parsedMaxPartitions > 10000)
+        ? 'Max partitions must be a whole number between 1 and 10000.'
+        : null;
+    const maxPartitionsErrorId = `${editorIdPrefix}-max-partitions-error`;
+    const partitionSelectId = `${editorIdPrefix}-partition-by-add`;
+
+    const selectedPartitionSet = new Set(selectedPartitionBy);
+    const eligiblePartitionColumns = tableColumns.filter(
+      (col) =>
+        col.name !== currentColumnName &&
+        !selectedPartitionSet.has(col.name) &&
+        (col.action === undefined || col.action === 'keep' || col.action === 'categorical'),
+    );
+
+    const handleAddPartitionColumn = (colName: string) => {
+      const trimmed = colName.trim();
+      if (!trimmed || selectedPartitionSet.has(trimmed)) return;
+      onChange({
+        ...params,
+        partition_by: [...selectedPartitionBy, trimmed],
+      });
+    };
+
+    const handleRemovePartitionColumn = (colName: string, index: number) => {
+      armPartitionRemovalFocus(index);
+      const remaining = selectedPartitionBy.filter((c) => c !== colName);
+      const next: TransformParams = { ...params };
+      if (remaining.length > 0) {
+        next.partition_by = remaining;
+      } else {
+        delete next.partition_by;
+      }
+      onChange(Object.keys(next).length > 0 ? next : null);
+    };
+
+    const showPartitionControls = tableColumns.length > 0 || selectedPartitionBy.length > 0;
+    const partitionRatio =
+      partitionSummary && partitionSummary.max_partitions > 0
+        ? partitionSummary.observed_partitions / partitionSummary.max_partitions
+        : 0;
+    const isNearPartitionCap = partitionSummary !== null && partitionRatio >= 0.8;
+    const partitionPercent = Math.min(100, Math.round(partitionRatio * 100));
+
+    return (
+      <div className={compact ? 'space-y-2' : 'space-y-3'}>
+        {/* Sequence linking card */}
+        <section
+          aria-label="Sequence linking"
+          data-testid="event-timestamps-sequence-section"
+          className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/50 p-3"
+        >
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-xs font-semibold text-slate-800">Sequence linking</span>
+            <span className="rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-[10px] font-semibold text-indigo-700">
+              Ordered Chain
+            </span>
+          </div>
+
+          <div className={compact ? 'space-y-2' : 'grid grid-cols-1 gap-2.5 sm:grid-cols-3'}>
+            <div className={compact ? undefined : 'sm:col-span-2'}>
+              <label className={labelClass}>
+                Sequence group
+                <TextInput
+                  disabled={!editable}
+                  invalid={Boolean(sequenceGroupError)}
+                  aria-describedby={sequenceGroupError ? sequenceGroupErrorId : undefined}
+                  list={existingSequenceGroups.length > 0 ? sequenceGroupDatalistId : undefined}
+                  maxLength={64}
+                  placeholder="e.g. encounter_flow"
+                  value={displayedSequenceGroup}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setSequenceGroupDraft({ source: fullDraftSourceKey, value: raw });
+                    const trimmed = raw.trim();
+                    if (!trimmed) {
+                      const next: TransformParams = { ...params };
+                      delete next.sequence_group;
+                      onChange(Object.keys(next).length > 0 ? next : null);
+                      return;
+                    }
+                    if (validateSequenceGroupName(trimmed) === null) {
+                      onChange({
+                        ...params,
+                        sequence_group: trimmed,
+                      });
+                    }
+                  }}
+                  onBlur={() => {
+                    const trimmed = displayedSequenceGroup.trim();
+                    if (!trimmed || validateSequenceGroupName(trimmed) === null) {
+                      setSequenceGroupDraft(null);
+                    }
+                  }}
+                  className={`${inputClass} font-mono`}
+                />
+              </label>
+              {existingSequenceGroups.length > 0 && (
+                <datalist id={sequenceGroupDatalistId}>
+                  {existingSequenceGroups.map((group) => (
+                    <option key={group} value={group} />
+                  ))}
+                </datalist>
+              )}
+              {sequenceGroupError && (
+                <p
+                  id={sequenceGroupErrorId}
+                  role="alert"
+                  className="mt-1 text-[11px] font-medium text-rose-700"
+                >
+                  {sequenceGroupError}
+                </p>
+              )}
+            </div>
+
+            <div>
+              <label className={labelClass}>
+                Stage order
+                <TextInput
+                  disabled={!editable}
+                  invalid={Boolean(sequenceOrderError || duplicateOrderConflict)}
+                  aria-describedby={sequenceOrderError ? sequenceOrderErrorId : undefined}
+                  type="number"
+                  min={1}
+                  max={65535}
+                  placeholder="1"
+                  value={displayedSequenceOrder}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setSequenceOrderDraft({ source: fullDraftSourceKey, value: raw });
+                    const trimmed = raw.trim();
+                    if (!trimmed) {
+                      const next: TransformParams = { ...params };
+                      delete next.sequence_order;
+                      onChange(Object.keys(next).length > 0 ? next : null);
+                      return;
+                    }
+                    const parsed = parseIntegerDraft(trimmed);
+                    if (parsed !== null && parsed >= 1 && parsed <= 65535) {
+                      onChange({
+                        ...params,
+                        sequence_order: parsed,
+                      });
+                    }
+                  }}
+                  onBlur={() => {
+                    const trimmed = displayedSequenceOrder.trim();
+                    if (!trimmed) {
+                      setSequenceOrderDraft(null);
+                      return;
+                    }
+                    const parsed = parseIntegerDraft(trimmed);
+                    if (parsed !== null && parsed >= 1 && parsed <= 65535) {
+                      setSequenceOrderDraft(null);
+                      if (parsed !== params?.sequence_order) {
+                        onChange({
+                          ...params,
+                          sequence_order: parsed,
+                        });
+                      }
+                    }
+                  }}
+                  className={`${inputClass} font-mono`}
+                />
+              </label>
+              {sequenceOrderError && (
+                <p
+                  id={sequenceOrderErrorId}
+                  role="alert"
+                  className="mt-1 text-[11px] font-medium text-rose-700"
+                >
+                  {sequenceOrderError}
+                </p>
+              )}
+            </div>
+          </div>
+
+          {pairingWarning && (
+            <p className="text-[11px] font-medium text-amber-800">{pairingWarning}</p>
+          )}
+
+          {duplicateOrderConflict && (
+            <p role="alert" className="text-[11px] font-medium text-rose-700">
+              Stage order {parsedOrder} is already used by another column in{' '}
+              <code className="font-mono">{trimmedGroup}</code>. Each stage must have a unique
+              order.
+            </p>
+          )}
+
+          {chainStages.length > 0 && (
+            <div
+              data-testid="event-timestamps-ordered-chain"
+              className="flex flex-wrap items-center gap-1.5 rounded-md border border-slate-200 bg-white px-2.5 py-2 text-[11px]"
+            >
+              {chainStages.map((stage, idx) => (
+                <span
+                  key={`${stage.order}-${stage.name}`}
+                  className="inline-flex items-center gap-1.5"
+                >
+                  {idx > 0 && (
+                    <span className="text-slate-400" aria-hidden="true">
+                      →
+                    </span>
+                  )}
+                  <span
+                    className={`rounded px-1.5 py-0.5 font-mono ${
+                      stage.isCurrent
+                        ? 'border border-indigo-200 bg-indigo-50 font-semibold text-indigo-800'
+                        : 'text-slate-600'
+                    }`}
+                  >
+                    {stage.order}. {stage.name}
+                  </span>
+                </span>
+              ))}
+            </div>
+          )}
+        </section>
+
+        {/* Partitioning card */}
+        {showPartitionControls && (
+          <section
+            aria-label="Partitioning"
+            data-testid="event-timestamps-partitioning-section"
+            className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/50 p-3"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-xs font-semibold text-slate-800">
+                Partitioning (Pass 1 profiling)
+              </span>
+              <span className="text-[10px] font-medium text-slate-500">Optional</span>
+            </div>
+
+            <div className="space-y-1.5">
+              <label htmlFor={partitionSelectId} className={labelClass}>
+                Partition by
+              </label>
+
+              {selectedPartitionBy.length > 0 && (
+                <div
+                  className="flex flex-wrap items-center gap-1.5"
+                  role="list"
+                  aria-label="Selected partition columns"
+                >
+                  {selectedPartitionBy.map((colName, index) => (
+                    <span
+                      key={colName}
+                      role="listitem"
+                      className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-800"
+                    >
+                      <span className="font-mono text-[11px]">{colName}</span>
+                      {editable && (
+                        <button
+                          ref={getPartitionRemoveBtnRef(index)}
+                          type="button"
+                          onClick={() => handleRemovePartitionColumn(colName, index)}
+                          aria-label={`Remove partition column ${colName}`}
+                          className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-indigo-600 hover:bg-indigo-100 hover:text-indigo-900 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-indigo-500"
+                        >
+                          ×
+                        </button>
+                      )}
+                    </span>
+                  ))}
+                </div>
+              )}
+
+              <Select
+                ref={partitionAddSelectRef}
+                id={partitionSelectId}
+                disabled={!editable || eligiblePartitionColumns.length === 0}
+                value=""
+                aria-label="Add partition column"
+                onChange={(e) => {
+                  if (e.target.value) {
+                    handleAddPartitionColumn(e.target.value);
+                  }
+                }}
+                className={selectClass}
+              >
+                <option value="">
+                  {eligiblePartitionColumns.length > 0
+                    ? '+ Add column…'
+                    : 'No additional eligible columns'}
+                </option>
+                {eligiblePartitionColumns.map((col) => (
+                  <option key={col.name} value={col.name}>
+                    {col.name}
+                    {col.action === undefined ? ' (hidden)' : ` (${col.action})`}
+                    {col.dataType ? ` · ${col.dataType}` : ''}
+                  </option>
+                ))}
+              </Select>
+            </div>
+
+            <div>
+              <label className={labelClass}>
+                Max partitions
+                <TextInput
+                  disabled={!editable}
+                  invalid={Boolean(maxPartitionsError)}
+                  aria-describedby={maxPartitionsError ? maxPartitionsErrorId : undefined}
+                  type="number"
+                  min={1}
+                  max={10000}
+                  placeholder="1000"
+                  value={displayedMaxPartitions}
+                  onChange={(e) => {
+                    const raw = e.target.value;
+                    setMaxPartitionsDraft({ source: fullDraftSourceKey, value: raw });
+                    const trimmed = raw.trim();
+                    if (!trimmed) {
+                      const next: TransformParams = { ...params };
+                      delete next.max_partitions;
+                      onChange(Object.keys(next).length > 0 ? next : null);
+                      return;
+                    }
+                    const parsed = parseIntegerDraft(trimmed);
+                    if (parsed !== null && parsed >= 1 && parsed <= 10000) {
+                      onChange({
+                        ...params,
+                        max_partitions: parsed,
+                      });
+                    }
+                  }}
+                  onBlur={() => {
+                    const trimmed = displayedMaxPartitions.trim();
+                    if (!trimmed) {
+                      setMaxPartitionsDraft(null);
+                      return;
+                    }
+                    const parsed = parseIntegerDraft(trimmed);
+                    if (parsed !== null && parsed >= 1 && parsed <= 10000) {
+                      setMaxPartitionsDraft(null);
+                      if (parsed !== params?.max_partitions) {
+                        onChange({
+                          ...params,
+                          max_partitions: parsed,
+                        });
+                      }
+                    }
+                  }}
+                  className={inputClass}
+                />
+              </label>
+              {maxPartitionsError && (
+                <p
+                  id={maxPartitionsErrorId}
+                  role="alert"
+                  className="mt-1 text-[11px] font-medium text-rose-700"
+                >
+                  {maxPartitionsError}
+                </p>
+              )}
+            </div>
+
+            {selectedPartitionBy.length > 0 && partitionSummary && (
+              <div
+                data-testid="partition-cardinality-preview"
+                className={`rounded-md border p-2.5 text-xs ${
+                  isNearPartitionCap
+                    ? 'border-amber-300 bg-amber-50/80 text-amber-950'
+                    : 'border-slate-200 bg-white text-slate-800'
+                }`}
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="font-semibold text-[11px] tracking-tight">
+                    Observed partitions
+                  </span>
+                  <span
+                    className={`rounded px-1.5 py-0.5 font-mono text-[11px] font-semibold tabular-nums ${
+                      isNearPartitionCap
+                        ? 'bg-amber-100 text-amber-900'
+                        : 'bg-slate-100 text-slate-700'
+                    }`}
+                  >
+                    {partitionSummary.observed_partitions.toLocaleString()} /{' '}
+                    {partitionSummary.max_partitions.toLocaleString()}
+                  </span>
+                </div>
+                <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
+                  <div
+                    className={`h-full rounded-full transition-all ${
+                      isNearPartitionCap ? 'bg-amber-500' : 'bg-indigo-500'
+                    }`}
+                    style={{ width: `${partitionPercent}%` }}
+                  />
+                </div>
+                {isNearPartitionCap && (
+                  <p className="mt-1.5 text-[11px] font-medium text-amber-900">
+                    Approaching max_partitions cap — consider reducing partition columns or raising
+                    the cap.
+                  </p>
+                )}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* Determinism & nulls card */}
+        <section
+          aria-label="Determinism and nulls"
+          className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/50 p-3"
+        >
+          <span className="block text-xs font-semibold text-slate-800">
+            Determinism &amp; nulls
+          </span>
+          <ConsistentControlSection
+            action="event_timestamps"
+            params={params}
+            compact={compact}
+            compactLabel="Consistent per entity"
+            fullLabel="Consistent per entity (keyed deterministic)"
+            tableColumns={tableColumns}
+            currentColumnName={currentColumnName}
+            editable={editable}
+            onChange={onChange}
+          />
+          <PreserveNullsCheckbox
+            params={params}
+            compact={compact}
+            editable={editable}
+            onChange={onChange}
+          />
+        </section>
+
+        {!compact && (
+          <p className="text-[11px] text-slate-500 leading-snug">
+            Pass 1 profiles bounded empirical timestamp &amp; inter-stage duration histograms; Pass
+            2 resamples monotonically ordered synthetic event timestamps without copying real rows.
+          </p>
+        )}
       </div>
     );
   }
