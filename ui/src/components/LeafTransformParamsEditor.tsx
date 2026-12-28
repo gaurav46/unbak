@@ -11,6 +11,7 @@ import {
 import type {
   CategoricalDpPreviewSummary,
   CategoricalPartitionPreviewSummary,
+  ClassificationLabel,
   ColumnAction,
   ContinuousDistributionPreviewSummary,
   CustomCategoryValue,
@@ -18,6 +19,7 @@ import type {
   GeneralizeMode,
   LogicalTypeParam,
   NoiseMode,
+  PolicyEnvironment,
   SecretRef,
   TransformParams,
 } from '../api/types';
@@ -36,6 +38,7 @@ import {
 import {
   DEFAULT_CATEGORICAL_DP_EPSILON,
   DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+  getEventTimestampsPartitionColumnBlockReason,
   MAX_CATEGORICAL_DP_EPSILON,
   MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
   MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON,
@@ -54,6 +57,7 @@ import {
   TextInput,
   mergeDescribedBy,
 } from './FormControls';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 
 type TemporalGeneralizeModeKey =
@@ -286,6 +290,8 @@ export interface TableColumnOption {
   dataType?: string;
   /** Configured policy action when present in table rules; omitted for hidden catalog columns. */
   action?: ColumnAction;
+  /** Column classification label when known from policy rules or catalog metadata. */
+  classification?: ClassificationLabel | null;
   /** Configured sequence_group when `action === 'event_timestamps'`. */
   sequence_group?: string | null;
   /** Configured sequence_order when `action === 'event_timestamps'`. */
@@ -298,6 +304,8 @@ export interface LeafTransformParamsEditorProps {
   editable: boolean;
   maxKeepLast: number;
   isLowerEnvPhiDirect?: boolean;
+  /** Policy environment for environment-scoped guardrails (e.g. `event_timestamps` `partition_by`). */
+  environment?: PolicyEnvironment;
   draftSourceKey: string;
   compact?: boolean;
   onChange: (nextParams: TransformParams | null) => void;
@@ -996,6 +1004,7 @@ export function LeafTransformParamsEditor({
   editable,
   maxKeepLast,
   isLowerEnvPhiDirect = false,
+  environment,
   draftSourceKey,
   compact = false,
   onChange,
@@ -2853,7 +2862,6 @@ export function LeafTransformParamsEditor({
               id={partitionSelectId}
               disabled={!editable || eligiblePartitionColumns.length === 0}
               value=""
-              aria-label="Add partition column"
               onChange={(e) => {
                 if (e.target.value) {
                   handleAddPartitionColumn(e.target.value);
@@ -3229,7 +3237,6 @@ export function LeafTransformParamsEditor({
                 id={partitionSelectId}
                 disabled={!editable || eligiblePartitionColumns.length === 0}
                 value=""
-                aria-label="Add partition column"
                 onChange={(e) => {
                   if (e.target.value) {
                     handleAddPartitionColumn(e.target.value);
@@ -4134,6 +4141,8 @@ export function LeafTransformParamsEditor({
         ? 'Stage order must be a whole number between 1 and 65535.'
         : null;
     const sequenceOrderErrorId = `${editorIdPrefix}-sequence-order-error`;
+    const pairingWarningId = `${editorIdPrefix}-sequence-pairing-warning`;
+    const duplicateOrderConflictId = `${editorIdPrefix}-duplicate-order-conflict`;
 
     const hasGroup = trimmedGroup.length > 0;
     const hasOrder = trimmedOrder.length > 0;
@@ -4194,11 +4203,41 @@ export function LeafTransformParamsEditor({
     const partitionSelectId = `${editorIdPrefix}-partition-by-add`;
 
     const selectedPartitionSet = new Set(selectedPartitionBy);
+    const tableColumnsByName = new Map(tableColumns.map((col) => [col.name, col]));
     const eligiblePartitionColumns = tableColumns.filter(
+      (col) =>
+        !selectedPartitionSet.has(col.name) &&
+        getEventTimestampsPartitionColumnBlockReason({
+          columnName: col.name,
+          column: col,
+          currentColumnName,
+          environment,
+        }) === null,
+    );
+    const excludedPartitionColumnCount = tableColumns.filter(
       (col) =>
         col.name !== currentColumnName &&
         !selectedPartitionSet.has(col.name) &&
-        (col.action === undefined || col.action === 'keep' || col.action === 'categorical'),
+        getEventTimestampsPartitionColumnBlockReason({
+          columnName: col.name,
+          column: col,
+          currentColumnName,
+          environment,
+        }) !== null,
+    ).length;
+    const invalidSelectedPartitions = selectedPartitionBy
+      .map((colName) => ({
+        columnName: colName,
+        reason: getEventTimestampsPartitionColumnBlockReason({
+          columnName: colName,
+          column: tableColumnsByName.get(colName.trim()),
+          currentColumnName,
+          environment,
+        }),
+      }))
+      .filter((entry): entry is { columnName: string; reason: string } => entry.reason !== null);
+    const invalidPartitionReasonByName = new Map(
+      invalidSelectedPartitions.map((entry) => [entry.columnName, entry.reason]),
     );
 
     const handleAddPartitionColumn = (colName: string) => {
@@ -4252,7 +4291,10 @@ export function LeafTransformParamsEditor({
                 <TextInput
                   disabled={!editable}
                   invalid={Boolean(sequenceGroupError)}
-                  aria-describedby={sequenceGroupError ? sequenceGroupErrorId : undefined}
+                  aria-describedby={mergeDescribedBy(
+                    sequenceGroupError ? sequenceGroupErrorId : undefined,
+                    pairingWarning ? pairingWarningId : undefined,
+                  )}
                   list={existingSequenceGroups.length > 0 ? sequenceGroupDatalistId : undefined}
                   maxLength={64}
                   placeholder="e.g. encounter_flow"
@@ -4307,7 +4349,11 @@ export function LeafTransformParamsEditor({
                 <TextInput
                   disabled={!editable}
                   invalid={Boolean(sequenceOrderError || duplicateOrderConflict)}
-                  aria-describedby={sequenceOrderError ? sequenceOrderErrorId : undefined}
+                  aria-describedby={mergeDescribedBy(
+                    sequenceOrderError ? sequenceOrderErrorId : undefined,
+                    duplicateOrderConflict ? duplicateOrderConflictId : undefined,
+                    pairingWarning ? pairingWarningId : undefined,
+                  )}
                   type="number"
                   min={1}
                   max={65535}
@@ -4363,16 +4409,20 @@ export function LeafTransformParamsEditor({
             </div>
           </div>
 
-          {pairingWarning && (
-            <p className="text-[11px] font-medium text-amber-800">{pairingWarning}</p>
-          )}
+          <LiveStatusRegion
+            id={pairingWarningId}
+            message={pairingWarning}
+            tone="warning"
+            variant="inline"
+            className="text-[11px] font-medium text-amber-800"
+          />
 
           {duplicateOrderConflict && (
-            <p role="alert" className="text-[11px] font-medium text-rose-700">
+            <FieldError id={duplicateOrderConflictId} live="alert">
               Stage order {parsedOrder} is already used by another column in{' '}
               <code className="font-mono">{trimmedGroup}</code>. Each stage must have a unique
               order.
-            </p>
+            </FieldError>
           )}
 
           {chainStages.length > 0 && (
@@ -4430,25 +4480,51 @@ export function LeafTransformParamsEditor({
                   role="list"
                   aria-label="Selected partition columns"
                 >
-                  {selectedPartitionBy.map((colName, index) => (
-                    <span
-                      key={colName}
-                      role="listitem"
-                      className="inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-800"
-                    >
-                      <span className="font-mono text-[11px]">{colName}</span>
-                      {editable && (
-                        <button
-                          ref={getPartitionRemoveBtnRef(index)}
-                          type="button"
-                          onClick={() => handleRemovePartitionColumn(colName, index)}
-                          aria-label={`Remove partition column ${colName}`}
-                          className="ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-indigo-600 hover:bg-indigo-100 hover:text-indigo-900 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-indigo-500"
-                        >
-                          ×
-                        </button>
-                      )}
-                    </span>
+                  {selectedPartitionBy.map((colName, index) => {
+                    const invalidReason = invalidPartitionReasonByName.get(colName) ?? null;
+                    return (
+                      <span
+                        key={colName}
+                        role="listitem"
+                        data-invalid={invalidReason ? 'true' : undefined}
+                        title={invalidReason ?? undefined}
+                        className={
+                          invalidReason
+                            ? 'inline-flex items-center gap-1 rounded-md border border-rose-300 bg-rose-50 px-2 py-0.5 text-xs font-medium text-rose-800'
+                            : 'inline-flex items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-2 py-0.5 text-xs font-medium text-indigo-800'
+                        }
+                      >
+                        <span className="font-mono text-[11px]">{colName}</span>
+                        {editable && (
+                          <button
+                            ref={getPartitionRemoveBtnRef(index)}
+                            type="button"
+                            onClick={() => handleRemovePartitionColumn(colName, index)}
+                            aria-label={`Remove partition column ${colName}`}
+                            className={
+                              invalidReason
+                                ? 'ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-rose-600 hover:bg-rose-100 hover:text-rose-900 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-rose-500'
+                                : 'ml-0.5 inline-flex h-4 w-4 items-center justify-center rounded text-indigo-600 hover:bg-indigo-100 hover:text-indigo-900 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-indigo-500'
+                            }
+                          >
+                            ×
+                          </button>
+                        )}
+                      </span>
+                    );
+                  })}
+                </div>
+              )}
+
+              {invalidSelectedPartitions.length > 0 && (
+                <div
+                  id={`${partitionSelectId}-error`}
+                  role="alert"
+                  data-testid="event-timestamps-partition-by-error"
+                  className="space-y-1 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] font-medium text-rose-800"
+                >
+                  {invalidSelectedPartitions.map((entry) => (
+                    <p key={entry.columnName}>{entry.reason}</p>
                   ))}
                 </div>
               )}
@@ -4457,8 +4533,11 @@ export function LeafTransformParamsEditor({
                 ref={partitionAddSelectRef}
                 id={partitionSelectId}
                 disabled={!editable || eligiblePartitionColumns.length === 0}
+                aria-invalid={invalidSelectedPartitions.length > 0 || undefined}
+                aria-describedby={
+                  invalidSelectedPartitions.length > 0 ? `${partitionSelectId}-error` : undefined
+                }
                 value=""
-                aria-label="Add partition column"
                 onChange={(e) => {
                   if (e.target.value) {
                     handleAddPartitionColumn(e.target.value);
@@ -4474,11 +4553,28 @@ export function LeafTransformParamsEditor({
                 {eligiblePartitionColumns.map((col) => (
                   <option key={col.name} value={col.name}>
                     {col.name}
-                    {col.action === undefined ? ' (hidden)' : ` (${col.action})`}
+                    {col.action ? ` (${col.action})` : ''}
                     {col.dataType ? ` · ${col.dataType}` : ''}
                   </option>
                 ))}
               </Select>
+
+              {excludedPartitionColumnCount > 0 && (
+                <p
+                  data-testid="event-timestamps-partition-by-hint"
+                  className="text-[11px] text-slate-500"
+                >
+                  Only included <code className="font-mono">keep</code> or{' '}
+                  <code className="font-mono">categorical</code> columns are eligible
+                  {environment === 'lower-env' ? (
+                    <>
+                      ; sensitive columns are excluded in{' '}
+                      <code className="font-mono">lower-env</code>
+                    </>
+                  ) : null}
+                  .
+                </p>
+              )}
             </div>
 
             <div>

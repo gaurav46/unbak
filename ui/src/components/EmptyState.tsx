@@ -21,6 +21,8 @@ export type EmptyStateIconComponent = ComponentType<{
 export interface EmptyStateProps {
   /** Optional icon element or icon component rendered inside a decorative badge above the title. */
   icon?: ReactNode | EmptyStateIconComponent;
+  /** Visual tone for the circular icon badge. Defaults to `'primary'`. */
+  iconTone?: 'primary' | 'warning';
   /** Concise plain-language heading for the empty state. */
   title: ReactNode;
   /** Optional guidance explaining why the section is empty and what to do next. */
@@ -117,6 +119,7 @@ function renderEmptyStateAction(action: ReactNode | EmptyStateAction): ReactNode
  */
 export function EmptyState({
   icon,
+  iconTone = 'primary',
   title,
   description,
   note,
@@ -135,6 +138,10 @@ export function EmptyState({
   const resolvedTabIndex = headingTabIndex ?? (headingRef ? -1 : undefined);
 
   const surfaceClass = surface === 'card' ? 'rounded-xl border border-slate-200 bg-white' : '';
+  const iconToneClass =
+    iconTone === 'warning'
+      ? 'border border-amber-200 bg-amber-50 text-amber-800'
+      : 'bg-indigo-50 text-indigo-600';
 
   const heading = (
     <Heading
@@ -168,7 +175,7 @@ export function EmptyState({
         <div
           className={`${
             compact ? 'h-9 w-9 mb-2.5' : 'h-10 w-10 mb-3'
-          } rounded-full bg-indigo-50 flex items-center justify-center text-indigo-600 shrink-0`}
+          } rounded-full ${iconToneClass} flex items-center justify-center shrink-0`}
           aria-hidden="true"
         >
           {renderedIcon}

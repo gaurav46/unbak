@@ -161,6 +161,7 @@ async fn setup_fixture() -> TestFixture {
         Some(json!({
             "name": "sched-lake-sink",
             "kind": "iceberg",
+            "object_store_url": "s3://synthetic-lake/warehouse",
             "config": { "warehouse": "s3://synthetic-lake/warehouse", "namespace": "deid" }
         })),
     )
