@@ -1,6 +1,7 @@
 //! Per-entity deterministic date/timestamp shifting, HIPAA Safe Harbor DOB > 89 bucketing,
 //! and optional `patient ↔ member` link inheritance (plan §3.4).
 
+use std::collections::HashMap;
 use std::fmt;
 use std::sync::Arc;
 
@@ -16,7 +17,7 @@ use zeroize::Zeroizing;
 use crate::downcast;
 use crate::entity::{
     DOMAIN_DATE_SHIFT, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityKeyColumn,
-    EntityLinkMap, FramedHmacPrefix, hmac_sha256_framed,
+    EntityLinkMap, FramedHmacPrefix, ZeroizingKey, hmac_sha256_framed,
 };
 use crate::error::{DeidError, Result};
 
@@ -98,7 +99,7 @@ fn digest_to_day_offset(digest: &[u8; 32], max_days: u16) -> i32 {
     }
 }
 
-/// Cache key for per-batch date-shift offset vectors shared across columnar and semi-structured
+/// Cache key for per-batch date-shift offset maps shared across columnar and semi-structured
 /// date rules.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct DateOffsetCacheKey<'a> {
@@ -106,6 +107,35 @@ pub(crate) struct DateOffsetCacheKey<'a> {
     pub(crate) entity_type: &'a EntityType,
     pub(crate) key_ref: &'a str,
     pub(crate) max_days: u16,
+}
+
+/// Zeroizing per-batch date-shift offset cache indexed by entity key string.
+#[derive(Default)]
+pub(crate) struct DateOffsetCache {
+    offsets: HashMap<ZeroizingKey, Zeroizing<i32>>,
+}
+
+impl fmt::Debug for DateOffsetCache {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DateOffsetCache")
+            .field("entry_count", &self.offsets.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl DateOffsetCache {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get(&self, entity_key: &str) -> Option<i32> {
+        self.offsets.get(entity_key).map(|offset| **offset)
+    }
+
+    pub(crate) fn insert(&mut self, entity_key: &str, offset: i32) {
+        self.offsets
+            .insert(ZeroizingKey::new(entity_key), Zeroizing::new(offset));
+    }
 }
 
 pub(crate) struct DateShiftPrefixes {
@@ -148,15 +178,16 @@ impl DateShiftPrefixes {
         }
     }
 
-    pub(crate) fn offset_for(
+    pub(crate) fn absent_offset(&self) -> i32 {
+        self.absent_offset
+    }
+
+    pub(crate) fn offset_for_present(
         &self,
         entity_type: &EntityType,
-        entity_opt: Option<&str>,
+        ekey: &str,
         links: Option<&EntityLinkMap>,
     ) -> i32 {
-        let Some(ekey) = entity_opt else {
-            return self.absent_offset;
-        };
         let (eff_entity, eff_key) = match links {
             Some(map) => map.resolve_for_date_shift(entity_type, ekey),
             None => (entity_type, ekey),
@@ -217,40 +248,37 @@ struct OffsetLookup<'a> {
     links: Option<&'a EntityLinkMap>,
     precompiled: Option<&'a DateShiftPrefixes>,
     prefixes: Option<DateShiftPrefixes>,
-    cached_offsets: Option<&'a mut [i32]>,
+    cached_offsets: &'a mut DateOffsetCache,
     #[cfg(test)]
     stats: Option<&'a mut DateShiftLookupStats>,
 }
 
 impl OffsetLookup<'_> {
-    fn compute_offset(&mut self, orig_row: usize) -> i32 {
-        let prefixes = if let Some(compiled) = self.precompiled {
+    fn prefixes(&mut self) -> &DateShiftPrefixes {
+        if let Some(compiled) = self.precompiled {
             compiled
         } else {
             self.prefixes.get_or_insert_with(|| {
                 DateShiftPrefixes::new(self.key, self.entity_type, self.max_days)
             })
-        };
-        prefixes.offset_for(self.entity_type, self.entity_keys.get(orig_row), self.links)
+        }
     }
 
     fn offset_for_row(&mut self, orig_row: usize) -> i32 {
-        if let Some(cache) = self.cached_offsets.as_deref_mut()
-            && let Some(slot) = cache.get(orig_row)
-            && *slot != 0
-        {
+        let Some(ekey) = self.entity_keys.get(orig_row) else {
+            return self.prefixes().absent_offset();
+        };
+        if let Some(offset) = self.cached_offsets.get(ekey) {
             #[cfg(test)]
             if let Some(stats) = self.stats.as_deref_mut() {
                 stats.cache_hits += 1;
             }
-            return *slot;
+            return offset;
         }
-        let offset = self.compute_offset(orig_row);
-        if let Some(cache) = self.cached_offsets.as_deref_mut()
-            && let Some(slot) = cache.get_mut(orig_row)
-        {
-            *slot = offset;
-        }
+        let entity_type = self.entity_type;
+        let links = self.links;
+        let offset = self.prefixes().offset_for_present(entity_type, ekey, links);
+        self.cached_offsets.insert(ekey, offset);
         #[cfg(test)]
         if let Some(stats) = self.stats.as_deref_mut() {
             stats.computations += 1;
@@ -394,7 +422,7 @@ pub fn date_shift_array(
 
 /// Apply per-entity date shift using a borrowed [`EntityKeyColumn`], hoisted [`DateShiftRef`],
 /// optional sparse `row_indices`, optional precompiled [`DateShiftPrefixes`], and optional
-/// per-batch offset cache (`0_i32` sentinel).
+/// per-batch [`DateOffsetCache`].
 #[expect(clippy::too_many_arguments)]
 pub(crate) fn date_shift_array_with_cache(
     column: &str,
@@ -408,7 +436,7 @@ pub(crate) fn date_shift_array_with_cache(
     date_ref: DateShiftRef,
     links: Option<&EntityLinkMap>,
     precompiled: Option<&DateShiftPrefixes>,
-    cached_offsets: Option<&mut [i32]>,
+    cached_offsets: Option<&mut DateOffsetCache>,
     #[cfg(test)] stats: Option<&mut DateShiftLookupStats>,
 ) -> Result<ArrayRef> {
     let n = array.len();
@@ -424,6 +452,8 @@ pub(crate) fn date_shift_array_with_cache(
         });
     }
 
+    let mut local_cache = DateOffsetCache::new();
+    let cached_offsets = cached_offsets.unwrap_or(&mut local_cache);
     let mut lookup = OffsetLookup {
         entity_type,
         entity_keys,
@@ -897,5 +927,68 @@ mod tests {
             789,
             987,
         );
+    }
+
+    #[test]
+    fn standalone_date_shift_array_with_cache_reuses_offsets_across_repeated_keys() {
+        let key = SecretBytes::new((1_u8..=32).collect::<Vec<_>>());
+        let entity_keys: Vec<Option<Sensitive<String>>> = vec![
+            Some(Sensitive::new("PAT-A".to_owned())),
+            Some(Sensitive::new("PAT-B".to_owned())),
+            Some(Sensitive::new("PAT-A".to_owned())),
+            Some(Sensitive::new(String::new())),
+            None,
+            Some(Sensitive::new("PAT-B".to_owned())),
+            Some(Sensitive::new(String::new())),
+            None,
+            Some(Sensitive::new("PAT-A".to_owned())),
+            Some(Sensitive::new("PAT-B".to_owned())),
+        ];
+        let base_days: Vec<i32> = (0..entity_keys.len())
+            .map(|i| 19_000 + i32::try_from(i).expect("i32"))
+            .collect();
+        let arr = Date32Array::from(base_days.clone());
+        let key_col = EntityKeyColumn::from_slice(&entity_keys);
+        let date_ref = DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS);
+        let mut stats = DateShiftLookupStats::default();
+
+        let out = date_shift_array_with_cache(
+            "visit_date",
+            &arr,
+            &EntityType::Patient,
+            &key_col,
+            None,
+            &key,
+            180,
+            false,
+            date_ref,
+            None,
+            None,
+            None,
+            Some(&mut stats),
+        )
+        .expect("date shift");
+        let out = out
+            .as_any()
+            .downcast_ref::<Date32Array>()
+            .expect("Date32Array");
+
+        // 3 distinct present keys ("PAT-A", "PAT-B", ""); 8 present rows => 3 computations + 5 hits.
+        // The 2 None rows bypass the map and return absent_offset directly.
+        assert_eq!(stats.computations, 3);
+        assert_eq!(stats.cache_hits, 5);
+
+        for (i, ekey) in entity_keys.iter().enumerate() {
+            let expected_offset = compute_entity_day_offset_opt(
+                &EntityType::Patient,
+                ekey.as_ref().map(|s| s.expose_secret().as_str()),
+                &key,
+                180,
+                None,
+            );
+            assert_eq!(out.value(i), base_days[i] + expected_offset);
+        }
+        // Empty string key and NULL key must not collide.
+        assert_ne!(out.value(3) - base_days[3], out.value(4) - base_days[4]);
     }
 }

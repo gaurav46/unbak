@@ -415,3 +415,460 @@ async fn incremental_policy_validation_and_pipeline_watermark_api_lifecycle() {
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND);
 }
+
+#[tokio::test]
+async fn put_watermark_override_permissions_validation_canonicalization_and_audit() {
+    let store = Arc::new(InMemoryStore::new());
+    let app = build_router(AppState::new(Arc::clone(&store) as Arc<dyn MetadataStore>));
+
+    let viewer_tok = create_and_login(&app, &store, "wm_put_viewer", Role::Viewer).await;
+    let steward_tok = create_and_login(&app, &store, "wm_put_steward", Role::DataSteward).await;
+    let approver_tok = create_and_login(&app, &store, "wm_put_approver", Role::Approver).await;
+    let operator_tok = create_and_login(&app, &store, "wm_put_operator", Role::Operator).await;
+    let admin_tok = create_and_login(&app, &store, "wm_put_admin", Role::Admin).await;
+
+    let (st, conn) = send_json(
+        &app,
+        Method::POST,
+        "/api/connections",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "encounters-src",
+            "kind": "postgres",
+            "config": { "host": "db.internal", "port": 5432, "database": "clinical" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{conn}");
+    let conn_id: Uuid = serde_json::from_value(conn["id"].clone()).expect("conn id");
+
+    let _snapshot = store
+        .register_snapshot(
+            conn_id,
+            "snap-encounters-v1".to_owned(),
+            None,
+            None,
+            vec![
+                CatalogTableDto {
+                    id: Uuid::new_v4(),
+                    schema_name: "dbo".to_owned(),
+                    table_name: "Encounters".to_owned(),
+                    estimated_rows: Some(1000),
+                    estimated_bytes: Some(65536),
+                    primary_key: vec!["encounter_id".to_owned()],
+                    foreign_keys: vec![],
+                    description: None,
+                    columns: vec![
+                        CatalogColumnDto {
+                            id: Uuid::new_v4(),
+                            ordinal: 0,
+                            name: "encounter_id".to_owned(),
+                            logical_type: "int64".to_owned(),
+                            native_type: "bigint".to_owned(),
+                            nullable: false,
+                            is_primary_key: true,
+                            unsupported_reason: None,
+                            classification_label: Some("public".to_owned()),
+                            description: None,
+                        },
+                        CatalogColumnDto {
+                            id: Uuid::new_v4(),
+                            ordinal: 1,
+                            name: "admit_date".to_owned(),
+                            logical_type: "timestamp_microsecond".to_owned(),
+                            native_type: "datetime2".to_owned(),
+                            nullable: false,
+                            is_primary_key: false,
+                            unsupported_reason: None,
+                            classification_label: Some("phi.quasi".to_owned()),
+                            description: None,
+                        },
+                    ],
+                },
+                CatalogTableDto {
+                    id: Uuid::new_v4(),
+                    schema_name: "dbo".to_owned(),
+                    table_name: "SequenceLog".to_owned(),
+                    estimated_rows: Some(500),
+                    estimated_bytes: Some(16384),
+                    primary_key: vec!["seq_id".to_owned()],
+                    foreign_keys: vec![],
+                    description: None,
+                    columns: vec![CatalogColumnDto {
+                        id: Uuid::new_v4(),
+                        ordinal: 0,
+                        name: "seq_id".to_owned(),
+                        logical_type: "int64".to_owned(),
+                        native_type: "bigint".to_owned(),
+                        nullable: false,
+                        is_primary_key: true,
+                        unsupported_reason: None,
+                        classification_label: Some("public".to_owned()),
+                        description: None,
+                    }],
+                },
+                CatalogTableDto {
+                    id: Uuid::new_v4(),
+                    schema_name: "dbo".to_owned(),
+                    table_name: "DailyRollups".to_owned(),
+                    estimated_rows: Some(365),
+                    estimated_bytes: Some(8192),
+                    primary_key: vec!["rollup_date".to_owned()],
+                    foreign_keys: vec![],
+                    description: None,
+                    columns: vec![CatalogColumnDto {
+                        id: Uuid::new_v4(),
+                        ordinal: 0,
+                        name: "rollup_date".to_owned(),
+                        logical_type: "date32".to_owned(),
+                        native_type: "date".to_owned(),
+                        nullable: false,
+                        is_primary_key: true,
+                        unsupported_reason: None,
+                        classification_label: Some("public".to_owned()),
+                        description: None,
+                    }],
+                },
+                CatalogTableDto {
+                    id: Uuid::new_v4(),
+                    schema_name: "dbo".to_owned(),
+                    table_name: "StaticLookup".to_owned(),
+                    estimated_rows: Some(25),
+                    estimated_bytes: Some(2048),
+                    primary_key: vec!["code_id".to_owned()],
+                    foreign_keys: vec![],
+                    description: None,
+                    columns: vec![CatalogColumnDto {
+                        id: Uuid::new_v4(),
+                        ordinal: 0,
+                        name: "code_id".to_owned(),
+                        logical_type: "int64".to_owned(),
+                        native_type: "bigint".to_owned(),
+                        nullable: false,
+                        is_primary_key: true,
+                        unsupported_reason: None,
+                        classification_label: Some("public".to_owned()),
+                        description: None,
+                    }],
+                },
+            ],
+        )
+        .await
+        .expect("register snapshot");
+
+    let (st, sink) = send_json(
+        &app,
+        Method::POST,
+        "/api/sinks",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "encounters-ch",
+            "kind": "clickhouse",
+            "config": { "endpoint": "http://clickhouse.internal:8123", "database": "analytics" }
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{sink}");
+    let sink_id: Uuid = serde_json::from_value(sink["id"].clone()).expect("sink id");
+
+    let (st, pol) = send_json(
+        &app,
+        Method::POST,
+        "/api/policies",
+        Some(&steward_tok),
+        Some(json!({
+            "name": "encounters-incremental-policy",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "environment": PolicyEnvironment::ProdAnalytics,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pol}");
+    let policy_id: Uuid = serde_json::from_value(pol["id"].clone()).expect("policy id");
+
+    let keep_col = |name: &str, label: ClassificationLabel| PolicyColumnRule {
+        column: name.to_owned(),
+        action: ColumnAction::Keep,
+        classification: Some(label),
+        key_name: None,
+        transform_params: None,
+        comment: None,
+        preset_id: None,
+        entity_type: None,
+        fk_override: false,
+    };
+
+    let def = PolicyDefinition {
+        tables: vec![
+            PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "Encounters".to_owned(),
+                mode: TableMode::Incremental,
+                incremental: Some(PolicyIncrementalConfig {
+                    watermark_column: "admit_date".to_owned(),
+                    write_strategy: IncrementalWriteStrategy::Upsert,
+                    lookback_seconds: Some(300),
+                }),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![
+                    keep_col("encounter_id", ClassificationLabel::Public),
+                    keep_col("admit_date", ClassificationLabel::PhiQuasi),
+                ],
+                rows: vec![],
+            },
+            PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "SequenceLog".to_owned(),
+                mode: TableMode::Incremental,
+                incremental: Some(PolicyIncrementalConfig {
+                    watermark_column: "seq_id".to_owned(),
+                    write_strategy: IncrementalWriteStrategy::Upsert,
+                    lookback_seconds: Some(0),
+                }),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![keep_col("seq_id", ClassificationLabel::Public)],
+                rows: vec![],
+            },
+            PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "DailyRollups".to_owned(),
+                mode: TableMode::Incremental,
+                incremental: Some(PolicyIncrementalConfig {
+                    watermark_column: "rollup_date".to_owned(),
+                    write_strategy: IncrementalWriteStrategy::Upsert,
+                    lookback_seconds: Some(0),
+                }),
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![keep_col("rollup_date", ClassificationLabel::Public)],
+                rows: vec![],
+            },
+            PolicyTableRule {
+                schema_name: "dbo".to_owned(),
+                table_name: "StaticLookup".to_owned(),
+                mode: TableMode::default(),
+                incremental: None,
+                entity_type: None,
+                entity_key_column: None,
+                columns: vec![keep_col("code_id", ClassificationLabel::Public)],
+                rows: vec![],
+            },
+        ],
+        subsetting: None,
+        virtual_foreign_keys: Vec::new(),
+    };
+
+    let (st, ver) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions"),
+        Some(&steward_tok),
+        Some(json!({ "definition": def })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ver}");
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/submit"),
+        Some(&steward_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = send_json(
+        &app,
+        Method::POST,
+        &format!("/api/policies/{policy_id}/versions/1/approve"),
+        Some(&approver_tok),
+        Some(json!({ "comment": "approved" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, pipe) = send_json(
+        &app,
+        Method::POST,
+        "/api/pipelines",
+        Some(&operator_tok),
+        Some(json!({
+            "name": "encounters-inc-pipeline",
+            "connection_id": conn_id,
+            "sink_id": sink_id,
+            "policy_id": policy_id,
+            "policy_version": 1,
+            "target_mode": "lake"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{pipe}");
+    let pipeline_id: Uuid = serde_json::from_value(pipe["id"].clone()).expect("pipeline id");
+
+    // 1. Viewer lacks pipelines:manage -> 403 Forbidden.
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/pipelines/{pipeline_id}/watermarks/dbo/Encounters"),
+        Some(&viewer_tok),
+        Some(json!({ "watermark_value": "2026-12-25T00:00:00Z" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 2. Operator can set an initial cursor when no prior TableWatermark row exists.
+    let (st, created) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/pipelines/{pipeline_id}/watermarks/dbo/Encounters"),
+        Some(&operator_tok),
+        Some(json!({
+            "watermark_value": "2026-12-26 18:40:00",
+            "reason": "Seed initial watermark"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{created}");
+    assert_eq!(created["watermark_column"], "admit_date");
+    assert_eq!(created["watermark_type"], "timestamp_microsecond");
+    assert_eq!(created["watermark_value"], "2026-12-26T18:40:00Z");
+    assert_eq!(created["last_delta_rows"], 0);
+
+    // 3. Operator can rewind an existing cursor and canonicalize offset timestamp to UTC.
+    let (st, rewound) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/pipelines/{pipeline_id}/watermarks/dbo/Encounters"),
+        Some(&operator_tok),
+        Some(json!({
+            "watermark_value": "2026-12-25T05:00:00+05:00",
+            "reason": "Backfill corrected encounter records from Dec 25"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rewound}");
+    assert_eq!(rewound["watermark_value"], "2026-12-25T00:00:00Z");
+
+    // 4. Integer and date32 watermarks parse & canonicalize; malformed values return HTTP 400.
+    let (st, seq_wm) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/pipelines/{pipeline_id}/watermarks/dbo/SequenceLog"),
+        Some(&operator_tok),
+        Some(json!({ "watermark_value": "  0042  " })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{seq_wm}");
+    assert_eq!(seq_wm["watermark_value"], "42");
+    assert_eq!(seq_wm["watermark_type"], "int64");
+
+    let (st, bad_int) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/pipelines/{pipeline_id}/watermarks/dbo/SequenceLog"),
+        Some(&operator_tok),
+        Some(json!({ "watermark_value": "not-an-integer" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_int}");
+
+    let (st, date_wm) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/pipelines/{pipeline_id}/watermarks/dbo/DailyRollups"),
+        Some(&operator_tok),
+        Some(json!({ "watermark_value": "2026-12-25" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{date_wm}");
+    assert_eq!(date_wm["watermark_value"], "2026-12-25");
+
+    let (st, bad_date) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/pipelines/{pipeline_id}/watermarks/dbo/DailyRollups"),
+        Some(&operator_tok),
+        Some(json!({ "watermark_value": "2026-13-45" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_date}");
+
+    let (st, bad_ts) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/pipelines/{pipeline_id}/watermarks/dbo/Encounters"),
+        Some(&operator_tok),
+        Some(json!({ "watermark_value": "yesterday" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_ts}");
+
+    let (st, empty_val) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/pipelines/{pipeline_id}/watermarks/dbo/Encounters"),
+        Some(&operator_tok),
+        Some(json!({ "watermark_value": "   " })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{empty_val}");
+
+    // 5. Reject non-incremental table mode with HTTP 400.
+    let (st, non_inc) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/pipelines/{pipeline_id}/watermarks/dbo/StaticLookup"),
+        Some(&operator_tok),
+        Some(json!({ "watermark_value": "10" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{non_inc}");
+
+    // 6. Reject unknown JSON fields (deny_unknown_fields).
+    let (st, unknown_field) = send_json(
+        &app,
+        Method::PUT,
+        &format!("/api/pipelines/{pipeline_id}/watermarks/dbo/Encounters"),
+        Some(&operator_tok),
+        Some(json!({
+            "watermark_value": "2026-12-25T00:00:00Z",
+            "unexpected": true
+        })),
+    )
+    .await;
+    assert!(
+        st == StatusCode::BAD_REQUEST || st == StatusCode::UNPROCESSABLE_ENTITY,
+        "expected 400/422 for unknown field, got {st}: {unknown_field}"
+    );
+
+    // 7. Verify audit log records `pipeline.watermark_updated` with previous, new, and reason.
+    let (st, audit_resp) = send_json(
+        &app,
+        Method::GET,
+        "/api/audit?action=pipeline.watermark_updated",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{audit_resp}");
+    let entries = audit_resp["entries"].as_array().expect("audit entries");
+    let rewind_entry = entries
+        .iter()
+        .find(|e| {
+            e["metadata"]["schema_name"] == "dbo"
+                && e["metadata"]["table_name"] == "Encounters"
+                && e["metadata"]["new_watermark"] == "2026-12-25T00:00:00Z"
+        })
+        .expect("rewind audit entry");
+    assert_eq!(
+        rewind_entry["metadata"]["previous_watermark"],
+        "2026-12-26T18:40:00Z"
+    );
+    assert_eq!(
+        rewind_entry["metadata"]["reason"],
+        "Backfill corrected encounter records from Dec 25"
+    );
+}

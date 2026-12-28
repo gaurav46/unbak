@@ -410,13 +410,13 @@ def find_latest_main_container_build_start(
     fetcher: JsonFetcher = _default_fetch_json,
     timeout: int = REQUEST_TIMEOUT_SECONDS,
 ) -> datetime | None:
-    """Return the earliest started_at among successful container jobs in the latest successful main push CI run."""
+    """Return the earliest started_at among successful container jobs in the latest completed main push CI run."""
     base = api_url.rstrip("/")
     runs_query = urllib.parse.urlencode(
         {
             "branch": branch,
             "event": "push",
-            "status": "success",
+            "status": "completed",
             "per_page": RUNS_PER_PAGE,
         }
     )
