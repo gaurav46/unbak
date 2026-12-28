@@ -7,6 +7,7 @@ const ROOT = process.cwd();
 const IGNORED_DIRS = new Set([
   'node_modules',
   'dist',
+  'public',
   'coverage',
   'test-results',
   'playwright-report',
@@ -57,7 +58,8 @@ console.log(`Linting ${files.length} files across ${batches.length} ESLint batch
 const eslintBin = join(ROOT, 'node_modules', '.bin', 'eslint');
 for (let i = 0; i < batches.length; i += 1) {
   const batch = batches[i];
-  execFileSync(eslintBin, ['--max-warnings', '0', ...batch], {
+  console.log(`  Batch ${i + 1}/${batches.length} (${batch.length} files)...`);
+  execFileSync(eslintBin, ['--max-warnings', '0', '--no-warn-ignored', ...batch], {
     stdio: 'inherit',
   });
 }
