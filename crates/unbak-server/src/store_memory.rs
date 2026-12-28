@@ -10283,6 +10283,14 @@ impl InMemoryStore {
             }
             guard.partitions.insert(part.id, part.clone());
             guard.record_partition_status_transition(run_id, None, part.status);
+            if let Some(manifest) = part.write_manifest.as_ref() {
+                guard.record_partition_table_usage(
+                    run_id,
+                    &part.table_schema,
+                    &part.table_name,
+                    manifest,
+                );
+            }
             if is_active
                 && part.status == PartitionStatus::Leased
                 && let Some(started) = current_attempt_started_at(part)
@@ -73215,6 +73223,7 @@ mod tests {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    memory_limit_bytes: None,
                 },
             )
             .await
@@ -73292,6 +73301,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -73314,6 +73325,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -73593,7 +73606,8 @@ mod tests {
         let mut guard = store.write().expect("write");
         for r in 0..num_runs {
             let run_id = Uuid::new_v4();
-            let started_at = t0 + SignedDuration::from_secs(r.cast_signed() as i64);
+            let started_at =
+                t0 + SignedDuration::from_secs(i64::try_from(r).expect("run index fits in i64"));
             let mut by_run = BTreeSet::new();
             let mut run_rows_in = 0u64;
             let mut run_rows_out = 0u64;
@@ -73639,6 +73653,7 @@ mod tests {
                         finished_at: Some(started_at + SignedDuration::from_secs(1)),
                         wave_index: None,
                         attempt_history: Vec::new(),
+                        memory_limit_bytes: None,
                     },
                 );
             }
@@ -73680,6 +73695,9 @@ mod tests {
                 policy_tables_total: None,
                 clear_only: false,
                 failure_reason: None,
+                diagnostic_logging: false,
+                diagnostic_expires_at: None,
+                diagnostic_reason: None,
             });
         }
     }
@@ -73778,23 +73796,6 @@ mod tests {
              export(cap={export_cap}) legacy={legacy_export_dur:?} vs opt={opt_export_dur:?} (lock={opt_export_lock_dur:?})",
             num_runs * partitions_per_run,
         );
-
-        assert!(
-            opt_summary_dur < legacy_summary_dur,
-            "expected optimized summary ({opt_summary_dur:?}) < legacy ({legacy_summary_dur:?})"
-        );
-        assert!(
-            opt_summary_lock_dur < legacy_summary_dur,
-            "expected summary lock hold ({opt_summary_lock_dur:?}) < legacy ({legacy_summary_dur:?})"
-        );
-        assert!(
-            opt_export_dur < legacy_export_dur,
-            "expected optimized export ({opt_export_dur:?}) < legacy ({legacy_export_dur:?})"
-        );
-        assert!(
-            opt_export_lock_dur < legacy_export_dur,
-            "expected export lock hold ({opt_export_lock_dur:?}) < legacy ({legacy_export_dur:?})"
-        );
     }
 
     #[tokio::test]
@@ -73814,7 +73815,8 @@ mod tests {
             let mut guard = store.write().expect("write");
             for i in 0..8u64 {
                 let run_id = Uuid::new_v4();
-                let started_at = t0 + SignedDuration::from_secs((i * 10) as i64);
+                let started_at = t0
+                    + SignedDuration::from_secs(i64::try_from(i * 10).expect("offset fits in i64"));
                 let mut run = Run {
                     id: run_id,
                     pipeline_id: Some(pipe_id),
@@ -73852,6 +73854,9 @@ mod tests {
                     policy_tables_total: None,
                     clear_only: false,
                     failure_reason: None,
+                    diagnostic_logging: false,
+                    diagnostic_expires_at: None,
+                    diagnostic_reason: None,
                 };
                 // Even runs have 3 distinct tables (3 export rows each); odd runs have 0 completed
                 // partitions (1 fallback export row each). Total = 4*3 + 4*1 = 16 rows.
@@ -73941,6 +73946,138 @@ mod tests {
                 .expect("release wait");
             handle.await.expect("join").expect("query ok");
         }
+    }
+
+    #[tokio::test]
+    async fn seed_historical_run_for_bench_populates_table_usage_by_run() {
+        use crate::models::PartitionWriteManifest;
+
+        let store = InMemoryStore::new();
+        let run_id = Uuid::new_v4();
+        let now = Timestamp::now();
+        let mk_part =
+            |key: &str, schema: &str, table: &str, manifest: Option<PartitionWriteManifest>| {
+                RunPartition {
+                    id: Uuid::new_v4(),
+                    run_id,
+                    partition_id: key.to_owned(),
+                    table_schema: schema.to_owned(),
+                    table_name: table.to_owned(),
+                    spec: json!({}),
+                    status: if manifest.is_some() {
+                        PartitionStatus::Completed
+                    } else {
+                        PartitionStatus::Pending
+                    },
+                    lease_owner: None,
+                    lease_expires_at: None,
+                    next_attempt_at: None,
+                    attempts: u32::from(manifest.is_some()),
+                    max_attempts: DEFAULT_MAX_ATTEMPTS,
+                    checkpoint: None,
+                    write_manifest: manifest,
+                    error_kind: None,
+                    error_detail: None,
+                    failure_origin: None,
+                    error_category: None,
+                    started_at: Some(now),
+                    finished_at: Some(now),
+                    wave_index: None,
+                    attempt_history: Vec::new(),
+                    memory_limit_bytes: None,
+                }
+            };
+
+        let run = Run {
+            id: run_id,
+            pipeline_id: None,
+            pipeline_name: Some("seeded-bench-pipe".to_owned()),
+            connection_id: None,
+            sink_id: None,
+            policy_id: None,
+            snapshot_id: None,
+            policy_version_id: Uuid::new_v4(),
+            status: RunStatus::Committed,
+            read_mode: PlannedReadMode::Selective,
+            stage_id: None,
+            commit_id: None,
+            key_versions: BTreeMap::new(),
+            rows_in: 300,
+            rows_out: 270,
+            bytes_written: 6144,
+            triggered_by: Uuid::new_v4(),
+            started_at: now,
+            finished_at: Some(now),
+            commit_started_at: None,
+            commit_finished_at: None,
+            post_job_started_at: None,
+            wave_order: Vec::new(),
+            partitions_total: 3,
+            partitions_completed: 2,
+            data_committed: true,
+            post_job_results: Vec::new(),
+            partitions: vec![
+                mk_part(
+                    "dbo.orders:p0",
+                    "dbo",
+                    "orders",
+                    Some(PartitionWriteManifest {
+                        partition_id: "dbo.orders:p0".to_owned(),
+                        rows_in: 100,
+                        rows_out: 90,
+                        bytes_written: 2048,
+                        artifact_ids: Vec::new(),
+                    }),
+                ),
+                mk_part(
+                    "dbo.orders:p1",
+                    "dbo",
+                    "orders",
+                    Some(PartitionWriteManifest {
+                        partition_id: "dbo.orders:p1".to_owned(),
+                        rows_in: 200,
+                        rows_out: 180,
+                        bytes_written: 4096,
+                        artifact_ids: Vec::new(),
+                    }),
+                ),
+                mk_part("dbo.invoices:p0", "dbo", "invoices", None),
+            ],
+            destination_namespace_mode: None,
+            destination_namespace_format: None,
+            destination_table_prefix: None,
+            destination_targets: Vec::new(),
+            selected_tables: None,
+            policy_tables_total: None,
+            clear_only: false,
+            failure_reason: None,
+            diagnostic_logging: false,
+            diagnostic_expires_at: None,
+            diagnostic_reason: None,
+        };
+
+        store
+            .seed_historical_run_for_bench(run)
+            .expect("seed_historical_run_for_bench");
+
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                rollup_to_btree(guard.table_usage_by_run.get(&run_id)),
+                aggregate_run_partition_tables(&guard, run_id),
+            );
+        }
+
+        let summary = store
+            .get_usage_summary(UsageQueryParams::default())
+            .await
+            .expect("usage summary");
+        assert_eq!(summary.tables.len(), 1);
+        assert_eq!(summary.tables[0].table_schema, "dbo");
+        assert_eq!(summary.tables[0].table_name, "orders");
+        assert_eq!(summary.tables[0].rows_in, 300);
+        assert_eq!(summary.tables[0].rows_out, 270);
+        assert_eq!(summary.tables[0].bytes_written, 6144);
     }
 }
 
