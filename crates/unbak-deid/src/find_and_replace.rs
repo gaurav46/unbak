@@ -15,6 +15,7 @@ use unbak_policy::{
     MAX_FIND_REPLACE_LITERAL_BYTES, MAX_FIND_REPLACE_REPLACEMENT_BYTES, PolicyError,
     compile_find_and_replace_regex,
 };
+use zeroize::Zeroizing;
 
 /// Maximum UTF-8 byte length allowed for a single `find_and_replace` output cell (1 MiB).
 pub const MAX_FIND_REPLACE_OUTPUT_BYTES: usize = 1_048_576;
@@ -222,7 +223,7 @@ pub fn find_and_replace_array_compiled(
         DataType::Utf8 => {
             let s = downcast::<StringArray>(arr, column, "find_and_replace")?;
             let mut builder = StringBuilder::with_capacity(s.len(), s.values().len());
-            let mut scratch = String::new();
+            let mut scratch = Zeroizing::new(String::new());
             let mut total_bytes: usize = 0;
             for i in 0..s.len() {
                 if s.is_null(i) {
@@ -256,7 +257,7 @@ pub fn find_and_replace_array_compiled(
         DataType::LargeUtf8 => {
             let s = downcast::<LargeStringArray>(arr, column, "find_and_replace")?;
             let mut builder = LargeStringBuilder::with_capacity(s.len(), s.values().len());
-            let mut scratch = String::new();
+            let mut scratch = Zeroizing::new(String::new());
             for i in 0..s.len() {
                 if s.is_null(i) {
                     builder.append_null();
