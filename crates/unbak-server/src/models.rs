@@ -1038,6 +1038,90 @@ pub struct ConfirmPasswordResetResponse {
     pub revoked_sessions: u32,
 }
 
+/// Workspace-level self-service registration policy returned by `GET /api/settings/signup` and
+/// `PUT /api/settings/signup`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WorkspaceSignupSettings {
+    /// Whether self-service account registration is enabled on the sign-in screen.
+    pub enabled: bool,
+    /// Normalized lowercase email domains permitted to self-register (exact domain match).
+    pub allowed_domains: Vec<String>,
+    /// Non-high-risk RBAC role slug automatically assigned to self-registered accounts.
+    pub default_role: String,
+    /// Timestamp of the last policy update, or `None` if still at initial defaults.
+    pub updated_at: Option<Timestamp>,
+}
+
+impl Default for WorkspaceSignupSettings {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            allowed_domains: Vec::new(),
+            default_role: Role::Viewer.as_str().to_owned(),
+            updated_at: None,
+        }
+    }
+}
+
+/// Admin request body for `PUT /api/settings/signup`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct UpdateWorkspaceSignupSettingsRequest {
+    /// Whether self-service account registration should be enabled.
+    pub enabled: bool,
+    /// Allowed corporate email domains (normalized lowercase, exact domain match).
+    #[serde(default)]
+    pub allowed_domains: Vec<String>,
+    /// Default non-high-risk RBAC role slug assigned to newly registered accounts.
+    pub default_role: String,
+}
+
+/// Public response returned by `GET /api/auth/signup/status`.
+///
+/// Intentionally omits `allowed_domains` and `default_role` so unauthenticated callers cannot
+/// enumerate internal workspace policies.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignupStatusResponse {
+    /// Whether self-service registration is currently enabled.
+    pub enabled: bool,
+}
+
+/// Public request body for `POST /api/auth/signup`.
+///
+/// Accepts either `pqc_encrypted_password` (ML-KEM-768 + AES-256-GCM) or plaintext `password`
+/// over TLS. Custom [`fmt::Debug`] redacts all credential fields.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SignupRequest {
+    /// Full display name for the new account.
+    pub display_name: String,
+    /// Work email address (must match an allowed domain in the workspace signup policy).
+    pub email: String,
+    /// Desired local login username (`^[A-Za-z0-9._-]{2,64}$`).
+    pub username: String,
+    /// Optional plaintext password over TLS (redacted in logs).
+    #[serde(default)]
+    pub password: Option<String>,
+    /// Optional FIPS 203 `ML-KEM-768 + AES-256-GCM` encapsulated password envelope.
+    #[serde(default)]
+    pub pqc_encrypted_password: Option<PqcEncryptedEnvelope>,
+}
+
+impl fmt::Debug for SignupRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SignupRequest")
+            .field("display_name", &self.display_name)
+            .field("email", &self.email)
+            .field("username", &self.username)
+            .field("password", &"<redacted>")
+            .field(
+                "pqc_encrypted_password",
+                &self.pqc_encrypted_password.as_ref().map(|e| &e.key_id),
+            )
+            .finish()
+    }
+}
+
 /// Request body for `POST /api/users/{id}/reset-password` (Admin-only).
 ///
 /// Custom [`fmt::Debug`] redacts all credential fields.

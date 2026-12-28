@@ -146,6 +146,23 @@ struct ServerArgs {
     /// discovered snapshot, 4 catalog tables, and 5 masked classification suggestions) at startup.
     #[arg(long, default_value_t = false)]
     seed_sample_dataset: bool,
+
+    /// Enable opt-in self-service account registration on the sign-in screen (default: false).
+    /// Requires at least one `--signup-allowed-domain` (or `UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS`).
+    /// Falls back to `UNBAK_SIGNUP_ENABLED` when omitted.
+    #[arg(long, default_value_t = false)]
+    signup_enabled: bool,
+
+    /// Allowed corporate email domain for self-service signup (repeatable, e.g.
+    /// `--signup-allowed-domain acme.com`). Falls back to `UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS`
+    /// (comma-separated) when omitted.
+    #[arg(long = "signup-allowed-domain")]
+    signup_allowed_domains: Vec<String>,
+
+    /// Default non-high-risk RBAC role slug assigned to self-registered users (default: `viewer`).
+    /// Falls back to `UNBAK_SIGNUP_DEFAULT_ROLE` when omitted.
+    #[arg(long)]
+    signup_default_role: Option<String>,
 }
 
 async fn bootstrap_account(
@@ -198,6 +215,9 @@ struct StorageEnvPresence {
     database_url_set: bool,
     db_max_connections_set: bool,
     public_url: Option<std::ffi::OsString>,
+    signup_enabled: Option<std::ffi::OsString>,
+    signup_allowed_domains: Option<std::ffi::OsString>,
+    signup_default_role: Option<std::ffi::OsString>,
 }
 
 impl StorageEnvPresence {
@@ -206,8 +226,102 @@ impl StorageEnvPresence {
             database_url_set: env_var_is_non_empty("DATABASE_URL"),
             db_max_connections_set: env_var_is_non_empty("UNBAK_DB_MAX_CONNECTIONS"),
             public_url: std::env::var_os("UNBAK_PUBLIC_URL"),
+            signup_enabled: std::env::var_os("UNBAK_SIGNUP_ENABLED"),
+            signup_allowed_domains: std::env::var_os("UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS"),
+            signup_default_role: std::env::var_os("UNBAK_SIGNUP_DEFAULT_ROLE"),
         }
     }
+}
+
+struct ResolvedStartupSignupConfig {
+    enabled: bool,
+    allowed_domains: Vec<String>,
+    default_role: Option<String>,
+}
+
+fn parse_env_bool(name: &str, raw_os: &std::ffi::OsStr) -> anyhow::Result<Option<bool>> {
+    let raw = raw_os
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid {name}: value must be valid UTF-8"))?
+        .trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    match raw.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Ok(Some(true)),
+        "false" | "0" | "no" => Ok(Some(false)),
+        _ => anyhow::bail!("invalid {name}: expected true/false (or 1/0, yes/no)"),
+    }
+}
+
+fn resolve_startup_signup_config(
+    args: &ServerArgs,
+    env_presence: &StorageEnvPresence,
+) -> anyhow::Result<Option<ResolvedStartupSignupConfig>> {
+    let env_enabled = match env_presence.signup_enabled.as_deref() {
+        Some(val) => parse_env_bool("UNBAK_SIGNUP_ENABLED", val)?,
+        None => None,
+    };
+    let env_domains: Option<Vec<String>> = match env_presence.signup_allowed_domains.as_deref() {
+        Some(val) => {
+            let raw = val.to_str().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "invalid UNBAK_SIGNUP_ALLOWED_EMAIL_DOMAINS: value must be valid UTF-8"
+                )
+            })?;
+            let parsed: Vec<String> = raw
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect();
+            if parsed.is_empty() {
+                None
+            } else {
+                Some(parsed)
+            }
+        }
+        None => None,
+    };
+    let env_default_role: Option<String> = match env_presence.signup_default_role.as_deref() {
+        Some(val) => {
+            let raw = val.to_str().ok_or_else(|| {
+                anyhow::anyhow!("invalid UNBAK_SIGNUP_DEFAULT_ROLE: value must be valid UTF-8")
+            })?;
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_owned())
+            }
+        }
+        None => None,
+    };
+
+    let any_configured = args.signup_enabled
+        || !args.signup_allowed_domains.is_empty()
+        || args.signup_default_role.is_some()
+        || env_enabled.is_some()
+        || env_domains.is_some()
+        || env_default_role.is_some();
+
+    if !any_configured {
+        return Ok(None);
+    }
+
+    let enabled = args.signup_enabled || env_enabled.unwrap_or(false);
+    let allowed_domains = if !args.signup_allowed_domains.is_empty() {
+        args.signup_allowed_domains.clone()
+    } else {
+        env_domains.unwrap_or_default()
+    };
+    let default_role = args.signup_default_role.clone().or(env_default_role);
+
+    Ok(Some(ResolvedStartupSignupConfig {
+        enabled,
+        allowed_domains,
+        default_role,
+    }))
 }
 
 fn resolve_startup_public_url(
@@ -443,6 +557,23 @@ where
                 );
             }
         }
+    }
+
+    if let Some(signup_cfg) = resolve_startup_signup_config(args, &env_presence)? {
+        let settings = store
+            .configure_startup_signup_settings(
+                signup_cfg.enabled,
+                signup_cfg.allowed_domains,
+                signup_cfg.default_role.as_deref(),
+            )
+            .await
+            .context("failed to configure startup self-service signup policy")?;
+        tracing::info!(
+            enabled = settings.enabled,
+            allowed_domains_count = settings.allowed_domains.len(),
+            default_role = %settings.default_role,
+            "configured startup workspace self-service signup policy"
+        );
     }
 
     if args.seed_sample_dataset {
@@ -830,6 +961,9 @@ mod tests {
             smtp_username: None,
             smtp_password_file: None,
             seed_sample_dataset: false,
+            signup_enabled: false,
+            signup_allowed_domains: Vec::new(),
+            signup_default_role: None,
         };
 
         let cases = [
@@ -1525,6 +1659,7 @@ mod tests {
                 database_url_set: true,
                 db_max_connections_set: true,
                 public_url: None,
+                ..StorageEnvPresence::default()
             },
         )
         .with_subscriber(subscriber)
@@ -2150,5 +2285,92 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn startup_signup_config_supports_cli_flags_env_fallback_and_rejects_high_risk_roles() {
+        // 1. CLI flags configure enabled signup with normalized domains and viewer default role.
+        let cli_args = ServerArgs::try_parse_from([
+            "unbak-server",
+            "--bind",
+            "127.0.0.1:0",
+            "--signup-enabled",
+            "--signup-allowed-domain",
+            "ACME.COM",
+            "--signup-allowed-domain",
+            "subsidiary.io",
+            "--signup-default-role",
+            "viewer",
+        ])
+        .expect("parse signup cli args");
+        let built = build_app_components_with_store_init_and_env(
+            &cli_args,
+            CancellationToken::new(),
+            || Ok(InMemoryStore::new()),
+            StorageEnvPresence::default(),
+        )
+        .await
+        .expect("build app with cli signup config");
+        let settings = built
+            .store
+            .get_signup_settings()
+            .await
+            .expect("get signup settings");
+        assert!(settings.enabled);
+        assert_eq!(settings.allowed_domains, vec!["acme.com", "subsidiary.io"]);
+        assert_eq!(settings.default_role, "viewer");
+
+        // 2. Environment variables configure signup when CLI flags are omitted.
+        let bare_args = ServerArgs::try_parse_from(["unbak-server", "--bind", "127.0.0.1:0"])
+            .expect("parse bare args");
+        let env_built = build_app_components_with_store_init_and_env(
+            &bare_args,
+            CancellationToken::new(),
+            || Ok(InMemoryStore::new()),
+            StorageEnvPresence {
+                signup_enabled: Some(std::ffi::OsString::from("true")),
+                signup_allowed_domains: Some(std::ffi::OsString::from(
+                    "corp.example.com, acme.com",
+                )),
+                signup_default_role: Some(std::ffi::OsString::from("viewer")),
+                ..StorageEnvPresence::default()
+            },
+        )
+        .await
+        .expect("build app with env signup config");
+        let env_settings = env_built
+            .store
+            .get_signup_settings()
+            .await
+            .expect("get env signup settings");
+        assert!(env_settings.enabled);
+        assert_eq!(
+            env_settings.allowed_domains,
+            vec!["corp.example.com", "acme.com"]
+        );
+        assert_eq!(env_settings.default_role, "viewer");
+
+        // 3. High-risk default role (admin) is rejected at startup.
+        let bad_role_args = ServerArgs::try_parse_from([
+            "unbak-server",
+            "--bind",
+            "127.0.0.1:0",
+            "--signup-enabled",
+            "--signup-allowed-domain",
+            "acme.com",
+            "--signup-default-role",
+            "admin",
+        ])
+        .expect("parse bad role args");
+        assert!(
+            build_app_components_with_store_init_and_env(
+                &bad_role_args,
+                CancellationToken::new(),
+                || Ok(InMemoryStore::new()),
+                StorageEnvPresence::default(),
+            )
+            .await
+            .is_err()
+        );
     }
 }

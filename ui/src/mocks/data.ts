@@ -44,6 +44,7 @@ import type {
   TransformPresetRecord,
   UserInvitation,
   UserProfile,
+  WorkspaceSignupSettings,
   WorkspaceSmtpSettings,
 } from '../api/types';
 import {
@@ -1239,6 +1240,7 @@ export interface MockState {
   notificationChannels: NotificationChannel[];
   notificationDeliveries: NotificationDelivery[];
   smtpSettings: WorkspaceSmtpSettings;
+  signupSettings: WorkspaceSignupSettings;
   auditCount: number;
 }
 
@@ -3326,6 +3328,12 @@ export function createInitialMockState(): MockState {
     notificationChannels,
     notificationDeliveries,
     smtpSettings,
+    signupSettings: {
+      enabled: false,
+      allowed_domains: [],
+      default_role: 'viewer',
+      updated_at: null,
+    },
     auditCount: 0,
   };
 }

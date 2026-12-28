@@ -4,7 +4,31 @@ import type {
   AcceptInvitationRequest,
   ConfirmPasswordResetRequest,
   RequestPasswordResetRequest,
+  SignupRequest,
 } from './types';
+
+export function useSignupStatus(enabled = true) {
+  return useQuery({
+    queryKey: ['auth', 'signup', 'status'],
+    enabled,
+    retry: false,
+    queryFn: ({ signal }) =>
+      apiCall('get', '/auth/signup/status', {
+        signal,
+        skipUnauthorizedHandler: true,
+      }),
+  });
+}
+
+export function useSignup() {
+  return useMutation({
+    mutationFn: (body: SignupRequest) =>
+      apiCall('post', '/auth/signup', {
+        body,
+        skipUnauthorizedHandler: true,
+      }),
+  });
+}
 
 export function useValidateInvitation(token: string) {
   return useQuery({

@@ -476,6 +476,21 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/auth/signup/status",
+        json!({
+            "get": op("getSignupStatus", "auth", "Check whether opt-in self-service account registration is enabled", false, json!([]), None, "200", ref_schema("SignupStatusResponse"))
+        }),
+    );
+    add(
+        "/api/auth/signup",
+        json!({
+            "post": with_429_response(
+                op("signup", "auth", "Self-register a new account with an allowed corporate email domain and ML-KEM-768 encrypted password", false, json!([]), Some(req_body("SignupRequest")), "201", ref_schema("LoginResponse")),
+                "Authentication concurrency limit reached; retry shortly",
+            )
+        }),
+    );
+    add(
         "/api/auth/password-reset/status",
         json!({
             "get": op("getPasswordResetStatus", "auth", "Check whether workspace SMTP relay is active for self-service password recovery", false, json!([]), None, "200", ref_schema("PasswordResetStatusResponse"))
@@ -2424,6 +2439,13 @@ fn build_paths() -> Value {
         }),
     );
     add(
+        "/api/settings/signup",
+        json!({
+            "get": op("getWorkspaceSignupSettings", "users", "Fetch workspace self-service signup policy (users:manage)", true, json!([]), None, "200", ref_schema("WorkspaceSignupSettings")),
+            "put": op("updateWorkspaceSignupSettings", "users", "Update workspace self-service signup policy and allowed email domains (users:manage)", true, json!([]), Some(req_body("UpdateWorkspaceSignupSettingsRequest")), "200", ref_schema("WorkspaceSignupSettings"))
+        }),
+    );
+    add(
         "/api/notifications/smtp",
         json!({
             "get": op(
@@ -3201,6 +3223,57 @@ fn build_schemas() -> Value {
             "properties": {
                 "password": { "type": ["string", "null"], "format": "password" },
                 "pqc_encrypted_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "SignupStatusResponse",
+        json!({
+            "type": "object",
+            "required": ["enabled"],
+            "properties": {
+                "enabled": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
+        "SignupRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["display_name", "email", "username"],
+            "properties": {
+                "display_name": { "type": "string" },
+                "email": { "type": "string", "format": "email" },
+                "username": { "type": "string" },
+                "password": { "type": ["string", "null"], "writeOnly": true },
+                "pqc_encrypted_password": { "oneOf": [ref_schema("PqcEncryptedEnvelope"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "WorkspaceSignupSettings",
+        json!({
+            "type": "object",
+            "required": ["enabled", "allowed_domains", "default_role"],
+            "properties": {
+                "enabled": { "type": "boolean" },
+                "allowed_domains": { "type": "array", "items": { "type": "string" } },
+                "default_role": { "type": "string" },
+                "updated_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "UpdateWorkspaceSignupSettingsRequest",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["enabled", "default_role"],
+            "properties": {
+                "enabled": { "type": "boolean" },
+                "allowed_domains": { "type": "array", "items": { "type": "string" } },
+                "default_role": { "type": "string" }
             }
         }),
     );

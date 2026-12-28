@@ -152,6 +152,7 @@ import type {
   SecretRef,
   SecretUsageRef,
   SensitivityRecommendationGroup,
+  SignupRequest,
   ClearPipelineRequest,
   StartRunRequest,
   SubsetEstimateProvenance,
@@ -182,6 +183,7 @@ import type {
   UpdateSinkRequest,
   UpdateTransformPresetRequest,
   UpdateUserRequest,
+  UpdateWorkspaceSignupSettingsRequest,
   UpdateWorkspaceSmtpSettingsRequest,
   UsageSummaryResponse,
   RequestPasswordResetRequest,
@@ -262,6 +264,7 @@ interface MockStateSyncSnapshot {
   notificationChannels: MockState['notificationChannels'];
   notificationDeliveries: MockState['notificationDeliveries'];
   smtpSettings: MockState['smtpSettings'];
+  signupSettings?: MockState['signupSettings'];
 }
 
 function serializeStateSync(): MockStateSyncSnapshot {
@@ -343,6 +346,10 @@ function serializeStateSync(): MockStateSyncSnapshot {
     })),
     notificationDeliveries: state.notificationDeliveries.map((d) => ({ ...d })),
     smtpSettings: { ...state.smtpSettings },
+    signupSettings: {
+      ...state.signupSettings,
+      allowed_domains: [...state.signupSettings.allowed_domains],
+    },
   };
 }
 
@@ -398,6 +405,12 @@ function applyStateSync(raw: unknown, revokedUserIds: readonly string[]): void {
   }
   if (snap.smtpSettings) {
     state.smtpSettings = { ...snap.smtpSettings };
+  }
+  if (snap.signupSettings) {
+    state.signupSettings = {
+      ...snap.signupSettings,
+      allowed_domains: [...snap.signupSettings.allowed_domains],
+    };
   }
   for (const uid of revokedUserIds) {
     revokeUserTokens(uid);
@@ -3822,6 +3835,128 @@ export const handlers: HttpHandler[] = [
       };
     },
     { public: true },
+  ),
+  route(
+    'get',
+    '/auth/signup/status',
+    () => ({
+      enabled: state.signupSettings.enabled,
+    }),
+    { public: true },
+  ),
+  route(
+    'post',
+    '/auth/signup',
+    async ({ request }) => {
+      if (!state.signupSettings.enabled) {
+        throw forbidden(
+          'Self-service registration is currently disabled. Contact a workspace administrator for an invitation.',
+        );
+      }
+      const body = await jsonBody<SignupRequest>(request);
+      const displayName = body.display_name?.trim() ?? '';
+      if (!displayName || displayName.length > 128) {
+        throw validation('display_name must be between 1 and 128 characters');
+      }
+      const username = body.username?.trim() ?? '';
+      if (username.length < 2 || username.length > 64 || !/^[A-Za-z0-9._-]+$/.test(username)) {
+        throw validation(
+          'username must be 2-64 characters containing only ASCII letters, digits, `.`, `_`, or `-`',
+        );
+      }
+      const email = body.email?.trim() ?? '';
+      const atIdx = email.lastIndexOf('@');
+      if (atIdx <= 0 || atIdx !== email.indexOf('@') || !email.slice(atIdx + 1).includes('.')) {
+        throw validation('email must be a valid email address');
+      }
+      const domain = email.slice(atIdx + 1).toLowerCase();
+      if (!state.signupSettings.allowed_domains.includes(domain)) {
+        throw forbidden(
+          'This email domain is not permitted for self-service registration. Contact a workspace administrator for access.',
+        );
+      }
+      const { password, transport } = await resolvePasswordInput(
+        `auth.signup:${username}`,
+        body.pqc_encrypted_password,
+        body.password,
+      );
+      if (password.length < 8 || password.length > 256) {
+        throw validation('password must be between 8 and 256 characters');
+      }
+      const roleRec = state.roles.find((r) => r.name === state.signupSettings.default_role);
+      if (!roleRec) {
+        throw forbidden('Self-service registration is unavailable.');
+      }
+      const highRiskPerms = new Set(
+        PERMISSION_CATALOG.filter((p) => p.high_risk).map((p) => p.permission),
+      );
+      if (
+        roleRec.name === 'admin' ||
+        roleRec.name === 'approver' ||
+        roleRec.permissions.some((p) => highRiskPerms.has(p))
+      ) {
+        throw forbidden(
+          'Self-service registration is unavailable because the configured default role is not permitted.',
+        );
+      }
+      if (
+        state.users.some(
+          (u) =>
+            u.username.toLowerCase() === username.toLowerCase() ||
+            (u.email?.toLowerCase() ?? '') === email.toLowerCase(),
+        )
+      ) {
+        throw conflict('An account with this username or email already exists.');
+      }
+
+      const nowIso = new Date().toISOString();
+      const created = {
+        id: nextMockId(MOCK_ID_KIND.user),
+        username,
+        display_name: displayName,
+        email,
+        roles: [roleRec.name],
+        permission_overrides: [] as PermissionOverride[],
+        active: true,
+        created_at: nowIso,
+        password,
+      };
+      state.users.push(created);
+
+      const accessToken = `unbak_pqt_mock_${created.username}_${state.tokens.size + 1}`;
+      state.tokens.set(accessToken, created.id);
+      const expiresAt = new Date(Date.now() + 8 * 3600 * 1000).toISOString();
+      registerMockInteractiveSession(accessToken, created.id, {
+        device: 'Chrome 134 on macOS',
+        clientIp: '10.24.8.14',
+        expiresAt,
+      });
+      const profile = toProfile(created, state);
+      await appendMockAuditEntry(state, {
+        actor_id: profile.id,
+        actor_role: primaryRoleOf(profile),
+        action: 'user.signup',
+        resource_kind: 'user',
+        resource_id: profile.id,
+        metadata: {
+          user_id: profile.id,
+          username: profile.username,
+          email_domain: domain,
+          roles: profile.roles,
+          transport_crypto: transport,
+          high_risk: false,
+        },
+      });
+      return {
+        access_token: accessToken,
+        token_type: 'Bearer',
+        expires_at: expiresAt,
+        pqc_transport: transport,
+        token_signature_algorithm: PQC_SIG_ALGORITHM,
+        user: profile,
+      };
+    },
+    { public: true, status: 201 },
   ),
   route(
     'get',
@@ -13508,6 +13643,85 @@ export const handlers: HttpHandler[] = [
       }
       throw err;
     }
+  }),
+  route('get', '/settings/signup', ({ caller }) => {
+    requirePermission(caller, 'users:manage');
+    return {
+      ...state.signupSettings,
+      allowed_domains: [...state.signupSettings.allowed_domains],
+    };
+  }),
+  route('put', '/settings/signup', async ({ request, caller }) => {
+    requirePermission(caller, 'users:manage');
+    const body = await jsonBody<UpdateWorkspaceSignupSettingsRequest>(request);
+    const rawDomains = body.allowed_domains ?? [];
+    const deduped: string[] = [];
+    for (const raw of rawDomains) {
+      const stripped = raw.trim().replace(/^@/, '').trim().toLowerCase();
+      if (
+        !stripped ||
+        stripped.length > 253 ||
+        /\s/.test(stripped) ||
+        !stripped.includes('.') ||
+        !stripped
+          .split('.')
+          .every(
+            (label) =>
+              label.length >= 1 &&
+              label.length <= 63 &&
+              /^[a-z0-9](?:[a-z0-9-]*[a-z0-9])?$/.test(label),
+          )
+      ) {
+        throw validation(`allowed email domain \`${stripped || raw}\` is invalid`);
+      }
+      if (!deduped.includes(stripped)) {
+        deduped.push(stripped);
+      }
+    }
+    if (body.enabled && deduped.length === 0) {
+      throw validation(
+        'at least one allowed email domain is required when self-service signup is enabled',
+      );
+    }
+    const defaultRole = body.default_role?.trim() ?? '';
+    const roleRec = state.roles.find((r) => r.name === defaultRole);
+    if (!roleRec) {
+      throw validation(`default signup role \`${defaultRole}\` does not exist`);
+    }
+    const highRiskPerms = new Set(
+      PERMISSION_CATALOG.filter((p) => p.high_risk).map((p) => p.permission),
+    );
+    if (
+      roleRec.name === 'admin' ||
+      roleRec.name === 'approver' ||
+      roleRec.permissions.some((p) => highRiskPerms.has(p))
+    ) {
+      throw validation(
+        `high-risk role \`${defaultRole}\` cannot be assigned as the default self-service signup role`,
+      );
+    }
+    state.signupSettings = {
+      enabled: Boolean(body.enabled),
+      allowed_domains: deduped,
+      default_role: roleRec.name,
+      updated_at: new Date().toISOString(),
+    };
+    await appendMockAuditEntry(state, {
+      actor_id: caller.id,
+      actor_role: primaryRoleOf(caller),
+      action: 'settings.signup.update',
+      resource_kind: 'signup_settings',
+      resource_id: 'workspace',
+      metadata: {
+        enabled: state.signupSettings.enabled,
+        allowed_domains: state.signupSettings.allowed_domains,
+        default_role: state.signupSettings.default_role,
+      },
+    });
+    return {
+      ...state.signupSettings,
+      allowed_domains: [...state.signupSettings.allowed_domains],
+    };
   }),
   route('get', '/notifications/smtp', ({ caller }) => {
     requirePermission(caller, 'notifications:manage');

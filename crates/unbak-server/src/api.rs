@@ -76,19 +76,21 @@ use crate::models::{
     RevokeSessionsResponse, RevokeUserInvitationResponse, RoleRecord, RotatePqcKeysRequest,
     RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode, RunPartition,
     RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary,
-    SecretRef, SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry,
-    SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus,
-    SystemStatusResponse, TableWatermark, TableWatermarkListResponse, TestConnectionRequest,
-    TestNotificationChannelDraftRequest, TestNotificationChannelDraftResponse, TestSinkRequest,
-    TestWorkspaceSmtpSettingsRequest, TestWorkspaceSmtpSettingsResponse,
-    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    SecretRef, SeedSampleDatasetResponse, SetTableWatermarkRequest, SignupRequest,
+    SignupStatusResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest,
+    StartRunRequest, SuggestionStatus, SystemStatusResponse, TableWatermark,
+    TableWatermarkListResponse, TestConnectionRequest, TestNotificationChannelDraftRequest,
+    TestNotificationChannelDraftResponse, TestSinkRequest, TestWorkspaceSmtpSettingsRequest,
+    TestWorkspaceSmtpSettingsResponse, TransformPresetExportBundle, TransformPresetRecord,
+    TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSignupSettingsRequest,
     UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportRow, UsageSummaryResponse,
     UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
-    WorkerStatus, WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
+    WorkerStatus, WorkspacePipelineHealthSummaryResponse, WorkspaceSignupSettings,
+    WorkspaceSmtpSettings,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
@@ -106,12 +108,12 @@ use crate::sample_dataset::{SAMPLE_CONNECTION_ID, SAMPLE_SINK_ID};
 use crate::scheduler::publish_worker_fleet_transition;
 use crate::store::{
     AuditListParams, AuditSortOrder, ClassificationListParams, ConnectionsOverviewParams,
-    MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MAX_RUN_LOG_BYTES_PER_RUN,
-    MAX_USAGE_EXPORT_BYTES, MAX_USAGE_EXPORT_LIMIT, MetadataStore, PipelineListParams,
-    PipelineTimelineParams, RunListParams, RunLogListParams, SchemaChangeListParams,
-    SchemaChangesSummaryParams, SessionClientMetadata, UsageQueryParams,
-    extract_secret_target_binding, extract_tls_client_secret_id, parse_ssh_tunnel_config,
-    validate_password_strength,
+    MAX_AUDIT_EXPORT_BYTES, MAX_AUDIT_EXPORT_LIMIT, MAX_DISPLAY_NAME_LEN,
+    MAX_RUN_LOG_BYTES_PER_RUN, MAX_USAGE_EXPORT_BYTES, MAX_USAGE_EXPORT_LIMIT, MetadataStore,
+    PipelineListParams, PipelineTimelineParams, RunListParams, RunLogListParams,
+    SchemaChangeListParams, SchemaChangesSummaryParams, SessionClientMetadata, UsageQueryParams,
+    email_domain, extract_secret_target_binding, extract_tls_client_secret_id,
+    parse_ssh_tunnel_config, validate_email_address, validate_password_strength, validate_username,
 };
 
 const SESSION_TTL_HOURS: i64 = 12;
@@ -522,6 +524,8 @@ pub fn build_router(mut state: AppState) -> Router {
 
     let login_route = Router::new()
         .route("/api/auth/login", post(login))
+        .route("/api/auth/signup/status", get(get_signup_status))
+        .route("/api/auth/signup", post(signup))
         .route("/api/auth/change-password", post(change_password))
         .route("/api/invitations/{token}", get(validate_user_invitation))
         .route(
@@ -905,6 +909,10 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/audit", get(list_audit))
         .route("/api/audit/export", get(export_audit))
         .route("/api/audit/verify", get(verify_audit))
+        .route(
+            "/api/settings/signup",
+            get(get_workspace_signup_settings).put(update_workspace_signup_settings),
+        )
         .route(
             "/api/notifications/smtp",
             get(get_workspace_smtp_settings)
@@ -1727,6 +1735,110 @@ async fn accept_user_invitation(
         severity: EventSeverity::Success,
     });
     Ok(Json(login_res))
+}
+
+async fn get_signup_status(State(state): State<AppState>) -> Result<Json<SignupStatusResponse>> {
+    let settings = state.store.get_signup_settings().await?;
+    Ok(Json(SignupStatusResponse {
+        enabled: settings.enabled,
+    }))
+}
+
+async fn signup(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<SignupRequest>,
+) -> Result<(StatusCode, Json<LoginResponse>)> {
+    let _permit = state.login_semaphore.try_acquire().map_err(|_| {
+        ServerError::TooManyRequests(
+            "authentication concurrency limit reached; retry shortly".to_owned(),
+        )
+    })?;
+
+    let settings = state.store.get_signup_settings().await?;
+    if !settings.enabled {
+        return Err(ServerError::Forbidden(
+            "Self-service registration is currently disabled. Contact a workspace administrator for an invitation."
+                .to_owned(),
+        ));
+    }
+
+    let trimmed_user = req.username.trim().to_owned();
+    validate_username(&trimmed_user)?;
+    let trimmed_display = req.display_name.trim().to_owned();
+    if trimmed_display.is_empty() {
+        return Err(ServerError::Validation(
+            "display_name must be non-empty".to_owned(),
+        ));
+    }
+    if trimmed_display.len() > MAX_DISPLAY_NAME_LEN {
+        return Err(ServerError::Validation(format!(
+            "display_name must be at most {MAX_DISPLAY_NAME_LEN} bytes"
+        )));
+    }
+    let normalized_email = validate_email_address(&req.email, "email")?;
+    let domain = email_domain(&normalized_email)
+        .ok_or_else(|| ServerError::Validation("email must include a valid domain".to_owned()))?;
+    if !settings
+        .allowed_domains
+        .iter()
+        .any(|allowed| allowed == &domain)
+    {
+        return Err(ServerError::Forbidden(
+            "This email domain is not permitted for self-service registration. Contact a workspace administrator for access."
+                .to_owned(),
+        ));
+    }
+
+    let aad = format!("auth.signup:{trimmed_user}");
+    let (password, pqc_transport) = resolve_credential_password(
+        &state,
+        &aad,
+        req.pqc_encrypted_password.as_ref(),
+        req.password.as_deref(),
+    )
+    .await?;
+    validate_password_strength(&password)?;
+    let password_hash = state.argon2_limiter.hash_password_async(password).await?;
+    let device = crate::store::summarize_user_agent(
+        headers
+            .get(header::USER_AGENT)
+            .and_then(|v| v.to_str().ok()),
+    );
+    let login_res = state
+        .store
+        .signup_user(
+            trimmed_user,
+            trimmed_display,
+            normalized_email,
+            password_hash,
+            pqc_transport,
+            &device,
+        )
+        .await?;
+
+    state.events.publish(RealtimeEventDraft {
+        kind: RealtimeEventKind::UserCreated,
+        actor_id: Some(login_res.user.id),
+        actor_username: login_res.user.username.clone(),
+        actor_role: login_res
+            .user
+            .roles
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "viewer".to_owned()),
+        resource_kind: "user".to_owned(),
+        resource_id: login_res.user.id.to_string(),
+        parent_id: None,
+        route_context: None,
+        summary: format!(
+            "{} created an account via self-service signup",
+            login_res.user.username
+        ),
+        affected_user_ids: Some(vec![login_res.user.id]),
+        severity: EventSeverity::Success,
+    });
+    Ok((StatusCode::CREATED, Json(login_res)))
 }
 
 async fn get_password_reset_status(
@@ -6582,6 +6694,24 @@ async fn verify_audit(
 struct NotificationDeliveriesQuery {
     channel_id: Option<Uuid>,
     limit: Option<usize>,
+}
+
+async fn get_workspace_signup_settings(
+    user: AuthUser,
+    State(state): State<AppState>,
+) -> Result<Json<WorkspaceSignupSettings>> {
+    user.require_permission(Permission::UsersManage)?;
+    Ok(Json(state.store.get_signup_settings().await?))
+}
+
+async fn update_workspace_signup_settings(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<UpdateWorkspaceSignupSettingsRequest>,
+) -> Result<Json<WorkspaceSignupSettings>> {
+    user.require_permission(Permission::UsersManage)?;
+    let updated = state.store.update_signup_settings(&user, req).await?;
+    Ok(Json(updated))
 }
 
 async fn get_workspace_smtp_settings(
