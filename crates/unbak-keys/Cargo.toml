@@ -22,17 +22,21 @@ futures.workspace = true
 getrandom.workspace = true
 hex.workspace = true
 hkdf.workspace = true
+hmac.workspace = true
+jiff.workspace = true
 ml-dsa.workspace = true
 ml-kem.workspace = true
+reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 subtle.workspace = true
 thiserror.workspace = true
+tokio = { workspace = true, features = ["time"] }
 unbak-core.workspace = true
 zeroize.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
-tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
 unbak-keys = { path = ".", features = ["test-support"] }

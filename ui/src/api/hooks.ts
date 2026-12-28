@@ -101,6 +101,7 @@ import type {
   UpdateTransformPresetRequest,
   UpdateUserRequest,
   UpdateWorkspaceSmtpSettingsRequest,
+  ValidateExternalSecretRefRequest,
 } from './types';
 
 // ---------------------------------------------------------------------------------------------
@@ -2379,6 +2380,13 @@ export function useKeyMetadata(enabled = true) {
     queryKey: ['keys', 'metadata'],
     enabled,
     queryFn: ({ signal }) => apiCall('get', '/keys/metadata', { signal }),
+  });
+}
+
+export function useValidateExternalSecretRef() {
+  return useMutation({
+    mutationFn: (body: ValidateExternalSecretRefRequest) =>
+      apiCall('post', '/keys/validate-external-ref', { body }),
   });
 }
 

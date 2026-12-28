@@ -2132,6 +2132,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "pg-cred-secret".to_owned(),
                     purpose: "connection_auth".to_owned(),
                     kek_id: Some("default".to_owned()),
@@ -2146,6 +2148,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "tok-non-cred".to_owned(),
                     purpose: "tokenization".to_owned(),
                     kek_id: Some("default".to_owned()),
@@ -2161,6 +2165,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "bastion-ssh-secret".to_owned(),
                     purpose: "ssh_tunnel_credential".to_owned(),
                     kek_id: Some("default".to_owned()),
@@ -2175,6 +2181,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "pg-mtls-client-secret".to_owned(),
                     purpose: "tls_client_cert".to_owned(),
                     kek_id: Some("default".to_owned()),
@@ -2761,6 +2769,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "prod-bastion-ssh".to_owned(),
                     purpose: "ssh_tunnel_credential".to_owned(),
                     kek_id: None,
@@ -2775,6 +2785,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "pg-cred-only".to_owned(),
                     purpose: "connection_credential".to_owned(),
                     kek_id: None,
@@ -3090,6 +3102,8 @@ mod tests {
             .create_secret(
                 &admin,
                 CreateSecretRequest {
+                    storage_backend: crate::models::SecretStorageBackend::InternalEnvelope,
+                    external_ref: None,
                     name: "bastion-key".to_owned(),
                     purpose: "ssh_tunnel_credential".to_owned(),
                     kek_id: None,

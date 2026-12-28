@@ -11,7 +11,7 @@ use clap::{ArgGroup, Parser};
 use tokio_util::sync::CancellationToken;
 use tracing_subscriber::EnvFilter;
 use unbak_core::{Sensitive, Zeroizing};
-use unbak_keys::{FileKekProvider, KekProvider};
+use unbak_keys::{ExternalSecretStoreRegistry, FileKekProvider, KekProvider};
 use unbak_server::models::PartitionWriteManifest;
 use unbak_server::probes::ProbePolicy;
 use unbak_worker::{HttpLeaseClient, LoginRetryPolicy, WorkerConfig, WorkerRunner};
@@ -131,6 +131,10 @@ async fn run_worker(
     cfg.allowed_backup_dir = args.allowed_backup_dir;
     cfg.kek_provider =
         resolve_worker_kek_provider(args.kek_file.as_deref(), FileKekProvider::from_env)?;
+    cfg.external_secret_stores = Arc::new(
+        ExternalSecretStoreRegistry::from_env()
+            .context("failed to initialize external secret store backends from environment")?,
+    );
     cfg.probe_policy = probe_policy;
     if probe_policy.allow_loopback {
         tracing::warn!(

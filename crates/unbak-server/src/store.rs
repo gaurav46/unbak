@@ -2737,6 +2737,17 @@ pub trait MetadataStore: Send + Sync {
     /// Return the server's currently active external KEK identifier (ADR 0008; never key bytes).
     async fn active_kek_id(&self) -> Result<String>;
 
+    /// Return non-sensitive configuration and health status for supported external secret backends.
+    async fn external_secret_backend_statuses(
+        &self,
+    ) -> Result<Vec<crate::models::ExternalBackendHealth>>;
+
+    /// Validate an external secret reference's syntax and read access without exposing plaintext.
+    async fn validate_external_secret_ref(
+        &self,
+        req: crate::models::ValidateExternalSecretRefRequest,
+    ) -> Result<crate::models::ValidateExternalSecretRefResponse>;
+
     /// List envelope-encrypted secret references (never returns plaintext).
     async fn list_secrets(&self) -> Result<Vec<SecretRef>>;
 

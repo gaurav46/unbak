@@ -899,6 +899,10 @@ pub fn build_router(mut state: AppState) -> Router {
         .route("/api/worker/probes/{job_id}/fail", post(fail_probe_job))
         .route("/api/keys", get(list_keys).post(create_key))
         .route("/api/keys/metadata", get(get_key_metadata))
+        .route(
+            "/api/keys/validate-external-ref",
+            post(validate_external_secret_ref),
+        )
         .route("/api/keys/{id}", patch(update_key).delete(delete_key))
         .route("/api/keys/{id}/rotate", post(rotate_key))
         .route("/api/lake/{sink}/duckdb.sql", get(get_lake_duckdb_views))
@@ -5721,7 +5725,21 @@ async fn get_key_metadata(
 ) -> Result<Json<KeyMetadataResponse>> {
     user.require_any_permission(&[Permission::KeysRead, Permission::KeysManage])?;
     let active_kek_id = state.store.active_kek_id().await?;
-    Ok(Json(KeyMetadataResponse { active_kek_id }))
+    let external_backends = state.store.external_secret_backend_statuses().await?;
+    Ok(Json(KeyMetadataResponse {
+        active_kek_id,
+        external_backends,
+    }))
+}
+
+async fn validate_external_secret_ref(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiJson(req): ApiJson<crate::models::ValidateExternalSecretRefRequest>,
+) -> Result<Json<crate::models::ValidateExternalSecretRefResponse>> {
+    user.require_permission(Permission::KeysManage)?;
+    let result = state.store.validate_external_secret_ref(req).await?;
+    Ok(Json(result))
 }
 
 async fn lease_probe_job(

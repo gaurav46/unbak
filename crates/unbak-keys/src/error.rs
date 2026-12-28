@@ -126,6 +126,51 @@ pub enum KeyError {
         reason: String,
     },
 
+    /// External secret reference syntax is invalid for the selected backend.
+    #[error("invalid external secret reference for `{backend}`: {reason}")]
+    InvalidExternalRef {
+        /// External secret backend identifier.
+        backend: &'static str,
+        /// Value-free syntax validation failure detail.
+        reason: String,
+    },
+
+    /// Requested external secret backend is not configured on this instance.
+    #[error("external secret backend `{backend}` is not configured: {hint}")]
+    ExternalBackendNotConfigured {
+        /// External secret backend identifier.
+        backend: &'static str,
+        /// Actionable operator configuration guidance.
+        hint: String,
+    },
+
+    /// Access to the referenced external secret was denied by IAM, RBAC, or Vault policy.
+    #[error("access denied reading secret from `{backend}`: {hint}")]
+    ExternalAccessDenied {
+        /// External secret backend identifier.
+        backend: &'static str,
+        /// Actionable permission remediation guidance (never contains secret values).
+        hint: String,
+    },
+
+    /// Referenced external secret was not found in the external secret manager.
+    #[error("secret reference not found in `{backend}`: {hint}")]
+    ExternalSecretNotFound {
+        /// External secret backend identifier.
+        backend: &'static str,
+        /// Actionable reference remediation guidance (never contains secret values).
+        hint: String,
+    },
+
+    /// Transport, authentication, or payload error from an external secret manager.
+    #[error("external secret store `{backend}` failed: {reason}")]
+    ExternalStoreError {
+        /// External secret backend identifier.
+        backend: &'static str,
+        /// Redacted, value-free error diagnostic.
+        reason: String,
+    },
+
     /// Standard filesystem I/O failure.
     #[error("i/o error during {context}: {source}")]
     Io {

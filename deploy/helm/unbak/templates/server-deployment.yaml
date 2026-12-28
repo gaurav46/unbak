@@ -21,6 +21,9 @@ spec:
     metadata:
       labels:
         {{- include "unbak.server.labels" . | nindent 8 }}
+        {{- if and .Values.externalSecretStores .Values.externalSecretStores.azureKeyVault .Values.externalSecretStores.azureKeyVault.enabled .Values.externalSecretStores.azureKeyVault.azureClientId }}
+        azure.workload.identity/use: "true"
+        {{- end }}
         {{- with .Values.server.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
@@ -123,6 +126,10 @@ spec:
             - name: OTEL_EXPORTER_OTLP_ENDPOINT
               value: {{ .Values.tracing.otlpEndpoint | quote }}
             {{- end }}
+            {{- $extEnv := include "unbak.externalSecretStores.env" . }}
+            {{- if $extEnv }}
+            {{- $extEnv | nindent 12 }}
+            {{- end }}
             {{- with .Values.server.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -150,6 +157,10 @@ spec:
             - name: bootstrap-worker
               mountPath: {{ dir (clean .Values.server.bootstrap.worker.mountPath) | quote }}
               readOnly: true
+            {{- end }}
+            {{- $extMounts := include "unbak.externalSecretStores.volumeMounts" . }}
+            {{- if $extMounts }}
+            {{- $extMounts | nindent 12 }}
             {{- end }}
             - name: tmp
               mountPath: /tmp
@@ -191,6 +202,10 @@ spec:
             items:
               - key: {{ .Values.server.bootstrap.worker.passwordKey | quote }}
                 path: {{ base (clean .Values.server.bootstrap.worker.mountPath) | quote }}
+        {{- end }}
+        {{- $extVols := include "unbak.externalSecretStores.volumes" . }}
+        {{- if $extVols }}
+        {{- $extVols | nindent 8 }}
         {{- end }}
         - name: tmp
           emptyDir:
