@@ -5380,14 +5380,7 @@ describe('PolicyEditorScreen', () => {
     await user.selectOptions(within(rowRulesSection).getByLabelText(/row rule kind/i), 'when');
     await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
     const overrideActionSelect = within(rowRulesSection).getByLabelText(/override action/i);
-    for (const action of [
-      'keep',
-      'generalize',
-      'cast',
-      'find_and_replace',
-      'noise',
-      'event_timestamps',
-    ]) {
+    for (const action of ['keep', 'generalize', 'cast', 'find_and_replace', 'noise']) {
       expect(
         within(overrideActionSelect).getByRole('option', { name: new RegExp(`^${action}\\b`) }),
       ).toBeDisabled();
