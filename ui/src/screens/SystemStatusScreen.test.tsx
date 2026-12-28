@@ -60,16 +60,33 @@ describe('SystemStatusScreen - Environment Settings tab', () => {
     expect(screen.getByTestId('setting-row-public_url')).toBeVisible();
     expect(screen.queryByTestId('setting-row-bind')).not.toBeInTheDocument();
 
-    // Reset restores public_url back to Default.
-    await user.click(within(publicUrlRow).getByRole('button', { name: /^reset$/i }));
+    // Clearing public_url in inline edit and clicking Save calls DELETE and restores Default.
+    await user.click(within(publicUrlRow).getByRole('button', { name: /^edit$/i }));
+    const clearUrlInput = within(publicUrlRow).getByLabelText('Edit public_url');
+    await user.clear(clearUrlInput);
+    await user.click(within(publicUrlRow).getByRole('button', { name: /^save$/i }));
     await waitFor(() => {
       expect(
         screen.getByText(/no runtime setting overrides match your current filters/i),
       ).toBeVisible();
     });
 
-    // Turn off overrides-only and verify search + category filtering.
+    // Turn off overrides-only, set override again, and verify explicit Reset button works.
     await user.click(overridesSwitch);
+    const publicUrlRowAgain = await screen.findByTestId('setting-row-public_url');
+    await user.click(within(publicUrlRowAgain).getByRole('button', { name: /^edit$/i }));
+    const reEditInput = within(publicUrlRowAgain).getByLabelText('Edit public_url');
+    await user.type(reEditInput, 'https://console2.internal.example');
+    await user.click(within(publicUrlRowAgain).getByRole('button', { name: /^save$/i }));
+    await waitFor(() => {
+      expect(within(publicUrlRowAgain).getByText('Override')).toBeVisible();
+    });
+    await user.click(within(publicUrlRowAgain).getByRole('button', { name: /^reset$/i }));
+    await waitFor(() => {
+      expect(within(publicUrlRowAgain).getByText('Default')).toBeVisible();
+    });
+
+    // Verify search + category filtering.
     const searchInput = screen.getByLabelText(/filter settings by key or description/i);
     await user.type(searchInput, 'audit_export');
     expect(screen.getByTestId('setting-row-audit_export_max_bytes')).toBeVisible();
@@ -124,16 +141,16 @@ describe('SystemStatusScreen - Environment Settings tab', () => {
     });
   });
 
-  it('shows read-only permission notice and hides edit controls for non-admin users', async () => {
+  it('shows restricted permission notice and hides server settings for non-admin users', async () => {
     const user = userEvent.setup();
     renderAppAs('riley.operator', 'system');
 
     await user.click(await screen.findByTestId('system-tab-settings'));
-    expect(await screen.findByText(/read-only environment settings/i)).toBeVisible();
+    expect(await screen.findByText(/system settings access required/i)).toBeVisible();
     expect(screen.getByText('system:settings_manage')).toBeVisible();
 
-    const publicUrlRow = await screen.findByTestId('setting-row-public_url');
-    expect(within(publicUrlRow).queryByRole('button', { name: /^edit$/i })).not.toBeInTheDocument();
-    expect(within(publicUrlRow).getByText('Read-only')).toBeVisible();
+    expect(screen.queryByTestId('setting-row-public_url')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('setting-row-bind')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('setting-row-allowed_backup_dir')).not.toBeInTheDocument();
   });
 });

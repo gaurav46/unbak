@@ -236,7 +236,7 @@ fn build_paths() -> Value {
             "get": op(
                 "listSystemSettings",
                 "system",
-                "List effective live-reloadable and restart-only runtime environment settings with provenance and reload metadata",
+                "List effective live-reloadable and restart-only runtime environment settings with provenance and reload metadata (system:settings_manage)",
                 true,
                 json!([]),
                 None,

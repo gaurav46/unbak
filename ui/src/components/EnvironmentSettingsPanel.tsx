@@ -147,7 +147,7 @@ export function EnvironmentSettingsPanel() {
   const loopbackModalDescId = useId();
   const loopbackCancelRef = useRef<HTMLButtonElement | null>(null);
 
-  const settingsQuery = useSystemSettings();
+  const settingsQuery = useSystemSettings({ enabled: canManageSettings });
   const updateMutation = useUpdateSystemSetting();
   const resetMutation = useResetSystemSetting();
 
@@ -195,15 +195,28 @@ export function EnvironmentSettingsPanel() {
   const commitSave = async (entry: RuntimeEnvironmentSettingEntry, valueToSave: string) => {
     setInlineError(null);
     setActionError(null);
-    let payloadValue: unknown;
     const trimmed = valueToSave.trim();
+    if (entry.key === 'public_url' && trimmed === '') {
+      try {
+        await resetMutation.mutateAsync(entry.key);
+        setEditingKey(null);
+        setDraftValue('');
+        setLoopbackConfirmOpen(false);
+        announce(`Reset ${entry.key} to its startup or default value.`);
+      } catch (err) {
+        setInlineError(errorMessage(err));
+        setLoopbackConfirmOpen(false);
+      }
+      return;
+    }
+    let payloadValue: unknown;
     if (entry.value_type === 'boolean') {
       payloadValue = trimmed.toLowerCase() === 'true';
     } else if (entry.value_type === 'integer') {
       const parsed = Number(trimmed);
       payloadValue = trimmed !== '' && Number.isInteger(parsed) ? parsed : trimmed;
     } else {
-      payloadValue = trimmed === '' ? null : trimmed;
+      payloadValue = trimmed;
     }
     try {
       await updateMutation.mutateAsync({
@@ -269,18 +282,22 @@ export function EnvironmentSettingsPanel() {
     [editingKey, settings],
   );
 
-  return (
-    <div className="space-y-4">
-      {!canManageSettings && (
-        <PermissionNotice title="Read-only environment settings" badge="View only">
-          Editing or resetting live runtime settings requires the{' '}
+  if (!canManageSettings) {
+    return (
+      <div className="space-y-4">
+        <PermissionNotice title="System settings access required" badge="Restricted">
+          Viewing, editing, or resetting live runtime environment settings requires the{' '}
           <code className="font-mono text-xs bg-white/80 text-indigo-950 px-1.5 py-0.5 rounded border border-indigo-200">
             system:settings_manage
           </code>{' '}
           permission (enforced server-side).
         </PermissionNotice>
-      )}
+      </div>
+    );
+  }
 
+  return (
+    <div className="space-y-4">
       {settingsQuery.isError && (
         <QueryErrorBanner
           error={settingsQuery.error}
@@ -423,7 +440,8 @@ export function EnvironmentSettingsPanel() {
                     const sourceBadge = sourceBadgeMeta(entry.source);
                     const reloadBadge = reloadBadgeMeta(entry.reload_mode);
                     const formattedValue = formatEffectiveValue(entry);
-                    const isSavingThis = isEditing && updateMutation.isPending;
+                    const isSavingThis =
+                      isEditing && (updateMutation.isPending || resetMutation.isPending);
                     const isResettingThis = resettingKey === entry.key && resetMutation.isPending;
 
                     return (
@@ -537,10 +555,11 @@ export function EnvironmentSettingsPanel() {
                               <ActionButton
                                 tone="primary"
                                 size="sm"
-                                disabled={isSavingThis}
+                                pending={isSavingThis}
+                                pendingLabel="Saving..."
                                 onClick={() => handleSaveClick(entry)}
                               >
-                                {isSavingThis ? 'Saving...' : 'Save'}
+                                Save
                               </ActionButton>
                               <OutlinedButton
                                 size="sm"
@@ -615,14 +634,15 @@ export function EnvironmentSettingsPanel() {
             <ActionButton
               tone="danger"
               size="md"
-              disabled={updateMutation.isPending}
+              pending={updateMutation.isPending}
+              pendingLabel="Enabling..."
               onClick={() => {
                 if (editingEntry) {
                   void commitSave(editingEntry, 'true');
                 }
               }}
             >
-              {updateMutation.isPending ? 'Enabling...' : 'Enable loopback probes'}
+              Enable loopback probes
             </ActionButton>
           </div>
         }

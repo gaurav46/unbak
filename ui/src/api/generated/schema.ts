@@ -1939,7 +1939,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List effective live-reloadable and restart-only runtime environment settings with provenance and reload metadata */
+        /** List effective live-reloadable and restart-only runtime environment settings with provenance and reload metadata (system:settings_manage) */
         get: operations["listSystemSettings"];
         put?: never;
         post?: never;

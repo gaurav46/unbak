@@ -667,7 +667,7 @@ interface MockRuntimeSettingOverride {
   updated_by: string | null;
 }
 
-const MAX_MOCK_EXPORT_BYTES = 100 * 1024 * 1024;
+const MAX_MOCK_EXPORT_BYTES = 16 * 1024 * 1024;
 const MAX_MOCK_LONG_POLL_TIMEOUT_SECS = 300;
 
 let mockRuntimeSettingOverrides = new Map<string, MockRuntimeSettingOverride>();
@@ -854,12 +854,17 @@ function buildMockRuntimeSettingsResponse(): RuntimeEnvironmentSettingsResponse 
 function validateAndNormalizeMockRuntimeSetting(key: string, raw: unknown): unknown {
   switch (key) {
     case 'public_url': {
-      if (raw === null || raw === undefined) return null;
       if (typeof raw !== 'string') {
-        throw badRequest('public_url must be a string or null');
+        throw badRequest(
+          'public_url must be a string containing an http:// or https:// origin (use DELETE to clear)',
+        );
       }
       const trimmed = raw.trim().replace(/\/+$/, '');
-      if (!trimmed) return null;
+      if (!trimmed) {
+        throw badRequest(
+          'public_url must be a non-empty http:// or https:// origin (use DELETE to clear)',
+        );
+      }
       let parsed: URL;
       try {
         parsed = new URL(trimmed);
@@ -3501,7 +3506,10 @@ export const handlers: HttpHandler[] = [
     };
   }),
   route('get', '/system/workers', () => mockWorkers.map((w) => ({ ...w }))),
-  route('get', '/system/settings', () => buildMockRuntimeSettingsResponse()),
+  route('get', '/system/settings', ({ caller }) => {
+    requirePermission(caller, 'system:settings_manage');
+    return buildMockRuntimeSettingsResponse();
+  }),
   route('put', '/system/settings/{key}', async ({ params, request, caller }) => {
     requirePermission(caller, 'system:settings_manage');
     const key = params.key ?? '';

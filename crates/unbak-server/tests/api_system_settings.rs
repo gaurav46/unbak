@@ -197,12 +197,11 @@ async fn list_override_reset_and_audit_live_runtime_settings() {
         RuntimeEnvironmentSettingReloadMode::RestartOnly
     );
 
-    // 2. Non-admin callers without `system:settings_manage` can inspect settings (200)
-    //    but receive HTTP 403 on PUT and DELETE.
+    // 2. Non-admin callers without `system:settings_manage` receive HTTP 403 on GET, PUT, and DELETE.
     for token in [&viewer_tok, &operator_tok] {
         let (get_status, _) =
             send_json(&app, Method::GET, "/api/system/settings", Some(token), None).await;
-        assert_eq!(get_status, StatusCode::OK);
+        assert_eq!(get_status, StatusCode::FORBIDDEN);
 
         let (put_status, _) = send_json(
             &app,
@@ -381,12 +380,17 @@ async fn list_override_reset_and_audit_live_runtime_settings() {
         ("public_url", json!("https://bad.example.org/with/path")),
         ("public_url", json!("not-a-url")),
         ("public_url", json!(123)),
+        ("public_url", json!(null)),
         ("audit_export_max_bytes", json!(0)),
         ("audit_export_max_bytes", json!(-5)),
+        ("audit_export_max_bytes", json!(16 * 1024 * 1024 + 1)),
         ("usage_export_max_bytes", json!(0)),
+        ("usage_export_max_bytes", json!(16 * 1024 * 1024 + 1)),
         ("probe_long_poll_timeout_secs", json!(0)),
         ("probe_long_poll_timeout_secs", json!(9999)),
         ("probe_allow_loopback", json!("true")),
+        // Startup guard: cannot enable dev-only loopback probes live unless enabled at startup.
+        ("probe_allow_loopback", json!(true)),
         ("bind", json!("0.0.0.0:9090")),
         ("cors_origins", json!(["https://evil.example.org"])),
     ];
@@ -481,4 +485,126 @@ async fn list_override_reset_and_audit_live_runtime_settings() {
         "audit chain + ML-DSA-65 signatures must verify"
     );
     assert!(verified.signed_entries >= (override_entries.len() + reset_entries.len()) as u64);
+}
+
+#[tokio::test]
+async fn probe_allow_loopback_allows_live_toggle_when_enabled_at_startup() {
+    let store = Arc::new(InMemoryStore::new());
+    let store_dyn: Arc<dyn MetadataStore> = store.clone();
+    let state = AppState::new(store_dyn).with_probe_policy(ProbePolicy {
+        allow_private_networks: false,
+        allow_loopback: true,
+    });
+    let app = build_router(state.clone());
+
+    let admin_tok = create_and_login(
+        &app,
+        &store,
+        "dev.admin",
+        "DevAdmin!2026",
+        vec![Role::Admin],
+    )
+    .await;
+
+    // Disable loopback probes live.
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/system/settings/probe_allow_loopback",
+        Some(&admin_tok),
+        Some(json!({ "value": false })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(!state.effective_probe_policy().allow_loopback);
+
+    // Re-enable loopback probes live (permitted because startup enabled --probe-allow-loopback).
+    let (st, _) = send_json(
+        &app,
+        Method::PUT,
+        "/api/system/settings/probe_allow_loopback",
+        Some(&admin_tok),
+        Some(json!({ "value": true })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(state.effective_probe_policy().allow_loopback);
+
+    // Reset restores startup value (true).
+    let (st, body) = send_json(
+        &app,
+        Method::DELETE,
+        "/api/system/settings/probe_allow_loopback",
+        Some(&admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "DELETE failed: {body}");
+    assert!(state.effective_probe_policy().allow_loopback);
+}
+
+#[tokio::test]
+async fn concurrent_runtime_setting_mutations_stay_consistent_between_store_and_live_snapshot() {
+    let store = Arc::new(InMemoryStore::new());
+    let store_dyn: Arc<dyn MetadataStore> = store.clone();
+    let state = AppState::new(store_dyn);
+    let app = build_router(state.clone());
+
+    let admin_tok = create_and_login(
+        &app,
+        &store,
+        "conc.admin",
+        "ConcAdmin!2026",
+        vec![Role::Admin],
+    )
+    .await;
+
+    let mut handles = Vec::new();
+    for i in 0..20usize {
+        let app_clone = app.clone();
+        let tok = admin_tok.clone();
+        handles.push(tokio::spawn(async move {
+            if i % 4 == 3 {
+                let (st, _) = send_json(
+                    &app_clone,
+                    Method::DELETE,
+                    "/api/system/settings/audit_export_max_bytes",
+                    Some(&tok),
+                    None,
+                )
+                .await;
+                assert_eq!(st, StatusCode::OK);
+            } else {
+                let val = 1_048_576 + i * 4096;
+                let (st, _) = send_json(
+                    &app_clone,
+                    Method::PUT,
+                    "/api/system/settings/audit_export_max_bytes",
+                    Some(&tok),
+                    Some(json!({ "value": val })),
+                )
+                .await;
+                assert_eq!(st, StatusCode::OK);
+            }
+        }));
+    }
+
+    for handle in handles {
+        handle.await.expect("task completed");
+    }
+
+    let overrides = store
+        .list_runtime_setting_overrides()
+        .await
+        .expect("list overrides");
+    let live_val = state.runtime_settings_snapshot().audit_export_max_bytes;
+    let expected_val = overrides
+        .get("audit_export_max_bytes")
+        .and_then(|o| o.value.as_u64())
+        .map(|n| n as usize)
+        .unwrap_or(state.startup_settings.audit_export_max_bytes);
+    assert_eq!(
+        live_val, expected_val,
+        "live snapshot must match persisted store override after concurrent PUT/DELETE mutations"
+    );
 }

@@ -26218,7 +26218,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List effective live-reloadable and restart-only runtime environment settings with provenance and reload metadata",
+        "summary": "List effective live-reloadable and restart-only runtime environment settings with provenance and reload metadata (system:settings_manage)",
         "tags": [
           "system"
         ]

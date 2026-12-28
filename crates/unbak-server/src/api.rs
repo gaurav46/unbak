@@ -16,11 +16,12 @@ use axum::{Json, Router};
 use jiff::{SignedDuration, Timestamp};
 use serde::Deserialize;
 use serde_json::json;
-use tokio::sync::{Semaphore, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, broadcast};
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use tower_http::limit::RequestBodyLimitLayer;
 use tower_http::timeout::TimeoutLayer;
 use tower_http::trace::TraceLayer;
+use unbak_core::ByteBudget;
 use unbak_keys::{PQC_CREDENTIAL_ENVELOPE_ALGORITHM, PQC_SIG_ALGORITHM};
 use uuid::Uuid;
 
@@ -172,8 +173,15 @@ pub const DEFAULT_PROBE_MAX_CONCURRENCY: usize = 8;
 /// dispatched probe job before returning a `Partial check` response with the `job_id`.
 pub const DEFAULT_PROBE_LONG_POLL_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// Maximum runtime override for audit/usage export payload limits (256 MiB).
-pub const MAX_RUNTIME_EXPORT_MAX_BYTES: usize = 256 * 1024 * 1024;
+/// Maximum runtime override for audit/usage export payload limits (16 MiB, matching
+/// [`MAX_AUDIT_EXPORT_BYTES`] and [`MAX_USAGE_EXPORT_BYTES`]).
+pub const MAX_RUNTIME_EXPORT_MAX_BYTES: usize = MAX_AUDIT_EXPORT_BYTES;
+
+/// Total shared [`ByteBudget`] capacity reserved for concurrent audit and usage export
+/// serialization buffers (`2` concurrent audit exports + `2` concurrent usage exports at full
+/// [`MAX_RUNTIME_EXPORT_MAX_BYTES`]).
+const EXPORT_BYTE_BUDGET_CAPACITY: usize =
+    DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT * MAX_RUNTIME_EXPORT_MAX_BYTES * 2;
 
 /// Maximum runtime override for probe long-poll timeout (300 seconds / 5 minutes).
 pub const MAX_RUNTIME_PROBE_LONG_POLL_TIMEOUT_SECS: u64 = 300;
@@ -212,6 +220,8 @@ pub struct AppState {
     usage_export_semaphore: Arc<Semaphore>,
     /// Maximum serialized payload size (bytes) returned by `GET /api/usage/export`.
     pub usage_export_max_bytes: usize,
+    /// Shared memory budget governing audit and usage export serialization buffers.
+    export_byte_budget: Arc<ByteBudget>,
     /// End-to-end request timeout enforced on `POST /api/auth/login`.
     pub login_request_timeout: Duration,
     /// End-to-end request timeout enforced on non-WebSocket HTTP routes.
@@ -230,6 +240,9 @@ pub struct AppState {
     pub storage_status: SystemStatusResponse,
     /// Shared live-reloadable operational settings snapshot updated by `/api/system/settings/{key}`.
     pub runtime_settings: Arc<std::sync::RwLock<RuntimeEnvironmentSettings>>,
+    /// Async mutex serializing persistent store writes + in-memory `runtime_settings` applies so
+    /// concurrent `PUT`/`DELETE /api/system/settings/{key}` calls can never diverge.
+    runtime_settings_mutation_lock: Arc<AsyncMutex<()>>,
     /// Immutable startup configuration baseline captured at process launch.
     pub startup_settings: Arc<RuntimeEnvironmentStartupConfig>,
     #[cfg(test)]
@@ -265,6 +278,11 @@ impl AppState {
                 DEFAULT_AUDIT_EXPORT_CONCURRENCY_LIMIT,
             )),
             usage_export_max_bytes: MAX_USAGE_EXPORT_BYTES,
+            export_byte_budget: Arc::new(
+                ByteBudget::new(EXPORT_BYTE_BUDGET_CAPACITY).unwrap_or_else(|_| {
+                    unreachable!("EXPORT_BYTE_BUDGET_CAPACITY is a valid non-zero ByteBudget size")
+                }),
+            ),
             login_request_timeout: DEFAULT_LOGIN_REQUEST_TIMEOUT,
             request_timeout: DEFAULT_HTTP_REQUEST_TIMEOUT,
             argon2_limiter: Argon2Limiter::default(),
@@ -282,6 +300,7 @@ impl AppState {
                 usage_export_max_bytes: MAX_USAGE_EXPORT_BYTES,
                 probe_long_poll_timeout: DEFAULT_PROBE_LONG_POLL_TIMEOUT,
             })),
+            runtime_settings_mutation_lock: Arc::new(AsyncMutex::new(())),
             startup_settings: Arc::new(RuntimeEnvironmentStartupConfig {
                 public_url: None,
                 probe_allow_private_networks: false,
@@ -1276,7 +1295,7 @@ fn build_runtime_settings_entries(
             RuntimeEnvironmentSettingEntry {
                 key: "probe_allow_loopback".to_owned(),
                 category: RuntimeEnvironmentSettingCategory::Network,
-                description: "DEV-ONLY: allow control-plane pre-flight hostname checks and outbound notification webhooks to target loopback addresses (127.0.0.0/8, ::1, localhost). Never enable in production.".to_owned(),
+                description: "DEV-ONLY: allow control-plane pre-flight hostname checks and outbound notification webhooks to target loopback addresses (127.0.0.0/8, ::1, localhost). Requires starting unbak-server with --probe-allow-loopback; never enable in production.".to_owned(),
                 value_type: RuntimeEnvironmentSettingValueType::Boolean,
                 effective_value: serde_json::json!(live.probe_allow_loopback),
                 default_value: serde_json::json!(false),
@@ -1502,6 +1521,7 @@ impl ValidatedRuntimeSettingValue {
 fn validate_live_runtime_setting_update(
     key: &str,
     value: &serde_json::Value,
+    startup: &RuntimeEnvironmentStartupConfig,
 ) -> Result<ValidatedRuntimeSettingValue> {
     match key {
         "public_url" => {
@@ -1534,6 +1554,11 @@ fn validate_live_runtime_setting_update(
                     "probe_allow_loopback must be a JSON boolean (true or false)".to_owned(),
                 )
             })?;
+            if enabled && !startup.probe_allow_loopback {
+                return Err(ServerError::BadRequest(
+                    "probe_allow_loopback is dev-only and cannot be enabled at runtime unless unbak-server was started with --probe-allow-loopback".to_owned(),
+                ));
+            }
             Ok(ValidatedRuntimeSettingValue::ProbeAllowLoopback(enabled))
         }
         "audit_export_max_bytes" => {
@@ -1632,9 +1657,10 @@ fn restore_live_setting_from_startup(
 }
 
 async fn list_system_settings(
-    _user: AuthUser,
+    user: AuthUser,
     State(state): State<AppState>,
 ) -> Result<Json<RuntimeEnvironmentSettingsResponse>> {
+    user.require_permission(Permission::SystemSettingsManage)?;
     let overrides = state.store.list_runtime_setting_overrides().await?;
     let live = state.runtime_settings_snapshot();
     let settings = build_runtime_settings_entries(&state.startup_settings, &live, &overrides);
@@ -1648,21 +1674,26 @@ async fn update_system_setting(
     ApiJson(req): ApiJson<UpdateRuntimeEnvironmentSettingRequest>,
 ) -> Result<Json<RuntimeEnvironmentSettingEntry>> {
     user.require_permission(Permission::SystemSettingsManage)?;
-    let validated = validate_live_runtime_setting_update(&key, &req.value)?;
+    let validated =
+        validate_live_runtime_setting_update(&key, &req.value, &state.startup_settings)?;
     let canonical_value = validated.to_json();
-    let _record = state
-        .store
-        .upsert_runtime_setting_override(&user, &key, canonical_value)
-        .await?;
-    {
-        let mut live = state
-            .runtime_settings
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        validated.apply_to(&mut live);
-    }
-    let overrides = state.store.list_runtime_setting_overrides().await?;
-    let live = state.runtime_settings_snapshot();
+    let (overrides, live) = {
+        let _mutation_guard = state.runtime_settings_mutation_lock.lock().await;
+        let _record = state
+            .store
+            .upsert_runtime_setting_override(&user, &key, canonical_value)
+            .await?;
+        {
+            let mut live = state
+                .runtime_settings
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            validated.apply_to(&mut live);
+        }
+        let overrides = state.store.list_runtime_setting_overrides().await?;
+        let live = state.runtime_settings_snapshot();
+        (overrides, live)
+    };
     let entry = build_runtime_settings_entries(&state.startup_settings, &live, &overrides)
         .into_iter()
         .find(|e| e.key == key)
@@ -1680,19 +1711,23 @@ async fn reset_system_setting(
 ) -> Result<Json<RuntimeEnvironmentSettingEntry>> {
     user.require_permission(Permission::SystemSettingsManage)?;
     ensure_live_setting_key(&key)?;
-    let _had_override = state
-        .store
-        .delete_runtime_setting_override(&user, &key)
-        .await?;
-    {
-        let mut live = state
-            .runtime_settings
-            .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
-        restore_live_setting_from_startup(&key, &state.startup_settings, &mut live);
-    }
-    let overrides = state.store.list_runtime_setting_overrides().await?;
-    let live = state.runtime_settings_snapshot();
+    let (overrides, live) = {
+        let _mutation_guard = state.runtime_settings_mutation_lock.lock().await;
+        let _had_override = state
+            .store
+            .delete_runtime_setting_override(&user, &key)
+            .await?;
+        {
+            let mut live = state
+                .runtime_settings
+                .write()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            restore_live_setting_from_startup(&key, &state.startup_settings, &mut live);
+        }
+        let overrides = state.store.list_runtime_setting_overrides().await?;
+        let live = state.runtime_settings_snapshot();
+        (overrides, live)
+    };
     let entry = build_runtime_settings_entries(&state.startup_settings, &live, &overrides)
         .into_iter()
         .find(|e| e.key == key)
@@ -6975,7 +7010,19 @@ async fn export_audit(
         .list_audit_export(params.clone(), max_rows)
         .await?;
 
-    let max_bytes = state.runtime_settings_snapshot().audit_export_max_bytes;
+    let max_bytes = state
+        .runtime_settings_snapshot()
+        .audit_export_max_bytes
+        .clamp(1, MAX_RUNTIME_EXPORT_MAX_BYTES);
+    let budget_permit = state
+        .export_byte_budget
+        .try_acquire(max_bytes)
+        .map_err(|err| ServerError::Internal(format!("audit export memory budget error: {err}")))?
+        .ok_or_else(|| {
+            ServerError::TooManyRequests(
+                "audit export memory budget saturated; retry shortly".to_owned(),
+            )
+        })?;
     let is_json = format == "json";
     let (content_type, disposition) = if is_json {
         (
@@ -6996,10 +7043,11 @@ async fn export_audit(
         .ok()
         .and_then(|slot| slot.clone());
     let (body, emitted_count, bytes_truncated) = tokio::task::spawn_blocking(move || {
-        // Keep the concurrency permit alive for the full duration of blocking
+        // Keep the concurrency and ByteBudget permits alive for the full duration of blocking
         // serialization even if the caller's future is cancelled or times out,
-        // and release it once rendering finishes (before `append_audit`).
+        // and release them once rendering finishes (before `append_audit`).
         let _permit = export_permit;
+        let _budget_permit = budget_permit;
         #[cfg(test)]
         if let Some((entered, release)) = blocking_gate {
             entered.wait();
@@ -7195,10 +7243,23 @@ async fn export_usage(
         .list_usage_export(params.clone(), MAX_USAGE_EXPORT_LIMIT)
         .await?;
 
-    let max_bytes = state.runtime_settings_snapshot().usage_export_max_bytes;
+    let max_bytes = state
+        .runtime_settings_snapshot()
+        .usage_export_max_bytes
+        .clamp(1, MAX_RUNTIME_EXPORT_MAX_BYTES);
+    let budget_permit = state
+        .export_byte_budget
+        .try_acquire(max_bytes)
+        .map_err(|err| ServerError::Internal(format!("usage export memory budget error: {err}")))?
+        .ok_or_else(|| {
+            ServerError::TooManyRequests(
+                "usage export memory budget saturated; retry shortly".to_owned(),
+            )
+        })?;
     let rows = exported.rows;
     let (body, emitted_count, bytes_truncated) = tokio::task::spawn_blocking(move || {
         let _permit = export_permit;
+        let _budget_permit = budget_permit;
         render_usage_csv(&rows, max_bytes)
     })
     .await

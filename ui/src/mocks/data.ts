@@ -262,7 +262,7 @@ export const PERMISSION_CATALOG: readonly PermissionInfo[] = [
   {
     permission: 'system:settings_manage',
     category: 'Administration',
-    label: 'Manage Runtime Environment Settings',
+    label: 'Manage System Settings',
     description:
       'Update and reset live-reloadable server runtime environment settings without restarting the control plane.',
     high_risk: true,
