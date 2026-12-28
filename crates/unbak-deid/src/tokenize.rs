@@ -402,6 +402,7 @@ fn tokenize_binary_array<O: OffsetSizeTrait>(
 ///   classes via a deterministic joint mixed-radix Feistel FPE permutation over all ASCII
 ///   alphanumeric positions. Strings containing any non-ASCII character fall back to standard
 ///   HMAC tokenization (`"tok_..."`) so non-ASCII characters never leak verbatim.
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn tokenize_str(
     value: &str,

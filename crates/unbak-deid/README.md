@@ -50,10 +50,10 @@ Arrow `RecordBatch`es with 13 de-identification techniques:
    (`path_automaton.rs`) that partitions ordered `JSONPath`/`XPath` rules into minimal contiguous
    dependency epochs and evaluates each epoch in one DOM traversal using reusable, zeroized scratch
    buffers.
-6. **Character-Class Scrambling** (`character_scramble.rs`): `character_scramble_array` and
-   `character_scramble_str` replace ASCII and Unicode letters with letters and digits with digits
-   while preserving punctuation, whitespace, and symbols (with optional case preservation via
-   `preserve_case`). When `consistent == false` (default), uses an unkeyed CSPRNG
+6. **Character-Class Scrambling** (`character_scramble.rs`): `character_scramble_array` replaces
+   ASCII and Unicode letters with letters and digits with digits while preserving punctuation,
+   whitespace, and symbols (with optional case preservation via `preserve_case`). When
+   `consistent == false` (default), uses an unkeyed CSPRNG
    (`getrandom::fill`) buffered in zeroized scratch memory with no key required; when
    `consistent == true`, derives deterministic pseudorandom bytes via domain-separated HMAC-SHA256
    (`DOMAIN_CHAR_SCRAMBLE`) over `(entity_type, value, block_counter)`, or seeded by a reference
@@ -98,10 +98,10 @@ Arrow `RecordBatch`es with 13 de-identification techniques:
     `UInt8`, `Float32`, `Float64`, and `Decimal128`, supporting both unkeyed counter-mode
     `HMAC-SHA256` CSPRNG (`consistent == false`) and keyed deterministic `HMAC-SHA256`
     (`DOMAIN_RANDOM_NUMBER` / `DOMAIN_RANDOM_NUMBER_REF`, optionally seeded by `consistent_with`).
-13. **Liquid-Subset Text Templates** (`template.rs`): `evaluate_template_array` and
-    `evaluate_template_row` render precompiled `unbak_policy::CompiledTemplate` expressions against
-    already-transformed sibling columns in topological DAG order, respecting `preserve_nulls` and
-    `NullReferenceBehavior` while enforcing per-row output and filter bounds
+13. **Liquid-Subset Text Templates** (`template.rs`): `evaluate_template_row` (and batch
+    evaluation via `DeidTransform`) renders precompiled `unbak_policy::CompiledTemplate` expressions
+    against already-transformed sibling columns in topological DAG order, respecting
+    `preserve_nulls` and `NullReferenceBehavior` while enforcing per-row output and filter bounds
     (`MAX_RENDERED_TEMPLATE_BYTES` = `65_536` bytes and `MAX_SPLIT_PARTS` = `4_096` parts).
 
 Also enforces compiled `RowRule::ExcludeWhen` row filtering, `RowRule::ConditionalColumn` per-row
