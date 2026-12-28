@@ -132,6 +132,24 @@ pub enum DeidError {
         max_partitions: usize,
     },
 
+    /// Event timestamps partitioned profiling exceeded the configured maximum distinct partition limit.
+    #[error("event timestamps partition limit ({max_partitions}) exceeded on column `{column}`")]
+    EventTimestampPartitionLimitExceeded {
+        /// Column or sequence group name.
+        column: String,
+        /// Configured maximum number of distinct partition tuples.
+        max_partitions: usize,
+    },
+
+    /// Event timestamps profiling exceeded the configured maximum total histogram bin limit.
+    #[error("event timestamps total bin limit ({max_total_bins}) exceeded on column `{column}`")]
+    EventTimestampBinLimitExceeded {
+        /// Column or sequence group name.
+        column: String,
+        /// Configured maximum number of histogram bins across all partitions and stages.
+        max_total_bins: usize,
+    },
+
     /// Template rendering or intermediate filter expansion exceeded the per-row byte limit.
     #[error(
         "template output byte limit ({max_bytes}) exceeded on column `{column}` at row {row_index}"

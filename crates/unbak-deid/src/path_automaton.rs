@@ -59,6 +59,14 @@ impl<V> NameTransitions<V> {
         }
     }
 
+    fn get_with_case(&self, key: &str, case_insensitive: bool) -> Option<&V> {
+        if !case_insensitive || !key.bytes().any(|b| b.is_ascii_uppercase()) {
+            return self.get(key);
+        }
+        let lowered = key.to_ascii_lowercase();
+        self.get(&lowered)
+    }
+
     fn get_or_insert_with<F: FnOnce() -> V>(&mut self, key: &str, f: F) -> &mut V {
         let should_promote = match self {
             Self::Small(entries) => {
@@ -1038,6 +1046,7 @@ fn process_json_child<'a>(
 pub(crate) struct CompiledXmlPlan {
     pub(crate) rules: Vec<CompiledLeafRule>,
     pub(crate) epochs: Vec<CompiledXmlEpoch>,
+    pub(crate) case_insensitive: bool,
 }
 
 pub(crate) struct CompiledXmlEpoch {
@@ -1093,6 +1102,17 @@ impl XmlTrieState {
 
 impl CompiledXmlPlan {
     pub(crate) fn compile(entries: Vec<(XPath, CompiledLeafRule)>) -> Self {
+        Self::compile_with_case_sensitivity(entries, false)
+    }
+
+    pub(crate) fn compile_html(entries: Vec<(XPath, CompiledLeafRule)>) -> Self {
+        Self::compile_with_case_sensitivity(entries, true)
+    }
+
+    fn compile_with_case_sensitivity(
+        entries: Vec<(XPath, CompiledLeafRule)>,
+        case_insensitive: bool,
+    ) -> Self {
         let mut paths = Vec::with_capacity(entries.len());
         let mut rules = Vec::with_capacity(entries.len());
         for (p, r) in entries {
@@ -1102,9 +1122,13 @@ impl CompiledXmlPlan {
         let ranges = partition_xml_epochs(&paths, &rules);
         let epochs = ranges
             .into_iter()
-            .map(|(start, end)| compile_xml_epoch(&paths, start, end))
+            .map(|(start, end)| compile_xml_epoch(&paths, start, end, case_insensitive))
             .collect();
-        Self { rules, epochs }
+        Self {
+            rules,
+            epochs,
+            case_insensitive,
+        }
     }
 
     pub(crate) fn rule_count(&self) -> usize {
@@ -1277,7 +1301,7 @@ impl XmlEpochBuilder {
         }
     }
 
-    fn insert_rule(&mut self, rule_idx: usize, path: &XPath) {
+    fn insert_rule(&mut self, rule_idx: usize, path: &XPath, case_insensitive: bool) {
         let steps = path.steps();
         let Some(first) = steps.first() else {
             return;
@@ -1307,17 +1331,24 @@ impl XmlEpochBuilder {
                     if step_idx > 0 && step.axis == XPathAxis::Descendant {
                         cur = get_or_add_xml_desc_elem_hub(&mut self.states, cur);
                     }
+                    let lowered_name;
+                    let key_name = if case_insensitive {
+                        lowered_name = name.to_ascii_lowercase();
+                        lowered_name.as_str()
+                    } else {
+                        name.as_str()
+                    };
                     if matches!(step.predicate, Some(XPathPredicate::Position(_)))
-                        && self.pos_name_map.get(name).is_none()
+                        && self.pos_name_map.get(key_name).is_none()
                     {
                         let id = self.pos_name_count;
                         self.pos_name_count += 1;
-                        self.pos_name_map.get_or_insert_with(name, || id);
+                        self.pos_name_map.get_or_insert_with(key_name, || id);
                     }
                     cur = get_or_add_xml_named_edge(
                         &mut self.states,
                         cur,
-                        name,
+                        key_name,
                         step.predicate.as_ref(),
                     );
                 }
@@ -1328,11 +1359,16 @@ impl XmlEpochBuilder {
                     cur = get_or_add_xml_any_edge(&mut self.states, cur, step.predicate.as_ref());
                 }
                 XPathNodeTest::Attribute(attr) => {
+                    let target_attr = if case_insensitive {
+                        attr.to_ascii_lowercase()
+                    } else {
+                        attr.clone()
+                    };
                     self.add_leaf_terminal(
                         cur,
                         step.axis,
                         rule_idx,
-                        XmlTerminalTarget::Attr(attr.clone()),
+                        XmlTerminalTarget::Attr(target_attr),
                     );
                     finished_with_leaf_step = true;
                 }
@@ -1390,10 +1426,15 @@ impl XmlEpochBuilder {
     }
 }
 
-fn compile_xml_epoch(paths: &[XPath], start: usize, end: usize) -> CompiledXmlEpoch {
+fn compile_xml_epoch(
+    paths: &[XPath],
+    start: usize,
+    end: usize,
+    case_insensitive: bool,
+) -> CompiledXmlEpoch {
     let mut builder = XmlEpochBuilder::new();
     for (rule_idx, path) in paths.iter().enumerate().take(end).skip(start) {
-        builder.insert_rule(rule_idx, path);
+        builder.insert_rule(rule_idx, path, case_insensitive);
     }
     builder.finish()
 }
@@ -1510,20 +1551,28 @@ pub(crate) fn apply_xml_plan<'a>(
         // Transition root against state 0 (Child `/...`) and optional `root_desc_hub` (Descendant `//...`).
         let states = &epoch.states;
         let out = &mut ctx.scratch.path_automaton.active_states;
-        transition_xml_elem(root, states, 0, 1, 1, 1, out);
+        transition_xml_elem(root, states, 0, 1, 1, 1, plan.case_insensitive, out);
         if let Some(desc_hub) = epoch.root_desc_hub {
             out.push(ActiveState {
                 state: desc_hub,
                 mult: 1,
             });
-            transition_xml_elem(root, states, desc_hub, 1, 1, 1, out);
+            transition_xml_elem(root, states, desc_hub, 1, 1, 1, plan.case_insensitive, out);
         }
         if out.is_empty() {
             budget.consume_step(ctx.column)?;
             continue;
         }
         merge_active_states(out, 0);
-        match visit_xml_element(root, epoch, &plan.rules, 0, ctx, budget)? {
+        match visit_xml_element(
+            root,
+            epoch,
+            &plan.rules,
+            0,
+            plan.case_insensitive,
+            ctx,
+            budget,
+        )? {
             LeafMutation::Dropped => return Ok(XmlPlanOutcome::RootDropped),
             LeafMutation::Modified => modified = true,
             LeafMutation::Unmodified => {}
@@ -1554,6 +1603,7 @@ fn push_xml_matched_target(
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn transition_xml_elem(
     elem: &XmlElement<'_>,
     states: &[XmlTrieState],
@@ -1561,28 +1611,39 @@ fn transition_xml_elem(
     mult: usize,
     name_ordinal: usize,
     any_ordinal: usize,
+    case_insensitive: bool,
     out: &mut Vec<ActiveState>,
 ) {
     let st = &states[from_state as usize];
-    if let Some(edges) = st.by_name.get(elem.name) {
+    if let Some(edges) = st.by_name.get_with_case(elem.name, case_insensitive) {
         for edge in edges {
-            if element_matches_predicate(elem, edge.predicate.as_ref(), name_ordinal) {
+            if element_matches_predicate(
+                elem,
+                edge.predicate.as_ref(),
+                name_ordinal,
+                case_insensitive,
+            ) {
                 push_xml_matched_target(states, out, edge.target, mult);
             }
         }
     }
     for edge in &st.any_elem {
-        if element_matches_predicate(elem, edge.predicate.as_ref(), any_ordinal) {
+        if element_matches_predicate(elem, edge.predicate.as_ref(), any_ordinal, case_insensitive) {
             push_xml_matched_target(states, out, edge.target, mult);
         }
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "XML/HTML element automaton traversal handles case-insensitive predicates and attributes"
+)]
 fn visit_xml_element<'a>(
     elem: &mut XmlElement<'_>,
     epoch: &CompiledXmlEpoch,
     rules: &'a [CompiledLeafRule],
     start: usize,
+    case_insensitive: bool,
     ctx: &mut RowTransformCtx<'a, '_>,
     budget: &mut TraversalBudget,
 ) -> Result<LeafMutation> {
@@ -1597,7 +1658,8 @@ fn visit_xml_element<'a>(
         for &term_idx in &st.terminals {
             let term = &epoch.terminal_pool[term_idx as usize];
             let rule = &rules[term.rule_idx as usize];
-            match apply_xml_terminal_on_elem(elem, term, rule, active.mult, ctx)? {
+            match apply_xml_terminal_on_elem(elem, term, rule, active.mult, case_insensitive, ctx)?
+            {
                 LeafMutation::Dropped => return Ok(LeafMutation::Dropped),
                 LeafMutation::Modified => modified = true,
                 LeafMutation::Unmodified => {}
@@ -1610,7 +1672,16 @@ fn visit_xml_element<'a>(
                 LeafMutation::Unmodified
             });
         }
-        if visit_xml_children(elem, epoch, rules, start, end, ctx, budget)? {
+        if visit_xml_children(
+            elem,
+            epoch,
+            rules,
+            start,
+            end,
+            case_insensitive,
+            ctx,
+            budget,
+        )? {
             modified = true;
         }
         return Ok(if modified {
@@ -1653,7 +1724,7 @@ fn visit_xml_element<'a>(
         let matched = ctx.scratch.path_automaton.xml_terminals[i];
         let term = &epoch.terminal_pool[matched.terminal_idx as usize];
         let rule = &rules[matched.rule_idx as usize];
-        match apply_xml_terminal_on_elem(elem, term, rule, matched.mult, ctx)? {
+        match apply_xml_terminal_on_elem(elem, term, rule, matched.mult, case_insensitive, ctx)? {
             LeafMutation::Dropped => return Ok(LeafMutation::Dropped),
             LeafMutation::Modified => modified = true,
             LeafMutation::Unmodified => {}
@@ -1668,7 +1739,16 @@ fn visit_xml_element<'a>(
         });
     }
 
-    if visit_xml_children(elem, epoch, rules, start, end, ctx, budget)? {
+    if visit_xml_children(
+        elem,
+        epoch,
+        rules,
+        start,
+        end,
+        case_insensitive,
+        ctx,
+        budget,
+    )? {
         modified = true;
     }
     Ok(if modified {
@@ -1678,11 +1758,23 @@ fn visit_xml_element<'a>(
     })
 }
 
+fn strip_text_nodes(elem: &mut XmlElement<'_>) -> bool {
+    let before_len = elem.children.len();
+    elem.children.retain(|c| {
+        !matches!(
+            c,
+            XmlNode::Text(_) | XmlNode::CData(_) | XmlNode::RawText(_)
+        )
+    });
+    elem.children.len() != before_len
+}
+
 fn apply_xml_terminal_on_elem<'a>(
     elem: &mut XmlElement<'_>,
     term: &XmlTerminal,
     rule: &'a CompiledLeafRule,
     mult: usize,
+    case_insensitive: bool,
     ctx: &mut RowTransformCtx<'a, '_>,
 ) -> Result<LeafMutation> {
     let mut modified = false;
@@ -1691,10 +1783,7 @@ fn apply_xml_terminal_on_elem<'a>(
             CompiledLeafRule::Keep => {}
             CompiledLeafRule::Drop => return Ok(LeafMutation::Dropped),
             CompiledLeafRule::Null => {
-                let before_len = elem.children.len();
-                elem.children
-                    .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
-                if elem.children.len() != before_len {
+                if strip_text_nodes(elem) {
                     modified = true;
                 }
             }
@@ -1711,10 +1800,7 @@ fn apply_xml_terminal_on_elem<'a>(
         XmlTerminalTarget::Text => match rule {
             CompiledLeafRule::Keep => {}
             CompiledLeafRule::Drop | CompiledLeafRule::Null => {
-                let before_len = elem.children.len();
-                elem.children
-                    .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
-                if elem.children.len() != before_len {
+                if strip_text_nodes(elem) {
                     modified = true;
                 }
             }
@@ -1722,10 +1808,7 @@ fn apply_xml_terminal_on_elem<'a>(
                 for _ in 0..mult {
                     match mutate_xml_element_leaf(elem, rule, ctx)? {
                         LeafMutation::Dropped => {
-                            let before_len = elem.children.len();
-                            elem.children
-                                .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
-                            if elem.children.len() != before_len {
+                            if strip_text_nodes(elem) {
                                 modified = true;
                             }
                             break;
@@ -1744,7 +1827,13 @@ fn apply_xml_terminal_on_elem<'a>(
                     mult
                 };
                 for _ in 0..reps {
-                    if mutate_xml_attributes(elem, Some(attr_name.as_str()), rule, ctx)? {
+                    if mutate_xml_attributes(
+                        elem,
+                        Some(attr_name.as_str()),
+                        case_insensitive,
+                        rule,
+                        ctx,
+                    )? {
                         modified = true;
                     }
                 }
@@ -1758,7 +1847,7 @@ fn apply_xml_terminal_on_elem<'a>(
                     mult
                 };
                 for _ in 0..reps {
-                    if mutate_xml_attributes(elem, None, rule, ctx)? {
+                    if mutate_xml_attributes(elem, None, case_insensitive, rule, ctx)? {
                         modified = true;
                     }
                 }
@@ -1772,12 +1861,14 @@ fn apply_xml_terminal_on_elem<'a>(
     })
 }
 
+#[expect(clippy::too_many_arguments)]
 fn visit_xml_children<'a>(
     parent: &mut XmlElement<'_>,
     epoch: &CompiledXmlEpoch,
     rules: &'a [CompiledLeafRule],
     start: usize,
     end: usize,
+    case_insensitive: bool,
     ctx: &mut RowTransformCtx<'a, '_>,
     budget: &mut TraversalBudget,
 ) -> Result<bool> {
@@ -1798,7 +1889,9 @@ fn visit_xml_children<'a>(
         let dropped = if let XmlNode::Element(child_elem) = &mut parent.children[read_idx] {
             any_ordinal += 1;
             let name_ordinal = if epoch.pos_name_count > 0
-                && let Some(&name_id) = epoch.pos_name_map.get(child_elem.name)
+                && let Some(&name_id) = epoch
+                    .pos_name_map
+                    .get_with_case(child_elem.name, case_insensitive)
             {
                 let slot = &mut ctx.scratch.path_automaton.xml_name_ordinals[ord_base + name_id];
                 *slot += 1;
@@ -1821,13 +1914,22 @@ fn visit_xml_children<'a>(
                     active.mult,
                     name_ordinal,
                     any_ordinal,
+                    case_insensitive,
                     &mut ctx.scratch.path_automaton.active_states,
                 );
             }
 
             if ctx.scratch.path_automaton.active_states.len() > child_start {
                 merge_active_states(&mut ctx.scratch.path_automaton.active_states, child_start);
-                let res = visit_xml_element(child_elem, epoch, rules, child_start, ctx, budget);
+                let res = visit_xml_element(
+                    child_elem,
+                    epoch,
+                    rules,
+                    child_start,
+                    case_insensitive,
+                    ctx,
+                    budget,
+                );
                 ctx.scratch
                     .path_automaton
                     .active_states

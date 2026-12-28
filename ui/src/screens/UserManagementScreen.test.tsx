@@ -85,8 +85,27 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
 
     // Self-lockout protection preserved inside More actions menu on Casey's own card.
     const selfMenu = await openMoreMenu(user, selfCard);
-    expect(within(selfMenu).getByRole('menuitem', { name: /^deactivate$/i })).toBeDisabled();
-    expect(within(selfMenu).getByRole('menuitem', { name: /^delete$/i })).toBeDisabled();
+    const selfDeactivate = within(selfMenu).getByRole('menuitem', { name: /^deactivate$/i });
+    const selfDelete = within(selfMenu).getByRole('menuitem', { name: /^delete$/i });
+    expect(selfDeactivate).toHaveAttribute('aria-disabled', 'true');
+    expect(selfDeactivate).not.toBeDisabled();
+    expect(selfDeactivate).toHaveAccessibleDescription(
+      /self-lockout protection prevents deactivating yourself/i,
+    );
+    expect(selfDelete).toHaveAttribute('aria-disabled', 'true');
+    expect(selfDelete).not.toBeDisabled();
+    expect(selfDelete).toHaveAccessibleDescription(
+      /self-lockout protection prevents deleting yourself/i,
+    );
+    // ArrowDown reaches soft-disabled items, and Enter/Space/click do not activate or close the menu.
+    await user.keyboard('{ArrowDown}{ArrowDown}');
+    expect(selfDeactivate).toHaveFocus();
+    await user.keyboard('{Enter}');
+    expect(selfMenu).toBeInTheDocument();
+    await user.keyboard(' ');
+    expect(selfMenu).toBeInTheDocument();
+    await user.click(selfDelete);
+    expect(selfMenu).toBeInTheDocument();
     await user.keyboard('{Escape}');
 
     // Search & filter controls.
@@ -987,7 +1006,9 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     await user.click(within(approverForm).getByLabelText(/manage users/i));
     await user.click(screen.getByRole('tab', { name: /^users$/i }));
     const highRiskDialog = await screen.findByRole('dialog', { name: /unsaved role changes/i });
-    expect(within(highRiskDialog).getByRole('button', { name: /save & continue/i })).toBeDisabled();
+    expect(
+      within(highRiskDialog).getByRole('button', { name: /save & continue/i }),
+    ).toHaveAttribute('aria-disabled', 'true');
     expect(within(highRiskDialog).getByRole('button', { name: /^stay$/i })).toBeEnabled();
     expect(within(highRiskDialog).getByRole('button', { name: /discard changes/i })).toBeEnabled();
     await user.click(within(highRiskDialog).getByRole('button', { name: /^stay$/i }));
@@ -2879,7 +2900,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     }
     for (const cb of createDisabled) {
       expect(cb).not.toHaveAttribute('aria-invalid');
-      expect(cb).not.toHaveAttribute('aria-describedby');
+      expect(cb).toHaveAttribute('aria-describedby', 'create-user-non-delegable-roles-note');
     }
 
     // Close Create form before editing an existing user.
@@ -2916,7 +2937,11 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     }
     for (const cb of editDisabled) {
       expect(cb).not.toHaveAttribute('aria-invalid');
-      expect(cb).not.toHaveAttribute('aria-describedby');
+      expect(cb).not.toHaveAttribute('aria-describedby', editAlert.id);
+      expect(cb).toHaveAttribute(
+        'aria-describedby',
+        expect.stringMatching(/^edit-user-non-delegable-roles-note-/),
+      );
     }
   });
 
@@ -3285,7 +3310,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     const saveAndContinueBtn = within(dirtyDialog).getByRole('button', {
       name: /save & continue/i,
     });
-    expect(saveAndContinueBtn).toBeDisabled();
+    expect(saveAndContinueBtn).toHaveAttribute('aria-disabled', 'true');
     expect(saveAndContinueBtn).toHaveAccessibleDescription(/enter a valid email address/i);
     await user.click(within(dirtyDialog).getByRole('button', { name: /^stay$/i }));
 
