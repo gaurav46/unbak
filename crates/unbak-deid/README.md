@@ -18,13 +18,14 @@ Arrow `RecordBatch`es with 13 de-identification techniques:
    `[entity_type, ENTITY_KEY_PRESENT_TAG, entity_key, column_name]`, or `ENTITY_KEY_ABSENT_TAG`
    when the key is `NULL`, using `consistency_key_column` when `consistent_with` is set, otherwise
    `entity_key_column`), or by an optional `link_group` via `fake_array_with_link_group` and
-   `DOMAIN_FAKE_LINKED` so correlated columns share a synthetic persona, covering all 16
+   `DOMAIN_FAKE_LINKED` so correlated columns share a synthetic persona, covering all 19
    `FakeKind` generators: `FirstName`, `LastName`, `FullName`, `Email` (RFC 2606
    `@synthetic.invalid`), `Phone` (NANP `555-01xx`), `Address`, `Mrn` (`SYN-MRN-...`), `City`,
    `Company`, `Ssn` (non-issued SSA `900..=999` area range), `CreditCard` (Luhn-valid 16-digit test
-   BIN `400000...`), `IpAddress` (RFC 5737 documentation IPv4 `TEST-NET-1/2/3`), `Uuid` (RFC 4122
-   v4), `State` (2-letter US postal code), `Zip` (5-digit US ZIP), and `Country` (ISO 3166-1 country
-   name).
+   BIN `400000...`), `IpAddress` (RFC 5737 documentation IPv4 `TEST-NET-1/2/3`), `Url` (RFC 2606
+   `https://*.example/...`), `Hostname` (RFC 2606 `*.example`), `MacAddress` (locally administered
+   unicast MAC-48), `Uuid` (RFC 4122 v4), `State` (2-letter US postal code), `Zip` (5-digit US
+   ZIP), and `Country` (ISO 3166-1 country name).
 3. **Per-Entity Date Shift** (`date_shift.rs`): domain-separated, `u32` big-endian length-prefixed
    `HMAC-SHA256` via `hmac_sha256_framed` / `FramedHmacPrefix` (`DOMAIN_DATE_SHIFT` over
    `[entity_type, ENTITY_KEY_PRESENT_TAG, entity_key]`, or `ENTITY_KEY_ABSENT_TAG` when the key is

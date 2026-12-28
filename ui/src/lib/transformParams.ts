@@ -904,6 +904,9 @@ export const FAKE_KINDS: readonly FakeKind[] = [
   'ssn',
   'credit_card',
   'ip_address',
+  'url',
+  'hostname',
+  'mac_address',
   'uuid',
   'state',
   'zip',
@@ -977,6 +980,12 @@ export function formatFakeKind(kind: FakeKind): string {
       return 'Credit card';
     case 'ip_address':
       return 'IP address';
+    case 'url':
+      return 'URL';
+    case 'hostname':
+      return 'Hostname';
+    case 'mac_address':
+      return 'MAC address';
     case 'uuid':
       return 'UUID';
     case 'state':
