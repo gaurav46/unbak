@@ -54,7 +54,7 @@ use crate::semi_structured::{
 use crate::sequential::{
     SequentialCounter, sequential_integer_array, sequential_integer_array_with_counter,
 };
-use crate::template::evaluate_template_array;
+use crate::template::{build_placeholder_slots, evaluate_template_array_with_siblings};
 use crate::tokenize::{CompiledTokenizePlan, tokenize_array, tokenize_array_compiled};
 
 /// Test-only counters verifying per-batch offset caching and masked conditional execution.
@@ -231,6 +231,12 @@ struct RegisteredCategoricalProfiler {
     partition_by: Vec<String>,
 }
 
+struct CompiledTemplatePlan {
+    compiled: CompiledTemplate,
+    sibling_output_indices: Vec<Option<usize>>,
+    placeholder_slots: Vec<usize>,
+}
+
 /// Arrow-native deterministic de-identification transform executing a compiled
 /// [`CompiledTablePlan`].
 ///
@@ -258,8 +264,8 @@ pub struct DeidTransform {
     /// retries until coordinator-backed range leasing is implemented).
     base_sequential_counters: Vec<Option<SequentialCounter>>,
     conditional_sequential_counters: Vec<Option<SequentialCounter>>,
-    base_template: Vec<Option<CompiledTemplate>>,
-    conditional_template: Vec<Option<CompiledTemplate>>,
+    base_template: Vec<Option<CompiledTemplatePlan>>,
+    conditional_template: Vec<Option<CompiledTemplatePlan>>,
     output_col_indices: BTreeMap<String, usize>,
     conditional_rules_by_column: Vec<Vec<usize>>,
     bound_schema: RwLock<Option<Arc<BoundSchemaCache>>>,
@@ -1146,7 +1152,7 @@ impl DeidTransform {
         compiled_tokenize: Option<&'a CompiledTokenizePlan>,
         compiled_column_hmac: Option<&'a CompiledColumnRuleHmac>,
         compiled_sequential_counter: Option<&'a SequentialCounter>,
-        compiled_template: Option<&'a CompiledTemplate>,
+        compiled_template: Option<&'a CompiledTemplatePlan>,
         entity_type: Option<&'a EntityType>,
         entity_key_column: Option<&'a str>,
         consistency_key_column: Option<&'a str>,
@@ -1654,45 +1660,70 @@ impl DeidTransform {
                 preserve_nulls,
                 on_null_reference,
             } => {
-                let owned_compiled;
-                let compiled = if let Some(c) = compiled_template {
-                    c
+                if let Some(tpl_plan) = compiled_template {
+                    let ordered = tpl_plan.compiled.referenced_columns_ordered();
+                    let mut sibling_arrays: Vec<&ArrayRef> = Vec::with_capacity(ordered.len());
+                    for (slot_idx, opt_ref_idx) in
+                        tpl_plan.sibling_output_indices.iter().enumerate()
+                    {
+                        let ref_idx = opt_ref_idx.ok_or_else(|| DeidError::MissingColumn {
+                            column: ordered[slot_idx].clone(),
+                        })?;
+                        let arr = ctx.out_slots[ref_idx].as_ref().ok_or_else(|| {
+                            DeidError::MissingColumn {
+                                column: ordered[slot_idx].clone(),
+                            }
+                        })?;
+                        sibling_arrays.push(arr);
+                    }
+                    evaluate_template_array_with_siblings(
+                        &col_plan.name,
+                        &tpl_plan.compiled,
+                        src_arr.as_ref(),
+                        &sibling_arrays,
+                        Some(&tpl_plan.placeholder_slots),
+                        *preserve_nulls,
+                        *on_null_reference,
+                        row_indices,
+                        None,
+                    )
                 } else {
-                    owned_compiled = CompiledTemplate::parse(template).map_err(|err| {
+                    let compiled = CompiledTemplate::parse(template).map_err(|err| {
                         DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
                             table: self.plan.table.to_string(),
                             column: col_plan.name.clone(),
                             reason: format!("invalid `template`: {err}"),
                         })
                     })?;
-                    &owned_compiled
-                };
-                let mut sibling_arrays: BTreeMap<&str, &ArrayRef> = BTreeMap::new();
-                for ref_col in compiled.referenced_columns_ordered() {
-                    let ref_idx =
-                        *self
-                            .output_col_indices
-                            .get(ref_col.as_str())
-                            .ok_or_else(|| DeidError::MissingColumn {
+                    let ordered = compiled.referenced_columns_ordered();
+                    let mut sibling_arrays: Vec<&ArrayRef> = Vec::with_capacity(ordered.len());
+                    for ref_col in ordered {
+                        let ref_idx =
+                            *self
+                                .output_col_indices
+                                .get(ref_col.as_str())
+                                .ok_or_else(|| DeidError::MissingColumn {
+                                    column: ref_col.clone(),
+                                })?;
+                        let arr = ctx.out_slots[ref_idx].as_ref().ok_or_else(|| {
+                            DeidError::MissingColumn {
                                 column: ref_col.clone(),
-                            })?;
-                    let arr = ctx.out_slots[ref_idx].as_ref().ok_or_else(|| {
-                        DeidError::MissingColumn {
-                            column: ref_col.clone(),
-                        }
-                    })?;
-                    sibling_arrays.insert(ref_col.as_str(), arr);
+                            }
+                        })?;
+                        sibling_arrays.push(arr);
+                    }
+                    evaluate_template_array_with_siblings(
+                        &col_plan.name,
+                        &compiled,
+                        src_arr.as_ref(),
+                        &sibling_arrays,
+                        None,
+                        *preserve_nulls,
+                        *on_null_reference,
+                        row_indices,
+                        None,
+                    )
                 }
-                evaluate_template_array(
-                    &col_plan.name,
-                    compiled,
-                    src_arr.as_ref(),
-                    &sibling_arrays,
-                    *preserve_nulls,
-                    *on_null_reference,
-                    row_indices,
-                    None,
-                )
             }
         }
     }
@@ -2135,7 +2166,8 @@ fn compile_template_for_rule(
     table_name: &str,
     column: &str,
     rule: &ColumnRule,
-) -> Result<Option<CompiledTemplate>> {
+    output_col_indices: &HashMap<&str, usize>,
+) -> Result<Option<CompiledTemplatePlan>> {
     let ColumnRule::Template { template, .. } = rule else {
         return Ok(None);
     };
@@ -2146,7 +2178,17 @@ fn compile_template_for_rule(
             reason: format!("invalid `template`: {err}"),
         })
     })?;
-    Ok(Some(compiled))
+    let sibling_output_indices = compiled
+        .referenced_columns_ordered()
+        .iter()
+        .map(|ref_col| output_col_indices.get(ref_col.as_str()).copied())
+        .collect();
+    let placeholder_slots = build_placeholder_slots(&compiled);
+    Ok(Some(CompiledTemplatePlan {
+        compiled,
+        sibling_output_indices,
+        placeholder_slots,
+    }))
 }
 
 type CompiledBasePlans<'a> = (
@@ -2158,7 +2200,7 @@ type CompiledBasePlans<'a> = (
     Vec<Option<CompiledTokenizePlan>>,
     Vec<Option<CompiledColumnRuleHmac>>,
     Vec<Option<SequentialCounter>>,
-    Vec<Option<CompiledTemplate>>,
+    Vec<Option<CompiledTemplatePlan>>,
 );
 
 fn compile_base_column_plans<'a>(
@@ -2169,6 +2211,11 @@ fn compile_base_column_plans<'a>(
 ) -> Result<CompiledBasePlans<'a>> {
     let mut output_col_indices: HashMap<&'a str, usize> =
         HashMap::with_capacity(plan.output_columns.len());
+    for (col_idx, col_plan) in plan.output_columns.iter().enumerate() {
+        output_col_indices
+            .entry(col_plan.name.as_str())
+            .or_insert(col_idx);
+    }
     let mut base_semi_structured = Vec::with_capacity(plan.output_columns.len());
     let mut base_regex_mask = Vec::with_capacity(plan.output_columns.len());
     let mut base_custom_categorical = Vec::with_capacity(plan.output_columns.len());
@@ -2178,10 +2225,7 @@ fn compile_base_column_plans<'a>(
     let mut base_sequential_counters = Vec::with_capacity(plan.output_columns.len());
     let mut base_template = Vec::with_capacity(plan.output_columns.len());
 
-    for (col_idx, col_plan) in plan.output_columns.iter().enumerate() {
-        output_col_indices
-            .entry(col_plan.name.as_str())
-            .or_insert(col_idx);
+    for col_plan in &plan.output_columns {
         let ent = col_plan
             .entity_type
             .as_ref()
@@ -2225,6 +2269,7 @@ fn compile_base_column_plans<'a>(
             table_name,
             &col_plan.name,
             &col_plan.rule,
+            &output_col_indices,
         )?);
         register_categorical_profiler(categorical_profilers, &col_plan.name, &col_plan.rule);
     }
@@ -2251,7 +2296,7 @@ type CompiledConditionalPlans = (
     Vec<Option<CompiledTokenizePlan>>,
     Vec<Option<CompiledColumnRuleHmac>>,
     Vec<Option<SequentialCounter>>,
-    Vec<Option<CompiledTemplate>>,
+    Vec<Option<CompiledTemplatePlan>>,
 );
 
 fn compile_conditional_rules(
@@ -2328,6 +2373,7 @@ fn compile_conditional_rules(
             table_name,
             &cond.column,
             &cond.rule,
+            output_col_indices,
         )?);
         register_categorical_profiler(categorical_profilers, &cond.column, &cond.rule);
     }
