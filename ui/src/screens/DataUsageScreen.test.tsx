@@ -1,4 +1,4 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -188,5 +188,186 @@ describe('DataUsageScreen', () => {
     await user.click(usageBtn);
 
     expect(await screen.findByRole('heading', { name: 'Data Usage', level: 2 })).toBeVisible();
+  });
+
+  it('mounts persistent live status regions before export and links custom date inputs via aria-invalid and aria-describedby', async () => {
+    const user = userEvent.setup();
+    const downloadSpy = vi.spyOn(exportLib, 'triggerBlobDownload').mockImplementation(() => {});
+
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, () => HttpResponse.json(SAMPLE_SUMMARY)),
+      http.get(`${API_BASE}/usage/export`, () => {
+        return new HttpResponse('run_id,pipeline_name\n1,prod-orders-nightly\n', {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/csv; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="unbak-usage-report.csv"',
+          },
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'usage');
+    await screen.findByTestId('usage-metric-total-runs');
+
+    // All three polite live status regions are mounted and empty before user actions.
+    const exportStatus = screen.getByTestId('usage-export-status');
+    const customRangeStatus = screen.getByTestId('usage-custom-range-error');
+    const filterStatus = screen.getByTestId('usage-filter-status');
+
+    for (const region of [exportStatus, customRangeStatus, filterStatus]) {
+      expect(region).toHaveAttribute('role', 'status');
+      expect(region).toHaveAttribute('aria-live', 'polite');
+      expect(region).toHaveAttribute('aria-atomic', 'true');
+      expect(region).toBeEmptyDOMElement();
+    }
+
+    // Export populates the existing persistent export status node.
+    await user.click(screen.getByTestId('usage-download-csv-btn'));
+    await waitFor(() => {
+      expect(downloadSpy).toHaveBeenCalledTimes(1);
+    });
+    expect(screen.getByTestId('usage-export-status')).toBe(exportStatus);
+    expect(exportStatus).toHaveTextContent(/downloaded unbak-usage-report\.csv/i);
+
+    // Switch to Custom dates and enter an invalid range (From > To).
+    await user.click(screen.getByTestId('usage-range-custom'));
+    const fromInput = screen.getByTestId('usage-custom-from');
+    const toInput = screen.getByTestId('usage-custom-to');
+
+    expect(fromInput).not.toHaveAttribute('aria-invalid');
+    expect(fromInput).not.toHaveAttribute('aria-describedby');
+    expect(toInput).not.toHaveAttribute('aria-invalid');
+    expect(toInput).not.toHaveAttribute('aria-describedby');
+
+    fireEvent.change(fromInput, { target: { value: '2026-12-28' } });
+    fireEvent.change(toInput, { target: { value: '2026-12-01' } });
+
+    expect(screen.getByTestId('usage-custom-range-error')).toBe(customRangeStatus);
+    expect(customRangeStatus).toHaveTextContent('Start date must be on or before end date.');
+    const errorId = customRangeStatus.getAttribute('id');
+    expect(errorId).toBeTruthy();
+
+    expect(fromInput).toHaveAttribute('aria-invalid', 'true');
+    expect(fromInput).toHaveAttribute('aria-describedby', errorId!);
+    expect(toInput).toHaveAttribute('aria-invalid', 'true');
+    expect(toInput).toHaveAttribute('aria-describedby', errorId!);
+
+    // Correcting the range clears aria-invalid, aria-describedby, and the warning text.
+    fireEvent.change(toInput, { target: { value: '2026-12-29' } });
+    expect(fromInput).not.toHaveAttribute('aria-invalid');
+    expect(fromInput).not.toHaveAttribute('aria-describedby');
+    expect(toInput).not.toHaveAttribute('aria-invalid');
+    expect(toInput).not.toHaveAttribute('aria-describedby');
+    expect(customRangeStatus).toBeEmptyDOMElement();
+  });
+
+  it('announces grouping, preset, debounced search, and zero-result empty states after settling', async () => {
+    const user = userEvent.setup();
+    server.use(http.get(`${API_BASE}/usage/summary`, () => HttpResponse.json(SAMPLE_SUMMARY)));
+
+    renderAppAs('casey.admin', 'usage');
+    await screen.findByTestId('usage-metric-total-runs');
+
+    const filterStatus = screen.getByTestId('usage-filter-status');
+    // No announcement on initial mount.
+    expect(filterStatus).toBeEmptyDOMElement();
+
+    // Switching grouping announces immediately.
+    await user.click(screen.getByTestId('usage-view-table'));
+    expect(filterStatus).toHaveTextContent('Showing 2 tables for last 30 days.');
+
+    // Switching date preset announces with updated range context even when row count is unchanged.
+    await user.click(screen.getByTestId('usage-range-7d'));
+    await waitFor(() => {
+      expect(filterStatus).toHaveTextContent('Showing 2 tables for last 7 days.');
+    });
+
+    // Typing in search debounces before announcing.
+    const searchInput = screen.getByTestId('usage-search-input');
+    fireEvent.change(searchInput, { target: { value: 'encounters' } });
+    // Immediately after change, debounce has not fired yet.
+    expect(filterStatus).toHaveTextContent('Showing 2 tables for last 7 days.');
+
+    await waitFor(
+      () => {
+        expect(filterStatus).toHaveTextContent(
+          'Showing 1 table matching "encounters" for last 7 days.',
+        );
+      },
+      { timeout: 1000 },
+    );
+
+    // Zero-result search announces empty state after debounce.
+    fireEvent.change(searchInput, { target: { value: 'nonexistent-xyz' } });
+    await waitFor(
+      () => {
+        expect(filterStatus).toHaveTextContent(
+          'No tables matching "nonexistent-xyz" for last 7 days.',
+        );
+      },
+      { timeout: 1000 },
+    );
+
+    // Clearing search announces restored results immediately.
+    await user.click(screen.getByRole('button', { name: 'Clear search filter' }));
+    expect(filterStatus).toHaveTextContent('Showing 2 tables for last 7 days.');
+  });
+
+  it('keeps QueryErrorBanner mounted during retry, retains focus on failed retry, and restores focus to #main-content on recovery', async () => {
+    const user = userEvent.setup();
+    let attempt = 0;
+    let releaseSecondAttempt: () => void = () => {};
+
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, async () => {
+        attempt += 1;
+        if (attempt === 1) {
+          return HttpResponse.json({ message: 'Usage query failed' }, { status: 400 });
+        }
+        if (attempt === 2) {
+          await new Promise<void>((resolve) => {
+            releaseSecondAttempt = resolve;
+          });
+          return HttpResponse.json({ message: 'Still failing' }, { status: 400 });
+        }
+        return HttpResponse.json(SAMPLE_SUMMARY);
+      }),
+    );
+
+    renderAppAs('casey.admin', 'usage');
+
+    const errorBanner = await screen.findByTestId('usage-query-error');
+    const retryBtn = within(errorBanner).getByRole('button', { name: /retry/i });
+    retryBtn.focus();
+    expect(retryBtn).toHaveFocus();
+
+    // First retry: stays mounted with Retrying… state and preserves focus on Retry.
+    await user.click(retryBtn);
+
+    await waitFor(() => {
+      expect(screen.getByTestId('usage-query-error')).toBe(errorBanner);
+      expect(retryBtn).toHaveTextContent('Retrying…');
+      expect(retryBtn).toHaveAttribute('aria-busy', 'true');
+      expect(retryBtn).toHaveAttribute('aria-disabled', 'true');
+    });
+    expect(retryBtn).toHaveFocus();
+
+    // Let the second attempt fail: banner stays mounted and Retry keeps focus.
+    releaseSecondAttempt();
+    await waitFor(() => {
+      expect(retryBtn).toHaveTextContent('Retry');
+      expect(retryBtn).not.toHaveAttribute('aria-busy');
+    });
+    expect(screen.getByTestId('usage-query-error')).toBe(errorBanner);
+    expect(retryBtn).toHaveFocus();
+
+    // Second retry succeeds: banner unmounts and focus restores to #main-content.
+    await user.click(retryBtn);
+    await waitFor(() => {
+      expect(screen.queryByTestId('usage-query-error')).not.toBeInTheDocument();
+    });
+    expect(await screen.findByTestId('usage-metric-total-runs')).toHaveTextContent('15');
+    expect(document.getElementById('main-content')).toHaveFocus();
   });
 });
