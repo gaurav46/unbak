@@ -1995,178 +1995,153 @@ fn validate_column_rule(
     }
 }
 
-#[expect(clippy::too_many_arguments)]
-fn register_algebraic_dependencies(
-    environment: EnvironmentTag,
-    table_name: &str,
-    catalog_cols: &BTreeMap<&str, &ColumnMeta>,
-    dropped_cols: &BTreeSet<String>,
-    output_columns: &[CompiledColumnPlan],
-    output_col_idx: &BTreeMap<String, usize>,
-    conditional_rules: &[CompiledConditionalRule],
-    target_idx: usize,
-    expression: &str,
-    deps_of: &mut [BTreeSet<usize>],
-    dependents: &mut [Vec<usize>],
-) -> Result<()> {
-    let target_name = &output_columns[target_idx].name;
-    let compiled =
-        CompiledAlgebraicExpr::parse(expression).map_err(|err| PolicyError::InvalidRule {
-            table: table_name.to_owned(),
-            column: target_name.clone(),
-            reason: format!("invalid `algebraic` expression: {err}"),
-        })?;
-    for ref_col in compiled.referenced_columns_ordered() {
-        if !catalog_cols.contains_key(ref_col.as_str()) {
-            return Err(PolicyError::UnknownColumn {
-                table: table_name.to_owned(),
-                column: ref_col.clone(),
-            });
-        }
-        if dropped_cols.contains(ref_col) {
-            return Err(PolicyError::InvalidRule {
-                table: table_name.to_owned(),
-                column: target_name.clone(),
-                reason: format!("`algebraic` references dropped column `{ref_col}`"),
-            });
-        }
-        if ref_col == target_name {
-            return Err(PolicyError::InvalidRule {
-                table: table_name.to_owned(),
-                column: target_name.clone(),
-                reason: format!("`algebraic` column `{target_name}` cannot reference itself"),
-            });
-        }
-        let Some(&ref_idx) = output_col_idx.get(ref_col) else {
-            return Err(PolicyError::InvalidRule {
-                table: table_name.to_owned(),
-                column: target_name.clone(),
-                reason: format!(
-                    "`algebraic` references column `{ref_col}` which is not included in the table output"
-                ),
-            });
-        };
-
-        let ref_plan = &output_columns[ref_idx];
-        if !is_numeric_logical_type(&ref_plan.output_type) {
-            return Err(PolicyError::InvalidRule {
-                table: table_name.to_owned(),
-                column: target_name.clone(),
-                reason: format!(
-                    "`algebraic` references non-numeric sibling column `{ref_col}` of type `{}`",
-                    ref_plan.output_type
-                ),
-            });
-        }
-
-        // Enforce lower-env privacy guardrail on referenced sibling columns.
-        enforce_lower_env_rule(
-            environment,
-            table_name,
-            &ref_plan.name,
-            ref_plan.classification,
-            &ref_plan.rule,
-        )?;
-        for cond in conditional_rules {
-            if cond.column == ref_plan.name {
-                enforce_lower_env_rule(
-                    environment,
-                    table_name,
-                    &ref_plan.name,
-                    ref_plan.classification,
-                    &cond.rule,
-                )?;
-            }
-        }
-
-        if deps_of[target_idx].insert(ref_idx) {
-            dependents[ref_idx].push(target_idx);
-        }
-    }
-    Ok(())
+#[derive(Clone, Copy)]
+enum SiblingRuleKind {
+    Algebraic,
+    Template,
 }
 
-#[expect(clippy::too_many_arguments)]
-fn register_template_dependencies(
-    environment: EnvironmentTag,
-    table_name: &str,
-    catalog_cols: &BTreeMap<&str, &ColumnMeta>,
-    dropped_cols: &BTreeSet<String>,
-    output_columns: &[CompiledColumnPlan],
-    output_col_idx: &BTreeMap<String, usize>,
-    conditional_rules: &[CompiledConditionalRule],
-    target_idx: usize,
-    template_str: &str,
-    deps_of: &mut [BTreeSet<usize>],
-    dependents: &mut [Vec<usize>],
-) -> Result<()> {
-    let target_name = &output_columns[target_idx].name;
-    let compiled =
-        CompiledTemplate::parse(template_str).map_err(|err| PolicyError::InvalidRule {
-            table: table_name.to_owned(),
-            column: target_name.clone(),
-            reason: format!("invalid `template`: {err}"),
-        })?;
-    for ref_col in compiled.referenced_columns_ordered() {
-        if !catalog_cols.contains_key(ref_col.as_str()) {
-            return Err(PolicyError::UnknownColumn {
-                table: table_name.to_owned(),
-                column: ref_col.clone(),
-            });
-        }
-        if dropped_cols.contains(ref_col) {
-            return Err(PolicyError::InvalidRule {
-                table: table_name.to_owned(),
-                column: target_name.clone(),
-                reason: format!("`template` references dropped column `{ref_col}`"),
-            });
-        }
-        if ref_col == target_name {
-            return Err(PolicyError::InvalidRule {
-                table: table_name.to_owned(),
-                column: target_name.clone(),
-                reason: format!("`template` column `{target_name}` cannot reference itself"),
-            });
-        }
-        let Some(&ref_idx) = output_col_idx.get(ref_col) else {
-            return Err(PolicyError::InvalidRule {
-                table: table_name.to_owned(),
-                column: target_name.clone(),
-                reason: format!(
-                    "`template` references column `{ref_col}` which is not included in the table output"
-                ),
-            });
-        };
-
-        // Enforce lower-env privacy guardrail on referenced sibling columns.
-        let ref_plan = &output_columns[ref_idx];
-        enforce_lower_env_rule(
-            environment,
-            table_name,
-            &ref_plan.name,
-            ref_plan.classification,
-            &ref_plan.rule,
-        )?;
-        for cond in conditional_rules {
-            if cond.column == ref_plan.name {
-                enforce_lower_env_rule(
-                    environment,
-                    table_name,
-                    &ref_plan.name,
-                    ref_plan.classification,
-                    &cond.rule,
-                )?;
-            }
-        }
-
-        if deps_of[target_idx].insert(ref_idx) {
-            dependents[ref_idx].push(target_idx);
+impl SiblingRuleKind {
+    const fn label(self) -> &'static str {
+        match self {
+            Self::Algebraic => "algebraic",
+            Self::Template => "template",
         }
     }
-    Ok(())
+
+    const fn requires_numeric_siblings(self) -> bool {
+        matches!(self, Self::Algebraic)
+    }
+
+    fn parse_referenced_columns(
+        self,
+        source: &str,
+        table_name: &str,
+        target_name: &str,
+    ) -> Result<Vec<String>> {
+        match self {
+            Self::Algebraic => CompiledAlgebraicExpr::parse(source)
+                .map(|compiled| compiled.referenced_columns_ordered().to_vec())
+                .map_err(|err| PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: target_name.to_owned(),
+                    reason: format!("invalid `algebraic` expression: {err}"),
+                }),
+            Self::Template => CompiledTemplate::parse(source)
+                .map(|compiled| compiled.referenced_columns_ordered().to_vec())
+                .map_err(|err| PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: target_name.to_owned(),
+                    reason: format!("invalid `template`: {err}"),
+                }),
+        }
+    }
 }
 
-#[expect(clippy::too_many_lines)]
+struct SiblingDependencyContext<'a> {
+    environment: EnvironmentTag,
+    table_name: &'a str,
+    catalog_cols: &'a BTreeMap<&'a str, &'a ColumnMeta>,
+    dropped_cols: &'a BTreeSet<String>,
+    output_columns: &'a [CompiledColumnPlan],
+    output_col_idx: &'a BTreeMap<String, usize>,
+    conditional_rules: &'a [CompiledConditionalRule],
+    deps_of: &'a mut [BTreeSet<usize>],
+    dependents: &'a mut [Vec<usize>],
+}
+
+impl SiblingDependencyContext<'_> {
+    fn register_rule(&mut self, target_idx: usize, rule: &ColumnRule) -> Result<()> {
+        match rule {
+            ColumnRule::Template { template, .. } => {
+                self.register(target_idx, SiblingRuleKind::Template, template)
+            }
+            ColumnRule::Algebraic { expression, .. } => {
+                self.register(target_idx, SiblingRuleKind::Algebraic, expression)
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn register(&mut self, target_idx: usize, kind: SiblingRuleKind, source: &str) -> Result<()> {
+        let target_name = &self.output_columns[target_idx].name;
+        let rule_label = kind.label();
+        let referenced_cols =
+            kind.parse_referenced_columns(source, self.table_name, target_name)?;
+
+        for ref_col in referenced_cols {
+            if !self.catalog_cols.contains_key(ref_col.as_str()) {
+                return Err(PolicyError::UnknownColumn {
+                    table: self.table_name.to_owned(),
+                    column: ref_col,
+                });
+            }
+            if self.dropped_cols.contains(&ref_col) {
+                return Err(PolicyError::InvalidRule {
+                    table: self.table_name.to_owned(),
+                    column: target_name.clone(),
+                    reason: format!("`{rule_label}` references dropped column `{ref_col}`"),
+                });
+            }
+            if &ref_col == target_name {
+                return Err(PolicyError::InvalidRule {
+                    table: self.table_name.to_owned(),
+                    column: target_name.clone(),
+                    reason: format!(
+                        "`{rule_label}` column `{target_name}` cannot reference itself"
+                    ),
+                });
+            }
+            let Some(&ref_idx) = self.output_col_idx.get(&ref_col) else {
+                return Err(PolicyError::InvalidRule {
+                    table: self.table_name.to_owned(),
+                    column: target_name.clone(),
+                    reason: format!(
+                        "`{rule_label}` references column `{ref_col}` which is not included in the table output"
+                    ),
+                });
+            };
+
+            let ref_plan = &self.output_columns[ref_idx];
+            if kind.requires_numeric_siblings() && !is_numeric_logical_type(&ref_plan.output_type) {
+                return Err(PolicyError::InvalidRule {
+                    table: self.table_name.to_owned(),
+                    column: target_name.clone(),
+                    reason: format!(
+                        "`{rule_label}` references non-numeric sibling column `{ref_col}` of type `{}`",
+                        ref_plan.output_type
+                    ),
+                });
+            }
+
+            // Enforce lower-env privacy guardrail on referenced sibling columns.
+            enforce_lower_env_rule(
+                self.environment,
+                self.table_name,
+                &ref_plan.name,
+                ref_plan.classification,
+                &ref_plan.rule,
+            )?;
+            for cond in self.conditional_rules {
+                if cond.column == ref_plan.name {
+                    enforce_lower_env_rule(
+                        self.environment,
+                        self.table_name,
+                        &ref_plan.name,
+                        ref_plan.classification,
+                        &cond.rule,
+                    )?;
+                }
+            }
+
+            if self.deps_of[target_idx].insert(ref_idx) {
+                self.dependents[ref_idx].push(target_idx);
+            }
+        }
+        Ok(())
+    }
+}
+
 fn resolve_column_evaluation_order(
     environment: EnvironmentTag,
     table_name: &str,
@@ -2180,76 +2155,24 @@ fn resolve_column_evaluation_order(
     let mut deps_of: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     let mut dependents: Vec<Vec<usize>> = vec![Vec::new(); n];
 
+    let mut ctx = SiblingDependencyContext {
+        environment,
+        table_name,
+        catalog_cols,
+        dropped_cols,
+        output_columns,
+        output_col_idx,
+        conditional_rules,
+        deps_of: &mut deps_of,
+        dependents: &mut dependents,
+    };
+
     for (idx, col) in output_columns.iter().enumerate() {
-        match &col.rule {
-            ColumnRule::Template { template, .. } => {
-                register_template_dependencies(
-                    environment,
-                    table_name,
-                    catalog_cols,
-                    dropped_cols,
-                    output_columns,
-                    output_col_idx,
-                    conditional_rules,
-                    idx,
-                    template,
-                    &mut deps_of,
-                    &mut dependents,
-                )?;
-            }
-            ColumnRule::Algebraic { expression, .. } => {
-                register_algebraic_dependencies(
-                    environment,
-                    table_name,
-                    catalog_cols,
-                    dropped_cols,
-                    output_columns,
-                    output_col_idx,
-                    conditional_rules,
-                    idx,
-                    expression,
-                    &mut deps_of,
-                    &mut dependents,
-                )?;
-            }
-            _ => {}
-        }
+        ctx.register_rule(idx, &col.rule)?;
     }
     for cond in conditional_rules {
         if let Some(&target_idx) = output_col_idx.get(&cond.column) {
-            match &cond.rule {
-                ColumnRule::Template { template, .. } => {
-                    register_template_dependencies(
-                        environment,
-                        table_name,
-                        catalog_cols,
-                        dropped_cols,
-                        output_columns,
-                        output_col_idx,
-                        conditional_rules,
-                        target_idx,
-                        template,
-                        &mut deps_of,
-                        &mut dependents,
-                    )?;
-                }
-                ColumnRule::Algebraic { expression, .. } => {
-                    register_algebraic_dependencies(
-                        environment,
-                        table_name,
-                        catalog_cols,
-                        dropped_cols,
-                        output_columns,
-                        output_col_idx,
-                        conditional_rules,
-                        target_idx,
-                        expression,
-                        &mut deps_of,
-                        &mut dependents,
-                    )?;
-                }
-                _ => {}
-            }
+            ctx.register_rule(target_idx, &cond.rule)?;
         }
     }
 
