@@ -4,8 +4,10 @@ import type {
   NullReferenceBehavior,
   PolicyColumnRule,
   PolicyEnvironment,
+  PolicyRowRule,
 } from '../api/types';
 import { isLowerEnvActionForbidden } from './lowerEnvGuardrails';
+import { normalizeRowOverride } from './transformParams';
 
 export const MAX_TEMPLATE_BYTES = 4096;
 export const MAX_TEMPLATE_PARTS = 256;
@@ -451,6 +453,10 @@ export interface TemplateValidationContext {
   tableColumns: readonly PolicyColumnRule[];
   environment: PolicyEnvironment;
   catalogClassifications?: ReadonlyMap<string, ClassificationLabel>;
+  /** Optional row rules for cycle detection across conditional row overrides. */
+  tableRows?: readonly PolicyRowRule[];
+  /** Optional 0-based index of the row rule currently being edited. */
+  currentRowRuleIndex?: number | null;
 }
 
 export interface TemplateDependencyChip {
@@ -526,15 +532,43 @@ export function validateTemplateExpression(
     parsed.referencedColumns.filter((d) => byName.has(d) && d !== ctx.targetColumn),
   );
 
+  const addDeps = (colName: string, rawTpl: string) => {
+    const siblingParsed = parseTemplate(rawTpl);
+    if (!siblingParsed.ok) return;
+    const existing = depsByCol.get(colName) ?? [];
+    const merged = new Set(existing);
+    for (const d of siblingParsed.referencedColumns) {
+      if (byName.has(d)) {
+        merged.add(d);
+      }
+    }
+    depsByCol.set(colName, Array.from(merged));
+  };
+
   for (const col of ctx.tableColumns) {
     if (col.column === ctx.targetColumn) continue;
     if (col.action === 'template' && col.transform_params?.template) {
-      const siblingParsed = parseTemplate(col.transform_params.template);
-      if (siblingParsed.ok) {
-        depsByCol.set(
-          col.column,
-          siblingParsed.referencedColumns.filter((d) => byName.has(d)),
-        );
+      addDeps(col.column, col.transform_params.template);
+    }
+  }
+
+  if (ctx.tableRows) {
+    for (let rowIdx = 0; rowIdx < ctx.tableRows.length; rowIdx += 1) {
+      const rr = ctx.tableRows[rowIdx];
+      if (!rr?.column_overrides) continue;
+      for (const [colName, rawOv] of Object.entries(rr.column_overrides)) {
+        if (
+          colName === ctx.targetColumn &&
+          (ctx.currentRowRuleIndex === undefined ||
+            ctx.currentRowRuleIndex === null ||
+            rowIdx === ctx.currentRowRuleIndex)
+        ) {
+          continue;
+        }
+        const ov = normalizeRowOverride(rawOv);
+        if (ov.action === 'template' && ov.transform_params?.template) {
+          addDeps(colName, ov.transform_params.template);
+        }
       }
     }
   }

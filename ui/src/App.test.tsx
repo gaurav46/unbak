@@ -267,7 +267,7 @@ describe('navigation and Connections screen', () => {
     await findConnection('clinical-backups-s3');
 
     await user.click(screen.getByRole('button', { name: /add source/i }));
-    await user.type(screen.getByLabelText(/connection name/i), 'clinical-gcs-east');
+    await user.type(await screen.findByLabelText(/connection name/i), 'clinical-gcs-east');
     await user.selectOptions(screen.getByLabelText(/source kind/i), 'mssql-bak');
     await user.type(screen.getByLabelText(/backup uri/i), 'gs://synthetic-clinical/bak/');
     await user.click(screen.getByRole('button', { name: /save source connection/i }));
@@ -276,7 +276,7 @@ describe('navigation and Connections screen', () => {
     expect(screen.getByText('uri=gs://synthetic-clinical/bak/')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /add sink/i }));
-    await user.type(screen.getByLabelText(/sink name/i), 'iceberg-qa-lake');
+    await user.type(await screen.findByLabelText(/sink name/i), 'iceberg-qa-lake');
     await user.selectOptions(screen.getByLabelText(/sink engine/i), 'iceberg');
     await user.type(screen.getByLabelText(/object store url/i), 's3://synthetic-qa/iceberg/');
     await user.type(screen.getByLabelText(/^namespace$/i), 'qa_lake');
@@ -291,7 +291,7 @@ describe('navigation and Connections screen', () => {
     await findConnection('clinical-backups-s3');
 
     await user.click(screen.getByRole('button', { name: /add source/i }));
-    await user.type(screen.getByLabelText(/connection name/i), 'broken');
+    await user.type(await screen.findByLabelText(/connection name/i), 'broken');
     await user.type(screen.getByLabelText(/backup uri/i), 'http://not-a-storage-uri');
     await user.click(screen.getByRole('button', { name: /save source connection/i }));
 

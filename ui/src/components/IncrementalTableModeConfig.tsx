@@ -1,7 +1,12 @@
-import { useEffect, useId, useMemo, useRef, useState } from 'react';
+import { useEffect, useId, useMemo, useRef, useState, type SubmitEvent } from 'react';
 import { CircleCheck, TriangleExclamationPoint } from 'lucide-react';
 import { errorMessage } from '../api/client';
-import { usePipelines, usePipelineWatermarks, useResetPipelineTableWatermark } from '../api/hooks';
+import {
+  usePipelines,
+  usePipelineWatermarks,
+  useResetPipelineTableWatermark,
+  useSetPipelineTableWatermark,
+} from '../api/hooks';
 import type {
   CatalogColumn,
   CatalogTable,
@@ -17,7 +22,7 @@ import { useSession } from '../context/SessionContext';
 import { formatBytes, formatNumber } from '../lib/format';
 import { asLabel } from '../lib/policyColumnRows';
 import { formatClassificationLabel } from '../lib/presentation';
-import { FieldError, Select } from './FormControls';
+import { ActionButton, FieldError, OutlinedButton, Select, TextInput } from './FormControls';
 import { InlineConfirmAction } from './InlineConfirmAction';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
@@ -236,6 +241,41 @@ function formatWatermarkValue(raw: string): string {
   return raw;
 }
 
+function watermarkInputHint(logicalType: string | null | undefined): {
+  placeholder: string;
+  helper: string;
+} {
+  const normalized = (logicalType ?? '').trim().toLowerCase();
+  if (normalized === 'date32' || normalized === 'date') {
+    return {
+      placeholder: '2026-12-25',
+      helper:
+        'ISO-8601 date (YYYY-MM-DD). Next incremental run resumes from this cursor without a full reload.',
+    };
+  }
+  if (
+    normalized === 'int8' ||
+    normalized === 'int16' ||
+    normalized === 'int32' ||
+    normalized === 'int' ||
+    normalized === 'int64' ||
+    normalized === 'bigint' ||
+    normalized === 'uint8' ||
+    normalized === 'tinyint'
+  ) {
+    return {
+      placeholder: '1000',
+      helper:
+        '64-bit integer cursor. Next incremental run resumes from this cursor without a full reload.',
+    };
+  }
+  return {
+    placeholder: '2026-12-25T00:00:00Z',
+    helper:
+      'UTC timestamp (RFC 3339). Next incremental run resumes from this cursor without a full reload.',
+  };
+}
+
 export interface IncrementalTableModeConfigProps {
   policyId: string;
   rule: PolicyTableRule;
@@ -259,6 +299,10 @@ export function IncrementalTableModeConfig({
     tone: 'success' | 'error';
     text: string;
   } | null>(null);
+  const [editingContextKey, setEditingContextKey] = useState<string | null>(null);
+  const [draftWatermarkValue, setDraftWatermarkValue] = useState('');
+  const [draftWatermarkReason, setDraftWatermarkReason] = useState('');
+  const [editorError, setEditorError] = useState<string | null>(null);
   const [retryingPipelinesError, setRetryingPipelinesError] = useState<unknown>(null);
   const [retryingWatermarksError, setRetryingWatermarksError] = useState<unknown>(null);
 
@@ -303,6 +347,7 @@ export function IncrementalTableModeConfig({
     enabled: canReadCatalog && Boolean(activePipeline?.id),
   });
   const resetMutation = useResetPipelineTableWatermark();
+  const setWatermarkMutation = useSetPipelineTableWatermark();
 
   const tableWatermark = useMemo(
     () =>
@@ -329,6 +374,38 @@ export function IncrementalTableModeConfig({
 
   const visibleResetMessage =
     resetMessage && resetMessage.contextKey === activeContextKey ? resetMessage : null;
+  const isEditingWatermark = editingContextKey === activeContextKey;
+  const restoreEditFocusRef = useRef(false);
+  const editButtonRef = useRef<HTMLButtonElement | null>(null);
+  const watermarkInputRef = useRef<HTMLInputElement | null>(null);
+  const editorFormRef = useRef<HTMLFormElement | null>(null);
+
+  useEffect(() => {
+    if (isEditingWatermark) {
+      watermarkInputRef.current?.focus();
+    } else if (restoreEditFocusRef.current) {
+      restoreEditFocusRef.current = false;
+      editButtonRef.current?.focus();
+    }
+  }, [isEditingWatermark]);
+
+  useEffect(() => {
+    if (!isEditingWatermark) return;
+    const formEl = editorFormRef.current;
+    if (!formEl) return;
+    const onKeyDown = (event: globalThis.KeyboardEvent) => {
+      if (event.key === 'Escape' && !setWatermarkMutation.isPending) {
+        event.preventDefault();
+        restoreEditFocusRef.current = true;
+        setEditingContextKey(null);
+        setEditorError(null);
+      }
+    };
+    formEl.addEventListener('keydown', onKeyDown);
+    return () => {
+      formEl.removeEventListener('keydown', onKeyDown);
+    };
+  }, [isEditingWatermark, setWatermarkMutation.isPending]);
 
   const handleMethodChange = (nextMethod: IncrementalReplicationMethod) => {
     if (!editable || nextMethod === replicationMethod) return;
@@ -364,7 +441,69 @@ export function IncrementalTableModeConfig({
   const handlePipelineChange = (nextPipelineId: string) => {
     setSelectedPipelineId(nextPipelineId);
     setResetMessage(null);
+    setEditingContextKey(null);
+    setEditorError(null);
     setRetryingWatermarksError(null);
+  };
+
+  const handleOpenEditor = () => {
+    setResetMessage(null);
+    setEditorError(null);
+    setDraftWatermarkValue(tableWatermark?.watermark_value ?? '');
+    setDraftWatermarkReason('');
+    setEditingContextKey(activeContextKey);
+  };
+
+  const handleCancelEdit = () => {
+    restoreEditFocusRef.current = true;
+    setEditingContextKey(null);
+    setEditorError(null);
+  };
+
+  const handleSaveWatermark = async (event: SubmitEvent<HTMLFormElement>) => {
+    event.preventDefault();
+    if (!activePipeline) return;
+    const trimmedValue = draftWatermarkValue.trim();
+    if (!trimmedValue) {
+      setEditorError('Enter a watermark value before saving.');
+      watermarkInputRef.current?.focus();
+      return;
+    }
+
+    const requestContextKey = activeContextKey;
+    const targetPipelineId = activePipeline.id;
+    const targetSchema = rule.schema_name;
+    const targetTable = rule.table_name;
+    const trimmedReason = draftWatermarkReason.trim();
+    setEditorError(null);
+    setResetMessage(null);
+
+    try {
+      const updated = await setWatermarkMutation.mutateAsync({
+        pipelineId: targetPipelineId,
+        schema: targetSchema,
+        table: targetTable,
+        watermark_value: trimmedValue,
+        reason: trimmedReason || undefined,
+      });
+      if (!isMountedRef.current || activeContextKeyRef.current !== requestContextKey) {
+        return;
+      }
+      restoreEditFocusRef.current = true;
+      setEditingContextKey(null);
+      setDraftWatermarkReason('');
+      setResetMessage({
+        contextKey: requestContextKey,
+        tone: 'success',
+        text: `Watermark updated for ${targetSchema}.${targetTable} to ${formatWatermarkValue(updated.watermark_value)}.`,
+      });
+    } catch (err) {
+      if (!isMountedRef.current || activeContextKeyRef.current !== requestContextKey) {
+        return;
+      }
+      setEditorError(errorMessage(err, 'Failed to update table watermark.'));
+      watermarkInputRef.current?.focus();
+    }
   };
 
   const handleResetWatermark = async () => {
@@ -407,6 +546,10 @@ export function IncrementalTableModeConfig({
   const resetStatusRef = useRef<HTMLDivElement | null>(null);
   const watermarkSelectId = `incremental-watermark-col-${rule.schema_name}-${rule.table_name}`;
   const lookbackInputId = `incremental-lookback-${rule.schema_name}-${rule.table_name}`;
+  const watermarkValueInputId = `${idPrefix}-watermark-override-value`;
+  const watermarkValueHintId = `${idPrefix}-watermark-override-hint`;
+  const watermarkValueErrorId = `${idPrefix}-watermark-override-error`;
+  const watermarkReasonInputId = `${idPrefix}-watermark-override-reason`;
   const watermarkHelperId = `${idPrefix}-watermark-helper`;
   const watermarkErrorId = `${idPrefix}-watermark-error`;
   const nullableWatermarkWarningId = `${idPrefix}-nullable-watermark-warning`;
@@ -876,33 +1019,155 @@ export function IncrementalTableModeConfig({
                 )}
               </div>
 
-              {!isWatermarksLoading &&
-                !isWatermarksError &&
-                tableWatermark &&
-                canManagePipelines && (
-                  <InlineConfirmAction
-                    triggerLabel={isWalCdc ? 'Reset LSN checkpoint' : 'Reset watermark'}
-                    confirmLabel="Confirm reset"
-                    confirmPendingLabel="Resetting…"
-                    pending={
-                      resetMutation.isPending &&
-                      resetMutation.variables?.pipelineId === activePipeline.id &&
-                      resetMutation.variables?.schema === rule.schema_name &&
-                      resetMutation.variables?.table === rule.table_name
-                    }
-                    confirmGroupLabel={`Confirm ${isWalCdc ? 'LSN checkpoint' : 'watermark'} reset for ${rule.schema_name}.${rule.table_name}`}
-                    confirmSummary={
-                      isWalCdc
-                        ? `Clear committed LSN checkpoint for ${rule.schema_name}.${rule.table_name} on ${activePipeline.name}? Next run will perform a consistent initial snapshot.`
-                        : `Clear committed watermark for ${rule.schema_name}.${rule.table_name} on ${activePipeline.name}? Next run will do a full reload.`
-                    }
-                    onConfirm={handleResetWatermark}
-                    fallbackFocusRef={resetStatusRef}
-                  />
-                )}
+              {!isWatermarksLoading && !isWatermarksError && canManagePipelines && (
+                <div className="flex flex-wrap items-center gap-2 shrink-0">
+                  {!isWalCdc && !isEditingWatermark && (
+                    <OutlinedButton
+                      ref={editButtonRef}
+                      size="sm"
+                      tone="neutral"
+                      onClick={handleOpenEditor}
+                    >
+                      Edit watermark
+                    </OutlinedButton>
+                  )}
+                  {tableWatermark && (
+                    <InlineConfirmAction
+                      triggerLabel={isWalCdc ? 'Reset LSN checkpoint' : 'Reset watermark'}
+                      confirmLabel="Confirm reset"
+                      confirmPendingLabel="Resetting…"
+                      pending={
+                        resetMutation.isPending &&
+                        resetMutation.variables?.pipelineId === activePipeline.id &&
+                        resetMutation.variables?.schema === rule.schema_name &&
+                        resetMutation.variables?.table === rule.table_name
+                      }
+                      confirmGroupLabel={`Confirm ${isWalCdc ? 'LSN checkpoint' : 'watermark'} reset for ${rule.schema_name}.${rule.table_name}`}
+                      confirmSummary={
+                        isWalCdc
+                          ? `Clear committed LSN checkpoint for ${rule.schema_name}.${rule.table_name} on ${activePipeline.name}? Next run will perform a consistent initial snapshot.`
+                          : `Clear committed watermark for ${rule.schema_name}.${rule.table_name} on ${activePipeline.name}? Next run will do a full reload.`
+                      }
+                      onBeforeOpen={() => {
+                        setEditingContextKey(null);
+                        setEditorError(null);
+                        return true;
+                      }}
+                      onConfirm={handleResetWatermark}
+                      fallbackFocusRef={resetStatusRef}
+                    />
+                  )}
+                </div>
+              )}
             </>
           )}
         </div>
+
+        {activePipeline &&
+          !isWalCdc &&
+          !isWatermarksLoading &&
+          !isWatermarksError &&
+          canManagePipelines &&
+          isEditingWatermark &&
+          (() => {
+            const inputHint = watermarkInputHint(
+              tableWatermark?.watermark_type ?? selectedColumn?.logical_type,
+            );
+            const valueDescribedBy = [
+              watermarkValueHintId,
+              editorError ? watermarkValueErrorId : null,
+            ]
+              .filter(Boolean)
+              .join(' ');
+            const isSavingThisTarget =
+              setWatermarkMutation.isPending &&
+              setWatermarkMutation.variables?.pipelineId === activePipeline.id &&
+              setWatermarkMutation.variables?.schema === rule.schema_name &&
+              setWatermarkMutation.variables?.table === rule.table_name;
+
+            return (
+              <form
+                ref={editorFormRef}
+                onSubmit={(event) => {
+                  void handleSaveWatermark(event);
+                }}
+                data-testid="watermark-editor-form"
+                className="mt-3 rounded-xl border border-slate-200 bg-white p-4 space-y-4"
+              >
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor={watermarkValueInputId}
+                      className="block text-xs font-semibold text-slate-800"
+                    >
+                      New watermark value
+                    </label>
+                    <TextInput
+                      id={watermarkValueInputId}
+                      ref={watermarkInputRef}
+                      type="text"
+                      value={draftWatermarkValue}
+                      onChange={(e) => {
+                        setDraftWatermarkValue(e.target.value);
+                        if (editorError) setEditorError(null);
+                      }}
+                      invalid={Boolean(editorError)}
+                      aria-describedby={valueDescribedBy}
+                      disabled={isSavingThisTarget}
+                      placeholder={inputHint.placeholder}
+                      className="w-full rounded-lg px-3 py-2 font-mono text-xs"
+                    />
+                    <p id={watermarkValueHintId} className="text-[11px] text-slate-500">
+                      {inputHint.helper}
+                    </p>
+                    <FieldError
+                      id={watermarkValueErrorId}
+                      live="polite"
+                      error={editorError}
+                      className="mt-0 text-[11px] font-normal"
+                    />
+                  </div>
+                  <div className="space-y-1.5">
+                    <label
+                      htmlFor={watermarkReasonInputId}
+                      className="block text-xs font-semibold text-slate-800"
+                    >
+                      Reason (optional)
+                    </label>
+                    <TextInput
+                      id={watermarkReasonInputId}
+                      type="text"
+                      value={draftWatermarkReason}
+                      onChange={(e) => setDraftWatermarkReason(e.target.value)}
+                      maxLength={500}
+                      disabled={isSavingThisTarget}
+                      placeholder="Backfill corrected encounter records from Dec 25"
+                      className="w-full rounded-lg px-3 py-2 text-xs"
+                    />
+                  </div>
+                </div>
+                <div className="flex items-center justify-end gap-2 pt-1">
+                  <OutlinedButton
+                    size="sm"
+                    tone="neutral"
+                    onClick={handleCancelEdit}
+                    disabled={isSavingThisTarget}
+                  >
+                    Cancel
+                  </OutlinedButton>
+                  <ActionButton
+                    type="submit"
+                    size="sm"
+                    tone="success"
+                    pending={isSavingThisTarget}
+                    pendingLabel="Saving…"
+                  >
+                    Save watermark
+                  </ActionButton>
+                </div>
+              </form>
+            );
+          })()}
 
         <LiveStatusRegion
           statusRef={resetStatusRef}

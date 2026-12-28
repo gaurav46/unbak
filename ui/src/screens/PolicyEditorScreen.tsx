@@ -5228,6 +5228,13 @@ function PolicyVersionEditor({
               catalogColumns={catalogTableByKey
                 .get(tableKey(paramRule))
                 ?.columns.map((c) => ({ name: c.name, dataType: c.logical_type }))}
+              catalogClassifications={
+                new Map(
+                  (catalogTableByKey.get(tableKey(paramRule))?.columns ?? [])
+                    .filter((c) => Boolean(c.classification_label))
+                    .map((c) => [c.name, c.classification_label as ClassificationLabel]),
+                )
+              }
               presets={transformPresets}
               presetsQueryStatus={presetsQueryStatus}
               editable={editable && paramRule.mode !== 'preserve_destination'}
@@ -5296,6 +5303,13 @@ function PolicyVersionEditor({
                 catalogColumns={catalogTableByKey
                   .get(tableKey(overrideRule))
                   ?.columns.map((c) => ({ name: c.name, dataType: c.logical_type }))}
+                catalogClassifications={
+                  new Map(
+                    (catalogTableByKey.get(tableKey(overrideRule))?.columns ?? [])
+                      .filter((c) => Boolean(c.classification_label))
+                      .map((c) => [c.name, c.classification_label as ClassificationLabel]),
+                  )
+                }
                 presets={transformPresets}
                 presetsQueryStatus={presetsQueryStatus}
                 editable={editable && overrideRule.mode !== 'preserve_destination'}

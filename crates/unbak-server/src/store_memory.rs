@@ -16,6 +16,7 @@ use std::time::Duration;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD};
+use jiff::civil::Date;
 use jiff::tz::TimeZone;
 use jiff::{SignedDuration, Timestamp};
 use serde_json::json;
@@ -32,6 +33,7 @@ use unbak_keys::{
     MlDsa65VerifyingKey, MlKem768Keypair, PQC_KEM_ALGORITHM, PQC_SIG_ALGORITHM, WrappedSecret,
     decapsulate_open,
 };
+use unbak_types::LogicalType;
 use uuid::Uuid;
 
 use crate::audit::{
@@ -112,18 +114,18 @@ use crate::models::{
     RowColumnOverride, RulePack, Run, RunDestinationTarget, RunListResponse, RunLogEntry,
     RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
     SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef, SecretUsageRef,
-    SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
-    StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode, TableSyncStatus,
-    TableWatermark, TableWatermarkListResponse, TargetMode, TimeoutWatchdogOutcome,
-    TransformParams, TransformPresetExportBundle, TransformPresetOccurrence, TransformPresetRecord,
-    TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
-    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
-    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
-    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
-    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
-    UpsertDocRequest, UserInvitation, UserProfile, ValidateInvitationResponse,
-    ValidatePasswordResetResponse, WorkerActivityKind, WorkerFleetStatus, WorkerFleetSummary,
-    WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
+    SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableMode,
+    TableSyncStatus, TableWatermark, TableWatermarkListResponse, TargetMode,
+    TimeoutWatchdogOutcome, TransformParams, TransformPresetExportBundle,
+    TransformPresetOccurrence, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
+    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
+    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
+    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
+    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation, UserProfile,
+    ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
+    WorkerFleetStatus, WorkerFleetSummary, WorkerFleetTransition, WorkerHealthStatus, WorkerStatus,
     WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
@@ -180,6 +182,201 @@ use crate::store::{
 };
 
 type TransformPresetConfigSnapshot = (ColumnAction, Option<String>, Option<TransformParams>);
+
+const MAX_WATERMARK_OVERRIDE_REASON_LEN: usize = 500;
+const MAX_WATERMARK_VALUE_LEN: usize = 128;
+
+fn parse_watermark_logical_type(raw: &str) -> Option<LogicalType> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "int8" => Some(LogicalType::Int8),
+        "int16" => Some(LogicalType::Int16),
+        "int32" | "int" => Some(LogicalType::Int32),
+        "int64" | "bigint" => Some(LogicalType::Int64),
+        "uint8" | "tinyint" => Some(LogicalType::UInt8),
+        "date32" | "date" => Some(LogicalType::Date32),
+        "timestamp_microsecond"
+        | "timestampmicrosecond"
+        | "timestamp_us"
+        | "timestamp[us]"
+        | "timestamp" => Some(LogicalType::TimestampMicrosecond),
+        "timestamp_nanosecond" | "timestampnanosecond" | "timestamp_ns" | "timestamp[ns]" => {
+            Some(LogicalType::TimestampNanosecond)
+        }
+        _ => None,
+    }
+}
+
+fn parse_watermark_timestamp(trimmed: &str) -> Result<Timestamp> {
+    if let Ok(ts) = trimmed.parse::<Timestamp>() {
+        return Ok(ts);
+    }
+    let candidate = trimmed.replacen(' ', "T", 1);
+    let has_tz = candidate
+        .split_once(['T', 't'])
+        .is_some_and(|(_, time_part)| {
+            time_part.ends_with(['Z', 'z']) || time_part.contains(['+', '-'])
+        });
+    let normalized = if has_tz {
+        candidate
+    } else {
+        format!("{candidate}Z")
+    };
+    normalized.parse::<Timestamp>().map_err(|_| {
+        ServerError::BadRequest(
+            "watermark_value is not a valid RFC 3339 or ISO-8601 UTC timestamp".to_owned(),
+        )
+    })
+}
+
+fn canonicalize_watermark_value(raw: &str, logical_type: &LogicalType) -> Result<String> {
+    let trimmed = raw.trim();
+    match logical_type {
+        LogicalType::Int8 => trimmed.parse::<i8>().map(|v| v.to_string()).map_err(|_| {
+            ServerError::BadRequest(
+                "watermark_value must be a valid 8-bit signed integer".to_owned(),
+            )
+        }),
+        LogicalType::Int16 => trimmed.parse::<i16>().map(|v| v.to_string()).map_err(|_| {
+            ServerError::BadRequest(
+                "watermark_value must be a valid 16-bit signed integer".to_owned(),
+            )
+        }),
+        LogicalType::Int32 => trimmed.parse::<i32>().map(|v| v.to_string()).map_err(|_| {
+            ServerError::BadRequest(
+                "watermark_value must be a valid 32-bit signed integer".to_owned(),
+            )
+        }),
+        LogicalType::Int64 => trimmed.parse::<i64>().map(|v| v.to_string()).map_err(|_| {
+            ServerError::BadRequest("watermark_value must be a valid 64-bit integer".to_owned())
+        }),
+        LogicalType::UInt8 => trimmed.parse::<u8>().map(|v| v.to_string()).map_err(|_| {
+            ServerError::BadRequest(
+                "watermark_value must be a valid 8-bit unsigned integer".to_owned(),
+            )
+        }),
+        LogicalType::Date32 => {
+            let date: Date = trimmed.parse().map_err(|_| {
+                ServerError::BadRequest(
+                    "watermark_value must be a valid ISO-8601 date (YYYY-MM-DD)".to_owned(),
+                )
+            })?;
+            let epoch = Date::constant(1970, 1, 1);
+            let span = date.since(epoch).map_err(|_| {
+                ServerError::BadRequest("watermark_value date is out of supported range".to_owned())
+            })?;
+            let days = span.get_days();
+            Ok(epoch
+                .checked_add(jiff::ToSpan::days(i64::from(days)))
+                .map_or_else(|_| days.to_string(), |d| d.to_string()))
+        }
+        LogicalType::TimestampMicrosecond => {
+            let ts = parse_watermark_timestamp(trimmed)?;
+            let us = ts.as_microsecond();
+            Ok(Timestamp::from_microsecond(us)
+                .map_or_else(|_| us.to_string(), |canonical| canonical.to_string()))
+        }
+        LogicalType::TimestampNanosecond => {
+            let ts = parse_watermark_timestamp(trimmed)?;
+            let nanos = i64::try_from(ts.as_nanosecond()).map_err(|_| {
+                ServerError::BadRequest(
+                    "watermark_value nanosecond timestamp is out of 64-bit range".to_owned(),
+                )
+            })?;
+            Ok(Timestamp::from_nanosecond(i128::from(nanos))
+                .map_or_else(|_| nanos.to_string(), |canonical| canonical.to_string()))
+        }
+        other => Err(ServerError::BadRequest(format!(
+            "column type `{other}` is not supported for incremental watermarks"
+        ))),
+    }
+}
+
+struct ResolvedWatermarkTarget {
+    pipeline_name: String,
+    watermark_column: String,
+    watermark_type: String,
+    previous_watermark: Option<String>,
+}
+
+fn resolve_incremental_watermark_target(
+    guard: &StoreInner,
+    pipeline_id: Uuid,
+    schema_name: &str,
+    table_name: &str,
+) -> Result<ResolvedWatermarkTarget> {
+    let Some(pipeline) = guard.pipelines.get(&pipeline_id) else {
+        return Err(ServerError::NotFound {
+            resource: "pipeline",
+            id: pipeline_id.to_string(),
+        });
+    };
+    let Some(policy_version) = guard
+        .policy_versions
+        .get(&(pipeline.policy_id, pipeline.policy_version))
+    else {
+        return Err(ServerError::NotFound {
+            resource: "policy_version",
+            id: format!("{}:v{}", pipeline.policy_id, pipeline.policy_version),
+        });
+    };
+    let Some(table_rule) = policy_version
+        .definition
+        .tables
+        .iter()
+        .find(|t| t.schema_name == schema_name && t.table_name == table_name)
+    else {
+        return Err(ServerError::BadRequest(format!(
+            "table `{schema_name}.{table_name}` is not configured in pipeline `{pipeline_id}`"
+        )));
+    };
+    if table_rule.mode != TableMode::Incremental {
+        return Err(ServerError::BadRequest(format!(
+            "table `{schema_name}.{table_name}` is not configured in incremental mode"
+        )));
+    }
+    let watermark_column = table_rule
+        .incremental
+        .as_ref()
+        .map(|inc| inc.watermark_column.trim())
+        .filter(|col| !col.is_empty())
+        .ok_or_else(|| {
+            ServerError::BadRequest(format!(
+                "table `{schema_name}.{table_name}` does not have a watermark column configured"
+            ))
+        })?
+        .to_owned();
+
+    let key = (pipeline_id, schema_name.to_owned(), table_name.to_owned());
+    let existing = guard.pipeline_table_watermarks.get(&key);
+
+    let watermark_type = guard
+        .latest_snapshot_id_for_connection(pipeline.connection_id)
+        .and_then(|sid| guard.catalog_tables.get(&sid))
+        .and_then(|tables| {
+            tables
+                .iter()
+                .find(|t| t.schema_name == schema_name && t.table_name == table_name)
+        })
+        .and_then(|t| t.columns.iter().find(|c| c.name == watermark_column))
+        .map(|c| c.logical_type.clone())
+        .or_else(|| {
+            existing
+                .filter(|w| w.watermark_column == watermark_column)
+                .map(|w| w.watermark_type.clone())
+        })
+        .ok_or_else(|| {
+            ServerError::BadRequest(format!(
+                "unable to resolve logical type for watermark column `{watermark_column}` on `{schema_name}.{table_name}`"
+            ))
+        })?;
+
+    Ok(ResolvedWatermarkTarget {
+        pipeline_name: pipeline.name.clone(),
+        watermark_column,
+        watermark_type,
+        previous_watermark: existing.map(|w| w.watermark_value.clone()),
+    })
+}
 
 struct CredentialSecretRefCheck<'a> {
     target_kind: ProbeJobTargetKind,
@@ -1063,6 +1260,32 @@ const MIN_LEASE_TTL_SECS: i64 = 5;
 const MAX_LEASE_TTL_SECS: i64 = 3600;
 const DEFAULT_MAX_ATTEMPTS: u32 = DEFAULT_RETRY_MAX_ATTEMPTS;
 const MAX_ADDITIONAL_ATTEMPTS: u32 = 100;
+const MAX_CONFLICT_POLICY_NAMES: usize = 3;
+
+fn format_blocking_policy_conflict(
+    resource_kind: &str,
+    resource_name: &str,
+    mut blocking_policies: Vec<String>,
+    include_names: bool,
+) -> ServerError {
+    let total = blocking_policies.len();
+    if !include_names {
+        return ServerError::Conflict(format!(
+            "{resource_kind} `{resource_name}` is referenced by {total} policy(ies) and cannot be deleted"
+        ));
+    }
+    blocking_policies.sort();
+    let summary = if total <= MAX_CONFLICT_POLICY_NAMES {
+        blocking_policies.join(", ")
+    } else {
+        let visible = blocking_policies[..MAX_CONFLICT_POLICY_NAMES].join(", ");
+        let remaining = total - MAX_CONFLICT_POLICY_NAMES;
+        format!("{visible}, +{remaining} more")
+    };
+    ServerError::Conflict(format!(
+        "{resource_kind} `{resource_name}` is referenced by {total} policy(ies) ({summary}) and cannot be deleted"
+    ))
+}
 
 #[derive(Debug, Clone, Copy)]
 struct ResolvedRetryPolicy {
@@ -15502,16 +15725,25 @@ impl MetadataStore for InMemoryStore {
                     existing.name, pipeline_refs
                 )));
             }
-            let policy_refs = guard
+            let blocking_policies: Vec<String> = guard
                 .policies
                 .values()
                 .filter(|p| p.connection_id == connection_id)
-                .count();
-            if policy_refs > 0 {
-                return Err(ServerError::Conflict(format!(
-                    "connection `{}` is referenced by {} policy(ies) and cannot be deleted",
-                    existing.name, policy_refs
-                )));
+                .map(|p| {
+                    if p.archived_at.is_some() {
+                        format!("{} (archived)", p.name)
+                    } else {
+                        p.name.clone()
+                    }
+                })
+                .collect();
+            if !blocking_policies.is_empty() {
+                return Err(format_blocking_policy_conflict(
+                    "connection",
+                    &existing.name,
+                    blocking_policies,
+                    actor.has_permission(Permission::CatalogRead),
+                ));
             }
             let now = Timestamp::now();
             let _ = guard.reap_expired_pending_discovery_jobs(now);
@@ -15786,16 +16018,25 @@ impl MetadataStore for InMemoryStore {
                     existing.name, pipeline_refs
                 )));
             }
-            let policy_refs = guard
+            let blocking_policies: Vec<String> = guard
                 .policies
                 .values()
                 .filter(|p| p.sink_id == sink_id)
-                .count();
-            if policy_refs > 0 {
-                return Err(ServerError::Conflict(format!(
-                    "sink `{}` is referenced by {} policy(ies) and cannot be deleted",
-                    existing.name, policy_refs
-                )));
+                .map(|p| {
+                    if p.archived_at.is_some() {
+                        format!("{} (archived)", p.name)
+                    } else {
+                        p.name.clone()
+                    }
+                })
+                .collect();
+            if !blocking_policies.is_empty() {
+                return Err(format_blocking_policy_conflict(
+                    "sink",
+                    &existing.name,
+                    blocking_policies,
+                    actor.has_permission(Permission::CatalogRead),
+                ));
             }
             guard.sinks.remove(&sink_id);
             let audit_event = AuditEvent {
@@ -24889,6 +25130,107 @@ impl MetadataStore for InMemoryStore {
                 reset_at,
             };
             Ok((resp, audit_event))
+        })
+        .await
+    }
+
+    async fn set_pipeline_table_watermark(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        schema_name: &str,
+        table_name: &str,
+        req: SetTableWatermarkRequest,
+    ) -> Result<TableWatermark> {
+        let schema_trimmed = schema_name.trim();
+        let table_trimmed = table_name.trim();
+        if schema_trimmed.is_empty() || table_trimmed.is_empty() {
+            return Err(ServerError::BadRequest(
+                "schema_name and table_name must be non-empty".to_owned(),
+            ));
+        }
+        let raw_value = req.watermark_value.trim().to_owned();
+        if raw_value.is_empty() {
+            return Err(ServerError::BadRequest(
+                "watermark_value must be non-empty".to_owned(),
+            ));
+        }
+        if raw_value.chars().count() > MAX_WATERMARK_VALUE_LEN {
+            return Err(ServerError::BadRequest(format!(
+                "watermark_value must be at most {MAX_WATERMARK_VALUE_LEN} characters"
+            )));
+        }
+        let normalized_reason = req
+            .reason
+            .map(|r| r.trim().to_owned())
+            .filter(|r| !r.is_empty());
+        if let Some(ref reason) = normalized_reason
+            && reason.chars().count() > MAX_WATERMARK_OVERRIDE_REASON_LEN
+        {
+            return Err(ServerError::BadRequest(format!(
+                "reason must be at most {MAX_WATERMARK_OVERRIDE_REASON_LEN} characters"
+            )));
+        }
+
+        let schema_owned = schema_name.to_owned();
+        let table_owned = table_name.to_owned();
+        self.audited_write(|guard| {
+            let target = resolve_incremental_watermark_target(
+                guard,
+                pipeline_id,
+                &schema_owned,
+                &table_owned,
+            )?;
+            let logical_type =
+                parse_watermark_logical_type(&target.watermark_type).ok_or_else(|| {
+                    ServerError::BadRequest(format!(
+                        "column type `{}` is not supported for incremental watermarks",
+                        target.watermark_type
+                    ))
+                })?;
+            let canonical_value = canonicalize_watermark_value(&raw_value, &logical_type)?;
+
+            let key = (pipeline_id, schema_owned.clone(), table_owned.clone());
+            let wm = TableWatermark {
+                pipeline_id,
+                schema_name: schema_owned.clone(),
+                table_name: table_owned.clone(),
+                watermark_column: target.watermark_column.clone(),
+                watermark_value: canonical_value.clone(),
+                watermark_type: target.watermark_type.clone(),
+                last_run_id: None,
+                last_delta_rows: 0,
+                updated_at: Timestamp::now(),
+                reset_at: None,
+                reset_by: None,
+                replication_method: Some(unbak_policy::IncrementalReplicationMethod::Watermark),
+                committed_lsn: None,
+                slot_lag_bytes: None,
+                replication_slot: None,
+                publication_name: None,
+            };
+            guard.pipeline_table_watermarks.insert(key, wm.clone());
+
+            let audit_event = AuditEvent {
+                actor_id: Some(actor.id()),
+                actor_role: actor.primary_role_label(),
+                action: "pipeline.watermark_updated".to_owned(),
+                resource_kind: "pipeline_table_watermark".to_owned(),
+                resource_id: format!("{pipeline_id}:{schema_owned}.{table_owned}"),
+                metadata: json!({
+                    "pipeline_id": pipeline_id,
+                    "pipeline_name": target.pipeline_name,
+                    "schema_name": schema_owned,
+                    "table_name": table_owned,
+                    "watermark_column": target.watermark_column,
+                    "watermark_type": target.watermark_type,
+                    "previous_watermark": target.previous_watermark,
+                    "new_watermark": canonical_value,
+                    "reason": normalized_reason,
+                }),
+                ..Default::default()
+            };
+            Ok((wm, audit_event))
         })
         .await
     }
@@ -69385,6 +69727,181 @@ mod tests {
             .expect("update_pipeline retried and succeeded");
         assert_eq!(updated.name, "pipe-retry-renamed");
         assert_eq!(updated.destination_table_prefix.as_deref(), Some("raced_"));
+    }
+
+    #[tokio::test]
+    async fn delete_connection_conflict_names_archived_policies() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "del-conn-arch-op", vec![Role::Operator]).await;
+        let steward = mk_fast_user(&store, "del-conn-arch-steward", vec![Role::DataSteward]).await;
+
+        let conn = mk_discovery_connection(&store, &op, "claims-postgres").await;
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "claims-iceberg".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: Some("s3://bucket/claims".to_owned()),
+                },
+            )
+            .await
+            .expect("create sink");
+
+        let archived = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "trial-policy".to_owned(),
+                    description: "Archived trial policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Lake,
+                },
+            )
+            .await
+            .expect("create policy");
+        store
+            .archive_policy(&steward, archived.id)
+            .await
+            .expect("archive policy");
+
+        let err = store
+            .delete_connection(&op, conn.id)
+            .await
+            .expect_err("connection referenced by archived policy must fail with conflict");
+        match err {
+            ServerError::Conflict(msg) => {
+                assert!(
+                    msg.contains("policy(ies)"),
+                    "expected policy(ies) in: {msg}"
+                );
+                assert!(
+                    msg.contains("trial-policy (archived)"),
+                    "expected archived policy name in: {msg}"
+                );
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+
+        // Verify sorting and capping when more than 3 policies reference the connection.
+        for name in [
+            "delta-policy",
+            "alpha-policy",
+            "gamma-policy",
+            "beta-policy",
+        ] {
+            store
+                .create_policy(
+                    &steward,
+                    CreatePolicyRequest {
+                        name: name.to_owned(),
+                        description: "Extra policy".to_owned(),
+                        connection_id: conn.id,
+                        sink_id: sink.id,
+                        environment: PolicyEnvironment::LowerEnv,
+                        target_mode: TargetMode::Lake,
+                    },
+                )
+                .await
+                .expect("create extra policy");
+        }
+
+        let err = store
+            .delete_connection(&op, conn.id)
+            .await
+            .expect_err("connection referenced by 5 policies must fail with conflict");
+        match err {
+            ServerError::Conflict(msg) => {
+                assert!(
+                    msg.contains(
+                        "5 policy(ies) (alpha-policy, beta-policy, delta-policy, +2 more)"
+                    ),
+                    "expected sorted and capped policy summary in: {msg}"
+                );
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn delete_sink_conflict_names_archived_policies() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(&store, "del-sink-arch-op", vec![Role::Operator]).await;
+        let steward = mk_fast_user(&store, "del-sink-arch-steward", vec![Role::DataSteward]).await;
+
+        let conn = mk_discovery_connection(&store, &op, "sink-test-conn").await;
+        let sink = store
+            .create_sink(
+                &op,
+                CreateSinkRequest {
+                    name: "clickhouse-lower-env".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    config: json!({"endpoint": "http://clickhouse.synthetic.example:8123"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                    object_store_url: None,
+                },
+            )
+            .await
+            .expect("create sink");
+
+        let archived = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "trial-policy".to_owned(),
+                    description: "Archived sink policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("create policy");
+        store
+            .archive_policy(&steward, archived.id)
+            .await
+            .expect("archive policy");
+
+        let active = store
+            .create_policy(
+                &steward,
+                CreatePolicyRequest {
+                    name: "active-policy".to_owned(),
+                    description: "Active sink policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("create active policy");
+        assert!(active.archived_at.is_none());
+
+        let err = store
+            .delete_sink(&op, sink.id)
+            .await
+            .expect_err("sink referenced by active and archived policies must fail with conflict");
+        match err {
+            ServerError::Conflict(msg) => {
+                assert!(
+                    msg.contains("policy(ies)"),
+                    "expected policy(ies) in: {msg}"
+                );
+                assert!(
+                    msg.contains("2 policy(ies) (active-policy, trial-policy (archived))"),
+                    "expected sorted active + archived policy names in: {msg}"
+                );
+            }
+            other => panic!("expected Conflict, got {other:?}"),
+        }
     }
 }
 
