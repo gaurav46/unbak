@@ -1964,4 +1964,247 @@ describe('GuidedPipelineSetupWizard', () => {
     });
     expect(within(wizard).queryByTestId('wizard-policy-versions-error')).not.toBeInTheDocument();
   });
+
+  it('scopes classification review errors to the active snapshot and does not leak them when switching snapshots', async () => {
+    const user = userEvent.setup();
+    const SNAP_A = '00000000-0000-4000-8003-000000000901';
+    const SNAP_B = '00000000-0000-4000-8003-000000000902';
+    const SUGGESTION_A = '00000000-0000-4000-8007-000000000961';
+    const SUGGESTION_B = '00000000-0000-4000-8007-000000000962';
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: SNAP_A,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'clinical-snap-a.bak',
+            database_name: 'clinical_a',
+            discovered_at: '2026-12-20T00:00:00Z',
+          },
+          {
+            id: SNAP_B,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'clinical-snap-b.bak',
+            database_name: 'clinical_b',
+            discovered_at: '2026-12-21T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/snapshots/:snapId/catalog`, ({ params }) =>
+        HttpResponse.json({
+          snapshot_id: params.snapId,
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'patients',
+              columns: [{ name: 'ssn', data_type: 'varchar', nullable: false }],
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/snapshots/:snapId/classifications`, ({ params }) => {
+        const isSnapA = params.snapId === SNAP_A;
+        return HttpResponse.json({
+          items: [
+            {
+              id: isSnapA ? SUGGESTION_A : SUGGESTION_B,
+              snapshot_id: params.snapId,
+              table_ref: 'dbo.patients',
+              column_name: isSnapA ? 'snap_a_ssn' : 'snap_b_ssn',
+              suggested_label: 'PHI.SSN',
+              confidence: 0.99,
+              detector: 'regex',
+              evidence: {},
+              masked_samples: [],
+              recommended_action: 'drop',
+              status: 'pending',
+            },
+          ],
+          total: 1,
+          snapshot_total: 1,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+          has_reviewed: false,
+          tables: ['dbo.patients'],
+        });
+      }),
+      http.post(`${API_BASE}/classifications/${SUGGESTION_A}/review`, () =>
+        HttpResponse.json(
+          {
+            error: {
+              code: 'CONFLICT',
+              message: 'Snapshot A review conflict',
+            },
+          },
+          { status: 409 },
+        ),
+      ),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=3&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_A}&sinkId=${SINK_CH}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByText(/dbo\.patients\.snap_a_ssn/i)).toBeInTheDocument();
+
+    // Trigger failure on Snapshot A
+    await user.click(within(wizard).getByRole('button', { name: /^accept$/i }));
+    const reviewAlert = await within(wizard).findByTestId('wizard-classification-review-error');
+    expect(reviewAlert).toHaveTextContent(/snap_a_ssn.*snapshot a review conflict/i);
+
+    // Navigate back to Step 1, switch to Snapshot B, and return to Step 3
+    const stepper = within(wizard).getByRole('list', { name: /pipeline setup steps/i });
+    await user.click(within(stepper).getByRole('button', { name: /source/i }));
+    expect(await within(wizard).findByTestId('wizard-step-1')).toBeInTheDocument();
+
+    await user.selectOptions(await within(wizard).findByLabelText(/active snapshot/i), SNAP_B);
+    await user.click(within(stepper).getByRole('button', { name: /tables & policy/i }));
+
+    expect(await within(wizard).findByText(/dbo\.patients\.snap_b_ssn/i)).toBeInTheDocument();
+    expect(
+      within(wizard).queryByTestId('wizard-classification-review-error'),
+    ).not.toBeInTheDocument();
+  });
+
+  it('keeps already-loaded connections and sinks visible when a background refetch fails', async () => {
+    const user = userEvent.setup();
+    let connectionsCalls = 0;
+    let sinksCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/connections`, () => {
+        connectionsCalls += 1;
+        if (connectionsCalls > 1) {
+          return HttpResponse.json({ error: 'Transient refetch failure' }, { status: 400 });
+        }
+        return HttpResponse.json([
+          {
+            id: CONN_CLINICAL,
+            name: 'clinical-primary-bak',
+            kind: 'mssql-bak',
+            config: { uri: 's3://synthetic-backups/clinical/' },
+            secret_id: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+        ]);
+      }),
+      http.post(`${API_BASE}/connections`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8002-000000000998',
+            name: body.name,
+            kind: body.kind,
+            config: body.config,
+            secret_id: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-21T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+      http.get(`${API_BASE}/sinks`, () => {
+        sinksCalls += 1;
+        if (sinksCalls > 1) {
+          return HttpResponse.json({ error: 'Transient refetch failure' }, { status: 400 });
+        }
+        return HttpResponse.json([
+          {
+            id: SINK_CH,
+            name: 'ch-analytics-lower',
+            kind: 'clickhouse',
+            config: { endpoint: 'https://ch.synthetic.local:8443', database: 'analytics' },
+            secret_id: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-20T00:00:00Z',
+          },
+        ]);
+      }),
+      http.post(`${API_BASE}/sinks`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-4000-8004-000000000998',
+            name: body.name,
+            kind: body.kind,
+            object_store_url: body.object_store_url ?? null,
+            config: body.config,
+            secret_id: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-21T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=1&connectionId=${CONN_CLINICAL}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(
+      await within(wizard).findByRole('radio', { name: /clinical-primary-bak/i }),
+    ).toBeInTheDocument();
+
+    // Register a source to trigger a background ['connections'] refetch that fails with 503
+    await user.click(within(wizard).getByRole('button', { name: /register new source/i }));
+    await user.type(await within(wizard).findByLabelText(/connection name/i), 'secondary-bak-src');
+    await user.type(
+      within(wizard).getByLabelText(/backup uri/i),
+      's3://synthetic-backups/secondary/',
+    );
+    await user.click(within(wizard).getByRole('button', { name: /^register source$/i }));
+
+    await waitFor(() => {
+      expect(connectionsCalls).toBeGreaterThan(1);
+      expect(within(wizard).queryByRole('button', { name: /^register source$/i })).toBeNull();
+    });
+
+    // Loaded connections remain visible and are not replaced by QueryErrorBanner
+    expect(
+      within(wizard).getByRole('radio', { name: /clinical-primary-bak/i }),
+    ).toBeInTheDocument();
+    expect(within(wizard).queryByTestId('wizard-connections-error')).not.toBeInTheDocument();
+
+    // Re-select loaded connection and advance to Step 2
+    await user.click(within(wizard).getByRole('radio', { name: /clinical-primary-bak/i }));
+    await user.click(within(wizard).getByRole('button', { name: /continue to target sink/i }));
+    expect(await within(wizard).findByTestId('wizard-step-2')).toBeInTheDocument();
+    expect(
+      await within(wizard).findByRole('radio', { name: /ch-analytics-lower/i }),
+    ).toBeInTheDocument();
+
+    // Register a sink to trigger a background ['sinks'] refetch that fails with 503
+    const prevSinksCalls = sinksCalls;
+    await user.click(within(wizard).getByRole('button', { name: /register new sink/i }));
+    await user.selectOptions(await within(wizard).findByLabelText(/sink engine/i), 'iceberg');
+    await user.type(within(wizard).getByLabelText(/sink name/i), 'secondary-iceberg-sink');
+    await user.type(
+      within(wizard).getByLabelText(/object store url/i),
+      's3://synthetic-warehouse/secondary/',
+    );
+    await user.type(within(wizard).getByLabelText(/namespace/i), 'secondary_ns');
+    await user.click(within(wizard).getByRole('button', { name: /^register sink$/i }));
+
+    await waitFor(() => {
+      expect(sinksCalls).toBeGreaterThan(prevSinksCalls);
+      expect(within(wizard).queryByRole('button', { name: /^register sink$/i })).toBeNull();
+    });
+
+    // Loaded sinks remain visible and are not replaced by QueryErrorBanner
+    expect(within(wizard).getByRole('radio', { name: /ch-analytics-lower/i })).toBeInTheDocument();
+    expect(within(wizard).queryByTestId('wizard-sinks-error')).not.toBeInTheDocument();
+  });
 });

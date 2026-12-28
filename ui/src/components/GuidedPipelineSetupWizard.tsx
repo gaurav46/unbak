@@ -499,40 +499,12 @@ export function GuidedPipelineSetupWizard({
     snapshotId: string | null;
     message: string;
   } | null>(null);
-  const classificationReviewError = useMemo(() => {
-    if (reviewClassifications.isPending) {
-      return null;
-    }
-    const activeSnapshotId = effectiveSnapshot?.id ?? null;
-    if (
-      classificationReviewErrorState &&
-      classificationReviewErrorState.snapshotId === activeSnapshotId
-    ) {
-      return classificationReviewErrorState.message;
-    }
-    if (reviewClassifications.error) {
-      return `Failed to save classification review: ${errorMessage(
-        reviewClassifications.error,
-        'Unable to save classification review.',
-      )}`;
-    }
-    const failures = reviewClassifications.data?.failures;
-    if (failures && failures.length > 0) {
-      const first = failures[0]!;
-      const suffix = failures.length > 1 ? ` (+${failures.length - 1} more)` : '';
-      return `Failed to review ${first.suggestionId}: ${errorMessage(
-        first.error,
-        'Unable to save classification review.',
-      )}${suffix}`;
-    }
-    return null;
-  }, [
-    classificationReviewErrorState,
-    effectiveSnapshot?.id,
-    reviewClassifications.isPending,
-    reviewClassifications.error,
-    reviewClassifications.data?.failures,
-  ]);
+  const classificationReviewError =
+    !reviewClassifications.isPending &&
+    classificationReviewErrorState &&
+    classificationReviewErrorState.snapshotId === (effectiveSnapshot?.id ?? null)
+      ? classificationReviewErrorState.message
+      : null;
 
   const [policyModeOverride, setPolicyModeOverride] = useState<'existing' | 'create' | null>(null);
   const policyMode: 'existing' | 'create' =
@@ -1560,7 +1532,7 @@ export function GuidedPipelineSetupWizard({
               </form>
             )}
 
-            {connectionsQuery.isError ? (
+            {connectionsQuery.isError && connections.length === 0 ? (
               <QueryErrorBanner
                 title="Unable to load source connections"
                 error={connectionsQuery.error}
@@ -1815,7 +1787,7 @@ export function GuidedPipelineSetupWizard({
               </form>
             )}
 
-            {sinksQuery.isError ? (
+            {sinksQuery.isError && sinks.length === 0 ? (
               <QueryErrorBanner
                 title="Unable to load target sinks"
                 error={sinksQuery.error}
