@@ -5948,6 +5948,325 @@ describe('TransformPresetDrawer', () => {
     );
   });
 
+  describe('conditional row override template editor', () => {
+    function makeTemplateOverrideTableRule(): PolicyTableRule {
+      return {
+        schema_name: 'public',
+        table_name: 'patients',
+        entity_type: 'patient',
+        entity_key_column: 'id',
+        columns: [
+          { column: 'first_name', action: 'fake', classification: 'phi.direct' },
+          { column: 'last_name', action: 'fake', classification: 'phi.direct' },
+          { column: 'ssn', action: 'keep', classification: 'phi.direct' },
+          { column: 'account_type', action: 'keep', classification: 'public' },
+          { column: 'email', action: 'fake', classification: 'phi.direct' },
+        ],
+        rows: [
+          {
+            when: "account_type = 'internal'",
+            column_overrides: {
+              email: {
+                action: 'template',
+                transform_params: {
+                  template: '{{ first_name | downcase }}.{{ last_name | downcase }}@internal.test',
+                  preserve_nulls: true,
+                  on_null_reference: 'empty',
+                },
+              },
+            },
+          },
+        ],
+      };
+    }
+
+    function renderTemplateOverrideDrawer(options?: {
+      tableRule?: PolicyTableRule;
+      initialOverride?: {
+        action: PolicyColumnRule['action'];
+        transform_params?: PolicyColumnRule['transform_params'];
+      };
+      predicate?: string;
+      canPreview?: boolean;
+      onApply?: (nextPredicate: string, nextOverride: unknown) => void;
+      onClose?: () => void;
+    }) {
+      const tableRule = options?.tableRule ?? makeTemplateOverrideTableRule();
+      const emailColumn = tableRule.columns.find((c) => c.column === 'email')!;
+      const initialOverride = options?.initialOverride ?? {
+        action: 'template',
+        transform_params: {
+          template: '{{ first_name | downcase }}.{{ last_name | downcase }}@internal.test',
+          preserve_nulls: true,
+          on_null_reference: 'empty',
+        },
+      };
+      const onApply = options?.onApply ?? vi.fn();
+      const onClose = options?.onClose ?? vi.fn();
+      const queryClient = createQueryClient();
+      const session = issueMockSession('alex.steward');
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <TransformPresetDrawer
+                policyId={POLICY_CLINICAL}
+                snapshotId={SNAP_CLINICAL_FULL}
+                environment="lower-env"
+                tableRule={tableRule}
+                columnRule={emailColumn}
+                presets={SAMPLE_PRESETS}
+                editable
+                canAuthor
+                canPreview={options?.canPreview ?? true}
+                onUpdateColumn={vi.fn()}
+                onClose={onClose}
+                conditionalOverride={{
+                  rowRuleIndex: 0,
+                  predicate: options?.predicate ?? "account_type = 'internal'",
+                  override: initialOverride,
+                  onApply,
+                }}
+              />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
+        </QueryClientProvider>,
+      );
+
+      return { onApply, onClose };
+    }
+
+    it('renders the full template editor, autocomplete, 19-filter picker, DAG chips, null controls, and live preview patched with draft WHEN predicate', async () => {
+      const user = userEvent.setup();
+      let capturedPreviewBody: {
+        row_rule_index?: number | null;
+        column?: string | null;
+        table_rule?: PolicyTableRule;
+      } | null = null;
+
+      server.use(
+        http.post(`${API_BASE}/policies/:id/preview`, async ({ request }) => {
+          capturedPreviewBody = (await request.json()) as typeof capturedPreviewBody;
+          return HttpResponse.json({
+            policy_id: POLICY_CLINICAL,
+            snapshot_id: SNAP_CLINICAL_FULL,
+            schema_name: 'public',
+            table_name: 'patients',
+            sample_source: 'synthetic',
+            total_cached_rows: 2,
+            matched_rows: 2,
+            audit_entry_id: null,
+            columns: [],
+            rows: [
+              {
+                row_index: 0,
+                excluded: false,
+                cells: {
+                  first_name: { input: 'Jane', output: 'maya', dropped: false, overridden: false },
+                  last_name: { input: 'Doe', output: 'chen', dropped: false, overridden: false },
+                  email: {
+                    input: 'jane@corp.org',
+                    output: 'maya.chen@internal.test',
+                    dropped: false,
+                    overridden: true,
+                  },
+                },
+              },
+            ],
+          });
+        }),
+      );
+
+      const onApply = vi.fn();
+      renderTemplateOverrideDrawer({ onApply });
+
+      const drawer = screen.getByTestId('transform-preset-drawer');
+      expect(drawer).toHaveClass('max-w-[560px]');
+      expect(within(drawer).getByTestId('template-editor-section')).toBeInTheDocument();
+      // Generic bottom preview card is hidden so there is no duplicate preview
+      expect(within(drawer).queryByTestId('transform-preset-live-preview')).not.toBeInTheDocument();
+
+      // WHEN predicate editor and action selector remain visible above the template editor
+      expect(within(drawer).getByLabelText(/when condition/i)).toHaveValue(
+        "account_type = 'internal'",
+      );
+      expect(within(drawer).getByLabelText(/^action$/i)).toHaveValue('template');
+
+      // Expression textarea, DAG badge, and null controls are present
+      const exprInput = within(drawer).getByRole('combobox', { name: /template expression/i });
+      expect(exprInput).toHaveValue(
+        '{{ first_name | downcase }}.{{ last_name | downcase }}@internal.test',
+      );
+      expect(within(drawer).getByText('Dependencies valid')).toBeInTheDocument();
+      expect(within(drawer).getByRole('combobox', { name: /on null reference/i })).toHaveValue(
+        'empty',
+      );
+      expect(
+        within(drawer).getByRole('checkbox', { name: /preserve source nulls/i }),
+      ).toBeChecked();
+
+      // Debounced live preview evaluates with draft WHEN predicate and template override patched into table_rule.rows
+      await waitFor(() => {
+        expect(within(drawer).getByText('maya.chen@internal.test')).toBeInTheDocument();
+      });
+      expect(capturedPreviewBody).not.toBeNull();
+      expect(capturedPreviewBody!.row_rule_index).toBe(0);
+      expect(capturedPreviewBody!.column).toBe('email');
+      expect(capturedPreviewBody!.table_rule?.rows?.[0]).toEqual({
+        when: "account_type = 'internal'",
+        column_overrides: {
+          email: {
+            action: 'template',
+            transform_params: {
+              template: '{{ first_name | downcase }}.{{ last_name | downcase }}@internal.test',
+              preserve_nulls: true,
+              on_null_reference: 'empty',
+            },
+          },
+        },
+      });
+
+      // Lower-env blocked sibling (`ssn` with action `keep`) is marked disabled in Insert column autocomplete
+      await user.click(within(drawer).getByRole('button', { name: /insert column/i }));
+      const ssnOption = within(drawer).getByRole('option', { name: /ssn/i });
+      expect(ssnOption).toBeDisabled();
+      expect(ssnOption).toHaveTextContent(/blocked in lower-env/i);
+
+      // Filters (19) picker opens and lists filters
+      await user.click(within(drawer).getByRole('button', { name: /filters \(19\)/i }));
+      expect(
+        within(drawer).getByRole('region', { name: /liquid filter picker/i }),
+      ).toBeInTheDocument();
+      await user.click(within(drawer).getByRole('button', { name: /close filter picker/i }));
+
+      // Editing null handling and applying persists exact custom expression (never REDACTED)
+      await user.selectOptions(
+        within(drawer).getByRole('combobox', { name: /on null reference/i }),
+        'propagate_null',
+      );
+      await user.click(within(drawer).getByTestId('apply-override-button'));
+      expect(onApply).toHaveBeenCalledWith("account_type = 'internal'", {
+        action: 'template',
+        transform_params: {
+          template: '{{ first_name | downcase }}.{{ last_name | downcase }}@internal.test',
+          preserve_nulls: true,
+          on_null_reference: 'propagate_null',
+        },
+      });
+    });
+
+    it('blocks Apply Override with inline error when template is empty, references a blocked lower-env sibling, or forms a cycle', async () => {
+      const user = userEvent.setup();
+      const cyclicTableRule = makeTemplateOverrideTableRule();
+      cyclicTableRule.rows = [
+        {
+          when: "account_type = 'internal'",
+          column_overrides: {
+            first_name: {
+              action: 'template',
+              transform_params: {
+                template: '{{ email }}',
+                preserve_nulls: true,
+                on_null_reference: 'empty',
+              },
+            },
+            email: {
+              action: 'template',
+              transform_params: {
+                template: '{{ last_name }}@internal.test',
+                preserve_nulls: true,
+                on_null_reference: 'empty',
+              },
+            },
+          },
+        },
+      ];
+
+      renderTemplateOverrideDrawer({
+        tableRule: cyclicTableRule,
+        initialOverride: {
+          action: 'template',
+          transform_params: {
+            template: '{{ last_name }}@internal.test',
+            preserve_nulls: true,
+            on_null_reference: 'empty',
+          },
+        },
+        canPreview: false,
+      });
+
+      const drawer = screen.getByTestId('transform-preset-drawer');
+      const exprInput = within(drawer).getByRole('combobox', { name: /template expression/i });
+      const applyBtn = within(drawer).getByTestId('apply-override-button');
+      expect(applyBtn).toBeEnabled();
+
+      // Clearing the expression disables Apply Override and does NOT substitute REDACTED
+      await user.clear(exprInput);
+      expect(exprInput).toHaveValue('');
+      expect(within(drawer).getByRole('alert')).toHaveTextContent(
+        /template expression cannot be empty/i,
+      );
+      expect(applyBtn).toBeDisabled();
+
+      // Referencing a lower-env blocked sibling disables Apply Override
+      await user.type(exprInput, '{{{{ ssn }}@internal.test');
+      expect(within(drawer).getByRole('alert')).toHaveTextContent(/lower-env guardrail/i);
+      expect(applyBtn).toBeDisabled();
+
+      // Referencing first_name (which overrides with {{ email }}) triggers cyclic dependency error
+      await user.clear(exprInput);
+      await user.type(exprInput, '{{{{ first_name }}@internal.test');
+      expect(within(drawer).getByRole('alert')).toHaveTextContent(/cyclic template dependency/i);
+      expect(applyBtn).toBeDisabled();
+    });
+
+    it('preserves WHEN predicate when switching away from template and back without seeding REDACTED, and preserves Escape/discard behavior', async () => {
+      const user = userEvent.setup();
+      const onClose = vi.fn();
+      renderTemplateOverrideDrawer({ canPreview: false, onClose });
+
+      const drawer = screen.getByTestId('transform-preset-drawer');
+      const predicateInput = within(drawer).getByLabelText(/when condition/i);
+      const actionSelect = within(drawer).getByLabelText(/^action$/i);
+
+      await user.clear(predicateInput);
+      await user.type(predicateInput, "account_type = 'staff'");
+
+      // Switch away from template to redact and back to template
+      await user.selectOptions(actionSelect, 'redact');
+      expect(within(drawer).queryByTestId('template-editor-section')).not.toBeInTheDocument();
+      expect(predicateInput).toHaveValue("account_type = 'staff'");
+
+      await user.selectOptions(actionSelect, 'template');
+      expect(within(drawer).getByTestId('template-editor-section')).toBeInTheDocument();
+      expect(predicateInput).toHaveValue("account_type = 'staff'");
+
+      // Must start empty rather than silently seeding REDACTED
+      const exprInput = within(drawer).getByRole('combobox', { name: /template expression/i });
+      expect(exprInput).toHaveValue('');
+      expect(within(drawer).getByTestId('apply-override-button')).toBeDisabled();
+
+      // Opening Filters (19) and pressing Escape closes only the filter picker, not the drawer or discard confirm
+      const filtersBtn = within(drawer).getByRole('button', { name: /filters \(19\)/i });
+      await user.click(filtersBtn);
+      expect(
+        within(drawer).getByRole('region', { name: /liquid filter picker/i }),
+      ).toBeInTheDocument();
+      await user.keyboard('{Escape}');
+      expect(
+        within(drawer).queryByRole('region', { name: /liquid filter picker/i }),
+      ).not.toBeInTheDocument();
+      expect(within(drawer).queryByTestId('override-discard-confirm-bar')).not.toBeInTheDocument();
+      expect(onClose).not.toHaveBeenCalled();
+
+      // Pressing Escape again with dirty override changes shows the unsaved discard confirmation bar
+      await user.keyboard('{Escape}');
+      expect(within(drawer).getByTestId('override-discard-confirm-bar')).toBeInTheDocument();
+      expect(onClose).not.toHaveBeenCalled();
+    });
+  });
+
   it('links blocked workspace preset alert to QueryBackedSelect via aria-describedby and merges query error descriptions', async () => {
     const user = userEvent.setup();
     const blockedPreset: TransformPresetRecord = {

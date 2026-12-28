@@ -1,4 +1,4 @@
-import { useCallback, useRef, useSyncExternalStore } from 'react';
+import { useRef } from 'react';
 import {
   BookOpen,
   Check,
@@ -16,75 +16,12 @@ import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import {
   getConnectorSetupGuide,
   type GuideSection,
-  type GuideSectionId,
   type GuideSnippet,
   type SetupGuideContext,
 } from '../lib/connectorSetupGuides';
+import type { GuideSectionId } from '../lib/connectorSetupGuideState';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { ScrollableRegion } from './ScrollableRegion';
-
-const SETUP_GUIDE_VISIBILITY_KEY = 'unbak.connectorSetupGuide.visible.v1';
-const visibilityListeners = new Set<() => void>();
-
-function emitVisibilityChange(): void {
-  for (const listener of visibilityListeners) {
-    listener();
-  }
-}
-
-function subscribeGuideVisibility(listener: () => void): () => void {
-  visibilityListeners.add(listener);
-  const handleStorage = (event: StorageEvent) => {
-    if (event.key === null || event.key === SETUP_GUIDE_VISIBILITY_KEY) {
-      listener();
-    }
-  };
-  if (typeof window !== 'undefined') {
-    window.addEventListener('storage', handleStorage);
-  }
-  return () => {
-    visibilityListeners.delete(listener);
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('storage', handleStorage);
-    }
-  };
-}
-
-function readGuideVisibilitySnapshot(): boolean {
-  try {
-    const raw = window.localStorage.getItem(SETUP_GUIDE_VISIBILITY_KEY);
-    if (raw === 'false') return false;
-    return true;
-  } catch {
-    return true;
-  }
-}
-
-function writeGuideVisibility(visible: boolean): void {
-  try {
-    window.localStorage.setItem(SETUP_GUIDE_VISIBILITY_KEY, visible ? 'true' : 'false');
-  } catch {
-    // Ignore storage quota or restricted-environment errors; UI still toggles in memory.
-  }
-  emitVisibilityChange();
-}
-
-export function useSetupGuideVisibility(): {
-  isGuideVisible: boolean;
-  toggleGuideVisibility: () => void;
-} {
-  const isGuideVisible = useSyncExternalStore(
-    subscribeGuideVisibility,
-    readGuideVisibilitySnapshot,
-    () => true,
-  );
-
-  const toggleGuideVisibility = useCallback(() => {
-    writeGuideVisibility(!readGuideVisibilitySnapshot());
-  }, []);
-
-  return { isGuideVisible, toggleGuideVisibility };
-}
 
 function SectionIcon({
   sectionId,
