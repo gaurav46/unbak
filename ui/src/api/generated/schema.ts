@@ -1613,7 +1613,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** List paginated, filtered, redacted structured execution logs for a run (catalog:read) */
+        /** List paginated, filtered structured execution logs for a run (catalog:read; runs:diagnostic_logs + audited when mode=diagnostic) */
         get: operations["listRunLogs"];
         put?: never;
         post?: never;
@@ -1630,7 +1630,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
-        /** Download unioned, redacted execution logs across all partition attempts for a run up to 1 MiB (catalog:read) */
+        /** Download unioned execution logs across all partition attempts for a run up to 1 MiB (catalog:read; runs:diagnostic_logs + audited when mode=diagnostic) */
         get: operations["downloadRunLogs"];
         put?: never;
         post?: never;
@@ -3538,7 +3538,7 @@ export interface components {
             transform_params?: components["schemas"]["TransformParams"] | null;
         };
         /** @enum {string} */
-        Permission: "catalog:read" | "connections:manage" | "docs:write" | "classifications:review" | "classifications:rules_manage" | "samples:view_masked" | "samples:unmask" | "policies:author" | "policies:approve" | "pipelines:manage" | "pipelines:dry_run" | "runs:execute" | "keys:read" | "keys:manage" | "audit:read" | "users:manage" | "roles:manage" | "notifications:manage";
+        Permission: "catalog:read" | "connections:manage" | "docs:write" | "classifications:review" | "classifications:rules_manage" | "samples:view_masked" | "samples:unmask" | "policies:author" | "policies:approve" | "pipelines:manage" | "pipelines:dry_run" | "runs:execute" | "runs:diagnostic_logs" | "keys:read" | "keys:manage" | "audit:read" | "users:manage" | "roles:manage" | "notifications:manage";
         /** @enum {string} */
         PermissionEffect: "grant" | "deny";
         PermissionInfo: {
@@ -4440,6 +4440,10 @@ export interface components {
             destination_namespace_mode?: components["schemas"]["DestinationNamespaceMode"] | null;
             destination_table_prefix?: string | null;
             destination_targets: components["schemas"]["RunDestinationTarget"][];
+            /** Format: date-time */
+            diagnostic_expires_at?: string | null;
+            diagnostic_logging?: boolean;
+            diagnostic_reason?: string | null;
             failure_reason?: string | null;
             /** Format: date-time */
             finished_at?: string | null;
@@ -4508,12 +4512,19 @@ export interface components {
         };
         /** @enum {string} */
         RunLogLevel: "info" | "warn" | "error";
+        /** @enum {string} */
+        RunLogMode: "redacted" | "diagnostic";
         RunLogsResponse: {
             available_attempts: number[];
             available_partitions: string[];
+            diagnostic_enabled: boolean;
+            diagnostic_expired: boolean;
+            /** Format: date-time */
+            diagnostic_expires_at?: string | null;
             /** Format: uint64 */
             dropped_count: number;
             entries: components["schemas"]["RunLogEntry"][];
+            mode: components["schemas"]["RunLogMode"];
             /** Format: uint64 */
             next_cursor?: number | null;
             /** Format: uuid */
@@ -4701,6 +4712,9 @@ export interface components {
             commit_id: string;
         };
         StartRunRequest: {
+            /** @description Opt-in diagnostic logging for this run (defaults to false; requires runs:diagnostic_logs). */
+            diagnostic_logging?: boolean;
+            diagnostic_reason?: string | null;
             partition_count?: number | null;
             selected_tables?: string[] | null;
             /** Format: uuid */
@@ -14101,6 +14115,7 @@ export interface operations {
     listRunLogs: {
         parameters: {
             query?: {
+                mode?: components["schemas"]["RunLogMode"];
                 partition_id?: string;
                 attempt?: number;
                 level?: components["schemas"]["RunLogLevel"];
@@ -14126,7 +14141,7 @@ export interface operations {
                     "application/json": components["schemas"]["RunLogsResponse"];
                 };
             };
-            /** @description Invalid log level filter */
+            /** @description Invalid log mode or log level filter */
             400: {
                 headers: {
                     [name: string]: unknown;
@@ -14193,6 +14208,7 @@ export interface operations {
         parameters: {
             query?: {
                 format?: "text" | "jsonl";
+                mode?: components["schemas"]["RunLogMode"];
             };
             header?: never;
             path: {
@@ -14208,6 +14224,10 @@ export interface operations {
                 headers: {
                     /** @description Attachment filename (`unbak-run-<short_id>.log` or `.jsonl`) */
                     "Content-Disposition"?: string;
+                    /** @description `true` if the 24-hour diagnostic retention window expired and diagnostic logs were purged */
+                    "X-Run-Logs-Diagnostic-Expired"?: "true" | "false";
+                    /** @description Effective log stream tier (`redacted` or `diagnostic`) */
+                    "X-Run-Logs-Mode"?: "redacted" | "diagnostic";
                     /** @description `true` if the per-run ring buffer or 1 MiB download cap truncated older or trailing entries */
                     "X-Run-Logs-Truncated"?: "true" | "false";
                     [name: string]: unknown;

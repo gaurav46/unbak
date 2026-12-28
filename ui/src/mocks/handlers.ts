@@ -1923,19 +1923,38 @@ function findRun(id: string): Run {
   return run;
 }
 
-function ensureMockRunLogs(run: Run): {
+function ensureMockRunLogs(
+  run: Run,
+  mode: 'redacted' | 'diagnostic' = 'redacted',
+): {
   entries: RunLogEntry[];
   truncated: boolean;
   droppedCount: number;
 } {
-  const existing = state.runLogs.get(run.id);
-  if (existing) {
-    return existing;
+  if (mode === 'diagnostic') {
+    if (!run.diagnostic_logging) {
+      return { entries: [], truncated: false, droppedCount: 0 };
+    }
+    const expiresMs = run.diagnostic_expires_at ? Date.parse(run.diagnostic_expires_at) : NaN;
+    if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
+      state.diagnosticRunLogs.delete(run.id);
+      return { entries: [], truncated: false, droppedCount: 0 };
+    }
+    const existingDiag = state.diagnosticRunLogs.get(run.id);
+    if (existingDiag) {
+      return existingDiag;
+    }
+  } else {
+    const existing = state.runLogs.get(run.id);
+    if (existing) {
+      return existing;
+    }
   }
 
   const baseMs = Date.parse(run.started_at);
   const startMs = Number.isFinite(baseMs) ? baseMs : Date.now();
-  const entries: RunLogEntry[] = [];
+  const redactedEntries: RunLogEntry[] = [];
+  const diagnosticEntries: RunLogEntry[] = [];
   let seq = 1;
   let offsetMs = 1_100;
 
@@ -1945,19 +1964,35 @@ function ensureMockRunLogs(run: Run): {
     workerId: string,
     level: RunLogLevel,
     stage: string,
-    message: string,
+    redactedMessage: string,
+    diagnosticMessage?: string,
   ) => {
-    entries.push({
-      seq: seq++,
+    const entrySeq = seq++;
+    const ts = new Date(startMs + offsetMs).toISOString();
+    redactedEntries.push({
+      seq: entrySeq,
       run_id: run.id,
       partition_id: partitionId,
       attempt,
       worker_id: workerId,
       level,
       stage,
-      timestamp: new Date(startMs + offsetMs).toISOString(),
-      message,
+      timestamp: ts,
+      message: redactedMessage,
     });
+    if (run.diagnostic_logging) {
+      diagnosticEntries.push({
+        seq: entrySeq,
+        run_id: run.id,
+        partition_id: partitionId,
+        attempt,
+        worker_id: workerId,
+        level,
+        stage,
+        timestamp: ts,
+        message: diagnosticMessage ?? redactedMessage,
+      });
+    }
     offsetMs += 1_250;
   };
 
@@ -2022,17 +2057,25 @@ function ensureMockRunLogs(run: Run): {
         'info',
         'complete',
         `Completed partition ${part.partition_id} (${rowsOut} rows out, ${bytesWritten} bytes written)`,
+        run.diagnostic_logging
+          ? `Completed partition ${part.partition_id} (${rowsOut} rows out, ${bytesWritten} bytes written; sample BirthDate='1984-13-42' verified)`
+          : undefined,
       );
     } else if (part.status === 'failed') {
+      const redactedFail = part.error_detail
+        ? `Partition ${part.partition_id} failed: ${part.error_detail} (value=<redacted>)`
+        : `Failed to parse DOB value <redacted> in column [BirthDate] for ${part.partition_id}: Month must be between 1 and 12`;
+      const diagnosticFail = part.error_detail
+        ? `Partition ${part.partition_id} failed: ${part.error_detail} (value='1984-13-42')`
+        : `Failed to parse DOB value '1984-13-42' in column [BirthDate] for ${part.partition_id}: Month must be between 1 and 12`;
       pushEntry(
         part.partition_id,
         attempts,
         workerId,
         'error',
         'fail',
-        part.error_detail
-          ? `Partition ${part.partition_id} failed: ${part.error_detail}`
-          : `Partition ${part.partition_id} failed (${part.error_kind ?? 'execution_error'})`,
+        redactedFail,
+        diagnosticFail,
       );
     } else if (run.status === 'aborted') {
       pushEntry(
@@ -2046,9 +2089,16 @@ function ensureMockRunLogs(run: Run): {
     }
   }
 
-  const buf = { entries, truncated: false, droppedCount: 0 };
-  state.runLogs.set(run.id, buf);
-  return buf;
+  const redactedBuf = { entries: redactedEntries, truncated: false, droppedCount: 0 };
+  state.runLogs.set(run.id, redactedBuf);
+  if (run.diagnostic_logging) {
+    const diagnosticBuf = { entries: diagnosticEntries, truncated: false, droppedCount: 0 };
+    state.diagnosticRunLogs.set(run.id, diagnosticBuf);
+    if (mode === 'diagnostic') {
+      return diagnosticBuf;
+    }
+  }
+  return redactedBuf;
 }
 
 function resolveMockActor(userId: string): {
@@ -11822,6 +11872,17 @@ export const handlers: HttpHandler[] = [
     async ({ request, params, caller }) => {
       requirePermission(caller, 'runs:execute');
       const body = await jsonBody<StartRunRequest>(request);
+      const diagnosticLogging = Boolean(body.diagnostic_logging);
+      if (diagnosticLogging) {
+        requirePermission(caller, 'runs:diagnostic_logs');
+      }
+      const diagnosticReason =
+        diagnosticLogging && typeof body.diagnostic_reason === 'string'
+          ? body.diagnostic_reason.trim().slice(0, 500) || null
+          : null;
+      const diagnosticExpiresAt = diagnosticLogging
+        ? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
+        : null;
       const rawSelected = body.selected_tables ?? null;
       const basePipeline = state.pipelines.find((p) => p.id === (params.id ?? ''));
       if (!basePipeline) throw notFound('pipeline', params.id ?? '');
@@ -11960,6 +12021,9 @@ export const handlers: HttpHandler[] = [
         wave_order: waveOrder,
         commit_id: null,
         stage_id: `stage-${runId.slice(-6)}`,
+        diagnostic_logging: diagnosticLogging,
+        diagnostic_expires_at: diagnosticExpiresAt,
+        diagnostic_reason: diagnosticReason,
       };
       state.runs.push(run);
       await appendMockAuditEntry(state, {
@@ -11974,6 +12038,9 @@ export const handlers: HttpHandler[] = [
           partition_count: run.partitions.length,
           selected_tables: rawSelected,
           policy_tables_total: policyTablesTotal,
+          diagnostic_logging: diagnosticLogging,
+          ...(diagnosticExpiresAt ? { diagnostic_expires_at: diagnosticExpiresAt } : {}),
+          ...(diagnosticReason ? { diagnostic_reason: diagnosticReason } : {}),
         },
       });
       emitMockEvent(caller, {
@@ -12366,11 +12433,37 @@ export const handlers: HttpHandler[] = [
     findRun(params.id ?? '');
     return state.lineage.filter((e) => e.run_id === params.id);
   }),
-  route('get', '/runs/{id}/logs', ({ request, params, caller }) => {
+  route('get', '/runs/{id}/logs', async ({ request, params, caller }) => {
     requirePermission(caller, 'catalog:read');
     const run = findRun(params.id ?? '');
-    const buf = ensureMockRunLogs(run);
     const url = new URL(request.url);
+    const rawMode = (url.searchParams.get('mode') ?? 'redacted').trim().toLowerCase();
+    if (rawMode !== '' && rawMode !== 'redacted' && rawMode !== 'diagnostic') {
+      throw badRequest('invalid log mode; expected `redacted` or `diagnostic`');
+    }
+    const mode: 'redacted' | 'diagnostic' = rawMode === 'diagnostic' ? 'diagnostic' : 'redacted';
+    if (mode === 'diagnostic') {
+      requirePermission(caller, 'runs:diagnostic_logs');
+    }
+    const diagnosticEnabled = Boolean(run.diagnostic_logging);
+    const expiresMs = run.diagnostic_expires_at ? Date.parse(run.diagnostic_expires_at) : NaN;
+    const diagnosticExpired =
+      diagnosticEnabled && Number.isFinite(expiresMs) && expiresMs <= Date.now();
+    const buf = ensureMockRunLogs(run, mode);
+    if (mode === 'diagnostic') {
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'run.diagnostic_logs.view',
+        resource_kind: 'run',
+        resource_id: run.id,
+        metadata: {
+          mode: 'diagnostic',
+          diagnostic_enabled: diagnosticEnabled,
+          diagnostic_expired: diagnosticExpired,
+        },
+      });
+    }
     const partitionId = url.searchParams.get('partition_id')?.trim() || null;
     const rawAttempt = url.searchParams.get('attempt');
     const attempt =
@@ -12420,6 +12513,10 @@ export const handlers: HttpHandler[] = [
 
     const resp: RunLogsResponse = {
       run_id: run.id,
+      mode,
+      diagnostic_enabled: diagnosticEnabled,
+      diagnostic_expired: diagnosticExpired,
+      diagnostic_expires_at: run.diagnostic_expires_at ?? null,
       entries: page,
       total_retained: buf.entries.length,
       total_matching: matching.length,
@@ -12431,14 +12528,26 @@ export const handlers: HttpHandler[] = [
     };
     return resp;
   }),
-  http.get(`${API_BASE}/runs/:id/logs/download`, ({ request, params }) => {
+  http.get(`${API_BASE}/runs/:id/logs/download`, async ({ request, params }) => {
     try {
       const caller = authenticate(request);
       requirePermission(caller, 'catalog:read');
       const runId = typeof params.id === 'string' ? params.id : '';
       const run = findRun(runId);
-      const buf = ensureMockRunLogs(run);
       const url = new URL(request.url);
+      const rawMode = (url.searchParams.get('mode') ?? 'redacted').trim().toLowerCase();
+      if (rawMode !== '' && rawMode !== 'redacted' && rawMode !== 'diagnostic') {
+        throw badRequest('invalid log mode; expected `redacted` or `diagnostic`');
+      }
+      const mode: 'redacted' | 'diagnostic' = rawMode === 'diagnostic' ? 'diagnostic' : 'redacted';
+      if (mode === 'diagnostic') {
+        requirePermission(caller, 'runs:diagnostic_logs');
+      }
+      const diagnosticEnabled = Boolean(run.diagnostic_logging);
+      const expiresMs = run.diagnostic_expires_at ? Date.parse(run.diagnostic_expires_at) : NaN;
+      const diagnosticExpired =
+        diagnosticEnabled && Number.isFinite(expiresMs) && expiresMs <= Date.now();
+      const buf = ensureMockRunLogs(run, mode);
       const rawFormat = (url.searchParams.get('format') ?? 'text').trim().toLowerCase();
       if (
         rawFormat !== '' &&
@@ -12451,6 +12560,21 @@ export const handlers: HttpHandler[] = [
         throw badRequest('unsupported run log download format; expected `text` or `jsonl`');
       }
       const isJsonl = rawFormat === 'jsonl' || rawFormat === 'ndjson';
+      if (mode === 'diagnostic') {
+        await appendMockAuditEntry(state, {
+          actor_id: caller.id,
+          actor_role: primaryRoleOf(caller),
+          action: 'run.diagnostic_logs.download',
+          resource_kind: 'run',
+          resource_id: run.id,
+          metadata: {
+            mode: 'diagnostic',
+            format: isJsonl ? 'jsonl' : 'text',
+            diagnostic_enabled: diagnosticEnabled,
+            diagnostic_expired: diagnosticExpired,
+          },
+        });
+      }
       const shortId = run.id.slice(0, 8);
       const body = isJsonl
         ? buf.entries.map((e) => JSON.stringify(e)).join('\n') +
@@ -12461,15 +12585,18 @@ export const handlers: HttpHandler[] = [
                 `${e.timestamp} [${e.level.toUpperCase()}] ${e.partition_id} #${e.attempt} [${e.stage}] ${e.message}\n`,
             )
             .join('');
+      const modeSuffix = mode === 'diagnostic' ? '-diagnostic' : '';
       return new HttpResponse(body, {
         status: 200,
         headers: {
           'Content-Type': isJsonl
             ? 'application/x-ndjson; charset=utf-8'
             : 'text/plain; charset=utf-8',
-          'Content-Disposition': `attachment; filename="unbak-run-${shortId}.${isJsonl ? 'jsonl' : 'log'}"`,
+          'Content-Disposition': `attachment; filename="unbak-run-${shortId}${modeSuffix}.${isJsonl ? 'jsonl' : 'log'}"`,
           'Cache-Control': 'no-store',
           'X-Run-Logs-Truncated': buf.truncated ? 'true' : 'false',
+          'X-Run-Logs-Mode': mode,
+          'X-Run-Logs-Diagnostic-Expired': diagnosticExpired ? 'true' : 'false',
         },
       });
     } catch (err) {

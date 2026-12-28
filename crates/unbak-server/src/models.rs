@@ -58,6 +58,9 @@ pub enum Permission {
     /// Start, commit, and abort runs and lease/heartbeat/complete worker partitions.
     #[serde(rename = "runs:execute")]
     RunsExecute,
+    /// Enable per-run diagnostic logging and view or download unredacted diagnostic run logs (high-risk; audited).
+    #[serde(rename = "runs:diagnostic_logs")]
+    RunsDiagnosticLogs,
     /// List envelope-encrypted secret metadata references (never plaintext).
     #[serde(rename = "keys:read")]
     KeysRead,
@@ -79,8 +82,8 @@ pub enum Permission {
 }
 
 impl Permission {
-    /// All 18 control-plane permissions in canonical display order.
-    pub const ALL: [Self; 18] = [
+    /// All 19 control-plane permissions in canonical display order.
+    pub const ALL: [Self; 19] = [
         Self::CatalogRead,
         Self::ConnectionsManage,
         Self::DocsWrite,
@@ -93,6 +96,7 @@ impl Permission {
         Self::PipelinesManage,
         Self::PipelinesDryRun,
         Self::RunsExecute,
+        Self::RunsDiagnosticLogs,
         Self::KeysRead,
         Self::KeysManage,
         Self::AuditRead,
@@ -116,6 +120,7 @@ impl Permission {
             Self::PipelinesManage => "pipelines:manage",
             Self::PipelinesDryRun => "pipelines:dry_run",
             Self::RunsExecute => "runs:execute",
+            Self::RunsDiagnosticLogs => "runs:diagnostic_logs",
             Self::KeysRead => "keys:read",
             Self::KeysManage => "keys:manage",
             Self::AuditRead => "audit:read",
@@ -134,9 +139,10 @@ impl Permission {
             | Self::SamplesViewMasked
             | Self::SamplesUnmask => "Classification & Samples",
             Self::PoliciesAuthor | Self::PoliciesApprove => "Governance & Policies",
-            Self::PipelinesManage | Self::PipelinesDryRun | Self::RunsExecute => {
-                "Pipelines & Execution"
-            }
+            Self::PipelinesManage
+            | Self::PipelinesDryRun
+            | Self::RunsExecute
+            | Self::RunsDiagnosticLogs => "Pipelines & Execution",
             Self::KeysRead | Self::KeysManage | Self::AuditRead | Self::NotificationsManage => {
                 "Keys & Audit"
             }
@@ -159,6 +165,7 @@ impl Permission {
             Self::PipelinesManage => "Manage Pipelines",
             Self::PipelinesDryRun => "Dry-Run Pipelines",
             Self::RunsExecute => "Execute Runs & Workers",
+            Self::RunsDiagnosticLogs => "Access Diagnostic Run Logs",
             Self::KeysRead => "Inspect Key Metadata",
             Self::KeysManage => "Manage & Rotate Keys",
             Self::AuditRead => "Read & Verify Audit Log",
@@ -205,6 +212,9 @@ impl Permission {
             Self::RunsExecute => {
                 "Start, commit, and abort runs and lease/heartbeat/complete worker partitions."
             }
+            Self::RunsDiagnosticLogs => {
+                "Enable per-run diagnostic logging and view or download unredacted diagnostic run logs with 24-hour retention and PQC-signed audit trail."
+            }
             Self::KeysRead => "Inspect envelope-encrypted secret references (never plaintext).",
             Self::KeysManage => {
                 "Create or rotate envelope-encrypted secrets and NIST ML-KEM-768 / ML-DSA-65 keys."
@@ -230,6 +240,7 @@ impl Permission {
             self,
             Self::SamplesUnmask
                 | Self::PoliciesApprove
+                | Self::RunsDiagnosticLogs
                 | Self::KeysManage
                 | Self::UsersManage
                 | Self::RolesManage
@@ -399,6 +410,7 @@ impl Role {
                 Permission::PipelinesManage,
                 Permission::PipelinesDryRun,
                 Permission::RunsExecute,
+                Permission::RunsDiagnosticLogs,
                 Permission::NotificationsManage,
             ],
             Self::Admin => &[
@@ -412,6 +424,7 @@ impl Role {
                 Permission::PipelinesManage,
                 Permission::PipelinesDryRun,
                 Permission::RunsExecute,
+                Permission::RunsDiagnosticLogs,
                 Permission::KeysRead,
                 Permission::KeysManage,
                 Permission::AuditRead,
@@ -6205,6 +6218,15 @@ pub struct Run {
     /// Optional value-free terminal failure reason (for example, scheduler run or partition timeout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    /// Whether opt-in diagnostic logging was enabled when this run started (always `false` by default).
+    #[serde(default)]
+    pub diagnostic_logging: bool,
+    /// UTC timestamp when envelope-encrypted diagnostic logs expire and are purged (24h after start).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_expires_at: Option<Timestamp>,
+    /// Optional operator-supplied troubleshooting reason recorded when diagnostic logging was enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_reason: Option<String>,
     /// Partition rows belonging to this run.
     pub partitions: Vec<RunPartition>,
 }
@@ -6402,6 +6424,12 @@ pub struct StartRunRequest {
     /// Optional subset of qualified `schema.table` identifiers to process (omit for all policy tables).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_tables: Option<Vec<String>>,
+    /// Opt-in flag enabling envelope-encrypted diagnostic run logs for 24 hours (requires `runs:diagnostic_logs`; default `false`).
+    #[serde(default)]
+    pub diagnostic_logging: bool,
+    /// Optional short troubleshooting reason recorded in the audit log when `diagnostic_logging` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_reason: Option<String>,
 }
 
 /// Request body for `POST /api/pipelines/{id}/clear`.
@@ -6652,6 +6680,38 @@ impl RunLogLevel {
     }
 }
 
+/// Run log retrieval tier (`redacted` default or RBAC-gated `diagnostic`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunLogMode {
+    /// Default value-redacted and credential-scrubbed stream (`catalog:read`).
+    #[default]
+    Redacted,
+    /// Opt-in credential-scrubbed diagnostic stream with 24-hour TTL (`runs:diagnostic_logs`; audited).
+    Diagnostic,
+}
+
+impl RunLogMode {
+    /// Canonical lowercase wire string (`"redacted"` or `"diagnostic"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Redacted => "redacted",
+            Self::Diagnostic => "diagnostic",
+        }
+    }
+
+    /// Parse a case-insensitive log mode query parameter (`redacted` or `diagnostic`).
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "redacted" => Some(Self::Redacted),
+            "diagnostic" => Some(Self::Diagnostic),
+            _ => None,
+        }
+    }
+}
+
 /// Single value-free, redacted structured log entry persisted for a pipeline run.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunLogEntry {
@@ -6714,6 +6774,18 @@ pub struct PushPartitionLogsResponse {
 pub struct RunLogsResponse {
     /// Parent pipeline run UUID.
     pub run_id: Uuid,
+    /// Active log stream tier (`redacted` or `diagnostic`).
+    #[serde(default)]
+    pub mode: RunLogMode,
+    /// Whether diagnostic logging was enabled for this run.
+    #[serde(default)]
+    pub diagnostic_enabled: bool,
+    /// Whether the 24-hour diagnostic retention window has expired and diagnostic logs were purged.
+    #[serde(default)]
+    pub diagnostic_expired: bool,
+    /// UTC timestamp when diagnostic logs expire (present when `diagnostic_enabled` is `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_expires_at: Option<Timestamp>,
     /// Filtered log entries in ascending `seq` order.
     pub entries: Vec<RunLogEntry>,
     /// Total number of log entries currently retained in the run's ring buffer.
@@ -8069,8 +8141,8 @@ mod tests {
             assert!(!role.default_permissions().is_empty());
         }
 
-        // All 18 permissions serialize with colon namespace and expose rich metadata.
-        assert_eq!(Permission::ALL.len(), 18);
+        // All 19 permissions serialize with colon namespace and expose rich metadata.
+        assert_eq!(Permission::ALL.len(), 19);
         for perm in Permission::ALL {
             let info = perm.info();
             assert_eq!(info.permission, perm);
@@ -8083,6 +8155,7 @@ mod tests {
         assert!(Permission::UsersManage.is_high_risk());
         assert!(Permission::RolesManage.is_high_risk());
         assert!(Permission::SamplesUnmask.is_high_risk());
+        assert!(Permission::RunsDiagnosticLogs.is_high_risk());
         assert!(!Permission::CatalogRead.is_high_risk());
 
         for (label, expected) in [

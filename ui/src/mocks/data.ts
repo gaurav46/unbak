@@ -198,6 +198,14 @@ export const PERMISSION_CATALOG: readonly PermissionInfo[] = [
     high_risk: false,
   },
   {
+    permission: 'runs:diagnostic_logs',
+    category: 'Pipelines & Execution',
+    label: 'Diagnostic Run Logs',
+    description:
+      'Enable, view, and download unredacted diagnostic run logs (24-hour TTL, audited).',
+    high_risk: true,
+  },
+  {
     permission: 'keys:read',
     category: 'Keys & Audit',
     label: 'Inspect Key Metadata',
@@ -271,6 +279,7 @@ function createInitialRoles(): RoleRecord[] {
         'pipelines:manage',
         'pipelines:dry_run',
         'runs:execute',
+        'runs:diagnostic_logs',
         'keys:read',
         'keys:manage',
         'audit:read',
@@ -335,6 +344,7 @@ function createInitialRoles(): RoleRecord[] {
         'pipelines:manage',
         'pipelines:dry_run',
         'runs:execute',
+        'runs:diagnostic_logs',
         'notifications:manage',
       ],
       user_count: 1,
@@ -1203,6 +1213,14 @@ export interface MockState {
   tableWatermarks: TableWatermark[];
   runs: Run[];
   runLogs: Map<
+    string,
+    {
+      entries: RunLogEntry[];
+      truncated: boolean;
+      droppedCount: number;
+    }
+  >;
+  diagnosticRunLogs: Map<
     string,
     {
       entries: RunLogEntry[];
@@ -3024,6 +3042,7 @@ export function createInitialMockState(): MockState {
     ],
     runs: [],
     runLogs: new Map(),
+    diagnosticRunLogs: new Map(),
     reports: [],
     lineage: [],
     notificationChannels,

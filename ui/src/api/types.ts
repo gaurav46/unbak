@@ -199,6 +199,7 @@ export type RunPartition = Schemas['RunPartition'];
 export type PartitionAttemptOutcome = Schemas['PartitionAttemptOutcome'];
 export type PartitionAttemptInterval = Schemas['PartitionAttemptInterval'];
 export type RunLogLevel = Schemas['RunLogLevel'];
+export type RunLogMode = Schemas['RunLogMode'];
 export type RunLogEntry = Schemas['RunLogEntry'];
 export type RunLogsResponse = Schemas['RunLogsResponse'];
 export type ComplianceReport = Schemas['ComplianceReport'];

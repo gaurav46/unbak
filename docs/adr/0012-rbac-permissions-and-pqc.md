@@ -16,18 +16,18 @@ Real governance teams need:
 
 ### 1. Granular Permission Matrix, Custom Roles & Per-User Overrides
 
-- Authorization is governed by **18 colon-namespaced permissions** enforced server-side on every control-plane endpoint:
+- Authorization is governed by **19 colon-namespaced permissions** enforced server-side on every control-plane endpoint:
   - **Catalog & Sources:** `catalog:read`, `connections:manage`, `docs:write`
   - **Classification & Samples:** `classifications:review`, `classifications:rules_manage`, `samples:view_masked`, `samples:unmask`
   - **Policies & Approvals:** `policies:author`, `policies:approve`
-  - **Pipelines & Runs:** `pipelines:manage`, `pipelines:dry_run`, `runs:execute`
+  - **Pipelines & Runs:** `pipelines:manage`, `pipelines:dry_run`, `runs:execute`, `runs:diagnostic_logs`
   - **Keys & Audit:** `keys:read`, `keys:manage`, `audit:read`, `notifications:manage`
   - **Administration:** `users:manage`, `roles:manage`
 - **Built-in roles remain seeded with strict separation-of-duties defaults:**
   - `viewer`: `catalog:read`
   - `data_steward`: `catalog:read`, `docs:write`, `classifications:review`, `classifications:rules_manage`, `samples:view_masked`, `policies:author`, `pipelines:dry_run`
   - `approver`: `catalog:read`, `classifications:review`, `samples:view_masked`, `samples:unmask`, `policies:approve`, `keys:read`, `audit:read`
-  - `operator`: `catalog:read`, `connections:manage`, `pipelines:manage`, `pipelines:dry_run`, `runs:execute`, `notifications:manage`
+  - `operator`: `catalog:read`, `connections:manage`, `pipelines:manage`, `pipelines:dry_run`, `runs:execute`, `runs:diagnostic_logs`, `notifications:manage`
   - `admin`: all permissions **except** `samples:unmask` and `policies:approve`, preserving separation of duties unless explicitly delegated.
 - **Custom roles & per-user overrides:** Administrators holding `roles:manage` can create, edit, and delete unassigned custom roles and customize role permission matrices. Administrators holding `users:manage` can assign multiple roles and attach audited per-user `grant` / `deny` overrides. Effective permissions follow **deny-by-default**:
   $$\text{effective}(u) = \left(\bigcup_{r \in \text{roles}(u)} \text{perms}(r) \cup \text{grants}(u)\right) \setminus \text{denies}(u)$$

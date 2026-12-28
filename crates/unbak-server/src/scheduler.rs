@@ -589,6 +589,9 @@ mod tests {
             policy_tables_total: None,
             clear_only: false,
             failure_reason: None,
+            diagnostic_logging: false,
+            diagnostic_expires_at: None,
+            diagnostic_reason: None,
             partitions: Vec::new(),
         }
     }

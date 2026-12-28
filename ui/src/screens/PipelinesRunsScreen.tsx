@@ -14,6 +14,7 @@ import {
   type SubmitEvent,
 } from 'react';
 import { flushSync } from 'react-dom';
+import { useQueryClient } from '@tanstack/react-query';
 import { useVirtualizer } from '@tanstack/react-virtual';
 import {
   Activity,
@@ -95,6 +96,7 @@ import {
   useResetPartitionCheckpoint,
   useRetryFailedPartitions,
   useDownloadRunLogs,
+  type RunLogsFilterParams,
   useRun,
   useRunLineage,
   useRunLogs,
@@ -124,6 +126,7 @@ import type {
   RunDestinationTarget,
   RunLogEntry,
   RunLogLevel,
+  RunLogMode,
   RunPartition,
   RunStatus,
   SinkRecord,
@@ -474,6 +477,7 @@ export function PipelinesRunsScreen({
   const canAuthorPolicies = hasPermission('policies:author');
   const canDryRun = hasPermission('pipelines:dry_run');
   const canStart = hasPermission('runs:execute');
+  const canDiagnosticLogs = hasPermission('runs:diagnostic_logs');
   const accessNotice = pipelineAccessNotice({ canCreate, canDryRun, canStart });
 
   const [pipelineSearch, setPipelineSearch] = useState('');
@@ -2678,6 +2682,7 @@ export function PipelinesRunsScreen({
               sinks={sinks}
               policies={policies}
               canExecute={canStart}
+              canDiagnosticLogs={canDiagnosticLogs}
               canReadCatalog={canReadCatalog}
               onNavigate={onNavigate}
               onRunStarted={selectNewRun}
@@ -2805,6 +2810,7 @@ export function PipelinesRunsScreen({
         pipeline={runOptionsTarget?.pipeline ?? null}
         initialSelectedTables={runOptionsTarget?.initialSelectedTables}
         initialSnapshotId={runOptionsTarget?.initialSnapshotId}
+        canEnableDiagnosticLogs={canDiagnosticLogs}
         isSubmitting={
           runOptionsTarget !== null && pendingStartIds.has(runOptionsTarget.pipeline.id)
         }
@@ -3336,6 +3342,7 @@ function RunOptionsModal({
   pipeline,
   initialSelectedTables,
   initialSnapshotId,
+  canEnableDiagnosticLogs = false,
   isSubmitting,
   onClose,
   onSubmit,
@@ -3343,6 +3350,7 @@ function RunOptionsModal({
   pipeline: Pipeline | null;
   initialSelectedTables?: readonly string[];
   initialSnapshotId?: string | null;
+  canEnableDiagnosticLogs?: boolean;
   isSubmitting: boolean;
   onClose: () => void;
   onSubmit: (pipeline: Pipeline, body: StartRunRequest, onError: (message: string) => void) => void;
@@ -3357,6 +3365,8 @@ function RunOptionsModal({
 
   const [snapshotId, setSnapshotId] = useState(() => initialSnapshotId ?? '');
   const [partitionCount, setPartitionCount] = useState(String(DEFAULT_PARTITION_COUNT));
+  const [diagnosticLogging, setDiagnosticLogging] = useState(false);
+  const [diagnosticReason, setDiagnosticReason] = useState('');
   const [tableSearch, setTableSearch] = useState('');
   const [unlockedFullPipeline, setUnlockedFullPipeline] = useState(false);
   const [selectedTablesOverride, setSelectedTablesOverride] = useState<ReadonlySet<string> | null>(
@@ -3530,6 +3540,13 @@ function RunOptionsModal({
     }
     if (isStrictSubset) {
       body.selected_tables = policyTableNames.filter((name) => effectiveSelectedTables.has(name));
+    }
+    if (canEnableDiagnosticLogs && diagnosticLogging) {
+      body.diagnostic_logging = true;
+      const trimmedReason = diagnosticReason.trim();
+      if (trimmedReason) {
+        body.diagnostic_reason = trimmedReason;
+      }
     }
 
     onSubmit(pipeline, body, setSubmitError);
@@ -3863,6 +3880,66 @@ function RunOptionsModal({
               </>
             )}
           </div>
+        </div>
+
+        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+          <div className="flex items-start gap-2.5">
+            <Checkbox
+              id="run-options-diagnostic-checkbox"
+              data-testid="run-options-diagnostic-checkbox"
+              checked={canEnableDiagnosticLogs && diagnosticLogging}
+              disabled={!canEnableDiagnosticLogs || isSubmitting}
+              onChange={(e) => {
+                setDiagnosticLogging(e.target.checked);
+                setSubmitError(null);
+              }}
+              className="mt-0.5 shrink-0"
+            />
+            <div className="min-w-0 space-y-0.5">
+              <label
+                htmlFor="run-options-diagnostic-checkbox"
+                className={`block text-xs font-semibold text-slate-900 ${
+                  canEnableDiagnosticLogs && !isSubmitting ? 'cursor-pointer' : 'cursor-not-allowed'
+                }`}
+              >
+                Enable diagnostic logging
+              </label>
+              <p className="text-[11px] text-slate-600">
+                {canEnableDiagnosticLogs
+                  ? 'Retains unredacted data values in envelope-encrypted storage for 24 hours. Credentials stay scrubbed and every diagnostic view or download is audited.'
+                  : 'Requires the runs:diagnostic_logs permission to capture unredacted diagnostic logs.'}
+              </p>
+            </div>
+          </div>
+
+          {canEnableDiagnosticLogs && diagnosticLogging && (
+            <div className="space-y-2 pl-6">
+              <FormField id="run-options-diagnostic-reason" label="Diagnostic reason (optional)">
+                {(fieldProps) => (
+                  <TextInput
+                    {...fieldProps}
+                    data-testid="run-options-diagnostic-reason"
+                    value={diagnosticReason}
+                    disabled={isSubmitting}
+                    maxLength={500}
+                    onChange={(e) => setDiagnosticReason(e.target.value)}
+                    placeholder="e.g. Investigate INC-4821 DateOfBirth parse failure"
+                    className="mt-1 w-full text-xs py-1.5"
+                  />
+                )}
+              </FormField>
+              <div className="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-950">
+                <TriangleExclamationPoint
+                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                  aria-hidden="true"
+                />
+                <span>
+                  Diagnostic logs expire automatically after 24 hours and are purged while standard
+                  redacted logs remain available.
+                </span>
+              </div>
+            </div>
+          )}
         </div>
 
         {submitError && (
@@ -8735,6 +8812,7 @@ interface RunDetailProps {
   sinks?: readonly SinkRecord[];
   policies?: readonly Policy[];
   canExecute: boolean;
+  canDiagnosticLogs?: boolean;
   canReadCatalog?: boolean;
   onNavigate?: (route: AppRoute) => boolean;
   onRunStarted: (runId: string) => void;
@@ -8763,6 +8841,7 @@ function RunDetail({
   sinks = [],
   policies = [],
   canExecute,
+  canDiagnosticLogs = false,
   canReadCatalog = false,
   onNavigate,
   onRunStarted,
@@ -8790,6 +8869,8 @@ function RunDetail({
   const [rerunError, setRerunError] = useState<string | null>(null);
   const [retryError, setRetryError] = useState<string | null>(null);
   const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [downloadMenuOpen, setDownloadMenuOpen] = useState(false);
+  const downloadMenuRef = useRef<HTMLDivElement | null>(null);
   const [retryingPartitionId, setRetryingPartitionId] = useState<string | null>(null);
   const [resettingPartitionId, setResettingPartitionId] = useState<string | null>(null);
   const [confirmingResetPartitionId, setConfirmingResetPartitionId] = useState<string | null>(null);
@@ -9104,6 +9185,30 @@ function RunDetail({
     window.print();
   }, []);
 
+  useEffect(() => {
+    if (!downloadMenuOpen) return;
+    const handlePointerDown = (event: MouseEvent) => {
+      if (
+        downloadMenuRef.current &&
+        event.target instanceof Node &&
+        !downloadMenuRef.current.contains(event.target)
+      ) {
+        setDownloadMenuOpen(false);
+      }
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setDownloadMenuOpen(false);
+      }
+    };
+    document.addEventListener('mousedown', handlePointerDown);
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('mousedown', handlePointerDown);
+      document.removeEventListener('keydown', handleKeyDown);
+    };
+  }, [downloadMenuOpen]);
+
   if (runQuery.isLoading) {
     return (
       <LoadingStatus as="p" className="text-sm text-slate-500">
@@ -9234,22 +9339,34 @@ function RunDetail({
     );
   };
 
-  const handleDownloadLogs = () => {
+  const diagnosticEnabled = Boolean(run.diagnostic_logging);
+  const diagnosticRemaining = formatDiagnosticRemainingTime(run.diagnostic_expires_at);
+  const diagnosticExpired =
+    diagnosticEnabled && Boolean(run.diagnostic_expires_at) && diagnosticRemaining === null;
+
+  const handleDownloadLogs = (format: 'text' | 'jsonl', mode: RunLogMode) => {
     if (downloadLogs.isPending) return;
+    setDownloadMenuOpen(false);
     setDownloadError(null);
     downloadLogs.mutate(
-      { runId: run.id, format: 'text' },
+      { runId: run.id, format, mode },
       {
         onSuccess: (file) => {
+          const ext = format === 'jsonl' ? 'jsonl' : 'log';
+          const modeTag = mode === 'diagnostic' ? '-diagnostic' : '';
           triggerBlobDownload(
             file.blob,
-            file.filename ?? `unbak-run-${run.id.slice(0, 8)}.log`,
-            file.contentType ?? 'text/plain; charset=utf-8',
+            file.filename ?? `unbak-run-${run.id.slice(0, 8)}${modeTag}.${ext}`,
+            file.contentType ??
+              (format === 'jsonl'
+                ? 'application/x-ndjson; charset=utf-8'
+                : 'text/plain; charset=utf-8'),
           );
+          const tierLabel = mode === 'diagnostic' ? 'diagnostic' : 'redacted';
           announce(
             file.truncated
-              ? `Downloaded redacted logs for run ${run.id} (truncated to retention window)`
-              : `Downloaded redacted logs for run ${run.id}`,
+              ? `Downloaded ${tierLabel} logs for run ${run.id} (truncated to retention window)`
+              : `Downloaded ${tierLabel} logs for run ${run.id}`,
           );
         },
         onError: (err) => setDownloadError(errorMessage(err)),
@@ -9286,6 +9403,26 @@ function RunDetail({
               {run.id}
             </span>
             <RunStatusBadge status={run.status} />
+            {diagnosticEnabled && (
+              <span
+                data-testid="run-detail-diagnostic-badge"
+                title={
+                  run.diagnostic_reason
+                    ? `Diagnostic logging reason: ${run.diagnostic_reason}`
+                    : diagnosticExpired
+                      ? 'Diagnostic logs expired after 24-hour retention window'
+                      : 'Diagnostic logging enabled (24-hour TTL)'
+                }
+                className={
+                  diagnosticExpired
+                    ? 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2.5 py-0.5 text-[11px] font-medium text-amber-900'
+                    : 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2.5 py-0.5 text-[11px] font-medium text-emerald-800'
+                }
+              >
+                <ShieldCheck className="h-3 w-3 shrink-0" aria-hidden="true" />
+                {diagnosticExpired ? 'Diagnostic Expired' : 'Diagnostic Enabled'}
+              </span>
+            )}
             {run.clear_only && (
               <span
                 data-testid="run-detail-clear-badge"
@@ -9345,17 +9482,108 @@ function RunDetail({
                 </>
               )}
             </OutlinedButton>
-            <ActionButton
-              tone="outlined"
-              pending={downloadLogs.isPending}
-              pendingLabel="Downloading…"
-              preserveFocusWhenPending
-              onClick={handleDownloadLogs}
-              icon={<Download className="h-3 w-3 shrink-0" aria-hidden="true" />}
-              size="sm"
-            >
-              Download Logs
-            </ActionButton>
+            <div ref={downloadMenuRef} className="relative inline-flex items-center gap-1">
+              <ActionButton
+                tone={diagnosticEnabled ? 'primary' : 'outlined'}
+                pending={downloadLogs.isPending}
+                pendingLabel="Downloading…"
+                preserveFocusWhenPending
+                onClick={() => handleDownloadLogs('text', 'redacted')}
+                icon={<Download className="h-3 w-3 shrink-0" aria-hidden="true" />}
+                size="sm"
+              >
+                Download Logs
+              </ActionButton>
+              <ActionButton
+                tone={diagnosticEnabled ? 'primary' : 'outlined'}
+                disabled={downloadLogs.isPending}
+                aria-label="Download log options"
+                aria-haspopup="menu"
+                aria-expanded={downloadMenuOpen}
+                data-testid="download-logs-menu-btn"
+                onClick={() => setDownloadMenuOpen((prev) => !prev)}
+                iconOnly
+                size="sm"
+              >
+                <ChevronDown className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
+              </ActionButton>
+              {downloadMenuOpen && (
+                <div
+                  role="menu"
+                  aria-label="Download run logs"
+                  data-testid="download-logs-menu"
+                  className="absolute right-0 top-full z-30 mt-1.5 w-64 rounded-xl border border-slate-200 bg-white py-1.5 shadow-lg"
+                >
+                  <div className="px-3 py-1 text-[11px] font-semibold text-slate-500">
+                    Redacted (.log / .jsonl)
+                  </div>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="download-redacted-log-btn"
+                    onClick={() => handleDownloadLogs('text', 'redacted')}
+                    className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-800 hover:bg-slate-50 focus-ring-visible"
+                  >
+                    <span>Download redacted.log</span>
+                    <span className="font-mono text-[11px] text-slate-400">.log</span>
+                  </button>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    data-testid="download-redacted-jsonl-btn"
+                    onClick={() => handleDownloadLogs('jsonl', 'redacted')}
+                    className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-800 hover:bg-slate-50 focus-ring-visible"
+                  >
+                    <span>Download redacted.jsonl</span>
+                    <span className="font-mono text-[11px] text-slate-400">.jsonl</span>
+                  </button>
+
+                  {canDiagnosticLogs && diagnosticEnabled && (
+                    <>
+                      <div className="my-1.5 border-t border-slate-200" />
+                      <div className="flex items-center gap-1.5 px-3 py-1 text-[11px] font-semibold text-amber-900">
+                        <ShieldCheck
+                          className="h-3.5 w-3.5 shrink-0 text-amber-700"
+                          aria-hidden="true"
+                        />
+                        <span>Diagnostic — Audited (.log / .jsonl)</span>
+                      </div>
+                      {diagnosticExpired ? (
+                        <p
+                          data-testid="download-diagnostic-expired-note"
+                          className="px-3 py-1.5 text-[11px] text-slate-500"
+                        >
+                          Diagnostic logs expired after the 24h retention window.
+                        </p>
+                      ) : (
+                        <>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            data-testid="download-diagnostic-log-btn"
+                            onClick={() => handleDownloadLogs('text', 'diagnostic')}
+                            className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-800 hover:bg-amber-50/70 focus-ring-visible"
+                          >
+                            <span>Download diagnostic.log</span>
+                            <span className="font-mono text-[11px] text-amber-700">.log</span>
+                          </button>
+                          <button
+                            type="button"
+                            role="menuitem"
+                            data-testid="download-diagnostic-jsonl-btn"
+                            onClick={() => handleDownloadLogs('jsonl', 'diagnostic')}
+                            className="flex w-full items-center justify-between px-3 py-1.5 text-left text-xs text-slate-800 hover:bg-amber-50/70 focus-ring-visible"
+                          >
+                            <span>Download diagnostic.jsonl</span>
+                            <span className="font-mono text-[11px] text-amber-700">.jsonl</span>
+                          </button>
+                        </>
+                      )}
+                    </>
+                  )}
+                </div>
+              )}
+            </div>
           </div>
           <div className="flex flex-wrap items-center gap-3">
             <span className="text-xs text-slate-600 tabular-nums">
@@ -10275,7 +10503,7 @@ function RunDetail({
                 />
               </LazyInlineSection>
             ) : tabId === 'logs' ? (
-              <JobLogPanel key={run.id} run={run} />
+              <JobLogPanel key={run.id} run={run} canViewDiagnosticLogs={canDiagnosticLogs} />
             ) : (
               <div className="space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-slate-50 px-3.5 py-2 text-xs">
@@ -10737,11 +10965,31 @@ function isAbortError(error: unknown): boolean {
   return (error instanceof DOMException || error instanceof Error) && error.name === 'AbortError';
 }
 
-interface JobLogPanelProps {
-  run: Run;
+function formatDiagnosticRemainingTime(expiresAt: string | null | undefined): string | null {
+  if (!expiresAt) return null;
+  const expiresMs = Date.parse(expiresAt);
+  if (!Number.isFinite(expiresMs)) return null;
+  const remainingMs = expiresMs - Date.now();
+  if (remainingMs <= 0) return null;
+  const totalMinutes = Math.floor(remainingMs / 60_000);
+  if (totalMinutes < 1) return '<1m';
+  const hours = Math.floor(totalMinutes / 60);
+  const minutes = totalMinutes % 60;
+  if (hours === 0) return `${minutes}m`;
+  return `${hours}h ${minutes}m`;
 }
 
-const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
+interface JobLogPanelProps {
+  run: Run;
+  canViewDiagnosticLogs?: boolean;
+}
+
+const JobLogPanel = memo(function JobLogPanel({
+  run,
+  canViewDiagnosticLogs = false,
+}: JobLogPanelProps) {
+  const queryClient = useQueryClient();
+  const [logMode, setLogMode] = useState<RunLogMode>('redacted');
   const [partitionFilter, setPartitionFilter] = useState('');
   const [attemptFilter, setAttemptFilter] = useState('');
   const [levelFilter, setLevelFilter] = useState<'' | RunLogLevel>('');
@@ -10769,8 +11017,26 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
 
   useJobLogRenderObserver('JobLogPanel');
 
+  const canSwitchToDiagnostic = canViewDiagnosticLogs && Boolean(run.diagnostic_logging);
+  const effectiveLogMode: RunLogMode = canSwitchToDiagnostic ? logMode : 'redacted';
+
+  const evictDiagnosticLogQueries = useCallback(() => {
+    queryClient.removeQueries({
+      queryKey: ['runs', run.id, 'logs'],
+      predicate: (query) =>
+        (query.queryKey[3] as RunLogsFilterParams | undefined)?.mode === 'diagnostic',
+    });
+  }, [queryClient, run.id]);
+
+  useEffect(() => {
+    return () => {
+      evictDiagnosticLogQueries();
+    };
+  }, [evictDiagnosticLogQueries]);
+
   const parsedAttempt = attemptFilter ? Number.parseInt(attemptFilter, 10) : undefined;
-  const activeFilters = {
+  const activeFilters: RunLogsFilterParams = {
+    mode: effectiveLogMode,
     partition_id: partitionFilter || undefined,
     attempt:
       parsedAttempt !== undefined && Number.isFinite(parsedAttempt) ? parsedAttempt : undefined,
@@ -10780,6 +11046,7 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
   };
   const activeFilterKey = JSON.stringify([
     run.id,
+    effectiveLogMode,
     activeFilters.partition_id ?? null,
     activeFilters.attempt ?? null,
     activeFilters.level ?? null,
@@ -10899,6 +11166,7 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
       const page = await apiCall('get', '/runs/{id}/logs', {
         path: { id: run.id },
         query: {
+          mode: activeFilters.mode,
           partition_id: activeFilters.partition_id,
           attempt: activeFilters.attempt,
           level: activeFilters.level,
@@ -11025,10 +11293,110 @@ const JobLogPanel = memo(function JobLogPanel({ run }: JobLogPanelProps) {
           </div>
         </div>
 
-        <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700 tabular-nums">
-          Redacted · {formatNumber(totalMatching)} {totalMatching === 1 ? 'line' : 'lines'}
-        </span>
+        <div className="flex flex-wrap items-center gap-2">
+          {canSwitchToDiagnostic && (
+            <div
+              role="radiogroup"
+              aria-label="Log view mode"
+              data-testid="job-log-mode-switcher"
+              className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs"
+            >
+              <button
+                type="button"
+                role="radio"
+                aria-checked={effectiveLogMode === 'redacted'}
+                data-testid="job-log-mode-redacted"
+                onClick={() => {
+                  if (effectiveLogMode !== 'redacted') {
+                    setLogMode('redacted');
+                    resetPagination();
+                    evictDiagnosticLogQueries();
+                  }
+                }}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors focus-ring-visible ${
+                  effectiveLogMode === 'redacted'
+                    ? 'bg-white text-slate-900 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Redacted
+              </button>
+              <button
+                type="button"
+                role="radio"
+                aria-checked={effectiveLogMode === 'diagnostic'}
+                data-testid="job-log-mode-diagnostic"
+                onClick={() => {
+                  if (effectiveLogMode !== 'diagnostic') {
+                    setLogMode('diagnostic');
+                    resetPagination();
+                  }
+                }}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors focus-ring-visible ${
+                  effectiveLogMode === 'diagnostic'
+                    ? 'bg-amber-100 text-amber-950 shadow-xs'
+                    : 'text-slate-600 hover:text-slate-900'
+                }`}
+              >
+                Diagnostic
+              </button>
+            </div>
+          )}
+
+          <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700 tabular-nums">
+            {effectiveLogMode === 'diagnostic' ? 'Diagnostic' : 'Redacted'} ·{' '}
+            {formatNumber(totalMatching)} {totalMatching === 1 ? 'line' : 'lines'}
+          </span>
+        </div>
       </div>
+
+      {effectiveLogMode === 'diagnostic' &&
+        (() => {
+          const expiresAt = data?.diagnostic_expires_at ?? run.diagnostic_expires_at;
+          const remaining = formatDiagnosticRemainingTime(expiresAt);
+          const isExpired = Boolean(data?.diagnostic_expired) || (Boolean(expiresAt) && !remaining);
+          if (isExpired) {
+            return (
+              <div
+                role="status"
+                data-testid="diagnostic-logs-expired-banner"
+                className="flex items-start gap-2 rounded-lg border border-slate-300 bg-slate-100 px-3 py-2 text-xs text-slate-800"
+              >
+                <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-600" aria-hidden="true" />
+                <p className="min-w-0">
+                  Diagnostic logs expired after the 24-hour retention window and have been purged.
+                  Switch back to <strong>Redacted</strong> to inspect standard execution logs.
+                </p>
+              </div>
+            );
+          }
+          return (
+            <div
+              role="status"
+              data-testid="diagnostic-logs-warning-banner"
+              className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950"
+            >
+              <TriangleExclamationPoint
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                aria-hidden="true"
+              />
+              <p className="min-w-0">
+                Viewing unredacted diagnostic logs. Access is recorded in the audit log.
+                {remaining ? (
+                  <>
+                    {' '}
+                    Expires in <strong className="tabular-nums">{remaining}</strong>.
+                  </>
+                ) : null}
+                {run.diagnostic_reason ? (
+                  <span className="ml-1.5 text-amber-900">
+                    Reason: <span className="font-medium">{run.diagnostic_reason}</span>
+                  </span>
+                ) : null}
+              </p>
+            </div>
+          );
+        })()}
 
       {data?.truncated && (
         <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950">

@@ -66,8 +66,8 @@ use crate::models::{
     ReportProbeProgressRequest, ResetTableWatermarkResponse, ResolveSchemaChangeRequest,
     RetryFailedPartitionsRequest, ReviewClassificationRequest, RevokeApiTokenResponse,
     RevokeSessionResponse, RevokeSessionsResponse, Role, RoleRecord, RotatePqcKeysRequest,
-    RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
-    RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
+    RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode,
+    RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
     SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef,
     SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
     StartPostJobRequest, StartRunRequest, SuggestionStatus, TableWatermark,
@@ -2256,9 +2256,17 @@ pub const DEFAULT_RUN_LOGS_PAGE_LIMIT: usize = 200;
 /// Maximum number of log entries returned by a single `GET /api/runs/{id}/logs` page request.
 pub const MAX_RUN_LOGS_PAGE_LIMIT: usize = 500;
 
+/// Retention window (in hours) for opt-in envelope-encrypted diagnostic run logs.
+pub const DIAGNOSTIC_RUN_LOG_TTL_HOURS: i64 = 24;
+
+/// Maximum Unicode scalar value length of an operator-supplied `diagnostic_reason`.
+pub const MAX_DIAGNOSTIC_REASON_CHARS: usize = 500;
+
 /// Filter and pagination parameters for [`MetadataStore::list_run_logs`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RunLogListParams {
+    /// Log tier to query (`redacted` default or `diagnostic`).
+    pub mode: RunLogMode,
     /// Optional exact partition identifier filter.
     pub partition_id: Option<String>,
     /// Optional 1-based partition execution attempt filter.
@@ -2271,6 +2279,21 @@ pub struct RunLogListParams {
     pub cursor: Option<u64>,
     /// Maximum number of entries to return (clamped to `1..=MAX_RUN_LOGS_PAGE_LIMIT`).
     pub limit: Option<usize>,
+}
+
+/// Result returned by [`MetadataStore::list_run_logs_for_download`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RunLogDownloadResult {
+    /// Retained log entries in ascending sequence order.
+    pub entries: Vec<RunLogEntry>,
+    /// Whether the per-run ring buffer truncated older entries.
+    pub truncated: bool,
+    /// Whether diagnostic logging was enabled on the run.
+    pub diagnostic_enabled: bool,
+    /// Whether diagnostic logs have expired and been purged.
+    pub diagnostic_expired: bool,
+    /// Diagnostic expiration timestamp when `diagnostic_enabled` is `true`.
+    pub diagnostic_expires_at: Option<Timestamp>,
 }
 
 /// Filter parameters for [`MetadataStore::list_pipelines_filtered`] and
@@ -3421,9 +3444,11 @@ pub trait MetadataStore: Send + Sync {
     ) -> Result<RunLogsResponse>;
 
     /// Fetch all retained structured logs across all partition attempts for download (capped at 1 MiB).
-    ///
-    /// Returns `(entries, truncated)`.
-    async fn list_run_logs_for_download(&self, run_id: Uuid) -> Result<(Vec<RunLogEntry>, bool)>;
+    async fn list_run_logs_for_download(
+        &self,
+        run_id: Uuid,
+        mode: RunLogMode,
+    ) -> Result<RunLogDownloadResult>;
 
     /// Append a custom audit event directly into the hash-chained & ML-DSA-65 signed audit log.
     async fn append_audit(&self, event: AuditEvent) -> Result<AuditEntry>;
@@ -6147,9 +6172,23 @@ pub fn sanitize_error_detail(raw: &str) -> String {
     truncate_error_detail(&scrubbed_kv, MAX_ERROR_DETAIL_CHARS)
 }
 
-/// Sanitize a structured run log message by running the full credential/token/control-character
-/// redaction pipeline and capping the output at [`MAX_RUN_LOG_MESSAGE_CHARS`] Unicode scalar
-/// values.
+/// Sanitize a diagnostic run log message by scrubbing control characters, URI credentials,
+/// unbak tokens, auth schemes, and credential key-value pairs while keeping data values intact
+/// for authorized troubleshooting, capped at [`MAX_RUN_LOG_MESSAGE_CHARS`] Unicode scalar values.
+#[must_use]
+pub fn sanitize_diagnostic_run_log_message(raw: &str) -> String {
+    let normalized = strip_control_chars(raw);
+    let scrubbed_uris = scrub_uri_credentials(&normalized);
+    let scrubbed_unbak = scrub_unbak_tokens(&scrubbed_uris);
+    let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
+    let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
+    truncate_error_detail(&scrubbed_kv, MAX_RUN_LOG_MESSAGE_CHARS)
+}
+
+/// Sanitize a structured run log message for the default redacted stream by running the full
+/// credential/token/control-character redaction pipeline PLUS sensitive data value redaction
+/// (quoted SQL literals, emails, SSNs, card numbers, and phone numbers → `<redacted>`), capped
+/// at [`MAX_RUN_LOG_MESSAGE_CHARS`] Unicode scalar values.
 #[must_use]
 pub fn sanitize_run_log_message(raw: &str) -> String {
     let normalized = strip_control_chars(raw);
@@ -6157,7 +6196,380 @@ pub fn sanitize_run_log_message(raw: &str) -> String {
     let scrubbed_unbak = scrub_unbak_tokens(&scrubbed_uris);
     let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
     let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
-    truncate_error_detail(&scrubbed_kv, MAX_RUN_LOG_MESSAGE_CHARS)
+    let scrubbed_sql = scrub_quoted_sql_literals(&scrubbed_kv);
+    let scrubbed_emails = scrub_emails(&scrubbed_sql);
+    let scrubbed_ssns = scrub_ssns(&scrubbed_emails);
+    let scrubbed_cards = scrub_card_numbers(&scrubbed_ssns);
+    let scrubbed_phones = scrub_phone_numbers(&scrubbed_cards);
+    truncate_error_detail(&scrubbed_phones, MAX_RUN_LOG_MESSAGE_CHARS)
+}
+
+/// Sanitize an optional operator-supplied diagnostic reason by stripping control characters,
+/// scrubbing credentials/tokens, and capping length at [`MAX_DIAGNOSTIC_REASON_CHARS`].
+/// Returns `None` if empty after trimming.
+#[must_use]
+pub fn sanitize_diagnostic_reason(raw: Option<&str>) -> Option<String> {
+    let normalized = strip_control_chars(raw?);
+    if normalized.is_empty() {
+        return None;
+    }
+    let scrubbed_uris = scrub_uri_credentials(&normalized);
+    let scrubbed_unbak = scrub_unbak_tokens(&scrubbed_uris);
+    let scrubbed_auth = scrub_auth_schemes(&scrubbed_unbak);
+    let scrubbed_kv = scrub_credential_kv_pairs(&scrubbed_auth);
+    Some(truncate_error_detail(
+        &scrubbed_kv,
+        MAX_DIAGNOSTIC_REASON_CHARS,
+    ))
+}
+
+fn is_value_boundary_char(ch: Option<char>) -> bool {
+    ch.is_none_or(|c| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+}
+
+fn scrub_quoted_sql_literals(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let is_unicode_prefix = (bytes[i] == b'N' || bytes[i] == b'n')
+            && i + 1 < bytes.len()
+            && bytes[i + 1] == b'\''
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric());
+
+        let quote_pos = if is_unicode_prefix {
+            Some(i + 1)
+        } else if bytes[i] == b'\'' {
+            let prev_alnum = i > 0 && bytes[i - 1].is_ascii_alphanumeric();
+            let next_alnum = i + 1 < bytes.len() && bytes[i + 1].is_ascii_alphanumeric();
+            if prev_alnum && next_alnum {
+                None
+            } else {
+                Some(i)
+            }
+        } else {
+            None
+        };
+
+        if let Some(q) = quote_pos {
+            let mut j = q + 1;
+            let mut closed_end = None;
+            while j < bytes.len() {
+                if bytes[j] == b'\\' && j + 1 < bytes.len() {
+                    j += 2;
+                    continue;
+                }
+                if bytes[j] == b'\'' {
+                    if j + 1 < bytes.len() && bytes[j + 1] == b'\'' {
+                        j += 2;
+                        continue;
+                    }
+                    closed_end = Some(j + 1);
+                    break;
+                }
+                j += 1;
+            }
+            if let Some(end) = closed_end {
+                out.push_str(REDACTED_ERROR_PLACEHOLDER);
+                i = end;
+                continue;
+            }
+        }
+
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn is_email_local_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+}
+
+fn is_email_domain_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
+}
+
+fn scrub_emails(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut cursor = 0;
+
+    while let Some(rel_at) = input[cursor..].find('@') {
+        let at_pos = cursor + rel_at;
+        let mut local_start = at_pos;
+        while local_start > cursor && is_email_local_byte(bytes[local_start - 1]) {
+            local_start -= 1;
+        }
+        let local = &input[local_start..at_pos];
+        let preceded_by_redacted_tag = local_start > 0 && bytes[local_start - 1] == b'>';
+        let valid_local = !local.is_empty()
+            && !preceded_by_redacted_tag
+            && local
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_alphanumeric)
+            && local
+                .as_bytes()
+                .last()
+                .is_some_and(u8::is_ascii_alphanumeric);
+
+        let mut domain_end = at_pos + 1;
+        while domain_end < bytes.len() && is_email_domain_byte(bytes[domain_end]) {
+            domain_end += 1;
+        }
+        while domain_end > at_pos + 1 && bytes[domain_end - 1] == b'.' {
+            domain_end -= 1;
+        }
+        let domain = &input[at_pos + 1..domain_end];
+        let valid_domain = !domain.is_empty()
+            && domain.contains('.')
+            && domain
+                .rsplit('.')
+                .next()
+                .is_some_and(|tld| tld.len() >= 2 && tld.bytes().all(|b| b.is_ascii_alphabetic()));
+
+        if valid_local && valid_domain {
+            out.push_str(&input[cursor..local_start]);
+            out.push_str(REDACTED_ERROR_PLACEHOLDER);
+            cursor = domain_end;
+        } else {
+            out.push_str(&input[cursor..=at_pos]);
+            cursor = at_pos + 1;
+        }
+    }
+
+    out.push_str(&input[cursor..]);
+    out
+}
+
+fn scrub_ssns(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        if i + 11 <= bytes.len()
+            && bytes[i].is_ascii_digit()
+            && bytes[i + 1].is_ascii_digit()
+            && bytes[i + 2].is_ascii_digit()
+            && bytes[i + 3] == b'-'
+            && bytes[i + 4].is_ascii_digit()
+            && bytes[i + 5].is_ascii_digit()
+            && bytes[i + 6] == b'-'
+            && bytes[i + 7].is_ascii_digit()
+            && bytes[i + 8].is_ascii_digit()
+            && bytes[i + 9].is_ascii_digit()
+            && bytes[i + 10].is_ascii_digit()
+        {
+            let prev = input[..i].chars().next_back();
+            let next = input[i + 11..].chars().next();
+            if is_value_boundary_char(prev)
+                && prev != Some('.')
+                && is_value_boundary_char(next)
+                && next != Some('.')
+            {
+                out.push_str(REDACTED_ERROR_PLACEHOLDER);
+                i += 11;
+                continue;
+            }
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn passes_luhn(digits: &[u8]) -> bool {
+    let mut sum = 0u32;
+    let mut double = false;
+    for &d in digits.iter().rev() {
+        let mut val = u32::from(d);
+        if double {
+            val *= 2;
+            if val > 9 {
+                val -= 9;
+            }
+        }
+        sum += val;
+        double = !double;
+    }
+    sum.is_multiple_of(10)
+}
+
+fn scrub_card_numbers(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < bytes.len() {
+        let prev = input[..i].chars().next_back();
+        if bytes[i].is_ascii_digit() && is_value_boundary_char(prev) && prev != Some('.') {
+            let mut j = i;
+            let mut digits = Vec::with_capacity(20);
+            let mut groups = Vec::with_capacity(6);
+            let mut current_group = 0usize;
+            let mut last_was_sep = false;
+
+            while j < bytes.len() && digits.len() <= 20 {
+                if bytes[j].is_ascii_digit() {
+                    digits.push(bytes[j] - b'0');
+                    current_group += 1;
+                    last_was_sep = false;
+                    j += 1;
+                } else if (bytes[j] == b'-' || bytes[j] == b' ')
+                    && !last_was_sep
+                    && j + 1 < bytes.len()
+                    && bytes[j + 1].is_ascii_digit()
+                {
+                    groups.push(current_group);
+                    current_group = 0;
+                    last_was_sep = true;
+                    j += 1;
+                } else {
+                    break;
+                }
+            }
+            if current_group > 0 {
+                groups.push(current_group);
+            }
+
+            let next = input[j..].chars().next();
+            let valid_end = is_value_boundary_char(next) && next != Some('.');
+            let is_card_len = (13..=19).contains(&digits.len());
+            let is_four_by_four = groups.as_slice() == [4, 4, 4, 4];
+
+            if valid_end && is_card_len && (passes_luhn(&digits) || is_four_by_four) {
+                out.push_str(REDACTED_ERROR_PLACEHOLDER);
+                i = j;
+                continue;
+            }
+        }
+
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
+}
+
+fn match_phone_at(input: &str, start: usize) -> Option<usize> {
+    let bytes = input.as_bytes();
+    let prev = input[..start].chars().next_back();
+    if !is_value_boundary_char(prev) || prev == Some('.') {
+        return None;
+    }
+
+    let mut pos = start;
+    let mut has_country_code = false;
+    if bytes.get(pos) == Some(&b'+') {
+        pos += 1;
+        let cc_start = pos;
+        while pos < bytes.len() && bytes[pos].is_ascii_digit() && pos - cc_start < 3 {
+            pos += 1;
+        }
+        if pos == cc_start || pos >= bytes.len() || !matches!(bytes[pos], b'-' | b' ' | b'.') {
+            return None;
+        }
+        pos += 1;
+        has_country_code = true;
+    }
+
+    // Pattern A: (DDD)[ -.]?DDD[- .]DDDD
+    if bytes.get(pos) == Some(&b'(')
+        && pos + 5 <= bytes.len()
+        && bytes[pos + 1].is_ascii_digit()
+        && bytes[pos + 2].is_ascii_digit()
+        && bytes[pos + 3].is_ascii_digit()
+        && bytes[pos + 4] == b')'
+    {
+        let mut p = pos + 5;
+        if p < bytes.len() && matches!(bytes[p], b' ' | b'-' | b'.') {
+            p += 1;
+        }
+        if p + 8 <= bytes.len()
+            && bytes[p].is_ascii_digit()
+            && bytes[p + 1].is_ascii_digit()
+            && bytes[p + 2].is_ascii_digit()
+            && matches!(bytes[p + 3], b'-' | b'.' | b' ')
+            && bytes[p + 4].is_ascii_digit()
+            && bytes[p + 5].is_ascii_digit()
+            && bytes[p + 6].is_ascii_digit()
+            && bytes[p + 7].is_ascii_digit()
+        {
+            let end = p + 8;
+            let next = input[end..].chars().next();
+            if is_value_boundary_char(next) && next != Some('.') {
+                return Some(end);
+            }
+        }
+        return None;
+    }
+
+    // Pattern B: DDD[-.]DDD[-.]DDDD (or with leading +country code)
+    if pos + 12 <= bytes.len()
+        && bytes[pos].is_ascii_digit()
+        && bytes[pos + 1].is_ascii_digit()
+        && bytes[pos + 2].is_ascii_digit()
+        && matches!(bytes[pos + 3], b'-' | b'.' | b' ')
+        && bytes[pos + 4].is_ascii_digit()
+        && bytes[pos + 5].is_ascii_digit()
+        && bytes[pos + 6].is_ascii_digit()
+        && matches!(bytes[pos + 7], b'-' | b'.' | b' ')
+        && bytes[pos + 8].is_ascii_digit()
+        && bytes[pos + 9].is_ascii_digit()
+        && bytes[pos + 10].is_ascii_digit()
+        && bytes[pos + 11].is_ascii_digit()
+    {
+        let sep1 = bytes[pos + 3];
+        let sep2 = bytes[pos + 7];
+        // Require matching separators (and disallow bare spaces unless a country code was present)
+        if sep1 == sep2 && (sep1 != b' ' || has_country_code) {
+            let end = pos + 12;
+            let next = input[end..].chars().next();
+            if is_value_boundary_char(next) && next != Some('.') {
+                return Some(end);
+            }
+        }
+    }
+
+    None
+}
+
+fn scrub_phone_numbers(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+
+    while i < input.len() {
+        if let Some(end) = match_phone_at(input, i) {
+            out.push_str(REDACTED_ERROR_PLACEHOLDER);
+            i = end;
+            continue;
+        }
+        if let Some(ch) = input[i..].chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    out
 }
 
 /// Sanitize a structured run log stage label by stripping control characters, defaulting empty
@@ -11541,5 +11953,62 @@ mod tests {
 
         let cycle = find_store_template_cycle(&deps_by_col, &in_degree);
         assert_eq!(cycle, vec!["a", "b", "a"]);
+    }
+
+    #[test]
+    fn sanitize_run_log_message_redacts_pii_and_sql_literals_while_preserving_diagnostics_structure()
+     {
+        let raw = "stage=transform partition=3 run=550e8400-e29b-41d4-a716-446655440000 ts=2026-12-28T03:00:00Z col=dbo.Patients.DateOfBirth err=invalid literal '1984-13-42' unicode=N'Jane Doe' email=jane.doe@example.org id=123-45-6789 phone=(415) 555-0192 card=4111-1111-1111-1111 auth=Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig uri=postgres://svc:hunter2@db.internal:5432/prod";
+
+        let redacted = sanitize_run_log_message(raw);
+        let diagnostic = sanitize_diagnostic_run_log_message(raw);
+
+        // Structural metadata is preserved in both tiers.
+        for structural in [
+            "stage=transform",
+            "partition=3",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "2026-12-28T03:00:00Z",
+            "dbo.Patients.DateOfBirth",
+        ] {
+            assert!(redacted.contains(structural));
+            assert!(diagnostic.contains(structural));
+        }
+
+        // Default redacted tier replaces quoted SQL literals, email, SSN, phone, and card numbers.
+        assert!(!redacted.contains("1984-13-42"));
+        assert!(!redacted.contains("Jane Doe"));
+        assert!(!redacted.contains("jane.doe@example.org"));
+        assert!(!redacted.contains("123-45-6789"));
+        assert!(!redacted.contains("555-0192"));
+        assert!(!redacted.contains("4111-1111-1111-1111"));
+        assert!(redacted.contains("invalid literal <redacted>"));
+        assert!(redacted.contains("unicode=<redacted>"));
+
+        // Diagnostic tier retains data values for troubleshooting.
+        assert!(diagnostic.contains("'1984-13-42'"));
+        assert!(diagnostic.contains("jane.doe@example.org"));
+        assert!(diagnostic.contains("123-45-6789"));
+        assert!(diagnostic.contains("555-0192"));
+
+        // Credentials remain scrubbed in BOTH redacted and diagnostic tiers.
+        for scrubbed in ["eyJhbGciOiJIUzI1NiJ9", "hunter2"] {
+            assert!(!redacted.contains(scrubbed));
+            assert!(!diagnostic.contains(scrubbed));
+        }
+    }
+
+    #[test]
+    fn sanitize_diagnostic_reason_strips_controls_and_credentials() {
+        let cleaned = sanitize_diagnostic_reason(Some(
+            "  Investigate\n\tINC-4821 with Bearer eyJhbGciOiJIUzI1NiJ9.abc.def  ",
+        ))
+        .expect("non-empty reason");
+        assert!(cleaned.contains("Investigate"));
+        assert!(cleaned.contains("INC-4821"));
+        assert!(!cleaned.contains('\n'));
+        assert!(!cleaned.contains("eyJhbGciOiJIUzI1NiJ9"));
+        assert_eq!(sanitize_diagnostic_reason(Some("   \n\t  ")), None);
+        assert_eq!(sanitize_diagnostic_reason(None), None);
     }
 }
