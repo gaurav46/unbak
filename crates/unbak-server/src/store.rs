@@ -5408,6 +5408,23 @@ fn validate_csv_mask_params(
                 "{def_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
             )));
         }
+    } else if environment == Some(PolicyEnvironment::LowerEnv)
+        && let Some(label) = effective_label
+        && let Err(SemiStructuredValidationError::LowerEnvSubRuleForbidden {
+            label,
+            action: leaf_action,
+            ..
+        }) =
+            validate_lower_env_semi_structured_sub_rule(label, 0, SemiStructuredLeafAction::Keep)
+    {
+        return Err(map_semi_structured_validation_error(
+            SemiStructuredValidationError::LowerEnvDefaultRuleForbidden {
+                label,
+                action: leaf_action,
+            },
+            ColumnAction::CsvMask,
+            target_desc,
+        ));
     }
 
     Ok(())

@@ -223,6 +223,8 @@ function getPresetLowerEnvBlockReasonForLabel(
       ) {
         return `Blocked in lower-env: CSV default rule \`redact\` with \`keep_last > ${MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST}\` is not allowed for ${label}`;
       }
+    } else if (isSensitiveLowerEnvLabel(label)) {
+      return `Blocked in lower-env: CSV default rule cannot be \`keep\` (unmasked) for ${label}`;
     }
   }
 

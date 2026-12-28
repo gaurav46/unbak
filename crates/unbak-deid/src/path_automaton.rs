@@ -1758,6 +1758,17 @@ fn visit_xml_element<'a>(
     })
 }
 
+fn strip_text_nodes(elem: &mut XmlElement<'_>) -> bool {
+    let before_len = elem.children.len();
+    elem.children.retain(|c| {
+        !matches!(
+            c,
+            XmlNode::Text(_) | XmlNode::CData(_) | XmlNode::RawText(_)
+        )
+    });
+    elem.children.len() != before_len
+}
+
 fn apply_xml_terminal_on_elem<'a>(
     elem: &mut XmlElement<'_>,
     term: &XmlTerminal,
@@ -1772,10 +1783,7 @@ fn apply_xml_terminal_on_elem<'a>(
             CompiledLeafRule::Keep => {}
             CompiledLeafRule::Drop => return Ok(LeafMutation::Dropped),
             CompiledLeafRule::Null => {
-                let before_len = elem.children.len();
-                elem.children
-                    .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
-                if elem.children.len() != before_len {
+                if strip_text_nodes(elem) {
                     modified = true;
                 }
             }
@@ -1792,10 +1800,7 @@ fn apply_xml_terminal_on_elem<'a>(
         XmlTerminalTarget::Text => match rule {
             CompiledLeafRule::Keep => {}
             CompiledLeafRule::Drop | CompiledLeafRule::Null => {
-                let before_len = elem.children.len();
-                elem.children
-                    .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
-                if elem.children.len() != before_len {
+                if strip_text_nodes(elem) {
                     modified = true;
                 }
             }
@@ -1803,10 +1808,7 @@ fn apply_xml_terminal_on_elem<'a>(
                 for _ in 0..mult {
                     match mutate_xml_element_leaf(elem, rule, ctx)? {
                         LeafMutation::Dropped => {
-                            let before_len = elem.children.len();
-                            elem.children
-                                .retain(|c| !matches!(c, XmlNode::Text(_) | XmlNode::CData(_)));
-                            if elem.children.len() != before_len {
+                            if strip_text_nodes(elem) {
                                 modified = true;
                             }
                             break;

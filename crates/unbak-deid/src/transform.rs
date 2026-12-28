@@ -13,7 +13,7 @@ use arrow_select::take::take;
 #[cfg(test)]
 use arrow_select::zip::zip;
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
-use unbak_core::{KeyProvider, SecretBytes, Transform};
+use unbak_core::{ByteBudget, KeyProvider, SecretBytes, Transform};
 use unbak_policy::{
     BoundPredicate, ColumnRule, CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan,
     CompiledTemplate, DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS,
@@ -276,6 +276,7 @@ pub struct DeidTransform {
     categorical_profiles: BTreeMap<String, CategoricalProfile>,
     entity_links: Option<EntityLinkMap>,
     date_ref: DateShiftRef,
+    byte_budget: Option<Arc<ByteBudget>>,
 }
 
 impl fmt::Debug for DeidTransform {
@@ -381,7 +382,16 @@ impl DeidTransform {
             categorical_profiles: BTreeMap::new(),
             entity_links: None,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
+            byte_budget: None,
         })
+    }
+
+    /// Attach an optional [`ByteBudget`] so per-row semi-structured DOM, CSV field-vector, and
+    /// template output allocations are accounted for against the worker's memory ceiling.
+    #[must_use]
+    pub fn with_byte_budget(mut self, budget: Arc<ByteBudget>) -> Self {
+        self.byte_budget = Some(budget);
+        self
     }
 
     /// Attach an optional `patient ↔ member` [`EntityLinkMap`] so `member` entities inherit their
@@ -1726,7 +1736,7 @@ impl DeidTransform {
                         *preserve_nulls,
                         *on_null_reference,
                         row_indices,
-                        None,
+                        self.byte_budget.as_deref(),
                     )
                 } else {
                     let compiled = CompiledTemplate::parse(template).map_err(|err| {
@@ -1762,7 +1772,7 @@ impl DeidTransform {
                         *preserve_nulls,
                         *on_null_reference,
                         row_indices,
-                        None,
+                        self.byte_budget.as_deref(),
                     )
                 }
             }
@@ -1800,6 +1810,7 @@ impl DeidTransform {
                 entity_links: self.entity_links.as_ref(),
                 date_offsets: Some(&mut ctx.date_offsets),
                 linked_fake_seeds: Some(&mut ctx.linked_fake_seeds),
+                byte_budget: self.byte_budget.as_deref(),
                 #[cfg(test)]
                 date_shift_stats: Some(&mut ctx.stats.date_shift),
                 #[cfg(test)]
@@ -1820,6 +1831,7 @@ impl DeidTransform {
             entity_links: self.entity_links.as_ref(),
             date_offsets: Some(&mut local_date_offsets),
             linked_fake_seeds: Some(&mut local_linked_fake_seeds),
+            byte_budget: self.byte_budget.as_deref(),
             #[cfg(test)]
             date_shift_stats: Some(&mut ctx.stats.date_shift),
             #[cfg(test)]

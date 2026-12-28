@@ -1288,11 +1288,17 @@ export function seedTransformParamsForAction(
     (!sanitized?.index_rules || sanitized.index_rules.length === 0) &&
     !sanitized?.default_rule
   ) {
+    const requiresExplicitDefault =
+      context?.environment === 'lower-env' &&
+      (context.classification === 'phi.direct' ||
+        context.classification === 'free_text_possible_phi' ||
+        context.classification === 'secret');
     return {
       delimiter: sanitized?.delimiter ?? ',',
       quote_char: sanitized?.quote_char ?? '"',
       preserve_quotes: sanitized?.preserve_quotes ?? true,
       index_rules: defaultCsvIndexRules(context),
+      ...(requiresExplicitDefault ? { default_rule: { action: 'null' as ColumnAction } } : {}),
       on_parse_error: sanitized?.on_parse_error ?? 'null',
     };
   }

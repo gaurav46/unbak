@@ -754,6 +754,10 @@ pub fn validate_lower_env_semi_structured_rule(
 /// Validate `on_parse_error`, every [`CsvIndexMaskRule`], and optional `default_rule` in a
 /// `csv_mask` rule against `lower-env` sensitivity guardrails.
 ///
+/// Omitting `default_rule` (`None`) leaves unmapped CSV fields unmasked (equivalent to `keep`), so
+/// sensitive labels that forbid `keep` (`phi.direct`, `free_text_possible_phi`, `secret`) require
+/// an explicit `lower-env`-safe `default_rule` (ADR 0006 deny-by-default).
+///
 /// # Errors
 /// Returns [`SemiStructuredValidationError::LowerEnvParseErrorFallbackForbidden`],
 /// [`SemiStructuredValidationError::LowerEnvSubRuleForbidden`], or
@@ -772,13 +776,17 @@ pub fn validate_lower_env_csv_mask_rule(
             SemiStructuredLeafAction::from(index_rule.rule.as_ref()),
         )?;
     }
-    if let Some(default) = default_rule {
-        let action = SemiStructuredLeafAction::from(default);
-        if is_lower_env_leaf_action_forbidden(label, action) {
-            return Err(
-                SemiStructuredValidationError::LowerEnvDefaultRuleForbidden { label, action },
-            );
-        }
+    let default_action = default_rule.map_or(
+        SemiStructuredLeafAction::Keep,
+        SemiStructuredLeafAction::from,
+    );
+    if is_lower_env_leaf_action_forbidden(label, default_action) {
+        return Err(
+            SemiStructuredValidationError::LowerEnvDefaultRuleForbidden {
+                label,
+                action: default_action,
+            },
+        );
     }
     Ok(())
 }
@@ -1209,17 +1217,49 @@ mod tests {
                 format_preserving: true,
             }),
         }];
-        // default_rule = None (keep unmapped) is allowed for Direct PHI with Null fallback.
+        // default_rule = None (implicit keep unmapped) is rejected on phi.direct,
+        // free_text_possible_phi, and secret in lower-env.
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+            ClassificationLabel::Secret,
+        ] {
+            assert_eq!(
+                validate_lower_env_csv_mask_rule(
+                    label,
+                    &safe_rules,
+                    None,
+                    ParseErrorFallback::Null,
+                ),
+                Err(
+                    SemiStructuredValidationError::LowerEnvDefaultRuleForbidden {
+                        label,
+                        action: SemiStructuredLeafAction::Keep,
+                    }
+                )
+            );
+            // Explicit non-keep default_rule (e.g. Null) is allowed.
+            assert_eq!(
+                validate_lower_env_csv_mask_rule(
+                    label,
+                    &safe_rules,
+                    Some(&ColumnRule::Null),
+                    ParseErrorFallback::Null,
+                ),
+                Ok(())
+            );
+        }
+        // Non-sensitive labels still allow default_rule = None.
         assert_eq!(
             validate_lower_env_csv_mask_rule(
-                ClassificationLabel::PhiDirect,
+                ClassificationLabel::Pii,
                 &safe_rules,
                 None,
                 ParseErrorFallback::Null,
             ),
             Ok(())
         );
-        // Forbidden default_rule on Direct PHI is rejected.
+        // Explicit forbidden default_rule on Direct PHI is rejected.
         assert_eq!(
             validate_lower_env_csv_mask_rule(
                 ClassificationLabel::PhiDirect,
@@ -1239,7 +1279,7 @@ mod tests {
             validate_lower_env_csv_mask_rule(
                 ClassificationLabel::Secret,
                 &safe_rules,
-                None,
+                Some(&ColumnRule::Null),
                 ParseErrorFallback::Redact,
             ),
             Err(

@@ -14254,6 +14254,13 @@ function mockTransformSamples(
         return { input, output: xmlOut };
       }
       case 'html_mask': {
+        const escapeMockHtml = (value: string): string =>
+          value
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
         const fallback = params?.on_parse_error ?? 'null';
         if (!input.includes('<')) {
           if (fallback === 'keep') return { input, output: input };
@@ -14301,7 +14308,7 @@ function mockTransformSamples(
                   sub.transform_params ?? null,
                 );
                 const quote = dqVal !== undefined ? '"' : sqVal !== undefined ? "'" : '"';
-                return `${prefix}${quote}${res?.output ?? ''}${quote}`;
+                return `${prefix}${quote}${escapeMockHtml(res?.output ?? '')}${quote}`;
               },
             );
             continue;
@@ -14326,7 +14333,7 @@ function mockTransformSamples(
               [text],
               sub.transform_params ?? null,
             );
-            return `${open}${res?.output ?? ''}${close}`;
+            return `${open}${escapeMockHtml(res?.output ?? '')}${close}`;
           });
         }
         return { input, output: htmlOut };

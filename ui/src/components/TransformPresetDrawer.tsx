@@ -1225,7 +1225,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     if (!isCsvMask) return;
     const usedIndices = new Set(currentCsvIndexRules.map((r) => r.index));
     let nextIndex = 0;
-    while (usedIndices.has(nextIndex) && nextIndex < 1024) {
+    while (usedIndices.has(nextIndex) && nextIndex < 1023) {
       nextIndex += 1;
     }
     updateCsvMaskParams({
@@ -2991,7 +2991,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
               )}
             </div>
             <p className="text-[11px] text-slate-500">
-              Mask RFC 4180 delimited fields by zero-based index (0..1024). Nested composite rules
+              Mask RFC 4180 delimited fields by zero-based index (0..1023). Nested composite rules
               are not allowed.
             </p>
             {isLowerEnvSensitive && (
@@ -3013,8 +3013,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                 (other, otherIdx) => otherIdx !== idx && other.index === sub.index,
               );
               const indexSyntaxHint =
-                !Number.isInteger(sub.index) || sub.index < 0 || sub.index > 1024
-                  ? 'Field index must be an integer between 0 and 1024.'
+                !Number.isInteger(sub.index) || sub.index < 0 || sub.index > 1023
+                  ? 'Field index must be an integer between 0 and 1023.'
                   : isDuplicateIndex
                     ? `Duplicate field index ${sub.index}.`
                     : null;
@@ -3077,7 +3077,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                           {...controlProps}
                           type="number"
                           min={0}
-                          max={1024}
+                          max={1023}
                           step={1}
                           disabled={!editable}
                           value={String(sub.index)}
@@ -3180,34 +3180,85 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
 
           {/* Default Rule for Unmapped Fields */}
           <div className="space-y-2.5 border-t border-slate-200 pt-3">
-            <label className="block text-xs font-medium text-slate-700">
-              Default rule for unmapped fields
-              <Select
-                data-testid="csv-default-rule-select"
-                disabled={!editable}
-                value={currentCsvDefaultRule ? currentCsvDefaultRule.action : '__none__'}
-                onChange={(e) => {
-                  const val = e.target.value;
-                  if (val === '__none__') {
-                    handleUpdateCsvDefaultRule(null);
-                  } else {
-                    handleUpdateCsvDefaultRule({ action: val as ColumnAction });
-                  }
-                }}
-                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
-              >
-                <option value="__none__">Keep (unmasked)</option>
-                {LEAF_COLUMN_ACTIONS.map((leaf) => {
-                  const disabledOption = !allowedLowerEnvLeafActionSet.has(leaf);
-                  return (
-                    <option key={leaf} value={leaf} disabled={disabledOption}>
-                      {leaf}
-                      {disabledOption ? ' (blocked in lower-env)' : ''}
-                    </option>
-                  );
-                })}
-              </Select>
-            </label>
+            {(() => {
+              const isDefaultRuleBlocked =
+                (isLowerEnvSensitive && !currentCsvDefaultRule) ||
+                (currentCsvDefaultRule !== null &&
+                  isLowerEnvLeafActionBlocked(currentCsvDefaultRule.action, columnContext));
+              const defaultRuleBlockedId = `${csvRuleIdPrefix}-default-blocked-action`;
+              return (
+                <>
+                  <label className="block text-xs font-medium text-slate-700">
+                    Default rule for unmapped fields
+                    <Select
+                      data-testid="csv-default-rule-select"
+                      disabled={!editable}
+                      aria-invalid={isDefaultRuleBlocked || undefined}
+                      aria-describedby={isDefaultRuleBlocked ? defaultRuleBlockedId : undefined}
+                      value={currentCsvDefaultRule ? currentCsvDefaultRule.action : '__none__'}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val === '__none__') {
+                          handleUpdateCsvDefaultRule(null);
+                        } else {
+                          handleUpdateCsvDefaultRule({ action: val as ColumnAction });
+                        }
+                      }}
+                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+                    >
+                      <option value="__none__" disabled={isLowerEnvSensitive}>
+                        Keep (unmasked)
+                        {isLowerEnvSensitive ? ' (blocked in lower-env)' : ''}
+                      </option>
+                      {LEAF_COLUMN_ACTIONS.map((leaf) => {
+                        const disabledOption = !allowedLowerEnvLeafActionSet.has(leaf);
+                        return (
+                          <option key={leaf} value={leaf} disabled={disabledOption}>
+                            {leaf}
+                            {disabledOption ? ' (blocked in lower-env)' : ''}
+                          </option>
+                        );
+                      })}
+                    </Select>
+                  </label>
+
+                  {isDefaultRuleBlocked && (
+                    <p
+                      id={defaultRuleBlockedId}
+                      role="alert"
+                      data-testid="csv-default-rule-blocked-warning"
+                      className="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900"
+                    >
+                      <TriangleExclamationPoint
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        {currentCsvDefaultRule ? (
+                          <>
+                            Default rule action{' '}
+                            <span className="font-mono">{currentCsvDefaultRule.action}</span> is
+                            blocked in <span className="font-mono">lower-env</span> for{' '}
+                            <span className="font-mono">{effectiveRule.classification}</span>{' '}
+                            columns. Choose an allowed action before saving.
+                          </>
+                        ) : (
+                          <>
+                            Leaving unmapped CSV fields unmasked (
+                            <span className="font-mono">keep</span>) is blocked in{' '}
+                            <span className="font-mono">lower-env</span> for{' '}
+                            <span className="font-mono">{effectiveRule.classification}</span>{' '}
+                            columns. Choose an explicit default rule (such as{' '}
+                            <span className="font-mono">null</span> or{' '}
+                            <span className="font-mono">drop</span>) before saving.
+                          </>
+                        )}
+                      </span>
+                    </p>
+                  )}
+                </>
+              );
+            })()}
 
             {currentCsvDefaultRule && (
               <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5">
