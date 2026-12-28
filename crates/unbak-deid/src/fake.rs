@@ -1,6 +1,7 @@
 //! Deterministic, entity-consistent synthetic fake value generation (plan §3.4).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::fmt;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -17,7 +18,7 @@ use crate::downcast;
 use crate::entity::hmac_sha256_framed;
 use crate::entity::{
     DOMAIN_FAKE, DOMAIN_FAKE_LINKED, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG,
-    EntityKeyColumn, FramedHmacPrefix,
+    EntityKeyColumn, FramedHmacPrefix, ZeroizingKey,
 };
 use crate::error::{DeidError, Result};
 
@@ -496,44 +497,36 @@ pub(crate) struct LinkedFakeSeedCacheKey<'a> {
     pub(crate) link_group: &'a str,
 }
 
-/// Zeroizing per-batch 32-byte seed cache for a single [`LinkedFakeSeedCacheKey`].
+/// Zeroizing per-batch 32-byte seed cache for a single fake rule or [`LinkedFakeSeedCacheKey`],
+/// indexed by entity key string.
 ///
-/// Uses an explicit presence bitmap (`populated`) rather than an all-zero sentinel so a genuine
+/// Tracks entry presence via [`HashMap`] membership rather than an all-zero sentinel so a genuine
 /// all-zero digest can never trigger a false cache miss.
+#[derive(Default)]
 pub(crate) struct LinkedFakeSeedCache {
-    seeds: Zeroizing<Vec<[u8; 32]>>,
-    populated: Vec<bool>,
+    seeds: HashMap<ZeroizingKey, Zeroizing<[u8; 32]>>,
 }
 
 impl fmt::Debug for LinkedFakeSeedCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("LinkedFakeSeedCache")
-            .field("capacity", &self.populated.len())
+            .field("entry_count", &self.seeds.len())
             .finish_non_exhaustive()
     }
 }
 
 impl LinkedFakeSeedCache {
-    pub(crate) fn new(batch_rows: usize) -> Self {
-        Self {
-            seeds: Zeroizing::new(vec![[0_u8; 32]; batch_rows]),
-            populated: vec![false; batch_rows],
-        }
+    pub(crate) fn new() -> Self {
+        Self::default()
     }
 
-    pub(crate) fn get(&self, row: usize) -> Option<[u8; 32]> {
-        if self.populated.get(row).copied().unwrap_or(false) {
-            self.seeds.get(row).copied()
-        } else {
-            None
-        }
+    pub(crate) fn get(&self, entity_key: &str) -> Option<[u8; 32]> {
+        self.seeds.get(entity_key).map(|seed| **seed)
     }
 
-    pub(crate) fn insert(&mut self, row: usize, seed: [u8; 32]) {
-        if let (Some(slot), Some(flag)) = (self.seeds.get_mut(row), self.populated.get_mut(row)) {
-            *slot = seed;
-            *flag = true;
-        }
+    pub(crate) fn insert(&mut self, entity_key: &str, seed: [u8; 32]) {
+        self.seeds
+            .insert(ZeroizingKey::new(entity_key), Zeroizing::new(seed));
     }
 }
 
@@ -603,7 +596,7 @@ struct FakeSeedLookup<'a> {
     fake_prefix: Option<FramedHmacPrefix>,
     present_prefix: Option<FramedHmacPrefix>,
     absent_val: Option<Cow<'static, str>>,
-    cached_seeds: Option<&'a mut LinkedFakeSeedCache>,
+    cached_seeds: &'a mut LinkedFakeSeedCache,
     #[cfg(test)]
     stats: Option<&'a mut FakeSeedLookupStats>,
 }
@@ -624,32 +617,21 @@ impl FakeSeedLookup<'_> {
         present_prefix.finalize_with(&[ekey.as_bytes(), self.scope_bytes])
     }
 
-    fn seed_for_present(&mut self, key_row: usize, ekey: &str) -> [u8; 32] {
-        if self.linked {
-            if let Some(cache) = self.cached_seeds.as_deref_mut() {
-                if let Some(seed) = cache.get(key_row) {
-                    #[cfg(test)]
-                    if let Some(stats) = self.stats.as_deref_mut() {
-                        stats.cache_hits += 1;
-                    }
-                    return seed;
-                }
-                let seed = self.finalize_present_seed(ekey);
-                if let Some(cache) = self.cached_seeds.as_deref_mut() {
-                    cache.insert(key_row, seed);
-                }
-                #[cfg(test)]
-                if let Some(stats) = self.stats.as_deref_mut() {
-                    stats.computations += 1;
-                }
-                return seed;
-            }
+    fn seed_for_present(&mut self, ekey: &str) -> [u8; 32] {
+        if let Some(seed) = self.cached_seeds.get(ekey) {
             #[cfg(test)]
             if let Some(stats) = self.stats.as_deref_mut() {
-                stats.computations += 1;
+                stats.cache_hits += 1;
             }
+            return seed;
         }
-        self.finalize_present_seed(ekey)
+        let seed = self.finalize_present_seed(ekey);
+        self.cached_seeds.insert(ekey, seed);
+        #[cfg(test)]
+        if let Some(stats) = self.stats.as_deref_mut() {
+            stats.computations += 1;
+        }
+        seed
     }
 
     fn absent_value(&mut self) -> &str {
@@ -703,6 +685,8 @@ pub(crate) fn fake_array_with_cache(
         Some(group) => (DOMAIN_FAKE_LINKED, group.trim().as_bytes(), true),
         None => (DOMAIN_FAKE, column.as_bytes(), false),
     };
+    let mut local_cache = LinkedFakeSeedCache::new();
+    let cached_seeds = cached_seeds.unwrap_or(&mut local_cache);
     let mut lookup = FakeSeedLookup {
         key,
         domain,
@@ -755,7 +739,7 @@ fn fake_utf8_array<O: OffsetSizeTrait>(
                 .and_then(|rows| rows.get(i).copied())
                 .unwrap_or(i);
             if let Some(ekey) = entity_keys.get(key_row) {
-                let seed = lookup.seed_for_present(key_row, ekey);
+                let seed = lookup.seed_for_present(ekey);
                 let val =
                     format_fake_into(kind, &seed, linked, &mut row_buf).unwrap_or(row_buf.as_str());
                 builder.append_value(val);
@@ -874,6 +858,68 @@ mod new_fake_kind_tests {
             // Country: ISO country name from table
             let country = render(FakeKind::Country, &seed);
             assert!(COUNTRIES.contains(&country.as_str()), "country={country}");
+        }
+    }
+
+    #[test]
+    fn standalone_fake_array_with_cache_reuses_seeds_for_unlinked_and_linked_repeated_keys() {
+        use arrow_array::StringArray;
+
+        let key = SecretBytes::new((1_u8..=32).collect::<Vec<_>>());
+        let entity_keys: Vec<Option<Sensitive<String>>> = vec![
+            Some(Sensitive::new("PAT-A".to_owned())),
+            Some(Sensitive::new("PAT-B".to_owned())),
+            Some(Sensitive::new("PAT-A".to_owned())),
+            Some(Sensitive::new(String::new())),
+            None,
+            Some(Sensitive::new("PAT-B".to_owned())),
+            Some(Sensitive::new(String::new())),
+            None,
+            Some(Sensitive::new("PAT-A".to_owned())),
+            Some(Sensitive::new("PAT-B".to_owned())),
+        ];
+        let input = StringArray::from(vec!["raw"; entity_keys.len()]);
+        let key_col = EntityKeyColumn::from_slice(&entity_keys);
+
+        for link_group in [None, Some("person_grp")] {
+            let mut stats = FakeSeedLookupStats::default();
+            let out = fake_array_with_cache(
+                "email",
+                &input,
+                FakeKind::Email,
+                &EntityType::Patient,
+                &key_col,
+                None,
+                link_group,
+                &key,
+                None,
+                None,
+                Some(&mut stats),
+            )
+            .expect("fake array");
+            let out = out
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .expect("StringArray");
+
+            // 3 distinct present keys ("PAT-A", "PAT-B", ""); 8 present rows => 3 computations + 5 hits.
+            // The 2 None rows use absent_val without touching the cache.
+            assert_eq!(stats.computations, 3);
+            assert_eq!(stats.cache_hits, 5);
+
+            for (i, ekey) in entity_keys.iter().enumerate() {
+                let expected = generate_fake_opt(
+                    FakeKind::Email,
+                    &EntityType::Patient,
+                    ekey.as_ref().map(|s| s.expose_secret().as_str()),
+                    "email",
+                    link_group,
+                    &key,
+                );
+                assert_eq!(out.value(i), expected);
+            }
+            // Empty string key and NULL key must not collide.
+            assert_ne!(out.value(3), out.value(4));
         }
     }
 }
