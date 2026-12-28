@@ -617,10 +617,9 @@ describe('LeafTransformParamsEditor', () => {
           isLowerEnvPhiDirect
           draftSourceKey="cat-dp-test"
           dpSummary={{
-            suppressed_categories: 18,
-            surviving_categories: 24,
-            total_categories: 42,
+            surviving_categories: 1,
             min_category_count: 15,
+            effective_threshold: 15,
             unsuitable: true,
           }}
           onChange={onChange}
@@ -628,8 +627,8 @@ describe('LeafTransformParamsEditor', () => {
       );
 
       const dpCard = screen.getByTestId('dp-suitability-preview');
-      expect(dpCard).toHaveTextContent('18 / 42 suppressed');
-      expect(dpCard).toHaveTextContent('24');
+      expect(dpCard).toHaveTextContent('1 surviving (low utility)');
+      expect(dpCard).toHaveTextContent('≥ 15');
       expect(dpCard).toHaveTextContent(/tokenize, fake, or custom_categorical/i);
 
       // Lower-env PHI rejects epsilon > 2.0 inline.

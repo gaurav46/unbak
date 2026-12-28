@@ -781,20 +781,16 @@
       },
       "CategoricalDpPreviewSummary": {
         "properties": {
+          "effective_threshold": {
+            "minimum": 1,
+            "type": "integer"
+          },
           "min_category_count": {
             "maximum": 10000,
             "minimum": 2,
             "type": "integer"
           },
-          "suppressed_categories": {
-            "minimum": 0,
-            "type": "integer"
-          },
           "surviving_categories": {
-            "minimum": 0,
-            "type": "integer"
-          },
-          "total_categories": {
             "minimum": 0,
             "type": "integer"
           },
@@ -803,10 +799,9 @@
           }
         },
         "required": [
-          "total_categories",
-          "suppressed_categories",
           "surviving_categories",
           "min_category_count",
+          "effective_threshold",
           "unsuitable"
         ],
         "type": "object"

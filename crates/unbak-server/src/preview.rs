@@ -1052,6 +1052,7 @@ fn execute_row_aligned_preview(
                         &one_input,
                         &one_ek,
                         &mut resolved.warnings,
+                        None,
                     )?;
                     if let Some(pair) = pairs.into_iter().next() {
                         cell_outputs[r] = pair.output;
@@ -1140,6 +1141,7 @@ fn execute_row_aligned_preview(
                     &base_inputs,
                     &base_entity_keys,
                     &mut resolved.warnings,
+                    None,
                 )?
             };
             for (pos, pair) in base_row_positions.into_iter().zip(pairs) {
@@ -1221,31 +1223,36 @@ fn execute_row_aligned_preview(
     })
 }
 
+fn push_categorical_dp_warnings(
+    column: &str,
+    stats: CategoricalDpStats,
+    warnings: &mut Vec<String>,
+) {
+    if stats.surviving_categories == 0 {
+        warnings.push(format!(
+            "differential privacy suppressed all categories on column `{column}` (effective_threshold={}); output will be NULL — consider using `tokenize`, `fake`, or `custom_categorical` instead",
+            stats.effective_threshold
+        ));
+    } else if stats.surviving_categories == 1 {
+        warnings.push(format!(
+            "differential privacy left only 1 surviving category on column `{column}` (effective_threshold={}); resampled output collapses to a single value — consider using `tokenize`, `fake`, or `custom_categorical` instead",
+            stats.effective_threshold
+        ));
+    }
+}
+
 fn build_categorical_dp_summary(
     column: &str,
     stats: CategoricalDpStats,
     min_category_count: usize,
     warnings: &mut Vec<String>,
 ) -> CategoricalDpPreviewSummary {
-    let unsuitable = stats.surviving_categories == 0
-        || stats.suppressed_categories.saturating_mul(2) > stats.total_categories;
-    if stats.surviving_categories == 0 {
-        warnings.push(format!(
-            "differential privacy suppressed all {} observed categories on column `{column}` (min_category_count={min_category_count}); output will be NULL — consider using `tokenize`, `fake`, or `custom_categorical` instead",
-            stats.total_categories
-        ));
-    } else if unsuitable {
-        warnings.push(format!(
-            "differential privacy suppressed {} of {} observed categories on column `{column}` (min_category_count={min_category_count}); high cardinality reduces utility — consider using `tokenize`, `fake`, or `custom_categorical` instead",
-            stats.suppressed_categories, stats.total_categories
-        ));
-    }
+    push_categorical_dp_warnings(column, stats, warnings);
     CategoricalDpPreviewSummary {
-        total_categories: stats.total_categories,
-        suppressed_categories: stats.suppressed_categories,
         surviving_categories: stats.surviving_categories,
         min_category_count,
-        unsuitable,
+        effective_threshold: stats.effective_threshold,
+        unsuitable: stats.surviving_categories <= 1,
     }
 }
 
@@ -2028,6 +2035,7 @@ fn preview_single_column(
         ),
     };
 
+    let mut dp_summary: Option<CategoricalDpPreviewSummary> = None;
     let samples = if resolved.action == ColumnAction::Drop {
         raw_inputs
             .into_iter()
@@ -2047,6 +2055,7 @@ fn preview_single_column(
             resolved.key_name.as_deref(),
             &raw_inputs,
             &mut resolved.warnings,
+            Some(&mut dp_summary),
         )?
     };
 
@@ -2061,7 +2070,7 @@ fn preview_single_column(
         dropped: resolved.action == ColumnAction::Drop,
         warnings: resolved.warnings,
         partition_summary: None,
-        dp_summary: None,
+        dp_summary,
     })
 }
 
@@ -2900,6 +2909,7 @@ fn apply_preview_transform(
     effective_key_name: Option<&str>,
     inputs: &[String],
     warnings: &mut Vec<String>,
+    dp_summary_out: Option<&mut Option<CategoricalDpPreviewSummary>>,
 ) -> Result<Vec<PreviewSamplePair>> {
     let entity_keys = preview_entity_keys(inputs);
     apply_preview_transform_with_entity_keys(
@@ -2913,6 +2923,7 @@ fn apply_preview_transform(
         inputs,
         &entity_keys,
         warnings,
+        dp_summary_out,
     )
 }
 
@@ -2928,6 +2939,7 @@ fn apply_preview_transform_with_entity_keys(
     inputs: &[String],
     entity_keys: &[Option<Sensitive<String>>],
     warnings: &mut Vec<String>,
+    dp_summary_out: Option<&mut Option<CategoricalDpPreviewSummary>>,
 ) -> Result<Vec<PreviewSamplePair>> {
     if inputs.is_empty() {
         return Ok(Vec::new());
@@ -3253,8 +3265,13 @@ fn apply_preview_transform_with_entity_keys(
                 match profiler.finish_with_dp(column, dp_cfg, Some(entity_type), key.as_ref()) {
                     Ok(p) => {
                         if let Some(dp_stats) = p.dp_stats() {
-                            let _ =
-                                build_categorical_dp_summary(column, dp_stats, min_count, warnings);
+                            if let Some(slot) = dp_summary_out {
+                                *slot = Some(build_categorical_dp_summary(
+                                    column, dp_stats, min_count, warnings,
+                                ));
+                            } else {
+                                push_categorical_dp_warnings(column, dp_stats, warnings);
+                            }
                         }
                         p
                     }
@@ -7485,8 +7502,8 @@ mod tests {
     #[test]
     fn categorical_dp_preview_reports_suppression_summary_and_suitability_warning() {
         let mut rows: Vec<Vec<Option<String>>> = Vec::new();
-        // 15 rows of COMMON_DX (survives min_category_count=15), plus 3 rare categories (1 row each) -> 3/4 suppressed (>50%, unsuitable).
-        for _ in 0..15 {
+        // 40 rows of COMMON_DX (reliably survives noisy threshold=15), plus 3 rare categories (1 row each) -> 1 surviving category (unsuitable).
+        for _ in 0..40 {
             rows.push(vec![Some("COMMON_DX".to_owned())]);
         }
         rows.push(vec![Some("RARE_DX_1".to_owned())]);
@@ -7560,16 +7577,21 @@ mod tests {
             .expect("diagnosis_category result");
 
         let dp = col.dp_summary.expect("dp_summary must be populated");
-        assert_eq!(dp.total_categories, 4);
-        assert_eq!(dp.suppressed_categories, 3);
         assert_eq!(dp.surviving_categories, 1);
         assert_eq!(dp.min_category_count, 15);
+        assert_eq!(dp.effective_threshold, 15);
         assert!(dp.unsuitable);
         assert!(
             col.warnings
                 .iter()
-                .any(|w| w.contains("suppressed 3 of 4") && w.contains("tokenize")),
-            "expected DP suitability warning, got {:?}",
+                .any(|w| w.contains("only 1 surviving category") && w.contains("tokenize")),
+            "expected DP suitability warning without exact pre-noise counts, got {:?}",
+            col.warnings
+        );
+        // Warnings must never leak exact pre-noise observed/suppressed counts.
+        assert!(
+            !col.warnings.iter().any(|w| w.contains("3 of 4")),
+            "warning leaked exact pre-noise category counts: {:?}",
             col.warnings
         );
         // No lower-env forbidden warning since DP satisfies lower-env guardrails.
@@ -7584,5 +7606,63 @@ mod tests {
                 assert_eq!(out, "COMMON_DX");
             }
         }
+    }
+
+    #[test]
+    fn preview_categorical_dp_populates_dp_summary_on_synthetic_fallback() {
+        let ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: None,
+                columns: vec![PolicyColumnRule {
+                    column: "diagnosis_category".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::Categorical,
+                    entity_type: None,
+                    key_name: None,
+                    transform_params: Some(TransformParams {
+                        differential_privacy: Some(true),
+                        dp_epsilon: Some(FiniteF64::new(1.0).expect("finite")),
+                        dp_min_category_count: Some(15),
+                        ..Default::default()
+                    }),
+                    preset_id: None,
+                    comment: None,
+                    fk_override: false,
+                }],
+                rows: Vec::new(),
+            },
+            column: Some("diagnosis_category".to_owned()),
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("synthetic preview succeeds");
+        let col = resp
+            .columns
+            .iter()
+            .find(|c| c.column == "diagnosis_category")
+            .expect("diagnosis_category result");
+        let dp = col
+            .dp_summary
+            .expect("dp_summary must be wired in synthetic/single-column preview");
+        assert_eq!(dp.surviving_categories, 0);
+        assert_eq!(dp.effective_threshold, 15);
+        assert!(dp.unsuitable);
+        assert!(
+            col.warnings
+                .iter()
+                .any(|w| w.contains("suppressed all categories") && w.contains("tokenize")),
+            "expected all-suppressed warning, got {:?}",
+            col.warnings
+        );
     }
 }

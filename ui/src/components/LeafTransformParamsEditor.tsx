@@ -2063,12 +2063,6 @@ export function LeafTransformParamsEditor({
       }
     };
 
-    const dpSuppressedRatio =
-      dpSummary && dpSummary.total_categories > 0
-        ? dpSummary.suppressed_categories / dpSummary.total_categories
-        : 0;
-    const dpSuppressedPercent = Math.min(100, Math.round(dpSuppressedRatio * 100));
-
     return (
       <div className={compact ? 'space-y-2' : 'space-y-3'}>
         <ConsistentControlSection
@@ -2101,7 +2095,6 @@ export function LeafTransformParamsEditor({
               size="sm"
               checked={dpEnabled}
               disabled={!editable}
-              aria-label="Differential privacy"
               onClick={handleToggleDp}
             />
           </div>
@@ -2273,28 +2266,24 @@ export function LeafTransformParamsEditor({
                       : 'bg-emerald-50 text-emerald-800'
                   }`}
                 >
-                  {dpSummary.suppressed_categories} / {dpSummary.total_categories} suppressed
+                  {dpSummary.surviving_categories === 0
+                    ? '0 surviving (NULL output)'
+                    : dpSummary.unsuitable
+                      ? `${dpSummary.surviving_categories} surviving (low utility)`
+                      : `${dpSummary.surviving_categories} surviving`}
                 </span>
-              </div>
-              <div className="mt-1.5 h-1.5 w-full overflow-hidden rounded-full bg-slate-200">
-                <div
-                  className={`h-full rounded-full transition-all ${
-                    dpSummary.unsuitable ? 'bg-amber-500' : 'bg-emerald-600'
-                  }`}
-                  style={{ width: `${dpSuppressedPercent}%` }}
-                />
               </div>
               <dl className="mt-2 grid grid-cols-2 gap-x-3 gap-y-1 text-[11px]">
                 <div className="flex items-center justify-between gap-1.5">
-                  <dt className="text-slate-600">Suppressed</dt>
+                  <dt className="text-slate-600">Surviving categories</dt>
                   <dd className="shrink-0 whitespace-nowrap font-mono font-medium tabular-nums">
-                    {dpSummary.suppressed_categories} / {dpSummary.total_categories}
+                    {dpSummary.surviving_categories}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between gap-1.5">
-                  <dt className="text-slate-600">Surviving</dt>
+                  <dt className="text-slate-600">Effective threshold</dt>
                   <dd className="shrink-0 whitespace-nowrap font-mono font-medium tabular-nums">
-                    {dpSummary.surviving_categories}
+                    ≥ {dpSummary.effective_threshold}
                   </dd>
                 </div>
               </dl>
@@ -2303,9 +2292,11 @@ export function LeafTransformParamsEditor({
                   dpSummary.unsuitable ? 'font-medium text-amber-900' : 'text-slate-500'
                 }`}
               >
-                {dpSummary.unsuitable
-                  ? `High suppression (${dpSuppressedPercent}% of categories below min count ${dpSummary.min_category_count}). Consider tokenize, fake, or custom_categorical for high-cardinality columns.`
-                  : `Categories with count < ${dpSummary.min_category_count} are suppressed before Laplace noise is applied.`}
+                {dpSummary.surviving_categories === 0
+                  ? `No categories survived noisy thresholding (threshold ≥ ${dpSummary.effective_threshold}); output will be NULL. Consider tokenize, fake, or custom_categorical for high-cardinality columns.`
+                  : dpSummary.unsuitable
+                    ? `Only 1 category survived noisy thresholding (threshold ≥ ${dpSummary.effective_threshold}); output collapses to a single value. Consider tokenize, fake, or custom_categorical for high-cardinality columns.`
+                    : `Laplace noise is added before thresholding at ≥ ${dpSummary.effective_threshold} so rare categories are suppressed without leaking exact counts.`}
               </p>
             </div>
           )}

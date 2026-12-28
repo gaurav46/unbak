@@ -535,13 +535,19 @@ impl DeidTransform {
     /// Pass 2 deterministic resampling inside [`Transform::apply`].
     ///
     /// # Errors
-    /// Returns [`DeidError::RngFailed`] if the OS CSPRNG fails while drawing Laplace noise for an
-    /// unkeyed differentially private categorical column.
+    /// Returns [`DeidError::MissingKey`] if a keyed DP categorical column's key reference is
+    /// missing, [`DeidError::Policy`] if DP epsilon is invalid, or [`DeidError::RngFailed`] if
+    /// the OS CSPRNG fails while drawing Laplace noise for an unkeyed column.
     pub fn finalize_categorical_profiles(&mut self) -> Result<()> {
         let profilers = std::mem::take(&mut self.categorical_profilers);
         for (col_name, entry) in profilers {
             let profile = if let Some(dp) = entry.dp {
-                let key = entry.dp_key_ref.as_deref().and_then(|kr| self.keys.get(kr));
+                let key = match entry.dp_key_ref.as_deref() {
+                    Some(kr) => Some(self.keys.get(kr).ok_or_else(|| DeidError::MissingKey {
+                        key_ref: kr.to_owned(),
+                    })?),
+                    None => None,
+                };
                 entry
                     .profiler
                     .finish_with_dp(&col_name, dp, Some(&entry.dp_entity_type), key)?

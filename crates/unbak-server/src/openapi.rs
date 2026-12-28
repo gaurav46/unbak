@@ -5156,17 +5156,15 @@ fn build_schemas() -> Value {
         json!({
             "type": "object",
             "required": [
-                "total_categories",
-                "suppressed_categories",
                 "surviving_categories",
                 "min_category_count",
+                "effective_threshold",
                 "unsuitable"
             ],
             "properties": {
-                "total_categories": { "type": "integer", "minimum": 0 },
-                "suppressed_categories": { "type": "integer", "minimum": 0 },
                 "surviving_categories": { "type": "integer", "minimum": 0 },
                 "min_category_count": { "type": "integer", "minimum": 2, "maximum": 10000 },
+                "effective_threshold": { "type": "integer", "minimum": 1 },
                 "unsuitable": { "type": "boolean" }
             }
         }),

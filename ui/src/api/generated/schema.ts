@@ -2642,10 +2642,9 @@ export interface components {
             table_name: string;
         };
         CategoricalDpPreviewSummary: {
+            effective_threshold: number;
             min_category_count: number;
-            suppressed_categories: number;
             surviving_categories: number;
-            total_categories: number;
             unsuitable: boolean;
         };
         CategoricalPartitionPreviewSummary: {

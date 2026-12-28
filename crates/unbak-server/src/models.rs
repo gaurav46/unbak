@@ -4080,22 +4080,21 @@ pub struct CategoricalPartitionPreviewSummary {
     pub smallest_group_size: usize,
 }
 
-/// Scrubbed differential privacy suppression summary for a differentially private `categorical`
-/// column preview.
+/// Scrubbed differential privacy summary for a differentially private `categorical` column preview.
 ///
-/// Contains only numeric counts and a suitability flag so raw cell values never appear in preview
-/// responses or logs.
+/// Contains only post-noise / public values (never exact pre-noise category counts or raw cell
+/// values) so preview responses and logs cannot leak exact histogram cardinality.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CategoricalDpPreviewSummary {
-    /// Total distinct non-null categories observed in the preview sample.
-    pub total_categories: usize,
-    /// Number of distinct categories suppressed below `dp_min_category_count`.
-    pub suppressed_categories: usize,
-    /// Number of distinct categories surviving suppression.
+    /// Number of distinct categories surviving post-noise DP thresholding across partitions.
     pub surviving_categories: usize,
-    /// Effective `dp_min_category_count` threshold applied during profiling.
+    /// Configured `dp_min_category_count` threshold floor.
     pub min_category_count: usize,
-    /// `true` when more than half of distinct categories are suppressed or no categories survive.
+    /// Effective calibrated threshold (`ceil(max(min_category_count, tau_dp))`) applied to noisy
+    /// counts.
+    pub effective_threshold: usize,
+    /// `true` when 0 or 1 categories survive post-noise DP thresholding (output is NULL or
+    /// collapses to a single value).
     pub unsuitable: bool,
 }
 

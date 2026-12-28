@@ -30,10 +30,9 @@ import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
 import {
   formatLowerEnvBlockedHint,
-  getLowerEnvForbiddenActions,
   getLowerEnvRecommendedSafeAction,
   getPresetLowerEnvBlockReason,
-  isLowerEnvActionForbidden,
+  isLowerEnvActionForbiddenWithParams,
 } from '../lib/lowerEnvGuardrails';
 import { POLICY_COLUMN_ACTIONS } from '../lib/policyJson';
 import { formatColumnAction } from '../lib/presentation';
@@ -195,7 +194,7 @@ const RecommendationGroupHeaderRow = memo(function RecommendationGroupHeaderRow(
   onToggleExpanded,
 }: RecommendationGroupHeaderRowProps) {
   const showAttachedRows = isExpanded && hasItems;
-  const safeGroupAction = isLowerEnvActionForbidden(
+  const safeGroupAction = isLowerEnvActionForbiddenWithParams(
     environment,
     group.label,
     group.recommended_action,
@@ -302,7 +301,13 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
   onLoadPreview,
 }: RecommendationItemRowProps) {
   const blockedHint = formatLowerEnvBlockedHint(
-    getLowerEnvForbiddenActions(environment, item.label),
+    POLICY_COLUMN_ACTIONS.filter((opt) => {
+      const effectiveParams =
+        item.recommended_preset_id && opt === item.recommended_action
+          ? item.recommended_transform_params
+          : null;
+      return isLowerEnvActionForbiddenWithParams(environment, item.label, opt, effectiveParams);
+    }),
   );
   const manualKeyHint = !canReadKeys
     ? 'Manual entry while key list is unavailable'
@@ -373,7 +378,16 @@ const RecommendationItemRow = memo(function RecommendationItemRow({
           className="shrink-0 w-40 text-xs py-1 px-2"
         >
           {PROTECTIVE_ACTIONS.map((opt) => {
-            const blocked = isLowerEnvActionForbidden(environment, item.label, opt);
+            const effectiveParams =
+              item.recommended_preset_id && opt === item.recommended_action
+                ? item.recommended_transform_params
+                : null;
+            const blocked = isLowerEnvActionForbiddenWithParams(
+              environment,
+              item.label,
+              opt,
+              effectiveParams,
+            );
             return (
               <option key={opt} value={opt} disabled={blocked}>
                 {formatColumnAction(opt)}
@@ -738,7 +752,19 @@ function RecommendedRulesDrawerContent({
   const handleActionChange = useCallback(
     (key: string, nextAction: ColumnAction) => {
       const item = itemByKey.get(key);
-      if (!item || isLowerEnvActionForbidden(policy.environment, item.label, nextAction)) {
+      const effectiveParams =
+        item && item.recommended_preset_id && nextAction === item.recommended_action
+          ? item.recommended_transform_params
+          : null;
+      if (
+        !item ||
+        isLowerEnvActionForbiddenWithParams(
+          policy.environment,
+          item.label,
+          nextAction,
+          effectiveParams,
+        )
+      ) {
         return;
       }
       setActionOverrides((prev) => ({ ...prev, [key]: nextAction }));
@@ -850,7 +876,16 @@ function RecommendedRulesDrawerContent({
   const resolveEffectiveAction = useCallback(
     (item: RecommendedColumnRule, key: string): ColumnAction => {
       const candidate = actionOverrides[key] ?? item.recommended_action;
-      return isLowerEnvActionForbidden(policy.environment, item.label, candidate)
+      const effectiveParams =
+        item.recommended_preset_id && candidate === item.recommended_action
+          ? item.recommended_transform_params
+          : null;
+      return isLowerEnvActionForbiddenWithParams(
+        policy.environment,
+        item.label,
+        candidate,
+        effectiveParams,
+      )
         ? getLowerEnvRecommendedSafeAction(item.label)
         : candidate;
     },
@@ -890,14 +925,19 @@ function RecommendedRulesDrawerContent({
     for (const item of selectedItems) {
       const key = itemKey(item);
       const action = resolveEffectiveAction(item, key);
-      if (isLowerEnvActionForbidden(policy.environment, item.label, action)) {
+      const presetStillActive =
+        Boolean(item.recommended_preset_id) && action === item.recommended_action;
+      const effectiveParams = presetStillActive
+        ? (item.recommended_transform_params ?? null)
+        : null;
+      if (
+        isLowerEnvActionForbiddenWithParams(policy.environment, item.label, action, effectiveParams)
+      ) {
         continue;
       }
       if (getActivePresetBlockReason(item, action)) {
         continue;
       }
-      const presetStillActive =
-        Boolean(item.recommended_preset_id) && action === item.recommended_action;
       const defaultItemKey =
         presetStillActive && item.recommended_key_name
           ? item.recommended_key_name

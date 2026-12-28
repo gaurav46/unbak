@@ -209,30 +209,50 @@ pub struct CategoricalPartitionStats {
     pub smallest_group_size: u64,
 }
 
-/// Summary statistics for differentially private [`CategoricalProfile`] rare-category suppression.
+/// Default failure probability `delta` used to calibrate the unknown-domain Laplace thresholding
+/// floor (`tau = 1 + (1 / epsilon) * ln(1 / (2 * delta))`) for `(epsilon, delta)`-DP categorical
+/// release.
+pub const DEFAULT_CATEGORICAL_DP_DELTA: f64 = 1e-5;
+
+/// Summary statistics for differentially private [`CategoricalProfile`] release.
 ///
-/// Contains only counts (never raw category strings or cell values).
+/// Contains only post-noise / public values (never exact pre-noise category counts, raw category
+/// strings, or cell values) so exposing these statistics is pure post-processing of the DP
+/// mechanism and leaks zero additional privacy budget.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct CategoricalDpStats {
-    /// Total distinct non-null categories observed across all partitions before suppression.
-    pub total_categories: usize,
-    /// Distinct categories dropped because their observed count was below `min_category_count`.
-    pub suppressed_categories: usize,
-    /// Distinct categories surviving suppression (`count >= min_category_count`).
+    /// Distinct categories surviving post-noise DP thresholding across all partitions.
     pub surviving_categories: usize,
+    /// Effective calibrated threshold (`ceil(max(min_category_count, tau_dp))`) applied to noisy
+    /// counts.
+    pub effective_threshold: usize,
 }
 
 /// Differential privacy parameters applied when finalizing a [`CategoricalProfiler`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CategoricalDpConfig {
-    /// Privacy budget `epsilon` (`scale = 1.0 / epsilon`).
+    /// Privacy budget `epsilon` (`scale = 1.0 / epsilon`, must be finite and strictly positive).
     pub epsilon: f64,
-    /// Minimum observed count per partition required for a category to survive suppression.
+    /// Configured minimum count floor per partition. The effective threshold applied to noisy
+    /// counts is `max(min_category_count, 1 + (1 / epsilon) * ln(1 / (2 * delta)))`.
     pub min_category_count: usize,
+}
+
+/// Compute the calibrated unknown-domain `(epsilon, delta)`-DP threshold applied to noisy category
+/// counts: `max(min_category_count, 1 + (1 / epsilon) * ln(1 / (2 * delta)))`.
+#[must_use]
+#[expect(clippy::cast_precision_loss)]
+pub fn calibrated_dp_threshold(epsilon: f64, min_category_count: usize) -> f64 {
+    let scale = 1.0 / epsilon;
+    let unknown_domain_floor = 1.0 + scale * (1.0 / (2.0 * DEFAULT_CATEGORICAL_DP_DELTA)).ln();
+    (min_category_count as f64).max(unknown_domain_floor)
 }
 
 /// Draw a Laplace(0, `scale`) sample from a uniform 64-bit integer using the top 53 bits of
 /// IEEE 754 precision, avoiding endpoints `±0.5` so `ln(1 - 2|u|)` is always finite.
+///
+/// Note: uses standard inverse-CDF IEEE-754 floating-point arithmetic, which is subject to the
+/// Mironov (2012) LSB rounding caveat on adversarial floating-point inspection.
 #[expect(clippy::cast_precision_loss)]
 fn sample_laplace_from_u64(bits: u64, scale: f64) -> f64 {
     let top53 = bits >> 11;
@@ -241,14 +261,14 @@ fn sample_laplace_from_u64(bits: u64, scale: f64) -> f64 {
     -scale * u.signum() * (1.0 - 2.0 * u.abs()).ln()
 }
 
-/// Perturb an observed category count with additive Laplace noise and clamp negative weights to 0.
+/// Convert a surviving noisy category count (`noisy >= effective_threshold >= 1.0`) to a positive
+/// `u64` sampling weight.
 #[expect(
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
     clippy::cast_sign_loss
 )]
-fn apply_laplace_noise_to_count(count: u64, laplace: f64) -> u64 {
-    let noisy = (count as f64) + laplace;
+fn noisy_count_to_weight(noisy: f64) -> u64 {
     if !noisy.is_finite() || noisy <= 0.0 {
         return 0;
     }
@@ -549,17 +569,29 @@ impl CategoricalProfiler {
 
     /// Finalize accumulated counts into a differentially private [`CategoricalProfile`]:
     ///
-    /// - Drops categories whose observed count within a partition is strictly below
-    ///   `config.min_category_count`.
-    /// - Adds calibrated Laplace noise (`scale = 1.0 / config.epsilon`) to surviving counts and
-    ///   clamps negative weights to zero.
+    /// - Validates `config.epsilon.is_finite() && config.epsilon > 0.0` (with finite `1.0 / epsilon`).
+    /// - Adds calibrated Laplace noise (`scale = 1.0 / config.epsilon`) to each observed category
+    ///   count *before* thresholding (row-level L1 sensitivity `Δ = 1`; entity-level privacy when
+    ///   an entity contributes multiple rows requires scaling `epsilon` accordingly).
+    /// - Thresholds on the noisy count against the calibrated unknown-domain threshold
+    ///   `max(config.min_category_count, 1 + (1 / epsilon) * ln(1 / (2 * delta)))`
+    ///   (`delta = DEFAULT_CATEGORICAL_DP_DELTA`), dropping any category below the threshold.
     /// - Uses a domain-separated HMAC-SHA256 seed (`DOMAIN_CATEGORICAL_DP`) when `key` is `Some`
-    ///   (`consistent == true`), or a zeroized OS-seeded [`CsprngStream`] when `key` is `None`.
-    /// - If every category in a partition is suppressed or clamped to zero weight, the partition's
+    ///   (`consistent == true`), or a zeroized OS-seeded `CsprngStream` when `key` is `None`.
+    /// - If every category in a partition falls below the noisy threshold, the partition's
     ///   `total_weight` is `0` so Pass 2 resampling emits `NULL` instead of verbatim rare strings.
+    /// - Records only post-noise [`CategoricalDpStats`] (`surviving_categories` and public
+    ///   `effective_threshold`), avoiding any pre-noise histogram count leakage.
     ///
     /// # Errors
-    /// Returns [`DeidError::RngFailed`] if the OS CSPRNG fails in unkeyed mode.
+    /// Returns [`DeidError::Policy`] if `config.epsilon` is non-finite, non-positive, or produces
+    /// a non-finite Laplace scale, or [`DeidError::RngFailed`] if the OS CSPRNG fails in unkeyed
+    /// mode.
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
     pub fn finish_with_dp(
         self,
         column: &str,
@@ -567,16 +599,33 @@ impl CategoricalProfiler {
         entity_type: Option<&EntityType>,
         key: Option<&SecretBytes>,
     ) -> Result<CategoricalProfile> {
+        let scale = 1.0 / config.epsilon;
+        if !config.epsilon.is_finite() || config.epsilon <= 0.0 || !scale.is_finite() {
+            return Err(DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
+                table: String::new(),
+                column: column.to_owned(),
+                reason: "differential privacy epsilon must be a finite positive number".to_owned(),
+            }));
+        }
+
+        let effective_threshold_f64 =
+            calibrated_dp_threshold(config.epsilon, config.min_category_count);
+        let effective_threshold_ceil = effective_threshold_f64.ceil();
+        let effective_threshold = if !effective_threshold_ceil.is_finite()
+            || effective_threshold_ceil >= usize::MAX as f64
+        {
+            usize::MAX
+        } else if effective_threshold_ceil <= 1.0 {
+            1
+        } else {
+            effective_threshold_ceil as usize
+        };
+
         let observed_partitions = self.partitions.len();
         let mut largest_group_size: u64 = 0;
         let mut smallest_group_size: u64 = u64::MAX;
         let mut finalized = HashMap::with_capacity(observed_partitions);
-        let mut total_categories: usize = 0;
-        let mut suppressed_categories: usize = 0;
         let mut surviving_categories: usize = 0;
-
-        let min_count = u64::try_from(config.min_category_count).unwrap_or(u64::MAX);
-        let scale = 1.0 / config.epsilon;
 
         let hmac_prefix = key.map(|secret| {
             let entity_tag = entity_type.map_or("default", EntityType::domain_tag);
@@ -602,19 +651,11 @@ impl CategoricalProfiler {
                 .collect();
             entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
 
-            total_categories = total_categories.saturating_add(entries.len());
-
             let mut values = Vec::new();
             let mut cumulative_weights = Vec::new();
             let mut running: u64 = 0;
 
             for (val, count) in entries {
-                if count < min_count {
-                    suppressed_categories = suppressed_categories.saturating_add(1);
-                    continue;
-                }
-                surviving_categories = surviving_categories.saturating_add(1);
-
                 let bits = if let Some(prefix) = &hmac_prefix {
                     let digest = Zeroizing::new(
                         prefix.finalize_with(&[part_key.as_slice(), val.as_bytes()]),
@@ -627,10 +668,15 @@ impl CategoricalProfiler {
                     rng.next_u64(column, "categorical_dp")?
                 };
                 let laplace = sample_laplace_from_u64(bits, scale);
-                let noisy_weight = apply_laplace_noise_to_count(count, laplace);
+                let noisy_count = (count as f64) + laplace;
+                if !noisy_count.is_finite() || noisy_count < effective_threshold_f64 {
+                    continue;
+                }
+                let noisy_weight = noisy_count_to_weight(noisy_count);
                 if noisy_weight == 0 {
                     continue;
                 }
+                surviving_categories = surviving_categories.saturating_add(1);
                 running = running.saturating_add(noisy_weight);
                 values.push(val);
                 cumulative_weights.push(running);
@@ -658,9 +704,8 @@ impl CategoricalProfiler {
                 smallest_group_size,
             },
             dp_stats: Some(CategoricalDpStats {
-                total_categories,
-                suppressed_categories,
                 surviving_categories,
+                effective_threshold,
             }),
         })
     }
@@ -2058,14 +2103,14 @@ mod tests {
     #[test]
     fn dp_suppresses_rare_categories_and_never_emits_them() {
         let mut values: Vec<Option<&str>> = Vec::new();
-        for _ in 0..40 {
+        for _ in 0..80 {
             values.push(Some("COMMON_A"));
         }
-        for _ in 0..30 {
+        for _ in 0..60 {
             values.push(Some("COMMON_B"));
         }
-        for _ in 0..14 {
-            values.push(Some("RARE_14"));
+        for _ in 0..2 {
+            values.push(Some("RARE_2"));
         }
         values.push(Some("UNIQUE_RARE"));
         values.push(None);
@@ -2088,9 +2133,8 @@ mod tests {
             .expect("finish_with_dp");
 
         let dp_stats = profile.dp_stats().expect("dp_stats must be populated");
-        assert_eq!(dp_stats.total_categories, 4);
-        assert_eq!(dp_stats.suppressed_categories, 2);
         assert_eq!(dp_stats.surviving_categories, 2);
+        assert_eq!(dp_stats.effective_threshold, 15);
 
         let out = categorical_array(
             "diagnosis_category",
@@ -2110,7 +2154,7 @@ mod tests {
         for i in 0..(out_str.len() - 1) {
             if !out_str.is_null(i) {
                 let v = out_str.value(i);
-                assert_ne!(v, "RARE_14", "rare category below min count leaked");
+                assert_ne!(v, "RARE_2", "rare category below noisy threshold leaked");
                 assert_ne!(v, "UNIQUE_RARE", "unique rare category leaked");
                 assert!(v == "COMMON_A" || v == "COMMON_B", "unexpected value: {v}");
             }
@@ -2147,9 +2191,8 @@ mod tests {
             .expect("finish_with_dp");
 
         let dp_stats = profile.dp_stats().expect("dp_stats");
-        assert_eq!(dp_stats.total_categories, 3);
-        assert_eq!(dp_stats.suppressed_categories, 3);
         assert_eq!(dp_stats.surviving_categories, 0);
+        assert_eq!(dp_stats.effective_threshold, 15);
 
         let out = categorical_array_partitioned(
             "diagnosis_category",
@@ -2171,6 +2214,68 @@ mod tests {
                 "all-suppressed partition row {i} must emit NULL"
             );
         }
+    }
+
+    #[test]
+    fn dp_rejects_invalid_epsilon() {
+        for bad_epsilon in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let arr = StringArray::from(vec![Some("A"); 30]);
+            let mut profiler = CategoricalProfiler::new(64);
+            profiler.observe_array("dx", &arr).expect("observe");
+            let err = profiler
+                .finish_with_dp(
+                    "dx",
+                    CategoricalDpConfig {
+                        epsilon: bad_epsilon,
+                        min_category_count: 15,
+                    },
+                    Some(&EntityType::Patient),
+                    None,
+                )
+                .expect_err("invalid epsilon must return Err");
+            assert!(
+                matches!(err, DeidError::Policy(_)),
+                "expected DeidError::Policy for epsilon={bad_epsilon}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn dp_noise_applied_before_thresholding_and_calibrates_unknown_domain_floor() {
+        // With epsilon=0.5 and delta=1e-5, calibrated floor is 1 + 2*ln(50_000) ≈ 22.64 > 15.
+        let threshold = calibrated_dp_threshold(0.5, 15);
+        assert!(
+            threshold > 22.0 && threshold < 23.0,
+            "threshold={threshold}"
+        );
+
+        // Boundary count=14 with threshold=15 and epsilon=1.0: noise-first thresholding must
+        // sometimes survive (noisy >= 15) and sometimes suppress (noisy < 15) across distinct keys,
+        // proving we do not drop on exact raw count < min_count before adding noise.
+        let arr = StringArray::from(vec![Some("BOUNDARY_14"); 14]);
+        let cfg = CategoricalDpConfig {
+            epsilon: 1.0,
+            min_category_count: 15,
+        };
+        let mut survived = 0usize;
+        let mut suppressed = 0usize;
+        for seed_byte in 0u8..48 {
+            let key = SecretBytes::new(vec![seed_byte; 32]);
+            let mut profiler = CategoricalProfiler::new(64);
+            profiler.observe_array("dx", &arr).expect("observe");
+            let profile = profiler
+                .finish_with_dp("dx", cfg, Some(&EntityType::Patient), Some(&key))
+                .expect("finish_with_dp");
+            if profile.dp_stats().expect("dp_stats").surviving_categories > 0 {
+                survived += 1;
+            } else {
+                suppressed += 1;
+            }
+        }
+        assert!(
+            survived > 0 && suppressed > 0,
+            "expected noisy boundary thresholding to both survive and suppress across keys (survived={survived}, suppressed={suppressed})"
+        );
     }
 
     #[test]

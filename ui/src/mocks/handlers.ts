@@ -7612,7 +7612,11 @@ export const handlers: HttpHandler[] = [
       }
 
       if (dpEnabled) {
+        const epsilon = colRule.transform_params?.dp_epsilon ?? 1.0;
         const minCategoryCount = colRule.transform_params?.dp_min_category_count ?? 15;
+        const calibratedFloor =
+          epsilon > 0 ? 1 + (1 / epsilon) * Math.log(1 / (2 * 1e-5)) : minCategoryCount;
+        const effectiveThreshold = Math.max(minCategoryCount, Math.ceil(calibratedFloor));
         const valueCounts = new Map<string, number>();
         for (const row of sourceRows) {
           const val = row[colRes.column];
@@ -7620,31 +7624,28 @@ export const handlers: HttpHandler[] = [
             valueCounts.set(val, (valueCounts.get(val) ?? 0) + 1);
           }
         }
-        let suppressedCategories = 0;
         let survivingCategories = 0;
         for (const count of valueCounts.values()) {
-          if (count < minCategoryCount) {
-            suppressedCategories += 1;
-          } else {
+          if (count >= effectiveThreshold) {
             survivingCategories += 1;
           }
         }
-        const totalCategories = suppressedCategories + survivingCategories;
-        const unsuitable =
-          totalCategories > 0 &&
-          (survivingCategories === 0 || suppressedCategories * 2 > totalCategories);
-        if (unsuitable) {
+        const unsuitable = survivingCategories <= 1;
+        if (survivingCategories === 0) {
           warnings.push(
-            `differential privacy suppressed ${suppressedCategories} of ${totalCategories} observed categories on column \`${colRes.column}\` (min_category_count = ${minCategoryCount}); consider \`tokenize\`, \`fake\`, or \`custom_categorical\` for high-cardinality columns`,
+            `differential privacy suppressed all categories on column \`${colRes.column}\` (effective_threshold=${effectiveThreshold}); output will be NULL — consider using \`tokenize\`, \`fake\`, or \`custom_categorical\` instead`,
+          );
+        } else if (survivingCategories === 1) {
+          warnings.push(
+            `differential privacy left only 1 surviving category on column \`${colRes.column}\` (effective_threshold=${effectiveThreshold}); resampled output collapses to a single value — consider using \`tokenize\`, \`fake\`, or \`custom_categorical\` instead`,
           );
         }
         nextCol = {
           ...nextCol,
           dp_summary: {
-            suppressed_categories: suppressedCategories,
             surviving_categories: survivingCategories,
-            total_categories: totalCategories,
             min_category_count: minCategoryCount,
+            effective_threshold: effectiveThreshold,
             unsuitable,
           },
         };
