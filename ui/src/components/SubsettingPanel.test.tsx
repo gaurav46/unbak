@@ -115,8 +115,6 @@ describe('SubsettingPanel', () => {
       />,
     );
     await screen.findByRole('combobox', { name: 'Target table' });
-    fireEvent.click(screen.getByRole('button', { name: 'Graph' }));
-    await screen.findByTestId('subset-dag-graph');
     cleanup();
   });
 
@@ -278,7 +276,7 @@ describe('SubsettingPanel', () => {
     expect(alert).toHaveTextContent(/cycle/i);
     expect(within(alert).queryByRole('button')).not.toBeInTheDocument();
 
-    const inspector = within(previewRegion).getByTestId('subset-table-inspector');
+    const inspector = await within(previewRegion).findByTestId('subset-table-inspector');
     const breakBtn = within(inspector).getByRole('button', {
       name: /break physical edge \(FK_Orders_Invoices\)/i,
     });
@@ -2367,7 +2365,7 @@ describe('SubsettingPanel', () => {
     await user.click(graphBtn);
     expect(graphBtn).toHaveAttribute('aria-pressed', 'true');
 
-    const graph = within(preview).getByTestId('subset-dag-graph');
+    const graph = await within(preview).findByTestId('subset-dag-graph');
     const edges = within(graph).getAllByTestId('subset-dag-edge');
     expect(edges.some((e) => e.getAttribute('data-edge-origin') === 'physical')).toBe(true);
     expect(edges.some((e) => e.getAttribute('data-edge-origin') === 'virtual')).toBe(true);
@@ -2446,6 +2444,7 @@ describe('SubsettingPanel', () => {
 
     const preview = screen.getByTestId('fk-cascade-preview');
     await user.click(within(preview).getByRole('button', { name: 'Graph' }));
+    await within(preview).findByTestId('subset-dag-graph');
 
     // All 6 role summary filter chips plus All are rendered.
     const filterGroup = within(preview).getByRole('group', { name: 'Filter tables by role' });
@@ -2618,7 +2617,7 @@ describe('SubsettingPanel', () => {
     // Top alert banner does not repeat cycle-break pill buttons.
     expect(within(preview).queryByRole('button', { name: /break edge:/i })).not.toBeInTheDocument();
 
-    const graph = within(preview).getByTestId('subset-dag-graph');
+    const graph = await within(preview).findByTestId('subset-dag-graph');
     expect(within(graph).getByTestId('subset-graph-node-dbo.Orders')).toBeInTheDocument();
     expect(within(graph).getByTestId('subset-graph-node-dbo.Invoices')).toBeInTheDocument();
     expect(within(graph).getAllByTestId('subset-cycle-edge-path')).toHaveLength(2);
@@ -2750,7 +2749,7 @@ describe('SubsettingPanel', () => {
     await user.click(
       screen.getByRole('button', { name: 'Remove cycle-breaking edge FK_Orders_Invoices' }),
     );
-    expect(within(preview).getByTestId('subset-dag-graph')).toBeInTheDocument();
+    expect(await within(preview).findByTestId('subset-dag-graph')).toBeInTheDocument();
     expect(within(viewSwitcher).getByRole('button', { name: 'Graph' })).toHaveAttribute(
       'aria-pressed',
       'true',
@@ -2777,7 +2776,7 @@ describe('SubsettingPanel', () => {
 
     // Switch to Graph view while valid, reintroduce cycle, resolve -> remains in Graph view.
     await user.click(within(viewSwitcher).getByRole('button', { name: 'Graph' }));
-    expect(within(preview).getByTestId('subset-dag-graph')).toBeInTheDocument();
+    expect(await within(preview).findByTestId('subset-dag-graph')).toBeInTheDocument();
 
     await user.click(
       screen.getByRole('button', { name: 'Remove cycle-breaking edge FK_Orders_Invoices' }),
@@ -2792,7 +2791,7 @@ describe('SubsettingPanel', () => {
       'aria-pressed',
       'true',
     );
-    expect(within(preview).getByTestId('subset-dag-graph')).toBeInTheDocument();
+    expect(await within(preview).findByTestId('subset-dag-graph')).toBeInTheDocument();
   });
 
   it('renders Clear table search with >= 24px target classes and restores focus on pointer and keyboard activation', async () => {
@@ -3110,7 +3109,7 @@ describe('SubsettingPanel', () => {
     );
   });
 
-  it('debounces Waves and Table search filtering by 150ms, flushes immediately on clear, and keeps Graph Enter selection immediate', () => {
+  it('debounces Waves and Table search filtering by 150ms, flushes immediately on clear, and keeps Graph Enter selection immediate', async () => {
     vi.useFakeTimers();
     try {
       render(
@@ -3175,6 +3174,9 @@ describe('SubsettingPanel', () => {
 
       // In Graph view, pressing Enter selects the matching table immediately from live searchQuery.
       fireEvent.click(within(preview).getByRole('button', { name: 'Graph' }));
+      await act(async () => {
+        await vi.dynamicImportSettled();
+      });
       fireEvent.change(searchInput, { target: { value: 'Encounters' } });
       fireEvent.keyDown(searchInput, { key: 'Enter' });
       expect(within(preview).getByTestId('subset-table-inspector')).toHaveTextContent(
@@ -3414,7 +3416,7 @@ describe('SubsettingPanel', () => {
 
     const filterGroup = within(preview).getByRole('group', { name: 'Filter tables by role' });
     const searchInput = within(preview).getByRole('searchbox', { name: 'Find table' });
-    const inspector = within(preview).getByTestId('subset-table-inspector');
+    const inspector = await within(preview).findByTestId('subset-table-inspector');
 
     // Filter to Downstream FK: pressing Enter for "Alpha" (a Root table) must NOT select it.
     await user.click(within(filterGroup).getByRole('button', { name: 'Downstream FK (2)' }));
@@ -3717,7 +3719,7 @@ describe('SubsettingPanel', () => {
     const mainPreview = screen.getByTestId('fk-cascade-preview');
     await user.click(within(mainPreview).getByRole('button', { name: 'Graph' }));
 
-    const mainZoomIn = within(mainPreview).getByRole('button', { name: 'Zoom in' });
+    const mainZoomIn = await within(mainPreview).findByRole('button', { name: 'Zoom in' });
     const mainZoomOut = within(mainPreview).getByRole('button', { name: 'Zoom out' });
     const mainFit = within(mainPreview).getByRole('button', { name: 'Fit to view' });
 
@@ -3824,7 +3826,7 @@ describe('SubsettingPanel', () => {
     );
 
     const cyclePreview = screen.getByTestId('fk-cascade-preview');
-    const cycleZoomIn = within(cyclePreview).getByRole('button', { name: 'Zoom in' });
+    const cycleZoomIn = await within(cyclePreview).findByRole('button', { name: 'Zoom in' });
     const cycleZoomOut = within(cyclePreview).getByRole('button', { name: 'Zoom out' });
 
     for (let i = 0; i < 5; i += 1) {
