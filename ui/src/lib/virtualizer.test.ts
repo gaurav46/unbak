@@ -1,6 +1,10 @@
 import { Virtualizer, type Rect } from '@tanstack/react-virtual';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { observeElementRectWithFallback, observeWindowRectWithFallback } from './virtualizer';
+import {
+  measureDocumentOffsetTop,
+  observeElementRectWithFallback,
+  observeWindowRectWithFallback,
+} from './virtualizer';
 
 function makeElementWithRect(width: number, height: number): HTMLDivElement {
   const element = document.createElement('div');
@@ -253,5 +257,49 @@ describe('observeWindowRectWithFallback', () => {
     innerWidth = 800;
     window.dispatchEvent(new Event('resize'));
     expect(cb).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('measureDocumentOffsetTop', () => {
+  function setOffsetGeometry(
+    element: HTMLElement,
+    offsetTop: number,
+    offsetParent: Element | null,
+  ): void {
+    Object.defineProperty(element, 'offsetTop', {
+      configurable: true,
+      get: () => offsetTop,
+    });
+    Object.defineProperty(element, 'offsetParent', {
+      configurable: true,
+      get: () => offsetParent,
+    });
+  }
+
+  it('returns the element offsetTop when offsetParent is null', () => {
+    const node = document.createElement('div');
+    setOffsetGeometry(node, 140, null);
+
+    expect(measureDocumentOffsetTop(node)).toBe(140);
+  });
+
+  it('sums offsetTop across nested HTMLElement offsetParent chains', () => {
+    const root = document.createElement('div');
+    const section = document.createElement('section');
+    const list = document.createElement('div');
+
+    setOffsetGeometry(root, 48, null);
+    setOffsetGeometry(section, 112, root);
+    setOffsetGeometry(list, 64, section);
+
+    expect(measureDocumentOffsetTop(list)).toBe(224);
+  });
+
+  it('stops walking when an offsetParent is not an HTMLElement', () => {
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    const child = document.createElement('div');
+    setOffsetGeometry(child, 85, svg);
+
+    expect(measureDocumentOffsetTop(child)).toBe(85);
   });
 });
