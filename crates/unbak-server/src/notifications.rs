@@ -2354,6 +2354,109 @@ fn classify_smtp_error(
     (smtp_code, detail)
 }
 
+struct SmtpProbeResponseBuilder {
+    mode: SmtpTestMode,
+    tls_mode: SmtpTlsMode,
+    started: Instant,
+    authenticated: bool,
+}
+
+impl SmtpProbeResponseBuilder {
+    fn new(mode: SmtpTestMode, tls_mode: SmtpTlsMode) -> Self {
+        Self {
+            mode,
+            tls_mode,
+            started: Instant::now(),
+            authenticated: false,
+        }
+    }
+
+    fn set_authenticated(&mut self, authenticated: bool) {
+        self.authenticated = authenticated;
+    }
+
+    fn build(
+        &self,
+        status: NotificationDeliveryStatus,
+        smtp_status: Option<u16>,
+        detail: String,
+        response_snippet: Option<String>,
+    ) -> TestWorkspaceSmtpSettingsResponse {
+        TestWorkspaceSmtpSettingsResponse {
+            status,
+            mode: self.mode,
+            tls_mode: self.tls_mode,
+            authenticated: self.authenticated,
+            latency_ms: u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX),
+            smtp_status,
+            detail,
+            response_snippet,
+            tested_at: Timestamp::now(),
+        }
+    }
+
+    fn delivered(
+        &self,
+        smtp_status: u16,
+        detail: impl Into<String>,
+        response_snippet: Option<String>,
+    ) -> TestWorkspaceSmtpSettingsResponse {
+        self.build(
+            NotificationDeliveryStatus::Delivered,
+            Some(smtp_status),
+            detail.into(),
+            response_snippet,
+        )
+    }
+
+    fn failed(
+        &self,
+        smtp_status: Option<u16>,
+        detail: impl Into<String>,
+    ) -> TestWorkspaceSmtpSettingsResponse {
+        self.build(
+            NotificationDeliveryStatus::Failed,
+            smtp_status,
+            detail.into(),
+            None,
+        )
+    }
+
+    fn blocked(&self, detail: impl Into<String>) -> TestWorkspaceSmtpSettingsResponse {
+        self.build(
+            NotificationDeliveryStatus::Blocked,
+            None,
+            detail.into(),
+            None,
+        )
+    }
+
+    fn probe_error(
+        &self,
+        err: Option<&lettre::transport::smtp::Error>,
+        operation_label: &str,
+        per_attempt_timeout: Duration,
+    ) -> TestWorkspaceSmtpSettingsResponse {
+        match err {
+            Some(smtp_err) => {
+                let (smtp_code, detail) = classify_smtp_error(
+                    smtp_err,
+                    SmtpErrorContext::Probe(self.tls_mode),
+                    per_attempt_timeout,
+                );
+                self.failed(smtp_code, sanitize_error_detail(&detail))
+            }
+            None => self.failed(
+                None,
+                format!(
+                    "{operation_label} timed out after {} s",
+                    per_attempt_timeout.as_secs()
+                ),
+            ),
+        }
+    }
+}
+
 /// Test a draft or saved workspace SMTP relay configuration without persisting settings or writing
 /// to `notification_deliveries`.
 ///
@@ -2391,36 +2494,15 @@ pub async fn test_workspace_smtp_settings(
         SmtpTestMode::ConnectionCheck
     };
     let tls_mode = req.tls_mode;
-    let started = Instant::now();
-    let elapsed_ms = |s: Instant| u64::try_from(s.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let mut builder = SmtpProbeResponseBuilder::new(mode, tls_mode);
 
     let target_ip = match resolve_and_validate_smtp_ip(&host, config.probe_policy).await {
         Ok(ip) => ip,
         Err(SsrfDnsError::Blocked(detail)) => {
-            return Ok(TestWorkspaceSmtpSettingsResponse {
-                status: NotificationDeliveryStatus::Blocked,
-                mode,
-                tls_mode,
-                authenticated: false,
-                latency_ms: elapsed_ms(started),
-                smtp_status: None,
-                detail: sanitize_error_detail(&detail),
-                response_snippet: None,
-                tested_at: Timestamp::now(),
-            });
+            return Ok(builder.blocked(sanitize_error_detail(&detail)));
         }
         Err(SsrfDnsError::Transient(detail)) => {
-            return Ok(TestWorkspaceSmtpSettingsResponse {
-                status: NotificationDeliveryStatus::Failed,
-                mode,
-                tls_mode,
-                authenticated: false,
-                latency_ms: elapsed_ms(started),
-                smtp_status: None,
-                detail: sanitize_error_detail(&detail),
-                response_snippet: None,
-                tested_at: Timestamp::now(),
-            });
+            return Ok(builder.failed(None, sanitize_error_detail(&detail)));
         }
     };
 
@@ -2428,20 +2510,11 @@ pub async fn test_workspace_smtp_settings(
     {
         Ok(creds) => creds,
         Err(detail) => {
-            return Ok(TestWorkspaceSmtpSettingsResponse {
-                status: NotificationDeliveryStatus::Failed,
-                mode,
-                tls_mode,
-                authenticated: false,
-                latency_ms: elapsed_ms(started),
-                smtp_status: None,
-                detail: detail.to_owned(),
-                response_snippet: None,
-                tested_at: Timestamp::now(),
-            });
+            return Ok(builder.failed(None, detail));
         }
     };
     let authenticated = credentials.is_some();
+    builder.set_authenticated(authenticated);
 
     let transport_key = build_smtp_transport_cache_key(
         target_ip,
@@ -2462,30 +2535,10 @@ pub async fn test_workspace_smtp_settings(
     {
         Ok(Ok(transport)) => transport,
         Ok(Err(detail)) => {
-            return Ok(TestWorkspaceSmtpSettingsResponse {
-                status: NotificationDeliveryStatus::Failed,
-                mode,
-                tls_mode,
-                authenticated,
-                latency_ms: elapsed_ms(started),
-                smtp_status: None,
-                detail: sanitize_error_detail(&detail),
-                response_snippet: None,
-                tested_at: Timestamp::now(),
-            });
+            return Ok(builder.failed(None, sanitize_error_detail(&detail)));
         }
         Err(_) => {
-            return Ok(TestWorkspaceSmtpSettingsResponse {
-                status: NotificationDeliveryStatus::Failed,
-                mode,
-                tls_mode,
-                authenticated,
-                latency_ms: elapsed_ms(started),
-                smtp_status: None,
-                detail: "SMTP transport initialization task failed".to_owned(),
-                response_snippet: None,
-                tested_at: Timestamp::now(),
-            });
+            return Ok(builder.failed(None, "SMTP transport initialization task failed"));
         }
     };
 
@@ -2526,17 +2579,7 @@ pub async fn test_workspace_smtp_settings(
                         "failed to construct outbound SMTP test message"
                     }
                 };
-                return Ok(TestWorkspaceSmtpSettingsResponse {
-                    status: NotificationDeliveryStatus::Failed,
-                    mode,
-                    tls_mode,
-                    authenticated,
-                    latency_ms: elapsed_ms(started),
-                    smtp_status: None,
-                    detail: detail.to_owned(),
-                    response_snippet: None,
-                    tested_at: Timestamp::now(),
-                });
+                return Ok(builder.failed(None, detail));
             }
         };
 
@@ -2554,50 +2597,12 @@ pub async fn test_workspace_smtp_settings(
                         smtp_tls_mode_label(tls_mode)
                     )
                 };
-                Ok(TestWorkspaceSmtpSettingsResponse {
-                    status: NotificationDeliveryStatus::Delivered,
-                    mode,
-                    tls_mode,
-                    authenticated,
-                    latency_ms: elapsed_ms(started),
-                    smtp_status: Some(smtp_code),
-                    detail,
-                    response_snippet,
-                    tested_at: Timestamp::now(),
-                })
+                Ok(builder.delivered(smtp_code, detail, response_snippet))
             }
             Ok(Err(err)) => {
-                let (smtp_code, detail) = classify_smtp_error(
-                    &err,
-                    SmtpErrorContext::Probe(tls_mode),
-                    per_attempt_timeout,
-                );
-                Ok(TestWorkspaceSmtpSettingsResponse {
-                    status: NotificationDeliveryStatus::Failed,
-                    mode,
-                    tls_mode,
-                    authenticated,
-                    latency_ms: elapsed_ms(started),
-                    smtp_status: smtp_code,
-                    detail: sanitize_error_detail(&detail),
-                    response_snippet: None,
-                    tested_at: Timestamp::now(),
-                })
+                Ok(builder.probe_error(Some(&err), "SMTP delivery", per_attempt_timeout))
             }
-            Err(_) => Ok(TestWorkspaceSmtpSettingsResponse {
-                status: NotificationDeliveryStatus::Failed,
-                mode,
-                tls_mode,
-                authenticated,
-                latency_ms: elapsed_ms(started),
-                smtp_status: None,
-                detail: format!(
-                    "SMTP delivery timed out after {} s",
-                    per_attempt_timeout.as_secs()
-                ),
-                response_snippet: None,
-                tested_at: Timestamp::now(),
-            }),
+            Err(_) => Ok(builder.probe_error(None, "SMTP delivery", per_attempt_timeout)),
         }
     } else {
         match timeout(per_attempt_timeout, transport.test_connection()).await {
@@ -2610,61 +2615,15 @@ pub async fn test_workspace_smtp_settings(
                 } else {
                     format!("{} handshake succeeded", smtp_tls_mode_label(tls_mode))
                 };
-                Ok(TestWorkspaceSmtpSettingsResponse {
-                    status: NotificationDeliveryStatus::Delivered,
-                    mode,
-                    tls_mode,
-                    authenticated,
-                    latency_ms: elapsed_ms(started),
-                    smtp_status: Some(250),
-                    detail,
-                    response_snippet: Some("250 OK".to_owned()),
-                    tested_at: Timestamp::now(),
-                })
+                Ok(builder.delivered(250, detail, Some("250 OK".to_owned())))
             }
-            Ok(Ok(false)) => Ok(TestWorkspaceSmtpSettingsResponse {
-                status: NotificationDeliveryStatus::Failed,
-                mode,
-                tls_mode,
-                authenticated,
-                latency_ms: elapsed_ms(started),
-                smtp_status: None,
-                detail: "SMTP relay rejected connection check (NOOP)".to_owned(),
-                response_snippet: None,
-                tested_at: Timestamp::now(),
-            }),
+            Ok(Ok(false)) => {
+                Ok(builder.failed(None, "SMTP relay rejected connection check (NOOP)"))
+            }
             Ok(Err(err)) => {
-                let (smtp_code, detail) = classify_smtp_error(
-                    &err,
-                    SmtpErrorContext::Probe(tls_mode),
-                    per_attempt_timeout,
-                );
-                Ok(TestWorkspaceSmtpSettingsResponse {
-                    status: NotificationDeliveryStatus::Failed,
-                    mode,
-                    tls_mode,
-                    authenticated,
-                    latency_ms: elapsed_ms(started),
-                    smtp_status: smtp_code,
-                    detail: sanitize_error_detail(&detail),
-                    response_snippet: None,
-                    tested_at: Timestamp::now(),
-                })
+                Ok(builder.probe_error(Some(&err), "SMTP connection check", per_attempt_timeout))
             }
-            Err(_) => Ok(TestWorkspaceSmtpSettingsResponse {
-                status: NotificationDeliveryStatus::Failed,
-                mode,
-                tls_mode,
-                authenticated,
-                latency_ms: elapsed_ms(started),
-                smtp_status: None,
-                detail: format!(
-                    "SMTP connection check timed out after {} s",
-                    per_attempt_timeout.as_secs()
-                ),
-                response_snippet: None,
-                tested_at: Timestamp::now(),
-            }),
+            Err(_) => Ok(builder.probe_error(None, "SMTP connection check", per_attempt_timeout)),
         }
     }
 }
