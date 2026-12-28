@@ -1,8 +1,9 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { API_BASE } from '../api/client';
+import { defaultWizardState, loadWizardState, saveWizardState } from '../lib/pipelineSetupWizard';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
@@ -671,5 +672,391 @@ describe('GuidedPipelineSetupWizard', () => {
     await user.click(guidedBtn);
 
     expect(await screen.findByTestId('guided-pipeline-setup-wizard')).toBeInTheDocument();
+  });
+
+  it('clears policy, version, snapshot, and pipeline name when changing source by click, keyboard, or inline registration, and preserves state on re-selection', async () => {
+    const user = userEvent.setup();
+    const USER_ID = '00000000-0000-4000-8001-000000000006';
+    const CONN_B = '00000000-0000-4000-8002-000000000002';
+    const CONN_NEW = '00000000-0000-4000-8002-000000000999';
+
+    let connectionsList: Record<string, unknown>[] = [
+      {
+        id: CONN_CLINICAL,
+        name: 'clinical-source-a',
+        kind: 'mssql-bak',
+        config: { uri: 's3://synthetic-backups/a/' },
+        secret_id: null,
+        created_by: USER_ID,
+        created_at: '2026-12-01T00:00:00Z',
+      },
+      {
+        id: CONN_B,
+        name: 'billing-source-b',
+        kind: 'mssql-bak',
+        config: { uri: 's3://synthetic-backups/b/' },
+        secret_id: null,
+        created_by: USER_ID,
+        created_at: '2026-12-02T00:00:00Z',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json(connectionsList)),
+      http.get(`${API_BASE}/connections/${CONN_B}/snapshots`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_B}/discovery-jobs`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_NEW}/snapshots`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_NEW}/discovery-jobs`, () => HttpResponse.json([])),
+      http.post(`${API_BASE}/connections`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        const created = {
+          id: CONN_NEW,
+          name: body.name,
+          kind: body.kind,
+          config: body.config,
+          secret_id: null,
+          created_by: USER_ID,
+          created_at: '2026-12-20T00:00:00Z',
+        };
+        connectionsList = [...connectionsList, created];
+        return HttpResponse.json(created, { status: 201 });
+      }),
+    );
+
+    // Seed an existing complete selection on Step 1
+    saveWizardState(USER_ID, {
+      ...defaultWizardState(),
+      activeStep: 1,
+      connectionId: CONN_CLINICAL,
+      snapshotId: SNAP_CLINICAL,
+      sinkId: SINK_CH,
+      policyId: POLICY_CLINICAL,
+      policyVersion: 2,
+      pipelineName: 'custom-clinical-pipe',
+    });
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=1&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}&policyId=${POLICY_CLINICAL}&version=2`,
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const sourceA = await within(wizard).findByRole('radio', { name: /clinical-source-a/i });
+    const sourceB = await within(wizard).findByRole('radio', { name: /billing-source-b/i });
+
+    // Before changing source, Steps 4 and 5 are jumpable
+    const stepper = within(wizard).getByRole('list', { name: /pipeline setup steps/i });
+    await waitFor(() => {
+      expect(within(stepper).getByRole('button', { name: /schedule/i })).toBeInTheDocument();
+    });
+
+    // Re-selecting the already-selected source keeps policyId, policyVersion, snapshotId, and pipelineName intact
+    await user.click(sourceA);
+    expect(loadWizardState(USER_ID)).toMatchObject({
+      connectionId: CONN_CLINICAL,
+      snapshotId: SNAP_CLINICAL,
+      policyId: POLICY_CLINICAL,
+      policyVersion: 2,
+      pipelineName: 'custom-clinical-pipe',
+    });
+
+    // Clicking a different source clears snapshotId, policyId, policyVersion, and pipelineName
+    await user.click(sourceB);
+    await waitFor(() => {
+      expect(loadWizardState(USER_ID)).toMatchObject({
+        connectionId: CONN_B,
+        snapshotId: null,
+        sinkId: SINK_CH,
+        policyId: null,
+        policyVersion: null,
+        pipelineName: '',
+      });
+    });
+    expect(new URLSearchParams(window.location.search).get('policyId')).toBeNull();
+    expect(new URLSearchParams(window.location.search).get('snapshotId')).toBeNull();
+    expect(within(stepper).queryByRole('button', { name: /approval handoff/i })).toBeNull();
+    expect(within(stepper).queryByRole('button', { name: /schedule/i })).toBeNull();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /policy selection cleared for the new endpoint pair/i,
+    );
+
+    // Re-select source A + policy, then switch via keyboard arrow navigation
+    await user.click(sourceA);
+    await user.click(within(stepper).getByRole('button', { name: /tables & policy/i }));
+    const policyRadio = await within(wizard).findByRole('radio', {
+      name: /lower-env clinical de-id/i,
+    });
+    await user.click(policyRadio);
+    await user.click(within(stepper).getByRole('button', { name: /^1.*source$|source/i }));
+
+    const sourceAAgain = await within(wizard).findByRole('radio', { name: /clinical-source-a/i });
+    sourceAAgain.focus();
+    await user.keyboard('{ArrowRight}');
+    await waitFor(() => {
+      expect(loadWizardState(USER_ID)).toMatchObject({
+        connectionId: CONN_B,
+        snapshotId: null,
+        policyId: null,
+        policyVersion: null,
+        pipelineName: '',
+      });
+    });
+
+    // Re-select source A + policy, then register a new source inline
+    await user.click(sourceAAgain);
+    await user.click(within(stepper).getByRole('button', { name: /tables & policy/i }));
+    await user.click(
+      await within(wizard).findByRole('radio', { name: /lower-env clinical de-id/i }),
+    );
+    await user.click(within(stepper).getByRole('button', { name: /^1.*source$|source/i }));
+
+    await user.click(within(wizard).getByRole('button', { name: /register new source/i }));
+    await user.type(await within(wizard).findByLabelText(/connection name/i), 'inline-source-c');
+    await user.type(
+      within(wizard).getByLabelText(/backup uri/i),
+      's3://synthetic-backups/inline-c/',
+    );
+    await user.click(within(wizard).getByRole('button', { name: /^register source$/i }));
+
+    await waitFor(() => {
+      expect(loadWizardState(USER_ID)).toMatchObject({
+        connectionId: CONN_NEW,
+        snapshotId: null,
+        policyId: null,
+        policyVersion: null,
+        pipelineName: '',
+      });
+    });
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /registered source inline-source-c.*policy selection cleared/i,
+    );
+  });
+
+  it('clears policy, version, and pipeline name while keeping source and snapshot when changing sink by click, keyboard, or inline registration', async () => {
+    const user = userEvent.setup();
+    const USER_ID = '00000000-0000-4000-8001-000000000006';
+    const SINK_B = '00000000-0000-4000-8003-000000000002';
+    const SINK_NEW = '00000000-0000-4000-8003-000000000999';
+
+    let sinksList: Record<string, unknown>[] = [
+      {
+        id: SINK_CH,
+        name: 'clickhouse-lower-env',
+        kind: 'clickhouse',
+        config: { endpoint: 'https://ch.internal:8443', database: 'analytics' },
+        secret_id: null,
+        created_by: USER_ID,
+        created_at: '2026-12-01T00:00:00Z',
+      },
+      {
+        id: SINK_B,
+        name: 'iceberg-staging-lake',
+        kind: 'iceberg',
+        config: { warehouse: 's3://synthetic-lake/staging' },
+        secret_id: null,
+        created_by: USER_ID,
+        created_at: '2026-12-02T00:00:00Z',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(sinksList)),
+      http.post(`${API_BASE}/sinks`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        const created = {
+          id: SINK_NEW,
+          name: body.name,
+          kind: body.kind,
+          config: body.config,
+          secret_id: null,
+          created_by: USER_ID,
+          created_at: '2026-12-20T00:00:00Z',
+        };
+        sinksList = [...sinksList, created];
+        return HttpResponse.json(created, { status: 201 });
+      }),
+    );
+
+    saveWizardState(USER_ID, {
+      ...defaultWizardState(),
+      activeStep: 2,
+      connectionId: CONN_CLINICAL,
+      snapshotId: SNAP_CLINICAL,
+      sinkId: SINK_CH,
+      policyId: POLICY_CLINICAL,
+      policyVersion: 2,
+      pipelineName: 'custom-clinical-pipe',
+    });
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=2&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}&policyId=${POLICY_CLINICAL}&version=2`,
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const sinkA = await within(wizard).findByRole('radio', { name: /clickhouse-lower-env/i });
+    const sinkB = await within(wizard).findByRole('radio', { name: /iceberg-staging-lake/i });
+    const stepper = within(wizard).getByRole('list', { name: /pipeline setup steps/i });
+
+    await waitFor(() => {
+      expect(within(stepper).getByRole('button', { name: /schedule/i })).toBeInTheDocument();
+    });
+
+    // Re-selecting the current sink preserves policyId, policyVersion, and pipelineName
+    await user.click(sinkA);
+    expect(loadWizardState(USER_ID)).toMatchObject({
+      connectionId: CONN_CLINICAL,
+      snapshotId: SNAP_CLINICAL,
+      sinkId: SINK_CH,
+      policyId: POLICY_CLINICAL,
+      policyVersion: 2,
+      pipelineName: 'custom-clinical-pipe',
+    });
+
+    // Clicking a different sink clears policyId, policyVersion, and pipelineName while keeping connectionId & snapshotId
+    await user.click(sinkB);
+    await waitFor(() => {
+      expect(loadWizardState(USER_ID)).toMatchObject({
+        connectionId: CONN_CLINICAL,
+        snapshotId: SNAP_CLINICAL,
+        sinkId: SINK_B,
+        policyId: null,
+        policyVersion: null,
+        pipelineName: '',
+      });
+    });
+    expect(within(stepper).queryByRole('button', { name: /approval handoff/i })).toBeNull();
+    expect(within(stepper).queryByRole('button', { name: /schedule/i })).toBeNull();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /policy selection cleared for the new endpoint pair/i,
+    );
+
+    // Re-select sink A + policy, then switch via keyboard arrow navigation
+    await user.click(sinkA);
+    await user.click(within(stepper).getByRole('button', { name: /tables & policy/i }));
+    await user.click(
+      await within(wizard).findByRole('radio', { name: /lower-env clinical de-id/i }),
+    );
+    await user.click(within(stepper).getByRole('button', { name: /target sink/i }));
+
+    const sinkAAgain = await within(wizard).findByRole('radio', { name: /clickhouse-lower-env/i });
+    sinkAAgain.focus();
+    await user.keyboard('{ArrowRight}');
+    await waitFor(() => {
+      expect(loadWizardState(USER_ID)).toMatchObject({
+        connectionId: CONN_CLINICAL,
+        snapshotId: SNAP_CLINICAL,
+        sinkId: SINK_B,
+        policyId: null,
+        policyVersion: null,
+        pipelineName: '',
+      });
+    });
+
+    // Re-select sink A + policy, then register a new sink inline
+    await user.click(sinkAAgain);
+    await user.click(within(stepper).getByRole('button', { name: /tables & policy/i }));
+    await user.click(
+      await within(wizard).findByRole('radio', { name: /lower-env clinical de-id/i }),
+    );
+    await user.click(within(stepper).getByRole('button', { name: /target sink/i }));
+
+    await user.click(within(wizard).getByRole('button', { name: /register new sink/i }));
+    await user.type(await within(wizard).findByLabelText(/sink name/i), 'inline-sink-c');
+    await user.type(within(wizard).getByLabelText(/endpoint url/i), 'https://ch2.internal:8443');
+    await user.type(within(wizard).getByLabelText(/database/i), 'analytics_c');
+    await user.click(within(wizard).getByRole('button', { name: /^register sink$/i }));
+
+    await waitFor(() => {
+      expect(loadWizardState(USER_ID)).toMatchObject({
+        connectionId: CONN_CLINICAL,
+        snapshotId: SNAP_CLINICAL,
+        sinkId: SINK_NEW,
+        policyId: null,
+        policyVersion: null,
+        pipelineName: '',
+      });
+    });
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /registered sink inline-sink-c.*policy selection cleared/i,
+    );
+  });
+
+  it('ignores mismatched policy deep links, blocks Step 5 submission, and renders a recovery banner back to Step 3', async () => {
+    const user = userEvent.setup();
+    const OTHER_SINK_ID = '00000000-0000-4000-8003-000000000099';
+    let postPipelineCalled = false;
+
+    server.use(
+      http.get(`${API_BASE}/sinks`, () =>
+        HttpResponse.json([
+          {
+            id: SINK_CH,
+            name: 'clickhouse-lower-env',
+            kind: 'clickhouse',
+            config: { endpoint: 'https://ch.internal:8443', database: 'analytics' },
+            secret_id: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-01T00:00:00Z',
+          },
+          {
+            id: OTHER_SINK_ID,
+            name: 'clickhouse-other-sink',
+            kind: 'clickhouse',
+            config: { endpoint: 'https://ch-other.internal:8443', database: 'other' },
+            secret_id: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-02T00:00:00Z',
+          },
+        ]),
+      ),
+      http.post(`${API_BASE}/pipelines`, () => {
+        postPipelineCalled = true;
+        return HttpResponse.json({ id: 'should-not-happen' }, { status: 201 });
+      }),
+    );
+
+    // POLICY_CLINICAL is scoped to (CONN_CLINICAL, SINK_CH), NOT OTHER_SINK_ID
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=5&connectionId=${CONN_CLINICAL}&sinkId=${OTHER_SINK_ID}&policyId=${POLICY_CLINICAL}&version=1`,
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByTestId('wizard-step-5')).toBeInTheDocument();
+
+    // Recovery banner is shown on Step 5
+    const banner = await within(wizard).findByTestId('step-5-policy-mismatch-banner');
+    expect(banner).toHaveAttribute('role', 'alert');
+    expect(banner).toHaveTextContent(/policy does not match selected source and target sink/i);
+
+    // Stepper does not allow jumping to Step 4 (since selectedPolicy is null)
+    const stepper = within(wizard).getByRole('list', { name: /pipeline setup steps/i });
+    expect(within(stepper).queryByRole('button', { name: /approval handoff/i })).toBeNull();
+
+    // Create Pipeline button is disabled
+    const createBtn = within(wizard).getByRole('button', { name: /create pipeline/i });
+    expect(createBtn).toHaveAttribute('aria-disabled', 'true');
+
+    // Programmatic form submit is also blocked by handleCreatePipeline guard
+    const step5Form = within(wizard).getByTestId('wizard-step-5');
+    fireEvent.submit(step5Form);
+    expect(postPipelineCalled).toBe(false);
+    expect(
+      await within(wizard).findByText(
+        /selected policy does not match the chosen source and target sink/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Recovery action navigates directly back to Step 3
+    await user.click(within(banner).getByRole('button', { name: /back to tables & policy/i }));
+    expect(await within(wizard).findByTestId('wizard-step-3')).toBeInTheDocument();
   });
 });
