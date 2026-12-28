@@ -12,6 +12,7 @@ import type {
 import {
   buildCatalogKeyRoleMap,
   fkColumnKey,
+  paramsEqual,
   resolvePolicyFkInheritance,
   summarizeFkInheritance,
 } from './fkInheritance';
@@ -544,6 +545,33 @@ describe('fkInheritance helpers', () => {
         inherited_key_name: 'scramble-key',
       });
       expect(map.get(fkColumnKey('dbo.claims', 'patient_id'))?.status).toBe('conflict');
+    } finally {
+      stringifySpy.mockRestore();
+    }
+  });
+
+  it('compares arbitrary and future transform_params fields structurally without drifting', () => {
+    const stringifySpy = vi.spyOn(JSON, 'stringify');
+    try {
+      const a = {
+        format_preserving: false,
+        future_nested: { enabled: true, tags: ['a', 'b'], optional: undefined },
+      } as unknown as TransformParams;
+      const b = {
+        future_nested: { tags: ['a', 'b'], enabled: true, optional: null },
+        format_preserving: false,
+      } as unknown as TransformParams;
+      const c = {
+        format_preserving: false,
+        future_nested: { enabled: true, tags: ['a', 'c'] },
+      } as unknown as TransformParams;
+
+      expect(paramsEqual(a, b)).toBe(true);
+      expect(paramsEqual(a, c)).toBe(false);
+      expect(paramsEqual(null, undefined)).toBe(true);
+      expect(paramsEqual(null, {})).toBe(true);
+      expect(paramsEqual({ format_preserving: undefined }, null)).toBe(true);
+      expect(stringifySpy).not.toHaveBeenCalled();
     } finally {
       stringifySpy.mockRestore();
     }

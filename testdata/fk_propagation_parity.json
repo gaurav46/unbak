@@ -387,6 +387,77 @@
           "preserve_case": true
         }
       }
+    },
+    {
+      "name": "unicode_non_ascii_identifier_ordering",
+      "tables": [
+        {
+          "schema": "dbo",
+          "table": "parent_\ud801\udc00",
+          "mode": "de_identify",
+          "columns": [
+            {
+              "name": "id",
+              "action": "tokenize",
+              "key_name": "key_supplementary",
+              "transform_params": { "format_preserving": false }
+            }
+          ]
+        },
+        {
+          "schema": "dbo",
+          "table": "parent_\uff21",
+          "mode": "de_identify",
+          "columns": [
+            {
+              "name": "id",
+              "action": "tokenize",
+              "key_name": "key_bmp",
+              "transform_params": { "format_preserving": false }
+            }
+          ]
+        },
+        {
+          "schema": "dbo",
+          "table": "child_unicode",
+          "mode": "de_identify",
+          "columns": [{ "name": "shared_id", "action": "keep" }]
+        }
+      ],
+      "physical_fks": [
+        {
+          "child_schema": "dbo",
+          "child_table": "child_unicode",
+          "constraint_name": "fk_child_supplementary",
+          "columns": ["shared_id"],
+          "parent_schema": "dbo",
+          "parent_table": "parent_\ud801\udc00",
+          "parent_columns": ["id"]
+        },
+        {
+          "child_schema": "dbo",
+          "child_table": "child_unicode",
+          "constraint_name": "fk_child_bmp",
+          "columns": ["shared_id"],
+          "parent_schema": "dbo",
+          "parent_table": "parent_\uff21",
+          "parent_columns": ["id"]
+        }
+      ],
+      "virtual_fks": [],
+      "cycle_break_edges": [],
+      "expected": {
+        "dbo.child_unicode\u0000shared_id": {
+          "status": "conflict",
+          "source_table_ref": "dbo.parent_\uff21",
+          "source_column": "id",
+          "constraint_name": "fk_child_bmp",
+          "is_virtual": false,
+          "action": "tokenize",
+          "key_name": "key_bmp",
+          "format_preserving": false
+        }
+      }
     }
   ]
 }

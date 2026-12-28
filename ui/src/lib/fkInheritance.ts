@@ -170,128 +170,69 @@ function normalizeOptionalString(value: string | null | undefined): string | nul
   return trimmed ? trimmed : null;
 }
 
-function stringArraysEqual(
-  a: readonly string[] | null | undefined,
-  b: readonly string[] | null | undefined,
-): boolean {
-  const left = a ?? null;
-  const right = b ?? null;
-  if (left === right) return true;
-  if (left === null || right === null || left.length !== right.length) return false;
-  for (let i = 0; i < left.length; i += 1) {
-    if (left[i] !== right[i]) return false;
-  }
-  return true;
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function customCategoryValuesEqual(
-  a: TransformParams['values'],
-  b: TransformParams['values'],
-): boolean {
-  const left = a ?? null;
-  const right = b ?? null;
-  if (left === right) return true;
-  if (left === null || right === null || left.length !== right.length) return false;
-  for (let i = 0; i < left.length; i += 1) {
-    const l = left[i];
-    const r = right[i];
-    if (!l || !r) return l === r;
-    if (l.value !== r.value || (l.weight ?? null) !== (r.weight ?? null)) return false;
-  }
-  return true;
-}
-
-function pathRulesEqual(
-  a: TransformParams['path_rules'],
-  b: TransformParams['path_rules'],
-): boolean {
-  const left = a ?? null;
-  const right = b ?? null;
-  if (left === right) return true;
-  if (left === null || right === null || left.length !== right.length) return false;
-  for (let i = 0; i < left.length; i += 1) {
-    const l = left[i];
-    const r = right[i];
-    if (!l || !r) return l === r;
-    if (
-      l.path !== r.path ||
-      l.action !== r.action ||
-      (l.key_name ?? null) !== (r.key_name ?? null) ||
-      !paramsEqual(l.transform_params, r.transform_params)
-    ) {
+function isAllNullishObject(value: Record<string, unknown>): boolean {
+  for (const key in value) {
+    if (Object.hasOwn(value, key) && value[key] !== undefined && value[key] !== null) {
       return false;
     }
   }
   return true;
 }
 
-function regexRulesEqual(
-  a: TransformParams['regex_rules'],
-  b: TransformParams['regex_rules'],
-): boolean {
+function valuesEqual(a: unknown, b: unknown): boolean {
   const left = a ?? null;
   const right = b ?? null;
   if (left === right) return true;
-  if (left === null || right === null || left.length !== right.length) return false;
-  for (let i = 0; i < left.length; i += 1) {
-    const l = left[i];
-    const r = right[i];
-    if (!l || !r) return l === r;
-    if (l.pattern !== r.pattern || l.groups.length !== r.groups.length) return false;
-    for (let j = 0; j < l.groups.length; j += 1) {
-      const lg = l.groups[j];
-      const rg = r.groups[j];
-      if (!lg || !rg) return lg === rg;
-      if (
-        lg.action !== rg.action ||
-        (lg.key_name ?? null) !== (rg.key_name ?? null) ||
-        !paramsEqual(lg.transform_params, rg.transform_params)
-      ) {
-        return false;
+  if (
+    typeof left === 'number' &&
+    typeof right === 'number' &&
+    Number.isNaN(left) &&
+    Number.isNaN(right)
+  ) {
+    return true;
+  }
+  if (left === null || right === null) return false;
+
+  if (Array.isArray(left)) {
+    if (!Array.isArray(right) || left.length !== right.length) return false;
+    for (let i = 0; i < left.length; i += 1) {
+      if (!valuesEqual(left[i], right[i])) return false;
+    }
+    return true;
+  }
+
+  if (isPlainObject(left) && isPlainObject(right)) {
+    for (const key in left) {
+      if (Object.hasOwn(left, key)) {
+        if (!valuesEqual(left[key], right[key])) return false;
       }
     }
+    for (const key in right) {
+      if (Object.hasOwn(right, key) && !Object.hasOwn(left, key)) {
+        if (right[key] !== undefined && right[key] !== null) return false;
+      }
+    }
+    return true;
   }
-  return true;
+
+  return false;
 }
 
-function paramsEqual(
+export function paramsEqual(
   a: TransformParams | null | undefined,
   b: TransformParams | null | undefined,
 ): boolean {
   if (a === b) return true;
-  return (
-    (a?.consistent ?? null) === (b?.consistent ?? null) &&
-    (a?.consistent_with ?? null) === (b?.consistent_with ?? null) &&
-    (a?.format_preserving ?? null) === (b?.format_preserving ?? null) &&
-    (a?.generalize_over_89 ?? null) === (b?.generalize_over_89 ?? null) &&
-    (a?.keep_last ?? null) === (b?.keep_last ?? null) &&
-    (a?.kind ?? null) === (b?.kind ?? null) &&
-    (a?.link_group ?? null) === (b?.link_group ?? null) &&
-    (a?.mask_char ?? null) === (b?.mask_char ?? null) &&
-    (a?.max ?? null) === (b?.max ?? null) &&
-    (a?.max_categories ?? null) === (b?.max_categories ?? null) &&
-    (a?.max_days ?? null) === (b?.max_days ?? null) &&
-    (a?.max_partitions ?? null) === (b?.max_partitions ?? null) &&
-    (a?.min ?? null) === (b?.min ?? null) &&
-    (a?.mode ?? null) === (b?.mode ?? null) &&
-    (a?.noise_mode ?? null) === (b?.noise_mode ?? null) &&
-    (a?.on_no_match ?? null) === (b?.on_no_match ?? null) &&
-    (a?.on_null_reference ?? null) === (b?.on_null_reference ?? null) &&
-    (a?.on_parse_error ?? null) === (b?.on_parse_error ?? null) &&
-    (a?.preserve_case ?? null) === (b?.preserve_case ?? null) &&
-    (a?.preserve_nulls ?? null) === (b?.preserve_nulls ?? null) &&
-    (a?.replace_all ?? null) === (b?.replace_all ?? null) &&
-    (a?.scale ?? null) === (b?.scale ?? null) &&
-    (a?.start ?? null) === (b?.start ?? null) &&
-    (a?.step ?? null) === (b?.step ?? null) &&
-    (a?.target_type ?? null) === (b?.target_type ?? null) &&
-    (a?.template ?? null) === (b?.template ?? null) &&
-    (a?.value ?? null) === (b?.value ?? null) &&
-    stringArraysEqual(a?.partition_by, b?.partition_by) &&
-    customCategoryValuesEqual(a?.values, b?.values) &&
-    pathRulesEqual(a?.path_rules, b?.path_rules) &&
-    regexRulesEqual(a?.regex_rules, b?.regex_rules)
-  );
+  const left = a ?? null;
+  const right = b ?? null;
+  if (left === null && right === null) return true;
+  if (left === null) return isPlainObject(right) && isAllNullishObject(right);
+  if (right === null) return isPlainObject(left) && isAllNullishObject(left);
+  return valuesEqual(left, right);
 }
 
 type CanonicalGenerator =
@@ -380,10 +321,25 @@ interface ActiveTableEntry {
   columns: Map<string, PolicyColumnRule>;
 }
 
-function compareStringsLex(a: string, b: string): number {
-  if (a < b) return -1;
-  if (a > b) return 1;
-  return 0;
+/**
+ * Compares two strings in Unicode scalar-value order, which is identical to
+ * Rust's UTF-8 byte `str::cmp` (`Ord`) and avoids UTF-16 surrogate-pair
+ * inversions between `U+E000..=U+FFFF` and `U+10000..=U+10FFFF`.
+ */
+function compareStringsUtf8(a: string, b: string): number {
+  let i = 0;
+  const minLen = Math.min(a.length, b.length);
+  while (i < minLen) {
+    const cuA = a.charCodeAt(i);
+    const cuB = b.charCodeAt(i);
+    if (cuA !== cuB) {
+      const cpA = a.codePointAt(i) ?? cuA;
+      const cpB = b.codePointAt(i) ?? cuB;
+      return cpA < cpB ? -1 : 1;
+    }
+    i += 1;
+  }
+  return a.length - b.length;
 }
 
 /**
@@ -516,9 +472,9 @@ export function resolvePolicyFkInheritance(
 
   seedEntries.sort(
     (a, b) =>
-      compareStringsLex(a.schemaName, b.schemaName) ||
-      compareStringsLex(a.tableName, b.tableName) ||
-      compareStringsLex(a.columnName, b.columnName),
+      compareStringsUtf8(a.schemaName, b.schemaName) ||
+      compareStringsUtf8(a.tableName, b.tableName) ||
+      compareStringsUtf8(a.columnName, b.columnName),
   );
 
   const effectiveSource = new Map<string, PropagatedSource>();
