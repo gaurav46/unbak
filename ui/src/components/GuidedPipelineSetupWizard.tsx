@@ -469,6 +469,7 @@ export function GuidedPipelineSetupWizard({
   const secretTriggerRef = useRef<HTMLElement | null>(null);
 
   const openSecretDialog = (target: WizardSecretDialogTarget) => {
+    if (!canManageKeys) return;
     secretTriggerRef.current =
       document.activeElement instanceof HTMLElement ? document.activeElement : null;
     CreateSecretDialog.resetIfFailed();
@@ -3045,7 +3046,7 @@ export function GuidedPipelineSetupWizard({
         </div>
       </div>
 
-      {secretDialogTarget !== null && (
+      {secretDialogTarget !== null && canManageKeys && (
         <DialogErrorBoundary
           title={secretDialogErrorTitle}
           chunkDescription="This dialog could not be loaded after a brief network interruption. Your wizard progress is still intact."
