@@ -1,4 +1,12 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  type KeyboardEvent,
+} from 'react';
 import {
   ArrowRight,
   Calculator,
@@ -81,9 +89,70 @@ const INITIAL_PREVIEW: PreviewState = {
 
 const OPERATORS: readonly string[] = ['+', '-', '*', '/', '(', ')'];
 const PREVIEW_DEBOUNCE_MS = 280;
+const EMPTY_STRING_LIST: string[] = [];
+
+const MODE_TABS: readonly { id: NumericRuleMode; label: string }[] = [
+  { id: 'cross_table_sum', label: 'Cross-Table Sum' },
+  { id: 'algebraic', label: 'Algebraic' },
+];
+
+interface ChildNumericColumnOption {
+  name: string;
+  typeLabel: string;
+  ruleLabel: string;
+}
 
 function formatTableKey(schema: string, table: string): string {
   return `${schema}.${table}`;
+}
+
+function getChildNumericColumns(
+  targetChildTable: string,
+  targetChildKeyColumns: readonly string[],
+  allTables: readonly PolicyTableRule[],
+  catalogTables?: ReadonlyMap<string, CatalogTable>,
+): ChildNumericColumnOption[] {
+  if (!targetChildTable) return [];
+  const childPolicy = allTables.find(
+    (t) =>
+      formatTableKey(t.schema_name, t.table_name) === targetChildTable ||
+      t.table_name === targetChildTable,
+  );
+  const childCatalog = catalogTables?.get(targetChildTable);
+  const ruleByCol = new Map((childPolicy?.columns ?? []).map((c) => [c.column, c]));
+
+  if (childCatalog) {
+    return childCatalog.columns
+      .filter((c) => {
+        const rule = ruleByCol.get(c.name);
+        if (rule?.action === 'drop') return false;
+        if (targetChildKeyColumns.includes(c.name) && c.is_primary_key) return false;
+        return isNumericColumnType(c.logical_type || c.native_type);
+      })
+      .map((c) => ({
+        name: c.name,
+        typeLabel: (c.native_type || c.logical_type || 'NUMERIC').toUpperCase(),
+        ruleLabel: formatColumnActionLabel(ruleByCol.get(c.name)?.action ?? 'keep'),
+      }));
+  }
+
+  return (childPolicy?.columns ?? [])
+    .filter((c) => c.action !== 'drop')
+    .map((c) => ({
+      name: c.column,
+      typeLabel: 'NUMERIC',
+      ruleLabel: formatColumnActionLabel(c.action),
+    }));
+}
+
+function resolveChildColumn(
+  selectedColumn: string,
+  numericColumns: readonly ChildNumericColumnOption[],
+): string {
+  if (selectedColumn && numericColumns.some((c) => c.name === selectedColumn)) {
+    return selectedColumn;
+  }
+  return numericColumns[0]?.name ?? selectedColumn;
 }
 
 export function NumericRuleDrawer({
@@ -104,6 +173,8 @@ export function NumericRuleDrawer({
 }: NumericRuleDrawerProps) {
   const titleId = useId();
   const exprInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const tabRefs = useRef<Partial<Record<NumericRuleMode, HTMLButtonElement | null>>>({});
 
   const initialMode: NumericRuleMode =
     columnRule.action === 'cross_table_sum' ? 'cross_table_sum' : 'algebraic';
@@ -164,12 +235,23 @@ export function NumericRuleDrawer({
   const defaultJoin = joinOptions[0] ?? null;
   const initChildTable = columnRule.transform_params?.child_table ?? defaultJoin?.childTable ?? '';
   const initChildKeyCols =
-    columnRule.transform_params?.child_key_columns ?? defaultJoin?.childKeyColumns ?? [];
+    columnRule.transform_params?.child_key_columns ??
+    defaultJoin?.childKeyColumns ??
+    EMPTY_STRING_LIST;
   const initParentKeyCols =
-    columnRule.transform_params?.parent_key_columns ?? defaultJoin?.parentKeyColumns ?? [];
+    columnRule.transform_params?.parent_key_columns ??
+    defaultJoin?.parentKeyColumns ??
+    EMPTY_STRING_LIST;
   const initFkName =
     columnRule.transform_params?.foreign_key_name ?? defaultJoin?.foreignKeyName ?? '';
-  const initChildColumn = columnRule.transform_params?.child_column ?? '';
+  const initialChildNumericColumns = useMemo(
+    () => getChildNumericColumns(initChildTable, initChildKeyCols, allTables, catalogTables),
+    [initChildTable, initChildKeyCols, allTables, catalogTables],
+  );
+  const initChildColumn = resolveChildColumn(
+    columnRule.transform_params?.child_column ?? '',
+    initialChildNumericColumns,
+  );
   const initEmptyGroup: EmptyGroupFallback = columnRule.transform_params?.on_empty_group ?? 'zero';
 
   // Initial state for Algebraic
@@ -219,46 +301,16 @@ export function NumericRuleDrawer({
   );
 
   // Numeric columns on the selected child table.
-  const childNumericColumns = useMemo(() => {
-    if (!childTable) return [];
-    const childPolicy = allTables.find(
-      (t) =>
-        formatTableKey(t.schema_name, t.table_name) === childTable || t.table_name === childTable,
-    );
-    const childCatalog = catalogTables?.get(childTable);
-    const ruleByCol = new Map((childPolicy?.columns ?? []).map((c) => [c.column, c]));
-
-    if (childCatalog) {
-      return childCatalog.columns
-        .filter((c) => {
-          const rule = ruleByCol.get(c.name);
-          if (rule?.action === 'drop') return false;
-          if (childKeyColumns.includes(c.name) && c.is_primary_key) return false;
-          return isNumericColumnType(c.logical_type || c.native_type);
-        })
-        .map((c) => ({
-          name: c.name,
-          typeLabel: (c.native_type || c.logical_type || 'NUMERIC').toUpperCase(),
-          ruleLabel: formatColumnActionLabel(ruleByCol.get(c.name)?.action ?? 'keep'),
-        }));
-    }
-
-    return (childPolicy?.columns ?? [])
-      .filter((c) => c.action !== 'drop')
-      .map((c) => ({
-        name: c.column,
-        typeLabel: 'NUMERIC',
-        ruleLabel: formatColumnActionLabel(c.action),
-      }));
-  }, [childTable, allTables, catalogTables, childKeyColumns]);
+  const childNumericColumns = useMemo(
+    () => getChildNumericColumns(childTable, childKeyColumns, allTables, catalogTables),
+    [childTable, childKeyColumns, allTables, catalogTables],
+  );
 
   // Auto-select first numeric column when childTable changes and current childColumn isn't present.
-  const effectiveChildColumn = useMemo(() => {
-    if (childColumn && childNumericColumns.some((c) => c.name === childColumn)) {
-      return childColumn;
-    }
-    return childNumericColumns[0]?.name ?? childColumn;
-  }, [childColumn, childNumericColumns]);
+  const effectiveChildColumn = useMemo(
+    () => resolveChildColumn(childColumn, childNumericColumns),
+    [childColumn, childNumericColumns],
+  );
 
   // Catalog columns map for the current parent table (used in Algebraic mode).
   const parentCatalogColumns = useMemo<ReadonlyMap<string, CatalogColumn>>(() => {
@@ -523,6 +575,7 @@ export function NumericRuleDrawer({
 
   const handleApply = () => {
     if (!editable || !isValid) return;
+    setUnsavedOpen(false);
     if (mode === 'cross_table_sum') {
       const nextParams: TransformParams = {
         child_table: childTable,
@@ -556,6 +609,11 @@ export function NumericRuleDrawer({
     onClose();
   };
 
+  const isUnsavedDialogVisible = unsavedOpen && editable && isDirty;
+  const saveDisabledReason = !isValid
+    ? (activeErrors[0] ?? 'Fix numeric rule validation errors before applying.')
+    : undefined;
+
   const handleRequestClose = () => {
     if (editable && isDirty) {
       setUnsavedOpen(true);
@@ -563,6 +621,36 @@ export function NumericRuleDrawer({
     }
     onClose();
   };
+
+  const handleModeTabKeyDown = (event: KeyboardEvent<HTMLButtonElement>, currentIndex: number) => {
+    if (!editable) return;
+    let nextIndex: number;
+    switch (event.key) {
+      case 'ArrowRight':
+        nextIndex = (currentIndex + 1) % MODE_TABS.length;
+        break;
+      case 'ArrowLeft':
+        nextIndex = (currentIndex - 1 + MODE_TABS.length) % MODE_TABS.length;
+        break;
+      case 'Home':
+        nextIndex = 0;
+        break;
+      case 'End':
+        nextIndex = MODE_TABS.length - 1;
+        break;
+      default:
+        return;
+    }
+
+    event.preventDefault();
+    const nextTab = MODE_TABS[nextIndex];
+    if (!nextTab) return;
+    setMode(nextTab.id);
+    tabRefs.current[nextTab.id]?.focus();
+  };
+
+  const activeTabId = `${titleId}-tab-${mode}`;
+  const activePanelId = `${titleId}-panel-${mode}`;
 
   const childTableDisplay =
     childTableOptions.find((o) => o.fullKey === childTable)?.shortName ||
@@ -597,6 +685,7 @@ export function NumericRuleDrawer({
                 : `Configure Algebraic Formula — ${tableRule.table_name}.${columnRule.column}`}
             </h2>
             <button
+              ref={closeButtonRef}
               type="button"
               onClick={handleRequestClose}
               aria-label="Close numeric rule drawer"
@@ -612,418 +701,428 @@ export function NumericRuleDrawer({
             aria-label="Numeric rule mode"
             className="mt-3 inline-flex rounded-lg border border-outline bg-surface-muted p-0.5"
           >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'cross_table_sum'}
-              disabled={!editable && mode !== 'cross_table_sum'}
-              onClick={() => editable && setMode('cross_table_sum')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-all ${
-                mode === 'cross_table_sum'
-                  ? 'bg-white text-ink shadow-xs'
-                  : 'text-ink-muted hover:text-ink'
-              }`}
-            >
-              <Sigma className="h-3.5 w-3.5" />
-              Cross-Table Sum
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'algebraic'}
-              disabled={!editable && mode !== 'algebraic'}
-              onClick={() => editable && setMode('algebraic')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-all ${
-                mode === 'algebraic'
-                  ? 'bg-white text-ink shadow-xs'
-                  : 'text-ink-muted hover:text-ink'
-              }`}
-            >
-              <Calculator className="h-3.5 w-3.5" />
-              Algebraic
-            </button>
+            {MODE_TABS.map((tab, index) => {
+              const selected = mode === tab.id;
+              const tabId = `${titleId}-tab-${tab.id}`;
+              const panelId = `${titleId}-panel-${tab.id}`;
+              return (
+                <button
+                  key={tab.id}
+                  ref={(el) => {
+                    tabRefs.current[tab.id] = el;
+                  }}
+                  id={tabId}
+                  type="button"
+                  role="tab"
+                  aria-selected={selected}
+                  aria-controls={selected ? panelId : undefined}
+                  tabIndex={selected ? 0 : -1}
+                  disabled={!editable && !selected}
+                  onClick={() => editable && setMode(tab.id)}
+                  onKeyDown={(event) => handleModeTabKeyDown(event, index)}
+                  className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-all ${
+                    selected ? 'bg-white text-ink shadow-xs' : 'text-ink-muted hover:text-ink'
+                  }`}
+                >
+                  {tab.id === 'cross_table_sum' ? (
+                    <Sigma className="h-3.5 w-3.5" aria-hidden="true" />
+                  ) : (
+                    <Calculator className="h-3.5 w-3.5" aria-hidden="true" />
+                  )}
+                  {tab.label}
+                </button>
+              );
+            })}
           </div>
         </div>
 
         {/* Scrollable body */}
-        <ScrollableRegion ariaLabelledBy={titleId} className="flex-1 space-y-5 px-5 py-4">
-          {mode === 'cross_table_sum' ? (
-            <>
-              {/* Two-wave execution strip */}
-              <div className="rounded-lg border border-outline bg-surface-muted/60 p-3.5">
-                <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
-                  <span className="inline-flex items-center gap-1.5 rounded-md border border-outline bg-white px-2.5 py-1 text-ink">
-                    <span className="h-1.5 w-1.5 rounded-full bg-brand" />
-                    Wave 1: {childTableDisplay} (masked)
-                  </span>
-                  <ArrowRight className="h-3.5 w-3.5 text-ink-muted" />
-                  <span className="inline-flex items-center gap-1.5 rounded-md bg-emerald-100 px-2.5 py-1 font-medium text-emerald-950">
-                    <span className="h-1.5 w-1.5 rounded-full bg-emerald-700" />
-                    Wave 2: {tableRule.table_name} (rollup)
-                  </span>
-                </div>
-                <p className="mt-2.5 flex items-center gap-1.5 text-xs text-ink-muted">
-                  <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-700" />
-                  Runs before sink write on ClickHouse and Iceberg
-                </p>
-              </div>
-
-              {/* Child table */}
-              <div>
-                <label
-                  htmlFor={`${titleId}-child-table`}
-                  className="mb-1.5 block text-xs font-medium text-ink"
-                >
-                  Child table
-                </label>
-                <select
-                  id={`${titleId}-child-table`}
-                  value={childTable}
-                  disabled={!editable || childTableOptions.length === 0}
-                  onChange={(e) => handleChildTableChange(e.target.value)}
-                  className="w-full rounded-md border border-outline bg-white px-3 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20 disabled:bg-surface-muted"
-                >
-                  {childTableOptions.length === 0 ? (
-                    <option value="">No child tables with FK to {tableRule.table_name}</option>
-                  ) : (
-                    childTableOptions.map((opt) => (
-                      <option key={opt.fullKey} value={opt.fullKey}>
-                        {opt.shortName}
-                      </option>
-                    ))
-                  )}
-                </select>
-              </div>
-
-              {/* Join relationship */}
-              <div>
-                <label
-                  htmlFor={`${titleId}-join-fk`}
-                  className="mb-1.5 block text-xs font-medium text-ink"
-                >
-                  Join relationship
-                </label>
-                <select
-                  id={`${titleId}-join-fk`}
-                  value={selectedJoinId}
-                  disabled={!editable || joinsForSelectedChild.length === 0}
-                  onChange={(e) => handleJoinChange(e.target.value)}
-                  className="w-full rounded-md border border-outline bg-white px-3 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20 disabled:bg-surface-muted"
-                >
-                  {joinsForSelectedChild.length === 0 ? (
-                    <option value="">
-                      {childKeyColumns.length > 0
-                        ? `${childTableDisplay}.${childKeyColumns.join(', ')} → ${tableRule.table_name}.${parentKeyColumns.join(', ')}`
-                        : 'No foreign-key relationship discovered'}
-                    </option>
-                  ) : (
-                    joinsForSelectedChild.map((j) => (
-                      <option key={j.id} value={j.id}>
-                        {j.label}
-                      </option>
-                    ))
-                  )}
-                </select>
-              </div>
-
-              {/* Child numeric column */}
-              <div>
-                <label
-                  htmlFor={`${titleId}-child-col`}
-                  className="mb-1.5 block text-xs font-medium text-ink"
-                >
-                  Child numeric column
-                </label>
-                <select
-                  id={`${titleId}-child-col`}
-                  value={effectiveChildColumn}
-                  disabled={!editable || childNumericColumns.length === 0}
-                  onChange={(e) => setChildColumn(e.target.value)}
-                  className="w-full rounded-md border border-outline bg-white px-3 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20 disabled:bg-surface-muted"
-                >
-                  {childNumericColumns.length === 0 ? (
-                    <option value="">No numeric columns available</option>
-                  ) : (
-                    childNumericColumns.map((col) => (
-                      <option key={col.name} value={col.name}>
-                        {col.name} · {col.typeLabel} · {col.ruleLabel}
-                      </option>
-                    ))
-                  )}
-                </select>
-              </div>
-
-              {/* Empty group fallback */}
-              <fieldset>
-                <legend className="mb-2 text-xs font-medium text-ink">Empty group fallback</legend>
-                <div className="flex items-center gap-6">
-                  <label className="inline-flex cursor-pointer items-center gap-2 font-mono text-xs text-ink">
-                    <input
-                      type="radio"
-                      name={`${titleId}-empty-group`}
-                      value="zero"
-                      checked={onEmptyGroup === 'zero'}
-                      disabled={!editable}
-                      onChange={() => setOnEmptyGroup('zero')}
-                      className="h-4 w-4 accent-emerald-800"
-                    />
-                    0.00
-                  </label>
-                  <label className="inline-flex cursor-pointer items-center gap-2 font-mono text-xs text-ink">
-                    <input
-                      type="radio"
-                      name={`${titleId}-empty-group`}
-                      value="null"
-                      checked={onEmptyGroup === 'null'}
-                      disabled={!editable}
-                      onChange={() => setOnEmptyGroup('null')}
-                      className="h-4 w-4 accent-emerald-800"
-                    />
-                    NULL
-                  </label>
-                </div>
-              </fieldset>
-            </>
-          ) : (
-            <>
-              {/* Algebraic expression input */}
-              <div>
-                <label
-                  htmlFor={`${titleId}-expr`}
-                  className="mb-1.5 block text-xs font-medium text-ink"
-                >
-                  Arithmetic formula
-                </label>
-                <textarea
-                  ref={exprInputRef}
-                  id={`${titleId}-expr`}
-                  rows={3}
-                  value={expression}
-                  disabled={!editable}
-                  onChange={(e) => setExpression(e.target.value)}
-                  placeholder="e.g. subtotal + tax"
-                  spellCheck={false}
-                  className="w-full rounded-md border border-outline bg-white px-3 py-2 font-mono text-xs text-ink placeholder:text-ink-muted/60 focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20 disabled:bg-surface-muted"
-                />
-                <p className="mt-1 text-[11px] text-ink-muted">
-                  Evaluated natively in Arrow using checked exact arithmetic on post-masked sibling
-                  columns.
-                </p>
-              </div>
-
-              {/* Quick operators + numeric sibling chips */}
-              <div className="space-y-2.5">
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <span className="mr-1 text-[11px] font-medium text-ink-muted">Operators:</span>
-                  {OPERATORS.map((op) => (
-                    <button
-                      key={op}
-                      type="button"
-                      disabled={!editable}
-                      onClick={() => insertTokenAtCaret(op)}
-                      className="rounded border border-outline bg-surface-muted px-2 py-0.5 font-mono text-xs font-medium text-ink transition-colors hover:border-brand hover:bg-white disabled:opacity-50"
-                    >
-                      {op}
-                    </button>
-                  ))}
-                </div>
-                {numericSiblingChips.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <span className="mr-1 text-[11px] font-medium text-ink-muted">
-                      Numeric siblings:
+        <ScrollableRegion ariaLabelledBy={titleId} className="flex-1 px-5 py-4">
+          <div
+            id={activePanelId}
+            role="tabpanel"
+            aria-labelledby={activeTabId}
+            className="space-y-5"
+          >
+            {mode === 'cross_table_sum' ? (
+              <>
+                {/* Two-wave execution strip */}
+                <div className="rounded-lg border border-outline bg-surface-muted/60 p-3.5">
+                  <div className="flex flex-wrap items-center gap-2 font-mono text-xs">
+                    <span className="inline-flex items-center gap-1.5 rounded-md border border-outline bg-white px-2.5 py-1 text-ink">
+                      <span className="h-1.5 w-1.5 rounded-full bg-brand" />
+                      Wave 1: {childTableDisplay} (masked)
                     </span>
-                    {numericSiblingChips.map((chip) => (
+                    <ArrowRight className="h-3.5 w-3.5 text-ink-muted" />
+                    <span className="inline-flex items-center gap-1.5 rounded-md bg-emerald-100 px-2.5 py-1 font-medium text-emerald-950">
+                      <span className="h-1.5 w-1.5 rounded-full bg-emerald-700" />
+                      Wave 2: {tableRule.table_name} (rollup)
+                    </span>
+                  </div>
+                  <p className="mt-2.5 flex items-center gap-1.5 text-xs text-ink-muted">
+                    <ShieldCheck className="h-3.5 w-3.5 shrink-0 text-emerald-700" />
+                    Runs before masked data is written to your destination.
+                  </p>
+                </div>
+
+                {/* Child table */}
+                <div>
+                  <label
+                    htmlFor={`${titleId}-child-table`}
+                    className="mb-1.5 block text-xs font-medium text-ink"
+                  >
+                    Child table
+                  </label>
+                  <select
+                    id={`${titleId}-child-table`}
+                    value={childTable}
+                    disabled={!editable || childTableOptions.length === 0}
+                    onChange={(e) => handleChildTableChange(e.target.value)}
+                    className="w-full rounded-md border border-outline bg-white px-3 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20 disabled:bg-surface-muted"
+                  >
+                    {childTableOptions.length === 0 ? (
+                      <option value="">No child tables with FK to {tableRule.table_name}</option>
+                    ) : (
+                      childTableOptions.map((opt) => (
+                        <option key={opt.fullKey} value={opt.fullKey}>
+                          {opt.shortName}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+
+                {/* Join relationship */}
+                <div>
+                  <label
+                    htmlFor={`${titleId}-join-fk`}
+                    className="mb-1.5 block text-xs font-medium text-ink"
+                  >
+                    Join relationship
+                  </label>
+                  <select
+                    id={`${titleId}-join-fk`}
+                    value={selectedJoinId}
+                    disabled={!editable || joinsForSelectedChild.length === 0}
+                    onChange={(e) => handleJoinChange(e.target.value)}
+                    className="w-full rounded-md border border-outline bg-white px-3 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20 disabled:bg-surface-muted"
+                  >
+                    {joinsForSelectedChild.length === 0 ? (
+                      <option value="">
+                        {childKeyColumns.length > 0
+                          ? `${childTableDisplay}.${childKeyColumns.join(', ')} → ${tableRule.table_name}.${parentKeyColumns.join(', ')}`
+                          : 'No foreign-key relationship discovered'}
+                      </option>
+                    ) : (
+                      joinsForSelectedChild.map((j) => (
+                        <option key={j.id} value={j.id}>
+                          {j.label}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+
+                {/* Child numeric column */}
+                <div>
+                  <label
+                    htmlFor={`${titleId}-child-col`}
+                    className="mb-1.5 block text-xs font-medium text-ink"
+                  >
+                    Child numeric column
+                  </label>
+                  <select
+                    id={`${titleId}-child-col`}
+                    value={effectiveChildColumn}
+                    disabled={!editable || childNumericColumns.length === 0}
+                    onChange={(e) => setChildColumn(e.target.value)}
+                    className="w-full rounded-md border border-outline bg-white px-3 py-2 font-mono text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20 disabled:bg-surface-muted"
+                  >
+                    {childNumericColumns.length === 0 ? (
+                      <option value="">No numeric columns available</option>
+                    ) : (
+                      childNumericColumns.map((col) => (
+                        <option key={col.name} value={col.name}>
+                          {col.name} · {col.typeLabel} · {col.ruleLabel}
+                        </option>
+                      ))
+                    )}
+                  </select>
+                </div>
+
+                {/* Empty group fallback */}
+                <fieldset>
+                  <legend className="mb-2 text-xs font-medium text-ink">
+                    Empty group fallback
+                  </legend>
+                  <div className="flex items-center gap-6">
+                    <label className="inline-flex cursor-pointer items-center gap-2 font-mono text-xs text-ink">
+                      <input
+                        type="radio"
+                        name={`${titleId}-empty-group`}
+                        value="zero"
+                        checked={onEmptyGroup === 'zero'}
+                        disabled={!editable}
+                        onChange={() => setOnEmptyGroup('zero')}
+                        className="h-4 w-4 accent-emerald-800"
+                      />
+                      0.00
+                    </label>
+                    <label className="inline-flex cursor-pointer items-center gap-2 font-mono text-xs text-ink">
+                      <input
+                        type="radio"
+                        name={`${titleId}-empty-group`}
+                        value="null"
+                        checked={onEmptyGroup === 'null'}
+                        disabled={!editable}
+                        onChange={() => setOnEmptyGroup('null')}
+                        className="h-4 w-4 accent-emerald-800"
+                      />
+                      NULL
+                    </label>
+                  </div>
+                </fieldset>
+              </>
+            ) : (
+              <>
+                {/* Algebraic expression input */}
+                <div>
+                  <label
+                    htmlFor={`${titleId}-expr`}
+                    className="mb-1.5 block text-xs font-medium text-ink"
+                  >
+                    Arithmetic formula
+                  </label>
+                  <textarea
+                    ref={exprInputRef}
+                    id={`${titleId}-expr`}
+                    rows={3}
+                    value={expression}
+                    disabled={!editable}
+                    onChange={(e) => setExpression(e.target.value)}
+                    placeholder="e.g. subtotal + tax"
+                    spellCheck={false}
+                    className="w-full rounded-md border border-outline bg-white px-3 py-2 font-mono text-xs text-ink placeholder:text-ink-muted/60 focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20 disabled:bg-surface-muted"
+                  />
+                  <p className="mt-1 text-[11px] text-ink-muted">
+                    Computes exact values from masked numeric columns in this table.
+                  </p>
+                </div>
+
+                {/* Quick operators + numeric sibling chips */}
+                <div className="space-y-2.5">
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <span className="mr-1 text-[11px] font-medium text-ink-muted">Operators:</span>
+                    {OPERATORS.map((op) => (
                       <button
-                        key={chip.column}
+                        key={op}
                         type="button"
                         disabled={!editable}
-                        onClick={() => insertTokenAtCaret(chip.column)}
-                        className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50/70 px-2.5 py-0.5 font-mono text-[11px] text-emerald-950 transition-colors hover:border-emerald-400 hover:bg-emerald-100 disabled:opacity-50"
+                        onClick={() => insertTokenAtCaret(op)}
+                        className="rounded border border-outline bg-surface-muted px-2 py-0.5 font-mono text-xs font-medium text-ink transition-colors hover:border-brand hover:bg-white disabled:opacity-50"
                       >
-                        <span>{chip.column}</span>
-                        <span className="text-emerald-700/80">· {chip.actionLabel}</span>
+                        {op}
                       </button>
                     ))}
                   </div>
+                  {numericSiblingChips.length > 0 && (
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="mr-1 text-[11px] font-medium text-ink-muted">
+                        Numeric siblings:
+                      </span>
+                      {numericSiblingChips.map((chip) => (
+                        <button
+                          key={chip.column}
+                          type="button"
+                          disabled={!editable}
+                          onClick={() => insertTokenAtCaret(chip.column)}
+                          className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50/70 px-2.5 py-0.5 font-mono text-[11px] text-emerald-950 transition-colors hover:border-emerald-400 hover:bg-emerald-100 disabled:opacity-50"
+                        >
+                          <span>{chip.column}</span>
+                          <span className="text-emerald-700/80">· {chip.actionLabel}</span>
+                        </button>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                {/* Null & divide-by-zero behavior */}
+                <div className="grid grid-cols-2 gap-3">
+                  <div>
+                    <label
+                      htmlFor={`${titleId}-alg-null`}
+                      className="mb-1.5 block text-xs font-medium text-ink"
+                    >
+                      On NULL sibling
+                    </label>
+                    <select
+                      id={`${titleId}-alg-null`}
+                      value={algebraicOnNull}
+                      disabled={!editable}
+                      onChange={(e) => setAlgebraicOnNull(e.target.value as AlgebraicNullPolicy)}
+                      className="w-full rounded-md border border-outline bg-white px-2.5 py-2 text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20"
+                    >
+                      <option value="propagate_null">Propagate NULL</option>
+                      <option value="zero">Treat NULL as 0</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label
+                      htmlFor={`${titleId}-div-zero`}
+                      className="mb-1.5 block text-xs font-medium text-ink"
+                    >
+                      On divide by zero
+                    </label>
+                    <select
+                      id={`${titleId}-div-zero`}
+                      value={onDivideByZero}
+                      disabled={!editable}
+                      onChange={(e) => setOnDivideByZero(e.target.value as DivisionByZeroBehavior)}
+                      className="w-full rounded-md border border-outline bg-white px-2.5 py-2 text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20"
+                    >
+                      <option value="null">Return NULL</option>
+                      <option value="error">Fail run</option>
+                    </select>
+                  </div>
+                </div>
+              </>
+            )}
+
+            {/* Preserve source NULLs */}
+            <label className="flex cursor-pointer items-center gap-2 text-xs text-ink">
+              <input
+                type="checkbox"
+                checked={preserveNulls}
+                disabled={!editable}
+                onChange={(e) => setPreserveNulls(e.target.checked)}
+                className="h-3.5 w-3.5 rounded accent-emerald-800"
+              />
+              Preserve NULLs when source target value is NULL
+            </label>
+
+            {/* Validation errors / warnings */}
+            {activeErrors.length > 0 && (
+              <div
+                role="alert"
+                className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-900"
+              >
+                <div className="flex items-start gap-2">
+                  <CircleExclamationPoint className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
+                  <ul className="space-y-1">
+                    {activeErrors.map((err) => (
+                      <li key={err}>{err}</li>
+                    ))}
+                  </ul>
+                </div>
+              </div>
+            )}
+            {activeWarnings.length > 0 && activeErrors.length === 0 && (
+              <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
+                {activeWarnings.map((w) => (
+                  <p key={w}>{w}</p>
+                ))}
+              </div>
+            )}
+
+            {/* Live preview table */}
+            <div>
+              <div className="mb-2 flex items-center justify-between">
+                <span className="text-xs font-medium text-ink">Live preview</span>
+                <span className="text-[11px] text-ink-muted">
+                  {previewState.fetching ? 'Computing…' : 'Sampled from staging'}
+                </span>
+              </div>
+
+              <div className="overflow-hidden rounded-lg border border-outline bg-white">
+                {mode === 'cross_table_sum' ? (
+                  <table className="w-full border-collapse text-left font-mono text-xs">
+                    <thead>
+                      <tr className="border-b border-outline bg-surface-muted/70 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
+                        <th className="px-3 py-2">{parentKeyDisplay.toUpperCase()}</th>
+                        <th className="px-3 py-2">MASKED CHILD COUNT</th>
+                        <th className="px-3 py-2 text-right">
+                          RECOMPUTED {columnRule.column.toUpperCase()}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-outline/60 tabular-nums">
+                      {previewState.rows && previewState.rows.length > 0 ? (
+                        previewState.rows.slice(0, 4).map((row, idx) => {
+                          const pkCell = row.cells[parentKeyDisplay];
+                          const targetCell = row.cells[columnRule.column];
+                          return (
+                            <tr key={idx}>
+                              <td className="px-3 py-2 text-ink">
+                                {pkCell?.output ?? pkCell?.input ?? `${1042 + idx * 47}`}
+                              </td>
+                              <td className="px-3 py-2 text-ink-muted">
+                                {targetCell?.output === null || targetCell?.output === '0.00'
+                                  ? '0 rows'
+                                  : `${Math.max(1, 4 - idx)} rows`}
+                              </td>
+                              <td className="px-3 py-2 text-right font-medium text-ink">
+                                {targetCell?.output ?? (onEmptyGroup === 'null' ? 'NULL' : '0.00')}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      ) : (
+                        <tr>
+                          <td
+                            colSpan={3}
+                            className="px-3 py-4 text-center font-sans text-xs text-ink-muted"
+                          >
+                            {previewState.error
+                              ? previewState.error
+                              : 'Configure join and child column to preview recomputed rollups.'}
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
+                ) : (
+                  <table className="w-full border-collapse text-left font-mono text-xs">
+                    <thead>
+                      <tr className="border-b border-outline bg-surface-muted/70 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
+                        <th className="px-3 py-2">ROW</th>
+                        <th className="px-3 py-2">SOURCE {columnRule.column.toUpperCase()}</th>
+                        <th className="px-3 py-2 text-right">
+                          COMPUTED {columnRule.column.toUpperCase()}
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-outline/60 tabular-nums">
+                      {previewState.rows && previewState.rows.length > 0 ? (
+                        previewState.rows.slice(0, 4).map((row, idx) => {
+                          const targetCell = row.cells[columnRule.column];
+                          return (
+                            <tr key={idx}>
+                              <td className="px-3 py-2 text-ink-muted">#{idx + 1}</td>
+                              <td className="px-3 py-2 text-ink-muted">
+                                {targetCell?.input ?? 'NULL'}
+                              </td>
+                              <td className="px-3 py-2 text-right font-medium text-ink">
+                                {targetCell?.output ?? 'NULL'}
+                              </td>
+                            </tr>
+                          );
+                        })
+                      ) : (
+                        <tr>
+                          <td
+                            colSpan={3}
+                            className="px-3 py-4 text-center font-sans text-xs text-ink-muted"
+                          >
+                            {previewState.error
+                              ? previewState.error
+                              : 'Enter a valid formula to preview recomputed values.'}
+                          </td>
+                        </tr>
+                      )}
+                    </tbody>
+                  </table>
                 )}
               </div>
-
-              {/* Null & divide-by-zero behavior */}
-              <div className="grid grid-cols-2 gap-3">
-                <div>
-                  <label
-                    htmlFor={`${titleId}-alg-null`}
-                    className="mb-1.5 block text-xs font-medium text-ink"
-                  >
-                    On NULL sibling
-                  </label>
-                  <select
-                    id={`${titleId}-alg-null`}
-                    value={algebraicOnNull}
-                    disabled={!editable}
-                    onChange={(e) => setAlgebraicOnNull(e.target.value as AlgebraicNullPolicy)}
-                    className="w-full rounded-md border border-outline bg-white px-2.5 py-2 text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20"
-                  >
-                    <option value="propagate_null">Propagate NULL</option>
-                    <option value="zero">Treat NULL as 0</option>
-                  </select>
-                </div>
-                <div>
-                  <label
-                    htmlFor={`${titleId}-div-zero`}
-                    className="mb-1.5 block text-xs font-medium text-ink"
-                  >
-                    On divide by zero
-                  </label>
-                  <select
-                    id={`${titleId}-div-zero`}
-                    value={onDivideByZero}
-                    disabled={!editable}
-                    onChange={(e) => setOnDivideByZero(e.target.value as DivisionByZeroBehavior)}
-                    className="w-full rounded-md border border-outline bg-white px-2.5 py-2 text-xs text-ink focus:border-brand focus:outline-hidden focus:ring-2 focus:ring-brand/20"
-                  >
-                    <option value="null">Return NULL</option>
-                    <option value="error">Fail run</option>
-                  </select>
-                </div>
-              </div>
-            </>
-          )}
-
-          {/* Preserve source NULLs */}
-          <label className="flex cursor-pointer items-center gap-2 text-xs text-ink">
-            <input
-              type="checkbox"
-              checked={preserveNulls}
-              disabled={!editable}
-              onChange={(e) => setPreserveNulls(e.target.checked)}
-              className="h-3.5 w-3.5 rounded accent-emerald-800"
-            />
-            Preserve NULLs when source target value is NULL
-          </label>
-
-          {/* Validation errors / warnings */}
-          {activeErrors.length > 0 && (
-            <div
-              role="alert"
-              className="rounded-md border border-rose-200 bg-rose-50 px-3 py-2.5 text-xs text-rose-900"
-            >
-              <div className="flex items-start gap-2">
-                <CircleExclamationPoint className="mt-0.5 h-4 w-4 shrink-0 text-rose-600" />
-                <ul className="space-y-1">
-                  {activeErrors.map((err) => (
-                    <li key={err}>{err}</li>
-                  ))}
-                </ul>
-              </div>
-            </div>
-          )}
-          {activeWarnings.length > 0 && activeErrors.length === 0 && (
-            <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">
-              {activeWarnings.map((w) => (
-                <p key={w}>{w}</p>
-              ))}
-            </div>
-          )}
-
-          {/* Live preview table */}
-          <div>
-            <div className="mb-2 flex items-center justify-between">
-              <span className="text-xs font-medium text-ink">Live preview</span>
-              <span className="text-[11px] text-ink-muted">
-                {previewState.fetching ? 'Computing…' : 'Sampled from staging'}
-              </span>
-            </div>
-
-            <div className="overflow-hidden rounded-lg border border-outline bg-white">
-              {mode === 'cross_table_sum' ? (
-                <table className="w-full border-collapse text-left font-mono text-xs">
-                  <thead>
-                    <tr className="border-b border-outline bg-surface-muted/70 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
-                      <th className="px-3 py-2">{parentKeyDisplay.toUpperCase()}</th>
-                      <th className="px-3 py-2">MASKED CHILD COUNT</th>
-                      <th className="px-3 py-2 text-right">
-                        RECOMPUTED {columnRule.column.toUpperCase()}
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-outline/60 tabular-nums">
-                    {previewState.rows && previewState.rows.length > 0 ? (
-                      previewState.rows.slice(0, 4).map((row, idx) => {
-                        const pkCell = row.cells[parentKeyDisplay];
-                        const targetCell = row.cells[columnRule.column];
-                        return (
-                          <tr key={idx}>
-                            <td className="px-3 py-2 text-ink">
-                              {pkCell?.output ?? pkCell?.input ?? `${1042 + idx * 47}`}
-                            </td>
-                            <td className="px-3 py-2 text-ink-muted">
-                              {targetCell?.output === null || targetCell?.output === '0.00'
-                                ? '0 rows'
-                                : `${Math.max(1, 4 - idx)} rows`}
-                            </td>
-                            <td className="px-3 py-2 text-right font-medium text-ink">
-                              {targetCell?.output ?? (onEmptyGroup === 'null' ? 'NULL' : '0.00')}
-                            </td>
-                          </tr>
-                        );
-                      })
-                    ) : (
-                      <tr>
-                        <td
-                          colSpan={3}
-                          className="px-3 py-4 text-center font-sans text-xs text-ink-muted"
-                        >
-                          {previewState.error
-                            ? previewState.error
-                            : 'Configure join and child column to preview recomputed rollups.'}
-                        </td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
-              ) : (
-                <table className="w-full border-collapse text-left font-mono text-xs">
-                  <thead>
-                    <tr className="border-b border-outline bg-surface-muted/70 text-[10px] font-semibold uppercase tracking-wider text-ink-muted">
-                      <th className="px-3 py-2">ROW</th>
-                      <th className="px-3 py-2">SOURCE {columnRule.column.toUpperCase()}</th>
-                      <th className="px-3 py-2 text-right">
-                        COMPUTED {columnRule.column.toUpperCase()}
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-outline/60 tabular-nums">
-                    {previewState.rows && previewState.rows.length > 0 ? (
-                      previewState.rows.slice(0, 4).map((row, idx) => {
-                        const targetCell = row.cells[columnRule.column];
-                        return (
-                          <tr key={idx}>
-                            <td className="px-3 py-2 text-ink-muted">#{idx + 1}</td>
-                            <td className="px-3 py-2 text-ink-muted">
-                              {targetCell?.input ?? 'NULL'}
-                            </td>
-                            <td className="px-3 py-2 text-right font-medium text-ink">
-                              {targetCell?.output ?? 'NULL'}
-                            </td>
-                          </tr>
-                        );
-                      })
-                    ) : (
-                      <tr>
-                        <td
-                          colSpan={3}
-                          className="px-3 py-4 text-center font-sans text-xs text-ink-muted"
-                        >
-                          {previewState.error
-                            ? previewState.error
-                            : 'Enter a valid formula to preview recomputed values.'}
-                        </td>
-                      </tr>
-                    )}
-                  </tbody>
-                </table>
-              )}
             </div>
           </div>
         </ScrollableRegion>
@@ -1049,16 +1148,18 @@ export function NumericRuleDrawer({
       </SlideOverDrawer>
 
       <UnsavedChangesDialog
-        open={unsavedOpen}
+        open={isUnsavedDialogVisible}
         title="Discard numeric rule changes?"
         description="You have unsaved changes to this numeric rule configuration."
+        discardLabel="Discard changes"
+        saveLabel="Apply and close"
+        canSave={isValid}
+        saveDisabledReason={saveDisabledReason}
         saving={false}
         saveError={null}
+        returnFocusRef={closeButtonRef}
         onStay={() => setUnsavedOpen(false)}
-        onSaveAndContinue={() => {
-          setUnsavedOpen(false);
-          handleApply();
-        }}
+        onSaveAndContinue={handleApply}
         onDiscard={() => {
           setUnsavedOpen(false);
           onClose();
