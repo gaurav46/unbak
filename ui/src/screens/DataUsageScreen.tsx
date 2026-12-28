@@ -8,7 +8,7 @@ import {
   Search,
   X,
 } from 'lucide-react';
-import { useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { errorMessage } from '../api/client';
 import {
   useConnections,
@@ -110,6 +110,27 @@ interface UsageFilterPatch {
   sinkId?: string | null;
 }
 
+const FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
+
+type FilterAnnounceMode = 'debounced' | 'immediate';
+
+function dateRangeSummaryLabel(
+  datePreset: DateRangePreset,
+  fromDate: string,
+  toDate: string,
+): string {
+  switch (datePreset) {
+    case '7d':
+      return 'last 7 days';
+    case '30d':
+      return 'last 30 days';
+    case '90d':
+      return 'last 90 days';
+    case 'custom':
+      return fromDate && toDate ? `${fromDate} to ${toDate}` : 'custom date range';
+  }
+}
+
 export interface DataUsageScreenProps {
   pipelineId?: string;
   connectionId?: string;
@@ -144,9 +165,18 @@ export function DataUsageScreen({
   } | null>(null);
   const [retryingPipelinesError, setRetryingPipelinesError] = useState<unknown>(null);
   const [retryRequested, setRetryRequested] = useState(false);
+  const [filterAnnouncement, setFilterAnnouncement] = useState<string | null>(null);
+  const [filterAnnounceSeq, setFilterAnnounceSeq] = useState(0);
+  const pendingFilterAnnounceRef = useRef<FilterAnnounceMode | null>(null);
   const [windowAnchorMs, setWindowAnchorMs] = useState(() => Date.now());
   const downloadButtonRef = useRef<HTMLButtonElement>(null);
   const pipelineSelectRef = useRef<HTMLSelectElement>(null);
+  const customRangeErrorId = useId();
+
+  const notifyFilterChange = useCallback((mode: FilterAnnounceMode) => {
+    pendingFilterAnnounceRef.current = mode;
+    setFilterAnnounceSeq((seq) => seq + 1);
+  }, []);
 
   const customRangeInvalid =
     datePreset === 'custom' && Boolean(fromDate) && Boolean(toDate) && fromDate > toDate;
@@ -317,12 +347,14 @@ export function DataUsageScreen({
     } else {
       onFiltersChange?.({ pipelineId: null, connectionId: null, sinkId: null });
     }
+    notifyFilterChange('immediate');
   };
 
   const handleClearFilters = () => {
     armClearFiltersFocus();
     setSearchQuery('');
     onFiltersChange?.({ pipelineId: null, connectionId: null, sinkId: null });
+    notifyFilterChange('immediate');
   };
 
   const handleRefresh = () => {
@@ -693,14 +725,107 @@ export function DataUsageScreen({
     }
   };
 
+  const selectedPipelineName = useMemo(() => {
+    if (!pipelineId) return null;
+    return pipelinesQuery.data?.find((p) => p.id === activePipelineId)?.name ?? 'selected pipeline';
+  }, [activePipelineId, pipelinesQuery.data]);
+
+  const trimmedSearch = searchQuery.trim();
+
+  useEffect(() => {
+    const mode = pendingFilterAnnounceRef.current;
+    if (!mode) {
+      return;
+    }
+    if (customRangeInvalid) {
+      pendingFilterAnnounceRef.current = null;
+      return;
+    }
+    if (usageQuery.isPending || usageQuery.isFetching) {
+      return;
+    }
+    if (usageQuery.isError) {
+      pendingFilterAnnounceRef.current = null;
+      return;
+    }
+
+    const emit = () => {
+      pendingFilterAnnounceRef.current = null;
+      const singularNoun = breakdownMode === 'pipeline' ? 'pipeline' : 'table';
+      const pluralNoun = breakdownMode === 'pipeline' ? 'pipelines' : 'tables';
+      const rangeLabel = dateRangeSummaryLabel(datePreset, fromDate, toDate);
+      const searchPart = trimmedSearch ? ` matching "${trimmedSearch}"` : '';
+      const pipelinePart = selectedPipelineName ? ` in ${selectedPipelineName}` : '';
+
+      if (activeRowsCount === 0) {
+        if (trimmedSearch || pipelineId) {
+          setFilterAnnouncement(`No ${pluralNoun}${searchPart}${pipelinePart} for ${rangeLabel}.`);
+        } else {
+          const groupingLabel = breakdownMode === 'pipeline' ? 'by pipeline' : 'by table';
+          setFilterAnnouncement(`No committed runs (${groupingLabel}) for ${rangeLabel}.`);
+        }
+        return;
+      }
+
+      const noun = activeRowsCount === 1 ? singularNoun : pluralNoun;
+      setFilterAnnouncement(
+        `Showing ${activeRowsCount} ${noun}${searchPart}${pipelinePart} for ${rangeLabel}.`,
+      );
+    };
+
+    if (mode === 'immediate') {
+      emit();
+      return;
+    }
+
+    const timer = window.setTimeout(emit, FILTER_ANNOUNCE_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    activeRowsCount,
+    breakdownMode,
+    customRangeInvalid,
+    datePreset,
+    filterAnnounceSeq,
+    fromDate,
+    pipelineId,
+    selectedPipelineName,
+    toDate,
+    trimmedSearch,
+    usageQuery.isError,
+    usageQuery.isFetching,
+    usageQuery.isPending,
+  ]);
+
+  const displayedQueryError = usageQuery.isError
+    ? usageQuery.error
+    : usageQuery.isFetching
+      ? retryingError
+      : null;
+
   return (
     <div className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="space-y-1">
-          <Heading level="section">Data Usage</Heading>
-          <p className="text-sm text-slate-600">
-            Workspace row and byte volume across committed pipeline runs
-          </p>
+      <div>
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1">
+            <Heading level="section">Data Usage</Heading>
+            <p className="text-sm text-slate-600">
+              Workspace row and byte volume across committed pipeline runs
+            </p>
+          </div>
+          <ActionButton
+            ref={downloadButtonRef}
+            pending={exportUsage.isPending}
+            pendingLabel="Exporting…"
+            disabled={customRangeInvalid}
+            disabledReason="Fix the custom date range before downloading."
+            onClick={() => void handleDownloadCsv()}
+            icon={<Download className="h-4 w-4" aria-hidden="true" />}
+            data-testid="usage-download-csv-btn"
+          >
+            Download CSV
+          </ActionButton>
         </div>
         <div className="flex flex-wrap items-center gap-2">
           <span
@@ -735,25 +860,26 @@ export function DataUsageScreen({
             Download CSV
           </ActionButton>
         </div>
-      </div>
 
-      {exportNotice && (
         <LiveStatusRegion
-          message={exportNotice.message}
-          tone={exportNotice.tone}
+          message={exportNotice?.message ?? null}
+          tone={exportNotice?.tone ?? 'success'}
           onDismiss={() => setExportNotice(null)}
           dismissLabel="Dismiss usage export status"
           returnFocusRef={downloadButtonRef}
+          className="mt-4"
+          testId="usage-export-status"
+          alertTestId="usage-export-alert"
         />
-      )}
 
-      {customRangeInvalid && (
         <LiveStatusRegion
-          message="Start date must be on or before end date."
-          tone="warning"
-          variant="compact"
+          message={filterAnnouncement}
+          tone="info"
+          variant="inline"
+          className="sr-only"
+          testId="usage-filter-status"
         />
-      )}
+      </div>
 
       {hasUsageError && (
         <QueryErrorBanner
@@ -887,6 +1013,7 @@ export function DataUsageScreen({
                       setWindowAnchorMs(Date.now());
                     }
                     setDatePreset(preset.id);
+                    notifyFilterChange('immediate');
                   }}
                   data-testid={`usage-range-${preset.id}`}
                   className={
@@ -904,8 +1031,14 @@ export function DataUsageScreen({
           <div className="flex flex-wrap items-center gap-2 flex-1 justify-end min-w-0">
             <ClearableTextInput
               value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onClear={() => setSearchQuery('')}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                notifyFilterChange('debounced');
+              }}
+              onClear={() => {
+                setSearchQuery('');
+                notifyFilterChange('immediate');
+              }}
               clearLabel="Clear search filter"
               placeholder="Filter pipelines or tables..."
               aria-label="Filter pipelines or tables"
@@ -939,7 +1072,10 @@ export function DataUsageScreen({
               <button
                 type="button"
                 aria-pressed={breakdownMode === 'pipeline'}
-                onClick={() => setBreakdownMode('pipeline')}
+                onClick={() => {
+                  setBreakdownMode('pipeline');
+                  notifyFilterChange('immediate');
+                }}
                 data-testid="usage-view-pipeline"
                 className={
                   breakdownMode === 'pipeline'
@@ -952,7 +1088,10 @@ export function DataUsageScreen({
               <button
                 type="button"
                 aria-pressed={breakdownMode === 'table'}
-                onClick={() => setBreakdownMode('table')}
+                onClick={() => {
+                  setBreakdownMode('table');
+                  notifyFilterChange('immediate');
+                }}
                 data-testid="usage-view-table"
                 className={
                   breakdownMode === 'table'
@@ -1016,7 +1155,12 @@ export function DataUsageScreen({
               <input
                 type="date"
                 value={fromDate}
-                onChange={(e) => setCustomDates((prev) => ({ ...prev, fromDate: e.target.value }))}
+                onChange={(e) => {
+                  setCustomDates((prev) => ({ ...prev, fromDate: e.target.value }));
+                  notifyFilterChange('immediate');
+                }}
+                aria-invalid={customRangeInvalid || undefined}
+                aria-describedby={customRangeInvalid ? customRangeErrorId : undefined}
                 className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-indigo-600 focus:outline-hidden focus:ring-1 focus:ring-indigo-600"
                 data-testid="usage-custom-from"
               />
@@ -1026,13 +1170,26 @@ export function DataUsageScreen({
               <input
                 type="date"
                 value={toDate}
-                onChange={(e) => setCustomDates((prev) => ({ ...prev, toDate: e.target.value }))}
+                onChange={(e) => {
+                  setCustomDates((prev) => ({ ...prev, toDate: e.target.value }));
+                  notifyFilterChange('immediate');
+                }}
+                aria-invalid={customRangeInvalid || undefined}
+                aria-describedby={customRangeInvalid ? customRangeErrorId : undefined}
                 className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-indigo-600 focus:outline-hidden focus:ring-1 focus:ring-indigo-600"
                 data-testid="usage-custom-to"
               />
             </label>
           </div>
         )}
+
+        <LiveStatusRegion
+          id={customRangeErrorId}
+          message={customRangeInvalid ? 'Start date must be on or before end date.' : null}
+          tone="warning"
+          variant="compact"
+          testId="usage-custom-range-error"
+        />
       </section>
 
       {/* Breakdown table */}
