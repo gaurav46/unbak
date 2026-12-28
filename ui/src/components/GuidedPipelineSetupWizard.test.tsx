@@ -1479,4 +1479,87 @@ describe('GuidedPipelineSetupWizard', () => {
     ).not.toBeInTheDocument();
     expect(addScheduleBtn).toHaveFocus();
   });
+
+  it('forwards object_store_url when testing and registering an inline Apache Iceberg sink', async () => {
+    const user = userEvent.setup();
+    const NEW_SINK_ID = '00000000-0000-4000-8004-000000000955';
+    let testPayload: Record<string, unknown> | null = null;
+    let createPayload: Record<string, unknown> | null = null;
+    let sinks: Record<string, unknown>[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(sinks)),
+      http.post(`${API_BASE}/sinks/test`, async ({ request }) => {
+        testPayload = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json({
+          ok: true,
+          steps: [
+            {
+              name: 'Configuration valid',
+              status: 'pass',
+              message: 'Iceberg warehouse configuration is valid.',
+              latency_ms: 1,
+            },
+          ],
+        });
+      }),
+      http.post(`${API_BASE}/sinks`, async ({ request }) => {
+        createPayload = (await request.json()) as Record<string, unknown>;
+        const created = {
+          id: NEW_SINK_ID,
+          name: createPayload.name,
+          kind: createPayload.kind,
+          object_store_url: createPayload.object_store_url ?? null,
+          config: createPayload.config,
+          secret_id: createPayload.secret_id ?? null,
+          created_by: '00000000-0000-4000-8001-000000000001',
+          created_at: '2026-12-20T00:00:00Z',
+        };
+        sinks = [created];
+        return HttpResponse.json(created, { status: 201 });
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=2&connectionId=${CONN_CLINICAL}`,
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByTestId('wizard-step-2')).toBeInTheDocument();
+
+    await user.click(within(wizard).getByRole('button', { name: /register new sink/i }));
+    await user.selectOptions(await within(wizard).findByLabelText(/sink engine/i), 'iceberg');
+    await user.type(within(wizard).getByLabelText(/sink name/i), 'wizard-iceberg-lake');
+    await user.type(
+      within(wizard).getByLabelText(/object store url/i),
+      's3://synthetic-warehouse/iceberg/',
+    );
+    await user.type(within(wizard).getByLabelText(/namespace/i), 'claims_lake');
+
+    await user.click(within(wizard).getByRole('button', { name: /^test sink$/i }));
+    await waitFor(() => expect(testPayload).not.toBeNull());
+    expect(testPayload).toMatchObject({
+      kind: 'iceberg',
+      object_store_url: 's3://synthetic-warehouse/iceberg/',
+      config: { namespace: 'claims_lake' },
+    });
+
+    await user.click(within(wizard).getByRole('button', { name: /^register sink$/i }));
+    await waitFor(() => expect(createPayload).not.toBeNull());
+    expect(createPayload).toMatchObject({
+      name: 'wizard-iceberg-lake',
+      kind: 'iceberg',
+      object_store_url: 's3://synthetic-warehouse/iceberg/',
+      config: { namespace: 'claims_lake' },
+    });
+    await waitFor(() => {
+      expect(
+        within(wizard).getByRole('radio', { name: /wizard-iceberg-lake/i }),
+      ).toBeInTheDocument();
+    });
+  });
 });

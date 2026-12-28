@@ -1945,6 +1945,7 @@ async fn scoped_approver_delegation_lifecycle_and_four_eyes() {
         Some(json!({
             "name": "delegation-sink",
             "kind": "iceberg",
+            "object_store_url": "s3://lake/warehouse",
             "config": { "warehouse": "s3://lake/warehouse" }
         })),
     )

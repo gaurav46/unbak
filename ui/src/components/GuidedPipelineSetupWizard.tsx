@@ -953,6 +953,7 @@ export function GuidedPipelineSetupWizard({
       {
         kind: built.kind,
         config: built.config,
+        object_store_url: built.object_store_url,
         ...(built.secret_id ? { secret_id: built.secret_id } : {}),
         ...(built.ssh_tunnel_secret_id ? { ssh_tunnel_secret_id: built.ssh_tunnel_secret_id } : {}),
       },
@@ -982,6 +983,7 @@ export function GuidedPipelineSetupWizard({
         name: built.name,
         kind: built.kind,
         config: built.config,
+        object_store_url: built.object_store_url,
         ...(built.secret_id ? { secret_id: built.secret_id } : {}),
         ...(built.ssh_tunnel_secret_id ? { ssh_tunnel_secret_id: built.ssh_tunnel_secret_id } : {}),
       },
