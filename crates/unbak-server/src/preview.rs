@@ -4,6 +4,7 @@
 //! Previews never read production key material, never mutate saved `PolicyVersion` records,
 //! never open source database connections, and cap sample evaluation at [`MAX_PREVIEW_SAMPLES`].
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::Arc;
 
@@ -14,7 +15,9 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema};
 use sha2::{Digest, Sha256};
-use unbak_core::{ColumnMeta, SecretBytes, Sensitive, TableId, TableMeta, Zeroizing};
+use unbak_core::{
+    BudgetPermit, ByteBudget, ColumnMeta, SecretBytes, Sensitive, TableId, TableMeta, Zeroizing,
+};
 use unbak_deid::{
     CategoricalDpConfig, CategoricalDpStats, CategoricalProfiler, ContinuousProfiler,
     ContinuousProfilerConfig, DEFAULT_REFERENCE_DATE_DAYS, DeidError, MICROS_PER_DAY,
@@ -964,7 +967,7 @@ fn execute_row_aligned_preview(
     )?;
     #[cfg(test)]
     reset_continuous_group_compute_count();
-    let mut continuous_group_cache = ContinuousLinkGroupCache::default();
+    let mut continuous_group_cache = ContinuousLinkGroupCache::new()?;
     let mut evaluated_outputs: BTreeMap<String, Vec<Option<String>>> = BTreeMap::new();
     let mut results_by_col: BTreeMap<String, ColumnPreviewResult> = BTreeMap::new();
 
@@ -2121,6 +2124,12 @@ struct CachedContinuousSummaryBase {
     fitted_std_devs: Vec<Option<FiniteF64>>,
 }
 
+/// Maximum retained memory for a single preview request's [`ContinuousLinkGroupCache`].
+const CONTINUOUS_GROUP_CACHE_MAX_BYTES: usize = 8 * 1024 * 1024;
+
+/// Maximum distinct `(link_group, params, base_row_positions)` entries retained per request.
+const CONTINUOUS_GROUP_CACHE_MAX_ENTRIES: usize = 64;
+
 struct CachedContinuousLinkGroup {
     columns: Vec<String>,
     outputs: Option<Vec<ArrayRef>>,
@@ -2128,9 +2137,138 @@ struct CachedContinuousLinkGroup {
     warnings: Vec<String>,
 }
 
-#[derive(Default)]
+struct CachedContinuousLinkGroupEntry {
+    entry: CachedContinuousLinkGroup,
+    /// Holds the reserved byte budget for the lifetime of this retained cache entry.
+    _permit: BudgetPermit,
+}
+
 struct ContinuousLinkGroupCache {
-    entries: HashMap<ContinuousLinkGroupCacheKey, CachedContinuousLinkGroup>,
+    entries: HashMap<ContinuousLinkGroupCacheKey, CachedContinuousLinkGroupEntry>,
+    budget: ByteBudget,
+    max_entries: usize,
+}
+
+impl ContinuousLinkGroupCache {
+    fn new() -> Result<Self> {
+        Self::with_limits(
+            CONTINUOUS_GROUP_CACHE_MAX_BYTES,
+            CONTINUOUS_GROUP_CACHE_MAX_ENTRIES,
+        )
+    }
+
+    fn with_limits(max_bytes: usize, max_entries: usize) -> Result<Self> {
+        let budget = ByteBudget::new(max_bytes)
+            .map_err(|err| ServerError::Internal(format!("continuous cache budget: {err}")))?;
+        Ok(Self {
+            entries: HashMap::new(),
+            budget,
+            max_entries,
+        })
+    }
+
+    fn get(&self, key: &ContinuousLinkGroupCacheKey) -> Option<&CachedContinuousLinkGroup> {
+        self.entries.get(key).map(|e| &e.entry)
+    }
+
+    fn try_insert(
+        &mut self,
+        key: ContinuousLinkGroupCacheKey,
+        entry: CachedContinuousLinkGroup,
+    ) -> bool {
+        if self.entries.len() >= self.max_entries {
+            return false;
+        }
+        let estimated_bytes = estimate_cached_continuous_group_bytes(&key, &entry);
+        let Ok(Some(permit)) = self.budget.try_acquire(estimated_bytes) else {
+            return false;
+        };
+        match self.entries.entry(key) {
+            Entry::Occupied(_) => false,
+            Entry::Vacant(vacant) => {
+                vacant.insert(CachedContinuousLinkGroupEntry {
+                    entry,
+                    _permit: permit,
+                });
+                true
+            }
+        }
+    }
+}
+
+fn estimate_cached_continuous_group_bytes(
+    key: &ContinuousLinkGroupCacheKey,
+    entry: &CachedContinuousLinkGroup,
+) -> usize {
+    let mut total = std::mem::size_of::<ContinuousLinkGroupCacheKey>()
+        .saturating_add(std::mem::size_of::<CachedContinuousLinkGroupEntry>())
+        .saturating_add(key.link_group.len())
+        .saturating_add(
+            key.partition_by
+                .iter()
+                .map(|p| p.len().saturating_add(std::mem::size_of::<String>()))
+                .fold(0usize, usize::saturating_add),
+        )
+        .saturating_add(key.key_ref.as_ref().map_or(0, String::len))
+        .saturating_add(
+            key.base_row_positions
+                .len()
+                .saturating_mul(std::mem::size_of::<usize>()),
+        );
+
+    total = total.saturating_add(
+        entry
+            .columns
+            .iter()
+            .map(|c| c.len().saturating_add(std::mem::size_of::<String>()))
+            .fold(0usize, usize::saturating_add),
+    );
+    total = total.saturating_add(
+        entry
+            .warnings
+            .iter()
+            .map(|w| w.len().saturating_add(std::mem::size_of::<String>()))
+            .fold(0usize, usize::saturating_add),
+    );
+    if let Some(outputs) = &entry.outputs {
+        total = total.saturating_add(
+            outputs
+                .iter()
+                .map(|arr| {
+                    arr.get_array_memory_size()
+                        .saturating_add(std::mem::size_of::<ArrayRef>())
+                })
+                .fold(0usize, usize::saturating_add),
+        );
+    }
+    if let Some(summary) = &entry.summary_base {
+        total = total
+            .saturating_add(
+                summary
+                    .correlations
+                    .iter()
+                    .map(|c| {
+                        c.column_a
+                            .len()
+                            .saturating_add(c.column_b.len())
+                            .saturating_add(std::mem::size_of::<ContinuousCorrelationSummary>())
+                    })
+                    .fold(0usize, usize::saturating_add),
+            )
+            .saturating_add(
+                summary
+                    .fitted_means
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Option<FiniteF64>>()),
+            )
+            .saturating_add(
+                summary
+                    .fitted_std_devs
+                    .len()
+                    .saturating_mul(std::mem::size_of::<Option<FiniteF64>>()),
+            );
+    }
+    total
 }
 
 struct ContinuousPreviewParams<'a> {
@@ -2194,104 +2332,82 @@ fn build_continuous_partition_arrays(
     (partition_arrays, warnings)
 }
 
-fn parse_nullable_f64_array(
-    filtered_rows: &[&Vec<Option<String>>],
-    row_positions: &[usize],
-    ci: usize,
-) -> ArrayRef {
-    let vals: Vec<Option<f64>> = row_positions
+fn parse_nullable_f64_values(values: &[Option<&str>]) -> ArrayRef {
+    let vals: Vec<Option<f64>> = values
         .iter()
-        .map(|&r| {
-            filtered_rows[r]
-                .get(ci)
-                .and_then(|opt| opt.as_deref())
-                .and_then(|s| s.trim().parse::<f64>().ok())
+        .map(|opt| {
+            opt.and_then(|s| s.trim().parse::<f64>().ok())
                 .filter(|v| v.is_finite())
         })
         .collect();
     Arc::new(Float64Array::from(vals))
 }
 
-fn parse_nullable_int_array<T: std::str::FromStr>(
-    filtered_rows: &[&Vec<Option<String>>],
-    row_positions: &[usize],
-    ci: usize,
+fn parse_nullable_int_values<T: std::str::FromStr>(
+    values: &[Option<&str>],
 ) -> Option<Vec<Option<T>>> {
-    row_positions
+    values
         .iter()
-        .map(
-            |&r| match filtered_rows[r].get(ci).and_then(Option::as_deref) {
-                None => Some(None),
-                Some(s) => s.trim().parse::<T>().ok().map(Some),
-            },
-        )
+        .map(|opt| match opt {
+            None => Some(None),
+            Some(s) => s.trim().parse::<T>().ok().map(Some),
+        })
         .collect()
 }
 
-fn build_nullable_numeric_array_for_continuous(
-    filtered_rows: &[&Vec<Option<String>>],
-    row_positions: &[usize],
-    ci: usize,
+fn build_numeric_array_for_continuous(
+    values: &[Option<&str>],
     logical_type: &LogicalType,
 ) -> ArrayRef {
     match logical_type {
-        LogicalType::Int64 => parse_nullable_int_array::<i64>(filtered_rows, row_positions, ci)
-            .map_or_else(
-                || parse_nullable_f64_array(filtered_rows, row_positions, ci),
-                |vals| Arc::new(Int64Array::from(vals)),
-            ),
-        LogicalType::Int32 => parse_nullable_int_array::<i32>(filtered_rows, row_positions, ci)
-            .map_or_else(
-                || parse_nullable_f64_array(filtered_rows, row_positions, ci),
-                |vals| Arc::new(Int32Array::from(vals)),
-            ),
-        LogicalType::Int16 => parse_nullable_int_array::<i16>(filtered_rows, row_positions, ci)
-            .map_or_else(
-                || parse_nullable_f64_array(filtered_rows, row_positions, ci),
-                |vals| Arc::new(Int16Array::from(vals)),
-            ),
-        LogicalType::Int8 => parse_nullable_int_array::<i8>(filtered_rows, row_positions, ci)
-            .map_or_else(
-                || parse_nullable_f64_array(filtered_rows, row_positions, ci),
-                |vals| Arc::new(Int8Array::from(vals)),
-            ),
-        LogicalType::UInt8 => parse_nullable_int_array::<u8>(filtered_rows, row_positions, ci)
-            .map_or_else(
-                || parse_nullable_f64_array(filtered_rows, row_positions, ci),
-                |vals| Arc::new(UInt8Array::from(vals)),
-            ),
+        LogicalType::Int64 => parse_nullable_int_values::<i64>(values).map_or_else(
+            || parse_nullable_f64_values(values),
+            |vals| Arc::new(Int64Array::from(vals)),
+        ),
+        LogicalType::Int32 => parse_nullable_int_values::<i32>(values).map_or_else(
+            || parse_nullable_f64_values(values),
+            |vals| Arc::new(Int32Array::from(vals)),
+        ),
+        LogicalType::Int16 => parse_nullable_int_values::<i16>(values).map_or_else(
+            || parse_nullable_f64_values(values),
+            |vals| Arc::new(Int16Array::from(vals)),
+        ),
+        LogicalType::Int8 => parse_nullable_int_values::<i8>(values).map_or_else(
+            || parse_nullable_f64_values(values),
+            |vals| Arc::new(Int8Array::from(vals)),
+        ),
+        LogicalType::UInt8 => parse_nullable_int_values::<u8>(values).map_or_else(
+            || parse_nullable_f64_values(values),
+            |vals| Arc::new(UInt8Array::from(vals)),
+        ),
         LogicalType::Float32 => {
-            let parsed: Option<Vec<Option<f32>>> = row_positions
+            let parsed: Option<Vec<Option<f32>>> = values
                 .iter()
-                .map(
-                    |&r| match filtered_rows[r].get(ci).and_then(Option::as_deref) {
-                        None => Some(None),
-                        Some(s) => s
-                            .trim()
-                            .parse::<f32>()
-                            .ok()
-                            .filter(|v| v.is_finite())
-                            .map(Some),
-                    },
-                )
+                .map(|opt| match opt {
+                    None => Some(None),
+                    Some(s) => s
+                        .trim()
+                        .parse::<f32>()
+                        .ok()
+                        .filter(|v| v.is_finite())
+                        .map(Some),
+                })
                 .collect();
             parsed.map_or_else(
-                || parse_nullable_f64_array(filtered_rows, row_positions, ci),
+                || parse_nullable_f64_values(values),
                 |vals| Arc::new(Float32Array::from(vals)),
             )
         }
         LogicalType::Decimal { precision, scale } => {
-            let parsed: Option<Vec<Option<i128>>> = row_positions
+            let parsed: Option<Vec<Option<i128>>> = values
                 .iter()
-                .map(
-                    |&r| match filtered_rows[r].get(ci).and_then(Option::as_deref) {
-                        None => Some(None),
-                        Some(s) => match parse_constant_literal(logical_type, s.trim()) {
-                            Ok(ParsedConstant::Decimal128 { value, .. }) => Some(Some(value)),
-                            _ => None,
-                        },
+                .map(|opt| match opt {
+                    None => Some(None),
+                    Some(s) => match parse_constant_literal(logical_type, s.trim()) {
+                        Ok(ParsedConstant::Decimal128 { value, .. }) => Some(Some(value)),
+                        _ => None,
                     },
-                )
+                })
                 .collect();
             parsed
                 .and_then(|vals| {
@@ -2299,13 +2415,31 @@ fn build_nullable_numeric_array_for_continuous(
                         .with_precision_and_scale(*precision, *scale)
                         .ok()
                 })
-                .map_or_else(
-                    || parse_nullable_f64_array(filtered_rows, row_positions, ci),
-                    |arr| Arc::new(arr),
-                )
+                .map_or_else(|| parse_nullable_f64_values(values), |arr| Arc::new(arr))
         }
-        _ => parse_nullable_f64_array(filtered_rows, row_positions, ci),
+        _ => parse_nullable_f64_values(values),
     }
+}
+
+fn build_column_numeric_array_for_continuous(
+    filtered_rows: &[&Vec<Option<String>>],
+    row_positions: &[usize],
+    ci: usize,
+    logical_type: &LogicalType,
+) -> ArrayRef {
+    let values: Vec<Option<&str>> = row_positions
+        .iter()
+        .map(|&r| filtered_rows[r].get(ci).and_then(Option::as_deref))
+        .collect();
+    build_numeric_array_for_continuous(&values, logical_type)
+}
+
+fn build_slice_numeric_array_for_continuous(
+    inputs: &[String],
+    logical_type: &LogicalType,
+) -> ArrayRef {
+    let values: Vec<Option<&str>> = inputs.iter().map(|s| Some(s.as_str())).collect();
+    build_numeric_array_for_continuous(&values, logical_type)
 }
 
 fn collect_continuous_group_inputs(
@@ -2320,7 +2454,7 @@ fn collect_continuous_group_inputs(
                 params.bounds.1.map(FiniteF64::get),
             )],
             preserve_nulls: vec![params.preserve_nulls],
-            arrays: vec![build_typed_array_best_effort(
+            arrays: vec![build_slice_numeric_array_for_continuous(
                 params.inputs,
                 params.logical_type,
             )],
@@ -2342,7 +2476,7 @@ fn collect_continuous_group_inputs(
                 params.bounds.1.map(FiniteF64::get),
             ));
             preserve_nulls.push(params.preserve_nulls);
-            arrays.push(build_typed_array_best_effort(
+            arrays.push(build_slice_numeric_array_for_continuous(
                 params.inputs,
                 params.logical_type,
             ));
@@ -2377,7 +2511,7 @@ fn collect_continuous_group_inputs(
                 eff_params.and_then(|p| p.max).map(FiniteF64::get),
             ));
             preserve_nulls.push(eff_params.and_then(|p| p.preserve_nulls).unwrap_or(true));
-            arrays.push(build_nullable_numeric_array_for_continuous(
+            arrays.push(build_column_numeric_array_for_continuous(
                 params.filtered_rows,
                 params.row_positions,
                 ci,
@@ -2398,7 +2532,7 @@ fn collect_continuous_group_inputs(
         preserve_nulls.insert(0, params.preserve_nulls);
         arrays.insert(
             0,
-            build_typed_array_best_effort(params.inputs, params.logical_type),
+            build_slice_numeric_array_for_continuous(params.inputs, params.logical_type),
         );
     }
 
@@ -2621,18 +2755,20 @@ fn apply_continuous_preview(
         base_row_positions: params.row_positions.to_vec(),
     };
 
-    if !cache.entries.contains_key(&cache_key) {
-        let computed = compute_continuous_group(params, Some(group_name))?;
-        cache.entries.insert(cache_key.clone(), computed);
+    if let Some(entry) = cache.get(&cache_key) {
+        return Ok(extract_continuous_column_result(
+            entry,
+            params.column,
+            params.inputs,
+            warnings,
+        ));
     }
 
-    let entry = &cache.entries[&cache_key];
-    Ok(extract_continuous_column_result(
-        entry,
-        params.column,
-        params.inputs,
-        warnings,
-    ))
+    let computed = compute_continuous_group(params, Some(group_name))?;
+    let result =
+        extract_continuous_column_result(&computed, params.column, params.inputs, warnings);
+    let _ = cache.try_insert(cache_key, computed);
+    Ok(result)
 }
 
 /// Compute the transitive sibling closure for `target_columns` and return them in deterministic
@@ -10371,7 +10507,7 @@ mod tests {
             Some(FiniteF64::new(0.0).expect("min")),
             Some(FiniteF64::new(500_000.0).expect("max")),
         );
-        let mut shared_cache = ContinuousLinkGroupCache::default();
+        let mut shared_cache = ContinuousLinkGroupCache::new().expect("shared cache");
         let mut out = Vec::with_capacity(bench.col_inputs.len());
         for (name, lt, vals) in bench.col_inputs {
             let mut warnings = Vec::new();
@@ -10399,7 +10535,7 @@ mod tests {
                 filtered_rows: bench.filtered_rows,
                 source_col_index: bench.source_col_index,
             };
-            let mut ephemeral_cache = ContinuousLinkGroupCache::default();
+            let mut ephemeral_cache = ContinuousLinkGroupCache::new().expect("ephemeral cache");
             let cache = if use_shared_cache {
                 &mut shared_cache
             } else {
@@ -10413,22 +10549,71 @@ mod tests {
         out
     }
 
-    #[test]
-    fn continuous_link_group_preview_benchmark_cached_vs_uncached() {
-        const NUM_COLS: usize = 8;
-        const NUM_ROWS: usize = 256;
-        const RUNS: usize = 5;
+    struct LinkedContinuousHarness {
+        ctx: PolicyPreviewContext,
+        req: PolicyPreviewRequest,
+        row_positions: Vec<usize>,
+        entity_keys: Vec<Option<Sensitive<String>>>,
+        col_inputs: Vec<(String, LogicalType, Vec<String>)>,
+    }
 
+    fn prepare_linked_continuous_harness(
+        num_cols: usize,
+        num_rows: usize,
+    ) -> LinkedContinuousHarness {
         let (ctx, req) = build_linked_continuous_preview_fixture(
-            NUM_COLS,
-            NUM_ROWS,
+            num_cols,
+            num_rows,
             "bench_group",
             vec!["department".to_owned()],
             Some("bench_key"),
             false,
         );
-
         let table_rows = ctx.table_rows.as_ref().expect("table_rows");
+        let raw_rows = table_rows.data.rows.expose_secret();
+        let source_col_index: BTreeMap<&str, usize> = table_rows
+            .data
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| (name.as_str(), idx))
+            .collect();
+        let row_positions: Vec<usize> = (0..num_rows).collect();
+        let entity_keys: Vec<Option<Sensitive<String>>> = (0..num_rows)
+            .map(|r| Some(Sensitive::new(format!("ent-{r}"))))
+            .collect();
+        let col_inputs: Vec<(String, LogicalType, Vec<String>)> = (0..num_cols)
+            .map(|c| {
+                let name = format!("metric_{c}");
+                let ci = source_col_index[name.as_str()];
+                let lt = if c == 1 {
+                    LogicalType::Int64
+                } else {
+                    LogicalType::Float64
+                };
+                let vals = raw_rows
+                    .iter()
+                    .map(|r| r[ci].clone().expect("non-null"))
+                    .collect();
+                (name, lt, vals)
+            })
+            .collect();
+        LinkedContinuousHarness {
+            ctx,
+            req,
+            row_positions,
+            entity_keys,
+            col_inputs,
+        }
+    }
+
+    #[test]
+    fn continuous_link_group_preview_cached_vs_uncached_parity() {
+        const NUM_COLS: usize = 8;
+        const NUM_ROWS: usize = 256;
+
+        let harness = prepare_linked_continuous_harness(NUM_COLS, NUM_ROWS);
+        let table_rows = harness.ctx.table_rows.as_ref().expect("table_rows");
         let raw_rows = table_rows.data.rows.expose_secret();
         let filtered_rows: Vec<&Vec<Option<String>>> = raw_rows.iter().collect();
         let source_col_index: BTreeMap<&str, usize> = table_rows
@@ -10438,38 +10623,17 @@ mod tests {
             .enumerate()
             .map(|(idx, name)| (name.as_str(), idx))
             .collect();
-        let row_positions: Vec<usize> = (0..NUM_ROWS).collect();
-        let entity_keys: Vec<Option<Sensitive<String>>> = (0..NUM_ROWS)
-            .map(|r| Some(Sensitive::new(format!("ent-{r}"))))
-            .collect();
-        let col_inputs: Vec<(String, LogicalType, Vec<String>)> = (0..NUM_COLS)
-            .map(|c| {
-                let name = format!("metric_{c}");
-                let ci = source_col_index[name.as_str()];
-                let lt = if c == 1 {
-                    LogicalType::Int64
-                } else {
-                    LogicalType::Float64
-                };
-                let vals = filtered_rows
-                    .iter()
-                    .map(|r| r[ci].clone().expect("non-null"))
-                    .collect();
-                (name, lt, vals)
-            })
-            .collect();
 
         let bench = LinkedContinuousBenchInputs {
-            ctx: &ctx,
-            table_rule: &req.table_rule,
-            col_inputs: &col_inputs,
+            ctx: &harness.ctx,
+            table_rule: &harness.req.table_rule,
+            col_inputs: &harness.col_inputs,
             filtered_rows: &filtered_rows,
             source_col_index: &source_col_index,
-            row_positions: &row_positions,
-            entity_keys: &entity_keys,
+            row_positions: &harness.row_positions,
+            entity_keys: &harness.entity_keys,
         };
 
-        // Verify exact output parity and computation counts first.
         reset_continuous_group_compute_count();
         let uncached_out = run_linked_continuous_bench_pass(&bench, false);
         assert_eq!(last_continuous_group_computations(), NUM_COLS);
@@ -10482,7 +10646,40 @@ mod tests {
             "cached and uncached linked continuous outputs must match identically"
         );
 
-        // Interleaved A/B timing across RUNS iterations.
+        let e2e = execute_policy_preview(&harness.req, &harness.ctx).expect("e2e preview succeeds");
+        assert_eq!(last_continuous_group_computations(), 1);
+        assert_eq!(e2e.columns.len(), NUM_COLS + 1);
+    }
+
+    #[test]
+    #[ignore = "wall-clock timing assertion can flake under CI load"]
+    fn continuous_link_group_preview_cached_faster_than_uncached() {
+        const NUM_COLS: usize = 8;
+        const NUM_ROWS: usize = 256;
+        const RUNS: usize = 5;
+
+        let harness = prepare_linked_continuous_harness(NUM_COLS, NUM_ROWS);
+        let table_rows = harness.ctx.table_rows.as_ref().expect("table_rows");
+        let raw_rows = table_rows.data.rows.expose_secret();
+        let filtered_rows: Vec<&Vec<Option<String>>> = raw_rows.iter().collect();
+        let source_col_index: BTreeMap<&str, usize> = table_rows
+            .data
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| (name.as_str(), idx))
+            .collect();
+
+        let bench = LinkedContinuousBenchInputs {
+            ctx: &harness.ctx,
+            table_rule: &harness.req.table_rule,
+            col_inputs: &harness.col_inputs,
+            filtered_rows: &filtered_rows,
+            source_col_index: &source_col_index,
+            row_positions: &harness.row_positions,
+            entity_keys: &harness.entity_keys,
+        };
+
         let mut uncached_us = Vec::with_capacity(RUNS);
         let mut cached_us = Vec::with_capacity(RUNS);
         for _ in 0..RUNS {
@@ -10500,23 +10697,229 @@ mod tests {
         cached_us.sort_unstable();
         let median_uncached = uncached_us[RUNS / 2];
         let median_cached = cached_us[RUNS / 2];
-        eprintln!(
-            "continuous_link_group_preview_benchmark (K={NUM_COLS}, R={NUM_ROWS}, runs={RUNS}): \
-             uncached median={median_uncached}us (range {}..={}us) -> \
-             cached median={median_cached}us (range {}..={}us)",
-            uncached_us[0],
-            uncached_us[RUNS - 1],
-            cached_us[0],
-            cached_us[RUNS - 1],
-        );
         assert!(
             median_cached < median_uncached,
             "expected cached median ({median_cached}us) < uncached median ({median_uncached}us)"
         );
+    }
 
-        // Also verify end-to-end execute_policy_preview uses single-pass caching.
-        let e2e = execute_policy_preview(&req, &ctx).expect("e2e preview succeeds");
-        assert_eq!(last_continuous_group_computations(), 1);
-        assert_eq!(e2e.columns.len(), NUM_COLS + 1);
+    #[test]
+    fn continuous_link_group_parsing_parity_is_order_independent() {
+        let (mut ctx, req) = build_linked_continuous_preview_fixture(
+            3,
+            32,
+            "parity_group",
+            vec!["department".to_owned()],
+            Some("parity_key"),
+            false,
+        );
+        // Set column 2 to Decimal(10, 2) and pad all numeric cells with whitespace so any
+        // trigger-vs-sibling parser divergence would change the cached Arrow inputs.
+        if let Some(meta) = ctx.catalog_columns.get_mut("metric_2") {
+            meta.logical_type = "decimal(10,2)".to_owned();
+        }
+        if let Some(table_rows) = ctx.table_rows.as_mut() {
+            let rows = table_rows.data.rows.expose_secret();
+            let padded: Vec<Vec<Option<String>>> = rows
+                .iter()
+                .enumerate()
+                .map(|(r, row)| {
+                    vec![
+                        row[0].clone(),
+                        row[1].as_ref().map(|v| format!("  {v}  ")),
+                        row[2].as_ref().map(|v| format!(" {v} ")),
+                        Some(format!("  {}.{:02}  ", 100 + r * 5, (r * 7) % 100)),
+                    ]
+                })
+                .collect();
+            Arc::get_mut(&mut table_rows.data)
+                .expect("unique sample rows")
+                .rows = Sensitive::new(Zeroizing::new(padded));
+        }
+
+        let table_rows = ctx.table_rows.as_ref().expect("table_rows");
+        let raw_rows = table_rows.data.rows.expose_secret();
+        let filtered_rows: Vec<&Vec<Option<String>>> = raw_rows.iter().collect();
+        let source_col_index: BTreeMap<&str, usize> = table_rows
+            .data
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| (name.as_str(), idx))
+            .collect();
+        let row_positions: Vec<usize> = (0..32).collect();
+        let entity_keys: Vec<Option<Sensitive<String>>> = (0..32)
+            .map(|r| Some(Sensitive::new(format!("ent-{r}"))))
+            .collect();
+        let col_specs: Vec<(String, LogicalType, Vec<String>)> = [
+            ("metric_0", LogicalType::Float64),
+            ("metric_1", LogicalType::Int64),
+            (
+                "metric_2",
+                LogicalType::Decimal {
+                    precision: 10,
+                    scale: 2,
+                },
+            ),
+        ]
+        .into_iter()
+        .map(|(name, lt)| {
+            let ci = source_col_index[name];
+            let vals = raw_rows
+                .iter()
+                .map(|r| r[ci].clone().expect("non-null"))
+                .collect();
+            (name.to_owned(), lt, vals)
+        })
+        .collect();
+
+        let run_order = |order: [usize; 3]| -> BTreeMap<String, Vec<Option<String>>> {
+            let partition_by = vec!["department".to_owned()];
+            let entity_type = EntityType::Patient;
+            let bounds = (
+                Some(FiniteF64::new(0.0).expect("min")),
+                Some(FiniteF64::new(500_000.0).expect("max")),
+            );
+            reset_continuous_group_compute_count();
+            let mut cache = ContinuousLinkGroupCache::new().expect("cache");
+            let mut outputs = BTreeMap::new();
+            for idx in order {
+                let (name, lt, vals) = &col_specs[idx];
+                let mut warnings = Vec::new();
+                let params = ContinuousPreviewParams {
+                    policy_id: ctx.policy_id,
+                    table_ref: "hr.compensation",
+                    column: name,
+                    logical_type: lt,
+                    entity_type: &entity_type,
+                    link_group: Some("parity_group"),
+                    partition_by: &partition_by,
+                    max_partitions: Some(16),
+                    bounds,
+                    differential_privacy: false,
+                    epsilon: None,
+                    min_partition_size: None,
+                    key_ref: Some("parity_key"),
+                    preserve_nulls: true,
+                    table_rule: &req.table_rule,
+                    catalog_columns: &ctx.catalog_columns,
+                    row_rule_index: None,
+                    inputs: vals,
+                    entity_keys: &entity_keys,
+                    row_positions: &row_positions,
+                    filtered_rows: &filtered_rows,
+                    source_col_index: &source_col_index,
+                };
+                let (pairs, _) = apply_continuous_preview(&params, &mut cache, &mut warnings)
+                    .expect("preview succeeds");
+                assert!(warnings.is_empty(), "unexpected warnings: {warnings:?}");
+                outputs.insert(name.clone(), pairs.into_iter().map(|p| p.output).collect());
+            }
+            assert_eq!(last_continuous_group_computations(), 1);
+            outputs
+        };
+
+        let forward = run_order([0, 1, 2]);
+        let reverse = run_order([2, 1, 0]);
+        for col in ["metric_0", "metric_1", "metric_2"] {
+            assert!(
+                forward[col].iter().all(Option::is_some),
+                "expected non-null outputs for {col}"
+            );
+            assert_eq!(
+                forward[col], reverse[col],
+                "cached output for {col} must not depend on which sibling ran first"
+            );
+        }
+    }
+
+    #[test]
+    fn continuous_link_group_cache_enforces_byte_budget_and_entry_cap() {
+        let harness = prepare_linked_continuous_harness(2, 64);
+        let table_rows = harness.ctx.table_rows.as_ref().expect("table_rows");
+        let raw_rows = table_rows.data.rows.expose_secret();
+        let filtered_rows: Vec<&Vec<Option<String>>> = raw_rows.iter().collect();
+        let source_col_index: BTreeMap<&str, usize> = table_rows
+            .data
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(idx, name)| (name.as_str(), idx))
+            .collect();
+        let partition_by = vec!["department".to_owned()];
+        let entity_type = EntityType::Patient;
+        let bounds = (
+            Some(FiniteF64::new(0.0).expect("min")),
+            Some(FiniteF64::new(500_000.0).expect("max")),
+        );
+
+        let make_params = |col_idx: usize, max_partitions: usize| ContinuousPreviewParams {
+            policy_id: harness.ctx.policy_id,
+            table_ref: "hr.compensation",
+            column: &harness.col_inputs[col_idx].0,
+            logical_type: &harness.col_inputs[col_idx].1,
+            entity_type: &entity_type,
+            link_group: Some("bench_group"),
+            partition_by: &partition_by,
+            max_partitions: Some(max_partitions),
+            bounds,
+            differential_privacy: false,
+            epsilon: None,
+            min_partition_size: None,
+            key_ref: Some("bench_key"),
+            preserve_nulls: true,
+            table_rule: &harness.req.table_rule,
+            catalog_columns: &harness.ctx.catalog_columns,
+            row_rule_index: None,
+            inputs: &harness.col_inputs[col_idx].2,
+            entity_keys: &harness.entity_keys,
+            row_positions: &harness.row_positions,
+            filtered_rows: &filtered_rows,
+            source_col_index: &source_col_index,
+        };
+
+        // Measure one entry's accounted bytes using an unconstrained cache.
+        let mut probe_cache = ContinuousLinkGroupCache::new().expect("probe cache");
+        let mut warnings = Vec::new();
+        let _ = apply_continuous_preview(&make_params(0, 16), &mut probe_cache, &mut warnings)
+            .expect("probe preview");
+        let single_entry_bytes = probe_cache.budget.stats().in_use;
+        assert!(single_entry_bytes > 0);
+
+        // 1) ByteBudget cap: allow 1 entry, reject the 2nd distinct key without failing preview.
+        let budget_cap = single_entry_bytes.saturating_add(single_entry_bytes / 2);
+        let budget_handle = {
+            let mut bounded_cache =
+                ContinuousLinkGroupCache::with_limits(budget_cap, 16).expect("bounded cache");
+            let budget_ref = bounded_cache.budget.clone();
+
+            let (pairs_a, _) =
+                apply_continuous_preview(&make_params(0, 16), &mut bounded_cache, &mut warnings)
+                    .expect("first entry succeeds");
+            assert_eq!(pairs_a.len(), 64);
+            assert_eq!(bounded_cache.entries.len(), 1);
+            assert_eq!(budget_ref.stats().in_use, single_entry_bytes);
+
+            let (pairs_b, _) =
+                apply_continuous_preview(&make_params(0, 8), &mut bounded_cache, &mut warnings)
+                    .expect("second entry falls back cleanly when budget is full");
+            assert_eq!(pairs_b.len(), 64);
+            assert_eq!(bounded_cache.entries.len(), 1);
+            assert!(budget_ref.stats().in_use <= budget_cap);
+            assert!(budget_ref.stats().rejections >= 1);
+            budget_ref
+        };
+        // Dropping the cache releases all retained permits.
+        assert_eq!(budget_handle.stats().in_use, 0);
+
+        // 2) Entry-count cap: max_entries = 1 retains only the first distinct key.
+        let mut entry_capped =
+            ContinuousLinkGroupCache::with_limits(CONTINUOUS_GROUP_CACHE_MAX_BYTES, 1)
+                .expect("entry capped cache");
+        let _ = apply_continuous_preview(&make_params(0, 16), &mut entry_capped, &mut warnings)
+            .expect("first entry");
+        let _ = apply_continuous_preview(&make_params(0, 8), &mut entry_capped, &mut warnings)
+            .expect("second entry uncached");
+        assert_eq!(entry_capped.entries.len(), 1);
     }
 }
