@@ -2900,7 +2900,7 @@ describe('UserManagementScreen (Users, Custom Roles & Permissions)', () => {
     }
     for (const cb of createDisabled) {
       expect(cb).not.toHaveAttribute('aria-invalid');
-      expect(cb).not.toHaveAttribute('aria-describedby');
+      expect(cb).toHaveAttribute('aria-describedby', 'create-user-non-delegable-roles-note');
     }
 
     // Close Create form before editing an existing user.

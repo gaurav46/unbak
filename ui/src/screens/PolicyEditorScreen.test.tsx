@@ -5356,7 +5356,14 @@ describe('PolicyEditorScreen', () => {
     await user.click(await screen.findByRole('checkbox', { name: /select column mrn/i }));
     const bulkBar = screen.getByRole('region', { name: /bulk column actions/i });
     const bulkActionSelect = within(bulkBar).getByLabelText(/bulk action/i);
-    for (const action of ['keep', 'generalize', 'cast', 'noise', 'categorical']) {
+    for (const action of [
+      'keep',
+      'generalize',
+      'cast',
+      'find_and_replace',
+      'noise',
+      'event_timestamps',
+    ]) {
       expect(
         within(bulkActionSelect).getByRole('option', { name: new RegExp(`^${action}\\b`) }),
       ).toBeDisabled();
@@ -5373,7 +5380,14 @@ describe('PolicyEditorScreen', () => {
     await user.selectOptions(within(rowRulesSection).getByLabelText(/row rule kind/i), 'when');
     await user.selectOptions(within(rowRulesSection).getByLabelText(/override column/i), 'mrn');
     const overrideActionSelect = within(rowRulesSection).getByLabelText(/override action/i);
-    for (const action of ['keep', 'generalize', 'cast', 'noise', 'categorical']) {
+    for (const action of [
+      'keep',
+      'generalize',
+      'cast',
+      'find_and_replace',
+      'noise',
+      'event_timestamps',
+    ]) {
       expect(
         within(overrideActionSelect).getByRole('option', { name: new RegExp(`^${action}\\b`) }),
       ).toBeDisabled();

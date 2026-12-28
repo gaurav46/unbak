@@ -1063,6 +1063,7 @@ mod tests {
                 "notifications:manage",
                 "pipelines:dry_run",
                 "pipelines:manage",
+                "runs:diagnostic_logs",
                 "runs:execute",
             ]
         );
