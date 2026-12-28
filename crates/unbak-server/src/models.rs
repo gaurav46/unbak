@@ -2652,6 +2652,8 @@ pub enum ColumnAction {
     CharacterScramble,
     /// Ordered regular expression masking with per-capture-group leaf sub-generators.
     RegexMask,
+    /// Substring or linear-time regex find-and-replace leaving unmatched rows and `NULL`s intact.
+    FindAndReplace,
     /// Numeric perturbation (`additive` or `multiplicative`) with optional bounds and keyed consistency.
     Noise,
     /// Fixed typed constant literal replacement with optional null preservation.
@@ -2670,7 +2672,7 @@ pub enum ColumnAction {
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 20] = [
+    pub const ALL: [Self; 21] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -2684,6 +2686,7 @@ impl ColumnAction {
         Self::XmlMask,
         Self::CharacterScramble,
         Self::RegexMask,
+        Self::FindAndReplace,
         Self::Noise,
         Self::Constant,
         Self::Categorical,
@@ -2709,6 +2712,7 @@ impl ColumnAction {
             Self::XmlMask => "xml_mask",
             Self::CharacterScramble => "character_scramble",
             Self::RegexMask => "regex_mask",
+            Self::FindAndReplace => "find_and_replace",
             Self::Noise => "noise",
             Self::Constant => "constant",
             Self::Categorical => "categorical",
@@ -2920,6 +2924,15 @@ pub struct TransformParams {
     /// Fallback behavior when no ordered rule in `regex_rules` matches a non-null cell (default: `null`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_no_match: Option<NoMatchFallback>,
+    /// Non-empty literal substring or regular expression pattern to search for in `find_and_replace`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub find: Option<String>,
+    /// Replacement string for `find_and_replace` (defaults to `""` to delete matches; literal even in regex mode).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replace: Option<String>,
+    /// Interpret `find` as a linear-time Rust `regex` pattern when `true` (default: `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_regex: Option<bool>,
     /// Perturbation mode for `noise` (`additive` or `multiplicative`, default: `additive`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub noise_mode: Option<NoiseMode>,
@@ -2987,6 +3000,9 @@ impl TransformParams {
             && self.regex_rules.is_none()
             && self.replace_all.is_none()
             && self.on_no_match.is_none()
+            && self.find.is_none()
+            && self.replace.is_none()
+            && self.use_regex.is_none()
             && self.noise_mode.is_none()
             && self.scale.is_none()
             && self.min.is_none()
@@ -8460,13 +8476,14 @@ mod tests {
                 ColumnAction::XmlMask => 10,
                 ColumnAction::CharacterScramble => 11,
                 ColumnAction::RegexMask => 12,
-                ColumnAction::Noise => 13,
-                ColumnAction::Constant => 14,
-                ColumnAction::Categorical => 15,
-                ColumnAction::CustomCategorical => 16,
-                ColumnAction::SequentialInteger => 17,
-                ColumnAction::RandomNumber => 18,
-                ColumnAction::Template => 19,
+                ColumnAction::FindAndReplace => 13,
+                ColumnAction::Noise => 14,
+                ColumnAction::Constant => 15,
+                ColumnAction::Categorical => 16,
+                ColumnAction::CustomCategorical => 17,
+                ColumnAction::SequentialInteger => 18,
+                ColumnAction::RandomNumber => 19,
+                ColumnAction::Template => 20,
             }
         }
 

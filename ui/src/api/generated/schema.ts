@@ -2802,7 +2802,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "template";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "template";
         ColumnFkInheritanceDto: {
             conflict_reason?: string | null;
             constraint_name: string;
@@ -4930,6 +4930,7 @@ export interface components {
         TransformParams: {
             consistent?: boolean | null;
             consistent_with?: string | null;
+            find?: string | null;
             format_preserving?: boolean | null;
             generalize_over_89?: boolean | null;
             keep_last?: number | null;
@@ -4951,6 +4952,7 @@ export interface components {
             preserve_case?: boolean | null;
             preserve_nulls?: boolean | null;
             regex_rules?: components["schemas"]["RegexRuleParam"][] | null;
+            replace?: string | null;
             replace_all?: boolean | null;
             scale?: number | null;
             /** Format: int64 */
@@ -4959,6 +4961,7 @@ export interface components {
             step?: number | null;
             target_type?: components["schemas"]["LogicalTypeParam"] | null;
             template?: string | null;
+            use_regex?: boolean | null;
             value?: string | null;
             values?: components["schemas"]["CustomCategoryValue"][] | null;
         };

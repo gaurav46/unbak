@@ -37,6 +37,7 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   xml_mask: 'XML Mask',
   character_scramble: 'Character Scramble',
   regex_mask: 'Regex Mask',
+  find_and_replace: 'Find and Replace',
   noise: 'Noise',
   constant: 'Constant',
   categorical: 'Categorical',

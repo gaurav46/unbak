@@ -801,6 +801,7 @@ const fn rule_kind_label(rule: &ColumnRule) -> &'static str {
         ColumnRule::JsonMask { .. } => "json_mask",
         ColumnRule::XmlMask { .. } => "xml_mask",
         ColumnRule::RegexMask { .. } => "regex_mask",
+        ColumnRule::FindAndReplace { .. } => "find_and_replace",
         ColumnRule::Noise { .. } => "noise",
         ColumnRule::Constant { .. } => "constant",
         ColumnRule::Categorical { .. } => "categorical",

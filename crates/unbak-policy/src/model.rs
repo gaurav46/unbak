@@ -667,6 +667,23 @@ pub enum ColumnRule {
         #[serde(default)]
         on_no_match: NoMatchFallback,
     },
+    /// Replace all non-overlapping occurrences of a literal substring or linear-time regular
+    /// expression while leaving unmatched rows and `NULL` cells intact.
+    ///
+    /// Forbidden on `phi.direct`, `free_text_possible_phi`, and `secret` columns in `lower-env`
+    /// because unmatched cells pass through unchanged.
+    FindAndReplace {
+        /// Non-empty literal substring or regular expression pattern to search for.
+        find: String,
+        /// Replacement string (may be empty to delete matched substrings; treated literally even
+        /// when `use_regex` is `true`).
+        #[serde(default)]
+        replace: String,
+        /// Interpret `find` as a linear-time Rust `regex` pattern when `true`, or a literal
+        /// substring when `false` (default: `false`).
+        #[serde(default)]
+        use_regex: bool,
+    },
     /// Numeric perturbation (`additive` or `multiplicative`) preserving realistic distributions
     /// on integer, floating-point, and `Decimal` columns.
     Noise {

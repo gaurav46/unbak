@@ -14688,6 +14688,23 @@ function mockTransformSamples(
         const formatted = decimals > 0 ? rawVal.toFixed(decimals) : String(Math.floor(rawVal));
         return { input, output: formatted };
       }
+      case 'find_and_replace': {
+        const find = params?.find ?? '';
+        const replace = params?.replace ?? '';
+        if (!find) {
+          return { input, output: input };
+        }
+        if (params?.use_regex) {
+          try {
+            const re = new RegExp(find, 'g');
+            // Use replacer function so `$` sequences in `replace` stay literal (matching regex::NoExpand).
+            return { input, output: input.replace(re, () => replace) };
+          } catch {
+            return { input, output: null };
+          }
+        }
+        return { input, output: input.split(find).join(replace) };
+      }
       case 'regex_mask': {
         const rules = params?.regex_rules ?? [];
         const replaceAll = params?.replace_all !== false;

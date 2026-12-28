@@ -1499,6 +1499,9 @@ export function validateTransformParams(
     if (action === 'regex_mask') {
       return `${context}: \`regex_mask\` requires at least one regex rule`;
     }
+    if (action === 'find_and_replace') {
+      return `${context}: \`find_and_replace\` requires non-empty \`transform_params.find\``;
+    }
     if (action === 'custom_categorical') {
       return `${context}: \`custom_categorical\` requires \`transform_params.values\` with at least one category value`;
     }
@@ -1529,6 +1532,8 @@ export function validateTransformParams(
     params.regex_rules !== undefined ||
     params.replace_all !== undefined ||
     params.on_no_match !== undefined;
+  const hasFindAndReplace =
+    params.find !== undefined || params.replace !== undefined || params.use_regex !== undefined;
   const hasNoiseOnly = params.noise_mode !== undefined || params.scale !== undefined;
   const hasRangeBounds = params.min !== undefined || params.max !== undefined;
   const hasConstantOnly = params.value !== undefined;
@@ -1573,6 +1578,9 @@ export function validateTransformParams(
   }
   if (hasRegexMask && action !== 'regex_mask') {
     return `${context}: regex_mask parameters (\`regex_rules\`, \`replace_all\`, \`on_no_match\`) are only valid for action \`regex_mask\`, not \`${action}\``;
+  }
+  if (hasFindAndReplace && action !== 'find_and_replace') {
+    return `${context}: find_and_replace parameters (\`find\`, \`replace\`, \`use_regex\`) are only valid for action \`find_and_replace\`, not \`${action}\``;
   }
   if (hasNoiseOnly && action !== 'noise') {
     return `${context}: noise parameters (\`noise_mode\`, \`scale\`) are only valid for action \`noise\`, not \`${action}\``;
@@ -1796,6 +1804,22 @@ export function validateTransformParams(
           `${context}.regex_rules[${i}].groups[${g}]`,
         );
         if (grpErr) return grpErr;
+      }
+    }
+  }
+  if (action === 'find_and_replace') {
+    const find = params.find ?? '';
+    if (find.length === 0) {
+      return `${context}: \`find_and_replace\` \`find\` must be non-empty`;
+    }
+    if (params.use_regex) {
+      if (new TextEncoder().encode(find).length > 1024) {
+        return `${context}: \`find_and_replace\` regex pattern exceeds maximum of 1024 bytes`;
+      }
+      try {
+        new RegExp(find, 'g');
+      } catch (err) {
+        return `${context}: invalid \`find_and_replace\` regex pattern: ${String(err)}`;
       }
     }
   }

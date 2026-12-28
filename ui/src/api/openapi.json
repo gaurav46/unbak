@@ -1312,6 +1312,7 @@
           "xml_mask",
           "character_scramble",
           "regex_mask",
+          "find_and_replace",
           "noise",
           "constant",
           "categorical",
@@ -10369,6 +10370,13 @@
               "null"
             ]
           },
+          "find": {
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "format_preserving": {
             "type": [
               "boolean",
@@ -10555,6 +10563,12 @@
               }
             ]
           },
+          "replace": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "replace_all": {
             "type": [
               "boolean",
@@ -10597,6 +10611,12 @@
             "maxLength": 4096,
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "use_regex": {
+            "type": [
+              "boolean",
               "null"
             ]
           },

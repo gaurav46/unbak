@@ -46,6 +46,7 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'xml_mask',
   'character_scramble',
   'regex_mask',
+  'find_and_replace',
   'noise',
   'constant',
   'categorical',
@@ -104,6 +105,9 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'regex_rules',
   'replace_all',
   'on_no_match',
+  'find',
+  'replace',
+  'use_regex',
   'noise_mode',
   'scale',
   'min',
@@ -613,6 +617,33 @@ function validateTransformParams(
     }
     params.on_no_match = raw.on_no_match as NoMatchFallback;
   }
+  if (raw.find !== undefined && raw.find !== null) {
+    if (typeof raw.find !== 'string') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.find for ${context}: expected a string.`,
+      };
+    }
+    params.find = raw.find;
+  }
+  if (raw.replace !== undefined && raw.replace !== null) {
+    if (typeof raw.replace !== 'string') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.replace for ${context}: expected a string.`,
+      };
+    }
+    params.replace = raw.replace;
+  }
+  if (raw.use_regex !== undefined && raw.use_regex !== null) {
+    if (typeof raw.use_regex !== 'boolean') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.use_regex for ${context}: expected a boolean.`,
+      };
+    }
+    params.use_regex = raw.use_regex;
+  }
   if (raw.noise_mode !== undefined && raw.noise_mode !== null) {
     if (typeof raw.noise_mode !== 'string' || !NOISE_MODE_SET.has(raw.noise_mode)) {
       return {
@@ -972,6 +1003,12 @@ function validateRowRule(
             error: `Row override on ${tableKey}.${trimmedCol} with action "regex_mask" requires an override object with transform_params.regex_rules.`,
           };
         }
+        if (rawOverride === 'find_and_replace') {
+          return {
+            ok: false,
+            error: `Row override on ${tableKey}.${trimmedCol} with action "find_and_replace" requires an override object with non-empty transform_params.find.`,
+          };
+        }
         columnOverrides[trimmedCol] = rawOverride as ColumnAction;
       } else if (isRecord(rawOverride)) {
         for (const key of Object.keys(rawOverride)) {
@@ -1036,6 +1073,12 @@ function validateRowRule(
           return {
             ok: false,
             error: `Row override on ${tableKey}.${trimmedCol} with action "regex_mask" requires transform_params.regex_rules with at least one regex rule.`,
+          };
+        }
+        if (action === 'find_and_replace' && !paramsRes.value?.find) {
+          return {
+            ok: false,
+            error: `Row override on ${tableKey}.${trimmedCol} with action "find_and_replace" requires non-empty transform_params.find.`,
           };
         }
         const spec: RowColumnOverrideSpec = {
