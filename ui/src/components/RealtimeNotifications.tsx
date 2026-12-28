@@ -45,6 +45,7 @@ const SCREEN_LABELS: Record<ScreenId, string> = {
   users: 'Users & Access',
   alerts: 'Alerts & Webhooks',
   security: 'Audit Log',
+  usage: 'Data Usage',
   system: 'System Status',
   account: 'Account Settings',
 };

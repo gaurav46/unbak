@@ -5255,7 +5255,7 @@ describe('TransformPresetDrawer', () => {
     expect(actionSelect).toHaveFocus();
     expect(actionSelect).not.toHaveAttribute('aria-invalid');
     const hint = within(dialog).getByText(
-      /blocked in lower-env: keep, generalize, cast, noise, categorical/i,
+      /blocked in lower-env: keep, generalize, cast, find_and_replace, noise, categorical/i,
     );
     expect(actionSelect).toHaveAttribute('aria-describedby', hint.id);
   });

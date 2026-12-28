@@ -102,6 +102,9 @@ export type CustomCategoryValue = Schemas['CustomCategoryValue'];
 export type GeneralizeMode = Schemas['GeneralizeMode'];
 export type NoiseMode = Schemas['NoiseMode'];
 export type NullReferenceBehavior = Schemas['NullReferenceBehavior'];
+export type AlgebraicNullPolicy = Schemas['AlgebraicNullPolicy'];
+export type DivisionByZeroBehavior = Schemas['DivisionByZeroBehavior'];
+export type EmptyGroupFallback = Schemas['EmptyGroupFallback'];
 export type LogicalTypeParam = Schemas['LogicalTypeParam'];
 export type TransformParams = Schemas['TransformParams'];
 export type TransformPresetRecord = Schemas['TransformPresetRecord'];
@@ -260,3 +263,7 @@ export type RealtimeEventKind = Schemas['RealtimeEventKind'];
 export type EventSeverity = Schemas['EventSeverity'];
 export type RealtimeEventRouteContext = Schemas['RealtimeEventRouteContext'];
 export type RealtimeEvent = Schemas['RealtimeEvent'];
+
+export type PipelineUsageRollup = Schemas['PipelineUsageRollup'];
+export type TableUsageRollup = Schemas['TableUsageRollup'];
+export type UsageSummaryResponse = Schemas['UsageSummaryResponse'];

@@ -472,4 +472,71 @@ describe('InlineConfirmAction', () => {
     await user.click(confirmBtn);
     expect(onConfirm).toHaveBeenCalledTimes(1);
   });
+
+  it('switches confirm aria-label to confirmPendingAriaLabel while busy and omits stale confirmAriaLabel when absent', async () => {
+    const user = userEvent.setup();
+    let resolveWithPendingLabel: (() => void) | null = null;
+    const onConfirmWithPendingLabel = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          resolveWithPendingLabel = resolve;
+        }),
+    );
+
+    const { rerender } = render(
+      <InlineConfirmAction
+        triggerLabel="Reset state"
+        confirmLabel="Reset"
+        confirmAriaLabel="Reset checkpoint for partition public.events#001"
+        confirmPendingLabel="Resetting…"
+        confirmPendingAriaLabel="Resetting… checkpoint for partition public.events#001"
+        onConfirm={onConfirmWithPendingLabel}
+      />,
+    );
+
+    await user.click(screen.getByRole('button', { name: 'Reset state' }));
+    const confirmBtn = screen.getByRole('button', {
+      name: 'Reset checkpoint for partition public.events#001',
+    });
+    expect(confirmBtn).toHaveAttribute(
+      'aria-label',
+      'Reset checkpoint for partition public.events#001',
+    );
+
+    await user.click(confirmBtn);
+    const pendingBtn = screen.getByRole('button', {
+      name: 'Resetting… checkpoint for partition public.events#001',
+    });
+    expect(pendingBtn).toHaveTextContent('Resetting…');
+    expect(pendingBtn).toHaveAttribute(
+      'aria-label',
+      'Resetting… checkpoint for partition public.events#001',
+    );
+    expect(pendingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(pendingBtn).toHaveAttribute('aria-disabled', 'true');
+
+    resolveWithPendingLabel!();
+    await waitFor(() => {
+      expect(screen.getByRole('button', { name: 'Reset state' })).toBeInTheDocument();
+    });
+
+    // When confirmPendingAriaLabel is omitted while confirmPendingLabel is shown, omit stale confirmAriaLabel.
+    rerender(
+      <InlineConfirmAction
+        confirming
+        pending
+        triggerLabel="Reset state"
+        confirmLabel="Reset"
+        // eslint-disable-next-line no-restricted-syntax -- testing runtime fallback when confirmPendingAriaLabel is omitted
+        confirmAriaLabel="Reset checkpoint for partition public.events#001"
+        confirmPendingLabel="Resetting…"
+        onConfirm={vi.fn()}
+      />,
+    );
+
+    const fallbackPendingBtn = screen.getByRole('button', { name: 'Resetting…' });
+    expect(fallbackPendingBtn).not.toHaveAttribute('aria-label');
+    expect(fallbackPendingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(fallbackPendingBtn).toHaveAttribute('aria-disabled', 'true');
+  });
 });

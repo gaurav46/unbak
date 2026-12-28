@@ -53,7 +53,14 @@ import { filterDagNodes, layoutSubsetGraph } from '../lib/subsetGraphLayout';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
 import { useFilteredResultAnnouncement } from '../lib/useFilteredResultAnnouncement';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
-import { ActionButton, ClearableTextInput, FieldError, Select, TextInput } from './FormControls';
+import {
+  ActionButton,
+  ClearableTextInput,
+  FieldError,
+  focusFieldById,
+  Select,
+  TextInput,
+} from './FormControls';
 import { LiveStatusRegion, LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
@@ -66,6 +73,11 @@ interface VirtualFkColumnPair {
   parentColumn: string;
 }
 
+interface VirtualFkDraftError {
+  fieldId: string | null;
+  message: string;
+}
+
 interface VirtualFkDraft {
   editingIndex: number | null;
   name: string;
@@ -73,7 +85,7 @@ interface VirtualFkDraft {
   childTableKey: string;
   parentTableKey: string;
   pairs: VirtualFkColumnPair[];
-  error: string | null;
+  error: VirtualFkDraftError | null;
 }
 
 function suggestVirtualFkName(
@@ -1667,6 +1679,10 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
   const vfkChildErrorId = `${targetSelectId}-vfk-child-table-error`;
   const vfkParentSelectId = `${targetSelectId}-vfk-parent-table`;
   const vfkParentErrorId = `${targetSelectId}-vfk-parent-table-error`;
+  const vfkEdgeNameInputId = `${targetSelectId}-vfk-edge-name`;
+  const vfkFormErrorId = `${targetSelectId}-vfk-form-error`;
+  const getVfkChildColInputId = (pairIdx: number) => `${targetSelectId}-vfk-child-col-${pairIdx}`;
+  const getVfkParentColInputId = (pairIdx: number) => `${targetSelectId}-vfk-parent-col-${pairIdx}`;
   const childColsListId = `${targetSelectId}-vfk-child-cols`;
   const parentColsListId = `${targetSelectId}-vfk-parent-cols`;
   const outOfSubsetSelectId = `${targetSelectId}-out-of-subset-mode`;
@@ -1863,46 +1879,57 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
     handleRemoveVirtualFk(idx, false);
   };
 
+  const failVfkValidation = (
+    fieldId: string | null,
+    message: string,
+    overrides?: Partial<Omit<VirtualFkDraft, 'error'>>,
+  ) => {
+    setVfkDraft((prev) => (prev ? { ...prev, ...overrides, error: { fieldId, message } } : prev));
+    if (fieldId) {
+      focusFieldById(fieldId);
+    }
+  };
+
   const handleSaveVirtualFk = () => {
     if (!editable || !subsetting || !vfkDraft) return;
     if (
       vfkDraft.editingIndex !== null &&
       (vfkDraft.editingIndex < 0 || vfkDraft.editingIndex >= virtualForeignKeys.length)
     ) {
-      setVfkDraft({
-        ...vfkDraft,
-        editingIndex: null,
-        error:
-          'The virtual foreign key being edited no longer exists. Click Save again to add it as a new virtual foreign key, or Cancel.',
-      });
+      failVfkValidation(
+        null,
+        'The virtual foreign key being edited no longer exists. Click Save again to add it as a new virtual foreign key, or Cancel.',
+        { editingIndex: null },
+      );
       return;
     }
     const childTable = tablesByKey.get(vfkDraft.childTableKey);
     const parentTable = tablesByKey.get(vfkDraft.parentTableKey);
     if (!childTable || !parentTable) {
-      setVfkDraft({
-        ...vfkDraft,
-        error: 'Choose both a child table and a parent table from the policy allow-list.',
-      });
+      failVfkValidation(
+        !childTable ? vfkChildSelectId : vfkParentSelectId,
+        'Choose both a child table and a parent table from the policy allow-list.',
+      );
       return;
     }
     const trimmedName = vfkDraft.name.trim();
     if (!trimmedName) {
-      setVfkDraft({ ...vfkDraft, error: 'Virtual FK edge name is required.' });
+      failVfkValidation(vfkEdgeNameInputId, 'Virtual FK edge name is required.');
       return;
     }
     const duplicateName = virtualForeignKeys.some(
       (v, i) => i !== vfkDraft.editingIndex && v.name.trim() === trimmedName,
     );
     if (duplicateName) {
-      setVfkDraft({
-        ...vfkDraft,
-        error: `A virtual foreign key named "${trimmedName}" already exists.`,
-      });
+      failVfkValidation(
+        vfkEdgeNameInputId,
+        `A virtual foreign key named "${trimmedName}" already exists.`,
+      );
       return;
     }
     if (vfkDraft.pairs.length === 0) {
-      setVfkDraft({ ...vfkDraft, error: 'At least one column pair is required.' });
+      failVfkValidation(null, 'At least one column pair is required.');
+      addColumnPairBtnRef.current?.focus();
       return;
     }
     const childColumns: string[] = [];
@@ -1910,28 +1937,29 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
     const childCatalogCols = catalogColumnsByTable.get(vfkDraft.childTableKey) ?? [];
     const parentCatalogCols = catalogColumnsByTable.get(vfkDraft.parentTableKey) ?? [];
 
-    for (const pair of vfkDraft.pairs) {
+    for (let pairIdx = 0; pairIdx < vfkDraft.pairs.length; pairIdx += 1) {
+      const pair = vfkDraft.pairs[pairIdx]!;
       const cCol = pair.childColumn.trim();
       const pCol = pair.parentColumn.trim();
       if (!cCol || !pCol) {
-        setVfkDraft({
-          ...vfkDraft,
-          error: 'Every column pair must specify both a child column and a parent column.',
-        });
+        failVfkValidation(
+          !cCol ? getVfkChildColInputId(pairIdx) : getVfkParentColInputId(pairIdx),
+          'Every column pair must specify both a child column and a parent column.',
+        );
         return;
       }
       if (childCatalogCols.length > 0 && !childCatalogCols.includes(cCol)) {
-        setVfkDraft({
-          ...vfkDraft,
-          error: `Column "${cCol}" does not exist on ${vfkDraft.childTableKey}.`,
-        });
+        failVfkValidation(
+          getVfkChildColInputId(pairIdx),
+          `Column "${cCol}" does not exist on ${vfkDraft.childTableKey}.`,
+        );
         return;
       }
       if (parentCatalogCols.length > 0 && !parentCatalogCols.includes(pCol)) {
-        setVfkDraft({
-          ...vfkDraft,
-          error: `Column "${pCol}" does not exist on ${vfkDraft.parentTableKey}.`,
-        });
+        failVfkValidation(
+          getVfkParentColInputId(pairIdx),
+          `Column "${pCol}" does not exist on ${vfkDraft.parentTableKey}.`,
+        );
         return;
       }
       childColumns.push(cCol);
@@ -1991,6 +2019,22 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
 
   const isDraftChildMissing = Boolean(vfkDraft && !policyTableKeys.has(vfkDraft.childTableKey));
   const isDraftParentMissing = Boolean(vfkDraft && !policyTableKeys.has(vfkDraft.parentTableKey));
+  const vfkErrorFieldId = vfkDraft?.error?.fieldId ?? null;
+  const hasVfkFormError = Boolean(vfkDraft?.error?.message);
+  const isVfkChildSubmitInvalid = hasVfkFormError && vfkErrorFieldId === vfkChildSelectId;
+  const isVfkParentSubmitInvalid = hasVfkFormError && vfkErrorFieldId === vfkParentSelectId;
+  const isVfkEdgeNameInvalid = hasVfkFormError && vfkErrorFieldId === vfkEdgeNameInputId;
+  const vfkChildDescribedBy =
+    [isDraftChildMissing ? vfkChildErrorId : null, isVfkChildSubmitInvalid ? vfkFormErrorId : null]
+      .filter(Boolean)
+      .join(' ') || undefined;
+  const vfkParentDescribedBy =
+    [
+      isDraftParentMissing ? vfkParentErrorId : null,
+      isVfkParentSubmitInvalid ? vfkFormErrorId : null,
+    ]
+      .filter(Boolean)
+      .join(' ') || undefined;
 
   return (
     <div className="space-y-3 pt-1 border-t border-slate-100">
@@ -2415,8 +2459,8 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                 </label>
                 <Select
                   id={vfkChildSelectId}
-                  invalid={isDraftChildMissing}
-                  aria-describedby={isDraftChildMissing ? vfkChildErrorId : undefined}
+                  invalid={isDraftChildMissing || isVfkChildSubmitInvalid}
+                  aria-describedby={vfkChildDescribedBy}
                   value={vfkDraft.childTableKey}
                   onChange={(e) => {
                     const nextChildKey = e.target.value;
@@ -2468,8 +2512,8 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                 </label>
                 <Select
                   id={vfkParentSelectId}
-                  invalid={isDraftParentMissing}
-                  aria-describedby={isDraftParentMissing ? vfkParentErrorId : undefined}
+                  invalid={isDraftParentMissing || isVfkParentSubmitInvalid}
+                  aria-describedby={vfkParentDescribedBy}
                   value={vfkDraft.parentTableKey}
                   onChange={(e) => {
                     const nextParentKey = e.target.value;
@@ -2515,9 +2559,14 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                 />
               </div>
 
-              <label className="block space-y-1">
-                <span className="font-medium text-slate-700">Edge name</span>
+              <div className="space-y-1">
+                <label htmlFor={vfkEdgeNameInputId} className="block font-medium text-slate-700">
+                  Edge name
+                </label>
                 <TextInput
+                  id={vfkEdgeNameInputId}
+                  invalid={isVfkEdgeNameInvalid}
+                  aria-describedby={isVfkEdgeNameInvalid ? vfkFormErrorId : undefined}
                   value={vfkDraft.name}
                   onChange={(e) =>
                     setVfkDraft({
@@ -2530,7 +2579,7 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                   placeholder="vfk_orders_customers"
                   className="w-full rounded-md px-2 py-1.5 font-mono text-xs"
                 />
-              </label>
+              </div>
             </div>
 
             <datalist id={childColsListId}>
@@ -2545,80 +2594,91 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
             </datalist>
 
             <div className="space-y-2">
-              {vfkDraft.pairs.map((pair, pairIdx) => (
-                <div
-                  key={pairIdx}
-                  className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr_auto] items-end gap-2"
-                >
-                  <label className="block space-y-1">
-                    <span className="font-medium text-slate-700">
-                      {pairIdx === 0 ? 'Child column' : `Child column ${pairIdx + 1}`}
-                    </span>
-                    <TextInput
-                      list={childColsListId}
-                      value={pair.childColumn}
-                      onChange={(e) => {
-                        const nextPairs = vfkDraft.pairs.map((p, i) =>
-                          i === pairIdx ? { ...p, childColumn: e.target.value } : p,
-                        );
-                        setVfkDraft({ ...vfkDraft, pairs: nextPairs, error: null });
-                      }}
-                      placeholder="e.g. customer_id"
-                      className="w-full rounded-md px-2 py-1.5 font-mono text-xs"
-                    />
-                  </label>
+              {vfkDraft.pairs.map((pair, pairIdx) => {
+                const childColInputId = getVfkChildColInputId(pairIdx);
+                const parentColInputId = getVfkParentColInputId(pairIdx);
+                const isChildColInvalid = hasVfkFormError && vfkErrorFieldId === childColInputId;
+                const isParentColInvalid = hasVfkFormError && vfkErrorFieldId === parentColInputId;
+                return (
+                  <div
+                    key={pairIdx}
+                    className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr_auto] items-end gap-2"
+                  >
+                    <div className="space-y-1">
+                      <label htmlFor={childColInputId} className="block font-medium text-slate-700">
+                        {pairIdx === 0 ? 'Child column' : `Child column ${pairIdx + 1}`}
+                      </label>
+                      <TextInput
+                        id={childColInputId}
+                        list={childColsListId}
+                        invalid={isChildColInvalid}
+                        aria-describedby={isChildColInvalid ? vfkFormErrorId : undefined}
+                        value={pair.childColumn}
+                        onChange={(e) => {
+                          const nextPairs = vfkDraft.pairs.map((p, i) =>
+                            i === pairIdx ? { ...p, childColumn: e.target.value } : p,
+                          );
+                          setVfkDraft({ ...vfkDraft, pairs: nextPairs, error: null });
+                        }}
+                        placeholder="e.g. customer_id"
+                        className="w-full rounded-md px-2 py-1.5 font-mono text-xs"
+                      />
+                    </div>
 
-                  <div className="hidden sm:flex items-center justify-center pb-1.5 text-slate-400">
-                    <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                    <div className="hidden sm:flex items-center justify-center pb-1.5 text-slate-400">
+                      <ArrowRight className="h-4 w-4" aria-hidden="true" />
+                    </div>
+
+                    <div className="space-y-1">
+                      <label
+                        htmlFor={parentColInputId}
+                        className="block font-medium text-slate-700"
+                      >
+                        {pairIdx === 0 ? 'Parent column' : `Parent column ${pairIdx + 1}`}
+                      </label>
+                      <TextInput
+                        id={parentColInputId}
+                        list={parentColsListId}
+                        invalid={isParentColInvalid}
+                        aria-describedby={isParentColInvalid ? vfkFormErrorId : undefined}
+                        value={pair.parentColumn}
+                        onChange={(e) => {
+                          const nextPairs = vfkDraft.pairs.map((p, i) =>
+                            i === pairIdx ? { ...p, parentColumn: e.target.value } : p,
+                          );
+                          setVfkDraft({ ...vfkDraft, pairs: nextPairs, error: null });
+                        }}
+                        placeholder="e.g. id"
+                        className="w-full rounded-md px-2 py-1.5 font-mono text-xs"
+                      />
+                    </div>
+
+                    {vfkDraft.pairs.length > 1 ? (
+                      <button
+                        ref={getColumnPairRemoveBtnRef(pairIdx)}
+                        type="button"
+                        aria-label={`Remove column pair ${pairIdx + 1}`}
+                        onClick={() => {
+                          armColumnPairRemovalFocus(pairIdx);
+                          setVfkDraft({
+                            ...vfkDraft,
+                            pairs: vfkDraft.pairs.filter((_, i) => i !== pairIdx),
+                            error: null,
+                          });
+                        }}
+                        className="mb-1 rounded-md p-1.5 text-slate-500 hover:bg-rose-50 hover:text-rose-700"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    ) : (
+                      <div className="hidden sm:block w-7" aria-hidden="true" />
+                    )}
                   </div>
-
-                  <label className="block space-y-1">
-                    <span className="font-medium text-slate-700">
-                      {pairIdx === 0 ? 'Parent column' : `Parent column ${pairIdx + 1}`}
-                    </span>
-                    <TextInput
-                      list={parentColsListId}
-                      value={pair.parentColumn}
-                      onChange={(e) => {
-                        const nextPairs = vfkDraft.pairs.map((p, i) =>
-                          i === pairIdx ? { ...p, parentColumn: e.target.value } : p,
-                        );
-                        setVfkDraft({ ...vfkDraft, pairs: nextPairs, error: null });
-                      }}
-                      placeholder="e.g. id"
-                      className="w-full rounded-md px-2 py-1.5 font-mono text-xs"
-                    />
-                  </label>
-
-                  {vfkDraft.pairs.length > 1 ? (
-                    <button
-                      ref={getColumnPairRemoveBtnRef(pairIdx)}
-                      type="button"
-                      aria-label={`Remove column pair ${pairIdx + 1}`}
-                      onClick={() => {
-                        armColumnPairRemovalFocus(pairIdx);
-                        setVfkDraft({
-                          ...vfkDraft,
-                          pairs: vfkDraft.pairs.filter((_, i) => i !== pairIdx),
-                          error: null,
-                        });
-                      }}
-                      className="mb-1 rounded-md p-1.5 text-slate-500 hover:bg-rose-50 hover:text-rose-700"
-                    >
-                      <X className="h-3.5 w-3.5" aria-hidden="true" />
-                    </button>
-                  ) : (
-                    <div className="hidden sm:block w-7" aria-hidden="true" />
-                  )}
-                </div>
-              ))}
+                );
+              })}
             </div>
 
-            {vfkDraft.error && (
-              <p role="alert" className="text-xs font-medium text-rose-700">
-                {vfkDraft.error}
-              </p>
-            )}
+            <FieldError id={vfkFormErrorId} error={vfkDraft.error?.message} className="mt-0" />
 
             <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
               <button

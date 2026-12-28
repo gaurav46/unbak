@@ -203,14 +203,14 @@ describe('sign-in', () => {
 });
 
 describe('navigation and Connections screen', () => {
-  it('renders all twelve primary nav screens against the server API', async () => {
+  it('renders all thirteen primary nav screens against the server API', async () => {
     const user = userEvent.setup();
     renderAppAs('alex.steward', 'connections');
 
     expect(await screen.findByRole('link', { name: /skip to main content/i })).toBeInTheDocument();
     expect(document.title).toBe('Connections & Snapshots - unbak');
     const nav = screen.getByRole('navigation', { name: /primary navigation/i });
-    expect(within(nav).getAllByRole('link')).toHaveLength(12);
+    expect(within(nav).getAllByRole('link')).toHaveLength(13);
 
     expect(await findConnection('clinical-backups-s3')).toBeInTheDocument();
     expect(screen.getByText('clickhouse-lower-env')).toBeInTheDocument();

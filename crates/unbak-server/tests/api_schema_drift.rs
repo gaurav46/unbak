@@ -1702,6 +1702,7 @@ async fn preview_schema_changes_for_draft_authoritative_rules_and_apply_parity()
             ColumnAction::Keep,
             ColumnAction::Generalize,
             ColumnAction::Cast,
+            ColumnAction::FindAndReplace,
             ColumnAction::Noise,
             ColumnAction::Categorical,
         ]
@@ -1721,6 +1722,7 @@ async fn preview_schema_changes_for_draft_authoritative_rules_and_apply_parity()
             ColumnAction::Keep,
             ColumnAction::Generalize,
             ColumnAction::Cast,
+            ColumnAction::FindAndReplace,
             ColumnAction::Noise,
             ColumnAction::Categorical,
         ]
@@ -1737,6 +1739,7 @@ async fn preview_schema_changes_for_draft_authoritative_rules_and_apply_parity()
             ColumnAction::Redact,
             ColumnAction::Generalize,
             ColumnAction::Cast,
+            ColumnAction::FindAndReplace,
             ColumnAction::Noise,
             ColumnAction::Categorical,
         ]

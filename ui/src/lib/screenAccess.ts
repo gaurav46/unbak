@@ -32,6 +32,7 @@ export const SCREEN_LANDING_PRIORITY: readonly ScreenId[] = [
   'pipelines',
   'catalog',
   'presets',
+  'usage',
   'keys',
   'users',
   'alerts',
@@ -68,6 +69,7 @@ export const SCREEN_ACCESS_REGISTRY: Record<ScreenId, ScreenAccessRule> = {
     requiredAnyPermissions: ['catalog:read'],
     defaultLandingPermissions: ['pipelines:manage', 'runs:execute', 'pipelines:dry_run'],
   },
+  usage: { requiredAnyPermissions: ['catalog:read'] },
   keys: {
     requiredAnyPermissions: ['keys:read', 'keys:manage', 'audit:read'],
     defaultLandingPermissions: ['keys:read', 'keys:manage'],

@@ -1,0 +1,392 @@
+{
+  "scenarios": [
+    {
+      "name": "transitive_physical_and_virtual_with_override_drop_unlisted_and_cycle_break",
+      "tables": [
+        {
+          "schema": "dbo",
+          "table": "parent_a",
+          "mode": "de_identify",
+          "columns": [
+            {
+              "name": "id",
+              "action": "tokenize",
+              "key_name": "key_a",
+              "transform_params": { "format_preserving": true }
+            }
+          ]
+        },
+        {
+          "schema": "dbo",
+          "table": "parent_b",
+          "mode": "de_identify",
+          "columns": [
+            {
+              "name": "id",
+              "action": "character_scramble",
+              "key_name": "key_b",
+              "transform_params": { "consistent": true, "preserve_case": false }
+            }
+          ]
+        },
+        {
+          "schema": "dbo",
+          "table": "child",
+          "mode": "de_identify",
+          "columns": [
+            { "name": "inherited_id", "action": "keep" },
+            { "name": "overridden_id", "action": "null", "fk_override": true },
+            { "name": "explicit_conflict_id", "action": "redact" },
+            { "name": "diamond_id", "action": "keep" },
+            { "name": "dropped_id", "action": "drop" },
+            { "name": "broken_cycle_id", "action": "keep" }
+          ]
+        },
+        {
+          "schema": "dbo",
+          "table": "grandchild",
+          "mode": "incremental",
+          "columns": [
+            { "name": "gc_inherited_id", "action": "keep" }
+          ]
+        },
+        {
+          "schema": "dbo",
+          "table": "truncated",
+          "mode": "truncate",
+          "columns": [
+            { "name": "parent_a_id", "action": "keep" }
+          ]
+        },
+        {
+          "schema": "dbo",
+          "table": "preserved",
+          "mode": "preserve_destination",
+          "columns": [
+            { "name": "parent_a_id", "action": "keep" }
+          ]
+        }
+      ],
+      "physical_fks": [
+        {
+          "child_schema": "dbo",
+          "child_table": "grandchild",
+          "constraint_name": "fk_grandchild_child",
+          "columns": ["gc_inherited_id"],
+          "parent_schema": "dbo",
+          "parent_table": "child",
+          "parent_columns": ["inherited_id"]
+        },
+        {
+          "child_schema": "dbo",
+          "child_table": "child",
+          "constraint_name": "fk_child_inherited",
+          "columns": ["inherited_id", "dropped_id", "unlisted_id"],
+          "parent_schema": "dbo",
+          "parent_table": "parent_a",
+          "parent_columns": ["id", "id", "id"]
+        },
+        {
+          "child_schema": "dbo",
+          "child_table": "child",
+          "constraint_name": "fk_child_explicit_conflict",
+          "columns": ["explicit_conflict_id"],
+          "parent_schema": "dbo",
+          "parent_table": "parent_a",
+          "parent_columns": ["id"]
+        },
+        {
+          "child_schema": "dbo",
+          "child_table": "child",
+          "constraint_name": "fk_diamond_a",
+          "columns": ["diamond_id"],
+          "parent_schema": "dbo",
+          "parent_table": "parent_a",
+          "parent_columns": ["id"]
+        },
+        {
+          "child_schema": "dbo",
+          "child_table": "child",
+          "constraint_name": "fk_diamond_b",
+          "columns": ["diamond_id"],
+          "parent_schema": "dbo",
+          "parent_table": "parent_b",
+          "parent_columns": ["id"]
+        },
+        {
+          "child_schema": "dbo",
+          "child_table": "child",
+          "constraint_name": "fk_cycle_break",
+          "columns": ["broken_cycle_id"],
+          "parent_schema": "dbo",
+          "parent_table": "parent_a",
+          "parent_columns": ["id"]
+        },
+        {
+          "child_schema": "dbo",
+          "child_table": "truncated",
+          "constraint_name": "fk_truncated_parent",
+          "columns": ["parent_a_id"],
+          "parent_schema": "dbo",
+          "parent_table": "parent_a",
+          "parent_columns": ["id"]
+        },
+        {
+          "child_schema": "dbo",
+          "child_table": "preserved",
+          "constraint_name": "fk_preserved_parent",
+          "columns": ["parent_a_id"],
+          "parent_schema": "dbo",
+          "parent_table": "parent_a",
+          "parent_columns": ["id"]
+        }
+      ],
+      "virtual_fks": [
+        {
+          "name": "vfk_child_overridden",
+          "child_schema": "dbo",
+          "child_table": "child",
+          "child_columns": ["overridden_id"],
+          "parent_schema": "dbo",
+          "parent_table": "parent_a",
+          "parent_columns": ["id"]
+        }
+      ],
+      "cycle_break_edges": [
+        {
+          "from_schema": "dbo",
+          "from_table": "child",
+          "constraint_name": "fk_cycle_break"
+        }
+      ],
+      "expected": {
+        "dbo.child\u0000inherited_id": {
+          "status": "inherited",
+          "source_table_ref": "dbo.parent_a",
+          "source_column": "id",
+          "constraint_name": "fk_child_inherited",
+          "is_virtual": false,
+          "action": "tokenize",
+          "key_name": "key_a",
+          "format_preserving": true
+        },
+        "dbo.child\u0000overridden_id": {
+          "status": "overridden",
+          "source_table_ref": "dbo.parent_a",
+          "source_column": "id",
+          "constraint_name": "vfk_child_overridden",
+          "is_virtual": true,
+          "action": "tokenize",
+          "key_name": "key_a",
+          "format_preserving": true
+        },
+        "dbo.child\u0000explicit_conflict_id": {
+          "status": "conflict",
+          "source_table_ref": "dbo.parent_a",
+          "source_column": "id",
+          "constraint_name": "fk_child_explicit_conflict",
+          "is_virtual": false,
+          "action": "tokenize",
+          "key_name": "key_a",
+          "format_preserving": true
+        },
+        "dbo.child\u0000diamond_id": {
+          "status": "conflict",
+          "source_table_ref": "dbo.parent_a",
+          "source_column": "id",
+          "constraint_name": "fk_diamond_a",
+          "is_virtual": false,
+          "action": "tokenize",
+          "key_name": "key_a",
+          "format_preserving": true
+        },
+        "dbo.grandchild\u0000gc_inherited_id": {
+          "status": "inherited",
+          "source_table_ref": "dbo.parent_a",
+          "source_column": "id",
+          "constraint_name": "fk_grandchild_child",
+          "is_virtual": false,
+          "action": "tokenize",
+          "key_name": "key_a",
+          "format_preserving": true
+        }
+      }
+    },
+    {
+      "name": "unbroken_cycle_and_matching_explicit_child_rule",
+      "tables": [
+        {
+          "schema": "dbo",
+          "table": "node_a",
+          "mode": "de_identify",
+          "columns": [
+            {
+              "name": "id",
+              "action": "tokenize",
+              "key_name": "cycle_key",
+              "transform_params": { "format_preserving": false }
+            }
+          ]
+        },
+        {
+          "schema": "dbo",
+          "table": "node_b",
+          "mode": "de_identify",
+          "columns": [
+            {
+              "name": "id",
+              "action": "tokenize",
+              "key_name": "cycle_key"
+            }
+          ]
+        },
+        {
+          "schema": "dbo",
+          "table": "node_c",
+          "mode": "de_identify",
+          "columns": [
+            { "name": "id", "action": "keep" }
+          ]
+        }
+      ],
+      "physical_fks": [
+        {
+          "child_schema": "dbo",
+          "child_table": "node_c",
+          "constraint_name": "fk_c_b",
+          "columns": ["id"],
+          "parent_schema": "dbo",
+          "parent_table": "node_b",
+          "parent_columns": ["id"]
+        },
+        {
+          "child_schema": "dbo",
+          "child_table": "node_b",
+          "constraint_name": "fk_b_a",
+          "columns": ["id"],
+          "parent_schema": "dbo",
+          "parent_table": "node_a",
+          "parent_columns": ["id"]
+        },
+        {
+          "child_schema": "dbo",
+          "child_table": "node_a",
+          "constraint_name": "fk_a_c",
+          "columns": ["id"],
+          "parent_schema": "dbo",
+          "parent_table": "node_c",
+          "parent_columns": ["id"]
+        }
+      ],
+      "virtual_fks": [],
+      "cycle_break_edges": [],
+      "expected": {
+        "dbo.node_a\u0000id": {
+          "status": "inherited",
+          "source_table_ref": "dbo.node_a",
+          "source_column": "id",
+          "constraint_name": "fk_a_c",
+          "is_virtual": false,
+          "action": "tokenize",
+          "key_name": "cycle_key",
+          "format_preserving": false
+        },
+        "dbo.node_b\u0000id": {
+          "status": "inherited",
+          "source_table_ref": "dbo.node_a",
+          "source_column": "id",
+          "constraint_name": "fk_b_a",
+          "is_virtual": false,
+          "action": "tokenize",
+          "key_name": "cycle_key",
+          "format_preserving": false
+        },
+        "dbo.node_c\u0000id": {
+          "status": "inherited",
+          "source_table_ref": "dbo.node_a",
+          "source_column": "id",
+          "constraint_name": "fk_c_b",
+          "is_virtual": false,
+          "action": "tokenize",
+          "key_name": "cycle_key",
+          "format_preserving": false
+        }
+      }
+    },
+    {
+      "name": "draft_tokenize_and_character_scramble_eligibility",
+      "tables": [
+        {
+          "schema": "dbo",
+          "table": "draft_parent",
+          "mode": "de_identify",
+          "columns": [
+            { "name": "id", "action": "tokenize", "key_name": "   " },
+            {
+              "name": "code",
+              "action": "character_scramble",
+              "key_name": "scramble_key",
+              "transform_params": { "consistent": true }
+            },
+            {
+              "name": "ineligible_code",
+              "action": "character_scramble",
+              "key_name": "scramble_key",
+              "transform_params": { "consistent": true, "consistent_with": "other_col" }
+            }
+          ]
+        },
+        {
+          "schema": "dbo",
+          "table": "draft_child",
+          "mode": "de_identify",
+          "columns": [
+            { "name": "parent_id", "action": "keep" },
+            {
+              "name": "parent_code",
+              "action": "character_scramble",
+              "key_name": "scramble_key",
+              "transform_params": { "preserve_case": true, "consistent": true }
+            },
+            { "name": "ineligible_ref", "action": "keep" }
+          ]
+        }
+      ],
+      "physical_fks": [
+        {
+          "child_schema": "dbo",
+          "child_table": "draft_child",
+          "constraint_name": "fk_draft_child",
+          "columns": ["parent_id", "parent_code", "ineligible_ref"],
+          "parent_schema": "dbo",
+          "parent_table": "draft_parent",
+          "parent_columns": ["id", "code", "ineligible_code"]
+        }
+      ],
+      "virtual_fks": [],
+      "cycle_break_edges": [],
+      "expected": {
+        "dbo.draft_child\u0000parent_id": {
+          "status": "inherited",
+          "source_table_ref": "dbo.draft_parent",
+          "source_column": "id",
+          "constraint_name": "fk_draft_child",
+          "is_virtual": false,
+          "action": "tokenize",
+          "key_name": null,
+          "format_preserving": false
+        },
+        "dbo.draft_child\u0000parent_code": {
+          "status": "inherited",
+          "source_table_ref": "dbo.draft_parent",
+          "source_column": "code",
+          "constraint_name": "fk_draft_child",
+          "is_virtual": false,
+          "action": "character_scramble",
+          "key_name": "scramble_key",
+          "preserve_case": true
+        }
+      }
+    }
+  ]
+}

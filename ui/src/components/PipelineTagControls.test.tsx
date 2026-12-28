@@ -291,6 +291,89 @@ describe('InlinePipelineTagPicker', () => {
       }),
     ).toBeEnabled();
   });
+
+  it('exposes a keyboard-focusable scrollable region and fieldset group with no dangling aria-describedby below limit', async () => {
+    const user = userEvent.setup();
+    const tag1 = makeTag(1);
+    const tags = [tag1, makeTag(2), makeTag(3)];
+
+    renderWithQueryClient(
+      <InlinePipelineTagPicker
+        pipelineId="pipe-2"
+        pipelineName="orders-ingest"
+        assignedTags={[tag1]}
+        workspaceTags={tags}
+        canManage={true}
+        isUpdating={false}
+        onSaveTagIds={vi.fn().mockResolvedValue(undefined)}
+        onOpenManage={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByTestId('pipeline-add-tag-pipe-2'));
+    const picker = screen.getByTestId('pipeline-tag-picker-pipe-2');
+
+    const region = within(picker).getByRole('region', { name: 'Tags for orders-ingest' });
+    expect(region).toHaveAttribute('tabindex', '0');
+
+    const group = within(region).getByRole('group', { name: 'Assign tags (1/10)' });
+    expect(group.tagName).toBe('FIELDSET');
+    expect(group.querySelector('legend')).toHaveTextContent('Assign tags (1/10)');
+    expect(group).not.toHaveAttribute('aria-describedby');
+
+    const checkboxes = within(group).getAllByRole('checkbox');
+    expect(checkboxes).toHaveLength(3);
+    for (const checkbox of checkboxes) {
+      expect(checkbox).toBeEnabled();
+      expect(checkbox).not.toHaveAttribute('aria-describedby');
+    }
+
+    // Filtering to no matches omits the fieldset while keeping the status live region inside the scrollable region.
+    await user.type(within(picker).getByRole('searchbox'), 'does-not-match');
+    expect(within(region).queryByRole('group')).not.toBeInTheDocument();
+    expect(within(region).getByRole('status')).toBeInTheDocument();
+  });
+
+  it('links disabled blockedByLimit checkboxes and fieldset to the limit notice at 10/10 tags', async () => {
+    const user = userEvent.setup();
+    const tags = Array.from({ length: MAX_TAGS_PER_PIPELINE + 2 }, (_, i) => makeTag(i + 1));
+    const assignedTen = tags.slice(0, MAX_TAGS_PER_PIPELINE);
+
+    renderWithQueryClient(
+      <InlinePipelineTagPicker
+        pipelineId="pipe-3"
+        pipelineName="billing-sync"
+        assignedTags={assignedTen}
+        workspaceTags={tags}
+        canManage={true}
+        isUpdating={false}
+        onSaveTagIds={vi.fn().mockResolvedValue(undefined)}
+        onOpenManage={vi.fn()}
+      />,
+    );
+
+    await user.click(screen.getByTestId('pipeline-add-tag-pipe-3'));
+    const picker = screen.getByTestId('pipeline-tag-picker-pipe-3');
+
+    const limitNotice = within(picker).getByTestId('pipeline-tag-limit-notice-pipe-3');
+    const limitNoticeId = limitNotice.getAttribute('id');
+    expect(limitNoticeId).toBeTruthy();
+
+    const group = within(picker).getByRole('group', { name: 'Assign tags (10/10)' });
+    expect(group).not.toBeDisabled();
+    expect(group).toHaveAttribute('aria-describedby', limitNoticeId);
+
+    const assignedCheckbox = within(group).getByRole('checkbox', { name: 'tag-1' });
+    expect(assignedCheckbox).toBeChecked();
+    expect(assignedCheckbox).toBeEnabled();
+    expect(assignedCheckbox).not.toHaveAttribute('aria-describedby');
+
+    const blockedCheckbox = within(group).getByRole('checkbox', { name: 'tag-11' });
+    expect(blockedCheckbox).not.toBeChecked();
+    expect(blockedCheckbox).toBeDisabled();
+    expect(blockedCheckbox).toHaveAttribute('aria-describedby', limitNoticeId);
+    expect(blockedCheckbox).toHaveAccessibleDescription('Maximum 10 tags per pipeline reached.');
+  });
 });
 
 describe('ManagePipelineTagsModal', () => {
