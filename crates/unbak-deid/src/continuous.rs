@@ -23,6 +23,7 @@
 //!   [`ContinuousProfileStats`].
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::f64::consts::TAU;
 use std::fmt;
 use std::sync::Arc;
@@ -522,27 +523,26 @@ impl ContinuousProfiler {
         dim: usize,
         acc_bytes: usize,
     ) -> Result<&mut PartitionAccumulator> {
-        if !self.partitions.contains_key(&[][..]) {
-            if self.partitions.len() >= self.config.max_partitions {
-                return Err(DeidError::ContinuousPartitionLimitExceeded {
-                    column: self.config.columns[0].clone(),
-                    max_partitions: self.config.max_partitions,
-                });
+        let current_partitions = self.partitions.len();
+        match self.partitions.entry(Vec::new()) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                if current_partitions >= self.config.max_partitions {
+                    return Err(DeidError::ContinuousPartitionLimitExceeded {
+                        column: self.config.columns[0].clone(),
+                        max_partitions: self.config.max_partitions,
+                    });
+                }
+                let permit = self.budget.try_acquire(acc_bytes)?.ok_or_else(|| {
+                    DeidError::Core(unbak_core::Error::BudgetExceeded {
+                        requested: acc_bytes,
+                        capacity: self.budget.capacity(),
+                    })
+                })?;
+                self.budget_permits.push(permit);
+                Ok(entry.insert(PartitionAccumulator::new(dim)))
             }
-            let permit = self.budget.try_acquire(acc_bytes)?.ok_or_else(|| {
-                DeidError::Core(unbak_core::Error::BudgetExceeded {
-                    requested: acc_bytes,
-                    capacity: self.budget.capacity(),
-                })
-            })?;
-            self.budget_permits.push(permit);
-            self.partitions
-                .insert(Vec::new(), PartitionAccumulator::new(dim));
         }
-        Ok(self
-            .partitions
-            .entry(Vec::new())
-            .or_insert_with(|| PartitionAccumulator::new(dim)))
     }
 
     fn observe_partitioned_row(
