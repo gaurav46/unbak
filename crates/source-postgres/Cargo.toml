@@ -34,7 +34,7 @@ proptest.workspace = true
 source-postgres = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["rt-multi-thread", "macros", "time"] }
 unbak-classify = { path = "../unbak-classify" }
-unbak-deid = { path = "../unbak-deid" }
+unbak-deid = { path = "../unbak-deid", features = ["test-support"] }
 unbak-keys = { workspace = true, features = ["test-support"] }
 unbak-testkit.workspace = true
 

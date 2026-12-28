@@ -647,7 +647,7 @@ export function compileRustRegexForJs(pattern: string, extraFlags = ''): RegExp 
  * - validates non-empty length (<= 1024 bytes) and JS RegExp syntax,
  * - rejects lookaround (`(?=`, `(?!`, `(?<=`, `(?<!`), backreferences (`\1`–`\9`), and named groups,
  * - tracks capturing vs non-capturing groups separately (matching
- *   `find_top_level_capture_group_indices` in `crates/unbak-policy/src/regex_mask.rs`),
+ *   `collect_top_level_capture_group_indices` in `crates/unbak-policy/src/regex_mask.rs`),
  * - returns top-level unnamed capture group count (1..=32) and 1-based `topLevelCaptureIndices`.
  */
 export function inspectRegexPattern(pattern: string): RegexPatternInspection {

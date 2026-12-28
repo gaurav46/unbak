@@ -15,9 +15,11 @@ use unbak_policy::EntityType;
 use zeroize::Zeroizing;
 
 use crate::downcast;
+#[cfg(any(test, feature = "test-support"))]
+use crate::entity::hmac_sha256_framed;
 use crate::entity::{
     DOMAIN_DATE_SHIFT, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityKeyColumn,
-    EntityLinkMap, FramedHmacPrefix, ZeroizingKey, hmac_sha256_framed,
+    EntityLinkMap, FramedHmacPrefix, ZeroizingKey,
 };
 use crate::error::{DeidError, Result};
 
@@ -37,6 +39,7 @@ pub const DEFAULT_REFERENCE_DATE_DAYS: i32 = 20_454;
 ///
 /// When `links` contains a `member → patient` mapping for `(Member, entity_key)`, the member
 /// inherits the linked patient's exact date-shift offset.
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn compute_entity_day_offset(
     entity_type: &EntityType,
@@ -51,6 +54,7 @@ pub fn compute_entity_day_offset(
 /// Compute the deterministic non-zero day shift offset for an optional entity key, tagging `None`
 /// with [`ENTITY_KEY_ABSENT_TAG`] (`0x00`) and `Some` with [`ENTITY_KEY_PRESENT_TAG`] (`0x01`)
 /// so null entities never collide with any literal string key.
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn compute_entity_day_offset_opt(
     entity_type: &EntityType,
@@ -86,9 +90,8 @@ pub fn compute_entity_day_offset_opt(
 
 fn digest_to_day_offset(digest: &[u8; 32], max_days: u16) -> i32 {
     let max_days_u64 = u64::from(max_days.max(1));
-    let raw = u64::from_be_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ]);
+    let (chunks, _) = digest.as_chunks::<8>();
+    let raw = u64::from_be_bytes(chunks[0]);
     let span = max_days_u64 * 2;
     let bucket = raw % span;
     if bucket < max_days_u64 {
@@ -526,12 +529,14 @@ pub(crate) fn date_shift_array_with_cache(
 
 /// Returns `true` if a date of birth `dob_days` represents an age strictly greater than 89 years
 /// relative to `reference_date_days` (HIPAA Safe Harbor §164.514(b)(2)(i)(C)).
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn is_age_over_89(dob_days: i32, reference_date_days: i32) -> bool {
     DateShiftRef::from_reference_date_days(reference_date_days).is_age_over_89(dob_days)
 }
 
 /// Safe Harbor 90+ bucket sentinel date: January 1st of `(reference_year - 90)`.
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn safe_harbor_over_89_bucket_day(reference_date_days: i32) -> i32 {
     let (ref_y, _, _) = civil_from_days(reference_date_days);

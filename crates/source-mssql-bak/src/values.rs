@@ -493,7 +493,9 @@ pub fn decode_date(raw: &[u8], column: &str) -> BakResult<i32> {
     let arr: [u8; 3] = raw
         .try_into()
         .map_err(|_| val_err(column, "date", "expected 3 bytes"))?;
-    let days = u32::from_le_bytes([arr[0], arr[1], arr[2], 0]);
+    let mut le = [0u8; 4];
+    le[..3].copy_from_slice(&arr);
+    let days = u32::from_le_bytes(le);
     if days > MAX_SQL_DATE_DAYS {
         return Err(val_err(column, "date", "date value exceeds 9999-12-31"));
     }
@@ -553,8 +555,9 @@ pub fn decode_datetime_us(raw: &[u8], column: &str) -> BakResult<i64> {
     let arr: [u8; 8] = raw
         .try_into()
         .map_err(|_| val_err(column, "datetime", "expected 8 bytes"))?;
-    let ticks = i32::from_le_bytes([arr[0], arr[1], arr[2], arr[3]]);
-    let days = i32::from_le_bytes([arr[4], arr[5], arr[6], arr[7]]);
+    let (chunks, _) = arr.as_chunks::<4>();
+    let ticks = i32::from_le_bytes(chunks[0]);
+    let days = i32::from_le_bytes(chunks[1]);
 
     if !(0..DATETIME_TICKS_PER_DAY).contains(&ticks) {
         return Err(val_err(
@@ -585,8 +588,9 @@ pub fn decode_smalldatetime_us(raw: &[u8], column: &str) -> BakResult<i64> {
     let arr: [u8; 4] = raw
         .try_into()
         .map_err(|_| val_err(column, "smalldatetime", "expected 4 bytes"))?;
-    let minutes = u16::from_le_bytes([arr[0], arr[1]]);
-    let days = u16::from_le_bytes([arr[2], arr[3]]);
+    let (chunks, _) = arr.as_chunks::<2>();
+    let minutes = u16::from_le_bytes(chunks[0]);
+    let days = u16::from_le_bytes(chunks[1]);
 
     if minutes >= 1440 {
         return Err(val_err(
@@ -648,7 +652,9 @@ pub fn decode_datetime2_us(raw: &[u8], scale: u8, column: &str) -> BakResult<i64
         ));
     }
 
-    let days = u32::from_le_bytes([raw[time_len], raw[time_len + 1], raw[time_len + 2], 0]);
+    let mut days_le = [0u8; 4];
+    days_le[..3].copy_from_slice(&raw[time_len..expected]);
+    let days = u32::from_le_bytes(days_le);
     if days > MAX_SQL_DATE_DAYS {
         return Err(val_err(
             column,
@@ -679,7 +685,9 @@ pub fn decode_datetime2_ns(raw: &[u8], column: &str) -> BakResult<i64> {
             "datetime2(7) requires exactly 8 bytes",
         ));
     }
-    let ticks = u64::from_le_bytes([raw[0], raw[1], raw[2], raw[3], raw[4], 0, 0, 0]);
+    let mut tick_le = [0u8; 8];
+    tick_le[..5].copy_from_slice(&raw[..5]);
+    let ticks = u64::from_le_bytes(tick_le);
     let time_ns_u64 = ticks.checked_mul(100).ok_or_else(|| {
         val_err(
             column,
@@ -697,7 +705,9 @@ pub fn decode_datetime2_ns(raw: &[u8], column: &str) -> BakResult<i64> {
         ));
     }
 
-    let days = u32::from_le_bytes([raw[5], raw[6], raw[7], 0]);
+    let mut days_le = [0u8; 4];
+    days_le[..3].copy_from_slice(&raw[5..8]);
+    let days = u32::from_le_bytes(days_le);
     if days > MAX_SQL_DATE_DAYS {
         return Err(val_err(
             column,
