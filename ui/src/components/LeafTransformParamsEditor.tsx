@@ -11,6 +11,7 @@ import {
 import type {
   CategoricalDpPreviewSummary,
   CategoricalPartitionPreviewSummary,
+  ClassificationLabel,
   ColumnAction,
   ContinuousDistributionPreviewSummary,
   CustomCategoryValue,
@@ -18,6 +19,7 @@ import type {
   GeneralizeMode,
   LogicalTypeParam,
   NoiseMode,
+  PolicyEnvironment,
   SecretRef,
   TransformParams,
 } from '../api/types';
@@ -32,6 +34,7 @@ import {
 import {
   DEFAULT_CATEGORICAL_DP_EPSILON,
   DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+  getEventTimestampsPartitionColumnBlockReason,
   MAX_CATEGORICAL_DP_EPSILON,
   MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
   MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON,
@@ -49,6 +52,7 @@ import {
   TextInput,
   mergeDescribedBy,
 } from './FormControls';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 import {
   addPartitionColumnParams,
@@ -291,6 +295,8 @@ export interface TableColumnOption {
   dataType?: string;
   /** Configured policy action when present in table rules; omitted for hidden catalog columns. */
   action?: ColumnAction;
+  /** Column classification label when known from policy rules or catalog metadata. */
+  classification?: ClassificationLabel | null;
   /** Configured sequence_group when `action === 'event_timestamps'`. */
   sequence_group?: string | null;
   /** Configured sequence_order when `action === 'event_timestamps'`. */
@@ -303,6 +309,8 @@ export interface LeafTransformParamsEditorProps {
   editable: boolean;
   maxKeepLast: number;
   isLowerEnvPhiDirect?: boolean;
+  /** Policy environment for environment-scoped guardrails (e.g. `event_timestamps` `partition_by`). */
+  environment?: PolicyEnvironment;
   draftSourceKey: string;
   compact?: boolean;
   onChange: (nextParams: TransformParams | null) => void;
@@ -1001,6 +1009,7 @@ export function LeafTransformParamsEditor({
   editable,
   maxKeepLast,
   isLowerEnvPhiDirect = false,
+  environment,
   draftSourceKey,
   compact = false,
   onChange,
@@ -3721,6 +3730,8 @@ export function LeafTransformParamsEditor({
         ? 'Stage order must be a whole number between 1 and 65535.'
         : null;
     const sequenceOrderErrorId = `${editorIdPrefix}-sequence-order-error`;
+    const pairingWarningId = `${editorIdPrefix}-sequence-pairing-warning`;
+    const duplicateOrderConflictId = `${editorIdPrefix}-duplicate-order-conflict`;
 
     const hasGroup = trimmedGroup.length > 0;
     const hasOrder = trimmedOrder.length > 0;
@@ -3770,6 +3781,24 @@ export function LeafTransformParamsEditor({
     const duplicateOrderConflict =
       parsedOrder !== null && chainStages.filter((s) => s.order === parsedOrder).length > 1;
 
+    const partitionSelectId = `${editorIdPrefix}-partition-by-add`;
+    const selectedPartitionSet = new Set(selectedPartitionBy);
+    const getEventTimestampsPartitionBlockReason = (
+      columnName: string,
+      column: TableColumnOption | undefined,
+    ) =>
+      getEventTimestampsPartitionColumnBlockReason({
+        columnName,
+        column,
+        currentColumnName,
+        environment,
+      });
+    const excludedPartitionColumnCount = tableColumns.filter(
+      (col) =>
+        col.name !== currentColumnName &&
+        !selectedPartitionSet.has(col.name) &&
+        getEventTimestampsPartitionBlockReason(col.name, col) !== null,
+    ).length;
     return (
       <div className={compact ? 'space-y-2' : 'space-y-3'}>
         {/* Sequence linking card */}
@@ -3792,7 +3821,10 @@ export function LeafTransformParamsEditor({
                 <TextInput
                   disabled={!editable}
                   invalid={Boolean(sequenceGroupError)}
-                  aria-describedby={sequenceGroupError ? sequenceGroupErrorId : undefined}
+                  aria-describedby={mergeDescribedBy(
+                    sequenceGroupError ? sequenceGroupErrorId : undefined,
+                    pairingWarning ? pairingWarningId : undefined,
+                  )}
                   list={existingSequenceGroups.length > 0 ? sequenceGroupDatalistId : undefined}
                   maxLength={64}
                   placeholder="e.g. encounter_flow"
@@ -3847,7 +3879,11 @@ export function LeafTransformParamsEditor({
                 <TextInput
                   disabled={!editable}
                   invalid={Boolean(sequenceOrderError || duplicateOrderConflict)}
-                  aria-describedby={sequenceOrderError ? sequenceOrderErrorId : undefined}
+                  aria-describedby={mergeDescribedBy(
+                    sequenceOrderError ? sequenceOrderErrorId : undefined,
+                    duplicateOrderConflict ? duplicateOrderConflictId : undefined,
+                    pairingWarning ? pairingWarningId : undefined,
+                  )}
                   type="number"
                   min={1}
                   max={65535}
@@ -3903,16 +3939,20 @@ export function LeafTransformParamsEditor({
             </div>
           </div>
 
-          {pairingWarning && (
-            <p className="text-[11px] font-medium text-amber-800">{pairingWarning}</p>
-          )}
+          <LiveStatusRegion
+            id={pairingWarningId}
+            message={pairingWarning}
+            tone="warning"
+            variant="inline"
+            className="text-[11px] font-medium text-amber-800"
+          />
 
           {duplicateOrderConflict && (
-            <p role="alert" className="text-[11px] font-medium text-rose-700">
+            <FieldError id={duplicateOrderConflictId} live="alert">
               Stage order {parsedOrder} is already used by another column in{' '}
               <code className="font-mono">{trimmedGroup}</code>. Each stage must have a unique
               order.
-            </p>
+            </FieldError>
           )}
 
           {chainStages.length > 0 && (
@@ -3964,9 +4004,29 @@ export function LeafTransformParamsEditor({
               tableColumns={tableColumns}
               currentColumnName={currentColumnName}
               editable={editable}
-              selectId={`${editorIdPrefix}-partition-by-add`}
+              selectId={partitionSelectId}
               labelClassName={labelClass}
               selectClassName={selectClass}
+              getColumnBlockReason={getEventTimestampsPartitionBlockReason}
+              showHiddenActionLabel={false}
+              invalidAlertId={`${partitionSelectId}-error`}
+              invalidAlertTestId="event-timestamps-partition-by-error"
+              helperTextTestId="event-timestamps-partition-by-hint"
+              helperText={
+                excludedPartitionColumnCount > 0 ? (
+                  <>
+                    Only included <code className="font-mono">keep</code> or{' '}
+                    <code className="font-mono">categorical</code> columns are eligible
+                    {environment === 'lower-env' ? (
+                      <>
+                        ; sensitive columns are excluded in{' '}
+                        <code className="font-mono">lower-env</code>
+                      </>
+                    ) : null}
+                    .
+                  </>
+                ) : undefined
+              }
               onAddColumn={handleAddPartitionColumn}
               onRemoveColumn={handleRemovePartitionColumn}
             />

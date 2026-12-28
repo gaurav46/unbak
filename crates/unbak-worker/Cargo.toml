@@ -10,6 +10,10 @@ repository.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+test-support = []
+
 [dependencies]
 anyhow.workspace = true
 arrow-array.workspace = true
@@ -59,6 +63,7 @@ unbak-keys = { workspace = true, features = ["test-support"] }
 unbak-server = { workspace = true, features = ["test-support"] }
 unbak-testkit.workspace = true
 unbak-types.workspace = true
+unbak-worker = { path = ".", features = ["test-support"] }
 
 [[bench]]
 name = "aggregate_store_spilled_reads"
