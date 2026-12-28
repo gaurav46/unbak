@@ -23,6 +23,7 @@ import {
   sinkKindFromRecord,
   validateDestinationNamingDraft,
 } from '../lib/destinationNaming';
+import { STORAGE_SCHEME_RE } from '../lib/storageUri';
 import { buildSubsetGraphPreview } from '../lib/subsetGraph';
 import { evaluateTemplateRow, parseTemplate } from '../lib/templateParser';
 import {
@@ -1735,6 +1736,26 @@ function runMockConnectionProbe(
   );
 }
 
+function validateMockSinkObjectStoreUrl(
+  kind: string,
+  objectStoreUrl: string | null | undefined,
+): void {
+  if (objectStoreUrl !== undefined && objectStoreUrl !== null) {
+    const trimmed = objectStoreUrl.trim();
+    if (!trimmed) {
+      throw validation('object_store_url must be non-empty');
+    }
+    if (!STORAGE_SCHEME_RE.test(trimmed)) {
+      throw validation(
+        'object_store_url must use an allowed scheme (s3/s3a/az/abfs/abfss/gs/gcs/file)',
+      );
+    }
+  }
+  if (kind.trim().toLowerCase() === 'iceberg' && !(objectStoreUrl ?? '').trim()) {
+    throw validation('Apache Iceberg sink requires a non-empty `object_store_url`');
+  }
+}
+
 function runMockSinkProbe(
   kind: string,
   config: unknown,
@@ -1786,7 +1807,7 @@ function runMockSinkProbe(
         latency_ms: 1,
       });
     }
-  } else if (kind === 'iceberg') {
+  } else if (kind.trim().toLowerCase() === 'iceberg') {
     const url = (objectStoreUrl ?? '').trim();
     const namespace = typeof cfg.namespace === 'string' ? cfg.namespace.trim() : '';
     if (!url || !namespace) {
@@ -1794,14 +1815,15 @@ function runMockSinkProbe(
         name: 'Configuration valid',
         status: 'fatal',
         message: 'Iceberg sinks require both `object_store_url` and `namespace`',
-        hint: 'Provide a warehouse URL (s3://, gs://, az://, abfss://, or file://) and namespace.',
+        hint: 'Provide a warehouse URL (s3://, s3a://, gs://, gcs://, az://, abfs://, abfss://, or file://) and namespace.',
         latency_ms: 1,
       });
-    } else if (!/^(s3|gs|az|abfss|file):\/\//.test(url)) {
+    } else if (!STORAGE_SCHEME_RE.test(url)) {
       steps.push({
         name: 'Configuration valid',
         status: 'fatal',
-        message: 'Object store URL must use s3://, gs://, az://, abfss://, or file://',
+        message:
+          'Object store URL must use s3://, s3a://, gs://, gcs://, az://, abfs://, abfss://, or file://',
         hint: 'Update the Object Store URL scheme and retry.',
         latency_ms: 1,
       });
@@ -5760,9 +5782,7 @@ export const handlers: HttpHandler[] = [
       if (state.sinks.some((s) => s.name === body.name.trim())) {
         throw conflict(`sink \`${body.name.trim()}\` already exists`);
       }
-      if (body.object_store_url && !/^(s3|gs|az|abfss|file):\/\//.test(body.object_store_url)) {
-        throw validation('object store URL must use s3://, gs://, az://, abfss:// or file://');
-      }
+      validateMockSinkObjectStoreUrl(body.kind, body.object_store_url);
       if (body.secret_id) {
         assertAllowedConnectorSecret(
           body.secret_id,
@@ -5806,57 +5826,61 @@ export const handlers: HttpHandler[] = [
     const existing = state.sinks.find((s) => s.id === id);
     if (!existing) throw notFound('sink', id);
     const body = await jsonBody<UpdateSinkRequest>(request);
+    let nextName = existing.name;
     if (body.name !== undefined && body.name !== null) {
       const trimmed = body.name.trim();
       if (!trimmed) throw validation('sink name must be non-empty');
       if (state.sinks.some((s) => s.id !== id && s.name === trimmed)) {
         throw conflict(`sink \`${trimmed}\` already exists`);
       }
-      existing.name = trimmed;
+      nextName = trimmed;
     }
+    let nextKind = existing.kind;
     if (body.kind !== undefined && body.kind !== null) {
       const trimmed = body.kind.trim();
       if (!trimmed) throw validation('sink kind must be non-empty');
-      existing.kind = trimmed;
+      nextKind = trimmed;
     }
+    let nextConfig = existing.config;
     if (body.config !== undefined) {
       assertNoInlineCredentials(body.config);
-      existing.config = body.config ?? {};
+      nextConfig = body.config ?? {};
     }
-    if ('object_store_url' in body) {
-      if (body.object_store_url) {
-        if (!/^(s3|gs|az|abfss|file):\/\//.test(body.object_store_url)) {
-          throw validation('object store URL must use s3://, gs://, az://, abfss:// or file://');
-        }
-        existing.object_store_url = body.object_store_url;
-      } else {
-        existing.object_store_url = null;
-      }
-    }
+    const nextObjectStoreUrl =
+      'object_store_url' in body ? (body.object_store_url ?? null) : existing.object_store_url;
+    validateMockSinkObjectStoreUrl(nextKind, nextObjectStoreUrl);
+    let nextSecretId = existing.secret_id;
     if ('secret_id' in body) {
       if (body.secret_id) {
         assertAllowedConnectorSecret(
           body.secret_id,
           'sink',
-          existing.kind,
+          nextKind,
           caller.permissions.includes('keys:read'),
         );
-        existing.secret_id = body.secret_id;
+        nextSecretId = body.secret_id;
       } else {
-        existing.secret_id = null;
+        nextSecretId = null;
       }
     }
+    let nextSshTunnelSecretId = existing.ssh_tunnel_secret_id;
     if ('ssh_tunnel_secret_id' in body) {
       if (body.ssh_tunnel_secret_id) {
         assertAllowedSshTunnelSecret(
           body.ssh_tunnel_secret_id,
           caller.permissions.includes('keys:read'),
         );
-        existing.ssh_tunnel_secret_id = body.ssh_tunnel_secret_id;
+        nextSshTunnelSecretId = body.ssh_tunnel_secret_id;
       } else {
-        existing.ssh_tunnel_secret_id = null;
+        nextSshTunnelSecretId = null;
       }
     }
+    existing.name = nextName;
+    existing.kind = nextKind;
+    existing.config = nextConfig;
+    existing.object_store_url = nextObjectStoreUrl;
+    existing.secret_id = nextSecretId;
+    existing.ssh_tunnel_secret_id = nextSshTunnelSecretId;
     await appendMockAuditEntry(state, {
       actor_id: caller.id,
       actor_role: primaryRoleOf(caller),

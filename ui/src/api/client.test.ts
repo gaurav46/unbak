@@ -405,4 +405,78 @@ describe('API client', () => {
     );
     expect(errorMessage(new TypeError('Load failed'))).toBe(SERVER_UNREACHABLE_MESSAGE);
   });
+
+  it('enforces Iceberg object_store_url validation parity in MSW POST /sinks and PATCH /sinks/{id}', async () => {
+    const session = issueMockSession('riley.operator');
+    setBearerToken(session.accessToken);
+
+    // POST /sinks rejects Iceberg sinks missing or blank object_store_url.
+    for (const badPayload of [
+      { name: 'bad-ice-missing', kind: 'iceberg', config: { namespace: 'claims' } },
+      {
+        name: 'bad-ice-case',
+        kind: '  ICEBERG ',
+        object_store_url: null,
+        config: { namespace: 'claims' },
+      },
+      {
+        name: 'bad-ice-blank',
+        kind: 'iceberg',
+        object_store_url: '   ',
+        config: { namespace: 'claims' },
+      },
+    ]) {
+      await expect(apiCall('post', '/sinks', { body: badPayload })).rejects.toMatchObject({
+        status: 422,
+        code: 'validation_error',
+      });
+    }
+
+    // Non-Iceberg sinks keep object_store_url optional.
+    const chSink = await apiCall('post', '/sinks', {
+      body: {
+        name: 'msw-ch-sink',
+        kind: 'clickhouse',
+        config: { endpoint: 'https://ch.example.invalid:8443', database: 'analytics' },
+      },
+    });
+    expect(chSink.object_store_url).toBeNull();
+
+    // Switching a ClickHouse sink to Iceberg without object_store_url fails without mutating it.
+    await expect(
+      apiCall('patch', '/sinks/{id}', {
+        path: { id: chSink.id },
+        body: { name: 'should-not-stick', kind: '  Iceberg ' },
+      }),
+    ).rejects.toMatchObject({ status: 422, code: 'validation_error' });
+    const afterFailedSwitch = (await apiCall('get', '/sinks')).find((s) => s.id === chSink.id);
+    expect(afterFailedSwitch).toMatchObject({ name: 'msw-ch-sink', kind: 'clickhouse' });
+
+    // Creating an Iceberg sink with s3a:// succeeds, metadata-only PATCH preserves it, clearing fails.
+    const iceSink = await apiCall('post', '/sinks', {
+      body: {
+        name: 'msw-iceberg-sink',
+        kind: 'iceberg',
+        object_store_url: 's3a://synthetic-warehouse/iceberg/',
+        config: { namespace: 'claims' },
+      },
+    });
+    expect(iceSink.object_store_url).toBe('s3a://synthetic-warehouse/iceberg/');
+
+    const renamed = await apiCall('patch', '/sinks/{id}', {
+      path: { id: iceSink.id },
+      body: { name: 'msw-iceberg-sink-renamed' },
+    });
+    expect(renamed.object_store_url).toBe('s3a://synthetic-warehouse/iceberg/');
+
+    await expect(
+      apiCall('patch', '/sinks/{id}', {
+        path: { id: iceSink.id },
+        body: { object_store_url: null },
+      }),
+    ).rejects.toMatchObject({ status: 422, code: 'validation_error' });
+
+    const afterFailedClear = (await apiCall('get', '/sinks')).find((s) => s.id === iceSink.id);
+    expect(afterFailedClear?.object_store_url).toBe('s3a://synthetic-warehouse/iceberg/');
+  });
 });
