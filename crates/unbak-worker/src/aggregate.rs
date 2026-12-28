@@ -648,6 +648,10 @@ impl AggregateStore {
         entries: &[(KeyDigest, AggregateAccum)],
         permit: Option<BudgetPermit>,
     ) -> unbak_core::Result<()> {
+        let spill_guard = ActiveSpillGuard::new(self, None);
+        // Rebind `permit` after `spill_guard` so unwinding drops `permit` (freeing ByteBudget)
+        // before `spill_guard` decrements `active_spills` and wakes waiters.
+        let permit = permit;
         let write_result = write_sorted_spill_file(path, entries);
         // Drop permit after spill write completes (or fails), freeing ByteBudget headroom.
         drop(permit);
@@ -655,8 +659,7 @@ impl AggregateStore {
             .inner
             .lock()
             .map_err(|_| Error::bug("aggregate store lock poisoned"))?;
-        guard.active_spills = guard.active_spills.saturating_sub(1);
-        self.spill_done.notify_all();
+        spill_guard.complete_with_guard(&mut guard);
         write_result
     }
 
@@ -666,38 +669,31 @@ impl AggregateStore {
         spill_path: PathBuf,
         sealed_ref: Arc<SealedAggregate>,
     ) -> unbak_core::Result<()> {
-        let spill_result: unbak_core::Result<(PositionalFile, u64, Vec<KeyDigest>)> =
-            match sealed_ref.as_ref() {
-                SealedAggregate::InMemory { entries } => {
-                    let count = u64::try_from(entries.len())
-                        .map_err(|_| Error::bug("sealed aggregate entry count overflow"))?;
-                    if let Err(err) = write_sorted_spill_file(&spill_path, entries) {
-                        let _ = fs::remove_file(&spill_path);
-                        Err(err)
-                    } else {
-                        match PositionalFile::open_read_only(&spill_path) {
-                            Ok(file) => {
-                                let fence_keys: Vec<KeyDigest> = entries
-                                    .iter()
-                                    .step_by(ENTRIES_PER_PAGE)
-                                    .map(|(digest, _)| *digest)
-                                    .collect();
-                                Ok((file, count, fence_keys))
-                            }
-                            Err(err) => {
-                                let _ = fs::remove_file(&spill_path);
-                                Err(Error::transient(
-                                    "aggregate_seal_open",
-                                    format!("failed to open evicted sealed aggregate file: {err}"),
-                                ))
-                            }
+        let spill_guard = ActiveSpillGuard::new(self, Some(bucket_id));
+        let spill_result: unbak_core::Result<(PositionalFile, u64)> = match sealed_ref.as_ref() {
+            SealedAggregate::InMemory { entries } => {
+                let count = u64::try_from(entries.len())
+                    .map_err(|_| Error::bug("sealed aggregate entry count overflow"))?;
+                if let Err(err) = write_sorted_spill_file(&spill_path, entries) {
+                    let _ = fs::remove_file(&spill_path);
+                    Err(err)
+                } else {
+                    match PositionalFile::open_read_only(&spill_path) {
+                        Ok(file) => Ok((file, count)),
+                        Err(err) => {
+                            let _ = fs::remove_file(&spill_path);
+                            Err(Error::transient(
+                                "aggregate_seal_open",
+                                format!("failed to open evicted sealed aggregate file: {err}"),
+                            ))
                         }
                     }
                 }
-                SealedAggregate::Spilled { .. } => {
-                    Err(Error::bug("expected in-memory sealed aggregate bucket"))
-                }
-            };
+            }
+            SealedAggregate::Spilled { .. } => {
+                Err(Error::bug("expected in-memory sealed aggregate bucket"))
+            }
+        };
 
         let mut guard = self
             .inner
@@ -705,7 +701,7 @@ impl AggregateStore {
             .map_err(|_| Error::bug("aggregate store lock poisoned"))?;
 
         match spill_result {
-            Ok((file, count, fence_keys)) => {
+            Ok((file, count)) => {
                 let mut old_permit = None;
                 let mut old_sealed = None;
                 if let Some(AggregateBucketState::Sealed {
@@ -715,12 +711,15 @@ impl AggregateStore {
                 }) = guard.buckets.get_mut(bucket_id)
                 {
                     old_permit = permit.take();
-                    let (fence_index, fence_permit) = retain_fence_index_from_permit(
-                        &self.budget,
-                        fence_keys,
-                        &mut old_permit,
-                        AGGREGATE_ENTRY_BYTES,
-                    );
+                    let (fence_index, fence_permit) = match sealed_ref.as_ref() {
+                        SealedAggregate::InMemory { entries } => retain_fence_index_from_permit(
+                            &self.budget,
+                            entries,
+                            &mut old_permit,
+                            AGGREGATE_ENTRY_BYTES,
+                        ),
+                        SealedAggregate::Spilled { .. } => (None, None),
+                    };
                     let replacement = Arc::new(SealedAggregate::Spilled {
                         file,
                         count,
@@ -735,9 +734,11 @@ impl AggregateStore {
                 guard.spill_count = guard.spill_count.saturating_add(1);
                 drop(old_sealed);
                 drop(sealed_ref);
+                // Note: concurrent `lookup_digests` callers may still hold an `Arc<SealedAggregate>`
+                // clone to the evicted `InMemory` entries until their in-flight lookup finishes,
+                // creating a brief transient under-accounting window after `old_permit` is dropped.
                 drop(old_permit);
-                guard.active_spills = guard.active_spills.saturating_sub(1);
-                self.spill_done.notify_all();
+                spill_guard.complete_with_guard(&mut guard);
                 Ok(())
             }
             Err(err) => {
@@ -747,8 +748,7 @@ impl AggregateStore {
                     *spilling = false;
                 }
                 drop(sealed_ref);
-                guard.active_spills = guard.active_spills.saturating_sub(1);
-                self.spill_done.notify_all();
+                spill_guard.complete_with_guard(&mut guard);
                 Err(err)
             }
         }
@@ -1130,13 +1130,59 @@ fn read_next_record(
     }
 }
 
+/// RAII guard ensuring an in-flight spill always decrements `active_spills`, clears a sealed
+/// bucket's `spilling` flag if needed, and notifies `spill_done` waiters even on panic unwind.
+struct ActiveSpillGuard<'a> {
+    store: &'a AggregateStore,
+    sealed_bucket: Option<&'a AggregateId>,
+    disarmed: bool,
+}
+
+impl<'a> ActiveSpillGuard<'a> {
+    fn new(store: &'a AggregateStore, sealed_bucket: Option<&'a AggregateId>) -> Self {
+        Self {
+            store,
+            sealed_bucket,
+            disarmed: false,
+        }
+    }
+
+    fn complete_with_guard(mut self, guard: &mut AggregateStoreInner) {
+        self.disarmed = true;
+        guard.active_spills = guard.active_spills.saturating_sub(1);
+        self.store.spill_done.notify_all();
+    }
+}
+
+impl Drop for ActiveSpillGuard<'_> {
+    fn drop(&mut self) {
+        if self.disarmed {
+            return;
+        }
+        let mut guard = self
+            .store
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(bucket_id) = self.sealed_bucket
+            && let Some(AggregateBucketState::Sealed { spilling, .. }) =
+                guard.buckets.get_mut(bucket_id)
+        {
+            *spilling = false;
+        }
+        guard.active_spills = guard.active_spills.saturating_sub(1);
+        self.store.spill_done.notify_all();
+    }
+}
+
 fn retain_fence_index_from_permit(
     budget: &ByteBudget,
-    fence_keys: Vec<KeyDigest>,
+    entries: &[(KeyDigest, AggregateAccum)],
     held_permit: &mut Option<BudgetPermit>,
     min_headroom: usize,
 ) -> (Option<Vec<KeyDigest>>, Option<BudgetPermit>) {
-    let Some(index_bytes) = fence_keys.len().checked_mul(KEY_DIGEST_BYTES) else {
+    let fence_key_count = entries.len().div_ceil(ENTRIES_PER_PAGE);
+    let Some(index_bytes) = fence_key_count.checked_mul(KEY_DIGEST_BYTES) else {
         return (None, None);
     };
     let max_index_bytes = budget.capacity().saturating_sub(min_headroom);
@@ -1152,7 +1198,16 @@ fn retain_fence_index_from_permit(
         return (None, None);
     }
     match permit.split(index_bytes) {
-        Ok(fence_permit) => (Some(fence_keys), Some(fence_permit)),
+        Ok(fence_permit) => {
+            let mut fence_keys = Vec::with_capacity(fence_key_count);
+            fence_keys.extend(
+                entries
+                    .iter()
+                    .step_by(ENTRIES_PER_PAGE)
+                    .map(|(digest, _)| *digest),
+            );
+            (Some(fence_keys), Some(fence_permit))
+        }
         Err(_) => (None, None),
     }
 }
@@ -3283,5 +3338,103 @@ mod tests {
         assert_eq!(w1_count, 80);
         assert_eq!(w1_fence.expect("wave 1 fence index").len(), 2);
         assert!(w1_permit);
+    }
+
+    #[test]
+    fn retain_fence_index_from_permit_checks_headroom_before_allocating() {
+        // Capacity = 1 entry (64 bytes), min_headroom = 64 bytes => max_index_bytes = 0.
+        // Projected fence index (1 key = 32 bytes) must be rejected without splitting the permit.
+        let tight_budget = ByteBudget::new(AGGREGATE_ENTRY_BYTES).unwrap();
+        let mut tight_permit = tight_budget.try_acquire(AGGREGATE_ENTRY_BYTES).unwrap();
+        let entries = vec![(
+            [1_u8; KEY_DIGEST_BYTES],
+            AggregateAccum::Exact {
+                sum: 1,
+                scale: 0,
+                non_null_count: 1,
+            },
+        )];
+        let (fence, fence_permit) = retain_fence_index_from_permit(
+            &tight_budget,
+            &entries,
+            &mut tight_permit,
+            AGGREGATE_ENTRY_BYTES,
+        );
+        assert!(fence.is_none());
+        assert!(fence_permit.is_none());
+        assert_eq!(
+            tight_permit.as_ref().map(BudgetPermit::bytes),
+            Some(AGGREGATE_ENTRY_BYTES)
+        );
+
+        // With 2 entries of capacity (128 bytes), 1 fence key (32 bytes) + 64 bytes headroom fits.
+        let roomy_budget = ByteBudget::new(2 * AGGREGATE_ENTRY_BYTES).unwrap();
+        let mut roomy_permit = roomy_budget.try_acquire(2 * AGGREGATE_ENTRY_BYTES).unwrap();
+        let (fence, fence_permit) = retain_fence_index_from_permit(
+            &roomy_budget,
+            &entries,
+            &mut roomy_permit,
+            AGGREGATE_ENTRY_BYTES,
+        );
+        assert_eq!(fence, Some(vec![[1_u8; KEY_DIGEST_BYTES]]));
+        assert_eq!(
+            fence_permit.as_ref().map(BudgetPermit::bytes),
+            Some(KEY_DIGEST_BYTES)
+        );
+        assert_eq!(
+            roomy_permit.as_ref().map(BudgetPermit::bytes),
+            Some(2 * AGGREGATE_ENTRY_BYTES - KEY_DIGEST_BYTES)
+        );
+    }
+
+    #[test]
+    fn active_spill_guard_drop_on_panic_clears_state_and_wakes_waiters() {
+        let store = Arc::new(AggregateStore::in_temp_dir(10 * AGGREGATE_ENTRY_BYTES).unwrap());
+        let agg_id = test_agg_id();
+
+        let entries = vec![(
+            store.hash_key(b"panic-key"),
+            AggregateAccum::Exact {
+                sum: 42,
+                scale: 0,
+                non_null_count: 1,
+            },
+        )];
+        store.insert_sorted_entries(&agg_id, entries).unwrap();
+        store.seal_aggregate(&agg_id).unwrap();
+
+        let (victim_id, _path, _sealed_ref) = {
+            let mut guard = store.inner.lock().unwrap();
+            store
+                .try_detach_sealed_in_memory_victim(&mut guard)
+                .expect("expected sealed in-memory victim")
+        };
+
+        let waiter_store = Arc::clone(&store);
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let mut guard = waiter_store.inner.lock().unwrap();
+            ready_tx.send(()).unwrap();
+            while guard.active_spills > 0 {
+                guard = waiter_store.spill_done.wait(guard).unwrap();
+            }
+        });
+        ready_rx.recv().unwrap();
+
+        let panic_result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _spill_guard = ActiveSpillGuard::new(&store, Some(&victim_id));
+            panic!("simulated spill panic");
+        }));
+        assert!(panic_result.is_err());
+
+        // Waiter must wake up promptly instead of deadlocking.
+        waiter.join().unwrap();
+
+        let guard = store.inner.lock().unwrap();
+        assert_eq!(guard.active_spills, 0);
+        let Some(AggregateBucketState::Sealed { spilling, .. }) = guard.buckets.get(&agg_id) else {
+            panic!("expected sealed bucket");
+        };
+        assert!(!spilling);
     }
 }
