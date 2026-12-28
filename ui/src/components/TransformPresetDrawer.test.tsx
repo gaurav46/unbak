@@ -6772,6 +6772,211 @@ describe('TransformPresetDrawer', () => {
     expect(editTrigger).toHaveFocus();
   });
 
+  describe('conditional row override algebraic editor', () => {
+    const numericTableRule: PolicyTableRule = {
+      schema_name: 'dbo',
+      table_name: 'Invoices',
+      entity_type: 'patient',
+      entity_key_column: 'invoice_id',
+      columns: [
+        { column: 'invoice_id', action: 'keep', classification: 'public' },
+        { column: 'subtotal', action: 'noise', classification: 'pii' },
+        { column: 'tax', action: 'noise', classification: 'pii' },
+        { column: 'total', action: 'noise', classification: 'pii' },
+      ],
+      rows: [
+        {
+          when: "region == 'US'",
+          column_overrides: {
+            total: { action: 'null' },
+          },
+        },
+      ],
+    };
+
+    const numericCatalogColumns = [
+      { name: 'invoice_id', dataType: 'Int64' },
+      { name: 'subtotal', dataType: 'Decimal(12,2)' },
+      { name: 'tax', dataType: 'Decimal(12,2)' },
+      { name: 'total', dataType: 'Decimal(12,2)' },
+    ];
+
+    it('renders algebraic formula controls, sibling chips, null/div0 policies, sends override preview payload, and applies edited expression', async () => {
+      const user = userEvent.setup();
+      const onApply = vi.fn();
+      const onClose = vi.fn();
+      const previewBodies: Array<{
+        row_rule_index?: number | null;
+        column?: string | null;
+        table_rule: PolicyTableRule;
+      }> = [];
+
+      server.use(
+        http.post(`${API_BASE}/policies/:id/preview`, async ({ request }) => {
+          const body = (await request.json()) as {
+            row_rule_index?: number | null;
+            column?: string | null;
+            table_rule: PolicyTableRule;
+          };
+          previewBodies.push(body);
+          return HttpResponse.json({
+            policy_id: 'pol-1',
+            snapshot_id: null,
+            schema_name: 'dbo',
+            table_name: 'Invoices',
+            sample_source: 'catalog_masked',
+            total_cached_rows: 1,
+            matched_rows: 1,
+            audit_entry_id: null,
+            columns: [],
+            rows: [
+              {
+                row_index: 0,
+                excluded: false,
+                cells: {
+                  total: { input: '100.00', output: '115.00', dropped: false, overridden: true },
+                },
+              },
+            ],
+          });
+        }),
+      );
+
+      const queryClient = createQueryClient();
+      const session = issueMockSession('alex.steward');
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <TransformPresetDrawer
+                policyId="pol-1"
+                snapshotId={null}
+                environment="lower-env"
+                tableRule={numericTableRule}
+                columnRule={numericTableRule.columns[3]!}
+                catalogColumns={numericCatalogColumns}
+                presets={[]}
+                editable
+                canAuthor
+                canPreview
+                onUpdateColumn={vi.fn()}
+                onClose={onClose}
+                conditionalOverride={{
+                  rowRuleIndex: 0,
+                  predicate: "region == 'US'",
+                  override: { action: 'null' },
+                  onApply,
+                }}
+              />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
+        </QueryClientProvider>,
+      );
+
+      const dialog = screen.getByRole('dialog');
+      const actionSelect = within(dialog).getByLabelText<HTMLSelectElement>(/^action$/i);
+      // cross_table_sum stays excluded from row overrides
+      expect(
+        within(actionSelect).queryByRole('option', { name: /^cross_table_sum$/i }),
+      ).not.toBeInTheDocument();
+
+      await user.selectOptions(actionSelect, 'algebraic');
+
+      const exprInput = within(dialog).getByLabelText('Arithmetic formula');
+      expect(exprInput).toHaveValue('0');
+      expect(within(dialog).getByLabelText('On NULL sibling')).toBeInTheDocument();
+      expect(within(dialog).getByLabelText('On divide by zero')).toBeInTheDocument();
+      expect(within(dialog).getByRole('button', { name: /subtotal/i })).toBeInTheDocument();
+      expect(within(dialog).getByRole('button', { name: /tax/i })).toBeInTheDocument();
+      expect(within(dialog).queryByLabelText('Child table')).not.toBeInTheDocument();
+
+      await user.clear(exprInput);
+      await user.click(within(dialog).getByRole('button', { name: /subtotal/i }));
+      await user.click(within(dialog).getByRole('button', { name: '+' }));
+      await user.click(within(dialog).getByRole('button', { name: /tax/i }));
+      expect(exprInput).toHaveValue('subtotal + tax');
+
+      await user.selectOptions(within(dialog).getByLabelText('On NULL sibling'), 'zero');
+      await user.selectOptions(within(dialog).getByLabelText('On divide by zero'), 'error');
+
+      await waitFor(() => {
+        const matching = previewBodies.find(
+          (b) =>
+            b.row_rule_index === 0 &&
+            b.column === 'total' &&
+            typeof b.table_rule.rows?.[0]?.column_overrides?.total === 'object' &&
+            b.table_rule.rows[0].column_overrides.total.transform_params?.expression ===
+              'subtotal + tax',
+        );
+        expect(matching).toBeDefined();
+      });
+
+      const applyBtn = within(dialog).getByRole('button', { name: /apply override/i });
+      expect(applyBtn).toBeEnabled();
+      await user.click(applyBtn);
+
+      expect(onApply).toHaveBeenCalledWith("region == 'US'", {
+        action: 'algebraic',
+        transform_params: {
+          expression: 'subtotal + tax',
+          algebraic_on_null: 'zero',
+          on_divide_by_zero: 'error',
+          preserve_nulls: false,
+        },
+      });
+      expect(onClose).toHaveBeenCalled();
+    });
+
+    it('blocks Apply Override with inline alert when algebraic formula is invalid', async () => {
+      const user = userEvent.setup();
+      const onApply = vi.fn();
+      const queryClient = createQueryClient();
+      const session = issueMockSession('alex.steward');
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <LiveAnnouncerProvider>
+            <SessionProvider initialSession={session}>
+              <TransformPresetDrawer
+                policyId="pol-1"
+                snapshotId={null}
+                environment="lower-env"
+                tableRule={numericTableRule}
+                columnRule={numericTableRule.columns[3]!}
+                catalogColumns={numericCatalogColumns}
+                presets={[]}
+                editable
+                canAuthor
+                canPreview={false}
+                onUpdateColumn={vi.fn()}
+                onClose={vi.fn()}
+                conditionalOverride={{
+                  rowRuleIndex: 0,
+                  predicate: "region == 'US'",
+                  override: {
+                    action: 'algebraic',
+                    transform_params: { expression: 'subtotal + tax' },
+                  },
+                  onApply,
+                }}
+              />
+            </SessionProvider>
+          </LiveAnnouncerProvider>
+        </QueryClientProvider>,
+      );
+
+      const dialog = screen.getByRole('dialog');
+      const exprInput = within(dialog).getByLabelText('Arithmetic formula');
+      await user.clear(exprInput);
+      await user.type(exprInput, 'total + 1');
+
+      expect(within(dialog).getByRole('alert')).toHaveTextContent(/self-cycle/i);
+      const applyBtn = within(dialog).getByRole('button', { name: /apply override/i });
+      expect(applyBtn).toBeDisabled();
+      expect(onApply).not.toHaveBeenCalled();
+    });
+  });
+
   it('blocks Apply override and preset creation when find_and_replace params are invalid and allows valid Rust regex', async () => {
     const user = userEvent.setup();
     const onApply = vi.fn();
