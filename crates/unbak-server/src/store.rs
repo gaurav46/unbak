@@ -3991,8 +3991,9 @@ pub fn has_full_admin_permissions(permissions: &[Permission]) -> bool {
 ///
 /// Mirrors `unbak_policy::PolicyCompiler`'s lower-env guardrails:
 /// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, `generalize`,
-///   `categorical`, and `noise`.
-/// - `secret` forbids `keep`, `cast`, `redact`, `generalize`, `categorical`, and `noise`.
+///   `categorical`, `event_timestamps`, and `noise`.
+/// - `secret` forbids `keep`, `cast`, `redact`, `generalize`, `categorical`, `event_timestamps`,
+///   and `noise`.
 pub(crate) const fn is_lower_env_action_forbidden(
     label: ClassificationLabel,
     action: ColumnAction,
@@ -4004,6 +4005,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
                 | ColumnAction::Cast
                 | ColumnAction::Generalize
                 | ColumnAction::Categorical
+                | ColumnAction::EventTimestamps
                 | ColumnAction::Noise
         ),
         ClassificationLabel::Secret => matches!(
@@ -4013,6 +4015,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
                 | ColumnAction::Redact
                 | ColumnAction::Generalize
                 | ColumnAction::Categorical
+                | ColumnAction::EventTimestamps
                 | ColumnAction::Noise
         ),
         ClassificationLabel::PhiQuasi
@@ -11036,6 +11039,7 @@ mod tests {
                 ColumnAction::Cast,
                 ColumnAction::Noise,
                 ColumnAction::Categorical,
+                ColumnAction::EventTimestamps,
             ]
         );
         assert_eq!(
@@ -11049,6 +11053,7 @@ mod tests {
                 ColumnAction::Cast,
                 ColumnAction::Noise,
                 ColumnAction::Categorical,
+                ColumnAction::EventTimestamps,
             ]
         );
         assert_eq!(
@@ -11063,6 +11068,7 @@ mod tests {
                 ColumnAction::Cast,
                 ColumnAction::Noise,
                 ColumnAction::Categorical,
+                ColumnAction::EventTimestamps,
             ]
         );
 

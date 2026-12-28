@@ -18,9 +18,26 @@ use arrow_array::builder::{Date32Builder, PrimitiveBuilder};
 use arrow_array::types::{TimestampMicrosecondType, TimestampNanosecondType};
 use arrow_array::{Array, ArrayRef, Date32Array, PrimitiveArray};
 use arrow_schema::{DataType, TimeUnit};
-use unbak_core::{SecretBytes, Sensitive};
+use unbak_core::{BudgetPermit, ByteBudget, SecretBytes, Sensitive};
 use unbak_policy::{DEFAULT_EVENT_TIMESTAMP_BINS, DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityType};
 use zeroize::Zeroizing;
+
+/// Default maximum total histogram bins allocated across all partitions and stages of a single
+/// [`EventTimestampsProfiler`] (`65_536 * 48 B ≈ 3.1 MiB` of bin storage).
+pub const DEFAULT_MAX_EVENT_TIMESTAMP_TOTAL_BINS: usize = 65_536;
+
+/// Default [`ByteBudget`] capacity (`16 MiB`) bounding Pass 1 [`EventTimestampsProfiler`] state
+/// when no external worker budget is supplied.
+pub const DEFAULT_EVENT_TIMESTAMP_PROFILER_BUDGET_BYTES: usize = 16 * 1024 * 1024;
+
+#[expect(
+    clippy::expect_used,
+    reason = "DEFAULT_EVENT_TIMESTAMP_PROFILER_BUDGET_BYTES (16 MiB) is strictly below MAX_BUDGET_CAPACITY (u32::MAX)"
+)]
+pub(crate) fn default_profiler_budget() -> ByteBudget {
+    ByteBudget::new(DEFAULT_EVENT_TIMESTAMP_PROFILER_BUDGET_BYTES)
+        .expect("default event timestamps profiler budget fits in u32::MAX")
+}
 
 use crate::categorical::{PartitionKeyColumn, encode_partition_key_into};
 use crate::csprng::CsprngStream;
@@ -211,9 +228,20 @@ impl BoundedHistogram {
         let cap = max_bins.max(1);
         Self {
             max_bins: cap,
-            bins: Vec::with_capacity(cap.min(DEFAULT_EVENT_TIMESTAMP_BINS)),
+            bins: Vec::new(),
             total_count: 0,
         }
+    }
+
+    /// Returns `true` if observing `value` will allocate a new [`HistogramBin`] slot (rather than
+    /// incrementing an existing bin or merging back to `max_bins`).
+    #[must_use]
+    fn will_allocate_new_bin(&self, value: i128) -> bool {
+        if self.bins.len() >= self.max_bins {
+            return false;
+        }
+        let idx = self.bins.partition_point(|bin| bin.max < value);
+        self.bins.get(idx).is_none_or(|bin| bin.min > value)
     }
 
     /// Total number of observed values.
@@ -363,12 +391,16 @@ impl PartitionTemporalAccumulator {
 /// Bounded two-pass temporal profiler for a standalone column or linked `sequence_group`.
 ///
 /// Tracks per-partition and global bounded histograms for root timestamps and adjacent-stage
-/// non-negative durations while enforcing `max_partitions` (`O(partitions * bins)` memory).
-#[derive(Clone)]
+/// non-negative durations while enforcing `max_partitions`, `max_total_bins`, and [`ByteBudget`]
+/// memory accounting for every partition entry and histogram bin allocation.
 pub struct EventTimestampsProfiler {
     stage_count: usize,
     max_partitions: usize,
     max_bins: usize,
+    max_total_bins: usize,
+    total_bins: usize,
+    budget: ByteBudget,
+    permit: Option<BudgetPermit>,
     partitions: HashMap<Vec<u8>, PartitionTemporalAccumulator>,
     global: PartitionTemporalAccumulator,
 }
@@ -379,14 +411,63 @@ impl fmt::Debug for EventTimestampsProfiler {
             .field("stage_count", &self.stage_count)
             .field("max_partitions", &self.max_partitions)
             .field("max_bins", &self.max_bins)
+            .field("max_total_bins", &self.max_total_bins)
+            .field("total_bins", &self.total_bins)
+            .field("reserved_bytes", &self.reserved_bytes())
             .field("partition_count", &self.partitions.len())
             .finish_non_exhaustive()
     }
 }
 
+fn reserve_budget_bytes(
+    budget: &ByteBudget,
+    permit: &mut Option<BudgetPermit>,
+    bytes: usize,
+) -> Result<()> {
+    if bytes == 0 {
+        return Ok(());
+    }
+    let Some(new_permit) = budget.try_acquire(bytes)? else {
+        return Err(DeidError::Core(unbak_core::Error::BudgetExceeded {
+            requested: bytes,
+            capacity: budget.capacity(),
+        }));
+    };
+    if let Some(existing) = permit.as_mut() {
+        existing.merge(new_permit)?;
+    } else {
+        *permit = Some(new_permit);
+    }
+    Ok(())
+}
+
+fn observe_budgeted_histogram(
+    hist: &mut BoundedHistogram,
+    value: i128,
+    label: &str,
+    total_bins: &mut usize,
+    max_total_bins: usize,
+    budget: &ByteBudget,
+    permit: &mut Option<BudgetPermit>,
+) -> Result<()> {
+    if hist.will_allocate_new_bin(value) {
+        if *total_bins >= max_total_bins {
+            return Err(DeidError::EventTimestampBinLimitExceeded {
+                column: label.to_owned(),
+                max_total_bins,
+            });
+        }
+        reserve_budget_bytes(budget, permit, std::mem::size_of::<HistogramBin>())?;
+        *total_bins = total_bins.saturating_add(1);
+    }
+    hist.observe(value);
+    Ok(())
+}
+
 impl EventTimestampsProfiler {
-    /// Create a new profiler for `stage_count` linked columns (`>= 1`) enforcing `max_partitions`
-    /// and `DEFAULT_EVENT_TIMESTAMP_BINS` bins per histogram.
+    /// Create a new profiler for `stage_count` linked columns (`>= 1`) enforcing `max_partitions`,
+    /// `DEFAULT_EVENT_TIMESTAMP_BINS` bins per histogram, [`DEFAULT_MAX_EVENT_TIMESTAMP_TOTAL_BINS`],
+    /// and a default [`DEFAULT_EVENT_TIMESTAMP_PROFILER_BUDGET_BYTES`] [`ByteBudget`].
     #[must_use]
     pub fn new(stage_count: usize, max_partitions: usize) -> Self {
         Self::with_bins(stage_count, max_partitions, DEFAULT_EVENT_TIMESTAMP_BINS)
@@ -395,15 +476,59 @@ impl EventTimestampsProfiler {
     /// Create a new profiler with an explicit bin budget per histogram.
     #[must_use]
     pub fn with_bins(stage_count: usize, max_partitions: usize, max_bins: usize) -> Self {
+        Self::with_budget(
+            stage_count,
+            max_partitions,
+            max_bins,
+            DEFAULT_MAX_EVENT_TIMESTAMP_TOTAL_BINS,
+            default_profiler_budget(),
+        )
+    }
+
+    /// Create a new profiler enforcing `max_partitions`, `max_bins` per histogram,
+    /// `max_total_bins` across all partitions and stages, and charging every partition and bin
+    /// allocation against `budget`.
+    #[must_use]
+    pub fn with_budget(
+        stage_count: usize,
+        max_partitions: usize,
+        max_bins: usize,
+        max_total_bins: usize,
+        budget: ByteBudget,
+    ) -> Self {
         let stages = stage_count.max(1);
         let bins = max_bins.max(1);
         Self {
             stage_count: stages,
             max_partitions: max_partitions.max(1),
             max_bins: bins,
+            max_total_bins: max_total_bins.max(1),
+            total_bins: 0,
+            budget,
+            permit: None,
             partitions: HashMap::new(),
             global: PartitionTemporalAccumulator::new(stages, bins),
         }
+    }
+
+    /// Re-bind this profiler to `budget` before Pass 1 profiling begins (no-op if permits have
+    /// already been acquired).
+    pub(crate) fn set_budget(&mut self, budget: ByteBudget) {
+        if self.permit.is_none() {
+            self.budget = budget;
+        }
+    }
+
+    /// Total histogram bins currently allocated across all partitions and stages.
+    #[must_use]
+    pub const fn total_bins(&self) -> usize {
+        self.total_bins
+    }
+
+    /// Bytes currently reserved from [`ByteBudget`] by this profiler.
+    #[must_use]
+    pub fn reserved_bytes(&self) -> usize {
+        self.permit.as_ref().map_or(0, BudgetPermit::bytes)
     }
 
     /// Observe one batch of ordered stage arrays (`stage_arrays.len() == stage_count`) and
@@ -411,9 +536,11 @@ impl EventTimestampsProfiler {
     ///
     /// # Errors
     /// Returns [`DeidError::UnsupportedType`] for non-temporal stage arrays,
-    /// [`DeidError::LengthMismatch`] if array lengths differ, or
+    /// [`DeidError::LengthMismatch`] if array lengths differ,
     /// [`DeidError::EventTimestampPartitionLimitExceeded`] when distinct partition tuples exceed
-    /// `max_partitions`.
+    /// `max_partitions`, [`DeidError::EventTimestampBinLimitExceeded`] when total allocated bins
+    /// exceed `max_total_bins`, or [`DeidError::Core`] (`BudgetExceeded`) when `ByteBudget` is
+    /// exhausted.
     pub fn observe_stage_arrays(
         &mut self,
         label: &str,
@@ -465,6 +592,13 @@ impl EventTimestampsProfiler {
             .collect::<Result<Vec<_>>>()?;
         let mut key_buf = Vec::new();
         let mut key_scratch = String::new();
+        let per_partition_struct_bytes = std::mem::size_of::<Vec<u8>>()
+            .saturating_add(std::mem::size_of::<PartitionTemporalAccumulator>())
+            .saturating_add(
+                self.stage_count
+                    .saturating_sub(1)
+                    .saturating_mul(std::mem::size_of::<BoundedHistogram>()),
+            );
 
         for row in 0..n {
             if part_cols.is_empty() {
@@ -472,49 +606,105 @@ impl EventTimestampsProfiler {
             } else {
                 encode_partition_key_into(&part_cols, row, &mut key_buf, &mut key_scratch)?;
             }
+            self.ensure_partition(label, &key_buf, per_partition_struct_bytes)?;
+            self.observe_row(label, &key_buf, &extracted_stages, row)?;
+        }
+        Ok(())
+    }
 
-            let part_acc = if let Some(existing) = self.partitions.get_mut(&key_buf) {
-                existing
-            } else {
-                if self.partitions.len() >= self.max_partitions {
-                    return Err(DeidError::EventTimestampPartitionLimitExceeded {
-                        column: label.to_owned(),
-                        max_partitions: self.max_partitions,
-                    });
-                }
-                self.partitions.entry(key_buf.clone()).or_insert_with(|| {
-                    PartitionTemporalAccumulator::new(self.stage_count, self.max_bins)
-                })
+    fn ensure_partition(
+        &mut self,
+        label: &str,
+        key_buf: &[u8],
+        per_partition_struct_bytes: usize,
+    ) -> Result<()> {
+        if self.partitions.contains_key(key_buf) {
+            return Ok(());
+        }
+        if self.partitions.len() >= self.max_partitions {
+            return Err(DeidError::EventTimestampPartitionLimitExceeded {
+                column: label.to_owned(),
+                max_partitions: self.max_partitions,
+            });
+        }
+        let entry_bytes = per_partition_struct_bytes.saturating_add(key_buf.len());
+        reserve_budget_bytes(&self.budget, &mut self.permit, entry_bytes)?;
+        self.partitions.insert(
+            key_buf.to_vec(),
+            PartitionTemporalAccumulator::new(self.stage_count, self.max_bins),
+        );
+        Ok(())
+    }
+
+    fn observe_row(
+        &mut self,
+        label: &str,
+        key_buf: &[u8],
+        extracted_stages: &[Vec<Option<i128>>],
+        row: usize,
+    ) -> Result<()> {
+        let Some(part_acc) = self.partitions.get_mut(key_buf) else {
+            return Ok(());
+        };
+        part_acc.row_count = part_acc.row_count.saturating_add(1);
+        self.global.row_count = self.global.row_count.saturating_add(1);
+
+        let mut prev_ns: Option<i128> = None;
+        let mut recorded_root = false;
+        for (stage_idx, stage_vals) in extracted_stages.iter().enumerate() {
+            let Some(ts_ns) = stage_vals[row] else {
+                continue;
             };
-            part_acc.row_count = part_acc.row_count.saturating_add(1);
-            self.global.row_count = self.global.row_count.saturating_add(1);
-
-            let mut prev_ns: Option<i128> = None;
-            let mut recorded_root = false;
-            for (stage_idx, stage_vals) in extracted_stages.iter().enumerate() {
-                let Some(ts_ns) = stage_vals[row] else {
-                    continue;
-                };
-                if !recorded_root {
-                    part_acc.root_histogram.observe(ts_ns);
-                    self.global.root_histogram.observe(ts_ns);
-                    recorded_root = true;
-                }
-                if stage_idx > 0
-                    && let Some(prev) = prev_ns
-                    && let Some(dur_hist) =
-                        part_acc.stage_duration_histograms.get_mut(stage_idx - 1)
-                {
-                    let delta = ts_ns.saturating_sub(prev).max(0);
-                    dur_hist.observe(delta);
-                    if let Some(global_dur) =
-                        self.global.stage_duration_histograms.get_mut(stage_idx - 1)
-                    {
-                        global_dur.observe(delta);
-                    }
-                }
-                prev_ns = Some(ts_ns);
+            if !recorded_root {
+                observe_budgeted_histogram(
+                    &mut part_acc.root_histogram,
+                    ts_ns,
+                    label,
+                    &mut self.total_bins,
+                    self.max_total_bins,
+                    &self.budget,
+                    &mut self.permit,
+                )?;
+                observe_budgeted_histogram(
+                    &mut self.global.root_histogram,
+                    ts_ns,
+                    label,
+                    &mut self.total_bins,
+                    self.max_total_bins,
+                    &self.budget,
+                    &mut self.permit,
+                )?;
+                recorded_root = true;
             }
+            if stage_idx > 0
+                && let Some(prev) = prev_ns
+                && let Some(dur_hist) = part_acc.stage_duration_histograms.get_mut(stage_idx - 1)
+            {
+                let delta = ts_ns.saturating_sub(prev).max(0);
+                observe_budgeted_histogram(
+                    dur_hist,
+                    delta,
+                    label,
+                    &mut self.total_bins,
+                    self.max_total_bins,
+                    &self.budget,
+                    &mut self.permit,
+                )?;
+                if let Some(global_dur) =
+                    self.global.stage_duration_histograms.get_mut(stage_idx - 1)
+                {
+                    observe_budgeted_histogram(
+                        global_dur,
+                        delta,
+                        label,
+                        &mut self.total_bins,
+                        self.max_total_bins,
+                        &self.budget,
+                        &mut self.permit,
+                    )?;
+                }
+            }
+            prev_ns = Some(ts_ns);
         }
         Ok(())
     }
@@ -541,17 +731,19 @@ impl EventTimestampsProfiler {
             partitions: self.partitions,
             global: self.global,
             stats,
+            _permit: self.permit,
         }
     }
 }
 
 /// Immutable finalized temporal distribution profile used in Pass 2 synthesis.
-#[derive(Clone)]
 pub struct EventTimestampsProfile {
     stage_count: usize,
     partitions: HashMap<Vec<u8>, PartitionTemporalAccumulator>,
     global: PartitionTemporalAccumulator,
     stats: EventTimestampsPartitionStats,
+    /// Keeps the [`ByteBudget`] reservation alive until the finalized profile is dropped.
+    _permit: Option<BudgetPermit>,
 }
 
 impl fmt::Debug for EventTimestampsProfile {
@@ -1046,5 +1238,95 @@ mod tests {
             outs[0].data_type(),
             &DataType::Timestamp(TimeUnit::Nanosecond, Some("America/New_York".into()))
         );
+    }
+
+    #[test]
+    fn profiler_enforces_byte_budget_and_releases_on_drop() {
+        let budget = ByteBudget::new(4096).expect("budget");
+        let ts_arr: ArrayRef = Arc::new(TimestampMicrosecondArray::from(
+            (0..200_i64)
+                .map(|i| Some(1_735_689_600_000_000 + i * 1_000_000))
+                .collect::<Vec<_>>(),
+        ));
+        let part_arr: ArrayRef = Arc::new(StringArray::from(
+            (0..200).map(|i| format!("part_{i}")).collect::<Vec<_>>(),
+        ));
+
+        // Exhausting a tiny ByteBudget must fail closed with BudgetExceeded and release permits on drop.
+        let mut tiny_profiler = EventTimestampsProfiler::with_budget(
+            1,
+            1000,
+            DEFAULT_EVENT_TIMESTAMP_BINS,
+            DEFAULT_MAX_EVENT_TIMESTAMP_TOTAL_BINS,
+            budget.clone(),
+        );
+        let err = tiny_profiler
+            .observe_stage_arrays("ts", &[ts_arr.as_ref()], &[part_arr.as_ref()])
+            .expect_err("must fail closed when ByteBudget is exhausted");
+        assert!(matches!(
+            err,
+            DeidError::Core(unbak_core::Error::BudgetExceeded { .. })
+        ));
+        assert!(budget.stats().in_use > 0);
+        drop(tiny_profiler);
+        assert_eq!(
+            budget.stats().in_use,
+            0,
+            "dropping profiler must release all ByteBudget permits"
+        );
+
+        // Within budget: permit transfers to finalized profile and releases when profile drops.
+        let roomy_budget = ByteBudget::new(64 * 1024).expect("roomy budget");
+        let small_ts: ArrayRef = Arc::new(TimestampMicrosecondArray::from(vec![
+            Some(1_735_689_600_000_000_i64),
+            Some(1_735_689_660_000_000_i64),
+        ]));
+        let mut profiler = EventTimestampsProfiler::with_budget(
+            1,
+            16,
+            DEFAULT_EVENT_TIMESTAMP_BINS,
+            DEFAULT_MAX_EVENT_TIMESTAMP_TOTAL_BINS,
+            roomy_budget.clone(),
+        );
+        profiler
+            .observe_stage_arrays("ts", &[small_ts.as_ref()], &[])
+            .expect("within roomy budget");
+        let reserved = profiler.reserved_bytes();
+        assert!(reserved > 0);
+        assert_eq!(roomy_budget.stats().in_use, reserved);
+        let profile = profiler.finish();
+        assert_eq!(
+            roomy_budget.stats().in_use,
+            reserved,
+            "finalized profile must retain ByteBudget permit"
+        );
+        drop(profile);
+        assert_eq!(
+            roomy_budget.stats().in_use,
+            0,
+            "dropping finalized profile must release ByteBudget permit"
+        );
+    }
+
+    #[test]
+    fn profiler_enforces_strict_max_total_bins_cap() {
+        let budget = ByteBudget::new(1024 * 1024).expect("budget");
+        let ts_arr: ArrayRef = Arc::new(TimestampMicrosecondArray::from(
+            (0..50_i64)
+                .map(|i| Some(1_735_689_600_000_000 + i * 60_000_000))
+                .collect::<Vec<_>>(),
+        ));
+        let mut profiler = EventTimestampsProfiler::with_budget(1, 16, 64, 10, budget);
+        let err = profiler
+            .observe_stage_arrays("ts", &[ts_arr.as_ref()], &[])
+            .expect_err("must fail closed when total bins exceed max_total_bins");
+        assert!(matches!(
+            err,
+            DeidError::EventTimestampBinLimitExceeded {
+                max_total_bins: 10,
+                ..
+            }
+        ));
+        assert!(profiler.total_bins() <= 10);
     }
 }

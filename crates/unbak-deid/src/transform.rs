@@ -40,7 +40,8 @@ use crate::date_shift::{
 use crate::entity::{EntityKeyColumn, EntityLinkMap};
 use crate::error::{DeidError, Result};
 use crate::event_timestamps::{
-    CompiledEventTimestampsPrefixes, EventTimestampsProfile, EventTimestampsProfiler,
+    CompiledEventTimestampsPrefixes, DEFAULT_MAX_EVENT_TIMESTAMP_TOTAL_BINS,
+    EventTimestampsProfile, EventTimestampsProfiler, default_profiler_budget,
     event_timestamps_array_with_profile,
 };
 #[cfg(test)]
@@ -417,6 +418,16 @@ impl DeidTransform {
     #[must_use]
     pub fn with_entity_links(mut self, links: EntityLinkMap) -> Self {
         self.entity_links = Some(links);
+        self
+    }
+
+    /// Bind all registered [`EventTimestampsProfiler`]s on this table to a shared caller-provided
+    /// [`unbak_core::ByteBudget`] before Pass 1 profiling starts.
+    #[must_use]
+    pub fn with_event_timestamps_budget(mut self, budget: &unbak_core::ByteBudget) -> Self {
+        for reg in self.event_timestamp_profilers.values_mut() {
+            reg.profiler.set_budget(budget.clone());
+        }
         self
     }
 
@@ -2220,6 +2231,16 @@ fn register_event_timestamp_profilers(
 
     let mut profilers = BTreeMap::new();
     let mut col_meta = BTreeMap::new();
+    let shared_budget = default_profiler_budget();
+    let make_profiler = |stages: usize, max_parts: usize| {
+        EventTimestampsProfiler::with_budget(
+            stages,
+            max_parts,
+            unbak_policy::DEFAULT_EVENT_TIMESTAMP_BINS,
+            DEFAULT_MAX_EVENT_TIMESTAMP_TOTAL_BINS,
+            shared_budget.clone(),
+        )
+    };
 
     for (group, mut members) in grouped {
         members.sort_by_key(|(order, name, _, _)| (*order, *name));
@@ -2242,7 +2263,7 @@ fn register_event_timestamp_profilers(
         profilers.insert(
             profile_key.clone(),
             RegisteredEventTimestampsProfiler {
-                profiler: EventTimestampsProfiler::new(stage_columns.len(), max_parts),
+                profiler: make_profiler(stage_columns.len(), max_parts),
                 stage_columns: stage_columns.clone(),
                 partition_by: partition_by.clone(),
             },
@@ -2268,7 +2289,7 @@ fn register_event_timestamp_profilers(
         profilers.insert(
             profile_key.clone(),
             RegisteredEventTimestampsProfiler {
-                profiler: EventTimestampsProfiler::new(1, max_parts),
+                profiler: make_profiler(1, max_parts),
                 stage_columns: stage_columns.clone(),
                 partition_by: partition_by.clone(),
             },

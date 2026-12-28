@@ -998,6 +998,7 @@ fn enforce_lower_env_rule(
             | ColumnRule::Cast(_)
             | ColumnRule::Generalize { .. }
             | ColumnRule::Categorical { .. }
+            | ColumnRule::EventTimestamps { .. }
             | ColumnRule::Noise { .. } => true,
             ColumnRule::Redact { keep_last, .. } => *keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST,
             ColumnRule::JsonMask {
@@ -1025,6 +1026,7 @@ fn enforce_lower_env_rule(
             | ColumnRule::Redact { .. }
             | ColumnRule::Generalize { .. }
             | ColumnRule::Categorical { .. }
+            | ColumnRule::EventTimestamps { .. }
             | ColumnRule::Noise { .. } => true,
             ColumnRule::JsonMask {
                 path_rules,
@@ -5144,7 +5146,7 @@ mod semi_structured_tests {
             ("patient_ssn".to_owned(), ClassificationLabel::PhiDirect),
             ("admitted_at".to_owned(), ClassificationLabel::PhiQuasi),
             ("triage_at".to_owned(), ClassificationLabel::PhiQuasi),
-            ("discharged_at".to_owned(), ClassificationLabel::PhiDirect),
+            ("discharged_at".to_owned(), ClassificationLabel::PhiQuasi),
             ("notes".to_owned(), ClassificationLabel::Public),
         ]);
 
@@ -5320,5 +5322,59 @@ mod semi_structured_tests {
             PolicyCompiler::compile(&missing_key, &meta, &classifications),
             Err(PolicyError::InvalidRule { .. })
         ));
+
+        // 6. Reject EventTimestamps on phi.direct, free_text_possible_phi, and secret in lower-env,
+        //    while allowing it on those labels in prod-analytics.
+        for sensitive_label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+            ClassificationLabel::Secret,
+        ] {
+            let mut sensitive_classes = classifications.clone();
+            sensitive_classes.insert("discharged_at".to_owned(), sensitive_label);
+
+            let lower_env_policy = build(
+                EnvironmentTag::LowerEnv,
+                vec![ColumnPolicy::new(
+                    "discharged_at",
+                    ColumnRule::EventTimestamps {
+                        sequence_group: None,
+                        sequence_order: None,
+                        partition_by: vec![],
+                        max_partitions: None,
+                        consistent: false,
+                        key_ref: None,
+                        consistent_with: None,
+                        preserve_nulls: true,
+                    },
+                )],
+            );
+            assert!(
+                matches!(
+                    PolicyCompiler::compile(&lower_env_policy, &meta, &sensitive_classes),
+                    Err(PolicyError::LowerEnvKeepForbidden { label, .. }) if label == sensitive_label
+                ),
+                "expected LowerEnvKeepForbidden for EventTimestamps on {sensitive_label:?} in lower-env"
+            );
+
+            let prod_policy = build(
+                EnvironmentTag::ProdAnalytics,
+                vec![ColumnPolicy::new(
+                    "discharged_at",
+                    ColumnRule::EventTimestamps {
+                        sequence_group: None,
+                        sequence_order: None,
+                        partition_by: vec![],
+                        max_partitions: None,
+                        consistent: false,
+                        key_ref: None,
+                        consistent_with: None,
+                        preserve_nulls: true,
+                    },
+                )],
+            );
+            PolicyCompiler::compile(&prod_policy, &meta, &sensitive_classes)
+                .expect("EventTimestamps must still be permitted in prod-analytics");
+        }
     }
 }

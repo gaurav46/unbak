@@ -751,5 +751,40 @@ describe('LeafTransformParamsEditor', () => {
 
       expect(screen.getByRole('alert')).toHaveTextContent(/Stage order 1 is already used/i);
     });
+
+    it('accepts stage order up to 65535 and rejects values above 65535', async () => {
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+
+      render(
+        <LeafTransformParamsEditor
+          action="event_timestamps"
+          params={{ sequence_group: 'encounter_flow', sequence_order: 1 }}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="event-ts-bounds"
+          tableColumns={[]}
+          currentColumnName="triage_at"
+          onChange={onChange}
+        />,
+      );
+
+      const orderInput = screen.getByLabelText('Stage order');
+      expect(orderInput).toHaveAttribute('max', '65535');
+
+      await user.clear(orderInput);
+      await user.type(orderInput, '65535');
+      expect(onChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          sequence_group: 'encounter_flow',
+          sequence_order: 65535,
+        }),
+      );
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      await user.clear(orderInput);
+      await user.type(orderInput, '65536');
+      expect(screen.getByRole('alert')).toHaveTextContent(/between 1 and 65535/i);
+    });
   });
 });

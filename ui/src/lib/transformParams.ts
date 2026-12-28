@@ -198,11 +198,20 @@ export function isLowerEnvLeafActionBlocked(
       action === 'cast' ||
       action === 'redact' ||
       action === 'generalize' ||
-      action === 'noise'
+      action === 'noise' ||
+      action === 'categorical' ||
+      action === 'event_timestamps'
     );
   }
   if (label === 'phi.direct' || label === 'free_text_possible_phi') {
-    return action === 'keep' || action === 'cast' || action === 'generalize' || action === 'noise';
+    return (
+      action === 'keep' ||
+      action === 'cast' ||
+      action === 'generalize' ||
+      action === 'noise' ||
+      action === 'categorical' ||
+      action === 'event_timestamps'
+    );
   }
   return false;
 }

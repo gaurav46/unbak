@@ -62,7 +62,8 @@ pub use entity::{
 };
 pub use error::{DeidError, Result};
 pub use event_timestamps::{
-    BoundedHistogram, EventTimestampsPartitionStats, EventTimestampsProfile,
+    BoundedHistogram, DEFAULT_EVENT_TIMESTAMP_PROFILER_BUDGET_BYTES,
+    DEFAULT_MAX_EVENT_TIMESTAMP_TOTAL_BINS, EventTimestampsPartitionStats, EventTimestampsProfile,
     EventTimestampsProfiler, event_timestamps_sequence_arrays,
 };
 pub use fake::fake_array_with_link_group;

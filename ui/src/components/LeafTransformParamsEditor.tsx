@@ -935,7 +935,7 @@ export function LeafTransformParamsEditor({
             nextParams = Object.keys(copy).length > 0 ? copy : null;
           } else {
             const parsed = parseIntegerDraft(trimmed);
-            if (parsed !== null && parsed >= 1 && parsed <= 1000) {
+            if (parsed !== null && parsed >= 1 && parsed <= 65535) {
               nextParams = { ...nextParams, sequence_order: parsed };
             }
           }
@@ -2735,8 +2735,8 @@ export function LeafTransformParamsEditor({
     const trimmedOrder = displayedSequenceOrder.trim();
     const parsedOrder = parseIntegerDraft(displayedSequenceOrder);
     const sequenceOrderError =
-      trimmedOrder !== '' && (parsedOrder === null || parsedOrder < 1 || parsedOrder > 1000)
-        ? 'Stage order must be a whole number between 1 and 1000.'
+      trimmedOrder !== '' && (parsedOrder === null || parsedOrder < 1 || parsedOrder > 65535)
+        ? 'Stage order must be a whole number between 1 and 65535.'
         : null;
     const sequenceOrderErrorId = `${editorIdPrefix}-sequence-order-error`;
 
@@ -2915,7 +2915,7 @@ export function LeafTransformParamsEditor({
                   aria-describedby={sequenceOrderError ? sequenceOrderErrorId : undefined}
                   type="number"
                   min={1}
-                  max={1000}
+                  max={65535}
                   placeholder="1"
                   value={displayedSequenceOrder}
                   onChange={(e) => {
@@ -2929,7 +2929,7 @@ export function LeafTransformParamsEditor({
                       return;
                     }
                     const parsed = parseIntegerDraft(trimmed);
-                    if (parsed !== null && parsed >= 1 && parsed <= 1000) {
+                    if (parsed !== null && parsed >= 1 && parsed <= 65535) {
                       onChange({
                         ...params,
                         sequence_order: parsed,
@@ -2943,7 +2943,7 @@ export function LeafTransformParamsEditor({
                       return;
                     }
                     const parsed = parseIntegerDraft(trimmed);
-                    if (parsed !== null && parsed >= 1 && parsed <= 1000) {
+                    if (parsed !== null && parsed >= 1 && parsed <= 65535) {
                       setSequenceOrderDraft(null);
                       if (parsed !== params?.sequence_order) {
                         onChange({
