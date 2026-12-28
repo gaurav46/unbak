@@ -36,6 +36,7 @@ pub mod fake;
 pub mod find_and_replace;
 pub mod geo;
 pub mod noise;
+mod numeric_clamp;
 mod path_automaton;
 pub mod random_number;
 pub mod redact;
