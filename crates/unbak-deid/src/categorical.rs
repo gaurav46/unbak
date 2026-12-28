@@ -745,6 +745,52 @@ impl CompiledCategoricalPrefixes {
     }
 }
 
+fn validate_categorical_lengths(
+    column: &str,
+    array_len: usize,
+    partition_arrays: &[&dyn Array],
+    encoded_partitions: Option<&EncodedPartitionKeys>,
+    entity_keys: Option<&EntityKeyColumn<'_>>,
+    row_indices: Option<&[usize]>,
+) -> Result<()> {
+    if let Some(indices) = row_indices {
+        if let Some(encoded) = encoded_partitions
+            && let Some(&max_idx) = indices.iter().max()
+            && max_idx >= encoded.len()
+        {
+            return Err(DeidError::LengthMismatch {
+                column: column.to_owned(),
+                expected: max_idx.saturating_add(1),
+                actual: encoded.len(),
+            });
+        }
+        return Ok(());
+    }
+    if let Some(keys) = entity_keys {
+        keys.validate_len(column, array_len, None)?;
+    }
+    if let Some(encoded) = encoded_partitions {
+        if encoded.len() != array_len {
+            return Err(DeidError::LengthMismatch {
+                column: column.to_owned(),
+                expected: array_len,
+                actual: encoded.len(),
+            });
+        }
+    } else {
+        for part_arr in partition_arrays {
+            if part_arr.len() != array_len {
+                return Err(DeidError::LengthMismatch {
+                    column: column.to_owned(),
+                    expected: array_len,
+                    actual: part_arr.len(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Resample an Arrow `Utf8` or `LargeUtf8` array from a finalized [`CategoricalProfile`],
 /// preserving `NULL` cells verbatim.
 ///
@@ -788,42 +834,14 @@ pub(crate) fn categorical_array_with_profile(
             rng,
         );
     }
-    if let Some(indices) = row_indices {
-        if let Some(encoded) = encoded_partitions {
-            if let Some(&max_idx) = indices.iter().max() {
-                if max_idx >= encoded.len() {
-                    return Err(DeidError::LengthMismatch {
-                        column: column.to_owned(),
-                        expected: max_idx.saturating_add(1),
-                        actual: encoded.len(),
-                    });
-                }
-            }
-        }
-    } else {
-        if let Some(keys) = entity_keys {
-            keys.validate_len(column, array.len(), None)?;
-        }
-        if let Some(encoded) = encoded_partitions {
-            if encoded.len() != array.len() {
-                return Err(DeidError::LengthMismatch {
-                    column: column.to_owned(),
-                    expected: array.len(),
-                    actual: encoded.len(),
-                });
-            }
-        } else {
-            for part_arr in partition_arrays {
-                if part_arr.len() != array.len() {
-                    return Err(DeidError::LengthMismatch {
-                        column: column.to_owned(),
-                        expected: array.len(),
-                        actual: part_arr.len(),
-                    });
-                }
-            }
-        }
-    }
+    validate_categorical_lengths(
+        column,
+        array.len(),
+        partition_arrays,
+        encoded_partitions,
+        entity_keys,
+        row_indices,
+    )?;
     let key_cols: Vec<PartitionKeyColumn<'_>> = if encoded_partitions.is_some() {
         Vec::new()
     } else {
