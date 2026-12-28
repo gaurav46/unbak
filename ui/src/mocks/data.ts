@@ -1809,13 +1809,17 @@ export function validateTransformParams(
   }
   if (action === 'find_and_replace') {
     const find = params.find ?? '';
+    const replace = params.replace ?? '';
     if (find.length === 0) {
       return `${context}: \`find_and_replace\` \`find\` must be non-empty`;
     }
+    if (new TextEncoder().encode(find).byteLength > 1024) {
+      return `${context}: \`find_and_replace\` \`find\` exceeds maximum of 1024 bytes`;
+    }
+    if (new TextEncoder().encode(replace).byteLength > 1024) {
+      return `${context}: \`find_and_replace\` \`replace\` exceeds maximum of 1024 bytes`;
+    }
     if (params.use_regex) {
-      if (new TextEncoder().encode(find).length > 1024) {
-        return `${context}: \`find_and_replace\` regex pattern exceeds maximum of 1024 bytes`;
-      }
       try {
         new RegExp(find, 'g');
       } catch (err) {

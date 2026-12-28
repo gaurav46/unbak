@@ -3111,6 +3111,7 @@ fn apply_preview_transform_with_entity_keys(
                 find,
                 replace,
                 *use_regex,
+                None,
             ) {
                 Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
                 Err(err) => {

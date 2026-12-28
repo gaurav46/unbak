@@ -64,7 +64,8 @@ pub use fake::fake_array_with_link_group;
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::{generate_fake, generate_fake_opt};
 pub use find_and_replace::{
-    CompiledFindAndReplacePlan, find_and_replace_array, find_and_replace_array_compiled,
+    CompiledFindAndReplacePlan, MAX_FIND_AND_REPLACE_OUTPUT_BYTES, find_and_replace_array,
+    find_and_replace_array_compiled,
 };
 pub use noise::noise_array;
 pub use random_number::random_number_array;

@@ -5236,8 +5236,9 @@ pub fn validate_transform_params(
                 "{target_desc} `find_and_replace` requires non-empty `find`"
             )));
         };
+        let replace = params.replace.as_deref().unwrap_or("");
         let use_regex = params.use_regex.unwrap_or(false);
-        unbak_policy::validate_find_and_replace_params(find, use_regex)
+        unbak_policy::validate_find_and_replace_params(find, replace, use_regex)
             .map_err(|reason| ServerError::Validation(format!("{target_desc} {reason}")))?;
     }
 
@@ -10718,6 +10719,36 @@ mod tests {
                     find: Some("[unclosed".to_owned()),
                     replace: Some("staging".to_owned()),
                     use_regex: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_custom_transform_preset(
+                "FindAndReplace Oversized Literal Find",
+                "desc",
+                ColumnAction::FindAndReplace,
+                None,
+                Some(&TransformParams {
+                    find: Some("a".repeat(unbak_policy::MAX_FIND_AND_REPLACE_FIND_BYTES + 1)),
+                    replace: Some("staging".to_owned()),
+                    use_regex: Some(false),
+                    ..Default::default()
+                }),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_custom_transform_preset(
+                "FindAndReplace Oversized Replace",
+                "desc",
+                ColumnAction::FindAndReplace,
+                None,
+                Some(&TransformParams {
+                    find: Some("a".to_owned()),
+                    replace: Some("b".repeat(unbak_policy::MAX_FIND_AND_REPLACE_REPLACE_BYTES + 1)),
+                    use_regex: Some(false),
                     ..Default::default()
                 }),
             )

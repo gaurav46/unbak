@@ -4402,9 +4402,12 @@ fn build_schemas() -> Value {
     {
         props.insert(
             "find".to_owned(),
-            json!({ "type": ["string", "null"], "minLength": 1 }),
+            json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 1024 }),
         );
-        props.insert("replace".to_owned(), json!({ "type": ["string", "null"] }));
+        props.insert(
+            "replace".to_owned(),
+            json!({ "type": ["string", "null"], "maxLength": 1024 }),
+        );
         props.insert(
             "use_regex".to_owned(),
             json!({ "type": ["boolean", "null"] }),

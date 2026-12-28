@@ -49,12 +49,13 @@ pub use predicate::{
     MAX_PREDICATE_DEPTH, MAX_PREDICATE_TOKENS, MAX_RLIKE_REGEX_BYTES, PredicateExpr, RowPredicate,
 };
 pub use regex_mask::{
-    MAX_REGEX_CAPTURE_GROUPS, MAX_REGEX_COMPILED_SIZE_BYTES, MAX_REGEX_PATTERN_BYTES,
-    MAX_REGEX_RULES, RegexMaskValidationError, compile_and_inspect_regex_pattern,
-    compile_find_and_replace_regex, find_top_level_capture_group_indices,
-    validate_find_and_replace_params, validate_lower_env_no_match_fallback,
-    validate_lower_env_regex_mask_rule, validate_lower_env_regex_sub_rule,
-    validate_regex_group_leaf_action, validate_regex_rules_bounds,
+    MAX_FIND_AND_REPLACE_FIND_BYTES, MAX_FIND_AND_REPLACE_REPLACE_BYTES, MAX_REGEX_CAPTURE_GROUPS,
+    MAX_REGEX_COMPILED_SIZE_BYTES, MAX_REGEX_PATTERN_BYTES, MAX_REGEX_RULES,
+    RegexMaskValidationError, compile_and_inspect_regex_pattern, compile_find_and_replace_regex,
+    find_top_level_capture_group_indices, validate_find_and_replace_params,
+    validate_lower_env_no_match_fallback, validate_lower_env_regex_mask_rule,
+    validate_lower_env_regex_sub_rule, validate_regex_group_leaf_action,
+    validate_regex_rules_bounds,
 };
 pub use semi_structured::{
     SemiStructuredFormat, SemiStructuredLeafAction, SemiStructuredValidationError,

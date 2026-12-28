@@ -1596,7 +1596,9 @@ fn validate_column_rule(
             required_key_refs,
         ),
         ColumnRule::FindAndReplace {
-            find, use_regex, ..
+            find,
+            replace,
+            use_regex,
         } => {
             if !matches!(
                 col_meta.logical_type,
@@ -1611,13 +1613,12 @@ fn validate_column_rule(
                     ),
                 });
             }
-            crate::regex_mask::validate_find_and_replace_params(find, *use_regex).map_err(
-                |reason| PolicyError::InvalidRule {
+            crate::regex_mask::validate_find_and_replace_params(find, replace, *use_regex)
+                .map_err(|reason| PolicyError::InvalidRule {
                     table: table_name.to_owned(),
                     column: col_meta.name.clone(),
                     reason,
-                },
-            )?;
+                })?;
             Ok(plain_rule(col_meta.logical_type.clone(), col_meta.nullable))
         }
         ColumnRule::Noise {
@@ -2288,15 +2289,16 @@ fn validate_composite_leaf_rule(
         }
         ColumnRule::Keep | ColumnRule::Drop | ColumnRule::Null | ColumnRule::Constant { .. } => {}
         ColumnRule::FindAndReplace {
-            find, use_regex, ..
+            find,
+            replace,
+            use_regex,
         } => {
-            crate::regex_mask::validate_find_and_replace_params(find, *use_regex).map_err(
-                |reason| PolicyError::InvalidRule {
+            crate::regex_mask::validate_find_and_replace_params(find, replace, *use_regex)
+                .map_err(|reason| PolicyError::InvalidRule {
                     table: table_name.to_owned(),
                     column: col_name.to_owned(),
                     reason: format!("{reason} at {location}"),
-                },
-            )?;
+                })?;
         }
         ColumnRule::Redact { keep_last, .. } => {
             if *keep_last > MAX_REDACT_KEEP_LAST {

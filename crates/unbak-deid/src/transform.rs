@@ -13,7 +13,7 @@ use arrow_select::take::take;
 #[cfg(test)]
 use arrow_select::zip::zip;
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
-use unbak_core::{KeyProvider, SecretBytes, Transform};
+use unbak_core::{ByteBudget, KeyProvider, SecretBytes, Transform};
 use unbak_policy::{
     BoundPredicate, ColumnRule, CompiledColumnPlan, CompiledConditionalRule, CompiledTablePlan,
     CompiledTemplate, DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS,
@@ -278,6 +278,7 @@ pub struct DeidTransform {
     categorical_profiles: BTreeMap<String, CategoricalProfile>,
     entity_links: Option<EntityLinkMap>,
     date_ref: DateShiftRef,
+    budget: Option<Arc<ByteBudget>>,
 }
 
 impl fmt::Debug for DeidTransform {
@@ -387,7 +388,16 @@ impl DeidTransform {
             categorical_profiles: BTreeMap::new(),
             entity_links: None,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
+            budget: None,
         })
+    }
+
+    /// Attach an optional [`ByteBudget`] used to account for dynamically expanding string output
+    /// buffers (`find_and_replace`, `template`).
+    #[must_use]
+    pub fn with_budget(mut self, budget: Arc<ByteBudget>) -> Self {
+        self.budget = Some(budget);
+        self
     }
 
     /// Attach an optional `patient ↔ member` [`EntityLinkMap`] so `member` entities inherit their
@@ -1414,6 +1424,7 @@ impl DeidTransform {
                         &col_plan.name,
                         src_arr.as_ref(),
                         plan,
+                        self.budget.as_deref(),
                     )
                 } else {
                     crate::find_and_replace::find_and_replace_array(
@@ -1422,6 +1433,7 @@ impl DeidTransform {
                         find,
                         replace,
                         *use_regex,
+                        self.budget.as_deref(),
                     )
                 }
             }
@@ -1719,7 +1731,7 @@ impl DeidTransform {
                         *preserve_nulls,
                         *on_null_reference,
                         row_indices,
-                        None,
+                        self.budget.as_deref(),
                     )
                 } else {
                     let compiled = CompiledTemplate::parse(template).map_err(|err| {
@@ -1755,7 +1767,7 @@ impl DeidTransform {
                         *preserve_nulls,
                         *on_null_reference,
                         row_indices,
-                        None,
+                        self.budget.as_deref(),
                     )
                 }
             }

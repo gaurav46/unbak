@@ -787,14 +787,26 @@ pub(crate) fn apply_leaf_rule<'a>(
         CompiledLeafRule::Constant { value, .. } => {
             Ok(LeafActionResult::ReplaceStr(value.as_str()))
         }
-        CompiledLeafRule::FindAndReplace(plan) => match plan.apply_str(raw_value) {
-            std::borrow::Cow::Borrowed(_) => Ok(LeafActionResult::Keep),
-            std::borrow::Cow::Owned(replaced) => {
-                ctx.scratch.out_buf.clear();
-                ctx.scratch.out_buf.push_str(&replaced);
+        CompiledLeafRule::FindAndReplace(plan) => {
+            let changed = plan
+                .apply_str_into(
+                    raw_value,
+                    &mut ctx.scratch.out_buf,
+                    crate::find_and_replace::MAX_FIND_AND_REPLACE_OUTPUT_BYTES,
+                )
+                .map_err(|crate::find_and_replace::OutputLimitExceeded| {
+                    DeidError::FindAndReplaceOutputExceeded {
+                        column: ctx.column.to_owned(),
+                        row_index: ctx.key_row,
+                        max_bytes: crate::find_and_replace::MAX_FIND_AND_REPLACE_OUTPUT_BYTES,
+                    }
+                })?;
+            if changed {
                 Ok(LeafActionResult::ReplaceOutBuf)
+            } else {
+                Ok(LeafActionResult::Keep)
             }
-        },
+        }
         CompiledLeafRule::CustomCategorical {
             table,
             consistent_prefix,

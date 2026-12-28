@@ -25,6 +25,12 @@ pub const MAX_REGEX_COMPILED_SIZE_BYTES: usize = 1 << 20;
 /// Maximum number of top-level unnamed capture groups permitted in a single regex pattern.
 pub const MAX_REGEX_CAPTURE_GROUPS: usize = 32;
 
+/// Maximum byte length of a `find_and_replace` `find` string (both literal and regex modes).
+pub const MAX_FIND_AND_REPLACE_FIND_BYTES: usize = MAX_REGEX_PATTERN_BYTES;
+
+/// Maximum byte length of a `find_and_replace` `replace` string.
+pub const MAX_FIND_AND_REPLACE_REPLACE_BYTES: usize = 1024;
+
 /// Typed validation errors returned by shared `regex_mask` validation helpers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegexMaskValidationError {
@@ -314,18 +320,30 @@ pub fn compile_find_and_replace_regex(pattern: &str) -> std::result::Result<Rege
         .map_err(|err| format!("invalid `find_and_replace` regex pattern: {err}"))
 }
 
-/// Validate `find_and_replace` parameters (`find` must be non-empty; when `use_regex` is `true`,
-/// `find` must also satisfy [`MAX_REGEX_PATTERN_BYTES`] and compile within
-/// [`MAX_REGEX_COMPILED_SIZE_BYTES`]).
+/// Validate `find_and_replace` parameters (`find` must be non-empty and within
+/// [`MAX_FIND_AND_REPLACE_FIND_BYTES`], `replace` must be within
+/// [`MAX_FIND_AND_REPLACE_REPLACE_BYTES`], and when `use_regex` is `true`, `find` must compile
+/// within [`MAX_REGEX_COMPILED_SIZE_BYTES`]).
 ///
 /// # Errors
 /// Returns a value-free error string on validation failure.
 pub fn validate_find_and_replace_params(
     find: &str,
+    replace: &str,
     use_regex: bool,
 ) -> std::result::Result<(), String> {
     if find.is_empty() {
         return Err("`find_and_replace` `find` must be non-empty".to_owned());
+    }
+    if find.len() > MAX_FIND_AND_REPLACE_FIND_BYTES {
+        return Err(format!(
+            "`find_and_replace` `find` exceeds maximum of {MAX_FIND_AND_REPLACE_FIND_BYTES} bytes"
+        ));
+    }
+    if replace.len() > MAX_FIND_AND_REPLACE_REPLACE_BYTES {
+        return Err(format!(
+            "`find_and_replace` `replace` exceeds maximum of {MAX_FIND_AND_REPLACE_REPLACE_BYTES} bytes"
+        ));
     }
     if use_regex {
         let _compiled = compile_find_and_replace_regex(find)?;
@@ -1028,5 +1046,34 @@ mod tests {
                 "expected lower-env to forbid find_and_replace on {label:?}"
             );
         }
+    }
+
+    #[test]
+    fn find_and_replace_enforces_find_and_replace_byte_length_bounds() {
+        let oversized_literal_find = validate_find_and_replace_params(
+            &"a".repeat(MAX_FIND_AND_REPLACE_FIND_BYTES + 1),
+            "b",
+            false,
+        );
+        assert!(oversized_literal_find.is_err());
+
+        for use_regex in [false, true] {
+            let oversized_replace = validate_find_and_replace_params(
+                "a",
+                &"b".repeat(MAX_FIND_AND_REPLACE_REPLACE_BYTES + 1),
+                use_regex,
+            );
+            assert!(
+                oversized_replace.is_err(),
+                "expected oversized replace to be rejected when use_regex={use_regex}"
+            );
+        }
+
+        let at_bounds = validate_find_and_replace_params(
+            &"a".repeat(MAX_FIND_AND_REPLACE_FIND_BYTES),
+            &"b".repeat(MAX_FIND_AND_REPLACE_REPLACE_BYTES),
+            false,
+        );
+        assert!(at_bounds.is_ok(), "exact max find/replace bounds must pass");
     }
 }

@@ -858,4 +858,50 @@ describe('parsePolicyImportJson', () => {
       expect(tooLong.error).toMatch(/at most 500 characters/i);
     }
   });
+
+  it('rejects find_and_replace find and replace strings exceeding 1024 UTF-8 bytes', () => {
+    const tooLongFind = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Orders',
+            columns: [
+              {
+                column: 'webhook_url',
+                action: 'find_and_replace',
+                transform_params: { find: 'a'.repeat(1025), replace: 'b' },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(tooLongFind.ok).toBe(false);
+    if (!tooLongFind.ok) {
+      expect(tooLongFind.error).toMatch(/transform_params\.find.*1024 bytes/i);
+    }
+
+    const tooLongReplace = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Orders',
+            columns: [
+              {
+                column: 'webhook_url',
+                action: 'find_and_replace',
+                transform_params: { find: 'a', replace: 'b'.repeat(1025) },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(tooLongReplace.ok).toBe(false);
+    if (!tooLongReplace.ok) {
+      expect(tooLongReplace.error).toMatch(/transform_params\.replace.*1024 bytes/i);
+    }
+  });
 });

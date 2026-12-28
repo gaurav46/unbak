@@ -10245,6 +10245,7 @@
             ]
           },
           "find": {
+            "maxLength": 1024,
             "minLength": 1,
             "type": [
               "string",
@@ -10438,6 +10439,7 @@
             ]
           },
           "replace": {
+            "maxLength": 1024,
             "type": [
               "string",
               "null"

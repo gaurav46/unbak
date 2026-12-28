@@ -624,6 +624,12 @@ function validateTransformParams(
         error: `Invalid transform_params.find for ${context}: expected a string.`,
       };
     }
+    if (new TextEncoder().encode(raw.find).byteLength > 1024) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.find for ${context}: exceeds maximum of 1024 bytes.`,
+      };
+    }
     params.find = raw.find;
   }
   if (raw.replace !== undefined && raw.replace !== null) {
@@ -631,6 +637,12 @@ function validateTransformParams(
       return {
         ok: false,
         error: `Invalid transform_params.replace for ${context}: expected a string.`,
+      };
+    }
+    if (new TextEncoder().encode(raw.replace).byteLength > 1024) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.replace for ${context}: exceeds maximum of 1024 bytes.`,
       };
     }
     params.replace = raw.replace;
