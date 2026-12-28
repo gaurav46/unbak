@@ -4206,12 +4206,14 @@ pub(crate) fn validate_policy_definition_with_lookup(
         if table.mode == crate::models::TableMode::Incremental {
             let Some(inc) = table.incremental.as_ref() else {
                 return Err(ServerError::Validation(format!(
-                    "table `{table_key}` uses `incremental` mode and requires `incremental.watermark_column`"
+                    "table `{table_key}` uses `incremental` mode and requires `incremental` config"
                 )));
             };
-            if inc.watermark_column.trim().is_empty() {
+            if inc.replication_method == unbak_policy::IncrementalReplicationMethod::Watermark
+                && inc.watermark_column.trim().is_empty()
+            {
                 return Err(ServerError::Validation(format!(
-                    "table `{table_key}` `incremental.watermark_column` must be non-empty"
+                    "table `{table_key}` `incremental.watermark_column` must be non-empty when `replication_method` is `watermark`"
                 )));
             }
         } else if table.incremental.is_some() {
@@ -6265,6 +6267,88 @@ pub fn validate_pem_ca_certificate(pem: &str) -> Result<()> {
 /// # Errors
 /// Returns [`ServerError::Validation`] if any connector field violates confinement, PEM, or syntax
 /// rules.
+/// Validate optional PostgreSQL logical replication (`pgoutput` WAL CDC) connection fields:
+/// `replication_slot`, `publication_name`, and `initial_snapshot_mode`.
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] when any logical replication field has an invalid format
+/// or only one of `replication_slot` / `publication_name` is supplied.
+pub fn validate_postgres_logical_replication_config(
+    obj: &serde_json::Map<String, serde_json::Value>,
+) -> Result<()> {
+    let parse_opt_str = |key: &str| -> Result<Option<&str>> {
+        match obj.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(None),
+            Some(serde_json::Value::String(s)) => {
+                let trimmed = s.trim();
+                if trimmed.is_empty() {
+                    Ok(None)
+                } else {
+                    Ok(Some(trimmed))
+                }
+            }
+            Some(_) => Err(ServerError::Validation(format!(
+                "postgres config `{key}` must be a string"
+            ))),
+        }
+    };
+
+    let slot = parse_opt_str("replication_slot")?;
+    let publication = parse_opt_str("publication_name")?;
+    let snapshot_mode = parse_opt_str("initial_snapshot_mode")?;
+
+    if let Some(s) = slot {
+        let valid = !s.is_empty()
+            && s.len() <= 63
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+        if !valid {
+            return Err(ServerError::Validation(
+                "postgres config `replication_slot` must be 1..=63 characters of [a-z0-9_]"
+                    .to_owned(),
+            ));
+        }
+    }
+
+    if let Some(p) = publication {
+        let mut bytes = p.bytes();
+        let first_ok = bytes
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_');
+        let rest_ok = bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_');
+        if p.len() > 63 || !first_ok || !rest_ok {
+            return Err(ServerError::Validation(
+                "postgres config `publication_name` must be a valid PostgreSQL identifier (1..=63 characters of [A-Za-z0-9_], starting with a letter or `_`)"
+                    .to_owned(),
+            ));
+        }
+    }
+
+    if slot.is_some() != publication.is_some() {
+        return Err(ServerError::Validation(
+            "postgres config `replication_slot` and `publication_name` must both be specified when enabling WAL CDC"
+                .to_owned(),
+        ));
+    }
+
+    if let Some(mode) = snapshot_mode
+        && !matches!(mode, "initial" | "never" | "always")
+    {
+        return Err(ServerError::Validation(format!(
+            "postgres config `initial_snapshot_mode` must be one of `initial`, `never`, or `always` (got `{mode}`)"
+        )));
+    }
+
+    Ok(())
+}
+
+/// Validate connector-specific configuration fields for safety and syntax (path confinement,
+/// PEM certificates, TLS client secret references, and optional PostgreSQL logical replication
+/// settings).
+///
+/// # Errors
+/// Returns [`ServerError::Validation`] if any connector field violates confinement, PEM, or syntax
+/// rules.
 pub fn validate_connection_config(
     kind: &str,
     config: &serde_json::Value,
@@ -6286,6 +6370,7 @@ pub fn validate_connection_config(
             validate_pem_ca_certificate(ca_str)?;
         }
         let _ = extract_tls_client_secret_id(config)?;
+        validate_postgres_logical_replication_config(obj)?;
         return Ok(());
     }
     if trimmed_kind != "mssql-bak" {

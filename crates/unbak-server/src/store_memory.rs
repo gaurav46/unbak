@@ -25664,6 +25664,7 @@ impl MetadataStore for InMemoryStore {
                 id: pipeline_id.to_string(),
             });
         }
+        let is_wal_lsn = watermark_type.eq_ignore_ascii_case("pg_wal_lsn");
         let wm = TableWatermark {
             pipeline_id,
             schema_name: schema_name.to_owned(),
@@ -25676,6 +25677,15 @@ impl MetadataStore for InMemoryStore {
             updated_at: Timestamp::now(),
             reset_at: None,
             reset_by: None,
+            replication_method: Some(if is_wal_lsn {
+                unbak_policy::IncrementalReplicationMethod::WalCdc
+            } else {
+                unbak_policy::IncrementalReplicationMethod::Watermark
+            }),
+            committed_lsn: is_wal_lsn.then(|| watermark_value.to_owned()),
+            slot_lag_bytes: None,
+            replication_slot: None,
+            publication_name: None,
         };
         guard.pipeline_table_watermarks.insert(
             (pipeline_id, schema_name.to_owned(), table_name.to_owned()),
@@ -25810,6 +25820,11 @@ impl MetadataStore for InMemoryStore {
                 updated_at: Timestamp::now(),
                 reset_at: None,
                 reset_by: None,
+                replication_method: Some(unbak_policy::IncrementalReplicationMethod::Watermark),
+                committed_lsn: None,
+                slot_lag_bytes: None,
+                replication_slot: None,
+                publication_name: None,
             };
             guard.pipeline_table_watermarks.insert(key, wm.clone());
 

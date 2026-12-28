@@ -1092,12 +1092,61 @@ impl fmt::Display for IncrementalWriteStrategy {
     }
 }
 
-/// Watermark-based incremental refresh configuration for a [`TablePolicy`] in
+/// Replication mechanism used for [`TableMode::Incremental`] tables.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum IncrementalReplicationMethod {
+    /// Track incremental deltas via a monotonic source `watermark_column` (default).
+    #[default]
+    Watermark,
+    /// Stream changes via PostgreSQL logical replication WAL (`pgoutput`) with LSN checkpoints.
+    WalCdc,
+}
+
+impl fmt::Display for IncrementalReplicationMethod {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Watermark => f.write_str("watermark"),
+            Self::WalCdc => f.write_str("wal_cdc"),
+        }
+    }
+}
+
+/// Delete propagation strategy for WAL CDC (`pgoutput`) incremental tables.
+#[derive(
+    Debug, Default, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum WalDeleteMode {
+    /// Emit deleted rows as soft-delete tombstones (`_is_deleted = true` with LSN `_version`).
+    #[default]
+    Tombstone,
+    /// Propagate hard deletes by primary key (requires primary key or `REPLICA IDENTITY FULL`).
+    HardDelete,
+}
+
+impl fmt::Display for WalDeleteMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tombstone => f.write_str("tombstone"),
+            Self::HardDelete => f.write_str("hard_delete"),
+        }
+    }
+}
+
+/// Incremental synchronization configuration for a [`TablePolicy`] in
 /// [`TableMode::Incremental`] mode.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IncrementalTableConfig {
+    /// Replication method (`watermark` or `wal_cdc`).
+    #[serde(default)]
+    pub replication_method: IncrementalReplicationMethod,
     /// Source catalog column of an orderable type (timestamp, date, or integer) tracked as the
-    /// high-watermark in the control plane.
+    /// high-watermark in the control plane. Required when `replication_method == Watermark`;
+    /// optional/unused when `replication_method == WalCdc`.
+    #[serde(default)]
     pub watermark_column: String,
     /// How delta rows are written into the destination sink (`upsert` or `append_only`).
     #[serde(default)]
@@ -1106,6 +1155,9 @@ pub struct IncrementalTableConfig {
     /// recurring runs to tolerate late-arriving transactions.
     #[serde(default)]
     pub lookback_seconds: u64,
+    /// How source `DELETE` events are propagated when `replication_method == WalCdc`.
+    #[serde(default)]
+    pub delete_mode: WalDeleteMode,
 }
 
 /// Strategy for upstream lookup tables referenced by subsetted tables.

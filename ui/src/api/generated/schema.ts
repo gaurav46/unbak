@@ -3368,6 +3368,8 @@ export interface components {
             skipped_count: number;
         };
         /** @enum {string} */
+        IncrementalReplicationMethod: "watermark" | "wal_cdc";
+        /** @enum {string} */
         IncrementalWriteStrategy: "upsert" | "append_only";
         /** @enum {string} */
         InvitationDeliveryStatus: "email_sent" | "manual_link" | "email_failed";
@@ -3923,8 +3925,10 @@ export interface components {
             version: components["schemas"]["PolicyVersionSummary"];
         };
         PolicyIncrementalConfig: {
+            delete_mode?: components["schemas"]["WalDeleteMode"];
             lookback_seconds?: number | null;
-            watermark_column: string;
+            replication_method?: components["schemas"]["IncrementalReplicationMethod"];
+            watermark_column?: string;
             write_strategy?: components["schemas"]["IncrementalWriteStrategy"];
         };
         PolicyPreviewRequest: {
@@ -4839,15 +4843,20 @@ export interface components {
             table_schema: string;
         };
         TableWatermark: {
+            committed_lsn?: string | null;
             last_delta_rows: number;
             /** Format: uuid */
             last_run_id?: string | null;
             /** Format: uuid */
             pipeline_id: string;
+            publication_name?: string | null;
+            replication_method?: components["schemas"]["IncrementalReplicationMethod"] | null;
+            replication_slot?: string | null;
             /** Format: date-time */
             reset_at?: string | null;
             reset_by?: string | null;
             schema_name: string;
+            slot_lag_bytes?: number | null;
             table_name: string;
             /** Format: date-time */
             updated_at: string;
@@ -5269,6 +5278,8 @@ export interface components {
             username: string;
             valid: boolean;
         };
+        /** @enum {string} */
+        WalDeleteMode: "tombstone" | "hard_delete";
         WebhookCustomHeader: {
             name: string;
             /** Format: uuid */

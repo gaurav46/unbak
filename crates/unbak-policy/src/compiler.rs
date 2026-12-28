@@ -13,9 +13,10 @@ use crate::error::{PolicyError, Result};
 use crate::model::{
     AlgebraicNullPolicy, ClassificationLabel, ColumnRule, DivisionByZeroBehavior,
     EmptyGroupFallback, EntityBinding, EntityType, EnvironmentTag, GeneralizeMode,
-    IncrementalTableConfig, IncrementalWriteStrategy, NoMatchFallback, NullReferenceBehavior,
-    ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RegexMaskRule, RowRule, TableMode,
-    TablePolicy, validate_custom_categories, validate_link_group, validate_max_categories,
+    IncrementalReplicationMethod, IncrementalTableConfig, IncrementalWriteStrategy,
+    NoMatchFallback, NullReferenceBehavior, ParseErrorFallback, PathMaskRule, PolicySpec,
+    PolicyState, RegexMaskRule, RowRule, TableMode, TablePolicy, WalDeleteMode,
+    validate_custom_categories, validate_link_group, validate_max_categories,
     validate_max_partitions,
 };
 use crate::predicate::RowPredicate;
@@ -405,72 +406,96 @@ impl PolicyCompiler {
             == TableMode::Incremental
         {
             let cfg = table_policy.incremental.as_ref().ok_or_else(|| {
-                    PolicyError::InvalidIncrementalConfig {
-                        table: table_name.clone(),
-                        reason: "incremental mode requires `incremental` configuration with a valid `watermark_column`"
-                            .to_owned(),
-                    }
-                })?;
-            let wm_col = cfg.watermark_column.trim();
-            if wm_col.is_empty() {
-                return Err(PolicyError::InvalidIncrementalConfig {
-                    table: table_name.clone(),
-                    reason: "`incremental.watermark_column` must be non-empty".to_owned(),
-                });
-            }
-            let wm_meta = catalog_cols.get(wm_col).copied().ok_or_else(|| {
                 PolicyError::InvalidIncrementalConfig {
                     table: table_name.clone(),
-                    reason: format!(
-                        "watermark column `{wm_col}` does not exist in catalog table `{table_name}`"
-                    ),
+                    reason: "incremental mode requires `incremental` configuration".to_owned(),
                 }
             })?;
-            if !is_orderable_watermark_type(&wm_meta.logical_type) {
-                return Err(PolicyError::InvalidIncrementalConfig {
-                    table: table_name.clone(),
-                    reason: format!(
-                        "watermark column `{wm_col}` has non-orderable type `{}` (expected integer, date, or timestamp)",
-                        wm_meta.logical_type
-                    ),
-                });
-            }
-            let wm_classification =
-                *classifications
-                    .get(wm_col)
-                    .ok_or_else(|| PolicyError::UnclassifiedColumn {
-                        table: table_name.clone(),
-                        column: wm_col.to_owned(),
+            match cfg.replication_method {
+                IncrementalReplicationMethod::WalCdc => {
+                    if (cfg.delete_mode == WalDeleteMode::HardDelete
+                        || cfg.write_strategy == IncrementalWriteStrategy::Upsert)
+                        && catalog_table.primary_key.is_empty()
+                    {
+                        return Err(PolicyError::InvalidIncrementalConfig {
+                            table: table_name.clone(),
+                            reason: "WAL CDC with `hard_delete` or `upsert` requires a primary key (or `REPLICA IDENTITY FULL` on the source table); declare a primary key or switch to `tombstone` with `append_only`"
+                                .to_owned(),
+                        });
+                    }
+                    let normalized = IncrementalTableConfig {
+                        replication_method: IncrementalReplicationMethod::WalCdc,
+                        watermark_column: String::new(),
+                        write_strategy: cfg.write_strategy,
+                        lookback_seconds: 0,
+                        delete_mode: cfg.delete_mode,
+                    };
+                    (Some(normalized), None)
+                }
+                IncrementalReplicationMethod::Watermark => {
+                    let wm_col = cfg.watermark_column.trim();
+                    if wm_col.is_empty() {
+                        return Err(PolicyError::InvalidIncrementalConfig {
+                            table: table_name.clone(),
+                            reason: "`incremental.watermark_column` must be non-empty".to_owned(),
+                        });
+                    }
+                    let wm_meta = catalog_cols.get(wm_col).copied().ok_or_else(|| {
+                        PolicyError::InvalidIncrementalConfig {
+                            table: table_name.clone(),
+                            reason: format!(
+                                "watermark column `{wm_col}` does not exist in catalog table `{table_name}`"
+                            ),
+                        }
                     })?;
-            if matches!(
-                wm_classification,
-                ClassificationLabel::PhiDirect
-                    | ClassificationLabel::Pii
-                    | ClassificationLabel::Secret
-                    | ClassificationLabel::FreeTextPossiblePhi
-            ) {
-                return Err(PolicyError::InvalidIncrementalConfig {
-                    table: table_name.clone(),
-                    reason: format!(
-                        "watermark column `{wm_col}` has sensitive classification `{wm_classification}`; direct PHI/PII, secret, and free-text columns cannot be persisted as plaintext control-plane watermarks (ADR 0006/0008)"
-                    ),
-                });
+                    if !is_orderable_watermark_type(&wm_meta.logical_type) {
+                        return Err(PolicyError::InvalidIncrementalConfig {
+                            table: table_name.clone(),
+                            reason: format!(
+                                "watermark column `{wm_col}` has non-orderable type `{}` (expected integer, date, or timestamp)",
+                                wm_meta.logical_type
+                            ),
+                        });
+                    }
+                    let wm_classification = *classifications.get(wm_col).ok_or_else(|| {
+                        PolicyError::UnclassifiedColumn {
+                            table: table_name.clone(),
+                            column: wm_col.to_owned(),
+                        }
+                    })?;
+                    if matches!(
+                        wm_classification,
+                        ClassificationLabel::PhiDirect
+                            | ClassificationLabel::Pii
+                            | ClassificationLabel::Secret
+                            | ClassificationLabel::FreeTextPossiblePhi
+                    ) {
+                        return Err(PolicyError::InvalidIncrementalConfig {
+                            table: table_name.clone(),
+                            reason: format!(
+                                "watermark column `{wm_col}` has sensitive classification `{wm_classification}`; direct PHI/PII, secret, and free-text columns cannot be persisted as plaintext control-plane watermarks (ADR 0006/0008)"
+                            ),
+                        });
+                    }
+                    if cfg.write_strategy == IncrementalWriteStrategy::Upsert
+                        && catalog_table.primary_key.is_empty()
+                    {
+                        return Err(PolicyError::InvalidIncrementalConfig {
+                            table: table_name.clone(),
+                            reason: "incremental `upsert` write strategy requires catalog primary key columns; declare a primary key or switch to `append_only`"
+                                .to_owned(),
+                        });
+                    }
+                    let normalized = IncrementalTableConfig {
+                        replication_method: IncrementalReplicationMethod::Watermark,
+                        watermark_column: wm_col.to_owned(),
+                        write_strategy: cfg.write_strategy,
+                        lookback_seconds: cfg.lookback_seconds,
+                        delete_mode: cfg.delete_mode,
+                    };
+                    (Some(normalized), Some(wm_meta.logical_type.clone()))
+                }
             }
-            if cfg.write_strategy == IncrementalWriteStrategy::Upsert
-                && catalog_table.primary_key.is_empty()
-            {
-                return Err(PolicyError::InvalidIncrementalConfig {
-                        table: table_name.clone(),
-                        reason: "incremental `upsert` write strategy requires catalog primary key columns; declare a primary key or switch to `append_only`"
-                            .to_owned(),
-                    });
-            }
-            let normalized = IncrementalTableConfig {
-                watermark_column: wm_col.to_owned(),
-                write_strategy: cfg.write_strategy,
-                lookback_seconds: cfg.lookback_seconds,
-            };
-            (Some(normalized), Some(wm_meta.logical_type.clone()))
         } else {
             if table_policy.incremental.is_some() {
                 return Err(PolicyError::InvalidIncrementalConfig {
@@ -517,7 +542,10 @@ impl PolicyCompiler {
             });
         }
 
-        if let Some(ref inc) = validated_incremental {
+        if let Some(ref inc) = validated_incremental
+            && inc.replication_method == IncrementalReplicationMethod::Watermark
+            && !inc.watermark_column.is_empty()
+        {
             helper_cols.insert(inc.watermark_column.clone());
         }
 
@@ -733,12 +761,14 @@ impl PolicyCompiler {
             .collect();
 
         if let Some(ref inc) = validated_incremental
-            && inc.write_strategy == IncrementalWriteStrategy::Upsert
+            && (inc.write_strategy == IncrementalWriteStrategy::Upsert
+                || (inc.replication_method == IncrementalReplicationMethod::WalCdc
+                    && inc.delete_mode == WalDeleteMode::HardDelete))
             && output_primary_key.len() != catalog_table.primary_key.len()
         {
             return Err(PolicyError::InvalidIncrementalConfig {
                 table: table_name,
-                reason: "incremental `upsert` write strategy requires all primary key columns to be included in the table output (not dropped)"
+                reason: "incremental `upsert` or WAL CDC `hard_delete` requires all primary key columns to be included in the table output (not dropped)"
                     .to_owned(),
             });
         }
@@ -4960,9 +4990,11 @@ mod semi_structured_tests {
         let valid = build(
             TableMode::Incremental,
             Some(IncrementalTableConfig {
+                replication_method: IncrementalReplicationMethod::Watermark,
                 watermark_column: "updated_at".to_owned(),
                 write_strategy: IncrementalWriteStrategy::Upsert,
                 lookback_seconds: 300,
+                delete_mode: WalDeleteMode::Tombstone,
             }),
             base_cols.clone(),
         );
@@ -4990,9 +5022,11 @@ mod semi_structured_tests {
         let unexpected = build(
             TableMode::DeIdentify,
             Some(IncrementalTableConfig {
+                replication_method: IncrementalReplicationMethod::Watermark,
                 watermark_column: "updated_at".to_owned(),
                 write_strategy: IncrementalWriteStrategy::Upsert,
                 lookback_seconds: 0,
+                delete_mode: WalDeleteMode::Tombstone,
             }),
             base_cols.clone(),
         );
@@ -5005,9 +5039,11 @@ mod semi_structured_tests {
         let non_orderable = build(
             TableMode::Incremental,
             Some(IncrementalTableConfig {
+                replication_method: IncrementalReplicationMethod::Watermark,
                 watermark_column: "notes".to_owned(),
                 write_strategy: IncrementalWriteStrategy::Upsert,
                 lookback_seconds: 0,
+                delete_mode: WalDeleteMode::Tombstone,
             }),
             base_cols.clone(),
         );
@@ -5026,9 +5062,11 @@ mod semi_structured_tests {
         let append_only = build(
             TableMode::Incremental,
             Some(IncrementalTableConfig {
+                replication_method: IncrementalReplicationMethod::Watermark,
                 watermark_column: "updated_at".to_owned(),
                 write_strategy: IncrementalWriteStrategy::AppendOnly,
                 lookback_seconds: 0,
+                delete_mode: WalDeleteMode::Tombstone,
             }),
             base_cols.clone(),
         );
@@ -5039,9 +5077,11 @@ mod semi_structured_tests {
         let dropped_pk = build(
             TableMode::Incremental,
             Some(IncrementalTableConfig {
+                replication_method: IncrementalReplicationMethod::Watermark,
                 watermark_column: "updated_at".to_owned(),
                 write_strategy: IncrementalWriteStrategy::Upsert,
                 lookback_seconds: 0,
+                delete_mode: WalDeleteMode::Tombstone,
             }),
             vec![
                 ColumnPolicy::new("claim_id", ColumnRule::Drop),
@@ -5080,9 +5120,11 @@ mod semi_structured_tests {
         let helper_only_wm = build(
             TableMode::Incremental,
             Some(IncrementalTableConfig {
+                replication_method: IncrementalReplicationMethod::Watermark,
                 watermark_column: "updated_at".to_owned(),
                 write_strategy: IncrementalWriteStrategy::Upsert,
                 lookback_seconds: 0,
+                delete_mode: WalDeleteMode::Tombstone,
             }),
             vec![ColumnPolicy::new("claim_id", ColumnRule::Keep)],
         );
@@ -5090,5 +5132,137 @@ mod semi_structured_tests {
             PolicyCompiler::compile(&helper_only_wm, &meta, &missing_wm_cls),
             Err(PolicyError::UnclassifiedColumn { ref column, .. }) if column == "updated_at"
         ));
+    }
+
+    fn wal_cdc_policy_spec(
+        table_id: &TableId,
+        write_strategy: IncrementalWriteStrategy,
+        delete_mode: WalDeleteMode,
+        cols: Vec<ColumnPolicy>,
+    ) -> PolicySpec {
+        PolicySpec {
+            id: "pol-wal".to_owned(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                table: table_id.clone(),
+                mode: TableMode::Incremental,
+                incremental: Some(IncrementalTableConfig {
+                    replication_method: IncrementalReplicationMethod::WalCdc,
+                    watermark_column: String::new(),
+                    write_strategy,
+                    lookback_seconds: 0,
+                    delete_mode,
+                }),
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                columns: cols,
+                row_rules: vec![],
+            }],
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn wal_cdc_compiles_without_watermark_column_and_enforces_pk_for_hard_delete() {
+        let table_id = TableId::new("public", "orders");
+        // Table with ONLY a Utf8 primary key and a Utf8 payload — NO orderable cursor column!
+        let meta = TableMeta {
+            id: table_id.clone(),
+            columns: vec![
+                ColumnMeta {
+                    name: "order_code".to_owned(),
+                    logical_type: LogicalType::Utf8,
+                    nullable: false,
+                    native_type: NativeType::new("text"),
+                    is_primary_key: true,
+                    ordinal: 0,
+                },
+                ColumnMeta {
+                    name: "status".to_owned(),
+                    logical_type: LogicalType::Utf8,
+                    nullable: true,
+                    native_type: NativeType::new("text"),
+                    is_primary_key: false,
+                    ordinal: 1,
+                },
+            ],
+            primary_key: vec!["order_code".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let mut classifications = BTreeMap::new();
+        classifications.insert("order_code".to_owned(), ClassificationLabel::Public);
+        classifications.insert("status".to_owned(), ClassificationLabel::Public);
+        let cols = vec![
+            ColumnPolicy::new("order_code", ColumnRule::Keep),
+            ColumnPolicy::new("status", ColumnRule::Keep),
+        ];
+
+        // Cursorless table compiles cleanly in WAL CDC tombstone + upsert mode.
+        let plan = PolicyCompiler::compile(
+            &wal_cdc_policy_spec(
+                &table_id,
+                IncrementalWriteStrategy::Upsert,
+                WalDeleteMode::Tombstone,
+                cols.clone(),
+            ),
+            &meta,
+            &classifications,
+        )
+        .expect("cursorless WAL CDC table must compile");
+        assert_eq!(plan.watermark_column_type, None);
+        assert_eq!(
+            plan.incremental.as_ref().map(|c| c.replication_method),
+            Some(IncrementalReplicationMethod::WalCdc)
+        );
+        assert_eq!(
+            plan.incremental.as_ref().map(|c| c.delete_mode),
+            Some(WalDeleteMode::Tombstone)
+        );
+
+        // Hard delete on table with PK compiles.
+        PolicyCompiler::compile(
+            &wal_cdc_policy_spec(
+                &table_id,
+                IncrementalWriteStrategy::Upsert,
+                WalDeleteMode::HardDelete,
+                cols.clone(),
+            ),
+            &meta,
+            &classifications,
+        )
+        .expect("WAL CDC hard delete with PK must compile");
+
+        // Keyless table with hard_delete fails, while keyless tombstone + append_only compiles.
+        let mut keyless = meta.clone();
+        keyless.primary_key.clear();
+        assert!(matches!(
+            PolicyCompiler::compile(
+                &wal_cdc_policy_spec(
+                    &table_id,
+                    IncrementalWriteStrategy::AppendOnly,
+                    WalDeleteMode::HardDelete,
+                    cols.clone(),
+                ),
+                &keyless,
+                &classifications,
+            ),
+            Err(PolicyError::InvalidIncrementalConfig { .. })
+        ));
+        PolicyCompiler::compile(
+            &wal_cdc_policy_spec(
+                &table_id,
+                IncrementalWriteStrategy::AppendOnly,
+                WalDeleteMode::Tombstone,
+                cols,
+            ),
+            &keyless,
+            &classifications,
+        )
+        .expect("keyless WAL CDC tombstone + append_only must compile");
     }
 }

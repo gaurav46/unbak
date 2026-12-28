@@ -1470,6 +1470,80 @@ export function ConnectionStructuredFields({
               </div>
             )
           )}
+          <div className="sm:col-span-2 rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <p className="text-xs font-semibold text-slate-800">
+                  Logical Replication (WAL CDC)
+                </p>
+                <p className="text-[11px] text-slate-500">
+                  Optional <code className="font-mono">pgoutput</code> slot and publication for
+                  change data capture. Verified live during Test Connection (
+                  <code className="font-mono">wal_level = logical</code>,{' '}
+                  <code className="font-mono">REPLICATION</code> privilege, publication).
+                </p>
+              </div>
+              {value.replicationSlot.trim() && value.publicationName.trim() && (
+                <span className="inline-flex items-center rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-medium text-emerald-800">
+                  WAL CDC configured
+                </span>
+              )}
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <FormField
+                id={`${idPrefix}-replication-slot`}
+                label="Replication slot"
+                error={fieldErrors.replicationSlot}
+                hint="Lowercase [a-z0-9_], max 63 chars."
+              >
+                {(controlProps) => (
+                  <TextInput
+                    {...controlProps}
+                    type="text"
+                    value={value.replicationSlot}
+                    onChange={(e) => onChange({ ...value, replicationSlot: e.target.value })}
+                    placeholder="unbak_orders_slot"
+                    className="mt-1 w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+                  />
+                )}
+              </FormField>
+              <FormField
+                id={`${idPrefix}-publication-name`}
+                label="Publication name"
+                error={fieldErrors.publicationName}
+                hint="Existing CREATE PUBLICATION name."
+              >
+                {(controlProps) => (
+                  <TextInput
+                    {...controlProps}
+                    type="text"
+                    value={value.publicationName}
+                    onChange={(e) => onChange({ ...value, publicationName: e.target.value })}
+                    placeholder="unbak_pub"
+                    className="mt-1 w-full rounded-md px-2.5 py-1.5 font-mono text-xs"
+                  />
+                )}
+              </FormField>
+              <FormField
+                id={`${idPrefix}-initial-snapshot-mode`}
+                label="Initial snapshot mode"
+                error={fieldErrors.initialSnapshotMode}
+              >
+                {(controlProps) => (
+                  <Select
+                    {...controlProps}
+                    value={value.initialSnapshotMode || 'initial'}
+                    onChange={(e) => onChange({ ...value, initialSnapshotMode: e.target.value })}
+                    className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+                  >
+                    <option value="initial">Initial (consistent COPY once)</option>
+                    <option value="never">Never (WAL stream only)</option>
+                    <option value="always">Always (re-snapshot every run)</option>
+                  </Select>
+                )}
+              </FormField>
+            </div>
+          </div>
           <p className="sm:col-span-2 text-[11px] text-slate-500">
             Note: unbak-worker currently discovers local .bak files only. PostgreSQL sources can be
             registered and tested, but live PostgreSQL snapshot discovery is not yet enabled on

@@ -4917,13 +4917,22 @@ fn build_schemas() -> Value {
         json!({ "type": "string", "enum": ["upsert", "append_only"] }),
     );
     add(
+        "IncrementalReplicationMethod",
+        json!({ "type": "string", "enum": ["watermark", "wal_cdc"] }),
+    );
+    add(
+        "WalDeleteMode",
+        json!({ "type": "string", "enum": ["tombstone", "hard_delete"] }),
+    );
+    add(
         "PolicyIncrementalConfig",
         json!({
             "type": "object",
-            "required": ["watermark_column"],
             "properties": {
+                "replication_method": ref_schema("IncrementalReplicationMethod"),
                 "watermark_column": { "type": "string" },
                 "write_strategy": ref_schema("IncrementalWriteStrategy"),
+                "delete_mode": ref_schema("WalDeleteMode"),
                 "lookback_seconds": { "type": ["integer", "null"], "minimum": 0 }
             }
         }),
@@ -5437,7 +5446,12 @@ fn build_schemas() -> Value {
                 "last_delta_rows": { "type": "integer", "minimum": 0 },
                 "updated_at": { "type": "string", "format": "date-time" },
                 "reset_at": { "type": ["string", "null"], "format": "date-time" },
-                "reset_by": { "type": ["string", "null"] }
+                "reset_by": { "type": ["string", "null"] },
+                "replication_method": { "anyOf": [ref_schema("IncrementalReplicationMethod"), { "type": "null" }] },
+                "committed_lsn": { "type": ["string", "null"] },
+                "slot_lag_bytes": { "type": ["integer", "null"], "minimum": 0 },
+                "replication_slot": { "type": ["string", "null"] },
+                "publication_name": { "type": ["string", "null"] }
             }
         }),
     );
