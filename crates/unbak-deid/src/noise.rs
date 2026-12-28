@@ -32,6 +32,10 @@ use crate::entity::{
     FramedHmacPrefix,
 };
 use crate::error::{DeidError, Result};
+use crate::numeric_clamp::{
+    Decimal128Bounds, clamp_to_f32, clamp_to_i8, clamp_to_i16, clamp_to_i32, clamp_to_i64,
+    clamp_to_u8,
+};
 
 /// Redacted, automatically zeroized per-batch CSPRNG stream scratch for numeric noise.
 #[derive(Default, Zeroize, ZeroizeOnDrop)]
@@ -127,98 +131,11 @@ pub(crate) fn noise_scalar_f64(
     Ok(apply_perturbation(canonical, mode, scale, min, max, u))
 }
 
-#[expect(clippy::cast_possible_truncation)]
-fn clamp_to_i8(v: f64) -> i8 {
-    let r = v.round();
-    if r >= f64::from(i8::MAX) {
-        i8::MAX
-    } else if r <= f64::from(i8::MIN) {
-        i8::MIN
-    } else {
-        r as i8
-    }
-}
-
-#[expect(clippy::cast_possible_truncation)]
-fn clamp_to_i16(v: f64) -> i16 {
-    let r = v.round();
-    if r >= f64::from(i16::MAX) {
-        i16::MAX
-    } else if r <= f64::from(i16::MIN) {
-        i16::MIN
-    } else {
-        r as i16
-    }
-}
-
-#[expect(clippy::cast_possible_truncation)]
-fn clamp_to_i32(v: f64) -> i32 {
-    let r = v.round();
-    if r >= f64::from(i32::MAX) {
-        i32::MAX
-    } else if r <= f64::from(i32::MIN) {
-        i32::MIN
-    } else {
-        r as i32
-    }
-}
-
-#[expect(clippy::cast_possible_truncation, clippy::cast_precision_loss)]
-fn clamp_to_i64(v: f64) -> i64 {
-    let r = v.round();
-    if r >= (i64::MAX as f64) {
-        i64::MAX
-    } else if r <= (i64::MIN as f64) {
-        i64::MIN
-    } else {
-        r as i64
-    }
-}
-
-#[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-fn clamp_to_u8(v: f64) -> u8 {
-    let r = v.round();
-    if r >= f64::from(u8::MAX) {
-        u8::MAX
-    } else if r <= 0.0 {
-        0
-    } else {
-        r as u8
-    }
-}
-
-#[expect(clippy::cast_possible_truncation)]
-fn clamp_to_f32(v: f64) -> f32 {
-    v.clamp(f64::from(f32::MIN), f64::from(f32::MAX)) as f32
-}
-
 fn prepare_f64(raw: f64) -> Option<(f64, [u8; 8])> {
     raw.is_finite().then(|| {
         let v = if raw == 0.0 { 0.0 } else { raw };
         (v, v.to_be_bytes())
     })
-}
-
-#[expect(clippy::cast_precision_loss)]
-fn decimal128_bounds(precision: u8, scale: i8) -> (f64, i128, f64) {
-    let factor = 10_f64.powi(i32::from(scale));
-    let max_abs = 10_i128
-        .checked_pow(u32::from(precision))
-        .map_or(i128::MAX, |p| p - 1);
-    let max_f = max_abs as f64;
-    (factor, max_abs, max_f)
-}
-
-#[expect(clippy::cast_possible_truncation)]
-fn clamp_to_decimal128(v: f64, factor: f64, max_abs: i128, max_f: f64) -> i128 {
-    let scaled = (v * factor).round();
-    if scaled >= max_f {
-        max_abs
-    } else if scaled <= -max_f {
-        -max_abs
-    } else {
-        (scaled as i128).clamp(-max_abs, max_abs)
-    }
 }
 
 /// Precompiled HMAC-SHA256 prefix state for a keyed `ColumnRule::Noise` rule.
@@ -450,7 +367,7 @@ fn perturb_decimal128(
     precision: u8,
     dec_scale: i8,
 ) -> Result<ArrayRef> {
-    let (factor, max_abs, dec_max_f) = decimal128_bounds(precision, dec_scale);
+    let bounds = Decimal128Bounds::new(precision, dec_scale);
     let builder = Decimal128Builder::with_capacity(array.len())
         .with_data_type(DataType::Decimal128(precision, dec_scale));
     perturb_primitive_with_builder(
@@ -461,10 +378,10 @@ fn perturb_decimal128(
         &0_i128.to_be_bytes(),
         |raw| {
             #[expect(clippy::cast_precision_loss)]
-            let v = (raw as f64) / factor;
+            let v = (raw as f64) / bounds.factor;
             Some((v, raw.to_be_bytes()))
         },
-        |p| clamp_to_decimal128(p, factor, max_abs, dec_max_f),
+        |p| bounds.clamp(p),
     )
 }
 
@@ -1131,43 +1048,22 @@ mod tests {
     #[test]
     fn decimal128_clamping_handles_extreme_precision_and_negative_scale() {
         // Precision 39 overflows 10_i128.pow(39) and must fall back to i128::MAX.
-        let (factor_39, max_abs_39, max_f_39) = decimal128_bounds(39, 0);
-        assert_eq!(max_abs_39, i128::MAX);
-        assert_eq!(
-            clamp_to_decimal128(1e40, factor_39, max_abs_39, max_f_39),
-            i128::MAX
-        );
-        assert_eq!(
-            clamp_to_decimal128(-1e40, factor_39, max_abs_39, max_f_39),
-            -i128::MAX
-        );
+        let bounds_39 = Decimal128Bounds::new(39, 0);
+        assert_eq!(bounds_39.max_abs, i128::MAX);
+        assert_eq!(bounds_39.clamp(1e40), i128::MAX);
+        assert_eq!(bounds_39.clamp(-1e40), -i128::MAX);
 
         // Precision 38 is the maximum exact decimal128 precision: 10^38 - 1.
-        let (factor_38, max_abs_38, max_f_38) = decimal128_bounds(38, 2);
-        assert_eq!(max_abs_38, 10_i128.pow(38) - 1);
-        assert_eq!(
-            clamp_to_decimal128(1e38, factor_38, max_abs_38, max_f_38),
-            max_abs_38
-        );
-        assert_eq!(
-            clamp_to_decimal128(-1e38, factor_38, max_abs_38, max_f_38),
-            -max_abs_38
-        );
+        let bounds_38 = Decimal128Bounds::new(38, 2);
+        assert_eq!(bounds_38.max_abs, 10_i128.pow(38) - 1);
+        assert_eq!(bounds_38.clamp(1e38), bounds_38.max_abs);
+        assert_eq!(bounds_38.clamp(-1e38), -bounds_38.max_abs);
 
         // Negative scale (-2 means units of 100): 12_345.0 * 10^-2 = 123.45 -> 123.
-        let (factor_neg, max_abs_neg, max_f_neg) = decimal128_bounds(5, -2);
-        assert_eq!(
-            clamp_to_decimal128(12_345.0, factor_neg, max_abs_neg, max_f_neg),
-            123
-        );
-        assert_eq!(
-            clamp_to_decimal128(-12_360.0, factor_neg, max_abs_neg, max_f_neg),
-            -124
-        );
-        assert_eq!(
-            clamp_to_decimal128(1e12, factor_neg, max_abs_neg, max_f_neg),
-            99_999
-        );
+        let bounds_neg = Decimal128Bounds::new(5, -2);
+        assert_eq!(bounds_neg.clamp(12_345.0), 123);
+        assert_eq!(bounds_neg.clamp(-12_360.0), -124);
+        assert_eq!(bounds_neg.clamp(1e12), 99_999);
 
         // End-to-end noise_array with negative scale Decimal128(6, -2).
         let dec_in: ArrayRef = Arc::new(
@@ -1361,27 +1257,31 @@ mod tests {
         .expect("decimal128 keyed noise");
         assert_eq!(dec_out.data_type(), &DataType::Decimal128(10, 2));
         let dec_arr = dec_out.as_any().downcast_ref::<Decimal128Array>().unwrap();
-        let (factor, max_abs, max_f) = decimal128_bounds(10, 2);
+        let bounds = Decimal128Bounds::new(10, 2);
         let u_dec = legacy_unit_signed(&key, &entity, column, &124_050_i128.to_be_bytes());
         assert_eq!(
             dec_arr.value(0),
-            clamp_to_decimal128(
-                apply_perturbation(1240.50, NoiseMode::Additive, 5.0, None, None, u_dec),
-                factor,
-                max_abs,
-                max_f,
-            )
+            bounds.clamp(apply_perturbation(
+                1240.50,
+                NoiseMode::Additive,
+                5.0,
+                None,
+                None,
+                u_dec,
+            ))
         );
         let u_dec_null = legacy_unit_signed(&key, &entity, column, &0_i128.to_be_bytes());
         assert!(!dec_arr.is_null(1));
         assert_eq!(
             dec_arr.value(1),
-            clamp_to_decimal128(
-                apply_perturbation(0.0, NoiseMode::Additive, 5.0, None, None, u_dec_null),
-                factor,
-                max_abs,
-                max_f,
-            )
+            bounds.clamp(apply_perturbation(
+                0.0,
+                NoiseMode::Additive,
+                5.0,
+                None,
+                None,
+                u_dec_null,
+            ))
         );
     }
 }
