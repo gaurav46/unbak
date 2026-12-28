@@ -46,6 +46,10 @@ pub const DEFAULT_AGGREGATE_MEMORY_BUDGET: usize = 16 * 1024 * 1024;
 pub const AGGREGATE_ENTRY_BYTES: usize = 64;
 
 const KEY_DIGEST_BYTES: usize = 32;
+/// Page size in bytes for sparse fence-key indexing and coalesced positional reads (4 KiB).
+const SPILL_PAGE_BYTES: usize = 4096;
+/// Number of 64-byte aggregate records stored per 4 KiB page.
+const ENTRIES_PER_PAGE: usize = SPILL_PAGE_BYTES / AGGREGATE_ENTRY_BYTES;
 const MAX_MERGE_FAN_IN: usize = 256;
 const AGGREGATE_HMAC_DOMAIN: &[u8] = b"unbak-aggregate-v1\0";
 const MAX_DECIMAL128_SCALE: u8 = 38;
@@ -221,6 +225,9 @@ enum SealedAggregate {
         file: PositionalFile,
         count: u64,
         _path: PathBuf,
+        fence_index: Option<Vec<KeyDigest>>,
+        _fence_permit: Option<BudgetPermit>,
+        page_reads: AtomicU64,
     },
 }
 
@@ -343,6 +350,23 @@ impl AggregateStore {
     #[must_use]
     pub fn spill_count(&self) -> u64 {
         self.inner.lock().map_or(0, |guard| guard.spill_count)
+    }
+
+    /// Total number of coalesced 4 KiB spill page reads issued for a sealed spilled aggregate.
+    ///
+    /// Returns `0` if `agg_id` is absent, still mutable, in memory, or unindexed.
+    #[must_use]
+    pub fn spilled_page_reads(&self, agg_id: &AggregateId) -> u64 {
+        let Ok(guard) = self.inner.lock() else {
+            return 0;
+        };
+        match guard.buckets.get(agg_id) {
+            Some(AggregateBucketState::Sealed(sealed)) => match sealed.as_ref() {
+                SealedAggregate::Spilled { page_reads, .. } => page_reads.load(Ordering::Relaxed),
+                SealedAggregate::InMemory { .. } => 0,
+            },
+            _ => 0,
+        }
     }
 
     /// Underlying [`ByteBudget`] governing in-memory aggregate entries.
@@ -609,7 +633,7 @@ impl AggregateStore {
                 let mut next_round = Vec::new();
                 for chunk in run_files.chunks(MAX_MERGE_FAN_IN) {
                     let merged_path = self.next_spill_path("merge");
-                    let _count = merge_sorted_spill_files(chunk, &merged_path)?;
+                    let (_count, _) = merge_sorted_spill_files(chunk, &merged_path, 0)?;
                     for old in chunk {
                         let _ = fs::remove_file(old);
                     }
@@ -619,7 +643,13 @@ impl AggregateStore {
             }
 
             let final_path = self.next_spill_path("sealed");
-            let count = merge_sorted_spill_files(&run_files, &final_path)?;
+            let max_fence_keys = self
+                .budget
+                .available()
+                .saturating_sub(AGGREGATE_ENTRY_BYTES)
+                / KEY_DIGEST_BYTES;
+            let (count, captured_fence_keys) =
+                merge_sorted_spill_files(&run_files, &final_path, max_fence_keys)?;
             for old in &run_files {
                 let _ = fs::remove_file(old);
             }
@@ -629,10 +659,26 @@ impl AggregateStore {
                     format!("failed to open sealed aggregate spill file: {err}"),
                 )
             })?;
+            let (fence_index, fence_permit) = match captured_fence_keys {
+                Some(fence_keys) => {
+                    if let Some(permit) =
+                        try_acquire_fence_index_permit(&self.budget, fence_keys.len())?
+                    {
+                        (Some(fence_keys), Some(permit))
+                    } else {
+                        drop(fence_keys);
+                        (None, None)
+                    }
+                }
+                None => (None, None),
+            };
             Arc::new(SealedAggregate::Spilled {
                 file,
                 count,
                 _path: final_path,
+                fence_index,
+                _fence_permit: fence_permit,
+                page_reads: AtomicU64::new(0),
             })
         };
 
@@ -685,7 +731,13 @@ impl AggregateStore {
                     }
                 }
             }
-            SealedAggregate::Spilled { file, count, .. } => {
+            SealedAggregate::Spilled {
+                file,
+                count,
+                fence_index,
+                page_reads,
+                ..
+            } => {
                 if *count == 0 {
                     return Ok(out);
                 }
@@ -694,29 +746,102 @@ impl AggregateStore {
                     .enumerate()
                     .filter_map(|(i, q)| q.map(|d| (d, i)))
                     .collect();
+                if indexed.is_empty() {
+                    return Ok(out);
+                }
                 indexed.sort_unstable_by_key(|(d, _)| *d);
 
-                let mut i = 0usize;
-                while i < indexed.len() {
-                    let target = indexed[i].0;
-                    let mut end = i + 1;
-                    while end < indexed.len() && indexed[end].0 == target {
-                        end += 1;
+                if let Some(fence_keys) = fence_index.as_deref() {
+                    let view = SpilledAggregateView {
+                        file,
+                        count: *count,
+                        page_reads,
+                    };
+                    let mut page_buf = [0_u8; SPILL_PAGE_BYTES];
+                    let mut current_page: Option<usize> = None;
+                    let mut page_candidates: Vec<PageCandidate> = Vec::new();
+
+                    let mut i = 0usize;
+                    while i < indexed.len() {
+                        let target = indexed[i].0;
+                        let mut end = i + 1;
+                        while end < indexed.len() && indexed[end].0 == target {
+                            end += 1;
+                        }
+                        let pos = fence_keys.partition_point(|k| k <= &target);
+                        if pos == 0 {
+                            i = end;
+                            continue;
+                        }
+                        let page_idx = pos - 1;
+                        if current_page != Some(page_idx) {
+                            if let Some(prev_page) = current_page {
+                                read_and_search_aggregate_page(
+                                    &view,
+                                    prev_page,
+                                    &mut page_buf,
+                                    &page_candidates,
+                                    &indexed,
+                                    &mut out,
+                                )
+                                .map_err(|err| {
+                                    Error::transient(
+                                        "aggregate_spill_read",
+                                        format!("failed reading spilled aggregate file: {err}"),
+                                    )
+                                })?;
+                                page_candidates.clear();
+                            }
+                            current_page = Some(page_idx);
+                        }
+                        page_candidates.push(PageCandidate {
+                            target,
+                            start: i,
+                            end,
+                        });
+                        i = end;
                     }
-                    let found = positional_binary_search_aggregate(file, *count, &target).map_err(
-                        |err| {
+
+                    if let Some(last_page) = current_page {
+                        read_and_search_aggregate_page(
+                            &view,
+                            last_page,
+                            &mut page_buf,
+                            &page_candidates,
+                            &indexed,
+                            &mut out,
+                        )
+                        .map_err(|err| {
                             Error::transient(
                                 "aggregate_spill_read",
                                 format!("failed reading spilled aggregate file: {err}"),
                             )
-                        },
-                    )?;
-                    if let Some(accum) = found {
-                        for &(_, row_idx) in &indexed[i..end] {
-                            out[row_idx] = Some(accum);
-                        }
+                        })?;
                     }
-                    i = end;
+                } else {
+                    let mut lo: u64 = 0;
+                    let mut i = 0usize;
+                    while i < indexed.len() {
+                        let target = indexed[i].0;
+                        let mut end = i + 1;
+                        while end < indexed.len() && indexed[end].0 == target {
+                            end += 1;
+                        }
+                        let found =
+                            positional_binary_search_aggregate(file, &mut lo, *count, &target)
+                                .map_err(|err| {
+                                    Error::transient(
+                                        "aggregate_spill_read",
+                                        format!("failed reading spilled aggregate file: {err}"),
+                                    )
+                                })?;
+                        if let Some(accum) = found {
+                            for &(_, row_idx) in &indexed[i..end] {
+                                out[row_idx] = Some(accum);
+                            }
+                        }
+                        i = end;
+                    }
                 }
             }
         }
@@ -764,7 +889,30 @@ fn read_next_record(
     }
 }
 
-fn merge_sorted_spill_files(inputs: &[PathBuf], output_path: &Path) -> unbak_core::Result<u64> {
+fn try_acquire_fence_index_permit(
+    budget: &ByteBudget,
+    num_pages: usize,
+) -> unbak_core::Result<Option<BudgetPermit>> {
+    let Some(index_bytes) = num_pages.checked_mul(KEY_DIGEST_BYTES) else {
+        return Ok(None);
+    };
+    // Preserve at least one aggregate entry of headroom so downstream buckets/waves are not
+    // starved by retained fence indexes.
+    let max_index_bytes = budget.capacity().saturating_sub(AGGREGATE_ENTRY_BYTES);
+    if index_bytes == 0
+        || index_bytes > max_index_bytes
+        || budget.available() < index_bytes.saturating_add(AGGREGATE_ENTRY_BYTES)
+    {
+        return Ok(None);
+    }
+    budget.try_acquire(index_bytes)
+}
+
+fn merge_sorted_spill_files(
+    inputs: &[PathBuf],
+    output_path: &Path,
+    max_fence_keys: usize,
+) -> unbak_core::Result<(u64, Option<Vec<KeyDigest>>)> {
     let mut readers: Vec<BufReader<File>> = Vec::with_capacity(inputs.len());
     let mut heap: BinaryHeap<Reverse<(KeyDigest, usize)>> = BinaryHeap::with_capacity(inputs.len());
     let mut current: Vec<Option<AggregateAccum>> = vec![None; inputs.len()];
@@ -796,6 +944,9 @@ fn merge_sorted_spill_files(inputs: &[PathBuf], output_path: &Path) -> unbak_cor
         )
     })?;
     let mut writer = BufWriter::new(out_file);
+    let entries_per_page_u64 = u64::try_from(ENTRIES_PER_PAGE).unwrap_or(64);
+    let mut collect_fence_keys = max_fence_keys > 0;
+    let mut fence_keys: Vec<KeyDigest> = Vec::new();
     let mut count = 0_u64;
 
     while let Some(Reverse((digest, idx))) = heap.pop() {
@@ -846,6 +997,15 @@ fn merge_sorted_spill_files(inputs: &[PathBuf], output_path: &Path) -> unbak_cor
                 format!("failed to write merged aggregate record: {err}"),
             )
         })?;
+        if collect_fence_keys && count.is_multiple_of(entries_per_page_u64) {
+            if fence_keys.len() < max_fence_keys {
+                fence_keys.push(digest);
+            } else {
+                fence_keys.clear();
+                fence_keys.shrink_to_fit();
+                collect_fence_keys = false;
+            }
+        }
         count = count.saturating_add(1);
     }
 
@@ -855,24 +1015,156 @@ fn merge_sorted_spill_files(inputs: &[PathBuf], output_path: &Path) -> unbak_cor
             format!("failed to flush merged aggregate file: {err}"),
         )
     })?;
-    Ok(count)
+    let captured_fence = if collect_fence_keys && !fence_keys.is_empty() {
+        Some(fence_keys)
+    } else {
+        None
+    };
+    Ok((count, captured_fence))
+}
+
+struct SpilledAggregateView<'a> {
+    file: &'a PositionalFile,
+    count: u64,
+    page_reads: &'a AtomicU64,
+}
+
+#[derive(Clone, Copy)]
+struct PageCandidate {
+    target: KeyDigest,
+    start: usize,
+    end: usize,
+}
+
+fn binary_search_aggregate_page(
+    page_bytes: &[u8],
+    lo: &mut usize,
+    record_count: usize,
+    target: &KeyDigest,
+) -> std::io::Result<Option<AggregateAccum>> {
+    let mut low = *lo;
+    let mut hi = record_count;
+    while low < hi {
+        let mid = low + (hi - low) / 2;
+        let start = mid.saturating_mul(AGGREGATE_ENTRY_BYTES);
+        let key_end = start.saturating_add(KEY_DIGEST_BYTES);
+        let Some(key_slice) = page_bytes.get(start..key_end) else {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "aggregate page key slice out of bounds",
+            ));
+        };
+        match key_slice.cmp(target.as_slice()) {
+            std::cmp::Ordering::Equal => {
+                let rec_end = start.saturating_add(AGGREGATE_ENTRY_BYTES);
+                let rec_slice = page_bytes.get(start..rec_end).ok_or_else(|| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        "aggregate page record slice out of bounds",
+                    )
+                })?;
+                let rec_array: &[u8; AGGREGATE_ENTRY_BYTES] =
+                    rec_slice.try_into().map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "aggregate page record length mismatch",
+                        )
+                    })?;
+                let (_, accum) = AggregateAccum::decode_record(rec_array)?;
+                *lo = mid.saturating_add(1);
+                return Ok(Some(accum));
+            }
+            std::cmp::Ordering::Less => low = mid + 1,
+            std::cmp::Ordering::Greater => hi = mid,
+        }
+    }
+    *lo = low;
+    Ok(None)
+}
+
+fn read_and_search_aggregate_page(
+    view: &SpilledAggregateView<'_>,
+    page_idx: usize,
+    page_buf: &mut [u8; SPILL_PAGE_BYTES],
+    candidates: &[PageCandidate],
+    indexed: &[(KeyDigest, usize)],
+    out: &mut [Option<AggregateAccum>],
+) -> std::io::Result<()> {
+    if candidates.is_empty() {
+        return Ok(());
+    }
+    let entries_per_page_u64 = u64::try_from(ENTRIES_PER_PAGE).unwrap_or(64);
+    let entry_bytes_u64 = u64::try_from(AGGREGATE_ENTRY_BYTES).unwrap_or(64);
+
+    let page_idx_u64 = u64::try_from(page_idx)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "page index overflow"))?;
+    let page_start_record = page_idx_u64
+        .checked_mul(entries_per_page_u64)
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "page record offset overflow",
+            )
+        })?;
+    let records_in_page_u64 = view
+        .count
+        .saturating_sub(page_start_record)
+        .min(entries_per_page_u64);
+    let records_in_page = usize::try_from(records_in_page_u64).unwrap_or(0);
+    if records_in_page == 0 {
+        return Ok(());
+    }
+    let bytes_to_read = records_in_page
+        .checked_mul(AGGREGATE_ENTRY_BYTES)
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "page byte length overflow")
+        })?;
+    let byte_offset = page_start_record
+        .checked_mul(entry_bytes_u64)
+        .ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "page byte offset overflow")
+        })?;
+    let page_slice = page_buf.get_mut(..bytes_to_read).ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "page buffer slice overflow",
+        )
+    })?;
+    view.file.read_exact_at(byte_offset, page_slice)?;
+    view.page_reads.fetch_add(1, Ordering::Relaxed);
+
+    let mut page_lo = 0usize;
+    for candidate in candidates {
+        if let Some(accum) = binary_search_aggregate_page(
+            page_slice,
+            &mut page_lo,
+            records_in_page,
+            &candidate.target,
+        )? {
+            for &(_, row_idx) in &indexed[candidate.start..candidate.end] {
+                out[row_idx] = Some(accum);
+            }
+        }
+    }
+    Ok(())
 }
 
 fn positional_binary_search_aggregate(
     file: &PositionalFile,
+    lo: &mut u64,
     count: u64,
     target: &KeyDigest,
 ) -> std::io::Result<Option<AggregateAccum>> {
-    if count == 0 {
+    if *lo >= count {
         return Ok(None);
     }
-    let mut lo: u64 = 0;
+    let mut low: u64 = *lo;
     let mut hi: u64 = count;
     let mut buf = [0_u8; AGGREGATE_ENTRY_BYTES];
     let stride = u64::try_from(AGGREGATE_ENTRY_BYTES).unwrap_or(64);
 
-    while lo < hi {
-        let mid = lo + (hi - lo) / 2;
+    while low < hi {
+        let mid = low + (hi - low) / 2;
         let byte_offset = mid.checked_mul(stride).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "spill offset overflow")
         })?;
@@ -881,12 +1173,14 @@ fn positional_binary_search_aggregate(
         match key_slice.cmp(target.as_slice()) {
             std::cmp::Ordering::Equal => {
                 let (_, accum) = AggregateAccum::decode_record(&buf)?;
+                *lo = mid.saturating_add(1);
                 return Ok(Some(accum));
             }
-            std::cmp::Ordering::Less => lo = mid + 1,
+            std::cmp::Ordering::Less => low = mid + 1,
             std::cmp::Ordering::Greater => hi = mid,
         }
     }
+    *lo = low;
     Ok(None)
 }
 
@@ -1523,5 +1817,275 @@ mod tests {
             );
         }
         assert_eq!(results[20], None);
+    }
+
+    fn inspect_spilled_bucket(
+        store: &AggregateStore,
+        agg_id: &AggregateId,
+    ) -> (u64, Option<Vec<KeyDigest>>, bool, u64) {
+        let guard = store.inner.lock().unwrap();
+        let Some(AggregateBucketState::Sealed(sealed)) = guard.buckets.get(agg_id) else {
+            panic!("expected sealed bucket");
+        };
+        let SealedAggregate::Spilled {
+            count,
+            fence_index,
+            _fence_permit,
+            page_reads,
+            ..
+        } = sealed.as_ref()
+        else {
+            panic!("expected spilled sealed aggregate");
+        };
+        (
+            *count,
+            fence_index.clone(),
+            _fence_permit.is_some(),
+            page_reads.load(Ordering::Relaxed),
+        )
+    }
+
+    fn decrement_digest(mut digest: KeyDigest) -> Option<KeyDigest> {
+        for byte in digest.iter_mut().rev() {
+            if *byte > 0 {
+                *byte -= 1;
+                return Some(digest);
+            }
+            *byte = 0xFF;
+        }
+        None
+    }
+
+    #[test]
+    fn spilled_multi_page_fence_index_coalesces_reads_handles_duplicates_and_partial_tail_page() {
+        // 2048-byte budget: 32 entries fit in RAM at once, forcing spills for 200 keys while
+        // leaving ample room for 4 sparse fence keys (128 bytes + 64 bytes headroom).
+        let store = AggregateStore::in_temp_dir(32 * AGGREGATE_ENTRY_BYTES).unwrap();
+        let agg_id = test_agg_id();
+
+        let mut expected_by_digest: BTreeMap<KeyDigest, AggregateAccum> = BTreeMap::new();
+        for round in 0..2_i128 {
+            let mut local = BTreeMap::new();
+            for c in 1..=200_i128 {
+                let digest = store.hash_key(format!("cust-{c:04}").as_bytes());
+                let accum = AggregateAccum::Exact {
+                    sum: c * 10 + round,
+                    scale: 0,
+                    non_null_count: 1,
+                };
+                local.insert(digest, accum);
+                expected_by_digest
+                    .entry(digest)
+                    .and_modify(|e| *e = e.checked_merge(accum, "test").unwrap())
+                    .or_insert(accum);
+            }
+            store.insert_local_map(&agg_id, local).unwrap();
+        }
+
+        assert!(store.spill_count() > 0);
+        store.seal_aggregate(&agg_id).unwrap();
+
+        let (count, fence_keys_opt, has_permit, initial_reads) =
+            inspect_spilled_bucket(&store, &agg_id);
+        assert_eq!(count, 200);
+        let fence_keys = fence_keys_opt.expect("expected sparse fence index to be retained");
+        // 200 entries / 64 per page = 3 full pages + 1 partial tail page of 8 entries.
+        assert_eq!(fence_keys.len(), 4);
+        assert!(has_permit, "expected ByteBudget permit for fence index");
+        assert_eq!(initial_reads, 0);
+        assert_eq!(store.spilled_page_reads(&agg_id), 0);
+
+        // Build an unsorted query batch with every key duplicated, NULLs, and missing keys.
+        let mut queries: Vec<Option<KeyDigest>> = Vec::new();
+        let mut expected_out: Vec<Option<AggregateAccum>> = Vec::new();
+        for (digest, accum) in expected_by_digest.iter().rev() {
+            queries.push(Some(*digest));
+            expected_out.push(Some(*accum));
+            queries.push(Some(*digest));
+            expected_out.push(Some(*accum));
+        }
+        queries.push(None);
+        expected_out.push(None);
+        for missing in 0..5 {
+            queries.push(Some(
+                store.hash_key(format!("missing-{missing:04}").as_bytes()),
+            ));
+            expected_out.push(None);
+        }
+
+        let results = store.lookup_digests(&agg_id, &queries).unwrap();
+        assert_eq!(results, expected_out);
+        let reads_after_full = store.spilled_page_reads(&agg_id);
+        assert!(
+            reads_after_full <= 4,
+            "page_reads ({reads_after_full}) must never exceed unique touched pages (4)"
+        );
+        assert_eq!(reads_after_full, 4);
+
+        // Query only keys strictly smaller than fence_keys[0] -> partition_point == 0 -> 0 reads.
+        if let Some(smaller) = decrement_digest(fence_keys[0]) {
+            let before = store.spilled_page_reads(&agg_id);
+            let res = store
+                .lookup_digests(&agg_id, &[Some(smaller), Some(smaller), None])
+                .unwrap();
+            assert_eq!(res, vec![None, None, None]);
+            assert_eq!(
+                store.spilled_page_reads(&agg_id),
+                before,
+                "queries smaller than first fence key must issue zero page reads"
+            );
+        }
+
+        // Query only keys from a single page (page 1) with duplicates -> exactly 1 page read.
+        let sorted_digests: Vec<KeyDigest> = expected_by_digest.keys().copied().collect();
+        let page1_queries = vec![
+            Some(sorted_digests[ENTRIES_PER_PAGE + 5]),
+            Some(sorted_digests[ENTRIES_PER_PAGE + 1]),
+            Some(sorted_digests[ENTRIES_PER_PAGE + 5]),
+            Some(sorted_digests[ENTRIES_PER_PAGE + 63]),
+        ];
+        let before_single_page = store.spilled_page_reads(&agg_id);
+        let single_page_res = store.lookup_digests(&agg_id, &page1_queries).unwrap();
+        assert_eq!(
+            single_page_res,
+            vec![
+                Some(expected_by_digest[&sorted_digests[ENTRIES_PER_PAGE + 5]]),
+                Some(expected_by_digest[&sorted_digests[ENTRIES_PER_PAGE + 1]]),
+                Some(expected_by_digest[&sorted_digests[ENTRIES_PER_PAGE + 5]]),
+                Some(expected_by_digest[&sorted_digests[ENTRIES_PER_PAGE + 63]]),
+            ]
+        );
+        assert_eq!(
+            store.spilled_page_reads(&agg_id) - before_single_page,
+            1,
+            "multiple unique & duplicate queries in one page must coalesce to 1 page read"
+        );
+    }
+
+    #[test]
+    fn spilled_fence_key_exact_hits_decode_full_payload_and_partial_tail_page() {
+        let store = AggregateStore::in_temp_dir(16 * AGGREGATE_ENTRY_BYTES).unwrap();
+        let agg_id = test_agg_id();
+
+        // 135 entries: 2 full 64-entry pages + 1 partial tail page of 7 entries.
+        let mut expected_by_digest: BTreeMap<KeyDigest, AggregateAccum> = BTreeMap::new();
+        for c in 1..=135_i128 {
+            let digest = store.hash_key(format!("fk-{c:04}").as_bytes());
+            let accum = AggregateAccum::Exact {
+                sum: c * 1000,
+                scale: 2,
+                non_null_count: u64::try_from(c).unwrap(),
+            };
+            expected_by_digest.insert(digest, accum);
+        }
+        store
+            .insert_local_map(&agg_id, expected_by_digest.clone())
+            .unwrap();
+        assert!(store.spill_count() > 0);
+        store.seal_aggregate(&agg_id).unwrap();
+
+        let (count, fence_keys_opt, has_permit, _) = inspect_spilled_bucket(&store, &agg_id);
+        assert_eq!(count, 135);
+        assert!(has_permit);
+        let fence_keys = fence_keys_opt.expect("expected 3 fence keys");
+        assert_eq!(fence_keys.len(), 3);
+
+        let sorted_digests: Vec<KeyDigest> = expected_by_digest.keys().copied().collect();
+        let last_tail_key = sorted_digests[134];
+        assert_eq!(fence_keys[0], sorted_digests[0]);
+        assert_eq!(fence_keys[1], sorted_digests[ENTRIES_PER_PAGE]);
+        assert_eq!(fence_keys[2], sorted_digests[ENTRIES_PER_PAGE * 2]);
+
+        // Query every fence key (with duplicates) plus the final record in the partial tail page.
+        let queries = vec![
+            Some(fence_keys[2]),
+            Some(last_tail_key),
+            Some(fence_keys[0]),
+            Some(fence_keys[1]),
+            Some(fence_keys[0]),
+        ];
+        let results = store.lookup_digests(&agg_id, &queries).unwrap();
+        assert_eq!(
+            results,
+            vec![
+                Some(expected_by_digest[&fence_keys[2]]),
+                Some(expected_by_digest[&last_tail_key]),
+                Some(expected_by_digest[&fence_keys[0]]),
+                Some(expected_by_digest[&fence_keys[1]]),
+                Some(expected_by_digest[&fence_keys[0]]),
+            ]
+        );
+        assert_eq!(
+            store.spilled_page_reads(&agg_id),
+            3,
+            "exact fence-key hits and tail-page lookup must read each touched page exactly once"
+        );
+    }
+
+    #[test]
+    fn spilled_budget_exhausted_fallback_uses_monotonic_binary_search() {
+        // Minimum possible budget (64 bytes = 1 entry): headroom leaves 0 bytes for fence keys.
+        let store = AggregateStore::in_temp_dir(AGGREGATE_ENTRY_BYTES).unwrap();
+        let agg_id = test_agg_id();
+
+        let mut expected_by_digest: BTreeMap<KeyDigest, AggregateAccum> = BTreeMap::new();
+        for c in 1..=150_i128 {
+            let digest = store.hash_key(format!("tiny-{c:04}").as_bytes());
+            expected_by_digest.insert(
+                digest,
+                AggregateAccum::Exact {
+                    sum: c * 7,
+                    scale: 0,
+                    non_null_count: 1,
+                },
+            );
+        }
+        store
+            .insert_local_map(&agg_id, expected_by_digest.clone())
+            .unwrap();
+        assert!(store.spill_count() > 0);
+
+        // seal_aggregate must succeed cleanly without a fence index.
+        store.seal_aggregate(&agg_id).unwrap();
+        let (count, fence_keys_opt, has_permit, page_reads) =
+            inspect_spilled_bucket(&store, &agg_id);
+        assert_eq!(count, 150);
+        assert!(
+            fence_keys_opt.is_none(),
+            "fence index must be omitted when ByteBudget cannot fit it with headroom"
+        );
+        assert!(!has_permit);
+        assert_eq!(page_reads, 0);
+
+        // Verify exact lookup parity across hits, duplicates, misses, and boundary digests.
+        let mut queries: Vec<Option<KeyDigest>> = Vec::new();
+        let mut expected_out: Vec<Option<AggregateAccum>> = Vec::new();
+        queries.push(Some([0_u8; KEY_DIGEST_BYTES]));
+        expected_out.push(None);
+        for (digest, accum) in expected_by_digest.iter().rev() {
+            queries.push(Some(*digest));
+            expected_out.push(Some(*accum));
+            queries.push(Some(*digest));
+            expected_out.push(Some(*accum));
+        }
+        queries.push(None);
+        expected_out.push(None);
+        queries.push(Some([0xFF_u8; KEY_DIGEST_BYTES]));
+        expected_out.push(None);
+
+        let results = store.lookup_digests(&agg_id, &queries).unwrap();
+        assert_eq!(results, expected_out);
+        assert_eq!(store.spilled_page_reads(&agg_id), 0);
+    }
+
+    #[test]
+    fn merge_empty_spill_file_returns_zero_count_and_no_fence_index() {
+        let store = AggregateStore::in_temp_dir(16 * AGGREGATE_ENTRY_BYTES).unwrap();
+        let empty_run = store.next_spill_path("empty-run");
+        write_sorted_spill_file(&empty_run, &[]).unwrap();
+        let merged = store.next_spill_path("empty-merged");
+        let (count, fence) = merge_sorted_spill_files(&[empty_run], &merged, 16).unwrap();
+        assert_eq!(count, 0);
+        assert!(fence.is_none());
     }
 }
