@@ -517,8 +517,9 @@ impl<'a> WireReader<'a> {
     fn read_tuple_spans(&mut self, out: &mut Vec<TupleColSpan>) -> PgResult<()> {
         out.clear();
         let ncols = self.read_tuple_column_count()?;
-        if out.capacity() < ncols {
-            out.reserve(ncols.saturating_sub(out.len()));
+        let initial_cap = ncols.min(64);
+        if out.capacity() < initial_cap {
+            out.reserve(initial_cap);
         }
         for _ in 0..ncols {
             let kind = self.read_u8()?;
@@ -598,17 +599,29 @@ enum TupleColSpan {
     Binary { start: usize, end: usize },
 }
 
+fn slice_payload(payload: &[u8], start: usize, end: usize) -> PgResult<&[u8]> {
+    payload
+        .get(start..end)
+        .ok_or_else(|| PgSourceError::MalformedWalMessage {
+            offset: start.min(payload.len()),
+            reason: format!(
+                "WAL tuple span {start}..{end} is out of bounds for payload length {}",
+                payload.len()
+            ),
+        })
+}
+
 impl TupleColSpan {
-    fn as_borrowed(self, payload: &[u8]) -> BorrowedTupleColumn<'_> {
+    fn as_borrowed(self, payload: &[u8]) -> PgResult<BorrowedTupleColumn<'_>> {
         match self {
-            Self::Null => BorrowedTupleColumn::Null,
-            Self::UnchangedToast => BorrowedTupleColumn::UnchangedToast,
-            Self::Text { start, end } => {
-                BorrowedTupleColumn::Text(payload.get(start..end).unwrap_or(&[]))
-            }
-            Self::Binary { start, end } => {
-                BorrowedTupleColumn::Binary(payload.get(start..end).unwrap_or(&[]))
-            }
+            Self::Null => Ok(BorrowedTupleColumn::Null),
+            Self::UnchangedToast => Ok(BorrowedTupleColumn::UnchangedToast),
+            Self::Text { start, end } => Ok(BorrowedTupleColumn::Text(slice_payload(
+                payload, start, end,
+            )?)),
+            Self::Binary { start, end } => Ok(BorrowedTupleColumn::Binary(slice_payload(
+                payload, start, end,
+            )?)),
         }
     }
 }
@@ -1051,27 +1064,27 @@ impl WalColumnBuilders {
                 (WalColumnBuilder::Float64(b), ParsedCellSpan::Float64(v)) => b.append_value(v),
                 (WalColumnBuilder::Utf8(b), ParsedCellSpan::Null) => b.append_null(),
                 (WalColumnBuilder::Utf8(b), ParsedCellSpan::Utf8 { start, end }) => {
-                    let slice = payload.get(start..end).unwrap_or(&[]);
+                    let slice = slice_payload(payload, start, end)?;
                     let s = parse_text_str(slice, &slot.name, self.row_count)?;
                     slot.data_bytes = slot.data_bytes.saturating_add(s.len());
                     b.append_value(s);
                 }
                 (WalColumnBuilder::LargeUtf8(b), ParsedCellSpan::Null) => b.append_null(),
                 (WalColumnBuilder::LargeUtf8(b), ParsedCellSpan::Utf8 { start, end }) => {
-                    let slice = payload.get(start..end).unwrap_or(&[]);
+                    let slice = slice_payload(payload, start, end)?;
                     let s = parse_text_str(slice, &slot.name, self.row_count)?;
                     slot.data_bytes = slot.data_bytes.saturating_add(s.len());
                     b.append_value(s);
                 }
                 (WalColumnBuilder::Binary(b), ParsedCellSpan::Null) => b.append_null(),
                 (WalColumnBuilder::Binary(b), ParsedCellSpan::Binary { start, end }) => {
-                    let slice = payload.get(start..end).unwrap_or(&[]);
+                    let slice = slice_payload(payload, start, end)?;
                     slot.data_bytes = slot.data_bytes.saturating_add(slice.len());
                     b.append_value(slice);
                 }
                 (WalColumnBuilder::LargeBinary(b), ParsedCellSpan::Null) => b.append_null(),
                 (WalColumnBuilder::LargeBinary(b), ParsedCellSpan::Binary { start, end }) => {
-                    let slice = payload.get(start..end).unwrap_or(&[]);
+                    let slice = slice_payload(payload, start, end)?;
                     slot.data_bytes = slot.data_bytes.saturating_add(slice.len());
                     b.append_value(slice);
                 }
@@ -1516,31 +1529,41 @@ impl WalCdcBatchDecoder {
         payload: &[u8],
         old_tuple: &[TupleColSpan],
         new_tuple: &[TupleColSpan],
-    ) -> bool {
+    ) -> PgResult<bool> {
         if self.primary_key_indices.is_empty() {
-            return false;
+            return Ok(false);
         }
         let Some(binding) = self.relations.get(&relation_id) else {
-            return false;
+            return Ok(false);
         };
         if binding.table != self.table {
-            return false;
+            return Ok(false);
         }
-        self.primary_key_indices.iter().any(|&proj_idx| {
+        for &proj_idx in &self.primary_key_indices {
             let Some(tuple_idx) = binding.col_indices.get(proj_idx).and_then(|opt| *opt) else {
-                return false;
+                continue;
             };
-            let old_val = old_tuple.get(tuple_idx).map(|s| s.as_borrowed(payload));
-            let new_val = new_tuple.get(tuple_idx).map(|s| s.as_borrowed(payload));
+            let old_val = old_tuple
+                .get(tuple_idx)
+                .map(|s| s.as_borrowed(payload))
+                .transpose()?;
+            let new_val = new_tuple
+                .get(tuple_idx)
+                .map(|s| s.as_borrowed(payload))
+                .transpose()?;
             // Only treat concrete differing values as a PK change (ignore Null/UnchangedToast).
-            matches!(
+            if matches!(
                 (old_val, new_val),
                 (
                     Some(BorrowedTupleColumn::Text(_) | BorrowedTupleColumn::Binary(_)),
                     Some(BorrowedTupleColumn::Text(_) | BorrowedTupleColumn::Binary(_))
                 )
             ) && old_val != new_val
-        })
+            {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     async fn buffer_validated_single(
@@ -1600,7 +1623,7 @@ impl WalCdcBatchDecoder {
                 payload,
                 &self.old_tuple_scratch,
                 &self.tuple_scratch,
-            );
+            )?;
         let base_row_idx = self.builders.row_count();
 
         // Validate both rows (when PK changed) BEFORE mutating any column builders so a failed
@@ -1887,7 +1910,7 @@ fn parse_cell_span(
     payload: &[u8],
     ctx: CellContext<'_>,
 ) -> PgResult<ParsedCellSpan> {
-    let val = span.as_borrowed(payload);
+    let val = span.as_borrowed(payload)?;
     match data_type {
         DataType::Boolean => parse_bool_cell(val, ctx),
         DataType::Int8 => parse_primitive_cell::<i8, 1>(
@@ -1950,7 +1973,7 @@ fn parse_cell_span(
             TupleColSpan::Null => Ok(ParsedCellSpan::Null),
             TupleColSpan::UnchangedToast => Err(unchanged_toast_err(ctx.table, ctx.col_name)),
             TupleColSpan::Text { start, end } | TupleColSpan::Binary { start, end } => {
-                let slice = payload.get(start..end).unwrap_or(&[]);
+                let slice = slice_payload(payload, start, end)?;
                 let _ = parse_text_str(slice, ctx.col_name, ctx.row_idx)?;
                 Ok(ParsedCellSpan::Utf8 { start, end })
             }
@@ -1959,6 +1982,7 @@ fn parse_cell_span(
             TupleColSpan::Null => Ok(ParsedCellSpan::Null),
             TupleColSpan::UnchangedToast => Err(unchanged_toast_err(ctx.table, ctx.col_name)),
             TupleColSpan::Text { start, end } | TupleColSpan::Binary { start, end } => {
+                let _ = slice_payload(payload, start, end)?;
                 Ok(ParsedCellSpan::Binary { start, end })
             }
         },
@@ -3592,5 +3616,57 @@ mod tests {
         assert!(decoder.held_permit.is_none());
         assert_eq!(budget.stats().in_use, 0);
         assert!(budget.stats().peak_in_use <= budget.capacity());
+    }
+
+    #[test]
+    fn read_tuple_spans_caps_upfront_reserve_on_truncated_wide_header() {
+        let ncols = u16::try_from(MAX_WAL_COLUMNS).expect("MAX_WAL_COLUMNS fits in u16");
+        let truncated = ncols.to_be_bytes();
+        let mut reader = WireReader::new(&truncated);
+        let mut spans = Vec::new();
+        let err = reader
+            .read_tuple_spans(&mut spans)
+            .expect_err("truncated tuple claiming MAX_WAL_COLUMNS must fail");
+        assert!(matches!(err, PgSourceError::UnexpectedEof { .. }));
+        assert!(
+            spans.capacity() <= 64,
+            "expected capped upfront reserve (<= 64), got {}",
+            spans.capacity()
+        );
+    }
+
+    #[test]
+    fn out_of_bounds_tuple_col_span_fails_closed() {
+        let payload = b"abc";
+        let oob_end = TupleColSpan::Text { start: 1, end: 5 };
+        assert!(matches!(
+            oob_end.as_borrowed(payload),
+            Err(PgSourceError::MalformedWalMessage { .. })
+        ));
+        let inverted = TupleColSpan::Binary { start: 3, end: 1 };
+        assert!(matches!(
+            inverted.as_borrowed(payload),
+            Err(PgSourceError::MalformedWalMessage { .. })
+        ));
+
+        let projected: SchemaRef = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, true),
+            Field::new("status", DataType::Utf8, true),
+        ]));
+        let cdc_schema = build_wal_cdc_arrow_schema(&projected, &[]);
+        let mut builders = WalColumnBuilders::new(&projected, &cdc_schema);
+        builders.prepare_for_batch(64 * 1024);
+        let err = builders
+            .append_parsed_row(
+                payload,
+                &[
+                    ParsedCellSpan::Int64(1),
+                    ParsedCellSpan::Utf8 { start: 0, end: 10 },
+                ],
+                1,
+                false,
+            )
+            .expect_err("out-of-bounds ParsedCellSpan must fail closed");
+        assert!(matches!(err, PgSourceError::MalformedWalMessage { .. }));
     }
 }
