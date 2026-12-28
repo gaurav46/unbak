@@ -11,6 +11,11 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
 - `#![forbid(unsafe_code)]`.
 - **Single bounded memory budget:** every Arrow `RecordBatch` flowing through `Source -> Transform -> Sink`
   reserves permits from [`unbak_core::ByteBudget`] and releases them promptly on drop or cancellation.
+  `WorkerConfig::max_byte_budget_bytes` sets an optional worker-side ceiling for per-pipeline
+  `memory_limit_bytes` overrides (defaulting to `WorkerConfig::byte_budget_bytes` when `None`,
+  capped at `MAX_BUDGET_CAPACITY`). `WorkerRunner::effective_memory_ceiling` computes the active
+  cap, and `resolve_partition_budget` clamps non-zero per-pipeline `memory_limit_bytes` overrides to
+  that ceiling while falling back to the worker default when the override is `None` or `0`.
 - **Cancellation-aware & lease-loss safe:** every partition loop, batch boundary, and lease poll
   observes [`tokio_util::sync::CancellationToken`]. Leased partitions receive a child token derived
   from the worker shutdown token (`SIGINT`/`SIGTERM`), and terminal heartbeat lease loss (HTTP
@@ -64,6 +69,12 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   the requested `TableId` subset), routing every targeted table through `TableMode::Truncate`
   (`sink.prepare` followed by a zero-row `sink.commit`) and skipping `source.plan`, `source.read`,
   and `post_job_scripts` unconditionally.
+- **Disk-spilling cross-table sum rollups (`aggregate.rs`):** supports wave-based
+  `ColumnRule::CrossTableSum` execution through `AggregateStore`, `AggregateAccum`,
+  `AggregateAccumulatingTransform`, and `AggregateInjectTransform`. `AggregateStore` bounds
+  in-memory state against `ByteBudget` (defaulting to `DEFAULT_AGGREGATE_MEMORY_BUDGET`, `16 MiB`,
+  with fixed 64-byte `AGGREGATE_ENTRY_BYTES` records) and spills sorted `(KeyDigest, sum)` runs to
+  disk indexed by 4 KiB sparse fence-key pages (`SPILL_PAGE_BYTES`) for coalesced positional reads.
 - **Post-commit SQL script execution (`post_job.rs`):** `execute_post_job_scripts`
   (`post_job.rs`) runs enabled `PostJobScriptSpec` scripts sequentially immediately after
   `Sink::commit` succeeds, observing `ctx.cancel()` and each script's `timeout`, and sanitizing SQL
@@ -136,7 +147,11 @@ Partition-aware execution engine and control-plane lease loop for unbak (ADR 001
   `has_dot_path_segment` and validating Azure storage `account_name` values (3–24 lowercase ASCII
   alphanumeric characters, from `config.account_name` or an `@<account>.(dfs|blob).core.windows.net`
   URI authority) via `unbak_server::store::is_valid_azure_account_name` and
-  `resolve_azure_account_name` when no custom endpoint is set.
+  `resolve_azure_account_name` when no custom endpoint is set. When a PostgreSQL connection
+  includes WAL configuration (`replication_slot` and `publication_name`), PostgreSQL `Read Access`
+  probes invoke `probe_postgres_wal_prerequisites` to validate `replication_slot` and
+  `publication_name` identifiers, verify `SHOW wal_level` equals `logical`, confirm the role has
+  `REPLICATION` privilege (or superuser), and verify `pg_publication` existence.
 - **Connection credential secret formats (`connection_credential`):** `ProbeCredentials::from_secret_bytes`
   accepts either a structured JSON object (produced automatically by the UI's `ConnectionCredentialFields`
   subform before browser `ML-KEM-768` sealing) or a plain-text string for single-token / legacy secrets:

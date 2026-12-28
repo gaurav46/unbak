@@ -676,4 +676,41 @@ describe('useColumnPreview', () => {
     });
     expect(previewSpy).toHaveBeenCalledTimes(2);
   });
+
+  it('preserves optional PolicyTableRule mode and incremental fields in preview requests', async () => {
+    const previewSpy = vi
+      .spyOn(apiHooks, 'previewPolicyColumns')
+      .mockResolvedValue(makePreviewResponse());
+
+    const tableRuleWithOptionalFields: PolicyTableRule = {
+      ...SAMPLE_TABLE_RULE,
+      mode: 'incremental',
+      incremental: {
+        watermark_column: 'updated_at',
+        lookback_seconds: 300,
+      },
+    };
+
+    renderHook(() =>
+      useColumnPreview({
+        policyId: 'pol-1',
+        snapshotId: 'snap-1',
+        tableRule: tableRuleWithOptionalFields,
+        columnRule: SAMPLE_COLUMN_RULE,
+        includeSiblingColumns: true,
+      }),
+    );
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PREVIEW_DEBOUNCE_MS);
+    });
+
+    expect(previewSpy).toHaveBeenCalledTimes(1);
+    const body = previewSpy.mock.calls[0]?.[1] as PolicyPreviewRequest;
+    expect(body.table_rule.mode).toBe('incremental');
+    expect(body.table_rule.incremental).toEqual({
+      watermark_column: 'updated_at',
+      lookback_seconds: 300,
+    });
+  });
 });
