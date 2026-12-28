@@ -85,6 +85,7 @@ import {
   actionSupportsKeyName,
   formatColumnActionLabel,
   getConsistentWithFromParams,
+  getFindAndReplaceValidationError,
   LEAF_COLUMN_ACTIONS,
   MAX_LINK_GROUP_LEN,
   sanitizeTransformParamsForAction,
@@ -814,6 +815,9 @@ export function TransformPresetsScreen({
         ? validateLinkGroupName(draftParams.link_group)
         : null;
 
+  const findAndReplaceValidationError = getFindAndReplaceValidationError(draftAction, draftParams);
+  const hasInvalidFindAndReplace = findAndReplaceValidationError !== null;
+
   const handleSubmitEditor = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (createPreset.isPending || updatePreset.isPending) return;
@@ -827,6 +831,10 @@ export function TransformPresetsScreen({
     }
     if (draftAction === 'fake' && linkGroupError) {
       focusFieldById(linkGroupFieldId);
+      return;
+    }
+    if (hasInvalidFindAndReplace) {
+      setEditorSubmitError(findAndReplaceValidationError);
       return;
     }
     const flushedParams =
@@ -1793,6 +1801,7 @@ export function TransformPresetsScreen({
             </OutlinedButton>
             <ActionButton
               type="submit"
+              disabled={hasInvalidFindAndReplace}
               pending={editorPending}
               pendingLabel="Saving…"
               preserveFocusWhenPending

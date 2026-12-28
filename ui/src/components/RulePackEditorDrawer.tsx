@@ -30,6 +30,7 @@ import { formatClassificationLabel, formatColumnAction } from '../lib/presentati
 import {
   actionSupportsKeyName,
   formatTransformParamsForDiff,
+  getFindAndReplaceValidationError,
   LEAF_COLUMN_ACTIONS,
   sanitizeTransformParamsForAction,
   seedTransformParamsForAction,
@@ -648,6 +649,18 @@ function RulePackEditorDrawerContent({
       quickCreateDraft.action,
       flushedParams,
     );
+    const findAndReplaceErr = getFindAndReplaceValidationError(
+      quickCreateDraft.action,
+      sanitizedParams,
+    );
+    if (findAndReplaceErr) {
+      setQuickCreateDraft((prev) => ({
+        ...prev,
+        nameError: null,
+        submitError: findAndReplaceErr,
+      }));
+      return;
+    }
     const keyName = actionSupportsKeyName(quickCreateDraft.action, sanitizedParams)
       ? quickCreateDraft.key_name.trim() || null
       : null;
@@ -1515,6 +1528,12 @@ function RulePackEditorDrawerContent({
                             <ActionButton
                               type="button"
                               onClick={() => void handleQuickCreateSave(rule.key)}
+                              disabled={
+                                getFindAndReplaceValidationError(
+                                  quickCreateDraft.action,
+                                  quickCreateDraft.transform_params,
+                                ) !== null
+                              }
                               pending={creatingPreset}
                               pendingLabel="Creating…"
                               size="sm"
