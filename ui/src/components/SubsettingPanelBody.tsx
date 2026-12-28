@@ -69,6 +69,7 @@ import { VirtualizedList } from './VirtualizedList';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 
 interface VirtualFkColumnPair {
+  id: number;
   childColumn: string;
   parentColumn: string;
 }
@@ -1681,8 +1682,8 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
   const vfkParentErrorId = `${targetSelectId}-vfk-parent-table-error`;
   const vfkEdgeNameInputId = `${targetSelectId}-vfk-edge-name`;
   const vfkFormErrorId = `${targetSelectId}-vfk-form-error`;
-  const getVfkChildColInputId = (pairIdx: number) => `${targetSelectId}-vfk-child-col-${pairIdx}`;
-  const getVfkParentColInputId = (pairIdx: number) => `${targetSelectId}-vfk-parent-col-${pairIdx}`;
+  const getVfkChildColInputId = (pairId: number) => `${targetSelectId}-vfk-child-col-${pairId}`;
+  const getVfkParentColInputId = (pairId: number) => `${targetSelectId}-vfk-parent-col-${pairId}`;
   const childColsListId = `${targetSelectId}-vfk-child-cols`;
   const parentColsListId = `${targetSelectId}-vfk-parent-cols`;
   const outOfSubsetSelectId = `${targetSelectId}-out-of-subset-mode`;
@@ -1693,6 +1694,11 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
   const addVirtualFkBtnRef = useRef<HTMLButtonElement | null>(null);
   const addColumnPairBtnRef = useRef<HTMLButtonElement | null>(null);
   const pendingCycleBreakFocusRef = useRef(false);
+  const nextVfkPairIdRef = useRef(0);
+  const createVfkColumnPair = (childColumn = '', parentColumn = ''): VirtualFkColumnPair => {
+    nextVfkPairIdRef.current += 1;
+    return { id: nextVfkPairIdRef.current, childColumn, parentColumn };
+  };
 
   const [vfkDraft, setVfkDraft] = useState<VirtualFkDraft | null>(null);
   const [vfkExpanded, setVfkExpanded] = useState(false);
@@ -1831,7 +1837,7 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
       nameTouched: false,
       childTableKey: tableKey(childDefault),
       parentTableKey: tableKey(parentDefault),
-      pairs: [{ childColumn: '', parentColumn: '' }],
+      pairs: [createVfkColumnPair()],
       error: null,
     });
   };
@@ -1840,17 +1846,16 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
     if (!editable || !subsetting) return;
     const vfk = virtualForeignKeys[idx];
     if (!vfk) return;
-    const pairs: VirtualFkColumnPair[] = vfk.child_columns.map((col, i) => ({
-      childColumn: col,
-      parentColumn: vfk.parent_columns[i] ?? '',
-    }));
+    const pairs: VirtualFkColumnPair[] = vfk.child_columns.map((col, i) =>
+      createVfkColumnPair(col, vfk.parent_columns[i] ?? ''),
+    );
     setVfkDraft({
       editingIndex: idx,
       name: vfk.name,
       nameTouched: true,
       childTableKey: `${vfk.child_schema}.${vfk.child_table}`,
       parentTableKey: `${vfk.parent_schema}.${vfk.parent_table}`,
-      pairs: pairs.length > 0 ? pairs : [{ childColumn: '', parentColumn: '' }],
+      pairs: pairs.length > 0 ? pairs : [createVfkColumnPair()],
       error: null,
     });
   };
@@ -1937,27 +1942,26 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
     const childCatalogCols = catalogColumnsByTable.get(vfkDraft.childTableKey) ?? [];
     const parentCatalogCols = catalogColumnsByTable.get(vfkDraft.parentTableKey) ?? [];
 
-    for (let pairIdx = 0; pairIdx < vfkDraft.pairs.length; pairIdx += 1) {
-      const pair = vfkDraft.pairs[pairIdx]!;
+    for (const pair of vfkDraft.pairs) {
       const cCol = pair.childColumn.trim();
       const pCol = pair.parentColumn.trim();
       if (!cCol || !pCol) {
         failVfkValidation(
-          !cCol ? getVfkChildColInputId(pairIdx) : getVfkParentColInputId(pairIdx),
+          !cCol ? getVfkChildColInputId(pair.id) : getVfkParentColInputId(pair.id),
           'Every column pair must specify both a child column and a parent column.',
         );
         return;
       }
       if (childCatalogCols.length > 0 && !childCatalogCols.includes(cCol)) {
         failVfkValidation(
-          getVfkChildColInputId(pairIdx),
+          getVfkChildColInputId(pair.id),
           `Column "${cCol}" does not exist on ${vfkDraft.childTableKey}.`,
         );
         return;
       }
       if (parentCatalogCols.length > 0 && !parentCatalogCols.includes(pCol)) {
         failVfkValidation(
-          getVfkParentColInputId(pairIdx),
+          getVfkParentColInputId(pair.id),
           `Column "${pCol}" does not exist on ${vfkDraft.parentTableKey}.`,
         );
         return;
@@ -2595,13 +2599,13 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
 
             <div className="space-y-2">
               {vfkDraft.pairs.map((pair, pairIdx) => {
-                const childColInputId = getVfkChildColInputId(pairIdx);
-                const parentColInputId = getVfkParentColInputId(pairIdx);
+                const childColInputId = getVfkChildColInputId(pair.id);
+                const parentColInputId = getVfkParentColInputId(pair.id);
                 const isChildColInvalid = hasVfkFormError && vfkErrorFieldId === childColInputId;
                 const isParentColInvalid = hasVfkFormError && vfkErrorFieldId === parentColInputId;
                 return (
                   <div
-                    key={pairIdx}
+                    key={pair.id}
                     className="grid grid-cols-1 sm:grid-cols-[1fr_auto_1fr_auto] items-end gap-2"
                   >
                     <div className="space-y-1">
@@ -2615,8 +2619,8 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                         aria-describedby={isChildColInvalid ? vfkFormErrorId : undefined}
                         value={pair.childColumn}
                         onChange={(e) => {
-                          const nextPairs = vfkDraft.pairs.map((p, i) =>
-                            i === pairIdx ? { ...p, childColumn: e.target.value } : p,
+                          const nextPairs = vfkDraft.pairs.map((p) =>
+                            p.id === pair.id ? { ...p, childColumn: e.target.value } : p,
                           );
                           setVfkDraft({ ...vfkDraft, pairs: nextPairs, error: null });
                         }}
@@ -2643,8 +2647,8 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                         aria-describedby={isParentColInvalid ? vfkFormErrorId : undefined}
                         value={pair.parentColumn}
                         onChange={(e) => {
-                          const nextPairs = vfkDraft.pairs.map((p, i) =>
-                            i === pairIdx ? { ...p, parentColumn: e.target.value } : p,
+                          const nextPairs = vfkDraft.pairs.map((p) =>
+                            p.id === pair.id ? { ...p, parentColumn: e.target.value } : p,
                           );
                           setVfkDraft({ ...vfkDraft, pairs: nextPairs, error: null });
                         }}
@@ -2662,7 +2666,7 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                           armColumnPairRemovalFocus(pairIdx);
                           setVfkDraft({
                             ...vfkDraft,
-                            pairs: vfkDraft.pairs.filter((_, i) => i !== pairIdx),
+                            pairs: vfkDraft.pairs.filter((p) => p.id !== pair.id),
                             error: null,
                           });
                         }}
@@ -2687,7 +2691,7 @@ export const SubsettingPanelBody = memo(function SubsettingPanelBody({
                 onClick={() =>
                   setVfkDraft({
                     ...vfkDraft,
-                    pairs: [...vfkDraft.pairs, { childColumn: '', parentColumn: '' }],
+                    pairs: [...vfkDraft.pairs, createVfkColumnPair()],
                     error: null,
                   })
                 }
