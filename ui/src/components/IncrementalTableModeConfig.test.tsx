@@ -1190,4 +1190,88 @@ describe('IncrementalTableModeConfig loading skeletons, retry alerts, and scoped
       within(patientsStripAfterSwitch).getByTestId('watermark-reset-status'),
     ).toBeEmptyDOMElement();
   });
+
+  it('edits and saves a watermark cursor inline with reason, handles validation errors, and cancels on Escape', async () => {
+    const user = userEvent.setup();
+    renderAppAs('casey.admin', 'policies');
+
+    const encountersBtn = await screen.findByRole('button', { name: 'dbo.Encounters' });
+    await user.click(encountersBtn);
+    const modeSelect = await screen.findByLabelText('Table mode for dbo.Encounters');
+    await user.selectOptions(modeSelect, 'incremental');
+
+    const statusStrip = screen.getByTestId('watermark-status-strip');
+    const editBtn = await within(statusStrip).findByRole('button', { name: 'Edit watermark' });
+    expect(within(statusStrip).getByRole('button', { name: 'Reset watermark' })).toBeVisible();
+
+    // Open inline editor; value input is pre-filled and focused.
+    await user.click(editBtn);
+    const editorForm = within(statusStrip).getByTestId('watermark-editor-form');
+    const valueInput = within(editorForm).getByLabelText('New watermark value');
+    const reasonInput = within(editorForm).getByLabelText('Reason (optional)');
+    expect(valueInput).toHaveValue('2026-12-26T18:40:00Z');
+    expect(reasonInput).toHaveValue('');
+    expect(valueInput).toHaveFocus();
+
+    // Pressing Escape closes the editor and restores focus to Edit watermark.
+    await user.keyboard('{Escape}');
+    expect(within(statusStrip).queryByTestId('watermark-editor-form')).not.toBeInTheDocument();
+    expect(within(statusStrip).getByRole('button', { name: 'Edit watermark' })).toHaveFocus();
+
+    // Reopen and submit an invalid value -> shows error and keeps editor open.
+    await user.click(within(statusStrip).getByRole('button', { name: 'Edit watermark' }));
+    const reopenedForm = within(statusStrip).getByTestId('watermark-editor-form');
+    const reopenedValueInput = within(reopenedForm).getByLabelText('New watermark value');
+    await user.clear(reopenedValueInput);
+    await user.type(reopenedValueInput, 'not-a-timestamp');
+    await user.click(within(reopenedForm).getByRole('button', { name: 'Save watermark' }));
+
+    await waitFor(() => {
+      expect(within(reopenedForm).getByText(/not a valid RFC 3339/i)).toBeInTheDocument();
+    });
+    expect(reopenedValueInput).toHaveAttribute('aria-invalid', 'true');
+    expect(within(statusStrip).queryByRole('alert')).not.toBeInTheDocument();
+    expect(within(statusStrip).getByTestId('watermark-editor-form')).toBeInTheDocument();
+
+    // Correct the value, add a reason, and save -> updates display, restores focus, and announces success.
+    await user.clear(reopenedValueInput);
+    await user.type(reopenedValueInput, '2026-12-25T00:00:00Z');
+    await user.type(
+      within(reopenedForm).getByLabelText('Reason (optional)'),
+      'Backfill corrected encounter records from Dec 25',
+    );
+    await user.click(within(reopenedForm).getByRole('button', { name: 'Save watermark' }));
+
+    await waitFor(() => {
+      expect(within(statusStrip).queryByTestId('watermark-editor-form')).not.toBeInTheDocument();
+    });
+    expect(within(statusStrip).getByRole('button', { name: 'Edit watermark' })).toHaveFocus();
+    await waitFor(() => {
+      expect(statusStrip).toHaveTextContent('Last committed watermark: 2026-12-25 00:00:00 UTC');
+    });
+    expect(within(statusStrip).getByTestId('watermark-reset-status')).toHaveTextContent(
+      'Watermark updated for dbo.Encounters to 2026-12-25 00:00:00 UTC.',
+    );
+  });
+
+  it('hides Edit watermark for users without pipelines:manage permission', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'policies');
+
+    const encountersBtn = await screen.findByRole('button', { name: 'dbo.Encounters' });
+    await user.click(encountersBtn);
+    const modeSelect = await screen.findByLabelText('Table mode for dbo.Encounters');
+    await user.selectOptions(modeSelect, 'incremental');
+
+    const statusStrip = screen.getByTestId('watermark-status-strip');
+    await waitFor(() => {
+      expect(statusStrip).toHaveTextContent('Last committed watermark: 2026-12-26 18:40:00 UTC');
+    });
+    expect(
+      within(statusStrip).queryByRole('button', { name: 'Edit watermark' }),
+    ).not.toBeInTheDocument();
+    expect(
+      within(statusStrip).queryByRole('button', { name: 'Reset watermark' }),
+    ).not.toBeInTheDocument();
+  });
 });

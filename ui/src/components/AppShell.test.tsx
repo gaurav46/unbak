@@ -4,12 +4,20 @@ import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { App } from '../App';
 import { API_BASE } from '../api/client';
+import * as apiHooks from '../api/hooks';
+import {
+  MAX_LAZY_RETRIES,
+  resetAllLazyLoaders,
+  setLazyImportInterceptor,
+} from '../lib/lazyWithRetry';
 import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
 describe('AppShell', () => {
   afterEach(() => {
+    setLazyImportInterceptor(null);
+    resetAllLazyLoaders();
     window.sessionStorage.clear();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
@@ -539,6 +547,8 @@ describe('AppShell', () => {
 
 describe('AppShell sticky header offset', () => {
   afterEach(() => {
+    setLazyImportInterceptor(null);
+    resetAllLazyLoaders();
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
     document.documentElement.style.removeProperty('--app-header-offset');
@@ -1193,6 +1203,121 @@ describe('AppShell sticky header offset', () => {
       screen.queryByRole('dialog', { name: /unsaved policy changes/i }),
     ).not.toBeInTheDocument();
     expect(document.getElementById('main-content')).toHaveFocus();
+  });
+
+  it('does not mount GlobalCommandPalette or instantiate its four resource queries while closed, and loads them on demand when opened', async () => {
+    resetAllLazyLoaders();
+    const user = userEvent.setup();
+    let paletteImportAttempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'global-command-palette') {
+        paletteImportAttempts += 1;
+      }
+      return importer();
+    });
+
+    const pipelinesSpy = vi.spyOn(apiHooks, 'usePipelines');
+    const policiesSpy = vi.spyOn(apiHooks, 'usePolicies');
+    const connectionsSpy = vi.spyOn(apiHooks, 'useConnections');
+    const sinksSpy = vi.spyOn(apiHooks, 'useSinks');
+
+    renderAppAs('casey.admin', 'system');
+    await screen.findByRole('heading', { name: 'System Status', level: 1 });
+
+    const sidebarSearchButton = screen.getByRole('button', { name: /^search\.\.\.$/i });
+    expect(sidebarSearchButton).toHaveAttribute('aria-expanded', 'false');
+    expect(sidebarSearchButton).not.toHaveAttribute('aria-controls');
+    expect(screen.queryByRole('dialog', { name: /command palette/i })).not.toBeInTheDocument();
+    expect(paletteImportAttempts).toBe(0);
+    expect(pipelinesSpy).not.toHaveBeenCalled();
+    expect(policiesSpy).not.toHaveBeenCalled();
+    expect(connectionsSpy).not.toHaveBeenCalled();
+    expect(sinksSpy).not.toHaveBeenCalled();
+
+    await user.click(sidebarSearchButton);
+
+    const dialog = await screen.findByRole('dialog', { name: /command palette/i });
+    expect(dialog).toHaveAttribute('id', 'global-command-palette');
+    expect(sidebarSearchButton).toHaveAttribute('aria-expanded', 'true');
+    expect(sidebarSearchButton).toHaveAttribute('aria-controls', 'global-command-palette');
+    expect(paletteImportAttempts).toBe(1);
+    expect(pipelinesSpy).toHaveBeenCalled();
+    expect(policiesSpy).toHaveBeenCalled();
+    expect(connectionsSpy).toHaveBeenCalled();
+    expect(sinksSpy).toHaveBeenCalled();
+  });
+
+  it('isolates GlobalCommandPalette chunk failures in DialogErrorBoundary, restores focus on dismiss, and retries cleanly', async () => {
+    resetAllLazyLoaders();
+    vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const user = userEvent.setup();
+
+    let shouldFailChunk = true;
+    let attempts = 0;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'global-command-palette') {
+        attempts += 1;
+        if (shouldFailChunk) {
+          return Promise.reject(
+            new TypeError(
+              'Failed to fetch dynamically imported module: GlobalCommandPalette-xyz789.js',
+            ),
+          );
+        }
+      }
+      return importer();
+    });
+
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const sidebarSearchButton = screen.getByRole('button', { name: /^search\.\.\.$/i });
+    await user.click(sidebarSearchButton);
+
+    const recoveryDialog = await screen.findByRole('dialog', {
+      name: /unable to open command palette/i,
+    });
+    const alert = within(recoveryDialog).getByRole('alert');
+    expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
+    expect(alert).toHaveTextContent(
+      'This dialog could not be loaded after a brief network interruption. Your current screen and session are still intact.',
+    );
+    expect(alert).not.toHaveTextContent('GlobalCommandPalette-xyz789.js');
+    expect(screen.getByRole('heading', { name: /connections/i, level: 2 })).toBeInTheDocument();
+
+    // Closing the recovery modal resets the failed loader and restores focus to the trigger.
+    await user.click(within(recoveryDialog).getByRole('button', { name: 'Close' }));
+    expect(
+      screen.queryByRole('dialog', { name: /unable to open command palette/i }),
+    ).not.toBeInTheDocument();
+    expect(sidebarSearchButton).toHaveFocus();
+
+    // Reopening starts a fresh load attempt; Escape dismissal also restores focus.
+    await user.click(sidebarSearchButton);
+    await screen.findByRole('dialog', { name: /unable to open command palette/i });
+    expect(attempts).toBe((MAX_LAZY_RETRIES + 1) * 2);
+
+    await user.keyboard('{Escape}');
+    expect(
+      screen.queryByRole('dialog', { name: /unable to open command palette/i }),
+    ).not.toBeInTheDocument();
+    expect(sidebarSearchButton).toHaveFocus();
+
+    // Opening via Cmd+K and clicking Try again once connectivity recovers loads the palette in place.
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    const retryDialog = await screen.findByRole('dialog', {
+      name: /unable to open command palette/i,
+    });
+
+    shouldFailChunk = false;
+    await user.click(within(retryDialog).getByRole('button', { name: 'Try again' }));
+
+    const paletteDialog = await screen.findByRole('dialog', { name: /command palette/i });
+    expect(within(paletteDialog).getByRole('combobox')).toHaveFocus();
   });
 
   describe('search shortcut hint platform detection', () => {

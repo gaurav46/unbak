@@ -16,17 +16,16 @@ import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { server } from '../mocks/server';
 import {
   CONNECTION_FIELD_ID_SUFFIX,
-  ConnectionStructuredFields,
   SINK_FIELD_ID_SUFFIX,
-  SinkStructuredFields,
-  TestResultBox,
   connectionToForm,
   emptyConnectionForm,
   emptySinkForm,
   sinkToForm,
   validateAndBuildConnectionPayload,
   validateAndBuildSinkPayload,
-} from './ConnectorFormFields';
+} from '../lib/connectorFormState';
+import { ConnectionStructuredFields, SinkStructuredFields } from './ConnectorFormFields';
+import { TestResultBox } from './TestResultBox';
 
 describe('ConnectorFormFields validation', () => {
   it('returns field-keyed errors for invalid mssql-bak connection fields', () => {

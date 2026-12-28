@@ -2,7 +2,8 @@ import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
-import { getConnectorSetupGuide, type GuideSectionId } from '../lib/connectorSetupGuides';
+import { getConnectorSetupGuide } from '../lib/connectorSetupGuides';
+import type { GuideSectionId } from '../lib/connectorSetupGuideState';
 import { renderAppAs } from '../test/renderApp';
 import { ConnectorSetupGuidePanel } from './ConnectorSetupGuidePanel';
 
@@ -175,7 +176,7 @@ describe('ConnectorSetupGuidePanel', () => {
     await user.click(within(sourcesSection).getByRole('button', { name: /add source/i }));
     expect(sourcesSection.className).toContain('xl:col-span-2');
     expect(
-      within(sourcesSection).getByRole('complementary', {
+      await within(sourcesSection).findByRole('complementary', {
         name: /setup guide: sql server \(\.bak\)/i,
       }),
     ).toBeInTheDocument();
@@ -184,7 +185,7 @@ describe('ConnectorSetupGuidePanel', () => {
     const connForm = within(sourcesSection).getByRole('form', {
       name: /register source connection/i,
     });
-    await user.type(within(connForm).getByLabelText(/connection name/i), 'prod-claims-pg');
+    await user.type(await within(connForm).findByLabelText(/connection name/i), 'prod-claims-pg');
     await user.selectOptions(within(connForm).getByLabelText(/source kind/i), 'postgres');
 
     expect(within(connForm).getByLabelText(/connection name/i)).toHaveValue('prod-claims-pg');
@@ -253,7 +254,7 @@ describe('ConnectorSetupGuidePanel', () => {
     ).toBeInTheDocument();
 
     const sinkForm = within(sinksSection).getByRole('form', { name: /register target sink/i });
-    await user.type(within(sinkForm).getByLabelText(/sink name/i), 'iceberg-lake');
+    await user.type(await within(sinkForm).findByLabelText(/sink name/i), 'iceberg-lake');
     await user.selectOptions(within(sinkForm).getByLabelText(/sink engine/i), 'iceberg');
     expect(within(sinkForm).getByLabelText(/sink name/i)).toHaveValue('iceberg-lake');
 

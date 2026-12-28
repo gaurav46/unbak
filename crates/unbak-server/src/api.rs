@@ -75,19 +75,20 @@ use crate::models::{
     RevokeSessionsResponse, RevokeUserInvitationResponse, RoleRecord, RotatePqcKeysRequest,
     RotateSecretRequest, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogsResponse,
     RunPartition, RunStatus, SchemaChange, SchemaChangeSeverity, SchemaChangeStatus,
-    SchemaChangesSummary, SecretRef, SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord,
-    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, SystemStatusResponse,
-    TableWatermark, TableWatermarkListResponse, TestConnectionRequest,
-    TestNotificationChannelDraftRequest, TestNotificationChannelDraftResponse, TestSinkRequest,
-    TestWorkspaceSmtpSettingsRequest, TestWorkspaceSmtpSettingsResponse,
-    TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
-    UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
-    UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
-    UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
-    UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportRow, UsageSummaryResponse,
-    UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind,
-    WorkerStatus, WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
+    SchemaChangesSummary, SecretRef, SeedSampleDatasetResponse, SetTableWatermarkRequest,
+    SinkPolicyTablesEntry, SinkRecord, SourceSnapshot, StartPostJobRequest, StartRunRequest,
+    SuggestionStatus, SystemStatusResponse, TableWatermark, TableWatermarkListResponse,
+    TestConnectionRequest, TestNotificationChannelDraftRequest,
+    TestNotificationChannelDraftResponse, TestSinkRequest, TestWorkspaceSmtpSettingsRequest,
+    TestWorkspaceSmtpSettingsResponse, TransformPresetExportBundle, TransformPresetRecord,
+    TransformPresetUsage, UnmaskSampleRequest, UnmaskSampleResponse,
+    UpdateClassificationRulePackRequest, UpdateConnectionRequest, UpdateNotificationChannelRequest,
+    UpdatePipelineRequest, UpdatePipelineScheduleRequest, UpdatePipelineTagRequest,
+    UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest, UpdateSinkRequest,
+    UpdateTransformPresetRequest, UpdateUserRequest, UpdateWorkspaceSmtpSettingsRequest,
+    UpsertDocRequest, UsageExportRow, UsageSummaryResponse, UserProfile,
+    ValidateInvitationResponse, ValidatePasswordResetResponse, WorkerActivityKind, WorkerStatus,
+    WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
 };
 use crate::notifications::{
     NotificationDispatcherConfig, TransactionalEmailOutcome, build_invitation_email_content,
@@ -829,7 +830,9 @@ pub fn build_router(mut state: AppState) -> Router {
         )
         .route(
             "/api/pipelines/{id}/watermarks/{schema}/{table}",
-            get(get_pipeline_table_watermark).delete(reset_pipeline_table_watermark),
+            get(get_pipeline_table_watermark)
+                .put(set_pipeline_table_watermark)
+                .delete(reset_pipeline_table_watermark),
         )
         .route("/api/pipelines/{id}/runs", post(start_run))
         .route("/api/pipelines/{id}/clear", post(clear_pipeline))
@@ -4683,6 +4686,20 @@ async fn reset_pipeline_table_watermark(
         .reset_pipeline_table_watermark(&user, pipeline_id, &schema_name, &table_name)
         .await?;
     Ok(Json(resp))
+}
+
+async fn set_pipeline_table_watermark(
+    user: AuthUser,
+    State(state): State<AppState>,
+    ApiPath((pipeline_id, schema_name, table_name)): ApiPath<(Uuid, String, String)>,
+    ApiJson(req): ApiJson<SetTableWatermarkRequest>,
+) -> Result<Json<TableWatermark>> {
+    user.require_permission(Permission::PipelinesManage)?;
+    let wm = state
+        .store
+        .set_pipeline_table_watermark(&user, pipeline_id, &schema_name, &table_name, req)
+        .await?;
+    Ok(Json(wm))
 }
 
 async fn start_run(
