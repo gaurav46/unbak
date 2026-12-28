@@ -144,7 +144,6 @@ import {
   GuidedPipelineSetupWizard,
   type PipelineWizardParamsUpdate,
 } from '../components/GuidedPipelineSetupWizard';
-import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import type { PipelineWizardRouteParams } from '../lib/pipelineSetupWizard';
 import { DialogErrorBoundary } from '../components/DialogErrorBoundary';
 import { EmptyState } from '../components/EmptyState';
@@ -198,6 +197,7 @@ import { PostJobScriptStatusBadge, RunStatusBadge } from '../components/StatusBa
 import { Tabs, type TabItem } from '../components/Tabs';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
+import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
 import { summarizeRunPartitions } from '../lib/runPartitions';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
@@ -206,7 +206,7 @@ import { usePendingSet } from '../lib/usePendingSet';
 import { useSubmissionLock } from '../lib/useSubmissionLock';
 import { useWindowVirtualizerGeometry } from '../lib/useWindowVirtualizerGeometry';
 import {
-  createFocusPinnedRangeExtractor,
+  createPinnedRangeExtractor,
   observeElementRectWithFallback,
   observeWindowRectWithFallback,
 } from '../lib/virtualizer';
@@ -377,6 +377,52 @@ export interface PipelinesRunsScreenProps {
   onClearPolicy?: () => void;
   onSelectScreen?: (screen: ScreenId) => void;
   onNavigate?: (route: AppRoute) => boolean;
+}
+
+interface PipelineFilterCriteria {
+  search: string;
+  scheduleStatus: PipelineScheduleStatus | '';
+  healthStatus: PipelineHealthStatus | '';
+  connectionId: string;
+  sinkId: string;
+  tagIds: readonly string[];
+}
+
+function pipelineMatchesFilters(
+  pipeline: Pipeline,
+  filters: PipelineFilterCriteria,
+  healthByPipelineId: ReadonlyMap<string, PipelineHealthItem>,
+): boolean {
+  const q = filters.search.trim().toLowerCase();
+  if (q && !pipeline.name.toLowerCase().includes(q)) return false;
+  if (filters.connectionId && pipeline.connection_id !== filters.connectionId) return false;
+  if (filters.sinkId && pipeline.sink_id !== filters.sinkId) return false;
+  if (filters.tagIds.length > 0) {
+    const assigned = new Set((pipeline.tags ?? []).map((t) => t.id));
+    if (!filters.tagIds.every((id) => assigned.has(id))) return false;
+  }
+  if (
+    filters.scheduleStatus === 'active' &&
+    !(pipeline.schedule_cron && pipeline.schedule_enabled)
+  ) {
+    return false;
+  }
+  if (
+    filters.scheduleStatus === 'paused' &&
+    !(pipeline.schedule_cron && !pipeline.schedule_enabled)
+  ) {
+    return false;
+  }
+  if (filters.scheduleStatus === 'manual' && Boolean(pipeline.schedule_cron)) {
+    return false;
+  }
+  if (filters.healthStatus) {
+    const health = healthByPipelineId.get(pipeline.id);
+    if (!health || health.health_status !== filters.healthStatus) {
+      return false;
+    }
+  }
+  return true;
 }
 
 const OPERATOR_ROLES = 'Operator or Admin';
@@ -688,17 +734,6 @@ export function PipelinesRunsScreen({
     [selectedPolicyId, onClearPolicy],
   );
 
-  const handleOpenWizard = useCallback(() => {
-    setShowCreate(false);
-    if (onUpdateWizardParams) {
-      onUpdateWizardParams({ wizard: 'setup' });
-    } else if (onNavigate) {
-      onNavigate({ screen: 'pipelines', params: { wizard: 'setup' } });
-    } else {
-      setLocalWizardOpen(true);
-    }
-  }, [onUpdateWizardParams, onNavigate]);
-
   const handleUpdateWizardRouteParams = useCallback(
     (patch: PipelineWizardParamsUpdate) => {
       onUpdateWizardParams?.({ wizard: 'setup', ...patch });
@@ -767,7 +802,11 @@ export function PipelinesRunsScreen({
       onSuccess: () => {
         setDeleteTarget(null);
         setDeleteError(null);
+        if (editingPipelineId === targetId || editingScheduleId === targetId) {
+          onRegisterDirtyGuard?.(null);
+        }
         setEditingPipelineId((current) => (current === targetId ? null : current));
+        setEditingScheduleId((current) => (current === targetId ? null : current));
         setRunOptionsTarget((current) => (current?.pipeline.id === targetId ? null : current));
         setSelectedPipelineIds((prev) => {
           if (!prev.has(targetId)) return prev;
@@ -833,24 +872,100 @@ export function PipelinesRunsScreen({
     });
   }, []);
 
-  const handleEditOpenChange = useCallback((pipelineId: string, nextOpen: boolean) => {
-    setActionError(null);
-    if (nextOpen) {
-      setEditingScheduleId(null);
-      setEditingPipelineId(pipelineId);
-    } else {
-      setEditingPipelineId((cur) => (cur === pipelineId ? null : cur));
-    }
-  }, []);
+  const runWithNavigationGuard = useCallback(
+    (action: () => void) => {
+      if (onRequestNavigation) {
+        onRequestNavigation(action);
+      } else {
+        action();
+      }
+    },
+    [onRequestNavigation],
+  );
 
-  const handleScheduleOpenChange = useCallback((pipelineId: string, nextOpen: boolean) => {
-    if (nextOpen) {
+  const handleOpenWizard = useCallback(() => {
+    runWithNavigationGuard(() => {
+      setShowCreate(false);
       setEditingPipelineId(null);
-      setEditingScheduleId(pipelineId);
-    } else {
-      setEditingScheduleId((cur) => (cur === pipelineId ? null : cur));
-    }
-  }, []);
+      setEditingScheduleId(null);
+      if (onUpdateWizardParams) {
+        onUpdateWizardParams({ wizard: 'setup' });
+      } else if (onNavigate) {
+        onNavigate({ screen: 'pipelines', params: { wizard: 'setup' } });
+      } else {
+        setLocalWizardOpen(true);
+      }
+    });
+  }, [runWithNavigationGuard, onUpdateWizardParams, onNavigate]);
+
+  const applyPipelineFilterChange = useCallback(
+    (nextFilters: PipelineFilterCriteria, apply: () => void) => {
+      const activeEditedId = editingPipelineId ?? editingScheduleId;
+      if (activeEditedId && onRequestNavigation) {
+        const activePipeline =
+          pipelines.find((pipe) => pipe.id === activeEditedId) ??
+          filteredPipelines.find((pipe) => pipe.id === activeEditedId);
+        if (
+          !activePipeline ||
+          !pipelineMatchesFilters(activePipeline, nextFilters, healthByPipelineId)
+        ) {
+          onRequestNavigation(() => {
+            setEditingPipelineId(null);
+            setEditingScheduleId(null);
+            apply();
+          });
+          return;
+        }
+      }
+      apply();
+    },
+    [
+      editingPipelineId,
+      editingScheduleId,
+      onRequestNavigation,
+      pipelines,
+      filteredPipelines,
+      healthByPipelineId,
+    ],
+  );
+
+  const handleEditOpenChange = useCallback(
+    (pipelineId: string, nextOpen: boolean) => {
+      if (nextOpen) {
+        if (editingPipelineId === pipelineId) return;
+        runWithNavigationGuard(() => {
+          setActionError(null);
+          setEditingScheduleId(null);
+          setEditingPipelineId(pipelineId);
+        });
+      } else {
+        if (editingPipelineId !== pipelineId) return;
+        runWithNavigationGuard(() => {
+          setActionError(null);
+          setEditingPipelineId((cur) => (cur === pipelineId ? null : cur));
+        });
+      }
+    },
+    [editingPipelineId, runWithNavigationGuard],
+  );
+
+  const handleScheduleOpenChange = useCallback(
+    (pipelineId: string, nextOpen: boolean) => {
+      if (nextOpen) {
+        if (editingScheduleId === pipelineId) return;
+        runWithNavigationGuard(() => {
+          setEditingPipelineId(null);
+          setEditingScheduleId(pipelineId);
+        });
+      } else {
+        if (editingScheduleId !== pipelineId) return;
+        runWithNavigationGuard(() => {
+          setEditingScheduleId((cur) => (cur === pipelineId ? null : cur));
+        });
+      }
+    },
+    [editingScheduleId, runWithNavigationGuard],
+  );
 
   const handleCloseEdit = useCallback(() => {
     setEditingPipelineId(null);
@@ -996,8 +1111,23 @@ export function PipelinesRunsScreen({
   );
 
   const handleToggleTagFilter = (tagId: string) => {
-    setSelectedTagIds((prev) =>
-      prev.includes(tagId) ? prev.filter((id) => id !== tagId) : [...prev, tagId],
+    const nextTagIds = effectiveSelectedTagIds.includes(tagId)
+      ? effectiveSelectedTagIds.filter((id) => id !== tagId)
+      : [...effectiveSelectedTagIds, tagId];
+    applyPipelineFilterChange(
+      {
+        search: pipelineSearch,
+        scheduleStatus: pipelineScheduleFilter,
+        healthStatus: healthStatusFilter,
+        connectionId: effectiveConnectionFilter,
+        sinkId: effectiveSinkFilter,
+        tagIds: nextTagIds,
+      },
+      () => {
+        setSelectedTagIds((prev) =>
+          prev.includes(tagId) ? prev.filter((id) => id !== tagId) : [...prev, tagId],
+        );
+      },
     );
   };
 
@@ -1326,7 +1456,20 @@ export function PipelinesRunsScreen({
                             ref={pipelineSearchRef}
                             type="search"
                             value={pipelineSearch}
-                            onChange={(e) => setPipelineSearch(e.target.value)}
+                            onChange={(e) => {
+                              const nextSearch = e.target.value;
+                              applyPipelineFilterChange(
+                                {
+                                  search: nextSearch,
+                                  scheduleStatus: pipelineScheduleFilter,
+                                  healthStatus: healthStatusFilter,
+                                  connectionId: effectiveConnectionFilter,
+                                  sinkId: effectiveSinkFilter,
+                                  tagIds: effectiveSelectedTagIds,
+                                },
+                                () => setPipelineSearch(nextSearch),
+                              );
+                            }}
                             placeholder="Search pipelines…"
                             aria-label="Search pipelines"
                             className="w-44 sm:w-52 rounded-full pl-8 pr-3 py-1.5 text-xs"
@@ -1336,7 +1479,19 @@ export function PipelinesRunsScreen({
                           counts={healthSummaryQuery.data?.counts}
                           queryState={healthQueryState}
                           activeStatus={healthStatusFilter}
-                          onSelectStatus={setHealthStatusFilter}
+                          onSelectStatus={(nextStatus) =>
+                            applyPipelineFilterChange(
+                              {
+                                search: pipelineSearch,
+                                scheduleStatus: pipelineScheduleFilter,
+                                healthStatus: nextStatus,
+                                connectionId: effectiveConnectionFilter,
+                                sinkId: effectiveSinkFilter,
+                                tagIds: effectiveSelectedTagIds,
+                              },
+                              () => setHealthStatusFilter(nextStatus),
+                            )
+                          }
                         />
                         <PipelineFiltersPopover
                           connections={connections}
@@ -1348,17 +1503,77 @@ export function PipelinesRunsScreen({
                           selectedTagIds={effectiveSelectedTagIds}
                           tagUsageCounts={tagUsageCounts}
                           canManageTags={canCreate}
-                          onConnectionChange={setConnectionFilter}
-                          onSinkChange={setSinkFilter}
-                          onScheduleChange={setPipelineScheduleFilter}
+                          onConnectionChange={(nextConnectionId) =>
+                            applyPipelineFilterChange(
+                              {
+                                search: pipelineSearch,
+                                scheduleStatus: pipelineScheduleFilter,
+                                healthStatus: healthStatusFilter,
+                                connectionId: nextConnectionId,
+                                sinkId: effectiveSinkFilter,
+                                tagIds: effectiveSelectedTagIds,
+                              },
+                              () => setConnectionFilter(nextConnectionId),
+                            )
+                          }
+                          onSinkChange={(nextSinkId) =>
+                            applyPipelineFilterChange(
+                              {
+                                search: pipelineSearch,
+                                scheduleStatus: pipelineScheduleFilter,
+                                healthStatus: healthStatusFilter,
+                                connectionId: effectiveConnectionFilter,
+                                sinkId: nextSinkId,
+                                tagIds: effectiveSelectedTagIds,
+                              },
+                              () => setSinkFilter(nextSinkId),
+                            )
+                          }
+                          onScheduleChange={(nextSchedule) =>
+                            applyPipelineFilterChange(
+                              {
+                                search: pipelineSearch,
+                                scheduleStatus: nextSchedule,
+                                healthStatus: healthStatusFilter,
+                                connectionId: effectiveConnectionFilter,
+                                sinkId: effectiveSinkFilter,
+                                tagIds: effectiveSelectedTagIds,
+                              },
+                              () => setPipelineScheduleFilter(nextSchedule),
+                            )
+                          }
                           onToggleTag={handleToggleTagFilter}
-                          onClearTags={() => setSelectedTagIds([])}
-                          onResetPopoverFilters={() => {
-                            setConnectionFilter('');
-                            setSinkFilter('');
-                            setPipelineScheduleFilter('');
-                            setSelectedTagIds([]);
-                          }}
+                          onClearTags={() =>
+                            applyPipelineFilterChange(
+                              {
+                                search: pipelineSearch,
+                                scheduleStatus: pipelineScheduleFilter,
+                                healthStatus: healthStatusFilter,
+                                connectionId: effectiveConnectionFilter,
+                                sinkId: effectiveSinkFilter,
+                                tagIds: [],
+                              },
+                              () => setSelectedTagIds([]),
+                            )
+                          }
+                          onResetPopoverFilters={() =>
+                            applyPipelineFilterChange(
+                              {
+                                search: pipelineSearch,
+                                scheduleStatus: '',
+                                healthStatus: healthStatusFilter,
+                                connectionId: '',
+                                sinkId: '',
+                                tagIds: [],
+                              },
+                              () => {
+                                setConnectionFilter('');
+                                setSinkFilter('');
+                                setPipelineScheduleFilter('');
+                                setSelectedTagIds([]);
+                              },
+                            )
+                          }
                           onOpenManageTags={handleOpenManageTags}
                         />
                         {hasPipelineFilters && filteredPipelines.length > 0 && (
@@ -1729,6 +1944,7 @@ export function PipelinesRunsScreen({
                 onSavePipelineTags={handleSavePipelineTags}
                 onOpenManageTags={handleOpenManageTags}
                 onSelectRunFromSummary={selectRunFromSummary}
+                onRegisterDirtyGuard={onRegisterDirtyGuard}
               />
             </AsyncSection>
           </section>
@@ -2136,6 +2352,7 @@ interface PipelineCardProps {
   onSavePipelineTags: (pipelineId: string, nextTagIds: string[]) => Promise<void>;
   onOpenManageTags: (returnFocusTo?: HTMLElement | null) => void;
   onSelectRunFromSummary: (runId: string) => void;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
 }
 
 const PipelineCard = memo(function PipelineCard({
@@ -2181,6 +2398,7 @@ const PipelineCard = memo(function PipelineCard({
   onSavePipelineTags,
   onOpenManageTags,
   onSelectRunFromSummary,
+  onRegisterDirtyGuard,
 }: PipelineCardProps) {
   useEffect(() => {
     pipelineCardRenderObserver?.({ type: 'PipelineCard', pipelineId: pipe.id });
@@ -2644,13 +2862,19 @@ const PipelineCard = memo(function PipelineCard({
                     workspaceTags={workspaceTags}
                     workspaceTagsReady={workspaceTagsReady}
                     onOpenManageTags={canCreate ? onOpenManageTags : undefined}
+                    onRegisterDirtyGuard={onRegisterDirtyGuard}
                     onDone={onCloseEdit}
                   />
                 </div>
               )}
               {isScheduleOpen && (
                 <div {...schedulePanelProps} data-pipeline-schedule-panel={pipe.id}>
-                  <InlineScheduleEditor key={pipe.id} pipeline={pipe} onClose={onCloseSchedule} />
+                  <InlineScheduleEditor
+                    key={pipe.id}
+                    pipeline={pipe}
+                    onRegisterDirtyGuard={onRegisterDirtyGuard}
+                    onClose={onCloseSchedule}
+                  />
                 </div>
               )}
               {isStatusExpanded && (
@@ -2727,6 +2951,7 @@ interface VirtualizedPipelinesGridProps {
   onSavePipelineTags: (pipelineId: string, nextTagIds: string[]) => Promise<void>;
   onOpenManageTags: (returnFocusTo?: HTMLElement | null) => void;
   onSelectRunFromSummary: (runId: string) => void;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
 }
 
 const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
@@ -2773,6 +2998,7 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
   onSavePipelineTags,
   onOpenManageTags,
   onSelectRunFromSummary,
+  onRegisterDirtyGuard,
 }: VirtualizedPipelinesGridProps) {
   const gridRef = useRef<HTMLDivElement | null>(null);
   const measureVirtualizerRef = useRef<(() => void) | null>(null);
@@ -2817,17 +3043,43 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
     },
   });
 
-  const focusedRowIndex = useMemo(() => {
-    if (!focusedPipelineId) return null;
-    const rowIndex = visualRows.findIndex((row) =>
-      row.pipelines.some((pipe) => pipe.id === focusedPipelineId),
-    );
-    return rowIndex >= 0 ? rowIndex : null;
-  }, [focusedPipelineId, visualRows]);
+  const pinnedRowIndices = useMemo(() => {
+    if (
+      !editingPipelineId &&
+      !editingScheduleId &&
+      !focusedPipelineId &&
+      expandedStatusPipelineIds.size === 0
+    ) {
+      return [];
+    }
+    const indices: number[] = [];
+    for (let rowIndex = 0; rowIndex < visualRows.length; rowIndex += 1) {
+      const row = visualRows[rowIndex];
+      if (!row) continue;
+      if (
+        row.pipelines.some(
+          (pipe) =>
+            pipe.id === editingPipelineId ||
+            pipe.id === editingScheduleId ||
+            pipe.id === focusedPipelineId ||
+            expandedStatusPipelineIds.has(pipe.id),
+        )
+      ) {
+        indices.push(rowIndex);
+      }
+    }
+    return indices;
+  }, [
+    visualRows,
+    editingPipelineId,
+    editingScheduleId,
+    focusedPipelineId,
+    expandedStatusPipelineIds,
+  ]);
 
   const rangeExtractor = useMemo(
-    () => createFocusPinnedRangeExtractor(() => focusedRowIndex),
-    [focusedRowIndex],
+    () => createPinnedRangeExtractor(() => pinnedRowIndices),
+    [pinnedRowIndices],
   );
 
   const handleFocusCapture = useCallback((event: FocusEvent<HTMLDivElement>) => {
@@ -3016,6 +3268,7 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
                 onSavePipelineTags={onSavePipelineTags}
                 onOpenManageTags={onOpenManageTags}
                 onSelectRunFromSummary={onSelectRunFromSummary}
+                onRegisterDirtyGuard={onRegisterDirtyGuard}
               />
             </div>
           );
@@ -5780,17 +6033,42 @@ function ClonePipelineModal({
   );
 }
 
+function arePostJobScriptDraftsEqual(
+  a: readonly PostJobScriptDraft[],
+  b: readonly PostJobScriptDraft[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i];
+    const right = b[i];
+    if (!left || !right) return false;
+    if (
+      left.id !== right.id ||
+      left.name !== right.name ||
+      left.sql !== right.sql ||
+      left.enabled !== right.enabled ||
+      left.timeout_secs !== right.timeout_secs ||
+      left.on_failure !== right.on_failure
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function EditPipelineForm({
   pipeline,
   workspaceTags,
   workspaceTagsReady,
   onOpenManageTags,
+  onRegisterDirtyGuard,
   onDone,
 }: {
   pipeline: Pipeline;
   workspaceTags: readonly Pipeline['tags'][number][];
   workspaceTagsReady: boolean;
   onOpenManageTags?: (returnFocusTo?: HTMLElement | null) => void;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
   onDone: () => void;
 }) {
   const update = useUpdatePipeline();
@@ -5801,14 +6079,29 @@ function EditPipelineForm({
   const pipelinesQuery = usePipelines();
   const allPipelines = pipelinesQuery.data ?? EMPTY_PIPELINES;
 
-  const [name, setName] = useState(pipeline.name);
-  const [policyVersion, setPolicyVersion] = useState<number>(pipeline.policy_version);
-  const [driftPolicy, setDriftPolicy] = useState<DriftPolicy>(pipeline.drift_policy);
+  const [initialBaseline] = useState(() => ({
+    name: pipeline.name,
+    policyVersion: pipeline.policy_version,
+    driftPolicy: pipeline.drift_policy,
+    preRunFreshnessEnabled: pipeline.pre_run_freshness_check_enabled,
+    preRunFreshnessLimitSecs: pipeline.pre_run_freshness_limit_secs,
+    namingDraft: {
+      mode: pipeline.destination_namespace_mode ?? 'destination_defined',
+      format: pipeline.destination_namespace_format ?? '',
+      tablePrefix: pipeline.destination_table_prefix ?? '',
+    } satisfies DestinationNamingDraft,
+    postJobScripts: postJobScriptsToDrafts(pipeline.post_job_scripts ?? []),
+    tagIds: (pipeline.tags ?? []).map((t) => t.id),
+  }));
+
+  const [name, setName] = useState(initialBaseline.name);
+  const [policyVersion, setPolicyVersion] = useState<number>(initialBaseline.policyVersion);
+  const [driftPolicy, setDriftPolicy] = useState<DriftPolicy>(initialBaseline.driftPolicy);
   const [preRunFreshnessEnabled, setPreRunFreshnessEnabled] = useState<boolean>(
-    pipeline.pre_run_freshness_check_enabled,
+    initialBaseline.preRunFreshnessEnabled,
   );
   const [preRunFreshnessLimitSecs, setPreRunFreshnessLimitSecs] = useState<number>(
-    pipeline.pre_run_freshness_limit_secs,
+    initialBaseline.preRunFreshnessLimitSecs,
   );
   const [confirmClearSchedules, setConfirmClearSchedules] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
@@ -5824,6 +6117,7 @@ function EditPipelineForm({
     activeConfigurationCount,
     isScheduleInvalid,
     hasAnyScheduledRow,
+    hasScheduleDraftChanges,
     handleUpdateScheduleRow,
     handleAddScheduleRow,
     handleRemoveScheduleRow,
@@ -5839,17 +6133,15 @@ function EditPipelineForm({
     onMutate: () => setError(null),
   });
   const initialScheduleCount = initialSerializedSchedules.length;
-  const [namingDraft, setNamingDraft] = useState<DestinationNamingDraft>(() => ({
-    mode: pipeline.destination_namespace_mode ?? 'destination_defined',
-    format: pipeline.destination_namespace_format ?? '',
-    tablePrefix: pipeline.destination_table_prefix ?? '',
-  }));
-  const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>(() =>
-    postJobScriptsToDrafts(pipeline.post_job_scripts ?? []),
+  const [namingDraft, setNamingDraft] = useState<DestinationNamingDraft>(
+    () => initialBaseline.namingDraft,
+  );
+  const [postJobScripts, setPostJobScripts] = useState<PostJobScriptDraft[]>(
+    () => initialBaseline.postJobScripts,
   );
   const { tagIds, setTagIds, removedDeletedTagCount, dismissRemovedDeletedTagNotice } =
     useReconciledPipelineTagIds({
-      initialTagIds: (pipeline.tags ?? []).map((t) => t.id),
+      initialTagIds: initialBaseline.tagIds,
       workspaceTags,
       workspaceTagsReady,
     });
@@ -5905,9 +6197,52 @@ function EditPipelineForm({
   );
   const requiresClearConfirmation = initialScheduleCount > 1 && activeConfigurationCount === 0;
 
-  const submit = (e: SubmitEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (update.isPending) return;
+  const reconciledInitialTagIds = useMemo(() => {
+    if (!workspaceTagsReady || initialBaseline.tagIds.length === 0) return initialBaseline.tagIds;
+    const validIds = new Set(workspaceTags.map((tag) => tag.id));
+    return initialBaseline.tagIds.filter((id) => validIds.has(id));
+  }, [initialBaseline.tagIds, workspaceTags, workspaceTagsReady]);
+
+  const isDirty =
+    name !== initialBaseline.name ||
+    policyVersion !== initialBaseline.policyVersion ||
+    driftPolicy !== initialBaseline.driftPolicy ||
+    preRunFreshnessEnabled !== initialBaseline.preRunFreshnessEnabled ||
+    preRunFreshnessLimitSecs !== initialBaseline.preRunFreshnessLimitSecs ||
+    schedulesChanged ||
+    hasScheduleDraftChanges ||
+    namingDraft.mode !== initialBaseline.namingDraft.mode ||
+    namingDraft.format !== initialBaseline.namingDraft.format ||
+    namingDraft.tablePrefix !== initialBaseline.namingDraft.tablePrefix ||
+    !arePostJobScriptDraftsEqual(postJobScripts, initialBaseline.postJobScripts) ||
+    !sameStringSet(tagIds, reconciledInitialTagIds);
+
+  const postJobScriptsValid = useMemo(
+    () => validatePostJobScripts(postJobScripts).isValid,
+    [postJobScripts],
+  );
+
+  let saveDisabledReason: string | undefined;
+  if (approvedVersionsQuery.isLoading) {
+    saveDisabledReason = 'Loading approved policy versions…';
+  } else if (approvedVersionsQuery.error) {
+    saveDisabledReason = 'Approved policy versions failed to load.';
+  } else if (!isSelectedVersionApproved) {
+    saveDisabledReason = 'Select an approved policy version before saving.';
+  } else if (!name.trim()) {
+    saveDisabledReason = 'Pipeline name is required.';
+  } else if (isScheduleInvalid) {
+    saveDisabledReason = 'Fix invalid schedule settings before saving.';
+  } else if (requiresClearConfirmation && !confirmClearSchedules) {
+    saveDisabledReason = 'Confirm clearing all schedules before saving.';
+  } else if (!namingValidation.isValid) {
+    saveDisabledReason = 'Fix destination naming validation errors before saving.';
+  } else if (!postJobScriptsValid) {
+    saveDisabledReason = 'Fix post-job script validation errors before saving.';
+  }
+  const canSaveForGuard = saveDisabledReason === undefined;
+
+  const persistChanges = useCallback(async () => {
     const idPrefix = `edit-pipeline-${pipeline.id}`;
     if (isScheduleInvalid && firstInvalidRow && expandedScheduleKey !== firstInvalidRow.row.key) {
       flushSync(() => {
@@ -5936,14 +6271,20 @@ function EditPipelineForm({
         },
       })
     ) {
-      return;
+      throw new Error(saveDisabledReason ?? 'Fix validation errors before saving.');
     }
-    if (requiresClearConfirmation && !confirmClearSchedules) return;
-    if (approvedVersionsQuery.isLoading || approvedVersionsQuery.error) return;
-    if (!isSelectedVersionApproved) return;
+    if (requiresClearConfirmation && !confirmClearSchedules) {
+      throw new Error('Confirm clearing all schedules before saving.');
+    }
+    if (approvedVersionsQuery.isLoading || approvedVersionsQuery.error) {
+      throw new Error('Approved policy versions are not ready yet.');
+    }
+    if (!isSelectedVersionApproved) {
+      throw new Error('Select an approved policy version before saving.');
+    }
     setError(null);
-    update.mutate(
-      {
+    try {
+      await update.mutateAsync({
         pipelineId: pipeline.id,
         body: {
           name: name.trim(),
@@ -5959,12 +6300,82 @@ function EditPipelineForm({
           post_job_scripts: draftsToPostJobScriptInputs(postJobScripts),
           tag_ids: tagIds,
         },
-      },
-      {
-        onSuccess: onDone,
-        onError: (err) => setError(errorMessage(err)),
-      },
-    );
+      });
+      onRegisterDirtyGuard?.(null);
+      onDone();
+    } catch (err) {
+      setError(errorMessage(err));
+      throw err;
+    }
+  }, [
+    pipeline.id,
+    isScheduleInvalid,
+    firstInvalidRow,
+    expandedScheduleKey,
+    setExpandedScheduleKey,
+    name,
+    namingValidation,
+    postJobScripts,
+    saveDisabledReason,
+    requiresClearConfirmation,
+    confirmClearSchedules,
+    approvedVersionsQuery.isLoading,
+    approvedVersionsQuery.error,
+    isSelectedVersionApproved,
+    update,
+    policyVersion,
+    driftPolicy,
+    preRunFreshnessEnabled,
+    preRunFreshnessLimitSecs,
+    schedulesChanged,
+    currentSerializedSchedules,
+    namingDraft,
+    tagIds,
+    onRegisterDirtyGuard,
+    onDone,
+  ]);
+
+  const discardChanges = useCallback(() => {
+    onRegisterDirtyGuard?.(null);
+    onDone();
+  }, [onRegisterDirtyGuard, onDone]);
+
+  const saveChangesRef = useRef(persistChanges);
+  const discardChangesRef = useRef(discardChanges);
+  useEffect(() => {
+    saveChangesRef.current = persistChanges;
+    discardChangesRef.current = discardChanges;
+  }, [persistChanges, discardChanges]);
+
+  useEffect(() => {
+    if (!onRegisterDirtyGuard) return;
+    if (!isDirty) {
+      onRegisterDirtyGuard(null);
+      return;
+    }
+    onRegisterDirtyGuard({
+      title: 'Unsaved pipeline changes',
+      description: (
+        <>
+          You have unsaved edits on <strong>{pipeline.name}</strong>. Save them, discard them, or
+          stay on this pipeline?
+        </>
+      ),
+      saveLabel: 'Save & continue',
+      canSave: canSaveForGuard,
+      saveDisabledReason,
+      discard: () => discardChangesRef.current(),
+      save: () => saveChangesRef.current(),
+    });
+    return () => onRegisterDirtyGuard(null);
+  }, [isDirty, onRegisterDirtyGuard, pipeline.name, canSaveForGuard, saveDisabledReason]);
+
+  const submit = (e: SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (update.isPending) return;
+    void persistChanges().catch(() => {
+      // Validation and API errors are surfaced inline via form state.
+    });
   };
 
   return (
@@ -6186,7 +6597,7 @@ function EditPipelineForm({
       <FormErrorSummary error={error} />
 
       <div className="flex items-center justify-end gap-2">
-        <OutlinedButton disabled={update.isPending} onClick={onDone}>
+        <OutlinedButton disabled={update.isPending} onClick={discardChanges}>
           Cancel
         </OutlinedButton>
         <ActionButton
@@ -6973,6 +7384,29 @@ interface UseScheduleRowDraftsOptions {
   onRemove?: (nextRows: readonly ScheduleRowDraft[]) => void;
 }
 
+function areScheduleRowsEqual(
+  a: readonly ScheduleRowDraft[],
+  b: readonly ScheduleRowDraft[],
+): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i += 1) {
+    const left = a[i];
+    const right = b[i];
+    if (!left || !right) return false;
+    if (
+      left.id !== right.id ||
+      left.label !== right.label ||
+      left.mode !== right.mode ||
+      left.cron !== right.cron ||
+      left.timezone !== right.timezone ||
+      left.enabled !== right.enabled
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
 function useScheduleRowDrafts({
   pipeline,
   initialOptions,
@@ -7006,6 +7440,7 @@ function useScheduleRowDrafts({
   );
   const isScheduleInvalid = hasInvalidCron || scheduleListError !== null;
   const hasAnyScheduledRow = scheduleRows.some((row) => row.mode !== 'manual');
+  const hasScheduleDraftChanges = !areScheduleRowsEqual(initialScheduleRows, scheduleRows);
 
   const handleUpdateScheduleRow = (
     key: string,
@@ -7065,17 +7500,58 @@ function useScheduleRowDrafts({
     activeConfigurationCount,
     isScheduleInvalid,
     hasAnyScheduledRow,
+    hasScheduleDraftChanges,
     handleUpdateScheduleRow,
     handleAddScheduleRow,
     handleRemoveScheduleRow,
   };
 }
 
-function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClose: () => void }) {
+function InlineScheduleEditor({
+  pipeline,
+  onRegisterDirtyGuard,
+  onClose,
+}: {
+  pipeline: Pipeline;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onClose: () => void;
+}) {
   const updateSchedule = useUpdatePipelineSchedule();
   const announce = useLiveAnnounce();
   const [error, setError] = useState<string | null>(null);
   const [confirmClearSchedules, setConfirmClearSchedules] = useState(false);
+  const [initialBaseline] = useState(() => ({
+    warnCountInput: String(pipeline.failure_warning_count ?? 20),
+    warnDaysInput: String(
+      Math.max(1, Math.round((pipeline.failure_warning_window_hours ?? 96) / 24)),
+    ),
+    autoPauseEnabled:
+      pipeline.failure_auto_disable_count !== null &&
+      pipeline.failure_auto_disable_count !== undefined,
+    pauseCountInput: String(pipeline.failure_auto_disable_count ?? 30),
+    pauseDaysInput: String(
+      Math.max(1, Math.round((pipeline.failure_auto_disable_window_hours ?? 168) / 24)),
+    ),
+    retryMaxAttemptsInput: String(pipeline.retry_max_attempts ?? 5),
+    retryInitialDelayInput: String(pipeline.retry_initial_delay_secs ?? 10),
+    retryMultiplierInput: String(pipeline.retry_backoff_multiplier ?? 2),
+    retryMaxDelayInput: String(pipeline.retry_max_delay_secs ?? 300),
+    maxConcurrentInput:
+      pipeline.max_concurrent_partitions != null ? String(pipeline.max_concurrent_partitions) : '',
+    memoryBudgetMibInput:
+      pipeline.memory_limit_bytes != null
+        ? String(
+            Math.min(
+              MAX_MEMORY_BUDGET_MIB,
+              Math.max(1, Math.round(pipeline.memory_limit_bytes / BYTES_PER_MIB)),
+            ),
+          )
+        : '',
+    runTimeoutMinsInput:
+      pipeline.run_timeout_secs != null ? String(Math.round(pipeline.run_timeout_secs / 60)) : '',
+    partitionTimeoutSecsInput:
+      pipeline.partition_timeout_secs != null ? String(pipeline.partition_timeout_secs) : '',
+  }));
   const initialScheduleCount = useMemo(
     () => summarizePipelineSchedules(pipeline).totalCount,
     [pipeline],
@@ -7085,12 +7561,14 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     setScheduleRows,
     expandedScheduleKey: expandedKey,
     setExpandedScheduleKey: setExpandedKey,
+    initialSerializedSchedules,
     currentSerializedSchedules: serializedSchedules,
     rowEvaluations,
     firstInvalidRow,
     scheduleListError,
     hasInvalidCron,
     activeConfigurationCount,
+    hasScheduleDraftChanges,
     handleAddScheduleRow,
     handleRemoveScheduleRow,
   } = useScheduleRowDrafts({
@@ -7104,52 +7582,30 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     onMutate: () => setError(null),
   });
   const requiresClearConfirmation = initialScheduleCount > 0 && activeConfigurationCount === 0;
-  const [warnCountInput, setWarnCountInput] = useState(
-    String(pipeline.failure_warning_count ?? 20),
-  );
-  const [warnDaysInput, setWarnDaysInput] = useState(
-    String(Math.max(1, Math.round((pipeline.failure_warning_window_hours ?? 96) / 24))),
-  );
-  const [autoPauseEnabled, setAutoPauseEnabled] = useState(
-    pipeline.failure_auto_disable_count !== null &&
-      pipeline.failure_auto_disable_count !== undefined,
-  );
-  const [pauseCountInput, setPauseCountInput] = useState(
-    String(pipeline.failure_auto_disable_count ?? 30),
-  );
-  const [pauseDaysInput, setPauseDaysInput] = useState(
-    String(Math.max(1, Math.round((pipeline.failure_auto_disable_window_hours ?? 168) / 24))),
-  );
+  const [warnCountInput, setWarnCountInput] = useState(initialBaseline.warnCountInput);
+  const [warnDaysInput, setWarnDaysInput] = useState(initialBaseline.warnDaysInput);
+  const [autoPauseEnabled, setAutoPauseEnabled] = useState(initialBaseline.autoPauseEnabled);
+  const [pauseCountInput, setPauseCountInput] = useState(initialBaseline.pauseCountInput);
+  const [pauseDaysInput, setPauseDaysInput] = useState(initialBaseline.pauseDaysInput);
   const [retryMaxAttemptsInput, setRetryMaxAttemptsInput] = useState(
-    String(pipeline.retry_max_attempts ?? 5),
+    initialBaseline.retryMaxAttemptsInput,
   );
   const [retryInitialDelayInput, setRetryInitialDelayInput] = useState(
-    String(pipeline.retry_initial_delay_secs ?? 10),
+    initialBaseline.retryInitialDelayInput,
   );
   const [retryMultiplierInput, setRetryMultiplierInput] = useState(
-    String(pipeline.retry_backoff_multiplier ?? 2),
+    initialBaseline.retryMultiplierInput,
   );
-  const [retryMaxDelayInput, setRetryMaxDelayInput] = useState(
-    String(pipeline.retry_max_delay_secs ?? 300),
+  const [retryMaxDelayInput, setRetryMaxDelayInput] = useState(initialBaseline.retryMaxDelayInput);
+  const [maxConcurrentInput, setMaxConcurrentInput] = useState(initialBaseline.maxConcurrentInput);
+  const [memoryBudgetMibInput, setMemoryBudgetMibInput] = useState(
+    initialBaseline.memoryBudgetMibInput,
   );
-  const [maxConcurrentInput, setMaxConcurrentInput] = useState(
-    pipeline.max_concurrent_partitions != null ? String(pipeline.max_concurrent_partitions) : '',
-  );
-  const initialMemoryBudgetMibInput =
-    pipeline.memory_limit_bytes != null
-      ? String(
-          Math.min(
-            MAX_MEMORY_BUDGET_MIB,
-            Math.max(1, Math.round(pipeline.memory_limit_bytes / BYTES_PER_MIB)),
-          ),
-        )
-      : '';
-  const [memoryBudgetMibInput, setMemoryBudgetMibInput] = useState(initialMemoryBudgetMibInput);
   const [runTimeoutMinsInput, setRunTimeoutMinsInput] = useState(
-    pipeline.run_timeout_secs != null ? String(Math.round(pipeline.run_timeout_secs / 60)) : '',
+    initialBaseline.runTimeoutMinsInput,
   );
   const [partitionTimeoutSecsInput, setPartitionTimeoutSecsInput] = useState(
-    pipeline.partition_timeout_secs != null ? String(pipeline.partition_timeout_secs) : '',
+    initialBaseline.partitionTimeoutSecsInput,
   );
 
   const parsedWarnCount = Number.parseInt(warnCountInput, 10);
@@ -7176,7 +7632,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
         ? Number.parseInt(trimmedMemoryBudgetMib, 10)
         : Number.NaN;
   const parsedMemoryLimitBytes =
-    memoryBudgetMibInput === initialMemoryBudgetMibInput
+    memoryBudgetMibInput === initialBaseline.memoryBudgetMibInput
       ? (pipeline.memory_limit_bytes ?? null)
       : parsedMemoryBudgetMib === null
         ? null
@@ -7371,6 +7827,30 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     validationError === null &&
     (!requiresClearConfirmation || confirmClearSchedules);
 
+  const isDirty =
+    hasScheduleDraftChanges ||
+    !areScheduleInputsEqual(initialSerializedSchedules, serializedSchedules) ||
+    warnCountInput !== initialBaseline.warnCountInput ||
+    warnDaysInput !== initialBaseline.warnDaysInput ||
+    autoPauseEnabled !== initialBaseline.autoPauseEnabled ||
+    pauseCountInput !== initialBaseline.pauseCountInput ||
+    pauseDaysInput !== initialBaseline.pauseDaysInput ||
+    retryMaxAttemptsInput !== initialBaseline.retryMaxAttemptsInput ||
+    retryInitialDelayInput !== initialBaseline.retryInitialDelayInput ||
+    retryMultiplierInput !== initialBaseline.retryMultiplierInput ||
+    retryMaxDelayInput !== initialBaseline.retryMaxDelayInput ||
+    maxConcurrentInput !== initialBaseline.maxConcurrentInput ||
+    memoryBudgetMibInput !== initialBaseline.memoryBudgetMibInput ||
+    runTimeoutMinsInput !== initialBaseline.runTimeoutMinsInput ||
+    partitionTimeoutSecsInput !== initialBaseline.partitionTimeoutSecsInput;
+
+  const saveDisabledReason = canSave
+    ? undefined
+    : (validationError ??
+      (hasInvalidCron
+        ? 'Fix invalid schedule cron expressions before saving.'
+        : 'Confirm clearing all schedules before saving.'));
+
   const handleUpdateRow = (key: string, updater: (row: ScheduleRowDraft) => ScheduleRowDraft) => {
     const next = rows.map((row) => (row.key === key ? updater(row) : row));
     setScheduleRows(next);
@@ -7380,9 +7860,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
     setError(null);
   };
 
-  const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    if (updateSchedule.isPending) return;
+  const persistScheduleChanges = useCallback(async () => {
     if (!canSave) {
       if (firstInvalidRow) {
         const targetFieldId =
@@ -7398,15 +7876,15 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
       } else if (firstInvalidNumericFieldId) {
         focusFieldById(firstInvalidNumericFieldId);
       }
-      return;
+      throw new Error(saveDisabledReason ?? 'Fix schedule validation errors before saving.');
     }
     setError(null);
 
     const enabledEntries = serializedSchedules.filter((s) => s.enabled);
     const primaryProjected = enabledEntries[0] ?? serializedSchedules[0] ?? null;
 
-    updateSchedule.mutate(
-      {
+    try {
+      await updateSchedule.mutateAsync({
         pipelineId: pipeline.id,
         body: {
           schedules: serializedSchedules,
@@ -7426,20 +7904,89 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
           partition_timeout_secs: parsedPartitionTimeoutSecs,
           memory_limit_bytes: parsedMemoryLimitBytes,
         },
-      },
-      {
-        onSuccess: () => {
-          const savedCount = serializedSchedules.length;
-          announce(
-            savedCount === 0
-              ? `Saved schedule for ${pipeline.name}. Pipeline set to Manual only.`
-              : `Saved ${savedCount} schedule ${savedCount === 1 ? 'configuration' : 'configurations'} for ${pipeline.name}.`,
-          );
-          onClose();
-        },
-        onError: (err) => setError(errorMessage(err)),
-      },
-    );
+      });
+      const savedCount = serializedSchedules.length;
+      announce(
+        savedCount === 0
+          ? `Saved schedule for ${pipeline.name}. Pipeline set to Manual only.`
+          : `Saved ${savedCount} schedule ${savedCount === 1 ? 'configuration' : 'configurations'} for ${pipeline.name}.`,
+      );
+      onRegisterDirtyGuard?.(null);
+      onClose();
+    } catch (err) {
+      setError(errorMessage(err));
+      throw err;
+    }
+  }, [
+    canSave,
+    firstInvalidRow,
+    pipeline.id,
+    pipeline.name,
+    expandedKey,
+    setExpandedKey,
+    firstInvalidNumericFieldId,
+    saveDisabledReason,
+    serializedSchedules,
+    updateSchedule,
+    parsedWarnCount,
+    parsedWarnDays,
+    autoPauseEnabled,
+    parsedPauseCount,
+    parsedPauseDays,
+    parsedRetryMaxAttempts,
+    parsedRetryInitialDelay,
+    parsedRetryMaxDelay,
+    parsedRetryMultiplier,
+    parsedMaxConcurrent,
+    parsedMemoryLimitBytes,
+    parsedRunTimeoutSecs,
+    parsedPartitionTimeoutSecs,
+    announce,
+    onRegisterDirtyGuard,
+    onClose,
+  ]);
+
+  const discardScheduleChanges = useCallback(() => {
+    onRegisterDirtyGuard?.(null);
+    onClose();
+  }, [onRegisterDirtyGuard, onClose]);
+
+  const saveScheduleRef = useRef(persistScheduleChanges);
+  const discardScheduleRef = useRef(discardScheduleChanges);
+  useEffect(() => {
+    saveScheduleRef.current = persistScheduleChanges;
+    discardScheduleRef.current = discardScheduleChanges;
+  }, [persistScheduleChanges, discardScheduleChanges]);
+
+  useEffect(() => {
+    if (!onRegisterDirtyGuard) return;
+    if (!isDirty) {
+      onRegisterDirtyGuard(null);
+      return;
+    }
+    onRegisterDirtyGuard({
+      title: 'Unsaved schedule changes',
+      description: (
+        <>
+          You have unsaved schedule edits on <strong>{pipeline.name}</strong>. Save them, discard
+          them, or stay on this schedule?
+        </>
+      ),
+      saveLabel: 'Save & continue',
+      canSave,
+      saveDisabledReason,
+      discard: () => discardScheduleRef.current(),
+      save: () => saveScheduleRef.current(),
+    });
+    return () => onRegisterDirtyGuard(null);
+  }, [isDirty, onRegisterDirtyGuard, pipeline.name, canSave, saveDisabledReason]);
+
+  const handleSubmit = (e: SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    if (updateSchedule.isPending) return;
+    void persistScheduleChanges().catch(() => {
+      // Validation and API errors are surfaced inline via form state.
+    });
   };
 
   return (
@@ -7762,7 +8309,7 @@ function InlineScheduleEditor({ pipeline, onClose }: { pipeline: Pipeline; onClo
       <FormErrorSummary id={formErrorSummaryId} error={validationError ?? error} />
 
       <div className="flex flex-wrap items-center justify-end gap-2 pt-1 border-t border-slate-200">
-        <OutlinedButton type="button" onClick={onClose}>
+        <OutlinedButton type="button" onClick={discardScheduleChanges}>
           Cancel
         </OutlinedButton>
         <ActionButton

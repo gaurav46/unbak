@@ -1,4 +1,5 @@
-import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { previewPolicyColumns } from '../api/hooks';
 import type {
@@ -53,6 +54,10 @@ function makePreviewResponse(
     ...overrides,
   };
 }
+
+beforeEach(() => {
+  vi.mocked(previewPolicyColumns).mockReset().mockResolvedValue(makePreviewResponse());
+});
 
 const customersTable: PolicyTableRule = {
   schema_name: 'dbo',
@@ -186,11 +191,6 @@ const catalogTables = new Map<string, CatalogTable>([
 ]);
 
 describe('NumericRuleDrawer', () => {
-  beforeEach(() => {
-    mockedPreviewPolicyColumns.mockReset();
-    mockedPreviewPolicyColumns.mockResolvedValue(makePreviewResponse());
-  });
-
   it('renders Cross-Table Sum mode with wave strip and applies updated rule', () => {
     const onApply = vi.fn();
     const onClose = vi.fn();
@@ -327,21 +327,547 @@ describe('NumericRuleDrawer', () => {
     );
   });
 
-  it('clears stale preview rows when switching modes or editing a formula into an invalid state', async () => {
-    mockedPreviewPolicyColumns.mockResolvedValueOnce(makePreviewResponse()).mockResolvedValueOnce(
-      makePreviewResponse({
-        sample_source: 'catalog_masked',
-        rows: [
-          {
-            row_index: 0,
-            excluded: false,
-            cells: {
-              total_sales: { input: '999.99', output: '150.00', dropped: false, overridden: false },
-            },
-          },
-        ],
-      }),
+  it('closes an unconfigured Cross-Table Sum rule on Cancel without opening UnsavedChangesDialog while keeping Apply rule enabled', () => {
+    const onApply = vi.fn();
+    const onClose = vi.fn();
+    const unconfiguredCol: PolicyColumnRule = {
+      column: 'total_sales',
+      action: 'cross_table_sum',
+      classification: 'pii',
+    };
+
+    render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="lower-env"
+        tableRule={{
+          ...customersTable,
+          columns: customersTable.columns.map((c) =>
+            c.column === 'total_sales' ? unconfiguredCol : c,
+          ),
+        }}
+        columnRule={unconfiguredCol}
+        allTables={[customersTable, transactionsTable]}
+        catalogTables={catalogTables}
+        editable
+        canPreview
+        onApply={onApply}
+        onClose={onClose}
+      />,
     );
+
+    expect(screen.getByRole('button', { name: 'Apply rule' })).toBeEnabled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(screen.queryByRole('dialog', { name: /Discard numeric rule changes\?/i })).toBeNull();
+  });
+
+  it('opens UnsavedChangesDialog with Apply and close disabled and validation error shown when closing an invalid draft', () => {
+    const onApply = vi.fn();
+    const onClose = vi.fn();
+    const totalSalesCol = customersTable.columns[3]!;
+
+    render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="lower-env"
+        tableRule={customersTable}
+        columnRule={totalSalesCol}
+        allTables={[customersTable, transactionsTable]}
+        catalogTables={catalogTables}
+        editable
+        canPreview
+        onApply={onApply}
+        onClose={onClose}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: /Algebraic/i }));
+    const textarea = screen.getByLabelText('Arithmetic formula');
+    fireEvent.change(textarea, { target: { value: 'subtotal +' } });
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+
+    const dialog = screen.getByRole('dialog', { name: /Discard numeric rule changes\?/i });
+    const applyAndCloseBtn = within(dialog).getByRole('button', { name: /Apply and close/i });
+    expect(applyAndCloseBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(applyAndCloseBtn).not.toBeDisabled();
+    expect(applyAndCloseBtn).toHaveAccessibleDescription(/Unexpected end of expression\./i);
+    expect(
+      within(dialog).getAllByText(/Unexpected end of expression\./i).length,
+    ).toBeGreaterThanOrEqual(1);
+
+    fireEvent.click(within(dialog).getByRole('button', { name: /^Stay$/i }));
+    expect(screen.queryByRole('dialog', { name: /Discard numeric rule changes\?/i })).toBeNull();
+    expect(onClose).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    const reopenedDialog = screen.getByRole('dialog', { name: /Discard numeric rule changes\?/i });
+    fireEvent.click(within(reopenedDialog).getByRole('button', { name: /Discard changes/i }));
+    expect(onClose).toHaveBeenCalledTimes(1);
+    expect(onApply).not.toHaveBeenCalled();
+  });
+
+  it('supports ArrowRight, ArrowLeft, Home, and End keyboard navigation across mode tabs with tabpanel linkage', () => {
+    const totalSalesCol = customersTable.columns[3]!;
+
+    render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="lower-env"
+        tableRule={customersTable}
+        columnRule={totalSalesCol}
+        allTables={[customersTable, transactionsTable]}
+        catalogTables={catalogTables}
+        editable
+        canPreview
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const crossTableTab = screen.getByRole('tab', { name: /Cross-Table Sum/i });
+    const algebraicTab = screen.getByRole('tab', { name: /Algebraic/i });
+
+    expect(crossTableTab).toHaveAttribute('aria-selected', 'true');
+    expect(crossTableTab).toHaveAttribute('tabindex', '0');
+    expect(algebraicTab).toHaveAttribute('aria-selected', 'false');
+    expect(algebraicTab).toHaveAttribute('tabindex', '-1');
+
+    const initialPanel = screen.getByRole('tabpanel');
+    expect(initialPanel).toHaveAttribute('aria-labelledby', crossTableTab.id);
+    expect(crossTableTab).toHaveAttribute('aria-controls', initialPanel.id);
+    const hiddenAlgebraicPanel = document.getElementById(
+      algebraicTab.getAttribute('aria-controls')!,
+    );
+    expect(hiddenAlgebraicPanel).toHaveAttribute('role', 'tabpanel');
+    expect(hiddenAlgebraicPanel).toHaveAttribute('hidden');
+
+    // ArrowRight -> Algebraic
+    crossTableTab.focus();
+    fireEvent.keyDown(crossTableTab, { key: 'ArrowRight' });
+    expect(algebraicTab).toHaveFocus();
+    expect(algebraicTab).toHaveAttribute('aria-selected', 'true');
+    expect(algebraicTab).toHaveAttribute('tabindex', '0');
+    expect(crossTableTab).toHaveAttribute('aria-selected', 'false');
+    expect(crossTableTab).toHaveAttribute('tabindex', '-1');
+
+    const algebraicPanel = screen.getByRole('tabpanel');
+    expect(algebraicPanel).toHaveAttribute('aria-labelledby', algebraicTab.id);
+    expect(algebraicTab).toHaveAttribute('aria-controls', algebraicPanel.id);
+    const hiddenCrossTablePanel = document.getElementById(
+      crossTableTab.getAttribute('aria-controls')!,
+    );
+    expect(hiddenCrossTablePanel).toHaveAttribute('role', 'tabpanel');
+    expect(hiddenCrossTablePanel).toHaveAttribute('hidden');
+
+    // ArrowLeft -> Cross-Table Sum
+    fireEvent.keyDown(algebraicTab, { key: 'ArrowLeft' });
+    expect(crossTableTab).toHaveFocus();
+    expect(crossTableTab).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tabpanel')).toHaveAttribute('aria-labelledby', crossTableTab.id);
+
+    // End -> Algebraic
+    fireEvent.keyDown(crossTableTab, { key: 'End' });
+    expect(algebraicTab).toHaveFocus();
+    expect(algebraicTab).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tabpanel')).toHaveAttribute('aria-labelledby', algebraicTab.id);
+
+    // Home -> Cross-Table Sum
+    fireEvent.keyDown(algebraicTab, { key: 'Home' });
+    expect(crossTableTab).toHaveFocus();
+    expect(crossTableTab).toHaveAttribute('aria-selected', 'true');
+    expect(screen.getByRole('tabpanel')).toHaveAttribute('aria-labelledby', crossTableTab.id);
+  });
+
+  it('keeps the inactive tab disabled and ignores keyboard tab switches in read-only mode', () => {
+    const totalSalesCol = customersTable.columns[3]!;
+
+    render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="lower-env"
+        tableRule={customersTable}
+        columnRule={totalSalesCol}
+        allTables={[customersTable, transactionsTable]}
+        catalogTables={catalogTables}
+        editable={false}
+        canPreview
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const crossTableTab = screen.getByRole('tab', { name: /Cross-Table Sum/i });
+    const algebraicTab = screen.getByRole('tab', { name: /Algebraic/i });
+
+    expect(crossTableTab).toBeEnabled();
+    expect(algebraicTab).toBeDisabled();
+
+    crossTableTab.focus();
+    fireEvent.keyDown(crossTableTab, { key: 'ArrowRight' });
+    fireEvent.keyDown(crossTableTab, { key: 'End' });
+
+    expect(crossTableTab).toHaveAttribute('aria-selected', 'true');
+    expect(algebraicTab).toHaveAttribute('aria-selected', 'false');
+    expect(crossTableTab).toHaveFocus();
+  });
+
+  it('renders plain destination-neutral helper text without Arrow jargon or hardcoded sink names', () => {
+    const totalSalesCol = customersTable.columns[3]!;
+
+    render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="lower-env"
+        tableRule={customersTable}
+        columnRule={totalSalesCol}
+        allTables={[customersTable, transactionsTable]}
+        catalogTables={catalogTables}
+        editable
+        canPreview
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(
+      screen.getByText('Runs before masked data is written to your destination.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/ClickHouse and Iceberg/i)).toBeNull();
+    expect(screen.queryByText(/\bArrow\b/)).toBeNull();
+
+    fireEvent.click(screen.getByRole('tab', { name: /Algebraic/i }));
+
+    expect(
+      screen.getByText('Computes exact values from masked numeric columns in this table.'),
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/\bArrow\b/)).toBeNull();
+    expect(screen.queryByText(/ClickHouse and Iceberg/i)).toBeNull();
+  });
+
+  it('supports arrow-key tab switching, roving tabIndex, and aria-controls/tabpanel wiring', async () => {
+    const user = userEvent.setup();
+    const totalSalesCol = customersTable.columns[3]!;
+
+    render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="lower-env"
+        tableRule={customersTable}
+        columnRule={totalSalesCol}
+        allTables={[customersTable, transactionsTable]}
+        catalogTables={catalogTables}
+        editable
+        canPreview
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const sumTab = screen.getByRole('tab', { name: /Cross-Table Sum/i });
+    const algTab = screen.getByRole('tab', { name: /Algebraic/i });
+
+    expect(sumTab).toHaveAttribute('aria-selected', 'true');
+    expect(sumTab).toHaveAttribute('tabindex', '0');
+    expect(algTab).toHaveAttribute('aria-selected', 'false');
+    expect(algTab).toHaveAttribute('tabindex', '-1');
+
+    const sumPanel = document.getElementById(sumTab.getAttribute('aria-controls')!);
+    expect(sumPanel).toHaveAttribute('role', 'tabpanel');
+    expect(sumPanel).toHaveAttribute('aria-labelledby', sumTab.id);
+    expect(sumPanel).not.toHaveAttribute('hidden');
+
+    sumTab.focus();
+    await user.keyboard('{ArrowRight}');
+    expect(algTab).toHaveFocus();
+    expect(algTab).toHaveAttribute('aria-selected', 'true');
+    expect(algTab).toHaveAttribute('tabindex', '0');
+    expect(sumTab).toHaveAttribute('tabindex', '-1');
+
+    const algPanel = document.getElementById(algTab.getAttribute('aria-controls')!);
+    expect(algPanel).toHaveAttribute('role', 'tabpanel');
+    expect(algPanel).toHaveAttribute('aria-labelledby', algTab.id);
+    expect(algPanel).not.toHaveAttribute('hidden');
+    expect(within(algPanel!).getByLabelText('Arithmetic formula')).toBeInTheDocument();
+
+    await user.keyboard('{ArrowLeft}');
+    expect(sumTab).toHaveFocus();
+    expect(sumTab).toHaveAttribute('aria-selected', 'true');
+  });
+
+  it('locks inactive mode tab when editable is false and keeps focus on active tab for arrow keys', async () => {
+    const user = userEvent.setup();
+    const totalSalesCol = customersTable.columns[3]!;
+
+    render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="lower-env"
+        tableRule={customersTable}
+        columnRule={totalSalesCol}
+        allTables={[customersTable, transactionsTable]}
+        catalogTables={catalogTables}
+        editable={false}
+        canPreview
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const sumTab = screen.getByRole('tab', { name: /Cross-Table Sum/i });
+    const algTab = screen.getByRole('tab', { name: /Algebraic/i });
+
+    expect(sumTab).not.toBeDisabled();
+    expect(algTab).toBeDisabled();
+
+    sumTab.focus();
+    for (const key of ['{ArrowRight}', '{ArrowLeft}', '{Home}', '{End}']) {
+      await user.keyboard(key);
+      expect(sumTab).toHaveFocus();
+      expect(sumTab).toHaveAttribute('aria-selected', 'true');
+    }
+  });
+
+  it('links aria-invalid and aria-describedby to helper text, errors, and warnings in Algebraic and Cross-Table Sum modes', async () => {
+    const user = userEvent.setup();
+    const totalSalesCol = customersTable.columns[3]!;
+
+    render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="lower-env"
+        tableRule={customersTable}
+        columnRule={totalSalesCol}
+        allTables={[customersTable, transactionsTable]}
+        catalogTables={catalogTables}
+        editable
+        canPreview={false}
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // Switch to Algebraic mode: empty expression is invalid and linked to hint + errors.
+    await user.click(screen.getByRole('tab', { name: /Algebraic/i }));
+    const textarea = screen.getByLabelText('Arithmetic formula');
+    expect(textarea).toHaveAttribute('aria-invalid', 'true');
+    const errorIds = textarea.getAttribute('aria-describedby')?.split(' ') ?? [];
+    expect(errorIds.some((id) => id.endsWith('-expr-hint'))).toBe(true);
+    expect(errorIds.some((id) => id.endsWith('-errors'))).toBe(true);
+    const errorBanner = document.getElementById(errorIds.find((id) => id.endsWith('-errors'))!);
+    expect(errorBanner).toHaveAttribute('role', 'alert');
+    expect(errorBanner).toHaveTextContent(/Expression cannot be empty/i);
+
+    // Constant literal triggers warning in persistent role="status" linked via aria-describedby.
+    fireEvent.change(textarea, { target: { value: '42' } });
+    expect(textarea).not.toHaveAttribute('aria-invalid', 'true');
+    const warningIds = textarea.getAttribute('aria-describedby')?.split(' ') ?? [];
+    expect(warningIds.some((id) => id.endsWith('-expr-hint'))).toBe(true);
+    expect(warningIds.some((id) => id.endsWith('-warnings'))).toBe(true);
+    const warningStatus = document.getElementById(
+      warningIds.find((id) => id.endsWith('-warnings'))!,
+    );
+    expect(warningStatus).toHaveAttribute('role', 'status');
+    expect(warningStatus).toHaveTextContent(/constant numeric literal/i);
+
+    // Cross-Table Sum mode with missing FK/child table marks affected Selects invalid.
+    render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="lower-env"
+        tableRule={customersTable}
+        columnRule={{
+          column: 'total_sales',
+          action: 'cross_table_sum',
+          classification: 'pii',
+        }}
+        allTables={[customersTable]}
+        catalogTables={new Map([['dbo.customers', catalogTables.get('dbo.customers')!]])}
+        editable
+        canPreview={false}
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const childTableSelects = screen.getAllByLabelText('Child table');
+    const invalidChildTable = childTableSelects.at(-1)!;
+    expect(invalidChildTable).toHaveAttribute('aria-invalid', 'true');
+    const selectDescribedBy = invalidChildTable.getAttribute('aria-describedby');
+    expect(selectDescribedBy).toBeTruthy();
+    expect(document.getElementById(selectDescribedBy!)).toHaveAttribute('role', 'alert');
+  });
+
+  it('preserves focus on Refresh preview during fetch, suppresses duplicate clicks, and announces live status and errors', async () => {
+    let resolvePreview!: (value: PolicyPreviewResponse) => void;
+    let rejectPreview!: (reason?: unknown) => void;
+    let callCount = 0;
+
+    vi.mocked(previewPolicyColumns).mockImplementation(() => {
+      callCount += 1;
+      if (callCount === 1) {
+        return Promise.resolve(makePreviewResponse());
+      }
+      if (callCount === 2) {
+        return new Promise<PolicyPreviewResponse>((resolve) => {
+          resolvePreview = resolve;
+        });
+      }
+      return new Promise<PolicyPreviewResponse>((_resolve, reject) => {
+        rejectPreview = reject;
+      });
+    });
+
+    const totalSalesCol = customersTable.columns[3]!;
+    render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="lower-env"
+        tableRule={customersTable}
+        columnRule={totalSalesCol}
+        allTables={[customersTable, transactionsTable]}
+        catalogTables={catalogTables}
+        editable
+        canPreview
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // Wait for initial debounced preview fetch to complete.
+    await waitFor(() => {
+      expect(previewPolicyColumns).toHaveBeenCalledTimes(1);
+    });
+
+    const refreshBtn = screen.getByRole('button', { name: 'Refresh preview' });
+    refreshBtn.focus();
+    expect(refreshBtn).toHaveFocus();
+
+    // Trigger manual refresh -> second call hangs while fetching.
+    fireEvent.click(refreshBtn);
+
+    await waitFor(() => {
+      expect(refreshBtn).toHaveAttribute('aria-disabled', 'true');
+      expect(refreshBtn).toHaveAttribute('aria-busy', 'true');
+      expect(refreshBtn).toHaveAttribute('aria-label', 'Refreshing preview');
+    });
+
+    // Focus remains on Refresh preview (not natively disabled) and live status announces Computing…
+    expect(refreshBtn).not.toBeDisabled();
+    expect(refreshBtn).toHaveFocus();
+    const statuses = screen.getAllByRole('status');
+    expect(statuses.some((el) => el.textContent === 'Computing…')).toBe(true);
+
+    // Duplicate click while fetching is suppressed by SoftDisabledButton.
+    fireEvent.click(refreshBtn);
+    expect(previewPolicyColumns).toHaveBeenCalledTimes(2);
+
+    act(() => {
+      resolvePreview(makePreviewResponse());
+    });
+
+    await waitFor(() => {
+      expect(refreshBtn).not.toHaveAttribute('aria-busy', 'true');
+      expect(
+        screen.getAllByRole('status').some((el) => el.textContent === 'Catalog masked · lower-env'),
+      ).toBe(true);
+    });
+
+    // Trigger third refresh that rejects -> preview error is announced via role="alert".
+    fireEvent.click(refreshBtn);
+    await waitFor(() => {
+      expect(previewPolicyColumns).toHaveBeenCalledTimes(3);
+    });
+
+    act(() => {
+      rejectPreview(new Error('Staging preview failed'));
+    });
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Preview unavailable: Staging preview failed');
+    expect(
+      screen.getAllByRole('status').some((el) => el.textContent === 'Preview unavailable'),
+    ).toBe(true);
+  });
+
+  it('renders sr-only captions and scope="col" headers on both preview tables', async () => {
+    const user = userEvent.setup();
+    const totalSalesCol = customersTable.columns[3]!;
+
+    render(
+      <NumericRuleDrawer
+        policyId="pol-1"
+        snapshotId="snap-1"
+        environment="lower-env"
+        tableRule={customersTable}
+        columnRule={totalSalesCol}
+        allTables={[customersTable, transactionsTable]}
+        catalogTables={catalogTables}
+        editable
+        canPreview
+        onApply={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    const sumTable = screen.getByRole('table', {
+      name: /Cross-table sum live preview for customers\.total_sales/i,
+    });
+    const sumHeaders = within(sumTable).getAllByRole('columnheader');
+    expect(sumHeaders).toHaveLength(3);
+    for (const th of sumHeaders) {
+      expect(th).toHaveAttribute('scope', 'col');
+    }
+
+    await user.click(screen.getByRole('tab', { name: /Algebraic/i }));
+    fireEvent.change(screen.getByLabelText('Arithmetic formula'), {
+      target: { value: 'subtotal + tax' },
+    });
+    const algTable = screen.getByRole('table', {
+      name: /Algebraic formula live preview for customers\.total_sales/i,
+    });
+    const algHeaders = within(algTable).getAllByRole('columnheader');
+    expect(algHeaders).toHaveLength(3);
+    for (const th of algHeaders) {
+      expect(th).toHaveAttribute('scope', 'col');
+    }
+  });
+
+  it('clears stale preview rows when switching modes or editing a formula into an invalid state', async () => {
+    vi.mocked(previewPolicyColumns)
+      .mockResolvedValueOnce(makePreviewResponse())
+      .mockResolvedValueOnce(
+        makePreviewResponse({
+          sample_source: 'catalog_masked',
+          rows: [
+            {
+              row_index: 0,
+              excluded: false,
+              cells: {
+                total_sales: {
+                  input: '999.99',
+                  output: '150.00',
+                  dropped: false,
+                  overridden: false,
+                },
+              },
+            },
+          ],
+        }),
+      );
 
     render(
       <NumericRuleDrawer
@@ -402,7 +928,7 @@ describe('NumericRuleDrawer', () => {
     ).toBeTruthy();
     expect(screen.getByText('Preview permission required')).toBeTruthy();
     expect(screen.getByRole('button', { name: /Refresh preview/i })).toBeDisabled();
-    expect(mockedPreviewPolicyColumns).not.toHaveBeenCalled();
+    expect(previewPolicyColumns).not.toHaveBeenCalled();
 
     fireEvent.click(screen.getByRole('tab', { name: /Algebraic/i }));
     expect(
@@ -413,7 +939,7 @@ describe('NumericRuleDrawer', () => {
   });
 
   it('displays truthful preview header labels for sample_source and environment without staging hardcoding', async () => {
-    mockedPreviewPolicyColumns.mockResolvedValueOnce(
+    vi.mocked(previewPolicyColumns).mockResolvedValueOnce(
       makePreviewResponse({ sample_source: 'catalog_masked' }),
     );
 
@@ -436,7 +962,7 @@ describe('NumericRuleDrawer', () => {
     expect(await screen.findByText('Catalog masked · prod-analytics')).toBeTruthy();
     expect(screen.queryByText(/Sampled from staging/i)).toBeNull();
 
-    mockedPreviewPolicyColumns.mockResolvedValueOnce(
+    vi.mocked(previewPolicyColumns).mockResolvedValueOnce(
       makePreviewResponse({ sample_source: 'synthetic' }),
     );
     rerender(
@@ -621,7 +1147,7 @@ describe('NumericRuleDrawer', () => {
   });
 
   it('surfaces backend cross_table_sum preview omission warning without rendering 0.00 or fabricated cells', async () => {
-    mockedPreviewPolicyColumns.mockResolvedValueOnce(
+    vi.mocked(previewPolicyColumns).mockResolvedValueOnce(
       makePreviewResponse({
         sample_source: 'catalog_masked',
         columns: [
@@ -683,18 +1209,15 @@ describe('NumericRuleDrawer', () => {
       ),
     ).toBeTruthy();
 
-    // Row index fallback (#1, #2) instead of fabricated 1042 / 1089 IDs
     expect(screen.getByText('ROW')).toBeTruthy();
     expect(screen.getByText('#1')).toBeTruthy();
     expect(screen.getByText('#2')).toBeTruthy();
     expect(screen.queryByText('1042')).toBeNull();
     expect(screen.queryByText('1089')).toBeNull();
 
-    // No fabricated child count column or counts
     expect(screen.queryByText(/MASKED CHILD COUNT/i)).toBeNull();
     expect(screen.queryByText(/\d+ rows/i)).toBeNull();
 
-    // Source values shown; recomputed column indicates run-time rollup instead of 0.00
     expect(screen.getByText('999.99')).toBeTruthy();
     expect(screen.getByText('450.00')).toBeTruthy();
     expect(screen.getAllByText('Run-time rollup')).toHaveLength(2);
@@ -703,7 +1226,7 @@ describe('NumericRuleDrawer', () => {
   });
 
   it('shows API error state with retry guidance and distinct zero-row empty state', async () => {
-    mockedPreviewPolicyColumns
+    vi.mocked(previewPolicyColumns)
       .mockRejectedValueOnce(new Error('Backend timeout'))
       .mockResolvedValueOnce(
         makePreviewResponse({

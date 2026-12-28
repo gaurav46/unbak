@@ -26,7 +26,10 @@ import {
 } from './NumericRuleEditorSection';
 import { ScrollableRegion } from './ScrollableRegion';
 import { SlideOverDrawer } from './SlideOverDrawer';
+import { Tabs, type TabItem } from './Tabs';
 import { UnsavedChangesDialog } from './UnsavedChangesDialog';
+
+const EMPTY_STRING_LIST: string[] = [];
 
 export interface NumericRuleDrawerProps {
   policyId: string;
@@ -63,6 +66,7 @@ export function NumericRuleDrawer({
 }: NumericRuleDrawerProps) {
   const titleId = useId();
   const exprInputRef = useRef<HTMLTextAreaElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
 
   const initialMode: NumericRuleMode =
     columnRule.action === 'cross_table_sum' ? 'cross_table_sum' : 'algebraic';
@@ -85,12 +89,27 @@ export function NumericRuleDrawer({
   const defaultJoin = joinOptions[0] ?? null;
   const initChildTable = columnRule.transform_params?.child_table ?? defaultJoin?.childTable ?? '';
   const initChildKeyCols =
-    columnRule.transform_params?.child_key_columns ?? defaultJoin?.childKeyColumns ?? [];
+    columnRule.transform_params?.child_key_columns ??
+    defaultJoin?.childKeyColumns ??
+    EMPTY_STRING_LIST;
   const initParentKeyCols =
-    columnRule.transform_params?.parent_key_columns ?? defaultJoin?.parentKeyColumns ?? [];
+    columnRule.transform_params?.parent_key_columns ??
+    defaultJoin?.parentKeyColumns ??
+    EMPTY_STRING_LIST;
   const initFkName =
     columnRule.transform_params?.foreign_key_name ?? defaultJoin?.foreignKeyName ?? '';
-  const initChildColumn = columnRule.transform_params?.child_column ?? '';
+  const savedChildColumn = columnRule.transform_params?.child_column ?? '';
+  const initialChildNumericColumns = useMemo(
+    () =>
+      getChildNumericColumns({
+        childTable: initChildTable,
+        childKeyColumns: initChildKeyCols,
+        allTables,
+        catalogTables,
+      }),
+    [initChildTable, initChildKeyCols, allTables, catalogTables],
+  );
+  const initChildColumn = savedChildColumn || (initialChildNumericColumns[0]?.name ?? '');
   const initEmptyGroup: EmptyGroupFallback = columnRule.transform_params?.on_empty_group ?? 'zero';
 
   // Initial state for Algebraic
@@ -130,7 +149,8 @@ export function NumericRuleDrawer({
     [childTable, childKeyColumns, allTables, catalogTables],
   );
 
-  // Auto-select first numeric column when childTable changes and current childColumn isn't present.
+  // Auto-select first numeric column only when childColumn is empty (new rule or child table change),
+  // preserving any already-saved invalid childColumn so existing broken rules stay inspectable.
   const effectiveChildColumn = useMemo(
     () => resolveEffectiveChildColumn(childColumn, childNumericColumns),
     [childColumn, childNumericColumns],
@@ -225,6 +245,8 @@ export function NumericRuleDrawer({
 
   const isValid =
     mode === 'cross_table_sum' ? crossTableValidation.valid : algebraicValidation.valid;
+  const activeErrors =
+    mode === 'cross_table_sum' ? crossTableValidation.errors : algebraicValidation.errors;
 
   const isDirty =
     mode !== initialMode ||
@@ -237,6 +259,11 @@ export function NumericRuleDrawer({
       : expression !== initExpression ||
         algebraicOnNull !== initAlgOnNull ||
         onDivideByZero !== initDivZero);
+
+  const handleModeChange = (nextMode: NumericRuleMode) => {
+    if (!editable || nextMode === mode) return;
+    setMode(nextMode);
+  };
 
   const handleChangeValues = (patch: Partial<NumericRuleDraftValues>) => {
     if (patch.childTable !== undefined) setChildTable(patch.childTable);
@@ -273,6 +300,7 @@ export function NumericRuleDrawer({
 
   const handleApply = () => {
     if (!editable || !isValid) return;
+    setUnsavedOpen(false);
     const nextParams = buildNumericTransformParams(mode, draftValues, { trimExpression: true });
     onApply({
       action: mode,
@@ -291,6 +319,26 @@ export function NumericRuleDrawer({
     onClose();
   };
 
+  const modeTabs: readonly TabItem<NumericRuleMode>[] = [
+    {
+      id: 'cross_table_sum',
+      label: 'Cross-Table Sum',
+      icon: <Sigma className="h-3.5 w-3.5" aria-hidden="true" />,
+      disabled: !editable && mode !== 'cross_table_sum',
+    },
+    {
+      id: 'algebraic',
+      label: 'Algebraic',
+      icon: <Calculator className="h-3.5 w-3.5" aria-hidden="true" />,
+      disabled: !editable && mode !== 'algebraic',
+    },
+  ];
+
+  const isUnsavedDialogVisible = unsavedOpen && editable && isDirty;
+  const saveDisabledReason = !isValid
+    ? (activeErrors[0] ?? 'Fix numeric rule validation errors before applying.')
+    : undefined;
+
   return (
     <>
       <SlideOverDrawer
@@ -300,94 +348,76 @@ export function NumericRuleDrawer({
         returnFocusRef={returnFocusRef}
         widthClassName="max-w-[520px]"
       >
-        {/* Header */}
-        <div className="border-b border-outline px-5 pb-4 pt-5">
-          <div className="flex items-start justify-between gap-3">
-            <h2
-              id={titleId}
-              className="truncate text-base font-semibold tracking-tight text-ink"
-              title={`${mode === 'cross_table_sum' ? 'Configure Cross-Table Sum' : 'Configure Algebraic Formula'} — ${tableRule.table_name}.${columnRule.column}`}
-            >
-              {mode === 'cross_table_sum'
-                ? `Configure Cross-Table Sum — ${tableRule.table_name}.${columnRule.column}`
-                : `Configure Algebraic Formula — ${tableRule.table_name}.${columnRule.column}`}
-            </h2>
-            <button
-              type="button"
-              onClick={handleRequestClose}
-              aria-label="Close numeric rule drawer"
-              className="rounded-md p-1 text-ink-muted transition-colors hover:bg-surface-muted hover:text-ink"
-            >
-              <X className="h-4 w-4" aria-hidden="true" />
-            </button>
-          </div>
+        <Tabs
+          tabs={modeTabs}
+          activeTab={mode}
+          onTabChange={handleModeChange}
+          ariaLabel="Numeric rule mode"
+          variant="segmented"
+          className="flex min-h-0 flex-1 flex-col"
+          panelClassName="space-y-5"
+          renderHeader={(tabList) => (
+            <div className="border-b border-outline px-5 pb-4 pt-5">
+              <div className="flex items-start justify-between gap-3">
+                <h2
+                  id={titleId}
+                  className="truncate text-base font-semibold tracking-tight text-ink"
+                  title={`${mode === 'cross_table_sum' ? 'Configure Cross-Table Sum' : 'Configure Algebraic Formula'} — ${tableRule.table_name}.${columnRule.column}`}
+                >
+                  {mode === 'cross_table_sum'
+                    ? `Configure Cross-Table Sum — ${tableRule.table_name}.${columnRule.column}`
+                    : `Configure Algebraic Formula — ${tableRule.table_name}.${columnRule.column}`}
+                </h2>
+                <button
+                  ref={closeButtonRef}
+                  type="button"
+                  onClick={handleRequestClose}
+                  aria-label="Close numeric rule drawer"
+                  className="rounded-md p-1 text-ink-muted transition-colors hover:bg-surface-muted hover:text-ink"
+                >
+                  <X className="h-4 w-4" aria-hidden="true" />
+                </button>
+              </div>
 
-          {/* Segmented mode toggle */}
-          <div
-            role="tablist"
-            aria-label="Numeric rule mode"
-            className="mt-3 inline-flex rounded-lg border border-outline bg-surface-muted p-0.5"
-          >
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'cross_table_sum'}
-              disabled={!editable && mode !== 'cross_table_sum'}
-              onClick={() => editable && setMode('cross_table_sum')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-all ${
-                mode === 'cross_table_sum'
-                  ? 'bg-white text-ink shadow-xs'
-                  : 'text-ink-muted hover:text-ink'
-              }`}
+              <div className="mt-3">{tabList}</div>
+            </div>
+          )}
+          renderPanel={(tabId) => (
+            <NumericRuleEditorSection
+              policyId={policyId}
+              snapshotId={snapshotId}
+              environment={environment}
+              tableRule={tableRule}
+              columnRule={columnRule}
+              mode={tabId}
+              values={draftValues}
+              joinOptions={joinOptions}
+              childNumericColumns={childNumericColumns}
+              parentCatalogColumns={parentCatalogColumns}
+              algebraicValidation={algebraicValidation}
+              crossTableValidation={crossTableValidation}
+              editable={editable}
+              canPreview={canPreview}
+              showLivePreview
+              showRefreshHint
+              previewRefreshNonce={previewRefreshNonce}
+              onPreviewFetchingChange={setPreviewFetching}
+              exprInputRef={exprInputRef}
+              onChangeValues={handleChangeValues}
+              onSelectChildTable={handleChildTableChange}
+              onSelectJoin={handleJoinChange}
+            />
+          )}
+          renderPanelsContainer={(panels) => (
+            <ScrollableRegion
+              axis="y"
+              ariaLabelledBy={titleId}
+              className="flex-1 space-y-5 px-5 py-4"
             >
-              <Sigma className="h-3.5 w-3.5" aria-hidden="true" />
-              Cross-Table Sum
-            </button>
-            <button
-              type="button"
-              role="tab"
-              aria-selected={mode === 'algebraic'}
-              disabled={!editable && mode !== 'algebraic'}
-              onClick={() => editable && setMode('algebraic')}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium transition-all ${
-                mode === 'algebraic'
-                  ? 'bg-white text-ink shadow-xs'
-                  : 'text-ink-muted hover:text-ink'
-              }`}
-            >
-              <Calculator className="h-3.5 w-3.5" aria-hidden="true" />
-              Algebraic
-            </button>
-          </div>
-        </div>
-
-        {/* Scrollable body */}
-        <ScrollableRegion ariaLabelledBy={titleId} className="flex-1 space-y-5 px-5 py-4">
-          <NumericRuleEditorSection
-            policyId={policyId}
-            snapshotId={snapshotId}
-            environment={environment}
-            tableRule={tableRule}
-            columnRule={columnRule}
-            mode={mode}
-            values={draftValues}
-            joinOptions={joinOptions}
-            childNumericColumns={childNumericColumns}
-            parentCatalogColumns={parentCatalogColumns}
-            algebraicValidation={algebraicValidation}
-            crossTableValidation={crossTableValidation}
-            editable={editable}
-            canPreview={canPreview}
-            showLivePreview
-            showRefreshHint
-            previewRefreshNonce={previewRefreshNonce}
-            onPreviewFetchingChange={setPreviewFetching}
-            exprInputRef={exprInputRef}
-            onChangeValues={handleChangeValues}
-            onSelectChildTable={handleChildTableChange}
-            onSelectJoin={handleJoinChange}
-          />
-        </ScrollableRegion>
+              {panels}
+            </ScrollableRegion>
+          )}
+        />
 
         {/* Sticky footer */}
         <div className="flex items-center justify-between border-t border-outline bg-white px-5 py-3.5">
@@ -414,17 +444,18 @@ export function NumericRuleDrawer({
       </SlideOverDrawer>
 
       <UnsavedChangesDialog
-        open={unsavedOpen}
+        open={isUnsavedDialogVisible}
         title="Discard numeric rule changes?"
         description="You have unsaved changes to this numeric rule configuration."
+        discardLabel="Discard changes"
+        saveLabel="Apply and close"
         canSave={isValid}
+        saveDisabledReason={saveDisabledReason}
         saving={false}
         saveError={null}
+        returnFocusRef={closeButtonRef}
         onStay={() => setUnsavedOpen(false)}
-        onSaveAndContinue={() => {
-          setUnsavedOpen(false);
-          handleApply();
-        }}
+        onSaveAndContinue={handleApply}
         onDiscard={() => {
           setUnsavedOpen(false);
           onClose();

@@ -2,6 +2,7 @@ import { Virtualizer, type Range, type Rect } from '@tanstack/react-virtual';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   createFocusPinnedRangeExtractor,
+  createPinnedRangeExtractor,
   measureDocumentOffsetTop,
   observeElementRectWithFallback,
   observeWindowRectWithFallback,
@@ -354,5 +355,48 @@ describe('createFocusPinnedRangeExtractor', () => {
   it('returns an empty array when range count is zero', () => {
     const emptyRange: Range = { startIndex: 0, endIndex: 0, overscan: 2, count: 0 };
     expect(createFocusPinnedRangeExtractor(() => 0)(emptyRange)).toEqual([]);
+  });
+});
+
+describe('createPinnedRangeExtractor', () => {
+  const baseRange: Range = {
+    startIndex: 10,
+    endIndex: 12,
+    overscan: 2,
+    count: 30,
+  };
+
+  it('matches defaultRangeExtractor when no pinned indices are provided', () => {
+    const extract = createPinnedRangeExtractor(() => []);
+    expect(extract(baseRange)).toEqual([8, 9, 10, 11, 12, 13, 14]);
+  });
+
+  it('inserts pinned indices before and after the visible range in ascending order without duplicates', () => {
+    const extract = createPinnedRangeExtractor(() => [25, 2, 10, 2, 25]);
+    expect(extract(baseRange)).toEqual([2, 8, 9, 10, 11, 12, 13, 14, 25]);
+  });
+
+  it('does not duplicate pinned indices already inside the visible or overscan range', () => {
+    const extract = createPinnedRangeExtractor(() => [8, 10, 14]);
+    expect(extract(baseRange)).toEqual([8, 9, 10, 11, 12, 13, 14]);
+  });
+
+  it('ignores null, undefined, out-of-bounds, and non-integer pinned indices', () => {
+    const extract = createPinnedRangeExtractor(() => [
+      null,
+      undefined,
+      -1,
+      30,
+      100,
+      Number.NaN,
+      2.5,
+      3,
+    ]);
+    expect(extract(baseRange)).toEqual([3, 8, 9, 10, 11, 12, 13, 14]);
+  });
+
+  it('returns an empty array when range count is zero', () => {
+    const emptyRange: Range = { startIndex: 0, endIndex: 0, overscan: 2, count: 0 };
+    expect(createPinnedRangeExtractor(() => [0, 1])(emptyRange)).toEqual([]);
   });
 });

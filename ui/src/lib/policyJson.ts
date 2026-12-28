@@ -59,6 +59,7 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'template',
   'algebraic',
   'cross_table_sum',
+  'continuous',
   'event_timestamps',
 ];
 
@@ -131,6 +132,8 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'dp_min_category_count',
   'template',
   'on_null_reference',
+  'epsilon',
+  'min_partition_size',
   'expression',
   'algebraic_on_null',
   'on_divide_by_zero',
@@ -947,6 +950,43 @@ function validateTransformParams(
       };
     }
     params.on_null_reference = raw.on_null_reference;
+  }
+  if (raw.epsilon !== undefined && raw.epsilon !== null) {
+    if (
+      typeof raw.epsilon !== 'number' ||
+      !Number.isFinite(raw.epsilon) ||
+      raw.epsilon < 0.1 ||
+      raw.epsilon > 10.0
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.epsilon for ${context}: expected a finite number between 0.1 and 10.0.`,
+      };
+    }
+    params.epsilon = raw.epsilon;
+  }
+  if (raw.min_partition_size !== undefined && raw.min_partition_size !== null) {
+    if (
+      typeof raw.min_partition_size !== 'number' ||
+      !Number.isInteger(raw.min_partition_size) ||
+      raw.min_partition_size < 2 ||
+      raw.min_partition_size > 10000
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.min_partition_size for ${context}: expected an integer between 2 and 10000.`,
+      };
+    }
+    params.min_partition_size = raw.min_partition_size;
+  }
+  if (
+    params.differential_privacy !== true &&
+    (params.epsilon !== undefined || params.min_partition_size !== undefined)
+  ) {
+    return {
+      ok: false,
+      error: `Invalid transform_params for ${context}: epsilon and min_partition_size require differential_privacy: true.`,
+    };
   }
   if (raw.expression !== undefined && raw.expression !== null) {
     if (typeof raw.expression !== 'string' || raw.expression.trim().length === 0) {

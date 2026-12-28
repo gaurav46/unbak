@@ -2689,13 +2689,15 @@ pub enum ColumnAction {
     Algebraic,
     /// Multi-wave cross-table sum aggregating a masked numeric child column into a parent column.
     CrossTableSum,
+    /// Two-pass partitioned multivariate Gaussian continuous numeric generator with optional Differential Privacy.
+    Continuous,
     /// Two-pass empirical temporal generator with optional linked sequences and sibling-column partitioning.
     EventTimestamps,
 }
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 26] = [
+    pub const ALL: [Self; 27] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -2721,6 +2723,7 @@ impl ColumnAction {
         Self::Template,
         Self::Algebraic,
         Self::CrossTableSum,
+        Self::Continuous,
         Self::EventTimestamps,
     ];
 
@@ -2752,6 +2755,7 @@ impl ColumnAction {
             Self::Template => "template",
             Self::Algebraic => "algebraic",
             Self::CrossTableSum => "cross_table_sum",
+            Self::Continuous => "continuous",
             Self::EventTimestamps => "event_timestamps",
         }
     }
@@ -3035,7 +3039,8 @@ pub struct TransformParams {
     /// `categorical` profiling (default: `1_024`, allowed range: `1..=10_000`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_partitions: Option<usize>,
-    /// Enable differential privacy (Laplace count noise and rare-category suppression) for `categorical` (default: `false`).
+    /// Enable differential privacy (Laplace noise and rare-category / small-partition suppression)
+    /// for `categorical` or `continuous` (default: `false`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub differential_privacy: Option<bool>,
     /// Optional differential privacy budget `epsilon` (`0.1..=10.0`, default: `1.0`) for `categorical`.
@@ -3050,6 +3055,12 @@ pub struct TransformParams {
     /// Behavior when a referenced sibling column value is `NULL` for `template` (`empty` or `propagate_null`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_null_reference: Option<NullReferenceBehavior>,
+    /// Privacy budget `epsilon` (`0.1..=10.0`, default `1.0`) for DP-enabled `continuous`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epsilon: Option<FiniteF64>,
+    /// Minimum partition size threshold (`2..=10_000`, default `25`) for DP-enabled `continuous`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_partition_size: Option<usize>,
     /// Arithmetic expression for `algebraic` (e.g. `"subtotal + tax - discount"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expression: Option<String>,
@@ -3141,6 +3152,9 @@ impl TransformParams {
             && self.dp_min_category_count.is_none()
             && self.template.is_none()
             && self.on_null_reference.is_none()
+            && self.differential_privacy.is_none()
+            && self.epsilon.is_none()
+            && self.min_partition_size.is_none()
             && self.expression.is_none()
             && self.algebraic_on_null.is_none()
             && self.on_divide_by_zero.is_none()
@@ -4232,6 +4246,45 @@ pub struct CategoricalPartitionPreviewSummary {
     pub smallest_group_size: usize,
 }
 
+/// Scrubbed pairwise Pearson correlation summary between two linked `continuous` columns.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContinuousCorrelationSummary {
+    /// First column name in the linked pair.
+    pub column_a: String,
+    /// Second column name in the linked pair.
+    pub column_b: String,
+    /// Fitted Pearson correlation coefficient in `[-1.0, 1.0]`.
+    pub correlation: FiniteF64,
+}
+
+/// Scrubbed distribution summary for a `continuous` column preview.
+///
+/// Contains only aggregate fitted moments, partition counts, and pairwise correlations — never
+/// raw source rows or raw partition keys.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ContinuousDistributionPreviewSummary {
+    /// Number of distinct partitions observed in the preview sample.
+    pub observed_partitions: usize,
+    /// Effective `max_partitions` cap configured for the column.
+    pub max_partitions: usize,
+    /// Number of partitions suppressed due to Differential Privacy `min_partition_size`.
+    pub suppressed_partitions: usize,
+    /// Fitted mean of the column (or `None` if all partitions were empty or suppressed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mean: Option<FiniteF64>,
+    /// Fitted standard deviation of the column (or `None` if all partitions were empty or suppressed).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub std_dev: Option<FiniteF64>,
+    /// Whether Differential Privacy was enabled when fitting the distribution.
+    pub differential_privacy: bool,
+    /// Privacy budget `epsilon` used when `differential_privacy` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub epsilon: Option<FiniteF64>,
+    /// Pairwise Pearson correlations with linked columns in the same `link_group`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub correlations: Vec<ContinuousCorrelationSummary>,
+}
+
 /// Scrubbed differential privacy summary for a differentially private `categorical` column preview.
 ///
 /// Contains only post-noise / public values (never exact pre-noise category counts or raw cell
@@ -4277,6 +4330,9 @@ pub struct ColumnPreviewResult {
     /// `partition_by` is non-empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition_summary: Option<CategoricalPartitionPreviewSummary>,
+    /// Scrubbed distribution summary when `action == ColumnAction::Continuous`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub continuous_summary: Option<ContinuousDistributionPreviewSummary>,
     /// Differential privacy rare-category suppression summary when `action == ColumnAction::Categorical`
     /// and `differential_privacy` is `true`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -4296,6 +4352,7 @@ impl fmt::Debug for ColumnPreviewResult {
             .field("dropped", &self.dropped)
             .field("warnings", &self.warnings)
             .field("partition_summary", &self.partition_summary)
+            .field("continuous_summary", &self.continuous_summary)
             .field("dp_summary", &self.dp_summary)
             .finish()
     }
@@ -8760,7 +8817,8 @@ mod tests {
                 ColumnAction::Template => 22,
                 ColumnAction::Algebraic => 23,
                 ColumnAction::CrossTableSum => 24,
-                ColumnAction::EventTimestamps => 25,
+                ColumnAction::Continuous => 25,
+                ColumnAction::EventTimestamps => 26,
             }
         }
 

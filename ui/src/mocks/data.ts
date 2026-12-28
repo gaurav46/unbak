@@ -1543,7 +1543,8 @@ export function validateTransformParams(
 
   const hasRedact = params.mask_char !== undefined || params.keep_last !== undefined;
   const hasTokenize = params.format_preserving !== undefined;
-  const hasFake = params.kind !== undefined || params.link_group !== undefined;
+  const hasFakeKind = params.kind !== undefined;
+  const hasLinkGroup = params.link_group !== undefined;
   const hasDateShift = params.max_days !== undefined || params.generalize_over_89 !== undefined;
   const hasGeneralize = params.mode !== undefined;
   const hasCast = params.target_type !== undefined;
@@ -1557,13 +1558,14 @@ export function validateTransformParams(
     params.default_rule !== undefined;
   const hasCharScrambleOnly = params.preserve_case !== undefined;
   const hasConsistent = params.consistent !== undefined;
+  const hasDifferentialPrivacy = params.differential_privacy !== undefined;
   const hasCategoricalOnly =
     params.max_categories !== undefined ||
-    params.differential_privacy !== undefined ||
     params.dp_epsilon !== undefined ||
     params.dp_min_category_count !== undefined;
   const hasPartitionParams =
     params.partition_by !== undefined || params.max_partitions !== undefined;
+  const hasContinuousOnly = params.epsilon !== undefined || params.min_partition_size !== undefined;
   const hasEventTimestampsOnly =
     params.sequence_group !== undefined || params.sequence_order !== undefined;
   const hasCustomCategorical = params.values !== undefined;
@@ -1588,8 +1590,11 @@ export function validateTransformParams(
   if (hasTokenize && action !== 'tokenize') {
     return `${context}: tokenize parameter (\`format_preserving\`) is only valid for action \`tokenize\`, not \`${action}\``;
   }
-  if (hasFake && action !== 'fake') {
-    return `${context}: fake parameters (\`kind\`, \`link_group\`) are only valid for action \`fake\`, not \`${action}\``;
+  if (hasFakeKind && action !== 'fake') {
+    return `${context}: fake parameter (\`kind\`) is only valid for action \`fake\`, not \`${action}\``;
+  }
+  if (hasLinkGroup && action !== 'fake' && action !== 'continuous') {
+    return `${context}: \`link_group\` parameter is only valid for \`fake\` or \`continuous\`, not \`${action}\``;
   }
   if (hasDateShift && action !== 'date_shift') {
     return `${context}: date_shift parameters (\`max_days\`, \`generalize_over_89\`) are only valid for action \`date_shift\`, not \`${action}\``;
@@ -1617,11 +1622,12 @@ export function validateTransformParams(
     action !== 'character_scramble' &&
     action !== 'noise' &&
     action !== 'categorical' &&
+    action !== 'continuous' &&
     action !== 'custom_categorical' &&
     action !== 'random_number' &&
     action !== 'event_timestamps'
   ) {
-    return `${context}: \`consistent\` parameter is only valid for \`character_scramble\`, \`noise\`, \`categorical\`, \`custom_categorical\`, \`random_number\`, or \`event_timestamps\`, not \`${action}\``;
+    return `${context}: \`consistent\` parameter is only valid for \`character_scramble\`, \`noise\`, \`categorical\`, \`continuous\`, \`custom_categorical\`, \`random_number\`, or \`event_timestamps\`, not \`${action}\``;
   }
   if (hasRegexMask && action !== 'regex_mask') {
     return `${context}: regex_mask parameters (\`regex_rules\`, \`replace_all\`, \`on_no_match\`) are only valid for action \`regex_mask\`, not \`${action}\``;
@@ -1632,8 +1638,13 @@ export function validateTransformParams(
   if (hasNoiseOnly && action !== 'noise') {
     return `${context}: noise parameters (\`noise_mode\`, \`scale\`) are only valid for action \`noise\`, not \`${action}\``;
   }
-  if (hasRangeBounds && action !== 'noise' && action !== 'random_number') {
-    return `${context}: range parameters (\`min\`, \`max\`) are only valid for \`noise\` or \`random_number\`, not \`${action}\``;
+  if (
+    hasRangeBounds &&
+    action !== 'noise' &&
+    action !== 'random_number' &&
+    action !== 'continuous'
+  ) {
+    return `${context}: range parameters (\`min\`, \`max\`) are only valid for \`noise\`, \`random_number\`, or \`continuous\`, not \`${action}\``;
   }
   if (hasConstantOnly && action !== 'constant') {
     return `${context}: constant parameter (\`value\`) is only valid for action \`constant\`, not \`${action}\``;
@@ -1650,12 +1661,64 @@ export function validateTransformParams(
     action !== 'template' &&
     action !== 'algebraic' &&
     action !== 'cross_table_sum' &&
+    action !== 'continuous' &&
     action !== 'event_timestamps'
   ) {
-    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, \`random_number\`, \`template\`, \`algebraic\`, \`cross_table_sum\`, or \`event_timestamps\`, not \`${action}\``;
+    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, \`random_number\`, \`template\`, \`algebraic\`, \`cross_table_sum\`, \`continuous\`, or \`event_timestamps\`, not \`${action}\``;
   }
   if (hasTemplateOnly && action !== 'template') {
     return `${context}: template parameters (\`template\`, \`on_null_reference\`) are only valid for action \`template\`, not \`${action}\``;
+  }
+  if (hasDifferentialPrivacy && action !== 'categorical' && action !== 'continuous') {
+    return `${context}: \`differential_privacy\` parameter is only valid for \`categorical\` or \`continuous\`, not \`${action}\``;
+  }
+  if (hasContinuousOnly && action !== 'continuous') {
+    return `${context}: continuous parameters (\`epsilon\`, \`min_partition_size\`) are only valid for action \`continuous\`, not \`${action}\``;
+  }
+  if (action === 'continuous') {
+    if (
+      params.min !== undefined &&
+      params.min !== null &&
+      params.max !== undefined &&
+      params.max !== null &&
+      params.min >= params.max
+    ) {
+      return `${context}: \`continuous\` min (${params.min}) must be strictly less than max (${params.max})`;
+    }
+    if (params.differential_privacy === true) {
+      if (
+        params.min === undefined ||
+        params.min === null ||
+        params.max === undefined ||
+        params.max === null ||
+        !Number.isFinite(params.min) ||
+        !Number.isFinite(params.max) ||
+        !Number.isFinite((params.max - params.min) * (params.max - params.min))
+      ) {
+        return `${context}: \`continuous\` with \`differential_privacy\` requires finite \`min\` and \`max\` clip bounds`;
+      }
+      if (
+        params.epsilon !== undefined &&
+        params.epsilon !== null &&
+        (!Number.isFinite(params.epsilon) || params.epsilon < 0.1 || params.epsilon > 10.0)
+      ) {
+        return `${context}: \`continuous\` epsilon must be a finite number between 0.1 and 10.0`;
+      }
+      if (
+        params.min_partition_size !== undefined &&
+        params.min_partition_size !== null &&
+        (!Number.isInteger(params.min_partition_size) ||
+          params.min_partition_size < 2 ||
+          params.min_partition_size > 10000)
+      ) {
+        return `${context}: \`continuous\` min_partition_size must be an integer between 2 and 10000`;
+      }
+    } else if (
+      (params.epsilon !== undefined && params.epsilon !== null) ||
+      (params.min_partition_size !== undefined && params.min_partition_size !== null)
+    ) {
+      return `${context}: \`epsilon\` and \`min_partition_size\` require \`differential_privacy: true\``;
+    }
   }
   if (action === 'sequential_integer') {
     if (params.start !== undefined && params.start !== null && !Number.isInteger(params.start)) {
@@ -1713,10 +1776,15 @@ export function validateTransformParams(
     }
   }
   if (hasCategoricalOnly && action !== 'categorical') {
-    return `${context}: categorical parameters (\`max_categories\`, \`differential_privacy\`, \`dp_epsilon\`, \`dp_min_category_count\`) are only valid for action \`categorical\`, not \`${action}\``;
+    return `${context}: categorical parameters (\`max_categories\`, \`dp_epsilon\`, \`dp_min_category_count\`) are only valid for action \`categorical\`, not \`${action}\``;
   }
-  if (hasPartitionParams && action !== 'categorical' && action !== 'event_timestamps') {
-    return `${context}: partition parameters (\`partition_by\`, \`max_partitions\`) are only valid for \`categorical\` or \`event_timestamps\`, not \`${action}\``;
+  if (
+    hasPartitionParams &&
+    action !== 'categorical' &&
+    action !== 'continuous' &&
+    action !== 'event_timestamps'
+  ) {
+    return `${context}: partition parameters (\`partition_by\`, \`max_partitions\`) are only valid for \`categorical\`, \`continuous\`, or \`event_timestamps\`, not \`${action}\``;
   }
   if (hasEventTimestampsOnly && action !== 'event_timestamps') {
     return `${context}: event_timestamps parameters (\`sequence_group\`, \`sequence_order\`) are only valid for action \`event_timestamps\`, not \`${action}\``;

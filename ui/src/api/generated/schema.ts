@@ -2810,7 +2810,7 @@ export interface components {
             target_mode?: components["schemas"]["TargetMode"] | null;
         };
         /** @enum {string} */
-        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "template" | "algebraic" | "cross_table_sum" | "event_timestamps";
+        ColumnAction: "keep" | "drop" | "null" | "redact" | "tokenize" | "fake" | "date_shift" | "generalize" | "cast" | "json_mask" | "xml_mask" | "html_mask" | "csv_mask" | "character_scramble" | "regex_mask" | "find_and_replace" | "noise" | "constant" | "categorical" | "custom_categorical" | "sequential_integer" | "random_number" | "template" | "algebraic" | "cross_table_sum" | "continuous" | "event_timestamps";
         ColumnFkInheritanceDto: {
             conflict_reason?: string | null;
             constraint_name: string;
@@ -2828,6 +2828,7 @@ export interface components {
             action: components["schemas"]["ColumnAction"];
             classification: components["schemas"]["ClassificationLabel"] | null;
             column: string;
+            continuous_summary?: components["schemas"]["ContinuousDistributionPreviewSummary"] | null;
             dp_summary?: components["schemas"]["CategoricalDpPreviewSummary"] | null;
             dropped: boolean;
             key_name: string | null;
@@ -2974,6 +2975,21 @@ export interface components {
             steps: components["schemas"]["ProbeStepResult"][];
             total_latency_ms: number;
             worker_id?: string | null;
+        };
+        ContinuousCorrelationSummary: {
+            column_a: string;
+            column_b: string;
+            correlation: number;
+        };
+        ContinuousDistributionPreviewSummary: {
+            correlations?: components["schemas"]["ContinuousCorrelationSummary"][];
+            differential_privacy: boolean;
+            epsilon?: number | null;
+            max_partitions: number;
+            mean?: number | null;
+            observed_partitions: number;
+            std_dev?: number | null;
+            suppressed_partitions: number;
         };
         CreateApiTokenRequest: {
             /** @enum {integer} */
@@ -4990,6 +5006,7 @@ export interface components {
             differential_privacy?: boolean | null;
             dp_epsilon?: number | null;
             dp_min_category_count?: number | null;
+            epsilon?: number | null;
             expression?: string | null;
             find?: string | null;
             foreign_key_name?: string | null;
@@ -5005,6 +5022,7 @@ export interface components {
             max_days?: number | null;
             max_partitions?: number | null;
             min?: number | null;
+            min_partition_size?: number | null;
             mode?: components["schemas"]["GeneralizeMode"] | null;
             noise_mode?: components["schemas"]["NoiseMode"] | null;
             on_divide_by_zero?: components["schemas"]["DivisionByZeroBehavior"] | null;

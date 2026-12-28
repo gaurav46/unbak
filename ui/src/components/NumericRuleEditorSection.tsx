@@ -813,7 +813,9 @@ export function NumericRuleEditorSection({
             <Select
               id={`${idPrefix}-child-col`}
               value={values.childColumn}
-              disabled={!editable || childNumericColumns.length === 0}
+              disabled={
+                !editable || (childNumericColumns.length === 0 && !hasSavedInvalidChildColumn)
+              }
               invalid={childColInvalid}
               aria-describedby={childColDescribedBy}
               onChange={(e) => onChangeValues({ childColumn: e.target.value })}
@@ -1008,14 +1010,13 @@ export function NumericRuleEditorSection({
           </div>
         </div>
       )}
-      <div id={warningsId}>
-        <LiveStatusRegion
-          tone="warning"
-          variant="compact"
-          message={warningMessage}
-          className="w-full"
-        />
-      </div>
+      <LiveStatusRegion
+        id={warningsId}
+        tone="warning"
+        variant="compact"
+        message={warningMessage}
+        className="w-full"
+      />
 
       {/* Live preview table */}
       {showLivePreview && (

@@ -16,8 +16,8 @@ use crate::model::{
     IncrementalReplicationMethod, IncrementalTableConfig, IncrementalWriteStrategy,
     NoMatchFallback, NullReferenceBehavior, ParseErrorFallback, PathMaskRule, PolicySpec,
     PolicyState, RegexMaskRule, RowRule, TableMode, TablePolicy, WalDeleteMode,
-    validate_custom_categories, validate_link_group, validate_max_categories,
-    validate_max_partitions, validate_sequence_group,
+    validate_continuous_dp_params, validate_custom_categories, validate_link_group,
+    validate_max_categories, validate_max_partitions, validate_sequence_group,
 };
 use crate::predicate::RowPredicate;
 use crate::regex_mask::{
@@ -304,7 +304,7 @@ impl PolicyCompiler {
         let mut output_columns = Vec::new();
         let mut required_key_refs = BTreeSet::new();
         let mut helper_cols = BTreeSet::new();
-        let mut link_groups: BTreeMap<String, (String, String, EntityType)> = BTreeMap::new();
+        let mut link_groups: BTreeMap<String, LinkGroupRegistration> = BTreeMap::new();
 
         for col_pol in &table_policy.columns {
             if !seen_cols.insert(col_pol.name.as_str()) {
@@ -365,6 +365,32 @@ impl PolicyCompiler {
                     group,
                     key_ref,
                     ent,
+                )?;
+            } else if let (
+                Some(group),
+                ColumnRule::Continuous {
+                    differential_privacy,
+                    epsilon,
+                    min_partition_size,
+                    consistent,
+                    key_ref,
+                    ..
+                },
+            ) = (link_group.as_deref(), &col_pol.rule)
+            {
+                register_continuous_link_group(
+                    &mut link_groups,
+                    &table_name,
+                    &col_pol.name,
+                    group,
+                    &partition_by_columns,
+                    *differential_privacy,
+                    epsilon.map(|e| e.get().to_bits()),
+                    *min_partition_size,
+                    *consistent,
+                    key_ref.as_deref(),
+                    entity_type.as_ref(),
+                    consistency_key_column.as_deref(),
                 )?;
             }
 
@@ -662,6 +688,32 @@ impl PolicyCompiler {
                             key_ref,
                             ent,
                         )?;
+                    } else if let (
+                        Some(group),
+                        ColumnRule::Continuous {
+                            differential_privacy,
+                            epsilon,
+                            min_partition_size,
+                            consistent,
+                            key_ref,
+                            ..
+                        },
+                    ) = (link_group.as_deref(), rule)
+                    {
+                        register_continuous_link_group(
+                            &mut link_groups,
+                            &table_name,
+                            column,
+                            group,
+                            &partition_by_columns,
+                            *differential_privacy,
+                            epsilon.map(|e| e.get().to_bits()),
+                            *min_partition_size,
+                            *consistent,
+                            key_ref.as_deref(),
+                            entity_type.as_ref(),
+                            consistency_key_column.as_deref(),
+                        )?;
                     }
 
                     enforce_lower_env_rule(
@@ -865,6 +917,31 @@ fn register_helpers_and_rewrite_rule(
             consistent_with: consistency_key_column.map(str::to_owned),
             preserve_nulls: *preserve_nulls,
         },
+        ColumnRule::Continuous {
+            max_partitions,
+            min,
+            max,
+            differential_privacy,
+            epsilon,
+            min_partition_size,
+            consistent,
+            key_ref,
+            preserve_nulls,
+            ..
+        } => ColumnRule::Continuous {
+            link_group,
+            partition_by: partition_by_columns,
+            max_partitions: *max_partitions,
+            min: *min,
+            max: *max,
+            differential_privacy: *differential_privacy,
+            epsilon: *epsilon,
+            min_partition_size: *min_partition_size,
+            consistent: *consistent,
+            key_ref: key_ref.clone(),
+            consistent_with: consistency_key_column.map(str::to_owned),
+            preserve_nulls: *preserve_nulls,
+        },
         other => other.clone(),
     }
 }
@@ -937,6 +1014,7 @@ fn is_lower_env_csv_mask_forbidden(
     validate_lower_env_csv_mask_rule(label, index_rules, default_rule, on_parse_error).is_err()
 }
 
+#[expect(clippy::too_many_lines)]
 fn map_semi_structured_error(
     table_name: &str,
     col_name: &str,
@@ -995,6 +1073,15 @@ fn map_semi_structured_error(
                 column: col_name.to_owned(),
                 reason: format!(
                     "`categorical` is forbidden at path_rules[{index}]; use `custom_categorical` instead"
+                ),
+            }
+        }
+        SemiStructuredValidationError::NestedContinuousForbidden { index, .. } => {
+            PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: format!(
+                    "`continuous` is forbidden at path_rules[{index}]; use `noise` or `random_number` instead"
                 ),
             }
         }
@@ -1085,6 +1172,16 @@ pub(crate) fn enforce_lower_env_rule(
             | ColumnRule::EventTimestamps { .. }
             | ColumnRule::Noise { .. }
             | ColumnRule::FindAndReplace { .. } => true,
+            ColumnRule::Continuous {
+                differential_privacy,
+                epsilon,
+                min_partition_size,
+                ..
+            } => !crate::model::is_lower_env_continuous_dp_allowed(
+                *differential_privacy,
+                epsilon.map(crate::model::FiniteF64::get),
+                *min_partition_size,
+            ),
             ColumnRule::Categorical {
                 differential_privacy,
                 dp_epsilon,
@@ -1136,6 +1233,7 @@ pub(crate) fn enforce_lower_env_rule(
             | ColumnRule::Redact { .. }
             | ColumnRule::Generalize { .. }
             | ColumnRule::Categorical { .. }
+            | ColumnRule::Continuous { .. }
             | ColumnRule::EventTimestamps { .. }
             | ColumnRule::Noise { .. }
             | ColumnRule::FindAndReplace { .. } => true,
@@ -1273,6 +1371,7 @@ fn validate_consistent_with(
 fn validate_categorical_partition_by(
     table_name: &str,
     col_name: &str,
+    rule_label: &str,
     partition_by: &[String],
     catalog_cols: &BTreeMap<&str, &ColumnMeta>,
     table_col_rules: &BTreeMap<&str, &ColumnRule>,
@@ -1288,8 +1387,9 @@ fn validate_categorical_partition_by(
             return Err(PolicyError::InvalidRule {
                 table: table_name.to_owned(),
                 column: col_name.to_owned(),
-                reason: "`categorical` `partition_by` entries must be non-empty column names"
-                    .to_owned(),
+                reason: format!(
+                    "`{rule_label}` `partition_by` entries must be non-empty column names"
+                ),
             });
         }
         if !catalog_cols.contains_key(trimmed) {
@@ -1303,7 +1403,7 @@ fn validate_categorical_partition_by(
                 table: table_name.to_owned(),
                 column: col_name.to_owned(),
                 reason: format!(
-                    "`categorical` `partition_by` cannot reference target column `{col_name}` itself"
+                    "`{rule_label}` `partition_by` cannot reference target column `{col_name}` itself"
                 ),
             });
         }
@@ -1312,7 +1412,7 @@ fn validate_categorical_partition_by(
                 table: table_name.to_owned(),
                 column: col_name.to_owned(),
                 reason: format!(
-                    "`categorical` `partition_by` contains duplicate column `{trimmed}`"
+                    "`{rule_label}` `partition_by` contains duplicate column `{trimmed}`"
                 ),
             });
         }
@@ -1323,7 +1423,7 @@ fn validate_categorical_partition_by(
                 table: table_name.to_owned(),
                 column: col_name.to_owned(),
                 reason: format!(
-                    "`categorical` `partition_by` column `{trimmed}` must use `keep`, `categorical`, or be omitted as a hidden source column"
+                    "`{rule_label}` `partition_by` column `{trimmed}` must use `keep`, `categorical`, or be omitted as a hidden source column"
                 ),
             });
         }
@@ -1522,6 +1622,7 @@ fn validate_categorical_partition_cycles(
     for col in output_columns {
         match &col.rule {
             ColumnRule::Categorical { partition_by, .. }
+            | ColumnRule::Continuous { partition_by, .. }
             | ColumnRule::EventTimestamps { partition_by, .. }
                 if !partition_by.is_empty() =>
             {
@@ -1536,6 +1637,7 @@ fn validate_categorical_partition_cycles(
     for cond in conditional_rules {
         match &cond.rule {
             ColumnRule::Categorical { partition_by, .. }
+            | ColumnRule::Continuous { partition_by, .. }
             | ColumnRule::EventTimestamps { partition_by, .. }
                 if !partition_by.is_empty() =>
             {
@@ -1564,7 +1666,7 @@ fn validate_categorical_partition_cycles(
                 table: table_name.to_owned(),
                 column: cycle_col.to_owned(),
                 reason: format!(
-                    "`categorical` `partition_by` dependency cycle detected involving column `{cycle_col}`"
+                    "`partition_by` dependency cycle detected involving column `{cycle_col}`"
                 ),
             });
         }
@@ -1673,41 +1775,177 @@ fn validate_date_shift(
     })
 }
 
+enum LinkGroupRegistration {
+    Fake {
+        first_col: String,
+        key_ref: String,
+        entity_type: EntityType,
+    },
+    Continuous {
+        first_col: String,
+        partition_by: Vec<String>,
+        differential_privacy: bool,
+        epsilon_bits: Option<u64>,
+        min_partition_size: Option<usize>,
+        consistent: bool,
+        key_ref: Option<String>,
+        entity_type: Option<EntityType>,
+        consistency_key_column: Option<String>,
+    },
+}
+
 fn register_link_group(
-    link_groups: &mut BTreeMap<String, (String, String, EntityType)>,
+    link_groups: &mut BTreeMap<String, LinkGroupRegistration>,
     table_name: &str,
     column_name: &str,
     group: &str,
     key_ref: &str,
     entity_type: &EntityType,
 ) -> Result<()> {
-    if let Some((first_col, expected_key_ref, expected_entity)) = link_groups.get(group) {
-        if key_ref != expected_key_ref {
-            return Err(PolicyError::InvalidRule {
-                table: table_name.to_owned(),
-                column: column_name.to_owned(),
-                reason: format!(
-                    "link_group `{group}` requires matching `key_ref` across all columns in the group: `{column_name}` uses `{key_ref}`, but `{first_col}` uses `{expected_key_ref}`"
-                ),
-            });
-        }
-        if entity_type != expected_entity {
-            return Err(PolicyError::InvalidRule {
-                table: table_name.to_owned(),
-                column: column_name.to_owned(),
-                reason: format!(
-                    "link_group `{group}` requires matching `entity_type` across all columns in the group: `{column_name}` uses `{entity_type}`, but `{first_col}` uses `{expected_entity}`"
-                ),
-            });
+    if let Some(existing) = link_groups.get(group) {
+        match existing {
+            LinkGroupRegistration::Fake {
+                first_col,
+                key_ref: expected_key_ref,
+                entity_type: expected_entity,
+            } => {
+                if key_ref != expected_key_ref {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: column_name.to_owned(),
+                        reason: format!(
+                            "link_group `{group}` requires matching `key_ref` across all columns in the group: `{column_name}` uses `{key_ref}`, but `{first_col}` uses `{expected_key_ref}`"
+                        ),
+                    });
+                }
+                if entity_type != expected_entity {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: column_name.to_owned(),
+                        reason: format!(
+                            "link_group `{group}` requires matching `entity_type` across all columns in the group: `{column_name}` uses `{entity_type}`, but `{first_col}` uses `{expected_entity}`"
+                        ),
+                    });
+                }
+            }
+            LinkGroupRegistration::Continuous { first_col, .. } => {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: column_name.to_owned(),
+                    reason: format!(
+                        "link_group `{group}` cannot mix `fake` column `{column_name}` with `continuous` column `{first_col}`"
+                    ),
+                });
+            }
         }
     } else {
         link_groups.insert(
             group.to_owned(),
-            (
-                column_name.to_owned(),
-                key_ref.to_owned(),
-                entity_type.clone(),
-            ),
+            LinkGroupRegistration::Fake {
+                first_col: column_name.to_owned(),
+                key_ref: key_ref.to_owned(),
+                entity_type: entity_type.clone(),
+            },
+        );
+    }
+    Ok(())
+}
+
+#[expect(clippy::too_many_arguments)]
+fn register_continuous_link_group(
+    link_groups: &mut BTreeMap<String, LinkGroupRegistration>,
+    table_name: &str,
+    column_name: &str,
+    group: &str,
+    partition_by: &[String],
+    differential_privacy: bool,
+    epsilon_bits: Option<u64>,
+    min_partition_size: Option<usize>,
+    consistent: bool,
+    key_ref: Option<&str>,
+    entity_type: Option<&EntityType>,
+    consistency_key_column: Option<&str>,
+) -> Result<()> {
+    if let Some(existing) = link_groups.get(group) {
+        match existing {
+            LinkGroupRegistration::Continuous {
+                first_col,
+                partition_by: expected_partition_by,
+                differential_privacy: expected_dp,
+                epsilon_bits: expected_eps,
+                min_partition_size: expected_min_part,
+                consistent: expected_consistent,
+                key_ref: expected_key_ref,
+                entity_type: expected_entity,
+                consistency_key_column: expected_consistency_col,
+            } => {
+                if partition_by != expected_partition_by.as_slice() {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: column_name.to_owned(),
+                        reason: format!(
+                            "link_group `{group}` requires matching `partition_by` across all `continuous` columns: `{column_name}` uses `{partition_by:?}`, but `{first_col}` uses `{expected_partition_by:?}`"
+                        ),
+                    });
+                }
+                if differential_privacy != *expected_dp {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: column_name.to_owned(),
+                        reason: format!(
+                            "link_group `{group}` requires matching `differential_privacy` across all `continuous` columns: `{column_name}` uses `{differential_privacy}`, but `{first_col}` uses `{expected_dp}`"
+                        ),
+                    });
+                }
+                if differential_privacy
+                    && (epsilon_bits != *expected_eps || min_partition_size != *expected_min_part)
+                {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: column_name.to_owned(),
+                        reason: format!(
+                            "link_group `{group}` requires matching `epsilon` and `min_partition_size` across all `continuous` columns (`{column_name}` differs from `{first_col}`)"
+                        ),
+                    });
+                }
+                if consistent != *expected_consistent
+                    || key_ref != expected_key_ref.as_deref()
+                    || entity_type != expected_entity.as_ref()
+                    || consistency_key_column != expected_consistency_col.as_deref()
+                {
+                    return Err(PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: column_name.to_owned(),
+                        reason: format!(
+                            "link_group `{group}` requires matching consistency settings (`consistent`, `key_ref`, `entity_type`, `consistent_with`) across all `continuous` columns (`{column_name}` differs from `{first_col}`)"
+                        ),
+                    });
+                }
+            }
+            LinkGroupRegistration::Fake { first_col, .. } => {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: column_name.to_owned(),
+                    reason: format!(
+                        "link_group `{group}` cannot mix `continuous` column `{column_name}` with `fake` column `{first_col}`"
+                    ),
+                });
+            }
+        }
+    } else {
+        link_groups.insert(
+            group.to_owned(),
+            LinkGroupRegistration::Continuous {
+                first_col: column_name.to_owned(),
+                partition_by: partition_by.to_vec(),
+                differential_privacy,
+                epsilon_bits,
+                min_partition_size,
+                consistent,
+                key_ref: key_ref.map(str::to_owned),
+                entity_type: entity_type.cloned(),
+                consistency_key_column: consistency_key_column.map(str::to_owned),
+            },
         );
     }
     Ok(())
@@ -2122,6 +2360,7 @@ fn validate_column_rule(
             let partition_by_columns = validate_categorical_partition_by(
                 table_name,
                 &col_meta.name,
+                "categorical",
                 partition_by,
                 catalog_cols,
                 table_col_rules,
@@ -2257,6 +2496,99 @@ fn validate_column_rule(
                 }
                 Ok(plain_rule(col_meta.logical_type.clone(), nullable))
             }
+        }
+        ColumnRule::Continuous {
+            link_group,
+            partition_by,
+            max_partitions,
+            min,
+            max,
+            differential_privacy,
+            epsilon,
+            min_partition_size,
+            consistent,
+            key_ref,
+            consistent_with,
+            preserve_nulls,
+        } => {
+            if !is_numeric_logical_type(&col_meta.logical_type) {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`continuous` requires a numeric column (Int8..Int64, UInt8, Float32, Float64, or Decimal), got `{}`",
+                        col_meta.logical_type
+                    ),
+                });
+            }
+            if let (Some(lo), Some(hi)) = (min, max)
+                && lo.get() >= hi.get()
+            {
+                return Err(PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!(
+                        "`continuous` requires `min < max`, got min={} and max={}",
+                        lo.get(),
+                        hi.get()
+                    ),
+                });
+            }
+            validate_max_partitions(*max_partitions).map_err(|reason| {
+                PolicyError::InvalidRule {
+                    table: table_name.to_owned(),
+                    column: col_meta.name.clone(),
+                    reason: format!("`continuous` {reason}"),
+                }
+            })?;
+            validate_continuous_dp_params(
+                *differential_privacy,
+                epsilon.map(crate::model::FiniteF64::get),
+                *min_partition_size,
+                min.map(crate::model::FiniteF64::get),
+                max.map(crate::model::FiniteF64::get),
+            )
+            .map_err(|reason| PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_meta.name.clone(),
+                reason,
+            })?;
+            let validated_link_group =
+                match link_group.as_deref() {
+                    Some(raw) => Some(validate_link_group(raw).map_err(|reason| {
+                        PolicyError::InvalidRule {
+                            table: table_name.to_owned(),
+                            column: col_meta.name.clone(),
+                            reason: reason.to_owned(),
+                        }
+                    })?),
+                    None => None,
+                };
+            let partition_by_columns = validate_categorical_partition_by(
+                table_name,
+                &col_meta.name,
+                "continuous",
+                partition_by,
+                catalog_cols,
+                table_col_rules,
+            )?;
+            let mut validated = validate_optional_consistent_key(
+                table_name,
+                col_meta,
+                "continuous",
+                *consistent,
+                key_ref.as_deref(),
+                consistent_with.as_deref(),
+                entity_override,
+                default_entity,
+                entity_keys,
+                catalog_cols,
+                required_key_refs,
+            )?;
+            validated.nullable = (col_meta.nullable && *preserve_nulls) || *differential_privacy;
+            validated.link_group = validated_link_group;
+            validated.partition_by_columns = partition_by_columns;
+            Ok(validated)
         }
         ColumnRule::Template {
             template,
@@ -3093,6 +3425,9 @@ fn validate_composite_leaf_rule(
         }
         ColumnRule::Categorical { .. } => {
             unreachable!("nested categorical rules are rejected by leaf validation")
+        }
+        ColumnRule::Continuous { .. } => {
+            unreachable!("nested continuous rules are rejected by leaf validation")
         }
         ColumnRule::EventTimestamps { .. } => {
             unreachable!("nested event_timestamps rules are rejected by leaf validation")

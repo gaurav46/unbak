@@ -4265,7 +4265,7 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template", "algebraic", "cross_table_sum", "event_timestamps"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template", "algebraic", "cross_table_sum", "continuous", "event_timestamps"] }),
     );
     add(
         "NoiseMode",
@@ -4671,6 +4671,14 @@ fn build_schemas() -> Value {
         );
         props.insert(
             "dp_min_category_count".to_owned(),
+            json!({ "type": ["integer", "null"], "minimum": 2, "maximum": 10000 }),
+        );
+        props.insert(
+            "epsilon".to_owned(),
+            json!({ "type": ["number", "null"], "minimum": 0.1, "maximum": 10.0 }),
+        );
+        props.insert(
+            "min_partition_size".to_owned(),
             json!({ "type": ["integer", "null"], "minimum": 2, "maximum": 10000 }),
         );
     }
@@ -5446,6 +5454,43 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "ContinuousCorrelationSummary",
+        json!({
+            "type": "object",
+            "required": ["column_a", "column_b", "correlation"],
+            "properties": {
+                "column_a": { "type": "string" },
+                "column_b": { "type": "string" },
+                "correlation": { "type": "number", "minimum": -1.0, "maximum": 1.0 }
+            }
+        }),
+    );
+    add(
+        "ContinuousDistributionPreviewSummary",
+        json!({
+            "type": "object",
+            "required": [
+                "observed_partitions",
+                "max_partitions",
+                "suppressed_partitions",
+                "differential_privacy"
+            ],
+            "properties": {
+                "observed_partitions": { "type": "integer", "minimum": 0 },
+                "max_partitions": { "type": "integer", "minimum": 1, "maximum": 10000 },
+                "suppressed_partitions": { "type": "integer", "minimum": 0 },
+                "mean": { "type": ["number", "null"] },
+                "std_dev": { "type": ["number", "null"], "minimum": 0 },
+                "differential_privacy": { "type": "boolean" },
+                "epsilon": { "type": ["number", "null"], "minimum": 0.1, "maximum": 10.0 },
+                "correlations": {
+                    "type": "array",
+                    "items": ref_schema("ContinuousCorrelationSummary")
+                }
+            }
+        }),
+    );
+    add(
         "CategoricalDpPreviewSummary",
         json!({
             "type": "object",
@@ -5489,6 +5534,7 @@ fn build_schemas() -> Value {
                 "dropped": { "type": "boolean" },
                 "warnings": { "type": "array", "items": { "type": "string" } },
                 "partition_summary": { "anyOf": [ref_schema("CategoricalPartitionPreviewSummary"), { "type": "null" }] },
+                "continuous_summary": { "anyOf": [ref_schema("ContinuousDistributionPreviewSummary"), { "type": "null" }] },
                 "dp_summary": { "anyOf": [ref_schema("CategoricalDpPreviewSummary"), { "type": "null" }] }
             }
         }),
