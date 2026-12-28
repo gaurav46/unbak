@@ -13350,7 +13350,7 @@ export const handlers: HttpHandler[] = [
     const diagnosticExpired =
       diagnosticEnabled && Number.isFinite(expiresMs) && expiresMs <= Date.now();
     const buf = ensureMockRunLogs(run, mode);
-    if (mode === 'diagnostic') {
+    if (mode === 'diagnostic' && diagnosticEnabled && !diagnosticExpired) {
       await appendMockAuditEntry(state, {
         actor_id: caller.id,
         actor_role: primaryRoleOf(caller),
