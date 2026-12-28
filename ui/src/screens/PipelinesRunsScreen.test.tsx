@@ -15782,4 +15782,417 @@ describe('PipelinesRunsScreen', () => {
     expect(shiftedRowOneTop).toBeGreaterThan(initialRowOneTop);
     expect(shiftedRowOneTop).toBeGreaterThan(expandedRowZeroTop);
   });
+
+  it('keeps EditPipelineForm and InlineScheduleEditor mounted with draft values when scrolling past PIPELINE_GRID_OVERSCAN rows', async () => {
+    const user = userEvent.setup();
+    const baseState = createInitialMockState();
+    const templatePipeline = baseState.pipelines.find((p) => p.id === PIPELINE_CLINICAL)!;
+    const totalPipelines = 60;
+    const manyPipelines: Pipeline[] = Array.from({ length: totalPipelines }, (_, index) => ({
+      ...templatePipeline,
+      id: `00000000-0000-4000-8098-${String(index + 1).padStart(12, '0')}`,
+      name: `pipeline-pin-${String(index + 1).padStart(3, '0')}`,
+    }));
+
+    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(manyPipelines)));
+
+    const scrollYDescriptor = Object.getOwnPropertyDescriptor(window, 'scrollY');
+    let mockScrollY = 0;
+    Object.defineProperty(window, 'scrollY', {
+      configurable: true,
+      get: () => mockScrollY,
+    });
+
+    const scrollToOffset = (offset: number) => {
+      mockScrollY = offset;
+      act(() => {
+        window.dispatchEvent(new Event('scroll'));
+      });
+    };
+
+    try {
+      renderAppAs('riley.operator', 'pipelines');
+      await screen.findByRole('heading', { name: 'pipeline-pin-001' });
+
+      const firstId = manyPipelines[0]!.id;
+      const thirdId = manyPipelines[2]!.id;
+      const firstCard = screen.getByTestId(`pipeline-card-${firstId}`);
+
+      // Open EditPipelineForm on row 0 and make an unsaved draft edit.
+      await user.click(within(firstCard).getByRole('button', { name: 'Edit pipeline-pin-001' }));
+      const editForm = within(firstCard).getByRole('form', {
+        name: /edit pipeline pipeline-pin-001/i,
+      });
+      const nameInput = within(editForm).getByLabelText(/pipeline name/i);
+      await user.clear(nameInput);
+      await user.type(nameInput, 'pipeline-pin-001-unsaved');
+
+      // Scroll far past PIPELINE_GRID_OVERSCAN rows.
+      scrollToOffset(4000);
+
+      await waitFor(() => {
+        expect(screen.queryByTestId(`pipeline-card-${thirdId}`)).not.toBeInTheDocument();
+      });
+
+      // Pinned row 0 stays mounted exactly once at its virtual translateY offset with unsaved input intact.
+      const matchingFirstCards = screen.getAllByTestId(`pipeline-card-${firstId}`);
+      expect(matchingFirstCards).toHaveLength(1);
+      const pinnedRowWrapper = matchingFirstCards[0]!.closest(
+        '[data-row-index="0"]',
+      ) as HTMLElement;
+      expect(pinnedRowWrapper).not.toBeNull();
+      expect(pinnedRowWrapper.style.transform).toBe('translateY(0px)');
+      expect(within(matchingFirstCards[0]!).getByLabelText(/pipeline name/i)).toHaveValue(
+        'pipeline-pin-001-unsaved',
+      );
+
+      // Scroll back to top, cancel EditPipelineForm, and test InlineScheduleEditor pinning.
+      scrollToOffset(0);
+      await user.click(within(matchingFirstCards[0]!).getByRole('button', { name: /^cancel$/i }));
+      await waitFor(() => {
+        expect(
+          within(screen.getByTestId(`pipeline-card-${firstId}`)).queryByRole('form', {
+            name: /edit pipeline pipeline-pin-001/i,
+          }),
+        ).not.toBeInTheDocument();
+      });
+
+      const refreshedFirstCard = screen.getByTestId(`pipeline-card-${firstId}`);
+      await user.click(within(refreshedFirstCard).getByRole('button', { name: /schedule/i }));
+      const scheduleForm = within(refreshedFirstCard).getByRole('form', {
+        name: /edit schedule for pipeline-pin-001/i,
+      });
+      const warnCountInput = within(scheduleForm).getByLabelText(/warn after failures/i);
+      await user.clear(warnCountInput);
+      await user.type(warnCountInput, '42');
+
+      scrollToOffset(4000);
+
+      await waitFor(() => {
+        expect(screen.queryByTestId(`pipeline-card-${thirdId}`)).not.toBeInTheDocument();
+      });
+      const pinnedScheduleCards = screen.getAllByTestId(`pipeline-card-${firstId}`);
+      expect(pinnedScheduleCards).toHaveLength(1);
+      expect(within(pinnedScheduleCards[0]!).getByLabelText(/warn after failures/i)).toHaveValue(
+        42,
+      );
+    } finally {
+      if (scrollYDescriptor) {
+        Object.defineProperty(window, 'scrollY', scrollYDescriptor);
+      } else {
+        delete (window as unknown as Record<string, unknown>).scrollY;
+      }
+    }
+  });
+
+  it('preserves PipelineSyncStatusPanel tab, category filter, timeframe, and timelineOffset when clicking a run link scrolls past overscan', async () => {
+    const user = userEvent.setup();
+    const baseState = createInitialMockState();
+    const templatePipeline = baseState.pipelines.find((p) => p.id === PIPELINE_CLINICAL)!;
+    const sampleRunId = '00000000-0000-4000-800c-000000000001';
+    const totalPipelines = 60;
+    const manyPipelines: Pipeline[] = Array.from({ length: totalPipelines }, (_, index) => ({
+      ...templatePipeline,
+      id:
+        index === 0
+          ? PIPELINE_CLINICAL
+          : `00000000-0000-4000-8097-${String(index + 1).padStart(12, '0')}`,
+      name:
+        index === 0 ? templatePipeline.name : `pipeline-sync-${String(index + 1).padStart(3, '0')}`,
+    }));
+
+    const makeTimelineItems = (offset: number, count: number) =>
+      Array.from({ length: count }, (_, idx) => {
+        const seq = offset + idx + 1;
+        return {
+          id: `evt-${seq}`,
+          action: 'run.committed',
+          category: 'run' as const,
+          occurred_at: new Date(Date.UTC(2026, 11, 20, 12, 0, 0) - seq * 60_000).toISOString(),
+          actor_display: 'riley.operator',
+          actor_role: 'operator',
+          summary: `Run #${seq} committed`,
+          run_id: sampleRunId,
+          metadata: {},
+        };
+      });
+
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () => HttpResponse.json(manyPipelines)),
+      http.get(`${API_BASE}/pipelines/:id/timeline`, ({ request }) => {
+        const url = new URL(request.url);
+        const offset = Number(url.searchParams.get('offset') ?? '0');
+        const limit = Number(url.searchParams.get('limit') ?? '25');
+        const total = 35;
+        const remaining = Math.max(0, total - offset);
+        const count = Math.min(limit, remaining);
+        return HttpResponse.json({
+          items: makeTimelineItems(offset, count),
+          total,
+          limit,
+          offset,
+          has_more: offset + count < total,
+        });
+      }),
+    );
+
+    const scrollYDescriptor = Object.getOwnPropertyDescriptor(window, 'scrollY');
+    let mockScrollY = 0;
+    Object.defineProperty(window, 'scrollY', {
+      configurable: true,
+      get: () => mockScrollY,
+    });
+
+    try {
+      renderAppAs('riley.operator', 'pipelines');
+      await screen.findByRole('heading', { name: templatePipeline.name });
+
+      const firstCard = screen.getByTestId(`pipeline-card-${PIPELINE_CLINICAL}`);
+      const thirdId = manyPipelines[2]!.id;
+
+      // Expand PipelineSyncStatusPanel and configure Timeline tab, category, timeframe, and page 2.
+      await user.click(
+        within(firstCard).getByTestId(`pipeline-status-toggle-${PIPELINE_CLINICAL}`),
+      );
+      const timelineTab = await within(firstCard).findByRole('tab', { name: /timeline/i });
+      await user.click(timelineTab);
+
+      const runsChip = await within(firstCard).findByTestId(
+        `pipeline-timeline-filter-run-${PIPELINE_CLINICAL}`,
+      );
+      await user.click(runsChip);
+
+      const timeframeSelect = within(firstCard).getByTestId(
+        `pipeline-timeline-timeframe-${PIPELINE_CLINICAL}`,
+      );
+      await user.selectOptions(timeframeSelect, '30d');
+
+      const nextButton = await within(firstCard).findByTestId(
+        `pipeline-timeline-next-${PIPELINE_CLINICAL}`,
+      );
+      await waitFor(() => expect(nextButton).not.toHaveAttribute('aria-disabled', 'true'));
+      await user.click(nextButton);
+
+      await waitFor(() => {
+        expect(
+          within(firstCard).getByTestId(`pipeline-timeline-pagination-${PIPELINE_CLINICAL}`),
+        ).toHaveTextContent('Showing 26–35 of 35 events');
+      });
+
+      // Click a run link inside the timeline and simulate the resulting window scroll past overscan.
+      const viewRunButton = await within(firstCard).findByTestId('timeline-view-run-evt-26');
+      await user.click(viewRunButton);
+      mockScrollY = 4000;
+      act(() => {
+        window.dispatchEvent(new Event('scroll'));
+      });
+
+      await waitFor(() => {
+        expect(screen.queryByTestId(`pipeline-card-${thirdId}`)).not.toBeInTheDocument();
+      });
+
+      // No dirty-guard dialog blocks selectRunFromSummary, and every panel filter/offset survives.
+      expect(screen.queryByRole('dialog', { name: /unsaved/i })).not.toBeInTheDocument();
+      const pinnedCard = screen.getByTestId(`pipeline-card-${PIPELINE_CLINICAL}`);
+      expect(within(pinnedCard).getByRole('tab', { name: /timeline/i })).toHaveAttribute(
+        'aria-selected',
+        'true',
+      );
+      expect(
+        within(pinnedCard).getByTestId(`pipeline-timeline-filter-run-${PIPELINE_CLINICAL}`),
+      ).toHaveAttribute('aria-pressed', 'true');
+      expect(
+        within(pinnedCard).getByTestId(`pipeline-timeline-timeframe-${PIPELINE_CLINICAL}`),
+      ).toHaveValue('30d');
+      expect(
+        within(pinnedCard).getByTestId(`pipeline-timeline-pagination-${PIPELINE_CLINICAL}`),
+      ).toHaveTextContent('Showing 26–35 of 35 events');
+    } finally {
+      if (scrollYDescriptor) {
+        Object.defineProperty(window, 'scrollY', scrollYDescriptor);
+      } else {
+        delete (window as unknown as Record<string, unknown>).scrollY;
+      }
+    }
+  });
+
+  it('registers WorkspaceDirtyGuard for EditPipelineForm and prompts UnsavedChangesDialog on navigation, target switch, and filter exclusion', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    const clinicalCard = screen.getByTestId(`pipeline-card-${PIPELINE_CLINICAL}`);
+    const claimsCard = screen.getByTestId(`pipeline-card-${PIPELINE_CLAIMS}`);
+
+    // Open EditPipelineForm and make an unsaved edit.
+    await user.click(
+      within(clinicalCard).getByRole('button', { name: 'Edit clinical-lowerenv-to-clickhouse' }),
+    );
+    const editForm = within(clinicalCard).getByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const nameInput = within(editForm).getByLabelText(/pipeline name/i);
+    await user.clear(nameInput);
+    await user.type(nameInput, 'clinical-unsaved-draft');
+
+    // 1. Screen navigation triggers UnsavedChangesDialog; Stay preserves edits.
+    await user.click(screen.getByRole('link', { name: /connections/i }));
+    const navDialog = await screen.findByRole('dialog', { name: /unsaved pipeline changes/i });
+    await user.click(within(navDialog).getByRole('button', { name: /stay/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /unsaved pipeline changes/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(within(clinicalCard).getByLabelText(/pipeline name/i)).toHaveValue(
+      'clinical-unsaved-draft',
+    );
+
+    // 2. Switching editor target to another pipeline triggers UnsavedChangesDialog; Stay preserves edits.
+    await user.click(
+      within(claimsCard).getByRole('button', { name: 'Edit claims-to-iceberg-lake' }),
+    );
+    const switchDialog = await screen.findByRole('dialog', { name: /unsaved pipeline changes/i });
+    await user.click(within(switchDialog).getByRole('button', { name: /stay/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /unsaved pipeline changes/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(within(clinicalCard).getByLabelText(/pipeline name/i)).toHaveValue(
+      'clinical-unsaved-draft',
+    );
+
+    // 3. Search filter excluding the edited pipeline triggers UnsavedChangesDialog; Stay keeps search empty.
+    const searchInput = screen.getByRole('searchbox', { name: /search pipelines/i });
+    await user.type(searchInput, 'z');
+    const filterDialog = await screen.findByRole('dialog', { name: /unsaved pipeline changes/i });
+    await user.click(within(filterDialog).getByRole('button', { name: /stay/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /unsaved pipeline changes/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(searchInput).toHaveValue('');
+    expect(within(clinicalCard).getByLabelText(/pipeline name/i)).toHaveValue(
+      'clinical-unsaved-draft',
+    );
+
+    // 4. Explicit Cancel clears dirty guard immediately (subsequent search does not prompt).
+    await user.click(within(clinicalCard).getByRole('button', { name: /^cancel$/i }));
+    await user.type(searchInput, 'z');
+    expect(
+      screen.queryByRole('dialog', { name: /unsaved pipeline changes/i }),
+    ).not.toBeInTheDocument();
+    await user.clear(searchInput);
+
+    // 5. Successful save clears dirty guard immediately.
+    const refreshedClinicalCard = await screen.findByTestId(`pipeline-card-${PIPELINE_CLINICAL}`);
+    await user.click(
+      within(refreshedClinicalCard).getByRole('button', {
+        name: 'Edit clinical-lowerenv-to-clickhouse',
+      }),
+    );
+    const editFormForSave = within(refreshedClinicalCard).getByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const saveNameInput = within(editFormForSave).getByLabelText(/pipeline name/i);
+    await user.clear(saveNameInput);
+    await user.type(saveNameInput, 'clinical-saved-name');
+    await user.click(within(editFormForSave).getByRole('button', { name: /save changes/i }));
+    await screen.findByRole('heading', { name: 'clinical-saved-name' });
+
+    // 6. Deleting the actively edited pipeline clears dirty guard immediately.
+    const idleCard = screen.getByTestId(`pipeline-card-${PIPELINE_CLAIMS}`);
+    await user.click(within(idleCard).getByRole('button', { name: 'Edit claims-to-iceberg-lake' }));
+    const editFormForDelete = within(idleCard).getByRole('form', {
+      name: /edit pipeline claims-to-iceberg-lake/i,
+    });
+    const deleteDraftInput = within(editFormForDelete).getByLabelText(/pipeline name/i);
+    await user.type(deleteDraftInput, '-dirty');
+
+    await user.click(
+      within(idleCard).getByRole('button', { name: 'Delete claims-to-iceberg-lake' }),
+    );
+    const deleteDialog = await screen.findByRole('dialog', { name: /delete pipeline/i });
+    await user.type(
+      within(deleteDialog).getByLabelText(/type claims-to-iceberg-lake to confirm/i),
+      'claims-to-iceberg-lake',
+    );
+    await user.click(within(deleteDialog).getByRole('button', { name: /delete pipeline/i }));
+    await waitFor(() => {
+      expect(screen.queryByTestId(`pipeline-card-${PIPELINE_CLAIMS}`)).not.toBeInTheDocument();
+    });
+
+    // Navigating away after deleting the edited pipeline must NOT prompt UnsavedChangesDialog.
+    await user.click(screen.getByRole('link', { name: /connections/i }));
+    expect(
+      screen.queryByRole('dialog', { name: /unsaved pipeline changes/i }),
+    ).not.toBeInTheDocument();
+    await screen.findByRole('heading', { level: 1, name: /connections & snapshots/i });
+  });
+
+  it('registers WorkspaceDirtyGuard for InlineScheduleEditor and supports Save & continue and Discard changes', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    const clinicalCard = screen.getByTestId(`pipeline-card-${PIPELINE_CLINICAL}`);
+    const claimsCard = screen.getByTestId(`pipeline-card-${PIPELINE_CLAIMS}`);
+
+    // Open InlineScheduleEditor, edit warning count, and switch targets via Save & continue.
+    await user.click(
+      within(clinicalCard).getByRole('button', {
+        name: /^(add|edit) schedule for clinical-lowerenv-to-clickhouse$/i,
+      }),
+    );
+    const scheduleForm = within(clinicalCard).getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    const warnCountInput = within(scheduleForm).getByLabelText(/warn after failures/i);
+    await user.clear(warnCountInput);
+    await user.type(warnCountInput, '15');
+
+    await user.click(
+      within(claimsCard).getByRole('button', { name: 'Edit claims-to-iceberg-lake' }),
+    );
+    const dialog = await screen.findByRole('dialog', { name: /unsaved schedule changes/i });
+    await user.click(within(dialog).getByRole('button', { name: /save & continue/i }));
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /unsaved schedule changes/i }),
+      ).not.toBeInTheDocument();
+    });
+    await within(screen.getByTestId(`pipeline-card-${PIPELINE_CLAIMS}`)).findByRole('form', {
+      name: /edit pipeline/i,
+    });
+
+    // Re-open InlineScheduleEditor, edit warning count, and filter out via Discard changes.
+    await user.click(
+      within(screen.getByTestId(`pipeline-card-${PIPELINE_CLINICAL}`)).getByRole('button', {
+        name: /^(add|edit) schedule for clinical-lowerenv-to-clickhouse$/i,
+      }),
+    );
+    const reopenedScheduleForm = within(
+      screen.getByTestId(`pipeline-card-${PIPELINE_CLINICAL}`),
+    ).getByRole('form', {
+      name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
+    });
+    const reopenedWarnInput = within(reopenedScheduleForm).getByLabelText(/warn after failures/i);
+    await user.clear(reopenedWarnInput);
+    await user.type(reopenedWarnInput, '18');
+
+    const searchInput = screen.getByRole('searchbox', { name: /search pipelines/i });
+    await user.type(searchInput, 'z');
+    const discardDialog = await screen.findByRole('dialog', { name: /unsaved schedule changes/i });
+    await user.click(within(discardDialog).getByRole('button', { name: /discard changes/i }));
+
+    await waitFor(() => {
+      expect(searchInput).toHaveValue('z');
+    });
+    expect(
+      screen.queryByRole('dialog', { name: /unsaved schedule changes/i }),
+    ).not.toBeInTheDocument();
+  });
 });

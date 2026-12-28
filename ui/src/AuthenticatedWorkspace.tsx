@@ -952,6 +952,8 @@ function AuthenticatedWorkspaceContent({
               onSelectRun={handleSelectRun}
               onSelectPipeline={handleSelectPipeline}
               onClearPolicy={handleClearPipelinePolicy}
+              onRegisterDirtyGuard={registerDirtyGuard}
+              onRequestNavigation={requestNavigation}
               onSelectScreen={handleSelectScreen}
               onNavigate={navigate}
             />
