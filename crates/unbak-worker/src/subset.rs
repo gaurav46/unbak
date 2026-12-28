@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, RwLock};
 
-use arrow_array::builder::BooleanBuilder;
+use arrow_array::builder::{BooleanBuilder, StringBuilder};
 use arrow_array::{
     Array, BinaryArray, BooleanArray, Date32Array, Date64Array, Decimal128Array,
     FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
@@ -3054,6 +3054,17 @@ struct WavePartitionTask {
 
 /// Appends opt-in provenance metadata columns (`_unbak_run_id` and `_unbak_extracted_at`)
 /// to every Arrow [`RecordBatch`] emitted for a table.
+///
+/// # Memory & [`ByteBudget`] accounting
+/// [`Transform::apply`] runs synchronously inside `WorkerRunner::execute_partition` while the
+/// input batch's `raw_permit` is held on the shared FIFO [`ByteBudget`], so it must not perform
+/// a nested blocking `acquire_cancellable` (which would deadlock the FIFO queue). Instead,
+/// `apply` builds both metadata columns directly in their final Arrow buffers without
+/// intermediate `Vec` allocations — using [`TimestampMicrosecondArray::from_value`] and a
+/// checked-capacity [`StringBuilder`] guarded against `usize` and Arrow `i32` offset overflow —
+/// and `WorkerRunner::execute_partition` immediately releases `raw_permit` and acquires a fresh
+/// [`BudgetPermit`] sized to `current.get_array_memory_size().max(1)` (which includes both
+/// appended metadata columns) before enqueuing the transformed batch to the sink.
 #[derive(Debug, Clone)]
 pub struct DestinationMetadataTransform {
     run_id: String,
@@ -3084,12 +3095,28 @@ impl Transform for DestinationMetadataTransform {
     fn apply(&self, batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
         let output_schema = self.output_schema(&batch.schema())?;
         let num_rows = batch.num_rows();
-        let run_id_array: Arc<dyn Array> =
-            Arc::new(StringArray::from(vec![self.run_id.as_str(); num_rows]));
-        let extracted_at_array: Arc<dyn Array> = Arc::new(TimestampMicrosecondArray::from(vec![
-            self.extracted_at_micros;
-            num_rows
-        ]));
+        let data_capacity = num_rows.checked_mul(self.run_id.len()).ok_or_else(|| {
+            Error::data(
+                "destination_metadata",
+                "run_id metadata buffer size overflow",
+            )
+        })?;
+        let _ = i32::try_from(data_capacity).map_err(|_| {
+            Error::data(
+                "destination_metadata",
+                "run_id metadata buffer exceeds Arrow i32 offset limit",
+            )
+        })?;
+
+        let mut run_id_builder = StringBuilder::with_capacity(num_rows, data_capacity);
+        for _ in 0..num_rows {
+            run_id_builder.append_value(&self.run_id);
+        }
+        let run_id_array: Arc<dyn Array> = Arc::new(run_id_builder.finish());
+        let extracted_at_array: Arc<dyn Array> = Arc::new(TimestampMicrosecondArray::from_value(
+            self.extracted_at_micros,
+            num_rows,
+        ));
 
         let mut columns = Vec::with_capacity(batch.num_columns().saturating_add(2));
         columns.extend_from_slice(batch.columns());
@@ -3097,7 +3124,7 @@ impl Transform for DestinationMetadataTransform {
         columns.push(extracted_at_array);
 
         RecordBatch::try_new(output_schema, columns)
-            .map_err(|err| Error::data("destination_metadata", err.to_string()))
+            .map_err(|err| Error::arrow("destination_metadata", &err))
     }
 }
 

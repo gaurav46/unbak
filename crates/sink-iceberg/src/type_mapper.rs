@@ -9,8 +9,7 @@ use arrow_schema::{Field, Schema, SchemaRef};
 use parquet::arrow::PARQUET_FIELD_ID_META_KEY;
 use serde::{Deserialize, Serialize};
 use unbak_core::{
-    DESTINATION_METADATA_EXTRACTED_AT_COLUMN, Error, Result, RunIdHyphenPolicy, TargetSchema,
-    WriteMode, validate_target_schema,
+    Error, Result, RunIdHyphenPolicy, TargetSchema, WriteMode, validate_target_schema,
 };
 use unbak_types::{LogicalType, TypeError, TypeMapper};
 
@@ -229,13 +228,7 @@ impl IcebergTypeMapper {
                 }
             };
             let required = !nullable;
-            let field_type = if field.name() == DESTINATION_METADATA_EXTRACTED_AT_COLUMN
-                && logical == LogicalType::TimestampMicrosecond
-            {
-                IcebergPrimitiveType::Timestamptz.as_iceberg_type()
-            } else {
-                self.to_sink_ddl(&logical, nullable)?
-            };
+            let field_type = self.to_sink_ddl(&logical, nullable)?;
 
             field_id_by_name.insert(field.name().as_str(), (id, required));
             fields.push(IcebergField {
@@ -708,7 +701,7 @@ mod tests {
         assert!(raw_iceberg.fields[2].required);
         assert_eq!(raw_iceberg.fields[3].id, 4);
         assert_eq!(raw_iceberg.fields[3].name, "_unbak_extracted_at");
-        assert_eq!(raw_iceberg.fields[3].field_type, "timestamptz");
+        assert_eq!(raw_iceberg.fields[3].field_type, "timestamp");
         assert!(raw_iceberg.fields[3].required);
 
         let annotated =
@@ -744,7 +737,7 @@ mod tests {
             );
             assert_eq!(iceberg.fields[3].id, 4);
             assert_eq!(iceberg.fields[3].name, "_unbak_extracted_at");
-            assert_eq!(iceberg.fields[3].field_type, "timestamptz");
+            assert_eq!(iceberg.fields[3].field_type, "timestamp");
             assert!(
                 !iceberg.fields[3].required,
                 "mode {mode:?} should keep _unbak_extracted_at optional"

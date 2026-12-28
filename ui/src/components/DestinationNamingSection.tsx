@@ -275,7 +275,7 @@ export function DestinationNamingSection({
   const metadataDescriptionId = `${idPrefix}-metadata-columns-description`;
   const previewHeadingId = `${idPrefix}-preview-heading`;
   const metadataRunIdType = sinkKind === 'iceberg' ? 'string' : 'String';
-  const metadataExtractedAtType = sinkKind === 'iceberg' ? 'timestamptz' : "DateTime64(6, 'UTC')";
+  const metadataExtractedAtType = sinkKind === 'iceberg' ? 'timestamp' : "DateTime64(6, 'UTC')";
   const previewTableRegionId = `${idPrefix}-preview-table-region`;
   const rowErrorsHeadingId = `${idPrefix}-row-errors-heading`;
   const rowErrorsListId = `${idPrefix}-row-errors-list`;

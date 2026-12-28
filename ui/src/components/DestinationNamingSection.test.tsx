@@ -1618,6 +1618,6 @@ describe('DestinationNamingSection', () => {
     );
     expect(screen.getByText('Includes 2 metadata columns per table')).toBeInTheDocument();
     expect(screen.getByText('string')).toBeInTheDocument();
-    expect(screen.getByText('timestamptz')).toBeInTheDocument();
+    expect(screen.getByText('timestamp')).toBeInTheDocument();
   });
 });
