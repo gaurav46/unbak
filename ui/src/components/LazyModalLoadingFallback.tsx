@@ -13,6 +13,8 @@ export interface LazyModalLoadingFallbackProps {
   returnFocusRef: RefObject<HTMLElement | null>;
   /** Callback invoked when the user cancels or dismisses the loading modal. */
   onClose: () => void;
+  /** Optional `id` applied directly to the `role="dialog"` container (e.g. for `aria-controls`). */
+  dialogId?: string;
 }
 
 export function LazyModalLoadingFallback({
@@ -20,6 +22,7 @@ export function LazyModalLoadingFallback({
   loadingLabel,
   returnFocusRef,
   onClose,
+  dialogId,
 }: LazyModalLoadingFallbackProps) {
   const titleId = useId();
   const cancelButtonRef = useRef<HTMLButtonElement | null>(null);
@@ -28,6 +31,7 @@ export function LazyModalLoadingFallback({
     <ModalDialog
       open={true}
       onClose={onClose}
+      dialogId={dialogId}
       labelledBy={titleId}
       initialFocusRef={cancelButtonRef}
       returnFocusRef={returnFocusRef}

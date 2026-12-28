@@ -10,6 +10,7 @@ import {
 function FallbackHarness({
   title,
   loadingLabel,
+  dialogId,
   onClose,
 }: Omit<LazyModalLoadingFallbackProps, 'returnFocusRef'>) {
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -24,6 +25,7 @@ function FallbackHarness({
         <LazyModalLoadingFallback
           title={title}
           loadingLabel={loadingLabel}
+          dialogId={dialogId}
           returnFocusRef={triggerRef}
           onClose={() => {
             onClose();
@@ -52,6 +54,22 @@ describe('LazyModalLoadingFallback', () => {
 
     const cancelButton = screen.getByRole('button', { name: 'Cancel' });
     expect(cancelButton).toHaveFocus();
+  });
+
+  it('applies dialogId to the dialog element when provided', () => {
+    render(
+      <FallbackHarness
+        title="Command palette"
+        loadingLabel="Loading command palette…"
+        dialogId="global-command-palette"
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(screen.getByRole('dialog', { name: 'Command palette' })).toHaveAttribute(
+      'id',
+      'global-command-palette',
+    );
   });
 
   it('renders a custom title when provided', () => {

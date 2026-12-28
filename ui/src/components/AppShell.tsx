@@ -25,6 +25,7 @@ import { useSchemaChangesSummary, useSystemStatus } from '../api/shellHooks';
 import { COMMAND_PALETTE_DIALOG_ID } from './commandPaletteConstants';
 import { CountBadge } from './CountBadge';
 import { DialogErrorBoundary } from './DialogErrorBoundary';
+import { LazyModalLoadingFallback } from './LazyModalLoadingFallback';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { hasOpenModalDialog, ModalDialog } from './ModalDialog';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
@@ -216,6 +217,12 @@ export function AppShell({
   const headerSearchButtonRef = useRef<HTMLButtonElement | null>(null);
   const commandPaletteShortcutTriggerRef = useRef<HTMLElement | null>(null);
   const commandPaletteRestoreFocusRef = useRef(true);
+  const commandPaletteReturnFocusRef =
+    commandPaletteOrigin === 'header'
+      ? headerSearchButtonRef
+      : commandPaletteOrigin === 'desktop'
+        ? desktopSearchButtonRef
+        : commandPaletteShortcutTriggerRef;
   const shortcutHint = isMacPlatform() ? '⌘K' : 'Ctrl+K';
 
   const openCommandPalette = (origin: 'desktop' | 'header' | null) => {
@@ -228,7 +235,6 @@ export function AppShell({
   };
 
   const closeCommandPalette = () => {
-    commandPaletteShortcutTriggerRef.current = null;
     setCommandPaletteOpen(false);
     setCommandPaletteOrigin(null);
   };
@@ -268,6 +274,7 @@ export function AppShell({
   useEffect(() => {
     if (!commandPaletteOpen) {
       GlobalCommandPalette.resetIfFailed();
+      commandPaletteShortcutTriggerRef.current = null;
     }
   }, [commandPaletteOpen]);
 
@@ -283,7 +290,6 @@ export function AppShell({
       }
       if (commandPaletteOpen) {
         event.preventDefault();
-        commandPaletteShortcutTriggerRef.current = null;
         commandPaletteRestoreFocusRef.current = true;
         setCommandPaletteOpen(false);
         setCommandPaletteOrigin(null);
@@ -1016,32 +1022,31 @@ export function AppShell({
           chunkDescription="This dialog could not be loaded after a brief network interruption. Your current screen and session are still intact."
           description="Something went wrong while opening this dialog. Your current screen and session are still intact."
           dismissLabel="Close"
-          returnFocusRef={
-            commandPaletteOrigin === 'header'
-              ? headerSearchButtonRef
-              : commandPaletteOrigin === 'desktop'
-                ? desktopSearchButtonRef
-                : undefined
-          }
+          dialogId={COMMAND_PALETTE_DIALOG_ID}
+          returnFocusRef={commandPaletteReturnFocusRef}
           onReset={() => {
             GlobalCommandPalette.reset();
           }}
           onDismiss={closeCommandPalette}
         >
-          <Suspense fallback={null}>
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                title="Opening dialog"
+                loadingLabel="Loading command palette…"
+                dialogId={COMMAND_PALETTE_DIALOG_ID}
+                returnFocusRef={commandPaletteReturnFocusRef}
+                onClose={closeCommandPalette}
+              />
+            }
+          >
             <GlobalCommandPalette
               open={true}
               onClose={closeCommandPalette}
               onNavigate={handleCommandPaletteNavigate}
               activeScreen={activeScreen}
               permissions={user.permissions}
-              returnFocusRef={
-                commandPaletteOrigin === 'header'
-                  ? headerSearchButtonRef
-                  : commandPaletteOrigin === 'desktop'
-                    ? desktopSearchButtonRef
-                    : undefined
-              }
+              returnFocusRef={commandPaletteReturnFocusRef}
               restoreFocusRef={commandPaletteRestoreFocusRef}
             />
           </Suspense>

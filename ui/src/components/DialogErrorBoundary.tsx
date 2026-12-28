@@ -18,6 +18,8 @@ export interface DialogErrorBoundaryProps {
   dismissLabel?: string;
   /** Optional fallback element to focus on close when the original trigger has unmounted. */
   returnFocusRef?: RefObject<HTMLElement | null>;
+  /** Optional `id` applied directly to the `role="dialog"` container (e.g. for `aria-controls`). */
+  dialogId?: string;
   /** Optional callback invoked when the user clicks Try again (e.g. resetting a lazy loader). */
   onReset?: () => void;
   /** Callback invoked when the user dismisses the recovery modal. */
@@ -35,6 +37,7 @@ interface DialogErrorFallbackProps {
   resetLabel: string;
   dismissLabel: string;
   returnFocusRef?: RefObject<HTMLElement | null>;
+  dialogId?: string;
   onReset: () => void;
   onDismiss: () => void;
 }
@@ -45,6 +48,7 @@ function DialogErrorFallback({
   resetLabel,
   dismissLabel,
   returnFocusRef,
+  dialogId,
   onReset,
   onDismiss,
 }: DialogErrorFallbackProps) {
@@ -56,6 +60,7 @@ function DialogErrorFallback({
     <ModalDialog
       open={true}
       onClose={onDismiss}
+      dialogId={dialogId}
       labelledBy={titleId}
       describedBy={descriptionId}
       initialFocusRef={dismissButtonRef}
@@ -135,6 +140,7 @@ export class DialogErrorBoundary extends Component<
       resetLabel = 'Try again',
       dismissLabel = 'Close',
       returnFocusRef,
+      dialogId,
     } = this.props;
 
     const effectiveDescription = this.state.isChunkLoad ? chunkDescription : description;
@@ -146,6 +152,7 @@ export class DialogErrorBoundary extends Component<
         resetLabel={resetLabel}
         dismissLabel={dismissLabel}
         returnFocusRef={returnFocusRef}
+        dialogId={dialogId}
         onReset={this.handleReset}
         onDismiss={this.handleDismiss}
       />

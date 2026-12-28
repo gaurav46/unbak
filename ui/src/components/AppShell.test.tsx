@@ -1277,6 +1277,7 @@ describe('AppShell sticky header offset', () => {
     const recoveryDialog = await screen.findByRole('dialog', {
       name: /unable to open command palette/i,
     });
+    expect(recoveryDialog).toHaveAttribute('id', 'global-command-palette');
     const alert = within(recoveryDialog).getByRole('alert');
     expect(attempts).toBe(MAX_LAZY_RETRIES + 1);
     expect(alert).toHaveTextContent(
@@ -1303,7 +1304,28 @@ describe('AppShell sticky header offset', () => {
     ).not.toBeInTheDocument();
     expect(sidebarSearchButton).toHaveFocus();
 
-    // Opening via Cmd+K and clicking Try again once connectivity recovers loads the palette in place.
+    // Opening via Cmd+K from a focused element and closing on failure restores focus via commandPaletteShortcutTriggerRef.
+    const catalogNavLink = screen.getByRole('link', { name: /catalog/i });
+    act(() => {
+      catalogNavLink.focus();
+    });
+    expect(catalogNavLink).toHaveFocus();
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    const shortcutFailureDialog = await screen.findByRole('dialog', {
+      name: /unable to open command palette/i,
+    });
+    await user.click(within(shortcutFailureDialog).getByRole('button', { name: 'Close' }));
+    expect(
+      screen.queryByRole('dialog', { name: /unable to open command palette/i }),
+    ).not.toBeInTheDocument();
+    expect(catalogNavLink).toHaveFocus();
+
+    // Opening via Cmd+K and clicking Try again once connectivity recovers loads the palette in place
+    // and restores focus to the shortcut trigger when later dismissed.
     act(() => {
       window.dispatchEvent(
         new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true, cancelable: true }),
@@ -1318,6 +1340,73 @@ describe('AppShell sticky header offset', () => {
 
     const paletteDialog = await screen.findByRole('dialog', { name: /command palette/i });
     expect(within(paletteDialog).getByRole('combobox')).toHaveFocus();
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: /command palette/i })).not.toBeInTheDocument();
+    expect(catalogNavLink).toHaveFocus();
+  });
+
+  it('mounts LazyModalLoadingFallback with matching aria-controls dialog id while GlobalCommandPalette loads and restores Cmd+K trigger focus', async () => {
+    resetAllLazyLoaders();
+    const user = userEvent.setup();
+
+    let resolveChunk: (() => void) | null = null;
+    setLazyImportInterceptor((id, importer) => {
+      if (id === 'global-command-palette') {
+        return new Promise((resolve, reject) => {
+          resolveChunk = () => {
+            void importer().then(resolve, reject);
+          };
+        });
+      }
+      return importer();
+    });
+
+    renderAppAs('casey.admin', 'connections');
+    await screen.findByRole('heading', { name: /connections/i, level: 2 });
+
+    const sidebarSearchButton = screen.getByRole('button', { name: /^search\.\.\.$/i });
+    const catalogNavLink = screen.getByRole('link', { name: /catalog/i });
+    act(() => {
+      catalogNavLink.focus();
+    });
+    expect(catalogNavLink).toHaveFocus();
+
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'k', metaKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+
+    const loadingDialog = await screen.findByRole('dialog', { name: 'Opening dialog' });
+    expect(loadingDialog).toHaveAttribute('id', 'global-command-palette');
+    expect(sidebarSearchButton).toHaveAttribute('aria-controls', 'global-command-palette');
+    expect(within(loadingDialog).getByRole('status')).toHaveTextContent('Loading command palette…');
+    expect(within(loadingDialog).getByRole('button', { name: 'Cancel' })).toHaveFocus();
+
+    // Cancelling while suspended closes the fallback dialog and restores focus to the Cmd+K trigger.
+    await user.click(within(loadingDialog).getByRole('button', { name: 'Cancel' }));
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    expect(sidebarSearchButton).not.toHaveAttribute('aria-controls');
+    expect(catalogNavLink).toHaveFocus();
+
+    // Reopening via Cmd+K and resolving the chunk swaps cleanly into the real palette and restores trigger focus on Escape.
+    act(() => {
+      window.dispatchEvent(
+        new KeyboardEvent('keydown', { key: 'k', ctrlKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    await screen.findByRole('dialog', { name: 'Opening dialog' });
+    act(() => {
+      resolveChunk?.();
+    });
+
+    const paletteDialog = await screen.findByRole('dialog', { name: /command palette/i });
+    expect(paletteDialog).toHaveAttribute('id', 'global-command-palette');
+    expect(within(paletteDialog).getByRole('combobox')).toHaveFocus();
+
+    await user.keyboard('{Escape}');
+    expect(screen.queryByRole('dialog', { name: /command palette/i })).not.toBeInTheDocument();
+    expect(catalogNavLink).toHaveFocus();
   });
 
   describe('search shortcut hint platform detection', () => {
