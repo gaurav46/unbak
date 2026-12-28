@@ -1969,6 +1969,7 @@ export function PipelinesRunsScreen({
                                   });
                                 }}
                                 aria-label={`Export JSON for ${pipe.name}`}
+                                pendingAriaLabel={`Exporting… JSON for ${pipe.name}`}
                                 size="sm"
                               >
                                 <Download className="h-3 w-3" aria-hidden="true" />
@@ -2024,11 +2025,8 @@ export function PipelinesRunsScreen({
                               pending={isPlanning}
                               pendingLabel="Planning…"
                               onClick={() => handleDryRun(pipe)}
-                              aria-label={
-                                isPlanning
-                                  ? `Planning dry run ${pipe.name}`
-                                  : `Dry run (plan) ${pipe.name}`
-                              }
+                              aria-label={`Dry run (plan) ${pipe.name}`}
+                              pendingAriaLabel={`Planning dry run ${pipe.name}`}
                               icon={<ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />}
                             >
                               Dry Run (Plan)
@@ -2039,9 +2037,8 @@ export function PipelinesRunsScreen({
                               pending={isStarting}
                               pendingLabel="Starting…"
                               onClick={() => handleStart(pipe)}
-                              aria-label={
-                                isStarting ? `Starting run ${pipe.name}` : `Start run ${pipe.name}`
-                              }
+                              aria-label={`Start run ${pipe.name}`}
+                              pendingAriaLabel={`Starting run ${pipe.name}`}
                               icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
                             >
                               Start Run
@@ -2091,6 +2088,11 @@ export function PipelinesRunsScreen({
                                       scheduleSummary.hasEnabledSchedule
                                         ? `Pause schedule for ${pipe.name}`
                                         : `Resume schedule for ${pipe.name}`
+                                    }
+                                    pendingAriaLabel={
+                                      scheduleSummary.hasEnabledSchedule
+                                        ? `Pausing… schedule for ${pipe.name}`
+                                        : `Resuming… schedule for ${pipe.name}`
                                     }
                                     icon={
                                       scheduleSummary.hasEnabledSchedule ? (
@@ -2163,6 +2165,7 @@ export function PipelinesRunsScreen({
                                   pendingLabel="Resuming…"
                                   onClick={() => handleResetAndResume(pipe)}
                                   aria-label={`Reset and resume schedule for ${pipe.name}`}
+                                  pendingAriaLabel={`Resuming… schedule for ${pipe.name}`}
                                   className="shrink-0 border-rose-600 bg-white text-rose-800 hover:bg-rose-50"
                                 >
                                   Reset and Resume
@@ -7780,6 +7783,11 @@ function PartitionResetStateControl({
       confirmLabel="Reset"
       confirmAriaLabel={`Reset checkpoint for partition ${partition.partition_id}`}
       confirmPendingLabel={isResettingThisPartition ? 'Resetting…' : undefined}
+      confirmPendingAriaLabel={
+        isResettingThisPartition
+          ? `Resetting… checkpoint for partition ${partition.partition_id}`
+          : undefined
+      }
       confirmGroupLabel={`Confirm reset checkpoint for partition ${partition.partition_id}`}
       confirmSummary={
         <span className="text-[11px] font-medium text-slate-700">Reset checkpoint to row 0?</span>
@@ -7798,7 +7806,10 @@ function PartitionResetStateControl({
 
 interface PartitionRowActionsProps {
   partition: Pick<RunPartition, 'id' | 'partition_id' | 'status' | 'checkpoint'>;
-  display: Pick<PartitionDisplayState, 'canRetryRow' | 'retryAriaLabel' | 'retryButtonLabel'>;
+  display: Pick<
+    PartitionDisplayState,
+    'canRetryRow' | 'retryAriaLabel' | 'retryPendingAriaLabel' | 'retryButtonLabel'
+  >;
   canRetryStatus: boolean;
   canExecute: boolean;
   hasActiveStage: boolean;
@@ -7872,6 +7883,7 @@ function PartitionRowActions({
           pendingLabel="Retrying…"
           onClick={onRetry}
           aria-label={display.retryAriaLabel}
+          pendingAriaLabel={display.retryPendingAriaLabel}
           size="sm"
         >
           {display.retryButtonLabel}
@@ -7929,6 +7941,7 @@ interface PartitionDisplayState {
   errorDetailColorClass: string;
   retryButtonLabel: 'Retry Now' | 'Retry';
   retryAriaLabel: string;
+  retryPendingAriaLabel: string;
 }
 
 function getPartitionDisplayState(
@@ -7984,6 +7997,7 @@ function getPartitionDisplayState(
     retryAriaLabel: isActiveRetrying
       ? `Retry Now for partition ${partition.partition_id}`
       : `Retry partition ${partition.partition_id}`,
+    retryPendingAriaLabel: `Retrying… partition ${partition.partition_id}`,
   };
 }
 
@@ -9999,6 +10013,7 @@ function RunDetail({
                                           handleRetryTable(table.tableKey, tableFailedIds)
                                         }
                                         aria-label={`Retry table ${table.tableKey}`}
+                                        pendingAriaLabel={`Retrying… table ${table.tableKey}`}
                                         size="sm"
                                       >
                                         Retry table
