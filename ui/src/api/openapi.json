@@ -3612,6 +3612,7 @@
           "last_name",
           "full_name",
           "email",
+          "unique_email",
           "phone",
           "address",
           "mrn",
@@ -10788,6 +10789,14 @@
             "minimum": 2,
             "type": [
               "integer",
+              "null"
+            ]
+          },
+          "email_domain": {
+            "maxLength": 253,
+            "minLength": 1,
+            "type": [
+              "string",
               "null"
             ]
           },

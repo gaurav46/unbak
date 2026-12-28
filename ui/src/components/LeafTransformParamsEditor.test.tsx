@@ -1232,4 +1232,70 @@ describe('LeafTransformParamsEditor', () => {
       expect(screen.getByRole('alert')).toHaveTextContent(/between 1 and 65535/i);
     });
   });
+
+  describe('fake unique_email and email_domain editor', () => {
+    it('shows Email domain for unique_email and email, validates inline, clears via button, and strips on kind change', async () => {
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+
+      function FakeEmailHarness() {
+        const [params, setParams] = useState<TransformParams | null>(null);
+        return (
+          <LeafTransformParamsEditor
+            action="fake"
+            params={params}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="fake-email-domain-test"
+            tableColumns={SAMPLE_COLUMNS}
+            currentColumnName="target_col"
+            onChange={(next) => {
+              onChange(next);
+              setParams(next);
+            }}
+          />
+        );
+      }
+
+      render(<FakeEmailHarness />);
+
+      const kindSelect = screen.getByLabelText(/^synthetic kind$/i);
+      expect(within(kindSelect).getByRole('option', { name: 'Unique email' })).toBeInTheDocument();
+      expect(screen.queryByLabelText(/^email domain$/i)).not.toBeInTheDocument();
+
+      await user.selectOptions(kindSelect, 'unique_email');
+      expect(onChange).toHaveBeenLastCalledWith({ kind: 'unique_email' });
+
+      const domainInput = screen.getByLabelText(/^email domain$/i);
+      expect(domainInput).toHaveAttribute('placeholder', 'synthetic.invalid');
+
+      await user.type(domainInput, 'qa.example.test');
+      expect(onChange).toHaveBeenLastCalledWith({
+        kind: 'unique_email',
+        email_domain: 'qa.example.test',
+      });
+      expect(domainInput).toHaveValue('qa.example.test');
+
+      const clearBtn = screen.getByRole('button', { name: /clear email domain/i });
+      await user.click(clearBtn);
+      expect(onChange).toHaveBeenLastCalledWith({ kind: 'unique_email' });
+      expect(screen.getByLabelText(/^email domain$/i)).toHaveValue('');
+
+      await user.type(screen.getByLabelText(/^email domain$/i), 'bad domain');
+      expect(screen.getByRole('alert')).toHaveTextContent(/valid|domain|hostname/i);
+
+      await user.clear(screen.getByLabelText(/^email domain$/i));
+      await user.type(screen.getByLabelText(/^email domain$/i), 'qa.example.test');
+      await user.selectOptions(screen.getByLabelText(/^synthetic kind$/i), 'email');
+      expect(onChange).toHaveBeenLastCalledWith({
+        kind: 'email',
+        email_domain: 'qa.example.test',
+      });
+      expect(screen.getByLabelText(/^email domain$/i)).toHaveValue('qa.example.test');
+
+      await user.selectOptions(screen.getByLabelText(/^synthetic kind$/i), 'full_name');
+      expect(onChange).toHaveBeenLastCalledWith({ kind: 'full_name' });
+      expect(screen.queryByLabelText(/^email domain$/i)).not.toBeInTheDocument();
+    });
+  });
 });

@@ -246,6 +246,7 @@ pub(crate) enum CompiledLeafRule {
         entity_type: EntityType,
         key_ref: String,
         link_group: Option<String>,
+        email_domain: Option<String>,
     },
     DateShift {
         prefixes: DateShiftPrefixes,
@@ -344,12 +345,14 @@ impl CompiledLeafRule {
                 key_ref,
                 kind,
                 link_group,
+                email_domain,
                 ..
             } => Self::compile_fake(
                 column,
                 key_ref,
                 *kind,
                 link_group.as_deref(),
+                email_domain.as_deref(),
                 column_entity_type,
                 keys,
             ),
@@ -526,12 +529,14 @@ impl CompiledLeafRule {
         key_ref: &str,
         kind: FakeKind,
         link_group: Option<&str>,
+        email_domain: Option<&str>,
         column_entity_type: &EntityType,
         keys: &BTreeMap<String, SecretBytes>,
     ) -> Result<Self> {
         let key = lookup_key(keys, key_ref)?;
         let entity_tag = column_entity_type.domain_tag().as_bytes();
         let trimmed_group = link_group.map(|g| g.trim().to_owned());
+        let normalized_domain = email_domain.map(|d| d.trim().to_ascii_lowercase());
         let (domain, scope_bytes, linked) = match trimmed_group.as_deref() {
             Some(group) => (DOMAIN_FAKE_LINKED, group.as_bytes().to_vec(), true),
             None => (DOMAIN_FAKE, column.as_bytes().to_vec(), false),
@@ -540,8 +545,14 @@ impl CompiledLeafRule {
         let present_prefix = fake_prefix.with_part(ENTITY_KEY_PRESENT_TAG);
         let absent_seed = fake_prefix.finalize_with(&[ENTITY_KEY_ABSENT_TAG, &scope_bytes]);
         let mut absent_buf = String::new();
-        let absent_val = format_fake_into(kind, &absent_seed, linked, &mut absent_buf)
-            .map_or(absent_buf, str::to_owned);
+        let absent_val = format_fake_into(
+            kind,
+            &absent_seed,
+            linked,
+            normalized_domain.as_deref(),
+            &mut absent_buf,
+        )
+        .map_or(absent_buf, str::to_owned);
         Ok(Self::Fake {
             kind,
             present_prefix,
@@ -550,6 +561,7 @@ impl CompiledLeafRule {
             entity_type: column_entity_type.clone(),
             key_ref: key_ref.to_owned(),
             link_group: trimmed_group,
+            email_domain: normalized_domain,
         })
     }
 }
@@ -904,6 +916,7 @@ pub(crate) fn apply_leaf_rule<'a>(
             entity_type,
             key_ref,
             link_group,
+            email_domain,
         } => {
             let Some(ekey) = ctx.entity_key else {
                 return Ok(LeafActionResult::ReplaceStr(absent_val.as_str()));
@@ -922,9 +935,13 @@ pub(crate) fn apply_leaf_rule<'a>(
             } else {
                 present_prefix.finalize_with(&[ekey.as_bytes(), scope_bytes])
             };
-            if let Some(static_val) =
-                format_fake_into(*kind, &seed, linked, &mut ctx.scratch.out_buf)
-            {
+            if let Some(static_val) = format_fake_into(
+                *kind,
+                &seed,
+                linked,
+                email_domain.as_deref(),
+                &mut ctx.scratch.out_buf,
+            ) {
                 Ok(LeafActionResult::ReplaceStr(static_val))
             } else {
                 Ok(LeafActionResult::ReplaceOutBuf)
@@ -3578,6 +3595,7 @@ mod tests {
                     kind: FakeKind::FullName,
                     link_group: None,
                     consistent_with: None,
+                    email_domain: None,
                 }),
             },
             PathMaskRule {
@@ -3639,6 +3657,7 @@ mod tests {
                     kind: FakeKind::FullName,
                     link_group: None,
                     consistent_with: None,
+                    email_domain: None,
                 }),
             },
             PathMaskRule {
@@ -4378,6 +4397,7 @@ mod tests {
                     kind: FakeKind::FullName,
                     link_group: None,
                     consistent_with: None,
+                    email_domain: None,
                 }),
             },
             PathMaskRule {
@@ -4387,6 +4407,7 @@ mod tests {
                     kind: FakeKind::FirstName,
                     link_group: Some("person".to_owned()),
                     consistent_with: None,
+                    email_domain: None,
                 }),
             },
             PathMaskRule {
@@ -4396,6 +4417,7 @@ mod tests {
                     kind: FakeKind::LastName,
                     link_group: Some("person".to_owned()),
                     consistent_with: None,
+                    email_domain: None,
                 }),
             },
             PathMaskRule {
@@ -6809,6 +6831,7 @@ mod tests {
                     kind: FakeKind::FullName,
                     link_group: None,
                     consistent_with: None,
+                    email_domain: None,
                 }),
             },
             unbak_policy::CsvIndexMaskRule {
@@ -7017,6 +7040,7 @@ mod tests {
                     kind: FakeKind::FullName,
                     link_group: None,
                     consistent_with: None,
+                    email_domain: None,
                 }),
             },
             PathMaskRule {
@@ -7113,6 +7137,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn html_mask_script_and_style_raw_text_all_actions() {
         let html = concat!(
             "<div>",
@@ -7139,6 +7164,7 @@ mod tests {
                     kind: FakeKind::FullName,
                     link_group: None,
                     consistent_with: None,
+                    email_domain: None,
                 },
             ),
             (

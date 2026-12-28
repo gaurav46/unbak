@@ -14798,10 +14798,22 @@ function mockTransformSamples(
           if (inferredKind === 'full_name') {
             return { input, output: `${first} ${last}` };
           }
+          const emailDomain = params?.email_domain?.trim().toLowerCase() || 'synthetic.invalid';
           if (inferredKind === 'email') {
             return {
               input,
-              output: `${first.toLowerCase()}.${last.toLowerCase()}.${hex.slice(8, 12)}@synthetic.invalid`,
+              output: `${first.toLowerCase()}.${last.toLowerCase()}.${hex.slice(8, 12)}@${emailDomain}`,
+            };
+          }
+          if (inferredKind === 'unique_email') {
+            const uuidHex = deterministicHex(
+              `unique-email|${policyId}|${keyName}|${entityType}|${linkGroup}|${idx}`,
+              32,
+            );
+            const uuid = `${uuidHex.slice(0, 8)}-${uuidHex.slice(8, 12)}-4${uuidHex.slice(13, 16)}-8${uuidHex.slice(17, 20)}-${uuidHex.slice(20, 32)}`;
+            return {
+              input,
+              output: `${uuid}@${emailDomain}`,
             };
           }
           if (inferredKind === 'phone') {
@@ -14839,8 +14851,17 @@ function mockTransformSamples(
         if (kind === 'full_name') {
           return { input, output: fakeNames[(num + idx) % fakeNames.length] ?? 'Avery Chen' };
         }
+        const emailDomain = params?.email_domain?.trim().toLowerCase() || 'synthetic.invalid';
         if (kind === 'email') {
-          return { input, output: `user.${hex.slice(0, 6)}@synthetic.invalid` };
+          return { input, output: `user.${hex.slice(0, 6)}@${emailDomain}` };
+        }
+        if (kind === 'unique_email') {
+          const uuidHex = deterministicHex(
+            `unique-email|${policyId}|${keyName}|${entityType}|${column}|${input}`,
+            32,
+          );
+          const uuid = `${uuidHex.slice(0, 8)}-${uuidHex.slice(8, 12)}-4${uuidHex.slice(13, 16)}-8${uuidHex.slice(17, 20)}-${uuidHex.slice(20, 32)}`;
+          return { input, output: `${uuid}@${emailDomain}` };
         }
         if (kind === 'phone') {
           return { input, output: `555-01${String(num % 100).padStart(2, '0')}` };

@@ -29,6 +29,8 @@ import {
   NOISE_MODES,
   PARSE_ERROR_FALLBACKS,
   SIMPLE_CAST_TYPES,
+  isEmailFakeKind,
+  validateEmailDomain,
   validateLinkGroupName,
   validateSequenceGroupName,
 } from './transformParams';
@@ -100,6 +102,7 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'format_preserving',
   'kind',
   'link_group',
+  'email_domain',
   'max_days',
   'generalize_over_89',
   'mode',
@@ -309,6 +312,28 @@ function validateTransformParams(
       };
     }
     params.link_group = raw.link_group.trim();
+  }
+  if (raw.email_domain !== undefined && raw.email_domain !== null) {
+    if (typeof raw.email_domain !== 'string') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.email_domain for ${context}: expected a string.`,
+      };
+    }
+    if (!isEmailFakeKind(params.kind)) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.email_domain for ${context}: email_domain is only valid for fake kind "email" or "unique_email".`,
+      };
+    }
+    const domainErr = validateEmailDomain(raw.email_domain);
+    if (domainErr) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.email_domain for ${context}: ${domainErr}`,
+      };
+    }
+    params.email_domain = raw.email_domain.trim().toLowerCase();
   }
   if (raw.max_days !== undefined && raw.max_days !== null) {
     if (typeof raw.max_days !== 'number' || !Number.isInteger(raw.max_days) || raw.max_days < 0) {

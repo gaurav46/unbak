@@ -5207,11 +5207,19 @@ pub fn validate_transform_params(
             allowed_group,
             Some(ParamGroup::Fake | ParamGroup::Continuous)
         );
-    let fake_field = match (params.kind.is_some(), link_group_disallowed) {
-        (true, true) => Some("kind/link_group"),
-        (true, false) => Some("kind"),
-        (false, true) => Some("link_group"),
-        (false, false) => None,
+    let fake_field = match (
+        params.kind.is_some(),
+        link_group_disallowed,
+        params.email_domain.is_some(),
+    ) {
+        (true, true, true) => Some("kind/link_group/email_domain"),
+        (true, true, false) => Some("kind/link_group"),
+        (true, false, true) => Some("kind/email_domain"),
+        (true, false, false) => Some("kind"),
+        (false, true, true) => Some("link_group/email_domain"),
+        (false, true, false) => Some("link_group"),
+        (false, false, true) => Some("email_domain"),
+        (false, false, false) => None,
     };
     let set_groups: [(ParamGroup, Option<&'static str>); 21] = [
         (
@@ -5540,6 +5548,17 @@ pub fn validate_transform_params(
         && let Err(reason) = unbak_policy::validate_link_group(raw_group)
     {
         return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+    }
+
+    if let Some(raw_domain) = params.email_domain.as_deref() {
+        if !matches!(params.kind, Some(FakeKind::Email | FakeKind::UniqueEmail)) {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `email_domain` requires `fake` kind `email` or `unique_email`"
+            )));
+        }
+        if let Err(reason) = unbak_policy::validate_email_domain(raw_domain) {
+            return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+        }
     }
 
     match (params.sequence_group.as_deref(), params.sequence_order) {
@@ -8488,6 +8507,8 @@ pub const BUILTIN_PRESET_STANDARD_TOKEN_ID: Uuid = Uuid::from_u128(0x305);
 pub const BUILTIN_PRESET_FAKE_FULL_NAME_ID: Uuid = Uuid::from_u128(0x306);
 /// Deterministic UUID for built-in preset `Synthetic Email`.
 pub const BUILTIN_PRESET_FAKE_EMAIL_ID: Uuid = Uuid::from_u128(0x307);
+/// Deterministic UUID for built-in preset `Synthetic Unique Email`.
+pub const BUILTIN_PRESET_FAKE_UNIQUE_EMAIL_ID: Uuid = Uuid::from_u128(0x308);
 
 /// Maximum number of persisted custom workspace transform presets allowed per server instance.
 pub const MAX_CUSTOM_TRANSFORM_PRESETS: usize = 128;
@@ -8509,12 +8530,13 @@ const BUILTIN_TRANSFORM_PRESET_NAMES: &[&str] = &[
     "Standard Token",
     "Synthetic Full Name",
     "Synthetic Email",
+    "Synthetic Unique Email",
 ];
 
 /// Returns `true` if `preset_id` refers to one of the read-only built-in transform presets.
 #[must_use]
 pub const fn is_builtin_transform_preset_id(preset_id: Uuid) -> bool {
-    matches!(preset_id.as_u128(), 0x301..=0x307)
+    matches!(preset_id.as_u128(), 0x301..=0x308)
 }
 
 /// Returns `true` if `name` collides with a reserved read-only built-in transform preset name.
@@ -8680,6 +8702,24 @@ pub fn builtin_transform_presets() -> Vec<TransformPresetRecord> {
             key_name: None,
             transform_params: Some(TransformParams {
                 kind: Some(FakeKind::Email),
+                ..TransformParams::default()
+            }),
+            built_in: true,
+            created_by: None,
+            updated_by: None,
+            created_at: epoch,
+            updated_at: epoch,
+        },
+        TransformPresetRecord {
+            id: BUILTIN_PRESET_FAKE_UNIQUE_EMAIL_ID,
+            name: "Synthetic Unique Email".to_owned(),
+            description:
+                "Deterministic UUID-based synthetic email generator safe for UNIQUE columns."
+                    .to_owned(),
+            action: ColumnAction::Fake,
+            key_name: None,
+            transform_params: Some(TransformParams {
+                kind: Some(FakeKind::UniqueEmail),
                 ..TransformParams::default()
             }),
             built_in: true,
@@ -11866,6 +11906,7 @@ mod tests {
             format_preserving: Some(true),
             kind: Some(FakeKind::FirstName),
             link_group: Some("person".to_owned()),
+            email_domain: None,
             max_days: Some(30),
             generalize_over_89: Some(true),
             mode: Some(GeneralizeMode::YearOnly),
@@ -13284,5 +13325,109 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn validate_transform_params_handles_unique_email_and_email_domain() {
+        // Valid UniqueEmail with custom domain
+        let ok_unique = TransformParams {
+            kind: Some(FakeKind::UniqueEmail),
+            email_domain: Some("qa.example.test".to_owned()),
+            ..TransformParams::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Fake,
+                &ok_unique,
+                None,
+                None,
+                "column `users.email`"
+            )
+            .is_ok()
+        );
+
+        // Valid Email with custom domain
+        let ok_email = TransformParams {
+            kind: Some(FakeKind::Email),
+            email_domain: Some("QA.Example.Test".to_owned()),
+            ..TransformParams::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Fake,
+                &ok_email,
+                None,
+                None,
+                "column `users.email`"
+            )
+            .is_ok()
+        );
+
+        // Reject email_domain on non-fake action
+        let bad_action = TransformParams {
+            email_domain: Some("qa.example.test".to_owned()),
+            ..TransformParams::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Redact,
+                &bad_action,
+                None,
+                None,
+                "column `users.email`"
+            )
+            .is_err()
+        );
+
+        // Reject email_domain on non-email FakeKind
+        let bad_kind = TransformParams {
+            kind: Some(FakeKind::FirstName),
+            email_domain: Some("qa.example.test".to_owned()),
+            ..TransformParams::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Fake,
+                &bad_kind,
+                None,
+                None,
+                "column `users.first_name`"
+            )
+            .is_err()
+        );
+
+        // Reject invalid hostname
+        let bad_domain = TransformParams {
+            kind: Some(FakeKind::UniqueEmail),
+            email_domain: Some("not a domain@test".to_owned()),
+            ..TransformParams::default()
+        };
+        assert!(
+            validate_transform_params(
+                ColumnAction::Fake,
+                &bad_domain,
+                None,
+                None,
+                "column `users.email`"
+            )
+            .is_err()
+        );
+
+        // Built-in Synthetic Unique Email preset is present
+        let presets = builtin_transform_presets();
+        let unique_preset = presets
+            .iter()
+            .find(|p| p.id == BUILTIN_PRESET_FAKE_UNIQUE_EMAIL_ID)
+            .expect("Synthetic Unique Email built-in preset");
+        assert_eq!(unique_preset.name, "Synthetic Unique Email");
+        assert_eq!(unique_preset.action, ColumnAction::Fake);
+        assert_eq!(
+            unique_preset.transform_params.as_ref().and_then(|p| p.kind),
+            Some(FakeKind::UniqueEmail)
+        );
+        assert!(is_builtin_transform_preset_id(
+            BUILTIN_PRESET_FAKE_UNIQUE_EMAIL_ID
+        ));
+        assert!(is_builtin_transform_preset_name("Synthetic Unique Email"));
     }
 }

@@ -84,7 +84,7 @@ pub use event_timestamps::{
     DEFAULT_MAX_EVENT_TIMESTAMP_TOTAL_BINS, EventTimestampsPartitionStats, EventTimestampsProfile,
     EventTimestampsProfiler, event_timestamps_sequence_arrays,
 };
-pub use fake::fake_array_with_link_group;
+pub use fake::{fake_array_with_link_group, fake_array_with_options};
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::{generate_fake, generate_fake_opt};
 pub use find_and_replace::{

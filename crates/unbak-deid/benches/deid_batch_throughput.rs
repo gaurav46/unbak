@@ -225,6 +225,7 @@ async fn build_transform(
                         kind: FakeKind::FirstName,
                         link_group: None,
                         consistent_with: None,
+                        email_domain: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -234,6 +235,7 @@ async fn build_transform(
                         kind: FakeKind::LastName,
                         link_group: None,
                         consistent_with: None,
+                        email_domain: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -400,6 +402,7 @@ async fn build_semi_structured_transform(
                         kind: FakeKind::FullName,
                         link_group: None,
                         consistent_with: None,
+                        email_domain: None,
                     }),
                 },
                 PathMaskRule {
@@ -463,6 +466,7 @@ async fn build_semi_structured_transform(
                         kind: FakeKind::FullName,
                         link_group: None,
                         consistent_with: None,
+                        email_domain: None,
                     }),
                 },
                 PathMaskRule {
@@ -982,6 +986,7 @@ async fn build_linked_fake_transform(
                 kind: FakeKind::FirstName,
                 link_group: group.clone(),
                 consistent_with: None,
+                email_domain: None,
             },
         ),
         ColumnPolicy::new(
@@ -991,6 +996,7 @@ async fn build_linked_fake_transform(
                 kind: FakeKind::LastName,
                 link_group: group.clone(),
                 consistent_with: None,
+                email_domain: None,
             },
         ),
         ColumnPolicy::new(
@@ -1000,6 +1006,7 @@ async fn build_linked_fake_transform(
                 kind: FakeKind::FullName,
                 link_group: group.clone(),
                 consistent_with: None,
+                email_domain: None,
             },
         ),
         ColumnPolicy::new(
@@ -1009,6 +1016,7 @@ async fn build_linked_fake_transform(
                 kind: FakeKind::Email,
                 link_group: group.clone(),
                 consistent_with: None,
+                email_domain: None,
             },
         ),
     ];
@@ -1032,6 +1040,7 @@ async fn build_linked_fake_transform(
                             kind: FakeKind::FirstName,
                             link_group: group.clone(),
                             consistent_with: None,
+                            email_domain: None,
                         }),
                     },
                     PathMaskRule {
@@ -1041,6 +1050,7 @@ async fn build_linked_fake_transform(
                             kind: FakeKind::LastName,
                             link_group: group.clone(),
                             consistent_with: None,
+                            email_domain: None,
                         }),
                     },
                     PathMaskRule {
@@ -1050,6 +1060,7 @@ async fn build_linked_fake_transform(
                             kind: FakeKind::Email,
                             link_group: group,
                             consistent_with: None,
+                            email_domain: None,
                         }),
                     },
                 ],
@@ -2821,6 +2832,7 @@ async fn build_wide_small_batch_keyed_hmac_transform(
                 kind: FakeKind::FirstName,
                 link_group: None,
                 consistent_with: None,
+                email_domain: None,
             },
         ));
         columns.push(ColumnPolicy::new(
@@ -3056,6 +3068,7 @@ async fn build_linked_member_transform(
                         kind: FakeKind::FirstName,
                         link_group: None,
                         consistent_with: None,
+                        email_domain: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -3065,6 +3078,7 @@ async fn build_linked_member_transform(
                         kind: FakeKind::LastName,
                         link_group: None,
                         consistent_with: None,
+                        email_domain: None,
                     },
                 ),
                 ColumnPolicy::new(
@@ -3704,7 +3718,8 @@ fn main() {
                     key_ref: KEY_FAKE.to_owned(),
                     kind: FakeKind::FullName,
                     link_group: None,
-                 consistent_with: None, },
+                 consistent_with: None,
+email_domain: None, },
             },
         ];
         let t_sparse = build_transform(&meta_i64, &keys, sparse_rules).await;

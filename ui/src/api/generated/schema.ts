@@ -3332,7 +3332,7 @@ export interface components {
             worker_id: string;
         };
         /** @enum {string} */
-        FakeKind: "first_name" | "last_name" | "full_name" | "email" | "phone" | "address" | "mrn" | "city" | "company" | "ssn" | "credit_card" | "ip_address" | "uuid" | "state" | "zip" | "country";
+        FakeKind: "first_name" | "last_name" | "full_name" | "email" | "unique_email" | "phone" | "address" | "mrn" | "city" | "company" | "ssn" | "credit_card" | "ip_address" | "uuid" | "state" | "zip" | "country";
         /** @enum {string} */
         FkInheritanceStatus: "inherited" | "overridden" | "conflict";
         GeneralizeMode: ("zip3_safe_harbor" | "year_only" | "month_only" | "day_only" | "hour_only" | "minute_only" | "second_only") | {
@@ -5006,6 +5006,7 @@ export interface components {
             differential_privacy?: boolean | null;
             dp_epsilon?: number | null;
             dp_min_category_count?: number | null;
+            email_domain?: string | null;
             epsilon?: number | null;
             expression?: string | null;
             find?: string | null;
