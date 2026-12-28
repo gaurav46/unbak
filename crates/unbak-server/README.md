@@ -279,18 +279,21 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `noise` on `phi.direct` and `free_text_possible_phi` columns — while allowing `categorical` on
   `phi.direct` and `free_text_possible_phi` only when `differential_privacy` is `true` with
   `dp_min_category_count >= 15` and `dp_epsilon <= 2.0` (and `continuous` only when
-  `differential_privacy` is `true` with `epsilon <= 2.0` and `min_partition_size >= 25`), as well as
+  `differential_privacy` is `true` with explicit finite `min < max` clip bounds via
+  `validate_continuous_dp_params`, `epsilon <= 2.0`, and `min_partition_size >= 25`), as well as
   forbidding `redact` with `keep_last > 4` (`MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST`) on `phi.direct`
   and `free_text_possible_phi` columns directly, inside `json_mask`/`xml_mask`/`html_mask`
   `path_rules`, inside `csv_mask` `index_rules`/`default_rule`, and inside `regex_mask` capture
   groups — and unconditionally forbid `keep`, `cast`, `redact`, `generalize`, `find_and_replace`,
   `categorical`, `continuous`, `event_timestamps`, and `noise` on `secret` columns, both on base
   column rules and in row-rule `column_overrides`. Policy validation also enforces
-  `json_mask` / `xml_mask` / `html_mask` `path_rules` and `on_parse_error` bounds (including
-  lower-env restrictions and rejecting `json_mask`/`xml_mask`/`html_mask` inside row-rule
-  overrides), intra-table `fake` `link_group` consistency (matching `key_name` and effective
-  `entity_type`), and subsetting `virtual_foreign_keys` integrity (unique edge names, selected
-  child/parent tables, and equal-length non-empty column lists).
+  `json_mask` / `xml_mask` / `html_mask` `path_rules`, `csv_mask` `index_rules`/`default_rule`,
+  and `on_parse_error` bounds (including validating `transform_params` on row-rule overrides for
+  `json_mask`/`xml_mask`/`html_mask`/`csv_mask` and rejecting them only when `transform_params` are
+  missing/invalid or violate lower-env rules), intra-table `fake` `link_group` consistency
+  (matching `key_name` and effective `entity_type`), and subsetting `virtual_foreign_keys`
+  integrity (unique edge names, selected child/parent tables, and equal-length non-empty column
+  lists).
 - **Stateless column transform previews (`POST /api/policies/{id}/preview`):** executes real
   `unbak-deid` transforms (`tokenize_array`, `date_shift_array`, `fake_array_with_link_group`,
   `redact_array`, `generalize_array`, `null_array`, `cast_array`, `mask_semi_structured_array` for
