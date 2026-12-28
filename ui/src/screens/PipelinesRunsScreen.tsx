@@ -45,6 +45,7 @@ import {
   RotateCcw,
   ScanSearch,
   Search,
+  Sparkles,
   ShieldCheck,
   ShieldExclamationPoint,
   SlidersHorizontal,
@@ -139,6 +140,12 @@ import type {
 import type { ScreenId } from '../components/AppShell';
 import { AsyncSection } from '../components/AsyncSection';
 import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
+import { GuidedPipelineSetupWizard } from '../components/GuidedPipelineSetupWizard';
+import type { RegisterDirtyGuard, RequestNavigation } from '../components/WorkspaceDirtyGuard';
+import type {
+  PipelineWizardParamsUpdate,
+  PipelineWizardRouteParams,
+} from '../lib/router';
 import { DialogErrorBoundary } from '../components/DialogErrorBoundary';
 import { EmptyState } from '../components/EmptyState';
 import { ErrorBoundary } from '../components/ErrorBoundary';
@@ -399,6 +406,11 @@ export interface PipelinesRunsScreenProps {
   selectedRunId?: string | null;
   selectedPipelineId?: string | null;
   selectedPolicyId?: string | null;
+  wizardActive?: boolean;
+  wizardRouteParams?: PipelineWizardRouteParams;
+  onUpdateWizardParams?: (patch: PipelineWizardParamsUpdate & { wizard?: 'setup' | null }) => void;
+  onRegisterDirtyGuard?: RegisterDirtyGuard;
+  onRequestNavigation?: RequestNavigation;
   onSelectRun?: (runId: string | null) => void;
   onSelectPipeline?: (pipelineId: string | null) => void;
   onClearPolicy?: () => void;
@@ -465,6 +477,11 @@ export function PipelinesRunsScreen({
   selectedRunId: routeRunId = null,
   selectedPipelineId: routePipelineId = null,
   selectedPolicyId = null,
+  wizardActive = false,
+  wizardRouteParams,
+  onUpdateWizardParams,
+  onRegisterDirtyGuard,
+  onRequestNavigation,
   onSelectRun,
   onSelectPipeline,
   onClearPolicy,
@@ -678,11 +695,25 @@ export function PipelinesRunsScreen({
     );
   }, [lastPrunedSelection, announce]);
 
-  const [showCreate, setShowCreate] = useState(() => Boolean(selectedPolicyId && canCreate));
+  const [localWizardOpen, setLocalWizardOpen] = useState(false);
+  const isWizardOpen = wizardActive || localWizardOpen;
+  const isEmptyWorkspace =
+    connectionsQuery.isSuccess &&
+    sinksQuery.isSuccess &&
+    policiesQuery.isSuccess &&
+    allPipelinesQuery.isSuccess &&
+    connections.length === 0 &&
+    sinks.length === 0 &&
+    policies.length === 0 &&
+    pipelines.length === 0;
+
+  const [showCreate, setShowCreate] = useState(() =>
+    Boolean(selectedPolicyId && canCreate && !wizardActive),
+  );
   const [trackedPolicyId, setTrackedPolicyId] = useState<string | null>(selectedPolicyId);
   if (trackedPolicyId !== selectedPolicyId) {
     setTrackedPolicyId(selectedPolicyId);
-    if (selectedPolicyId && canCreate) {
+    if (selectedPolicyId && canCreate && !wizardActive) {
       setShowCreate(true);
     }
   }
@@ -695,6 +726,41 @@ export function PipelinesRunsScreen({
     },
     [selectedPolicyId, onClearPolicy],
   );
+
+  const handleOpenWizard = useCallback(() => {
+    setShowCreate(false);
+    if (onUpdateWizardParams) {
+      onUpdateWizardParams({ wizard: 'setup' });
+    } else if (onNavigate) {
+      onNavigate({ screen: 'pipelines', params: { wizard: 'setup' } });
+    } else {
+      setLocalWizardOpen(true);
+    }
+  }, [onUpdateWizardParams, onNavigate]);
+
+  const handleUpdateWizardRouteParams = useCallback(
+    (patch: PipelineWizardParamsUpdate) => {
+      onUpdateWizardParams?.({ wizard: 'setup', ...patch });
+    },
+    [onUpdateWizardParams],
+  );
+
+  const handleCloseWizard = useCallback(() => {
+    setLocalWizardOpen(false);
+    if (onUpdateWizardParams) {
+      onUpdateWizardParams({
+        wizard: null,
+        step: null,
+        connectionId: null,
+        snapshotId: null,
+        sinkId: null,
+        policyId: null,
+        version: null,
+      });
+    } else if (onNavigate) {
+      onNavigate({ screen: 'pipelines', params: {} });
+    }
+  }, [onUpdateWizardParams, onNavigate]);
   const [editingPipelineId, setEditingPipelineId] = useState<string | null>(null);
   const [deleteTarget, setDeleteTarget] = useState<{ id: string; name: string } | null>(null);
   const [deleteError, setDeleteError] = useState<string | null>(null);
@@ -1221,6 +1287,22 @@ export function PipelinesRunsScreen({
         onSelectStage={handleSelectStage}
         action={stageAction}
       />
+      {isWizardOpen ? (
+        <GuidedPipelineSetupWizard
+          routeParams={wizardRouteParams ?? {}}
+          hasApprover={governanceReadiness.hasApprover}
+          onUpdateRouteParams={onUpdateWizardParams ? handleUpdateWizardRouteParams : undefined}
+          onRegisterDirtyGuard={onRegisterDirtyGuard}
+          onRequestNavigation={onRequestNavigation}
+          onNavigate={onNavigate}
+          onExit={handleCloseWizard}
+          onCreated={(created) => {
+            handleCloseWizard();
+            onSelectPipeline?.(created.id);
+          }}
+        />
+      ) : (
+        <>
       <WorkerOfflineBanner
         workflowContext="pipeline runs"
         onOpenSystemStatus={
@@ -1352,6 +1434,13 @@ export function PipelinesRunsScreen({
                       </OutlinedButton>
                     )}
                     <OutlinedButton
+                      onClick={handleOpenWizard}
+                      className="whitespace-nowrap shrink-0"
+                    >
+                      <Sparkles className="h-3.5 w-3.5" aria-hidden="true" />
+                      Guided Setup
+                    </OutlinedButton>
+                    <OutlinedButton
                       ref={importJsonButtonRef}
                       disabled={!canCreate}
                       disabledReason="Importing pipelines requires the Operator or Admin role."
@@ -1366,10 +1455,16 @@ export function PipelinesRunsScreen({
                       Import JSON
                     </OutlinedButton>
                     <ActionButton
-                      {...triggerProps}
+                      {...(isEmptyWorkspace ? {} : triggerProps)}
                       disabled={!canCreate}
                       disabledReason="Creating pipelines requires the Operator or Admin role."
-                      onClick={toggle}
+                      onClick={() => {
+                        if (isEmptyWorkspace) {
+                          handleOpenWizard();
+                        } else {
+                          toggle();
+                        }
+                      }}
                       icon={<Plus className="h-3.5 w-3.5" aria-hidden="true" />}
                       className="whitespace-nowrap shrink-0"
                     >
@@ -1440,6 +1535,7 @@ export function PipelinesRunsScreen({
                     workspaceTags={workspaceTags}
                     workspaceTagsReady={pipelineTagsQuery.isSuccess}
                     onOpenManageTags={canCreate ? handleOpenManageTags : undefined}
+                    onOpenWizard={handleOpenWizard}
                     onNavigate={onNavigate}
                     onSelectScreen={onSelectScreen}
                     onDone={() => handleCreateOpenChange(false)}
@@ -1876,6 +1972,8 @@ export function PipelinesRunsScreen({
           });
         }}
       />
+        </>
+      )}
     </div>
   );
 }
@@ -7734,6 +7832,7 @@ function CreatePipelineForm({
   workspaceTags,
   workspaceTagsReady,
   onOpenManageTags,
+  onOpenWizard,
   onNavigate,
   onSelectScreen,
   onDone,
@@ -7743,6 +7842,7 @@ function CreatePipelineForm({
   workspaceTags: readonly Pipeline['tags'][number][];
   workspaceTagsReady: boolean;
   onOpenManageTags?: (returnFocusTo?: HTMLElement | null) => void;
+  onOpenWizard?: () => void;
   onNavigate?: (route: AppRoute) => boolean;
   onSelectScreen?: (screen: ScreenId) => void;
   onDone: () => void;
@@ -8014,17 +8114,39 @@ function CreatePipelineForm({
         >
           <p>An approved de-identification policy is required before creating a pipeline.</p>
           {canAuthorPolicies && onSelectScreen ? (
-            <button
-              type="button"
-              onClick={() => onSelectScreen('policies')}
-              className="font-semibold text-indigo-800 underline underline-offset-2 hover:text-indigo-900"
-            >
-              Open Policy Editor
-            </button>
+            <div className="flex flex-wrap items-center gap-3">
+              <button
+                type="button"
+                onClick={() => onSelectScreen('policies')}
+                className="font-semibold text-indigo-800 underline underline-offset-2 hover:text-indigo-900"
+              >
+                Open Policy Editor
+              </button>
+              {onOpenWizard && (
+                <button
+                  type="button"
+                  onClick={onOpenWizard}
+                  className="font-semibold text-indigo-800 underline underline-offset-2 hover:text-indigo-900"
+                >
+                  Launch Guided Setup
+                </button>
+              )}
+            </div>
           ) : (
-            <p className="text-[11px] text-slate-500">
-              {formatRbacRequirement('policies:author', 'author policies')}
-            </p>
+            <div className="flex flex-wrap items-center gap-3">
+              <p className="text-[11px] text-slate-500">
+                {formatRbacRequirement('policies:author', 'author policies')}
+              </p>
+              {onOpenWizard && (
+                <button
+                  type="button"
+                  onClick={onOpenWizard}
+                  className="font-semibold text-indigo-800 underline underline-offset-2 hover:text-indigo-900"
+                >
+                  Launch Guided Setup
+                </button>
+              )}
+            </div>
           )}
         </div>
       )}
