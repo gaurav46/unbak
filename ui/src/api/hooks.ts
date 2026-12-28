@@ -2102,6 +2102,37 @@ export function useResetPipelineTableWatermark() {
   });
 }
 
+export function useSetPipelineTableWatermark() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({
+      pipelineId,
+      schema,
+      table,
+      watermark_value,
+      reason,
+    }: {
+      pipelineId: string;
+      schema: string;
+      table: string;
+      watermark_value: string;
+      reason?: string | null;
+    }) =>
+      apiCall('put', '/pipelines/{id}/watermarks/{schema}/{table}', {
+        path: { id: pipelineId, schema, table },
+        body: {
+          watermark_value,
+          ...(reason ? { reason } : {}),
+        },
+      }),
+    onSuccess: (_data, variables) => {
+      void queryClient.invalidateQueries({
+        queryKey: ['pipeline-watermarks', variables.pipelineId],
+      });
+    },
+  });
+}
+
 export interface RunListFilters {
   pipeline_id?: string;
   status?: RunStatus;
