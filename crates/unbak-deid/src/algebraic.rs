@@ -245,35 +245,36 @@ pub(crate) enum BoundAlgebraicExpr {
 }
 
 impl BoundAlgebraicExpr {
-    pub(crate) fn bind(compiled: &CompiledAlgebraicExpr) -> Self {
+    pub(crate) fn bind(compiled: &CompiledAlgebraicExpr) -> Result<Self> {
         let ordered = compiled.referenced_columns_ordered();
         Self::bind_expr(compiled.expr(), ordered)
     }
 
-    fn bind_expr(expr: &AlgebraicExpr, ordered: &[String]) -> Self {
+    fn bind_expr(expr: &AlgebraicExpr, ordered: &[String]) -> Result<Self> {
         match expr {
-            AlgebraicExpr::Literal(lit) => Self::Literal {
+            AlgebraicExpr::Literal(lit) => Ok(Self::Literal {
                 scaled: ScaledDec {
                     unscaled: lit.unscaled,
                     scale: lit.scale,
                 },
                 as_f64: lit.to_f64(),
-            },
+            }),
             AlgebraicExpr::Column(name) => {
-                let slot = ordered
-                    .iter()
-                    .position(|col| col == name)
-                    .unwrap_or(usize::MAX);
-                Self::Column(slot)
+                let slot = ordered.iter().position(|col| col == name).ok_or_else(|| {
+                    DeidError::MissingColumn {
+                        column: name.clone(),
+                    }
+                })?;
+                Ok(Self::Column(slot))
             }
             AlgebraicExpr::UnaryNeg(inner) => {
-                Self::UnaryNeg(Box::new(Self::bind_expr(inner, ordered)))
+                Ok(Self::UnaryNeg(Box::new(Self::bind_expr(inner, ordered)?)))
             }
-            AlgebraicExpr::Binary { op, left, right } => Self::Binary {
+            AlgebraicExpr::Binary { op, left, right } => Ok(Self::Binary {
                 op: *op,
-                left: Box::new(Self::bind_expr(left, ordered)),
-                right: Box::new(Self::bind_expr(right, ordered)),
-            },
+                left: Box::new(Self::bind_expr(left, ordered)?),
+                right: Box::new(Self::bind_expr(right, ordered)?),
+            }),
         }
     }
 }
@@ -683,7 +684,7 @@ pub fn evaluate_algebraic_array(
             })?;
         dense_siblings.push(*arr);
     }
-    let bound_expr = BoundAlgebraicExpr::bind(compiled);
+    let bound_expr = BoundAlgebraicExpr::bind(compiled)?;
     evaluate_algebraic_array_with_siblings(
         column,
         compiled,
@@ -1074,7 +1075,7 @@ mod tests {
     #[test]
     fn evaluates_bound_expr_multi_sibling_and_repeated_refs() {
         let compiled = CompiledAlgebraicExpr::parse("-(a + b) * (a - c) + 2.5").unwrap();
-        let bound = BoundAlgebraicExpr::bind(&compiled);
+        let bound = BoundAlgebraicExpr::bind(&compiled).unwrap();
         assert_eq!(compiled.referenced_columns_ordered(), &["a", "b", "c"]);
 
         let src: ArrayRef = Arc::new(Float64Array::from(vec![Some(0.0), Some(0.0), None]));
@@ -1122,7 +1123,7 @@ mod tests {
     #[test]
     fn evaluates_conditional_row_indices_and_validates_bounds() {
         let compiled = CompiledAlgebraicExpr::parse("price * qty").unwrap();
-        let bound = BoundAlgebraicExpr::bind(&compiled);
+        let bound = BoundAlgebraicExpr::bind(&compiled).unwrap();
 
         // Full batch has 4 rows; conditional subset selects rows [3, 1].
         let src_subset: ArrayRef = Arc::new(Int64Array::from(vec![Some(0), Some(0)]));
@@ -1200,7 +1201,7 @@ mod tests {
     fn evaluates_negative_decimal128_scales_and_float64_conversion() {
         // Negative scale -2 means each unscaled unit represents 100.
         let compiled = CompiledAlgebraicExpr::parse("a + b").unwrap();
-        let bound = BoundAlgebraicExpr::bind(&compiled);
+        let bound = BoundAlgebraicExpr::bind(&compiled).unwrap();
 
         let a: ArrayRef = Arc::new(
             Decimal128Array::from(vec![Some(3_i128), Some(-2_i128)]) // 300, -200
@@ -1271,7 +1272,7 @@ mod tests {
         assert!(!fits_decimal128_precision(-MAX_38 - 1, 38));
 
         let compiled = CompiledAlgebraicExpr::parse("a + b").unwrap();
-        let bound = BoundAlgebraicExpr::bind(&compiled);
+        let bound = BoundAlgebraicExpr::bind(&compiled).unwrap();
         let target: ArrayRef = Arc::new(
             Decimal128Array::from(vec![Some(0_i128)])
                 .with_precision_and_scale(38, 0)
@@ -1326,6 +1327,16 @@ mod tests {
                 ref column,
                 operation: "algebraic"
             } if column == "p38"
+        ));
+    }
+
+    #[test]
+    fn bind_expr_reports_missing_sibling_name() {
+        let compiled = CompiledAlgebraicExpr::parse("a + missing_sibling").unwrap();
+        let err = BoundAlgebraicExpr::bind_expr(compiled.expr(), &["a".to_owned()]).unwrap_err();
+        assert!(matches!(
+            err,
+            DeidError::MissingColumn { ref column } if column == "missing_sibling"
         ));
     }
 }

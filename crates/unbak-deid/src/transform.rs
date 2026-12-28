@@ -1862,7 +1862,7 @@ impl DeidTransform {
                         })?;
                         sibling_arrays.push(arr);
                     }
-                    let bound_expr = BoundAlgebraicExpr::bind(&compiled);
+                    let bound_expr = BoundAlgebraicExpr::bind(&compiled)?;
                     evaluate_algebraic_array_with_siblings(
                         &col_plan.name,
                         &compiled,
@@ -2393,7 +2393,7 @@ fn compile_algebraic_for_rule(
         .iter()
         .map(|ref_col| output_col_indices.get(ref_col.as_str()).copied())
         .collect();
-    let bound_expr = BoundAlgebraicExpr::bind(&compiled);
+    let bound_expr = BoundAlgebraicExpr::bind(&compiled)?;
     Ok(Some(CompiledAlgebraicPlan {
         compiled,
         bound_expr,
