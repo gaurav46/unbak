@@ -1485,9 +1485,37 @@ describe('IncrementalTableModeConfig WAL CDC (pgoutput) mode', () => {
     );
   });
 
-  it('shows Not configured (never fabricated names) and links to Connections when PostgreSQL replication settings are missing', async () => {
+  it('shows Not configured (never fabricated or stale watermark names), soft-disables Verify WAL CDC with a reason, and links to Connections when PostgreSQL replication settings are missing', async () => {
     const user = userEvent.setup();
-    server.use(http.get(`${API_BASE}/pipelines`, () => HttpResponse.json([])));
+    server.use(
+      http.get(`${API_BASE}/pipelines`, () =>
+        HttpResponse.json([
+          makeMockPipeline('pipe-wal-stale', 'pg-orders-cdc', 'policy-pg-unconfigured'),
+        ]),
+      ),
+      http.get(`${API_BASE}/pipelines/pipe-wal-stale/watermarks`, () =>
+        HttpResponse.json({
+          pipeline_id: 'pipe-wal-stale',
+          items: [
+            {
+              pipeline_id: 'pipe-wal-stale',
+              schema_name: 'public',
+              table_name: 'orders',
+              watermark_column: '_lsn',
+              watermark_value: '0/1A4F8B20',
+              watermark_type: 'pg_wal_lsn',
+              last_delta_rows: 100,
+              updated_at: '2026-12-26T18:40:00Z',
+              replication_method: 'wal_cdc',
+              committed_lsn: '0/1A4F8B20',
+              slot_lag_bytes: 0,
+              replication_slot: 'stale_old_slot',
+              publication_name: 'stale_old_pub',
+            },
+          ],
+        }),
+      ),
+    );
 
     const validation = evaluateIncrementalWatermarkValidation(
       ORDERS_WAL_RULE,
@@ -1505,12 +1533,30 @@ describe('IncrementalTableModeConfig WAL CDC (pgoutput) mode', () => {
       { sourceConnection: UNCONFIGURED_PG_SOURCE },
     );
 
+    // Wait for watermarks query to settle so stale watermark values would show if regressed.
+    await waitFor(() => {
+      expect(screen.getByTestId('watermark-status-strip')).toHaveTextContent(
+        'Last committed LSN: 0/1A4F8B20',
+      );
+    });
+
     expect(screen.getByTestId('wal-cdc-verification-badge')).toHaveTextContent('Not configured');
     expect(screen.getByTestId('wal-cdc-slot-value')).toHaveTextContent('Not configured');
     expect(screen.getByTestId('wal-cdc-publication-value')).toHaveTextContent('Not configured');
     expect(screen.queryByText('unbak_orders_slot')).not.toBeInTheDocument();
     expect(screen.queryByText('unbak_pub')).not.toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Verify WAL CDC' })).toBeDisabled();
+    expect(screen.queryByText('stale_old_slot')).not.toBeInTheDocument();
+    expect(screen.queryByText('stale_old_pub')).not.toBeInTheDocument();
+
+    const verifyButton = screen.getByRole('button', { name: 'Verify WAL CDC' });
+    expect(verifyButton).not.toBeDisabled();
+    expect(verifyButton).toHaveAttribute('aria-disabled', 'true');
+    expect(verifyButton).toHaveAccessibleDescription(
+      'Configure replication_slot and publication_name on the source connection first.',
+    );
+
+    expect(screen.getByText(/and publication existence\./i)).toBeInTheDocument();
+    expect(screen.queryByText(/ReplacingMergeTree/i)).not.toBeInTheDocument();
 
     await user.click(
       screen.getByRole('button', { name: /Configure replication settings in Connections/i }),
