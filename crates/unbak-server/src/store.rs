@@ -12965,12 +12965,14 @@ mod tests {
     #[test]
     fn validate_table_template_dag_unifies_template_and_algebraic_sibling_checks() {
         use ClassificationLabel::{PhiDirect, Public};
-        use ColumnAction::{Algebraic, Drop, Keep, Template};
+        use ColumnAction::{Algebraic, Categorical, Drop, Keep, Template};
         use PolicyEnvironment::{LowerEnv, ProdAnalytics};
         let info = BTreeMap::from([
             ("safe", (Some(Public), Keep)),
             ("dropped", (None, Drop)),
             ("direct", (Some(PhiDirect), Keep)),
+            ("cat_unsafe", (Some(PhiDirect), Categorical)),
+            ("cat_safe", (Some(PhiDirect), Categorical)),
             ("target", (None, Keep)),
             ("peer", (None, Keep)),
         ]);
@@ -12979,6 +12981,8 @@ mod tests {
             let mut cols = vec![
                 serde_json::json!({"column": "safe", "action": "keep"}),
                 serde_json::json!({"column": "dropped", "action": "drop"}),
+                serde_json::json!({"column": "cat_unsafe", "action": "categorical"}),
+                serde_json::json!({"column": "cat_safe", "action": "categorical", "transform_params": {"differential_privacy": true, "dp_epsilon": 1.0, "dp_min_category_count": 15}}),
                 serde_json::json!({"column": "target", "action": if ov { Keep } else { act }, "transform_params": (!ov).then(|| p(raw))}),
             ];
             cols.extend(peer.map(|pr| serde_json::json!({"column": "peer", "action": act, "transform_params": p(pr)})));
@@ -13002,13 +13006,16 @@ mod tests {
                 (true, "row rule override `dbo.items.target`"),
             ] {
                 assert!(run(act, key, &r(is_t, "safe"), ov, LowerEnv, None).is_ok());
+                assert!(run(act, key, &r(is_t, "cat_safe"), ov, LowerEnv, None).is_ok());
                 assert!(run(act, key, &r(is_t, "direct"), ov, ProdAnalytics, None).is_ok());
+                assert!(run(act, key, &r(is_t, "cat_unsafe"), ov, ProdAnalytics, None).is_ok());
                 for (raw, peer, want) in [
                     (if is_t { "{{ bad".into() } else { "1 +".into() }, None, format!("{d} {}", if is_t { "invalid template:" } else { "invalid algebraic expression:" })),
                     (r(is_t, "target"), None, format!("{d} cannot reference itself (`{}`)", if is_t { "{{ target }}" } else { "target" })),
                     (r(is_t, "missing"), None, format!("{d} references unknown or unlisted sibling column `missing`")),
                     (r(is_t, "dropped"), None, format!("{d} cannot reference dropped sibling column `dropped`")),
                     (r(is_t, "direct"), None, format!("{d} cannot reference sibling column `direct` (phi.direct) with unsafe lower-env action `keep`")),
+                    (r(is_t, "cat_unsafe"), None, format!("{d} cannot reference sibling column `cat_unsafe` (phi.direct) with unsafe lower-env action `categorical`")),
                     (r(is_t, "peer"), Some(r(is_t, "target")), "table `dbo.items` has a cyclic template column dependency involving: peer -> target -> peer".into()),
                     (if is_t { "{{ z }}-{{ a }}".into() } else { "z + a".into() }, None, format!("{d} references unknown or unlisted sibling column `{}`", if is_t { "a" } else { "z" })),
                 ] {
