@@ -466,7 +466,7 @@ class CheckWorkflowPinsTest(unittest.TestCase):
 
 
 class PrePushHookActionsTriggerTest(unittest.TestCase):
-    """Verify .githooks/pre-push runs workflow policy checks and tests for .github/actions/*."""
+    """Verify .githooks/pre-push runs workflow policy checks and tests for actions and git hooks."""
 
     GIT_BASE = (
         "git",
@@ -480,96 +480,194 @@ class PrePushHookActionsTriggerTest(unittest.TestCase):
         "core.hooksPath=/dev/null",
     )
 
+    EXPECTED_WORKFLOW_INVOCATIONS = (
+        "python3 .github/scripts/check_workflow_timeouts.py",
+        "python3 .github/scripts/check_workflow_pins.py",
+        "python3 .github/scripts/check_container_pins.py",
+        "python3 -m unittest discover -s .github/scripts -p test_*.py -v",
+    )
+
+    def _init_temp_repo(self, root: Path) -> tuple[str, Path, dict[str, str]]:
+        subprocess.run([*self.GIT_BASE, "init", "-q"], cwd=root, check=True)
+        (root / "README.md").write_text("# temp\n", encoding="utf-8")
+        subprocess.run([*self.GIT_BASE, "add", "README.md"], cwd=root, check=True)
+        subprocess.run([*self.GIT_BASE, "commit", "-q", "-m", "initial"], cwd=root, check=True)
+        base_oid = subprocess.run(
+            [*self.GIT_BASE, "rev-parse", "HEAD"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+        subprocess.run(
+            [*self.GIT_BASE, "update-ref", "refs/remotes/origin/main", base_oid],
+            cwd=root,
+            check=True,
+        )
+
+        stub_bin = root / ".stub-bin"
+        stub_bin.mkdir(parents=True, exist_ok=True)
+        log_path = root / ".stub-invocations.log"
+        for tool in ("python3", "docker", "cargo", "cargo-deny", "npm", "helm"):
+            stub = stub_bin / tool
+            stub.write_text(
+                "#!/usr/bin/env sh\n"
+                f'printf "%s %s\\n" "{tool}" "$*" >> "{log_path}"\n'
+                "exit 0\n",
+                encoding="utf-8",
+            )
+            stub.chmod(stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+        env = os.environ.copy()
+        env["PATH"] = f"{stub_bin}{os.pathsep}{env.get('PATH', '')}"
+        return base_oid, log_path, env
+
+    def _run_hook_for_committed_path(
+        self,
+        root: Path,
+        base_oid: str,
+        log_path: Path,
+        env: dict[str, str],
+        rel_path: str,
+        *,
+        content: str,
+        new_branch: bool,
+    ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
+        target = root / rel_path
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.write_text(content, encoding="utf-8")
+        subprocess.run([*self.GIT_BASE, "add", "--", rel_path], cwd=root, check=True)
+        subprocess.run(
+            [*self.GIT_BASE, "commit", "-q", "-m", f"touch {rel_path}"],
+            cwd=root,
+            check=True,
+        )
+        local_oid = subprocess.run(
+            [*self.GIT_BASE, "rev-parse", "HEAD"],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            check=True,
+        ).stdout.strip()
+
+        try:
+            log_path.write_text("", encoding="utf-8")
+            if new_branch:
+                zero_oid = "0" * len(local_oid)
+                stdin_payload = f"refs/heads/feature {local_oid} refs/heads/feature {zero_oid}\n"
+            else:
+                stdin_payload = f"refs/heads/main {local_oid} refs/heads/main {base_oid}\n"
+
+            proc = subprocess.run(
+                ["bash", str(PRE_PUSH_HOOK)],
+                input=stdin_payload,
+                cwd=root,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            invocations = [
+                line for line in log_path.read_text(encoding="utf-8").splitlines() if line
+            ]
+            return proc, invocations
+        finally:
+            subprocess.run(
+                [*self.GIT_BASE, "reset", "--hard", "-q", base_oid],
+                cwd=root,
+                check=True,
+            )
+
     def test_pre_push_triggers_workflow_checks_for_composite_action_edits(self) -> None:
         with tempfile.TemporaryDirectory() as tmpdir:
             root = Path(tmpdir)
-            subprocess.run([*self.GIT_BASE, "init", "-q"], cwd=root, check=True)
-            (root / "README.md").write_text("# temp\n", encoding="utf-8")
-            subprocess.run([*self.GIT_BASE, "add", "README.md"], cwd=root, check=True)
-            subprocess.run([*self.GIT_BASE, "commit", "-q", "-m", "initial"], cwd=root, check=True)
-            base_oid = subprocess.run(
-                [*self.GIT_BASE, "rev-parse", "HEAD"],
-                cwd=root,
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout.strip()
-            subprocess.run(
-                [*self.GIT_BASE, "update-ref", "refs/remotes/origin/main", base_oid],
-                cwd=root,
-                check=True,
-            )
-
-            stub_bin = root / ".stub-bin"
-            stub_bin.mkdir(parents=True, exist_ok=True)
-            log_path = root / ".stub-invocations.log"
-            for tool in ("python3", "docker", "cargo", "cargo-deny", "npm", "helm"):
-                stub = stub_bin / tool
-                stub.write_text(
-                    "#!/usr/bin/env sh\n"
-                    f'printf "%s %s\\n" "{tool}" "$*" >> "{log_path}"\n'
-                    "exit 0\n",
-                    encoding="utf-8",
-                )
-                stub.chmod(stub.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
-
-            env = os.environ.copy()
-            env["PATH"] = f"{stub_bin}{os.pathsep}{env.get('PATH', '')}"
-
-            rel_path = ".github/actions/stage-release-dist/action.yml"
-            target = root / rel_path
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text("name: Stage\n", encoding="utf-8")
-            subprocess.run([*self.GIT_BASE, "add", "--", rel_path], cwd=root, check=True)
-            subprocess.run(
-                [*self.GIT_BASE, "commit", "-q", "-m", "touch composite action"],
-                cwd=root,
-                check=True,
-            )
-            local_oid = subprocess.run(
-                [*self.GIT_BASE, "rev-parse", "HEAD"],
-                cwd=root,
-                capture_output=True,
-                text=True,
-                check=True,
-            ).stdout.strip()
+            base_oid, log_path, env = self._init_temp_repo(root)
 
             for new_branch in (False, True):
                 push_kind = "new-branch" if new_branch else "update"
                 with self.subTest(push=push_kind):
-                    log_path.write_text("", encoding="utf-8")
-                    if new_branch:
-                        zero_oid = "0" * len(local_oid)
-                        stdin_payload = (
-                            f"refs/heads/feature {local_oid} refs/heads/feature {zero_oid}\n"
-                        )
-                    else:
-                        stdin_payload = (
-                            f"refs/heads/main {local_oid} refs/heads/main {base_oid}\n"
-                        )
-
-                    proc = subprocess.run(
-                        ["bash", str(PRE_PUSH_HOOK)],
-                        input=stdin_payload,
-                        cwd=root,
-                        env=env,
-                        capture_output=True,
-                        text=True,
-                        check=False,
+                    proc, invocations = self._run_hook_for_committed_path(
+                        root,
+                        base_oid,
+                        log_path,
+                        env,
+                        ".github/actions/stage-release-dist/action.yml",
+                        content="name: Stage\n",
+                        new_branch=new_branch,
                     )
                     self.assertEqual(
                         proc.returncode,
                         0,
                         msg=f"hook failed ({push_kind}): stdout={proc.stdout!r} stderr={proc.stderr!r}",
                     )
-                    invocations = [
-                        line for line in log_path.read_text(encoding="utf-8").splitlines() if line
-                    ]
-                    self.assertIn("python3 .github/scripts/check_workflow_pins.py", invocations)
-                    self.assertIn(
-                        "python3 -m unittest discover -s .github/scripts -p test_*.py -v",
-                        invocations,
+                    for expected in self.EXPECTED_WORKFLOW_INVOCATIONS:
+                        self.assertIn(expected, invocations)
+
+    def test_pre_push_triggers_workflow_checks_for_githooks_edits(self) -> None:
+        hook_paths = (
+            (".githooks/pre-push", "#!/usr/bin/env bash\nexit 0\n"),
+            (".githooks/pre-commit", "#!/usr/bin/env bash\nexit 0\n"),
+        )
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            base_oid, log_path, env = self._init_temp_repo(root)
+
+            for rel_path, content in hook_paths:
+                for new_branch in (False, True):
+                    push_kind = "new-branch" if new_branch else "update"
+                    with self.subTest(path=rel_path, push=push_kind):
+                        proc, invocations = self._run_hook_for_committed_path(
+                            root,
+                            base_oid,
+                            log_path,
+                            env,
+                            rel_path,
+                            content=content,
+                            new_branch=new_branch,
+                        )
+                        self.assertEqual(
+                            proc.returncode,
+                            0,
+                            msg=f"hook failed for {rel_path} ({push_kind}): "
+                            f"stdout={proc.stdout!r} stderr={proc.stderr!r}",
+                        )
+                        for expected in self.EXPECTED_WORKFLOW_INVOCATIONS:
+                            self.assertIn(
+                                expected,
+                                invocations,
+                                msg=f"expected {expected!r} for {rel_path} ({push_kind}), "
+                                f"got {invocations}",
+                            )
+
+    def test_pre_push_skips_workflow_checks_for_unrelated_paths(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            root = Path(tmpdir)
+            base_oid, log_path, env = self._init_temp_repo(root)
+
+            for new_branch in (False, True):
+                push_kind = "new-branch" if new_branch else "update"
+                with self.subTest(push=push_kind):
+                    proc, invocations = self._run_hook_for_committed_path(
+                        root,
+                        base_oid,
+                        log_path,
+                        env,
+                        "docs/unrelated.md",
+                        content="# unrelated\n",
+                        new_branch=new_branch,
                     )
+                    self.assertEqual(
+                        proc.returncode,
+                        0,
+                        msg=f"hook failed ({push_kind}): stdout={proc.stdout!r} stderr={proc.stderr!r}",
+                    )
+                    for unexpected in self.EXPECTED_WORKFLOW_INVOCATIONS:
+                        self.assertNotIn(
+                            unexpected,
+                            invocations,
+                            msg=f"did not expect {unexpected!r} for docs/unrelated.md ({push_kind}), "
+                            f"got {invocations}",
+                        )
 
 
 if __name__ == "__main__":
