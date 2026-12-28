@@ -12809,15 +12809,16 @@ fn record_lower_env_classification_entry(
         .or_default()
         .entry(table_name.to_owned())
         .or_default();
-    if !table_entry.contains_key(column_name) {
-        let label = guard.latest_classification_for_column_name(
-            connection_id,
-            schema_name,
-            table_name,
-            column_name,
-        );
-        table_entry.insert(column_name.to_owned(), label);
-    }
+    table_entry
+        .entry(column_name.to_owned())
+        .or_insert_with(|| {
+            guard.latest_classification_for_column_name(
+                connection_id,
+                schema_name,
+                table_name,
+                column_name,
+            )
+        });
 }
 
 fn capture_lower_env_classifications_for_definition(
@@ -15096,13 +15097,17 @@ impl InMemoryStore {
                 ));
             }
             let key = (schema, table, column);
-            if overrides_by_col.contains_key(&key) {
-                return Err(ServerError::Validation(format!(
-                    "duplicate column override for `{}.{}.{}`",
-                    key.0, key.1, key.2
-                )));
+            match overrides_by_col.entry(key) {
+                BTreeEntry::Occupied(entry) => {
+                    let (schema, table, column) = entry.key();
+                    return Err(ServerError::Validation(format!(
+                        "duplicate column override for `{schema}.{table}.{column}`"
+                    )));
+                }
+                BTreeEntry::Vacant(entry) => {
+                    entry.insert(item);
+                }
             }
-            overrides_by_col.insert(key, item);
         }
         let overrides_by_col = Arc::new(overrides_by_col);
 
@@ -17333,15 +17338,13 @@ impl MetadataStore for InMemoryStore {
 
             let mut created = false;
 
-            if !guard.connections.contains_key(&SAMPLE_CONNECTION_ID) {
-                let conn = build_sample_connection(now, actor_id);
-                guard.connections.insert(conn.id, conn);
+            if let BTreeEntry::Vacant(entry) = guard.connections.entry(SAMPLE_CONNECTION_ID) {
+                entry.insert(build_sample_connection(now, actor_id));
                 created = true;
             }
 
-            if !guard.sinks.contains_key(&SAMPLE_SINK_ID) {
-                let sink = build_sample_sink(now, actor_id);
-                guard.sinks.insert(sink.id, sink);
+            if let BTreeEntry::Vacant(entry) = guard.sinks.entry(SAMPLE_SINK_ID) {
+                entry.insert(build_sample_sink(now, actor_id));
                 created = true;
             }
 
@@ -17375,10 +17378,10 @@ impl MetadataStore for InMemoryStore {
                 created = true;
             }
 
-            if !guard.discovery_jobs.contains_key(&SAMPLE_DISCOVERY_JOB_ID) {
+            if let BTreeEntry::Vacant(entry) = guard.discovery_jobs.entry(SAMPLE_DISCOVERY_JOB_ID) {
                 let job = build_sample_discovery_job(now, actor_id);
                 let job_key = (job.created_at, job.id);
-                guard.discovery_jobs.insert(job.id, job);
+                entry.insert(job);
                 guard
                     .discovery_jobs_by_connection
                     .entry(SAMPLE_CONNECTION_ID)
