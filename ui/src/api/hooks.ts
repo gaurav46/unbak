@@ -2755,10 +2755,44 @@ function compactUsageQuery(filters?: UsageQueryFilters): UsageQueryFilters | und
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+function extractUsageQueryKeyScope(queryKey: readonly unknown[] | undefined): {
+  pipeline_id?: string;
+  connection_id?: string;
+  sink_id?: string;
+  include_non_committed: boolean;
+} {
+  const raw = queryKey?.[2];
+  if (typeof raw !== 'object' || raw === null) {
+    return { include_non_committed: false };
+  }
+  const pipeline_id =
+    'pipeline_id' in raw && typeof raw.pipeline_id === 'string' ? raw.pipeline_id : undefined;
+  const connection_id =
+    'connection_id' in raw && typeof raw.connection_id === 'string' ? raw.connection_id : undefined;
+  const sink_id = 'sink_id' in raw && typeof raw.sink_id === 'string' ? raw.sink_id : undefined;
+  const include_non_committed =
+    'include_non_committed' in raw && raw.include_non_committed === true;
+  return { pipeline_id, connection_id, sink_id, include_non_committed };
+}
+
+type UsageSummaryApiResponse = Awaited<ReturnType<typeof apiCall<'/usage/summary', 'get'>>>;
+
 export function useUsageSummary(filters?: UsageQueryFilters, options?: { enabled?: boolean }) {
   const compact = compactUsageQuery(filters);
   return useQuery({
     queryKey: ['usage', 'summary', compact ?? {}],
+    placeholderData: (previousData: UsageSummaryApiResponse | undefined, previousQuery) => {
+      if (!previousData) {
+        return undefined;
+      }
+      const prev = extractUsageQueryKeyScope(previousQuery?.queryKey);
+      const sameScope =
+        prev.pipeline_id === compact?.pipeline_id &&
+        prev.connection_id === compact?.connection_id &&
+        prev.sink_id === compact?.sink_id &&
+        prev.include_non_committed === Boolean(compact?.include_non_committed);
+      return sameScope ? keepPreviousData(previousData) : undefined;
+    },
     queryFn: ({ signal }) =>
       apiCall('get', '/usage/summary', {
         query: compact,

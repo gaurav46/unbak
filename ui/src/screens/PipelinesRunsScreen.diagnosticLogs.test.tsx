@@ -275,5 +275,167 @@ describe('PipelinesRunsScreen diagnostic run logs', () => {
     const menu = await screen.findByTestId('download-logs-menu');
     expect(within(menu).getByTestId('download-redacted-log-btn')).toBeInTheDocument();
     expect(within(menu).queryByTestId('download-diagnostic-log-btn')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('diagnostic-logs-status-region')).not.toBeInTheDocument();
+  });
+
+  it('supports roving tabindex, arrow/Home/End keyboard navigation, cache eviction, and persistent live status updates', async () => {
+    const user = userEvent.setup();
+    const run = makeDiagnosticFailedRun();
+    let diagnosticFetchCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json({ runs: [run], total: 1, limit: 50, offset: 0, has_more: false }),
+      ),
+      http.get(`${API_BASE}/runs/${run.id}`, () => HttpResponse.json(run)),
+      http.get(`${API_BASE}/runs/${run.id}/logs`, ({ request }) => {
+        const mode =
+          new URL(request.url).searchParams.get('mode') === 'diagnostic'
+            ? 'diagnostic'
+            : 'redacted';
+        if (mode === 'diagnostic') {
+          diagnosticFetchCount += 1;
+        }
+        return HttpResponse.json(makeLogsResponse(run, mode));
+      }),
+    );
+
+    window.history.replaceState({}, '', `/pipelines?runId=${run.id}`);
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByTestId('run-detail-diagnostic-badge');
+    await user.click(screen.getByRole('tab', { name: /job log/i }));
+    await screen.findByText(/DOB value <redacted>/i);
+
+    const redactedRadio = screen.getByTestId('job-log-mode-redacted');
+    const diagnosticRadio = screen.getByTestId('job-log-mode-diagnostic');
+
+    // Roving tabindex: only the checked radio is in the tab order.
+    expect(redactedRadio).toHaveAttribute('aria-checked', 'true');
+    expect(redactedRadio).toHaveAttribute('tabindex', '0');
+    expect(diagnosticRadio).toHaveAttribute('aria-checked', 'false');
+    expect(diagnosticRadio).toHaveAttribute('tabindex', '-1');
+
+    // Persistent role="status" live region is mounted before switching modes, without visible banner.
+    const statusRegion = screen.getByTestId('diagnostic-logs-status-region');
+    expect(statusRegion).toHaveAttribute('role', 'status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toHaveTextContent('');
+    expect(screen.queryByTestId('diagnostic-logs-warning-banner')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('diagnostic-logs-expired-banner')).not.toBeInTheDocument();
+
+    // ArrowRight moves focus and selection to Diagnostic, updating the same live region in place.
+    redactedRadio.focus();
+    expect(redactedRadio).toHaveFocus();
+    await user.keyboard('{ArrowRight}');
+
+    expect(diagnosticRadio).toHaveFocus();
+    expect(diagnosticRadio).toHaveAttribute('aria-checked', 'true');
+    expect(diagnosticRadio).toHaveAttribute('tabindex', '0');
+    expect(redactedRadio).toHaveAttribute('aria-checked', 'false');
+    expect(redactedRadio).toHaveAttribute('tabindex', '-1');
+
+    const warningBanner = await screen.findByTestId('diagnostic-logs-warning-banner');
+    expect(warningBanner).toHaveTextContent(/Viewing unredacted diagnostic logs/i);
+    expect(warningBanner).toHaveTextContent(/Access is recorded in the audit log/i);
+    expect(warningBanner).toHaveTextContent(/Expires in/i);
+    expect(warningBanner).toHaveTextContent(
+      /Reason: Investigate INC-4821 BirthDate parse failure/i,
+    );
+    expect(screen.getByTestId('diagnostic-logs-status-region')).toBe(statusRegion);
+    expect(statusRegion).toHaveTextContent(/Viewing unredacted diagnostic logs/i);
+    expect(await screen.findByText(/DOB value '1984-13-42'/i)).toBeInTheDocument();
+    expect(diagnosticFetchCount).toBe(1);
+
+    // ArrowLeft returns to Redacted, clears banner text in place, and evicts diagnostic cache.
+    await user.keyboard('{ArrowLeft}');
+    expect(redactedRadio).toHaveFocus();
+    expect(redactedRadio).toHaveAttribute('aria-checked', 'true');
+    expect(redactedRadio).toHaveAttribute('tabindex', '0');
+    expect(diagnosticRadio).toHaveAttribute('aria-checked', 'false');
+    expect(diagnosticRadio).toHaveAttribute('tabindex', '-1');
+    expect(screen.queryByTestId('diagnostic-logs-warning-banner')).not.toBeInTheDocument();
+    expect(screen.getByTestId('diagnostic-logs-status-region')).toBe(statusRegion);
+    expect(statusRegion).toHaveTextContent('');
+    await screen.findByText(/DOB value <redacted>/i);
+
+    // ArrowDown switches back to Diagnostic and must re-fetch because cache was evicted.
+    await user.keyboard('{ArrowDown}');
+    expect(diagnosticRadio).toHaveFocus();
+    expect(diagnosticRadio).toHaveAttribute('aria-checked', 'true');
+    await screen.findByText(/DOB value '1984-13-42'/i);
+    await waitFor(() => expect(diagnosticFetchCount).toBeGreaterThanOrEqual(2));
+
+    // ArrowUp returns to Redacted.
+    await user.keyboard('{ArrowUp}');
+    expect(redactedRadio).toHaveFocus();
+    expect(redactedRadio).toHaveAttribute('aria-checked', 'true');
+    expect(redactedRadio).toHaveAttribute('tabindex', '0');
+    expect(diagnosticRadio).toHaveAttribute('tabindex', '-1');
+
+    // End jumps to Diagnostic; Home jumps back to Redacted.
+    await user.keyboard('{End}');
+    expect(diagnosticRadio).toHaveFocus();
+    expect(diagnosticRadio).toHaveAttribute('aria-checked', 'true');
+    expect(diagnosticRadio).toHaveAttribute('tabindex', '0');
+    expect(redactedRadio).toHaveAttribute('tabindex', '-1');
+
+    await user.keyboard('{Home}');
+    expect(redactedRadio).toHaveFocus();
+    expect(redactedRadio).toHaveAttribute('aria-checked', 'true');
+    expect(redactedRadio).toHaveAttribute('tabindex', '0');
+    expect(diagnosticRadio).toHaveAttribute('tabindex', '-1');
+  });
+
+  it('announces expired diagnostic logs in the persistent live status region without remounting', async () => {
+    const user = userEvent.setup();
+    const expiredAt = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+    const run = makeDiagnosticFailedRun({
+      diagnostic_expires_at: expiredAt,
+    });
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json({ runs: [run], total: 1, limit: 50, offset: 0, has_more: false }),
+      ),
+      http.get(`${API_BASE}/runs/${run.id}`, () => HttpResponse.json(run)),
+      http.get(`${API_BASE}/runs/${run.id}/logs`, ({ request }) => {
+        const mode =
+          new URL(request.url).searchParams.get('mode') === 'diagnostic'
+            ? 'diagnostic'
+            : 'redacted';
+        return HttpResponse.json({
+          ...makeLogsResponse(run, mode),
+          diagnostic_expired: true,
+          entries: mode === 'diagnostic' ? [] : makeLogsResponse(run, 'redacted').entries,
+          total_matching: mode === 'diagnostic' ? 0 : 2,
+          total_retained: mode === 'diagnostic' ? 0 : 2,
+        });
+      }),
+    );
+
+    window.history.replaceState({}, '', `/pipelines?runId=${run.id}`);
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByTestId('run-detail-diagnostic-badge');
+    await user.click(screen.getByRole('tab', { name: /job log/i }));
+    await screen.findByText(/DOB value <redacted>/i);
+
+    const statusRegion = screen.getByTestId('diagnostic-logs-status-region');
+    expect(statusRegion).toHaveTextContent('');
+    expect(screen.queryByTestId('diagnostic-logs-expired-banner')).not.toBeInTheDocument();
+
+    const redactedRadio = screen.getByTestId('job-log-mode-redacted');
+    redactedRadio.focus();
+    await user.keyboard('{ArrowRight}');
+
+    const expiredBanner = await screen.findByTestId('diagnostic-logs-expired-banner');
+    expect(expiredBanner).toHaveTextContent(
+      /Diagnostic logs expired after the 24-hour retention window and have been purged/i,
+    );
+    expect(expiredBanner).toHaveTextContent(/Switch back to Redacted/i);
+    expect(screen.getByTestId('diagnostic-logs-status-region')).toBe(statusRegion);
+    expect(statusRegion).toHaveTextContent(/Diagnostic logs expired/i);
   });
 });
