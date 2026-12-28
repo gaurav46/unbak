@@ -25,6 +25,7 @@ import {
   POLICY_CLINICAL,
   POLICY_PROD,
 } from '../mocks/data';
+import { setMockWorkers } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 import { setJobLogRenderObserver, setPipelineCardRenderObserver } from './PipelinesRunsScreen';
@@ -14259,7 +14260,11 @@ describe('PipelinesRunsScreen', () => {
     });
     const memoryInput = within(form).getByLabelText(/memory budget \(mib\)/i);
     expect(memoryInput).toHaveValue(null);
-    expect(within(form).getByText(/blank uses worker default \(64 mib\)/i)).toBeInTheDocument();
+    await waitFor(() => {
+      expect(
+        within(form).getByTestId(`inline-schedule-${PIPELINE_CLINICAL}-memory-ceiling-telemetry`),
+      ).toHaveTextContent('Fleet default: 64 MiB · Active ceiling: 64 MiB (2 online workers)');
+    });
 
     // Below minimum (0 MiB) disables save and shows validation error.
     await user.type(memoryInput, '0');
@@ -14276,15 +14281,23 @@ describe('PipelinesRunsScreen', () => {
     ).toBeInTheDocument();
     expect(within(form).getByRole('button', { name: /save schedule/i })).toBeDisabled();
 
-    // Valid value (256 MiB) updates live preview and saves bytes (268435456) + badge.
+    // Valid value (256 MiB) shows non-blocking amber clamping warning against 64 MiB worker ceiling,
+    // updates live preview, and saves bytes (268435456) + clamped amber badge.
     await user.clear(memoryInput);
     await user.type(memoryInput, '256');
     expect(
+      within(form).getByTestId(`inline-schedule-${PIPELINE_CLINICAL}-memory-clamp-warning`),
+    ).toHaveTextContent(
+      'Exceeds active worker ceiling (64 MiB). Workers will clamp runs to 64 MiB until restarted with --max-memory-limit-bytes.',
+    );
+    expect(
       within(form).getByText('Up to 4 workers · 256 MiB memory · 60m run / 10m partition'),
     ).toBeInTheDocument();
+    expect(within(form).getByRole('button', { name: /save schedule/i })).toBeEnabled();
     await user.click(within(form).getByRole('button', { name: /save schedule/i }));
     await waitFor(() => {
-      expect(screen.getByText('Cap: 4 · Mem: 256 MiB · Timeout: 60m')).toBeInTheDocument();
+      expect(screen.getByText('Cap: 4 · Timeout: 60m')).toBeInTheDocument();
+      expect(screen.getByText('Mem: 256 MiB (clamped to 64 MiB)')).toBeInTheDocument();
     });
 
     // Clearing Memory budget back to blank restores worker default and removes Mem from badge.
@@ -14303,7 +14316,123 @@ describe('PipelinesRunsScreen', () => {
     await user.click(within(form2).getByRole('button', { name: /save schedule/i }));
     await waitFor(() => {
       expect(screen.getByText('Cap: 4 · Timeout: 60m')).toBeInTheDocument();
+      expect(screen.queryByText(/clamped to/i)).not.toBeInTheDocument();
     });
+  });
+
+  it('edits Execution Limits directly in EditPipelineForm with live fleet clamping warning and amber card badge', async () => {
+    const user = userEvent.setup();
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const limitsSection = within(editForm).getByTestId(
+      `edit-pipeline-execution-limits-${PIPELINE_CLINICAL}`,
+    );
+    await waitFor(() => {
+      expect(
+        within(limitsSection).getByTestId(
+          `edit-pipeline-${PIPELINE_CLINICAL}-memory-ceiling-telemetry`,
+        ),
+      ).toHaveTextContent('Fleet default: 64 MiB · Active ceiling: 64 MiB (2 online workers)');
+    });
+
+    const memoryInput = within(limitsSection).getByLabelText(/memory budget \(mib\)/i);
+    await user.type(memoryInput, '512');
+
+    expect(
+      within(limitsSection).getByTestId(`edit-pipeline-${PIPELINE_CLINICAL}-memory-clamp-warning`),
+    ).toHaveTextContent(
+      'Exceeds active worker ceiling (64 MiB). Workers will clamp runs to 64 MiB until restarted with --max-memory-limit-bytes.',
+    );
+    expect(within(editForm).getByRole('button', { name: /save changes/i })).toBeEnabled();
+
+    await user.click(within(editForm).getByRole('button', { name: /save changes/i }));
+    await waitFor(() => {
+      expect(screen.getByText('Mem: 512 MiB (clamped to 64 MiB)')).toBeInTheDocument();
+    });
+  });
+
+  it('configures Execution Limits directly in CreatePipelineForm and clears warnings when workers report a higher ceiling', async () => {
+    const user = userEvent.setup();
+    const now = Date.now();
+    setMockWorkers([
+      {
+        worker_id: 'worker-large-1',
+        status: 'online',
+        first_seen_at: new Date(now - 3600_000).toISOString(),
+        last_seen_at: new Date(now - 2_000).toISOString(),
+        uptime_secs: 3600,
+        activity_kind: 'idle',
+        active_job_id: null,
+        default_memory_limit_bytes: 64 * 1024 * 1024,
+        effective_memory_ceiling_bytes: 512 * 1024 * 1024,
+      },
+    ]);
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(screen.getByRole('button', { name: /new pipeline/i }));
+    const createForm = await screen.findByRole('form', { name: /create pipeline/i });
+    const limitsSection = within(createForm).getByTestId('create-pipeline-execution-limits');
+
+    await waitFor(() => {
+      expect(
+        within(limitsSection).getByTestId('create-pipeline-memory-ceiling-telemetry'),
+      ).toHaveTextContent('Fleet default: 64 MiB · Active ceiling: 512 MiB (1 online worker)');
+    });
+
+    await user.type(within(createForm).getByLabelText(/pipeline name/i), 'high-mem-pipeline');
+    await user.type(within(limitsSection).getByLabelText(/max concurrent partitions/i), '4');
+    await user.type(within(limitsSection).getByLabelText(/memory budget \(mib\)/i), '512');
+    await user.type(within(limitsSection).getByLabelText(/run timeout \(min\)/i), '60');
+
+    expect(
+      within(limitsSection).queryByTestId('create-pipeline-memory-clamp-warning'),
+    ).not.toBeInTheDocument();
+
+    await user.click(within(createForm).getByRole('button', { name: /create pipeline/i }));
+    await waitFor(() => {
+      expect(screen.getByRole('heading', { name: 'high-mem-pipeline' })).toBeInTheDocument();
+      expect(screen.getByText('Cap: 4 · Mem: 512 MiB · Timeout: 60m')).toBeInTheDocument();
+      expect(screen.queryByText(/clamped to/i)).not.toBeInTheDocument();
+    });
+  });
+
+  it('shows neutral memory ceiling note without false clamping warning when no online workers report a ceiling', async () => {
+    const user = userEvent.setup();
+    setMockWorkers([]);
+
+    renderAppAs('riley.operator', 'pipelines');
+    await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
+
+    await user.click(screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }));
+    const editForm = await screen.findByRole('form', {
+      name: /edit pipeline clinical-lowerenv-to-clickhouse/i,
+    });
+    const limitsSection = within(editForm).getByTestId(
+      `edit-pipeline-execution-limits-${PIPELINE_CLINICAL}`,
+    );
+
+    await waitFor(() => {
+      expect(
+        within(limitsSection).getByTestId(
+          `edit-pipeline-${PIPELINE_CLINICAL}-memory-ceiling-telemetry`,
+        ),
+      ).toHaveTextContent('No online workers reported a memory ceiling');
+    });
+
+    await user.type(within(limitsSection).getByLabelText(/memory budget \(mib\)/i), '512');
+    expect(
+      within(limitsSection).queryByTestId(
+        `edit-pipeline-${PIPELINE_CLINICAL}-memory-clamp-warning`,
+      ),
+    ).not.toBeInTheDocument();
   });
 
   it('preserves non-MiB-aligned memory_limit_bytes when saving unrelated fields in InlineScheduleEditor', async () => {

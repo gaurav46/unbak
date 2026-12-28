@@ -76,6 +76,18 @@ import {
   WorkspaceHealthAlert,
 } from '../components/WorkspaceHealthStrip';
 import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
+import {
+  createExecutionLimitsDraft,
+  PipelineExecutionLimitsSection,
+  validateExecutionLimitsDraft,
+  type ExecutionLimitsDraft,
+} from '../components/PipelineExecutionLimitsSection';
+import {
+  bytesToPipelineMemoryMib,
+  getMemoryBudgetClampState,
+  summarizeOnlineWorkerMemory,
+  type OnlineWorkerMemorySummary,
+} from '../lib/workerMemory';
 import { VirtualizedList } from '../components/VirtualizedList';
 import {
   isRunActive,
@@ -107,6 +119,7 @@ import {
   useSinks,
   useSnapshots,
   useStartRun,
+  useSystemWorkers,
   useUpdatePipeline,
   useUpdatePipelineSchedule,
   useWorkspacePipelineHealthSummary,
@@ -506,6 +519,11 @@ export function PipelinesRunsScreen({
   const canStart = hasPermission('runs:execute');
   const canDiagnosticLogs = hasPermission('runs:diagnostic_logs');
   const accessNotice = pipelineAccessNotice({ canCreate, canDryRun, canStart });
+  const workersQuery = useSystemWorkers();
+  const workerMemory = useMemo(
+    () => summarizeOnlineWorkerMemory(workersQuery.data),
+    [workersQuery.data],
+  );
 
   const [pipelineSearch, setPipelineSearch] = useState('');
   const trimmedPipelineSearch = pipelineSearch.trim();
@@ -1711,6 +1729,7 @@ export function PipelinesRunsScreen({
                         hasApprover={governanceReadiness.hasApprover}
                         workspaceTags={workspaceTags}
                         workspaceTagsReady={pipelineTagsQuery.isSuccess}
+                        workerMemory={workerMemory}
                         onOpenManageTags={canCreate ? handleOpenManageTags : undefined}
                         onOpenWizard={handleOpenWizard}
                         onNavigate={onNavigate}
@@ -1910,6 +1929,7 @@ export function PipelinesRunsScreen({
                 healthQueryState={healthQueryState}
                 workspaceTags={workspaceTags}
                 workspaceTagsReady={pipelineTagsQuery.isSuccess}
+                workerMemory={workerMemory}
                 canReadCatalog={canReadCatalog}
                 canCreate={canCreate}
                 canDryRun={canDryRun}
@@ -2315,6 +2335,7 @@ interface PipelineCardProps {
   policyName: string;
   sinkName: string;
   scheduleSummary: PipelineScheduleSummary;
+  workerMemory: OnlineWorkerMemorySummary;
   healthItem: PipelineHealthItem | undefined;
   healthQueryState: HealthQueryState;
   workspaceTags: readonly PipelineTag[];
@@ -2361,6 +2382,7 @@ const PipelineCard = memo(function PipelineCard({
   policyName,
   sinkName,
   scheduleSummary,
+  workerMemory,
   healthItem,
   healthQueryState,
   workspaceTags,
@@ -2609,15 +2631,31 @@ const PipelineCard = memo(function PipelineCard({
                         </span>
                       )}
                       {(() => {
-                        const limitsLabel = formatPipelineExecutionLimitsBadge(pipe);
-                        if (!limitsLabel) return null;
+                        const badge = formatPipelineExecutionLimitsBadge(pipe, workerMemory);
+                        if (!badge.limitsLabel && !badge.clampedMemoryLabel) return null;
                         return (
-                          <span
-                            data-testid={`pipeline-execution-limits-meta-${pipe.id}`}
-                            className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50/70 px-1.5 py-0.5 font-mono text-[11px] font-medium text-emerald-800"
-                          >
-                            {limitsLabel}
-                          </span>
+                          <>
+                            {badge.limitsLabel && (
+                              <span
+                                data-testid={`pipeline-execution-limits-meta-${pipe.id}`}
+                                className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50/70 px-1.5 py-0.5 font-mono text-[11px] font-medium text-emerald-800"
+                              >
+                                {badge.limitsLabel}
+                              </span>
+                            )}
+                            {badge.clampedMemoryLabel && (
+                              <span
+                                data-testid={`pipeline-memory-clamped-meta-${pipe.id}`}
+                                className="inline-flex items-center gap-1 rounded-md border border-amber-300 bg-amber-50 px-1.5 py-0.5 font-mono text-[11px] font-medium text-amber-800"
+                              >
+                                <TriangleExclamationPoint
+                                  className="h-3 w-3 shrink-0 text-amber-600"
+                                  aria-hidden="true"
+                                />
+                                <span>{badge.clampedMemoryLabel}</span>
+                              </span>
+                            )}
+                          </>
                         );
                       })()}
                     </div>
@@ -2861,6 +2899,7 @@ const PipelineCard = memo(function PipelineCard({
                     pipeline={pipe}
                     workspaceTags={workspaceTags}
                     workspaceTagsReady={workspaceTagsReady}
+                    workerMemory={workerMemory}
                     onOpenManageTags={canCreate ? onOpenManageTags : undefined}
                     onRegisterDirtyGuard={onRegisterDirtyGuard}
                     onDone={onCloseEdit}
@@ -2872,6 +2911,7 @@ const PipelineCard = memo(function PipelineCard({
                   <InlineScheduleEditor
                     key={pipe.id}
                     pipeline={pipe}
+                    workerMemory={workerMemory}
                     onRegisterDirtyGuard={onRegisterDirtyGuard}
                     onClose={onCloseSchedule}
                   />
@@ -2917,6 +2957,7 @@ interface VirtualizedPipelinesGridProps {
   healthQueryState: HealthQueryState;
   workspaceTags: readonly PipelineTag[];
   workspaceTagsReady: boolean;
+  workerMemory: OnlineWorkerMemorySummary;
   canReadCatalog: boolean;
   canCreate: boolean;
   canDryRun: boolean;
@@ -2964,6 +3005,7 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
   healthQueryState,
   workspaceTags,
   workspaceTagsReady,
+  workerMemory,
   canReadCatalog,
   canCreate,
   canDryRun,
@@ -3235,6 +3277,7 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
                 healthQueryState={healthQueryState}
                 workspaceTags={workspaceTags}
                 workspaceTagsReady={workspaceTagsReady}
+                workerMemory={workerMemory}
                 canReadCatalog={canReadCatalog}
                 canCreate={canCreate}
                 canDryRun={canDryRun}
@@ -6058,6 +6101,7 @@ function arePostJobScriptDraftsEqual(
 
 function EditPipelineForm({
   pipeline,
+  workerMemory,
   workspaceTags,
   workspaceTagsReady,
   onOpenManageTags,
@@ -6065,6 +6109,7 @@ function EditPipelineForm({
   onDone,
 }: {
   pipeline: Pipeline;
+  workerMemory: OnlineWorkerMemorySummary;
   workspaceTags: readonly Pipeline['tags'][number][];
   workspaceTagsReady: boolean;
   onOpenManageTags?: (returnFocusTo?: HTMLElement | null) => void;
@@ -6085,6 +6130,7 @@ function EditPipelineForm({
     driftPolicy: pipeline.drift_policy,
     preRunFreshnessEnabled: pipeline.pre_run_freshness_check_enabled,
     preRunFreshnessLimitSecs: pipeline.pre_run_freshness_limit_secs,
+    executionLimits: createExecutionLimitsDraft(pipeline),
     namingDraft: {
       mode: pipeline.destination_namespace_mode ?? 'destination_defined',
       format: pipeline.destination_namespace_format ?? '',
@@ -6102,6 +6148,9 @@ function EditPipelineForm({
   );
   const [preRunFreshnessLimitSecs, setPreRunFreshnessLimitSecs] = useState<number>(
     initialBaseline.preRunFreshnessLimitSecs,
+  );
+  const [executionLimits, setExecutionLimits] = useState<ExecutionLimitsDraft>(
+    () => initialBaseline.executionLimits,
   );
   const [confirmClearSchedules, setConfirmClearSchedules] = useState(false);
   const [nameError, setNameError] = useState<string | null>(null);
@@ -6203,12 +6252,23 @@ function EditPipelineForm({
     return initialBaseline.tagIds.filter((id) => validIds.has(id));
   }, [initialBaseline.tagIds, workspaceTags, workspaceTagsReady]);
 
+  const executionLimitsValidation = useMemo(
+    () => validateExecutionLimitsDraft(executionLimits, pipeline.memory_limit_bytes ?? null),
+    [executionLimits, pipeline.memory_limit_bytes],
+  );
+  const editFormErrorSummaryId = `edit-pipeline-error-summary-${pipeline.id}`;
+
   const isDirty =
     name !== initialBaseline.name ||
     policyVersion !== initialBaseline.policyVersion ||
     driftPolicy !== initialBaseline.driftPolicy ||
     preRunFreshnessEnabled !== initialBaseline.preRunFreshnessEnabled ||
     preRunFreshnessLimitSecs !== initialBaseline.preRunFreshnessLimitSecs ||
+    executionLimits.maxConcurrentInput !== initialBaseline.executionLimits.maxConcurrentInput ||
+    executionLimits.memoryBudgetMibInput !== initialBaseline.executionLimits.memoryBudgetMibInput ||
+    executionLimits.runTimeoutMinsInput !== initialBaseline.executionLimits.runTimeoutMinsInput ||
+    executionLimits.partitionTimeoutSecsInput !==
+      initialBaseline.executionLimits.partitionTimeoutSecsInput ||
     schedulesChanged ||
     hasScheduleDraftChanges ||
     namingDraft.mode !== initialBaseline.namingDraft.mode ||
@@ -6235,6 +6295,8 @@ function EditPipelineForm({
     saveDisabledReason = 'Fix invalid schedule settings before saving.';
   } else if (requiresClearConfirmation && !confirmClearSchedules) {
     saveDisabledReason = 'Confirm clearing all schedules before saving.';
+  } else if (executionLimitsValidation.error) {
+    saveDisabledReason = executionLimitsValidation.error;
   } else if (!namingValidation.isValid) {
     saveDisabledReason = 'Fix destination naming validation errors before saving.';
   } else if (!postJobScriptsValid) {
@@ -6273,6 +6335,17 @@ function EditPipelineForm({
     ) {
       throw new Error(saveDisabledReason ?? 'Fix validation errors before saving.');
     }
+    if (executionLimitsValidation.error) {
+      const targetId = executionLimitsValidation.maxConcurrentInvalid
+        ? `${idPrefix}-max-concurrent`
+        : executionLimitsValidation.memoryBudgetInvalid
+          ? `${idPrefix}-memory-budget-mib`
+          : executionLimitsValidation.runTimeoutInvalid
+            ? `${idPrefix}-run-timeout-mins`
+            : `${idPrefix}-partition-timeout-secs`;
+      focusFieldById(targetId);
+      throw new Error(executionLimitsValidation.error);
+    }
     if (requiresClearConfirmation && !confirmClearSchedules) {
       throw new Error('Confirm clearing all schedules before saving.');
     }
@@ -6293,6 +6366,10 @@ function EditPipelineForm({
           pre_run_freshness_check_enabled: preRunFreshnessEnabled,
           pre_run_freshness_limit_secs: preRunFreshnessLimitSecs,
           ...(schedulesChanged ? { schedules: currentSerializedSchedules } : {}),
+          max_concurrent_partitions: executionLimitsValidation.parsedMaxConcurrent,
+          memory_limit_bytes: executionLimitsValidation.parsedMemoryLimitBytes,
+          run_timeout_secs: executionLimitsValidation.parsedRunTimeoutSecs,
+          partition_timeout_secs: executionLimitsValidation.parsedPartitionTimeoutSecs,
           destination_namespace_mode: namingDraft.mode ?? undefined,
           destination_namespace_format:
             namingDraft.mode === 'custom' ? namingDraft.format.trim() || null : null,
@@ -6316,6 +6393,7 @@ function EditPipelineForm({
     name,
     namingValidation,
     postJobScripts,
+    executionLimitsValidation,
     saveDisabledReason,
     requiresClearConfirmation,
     confirmClearSchedules,
@@ -6504,6 +6582,22 @@ function EditPipelineForm({
           />
         </div>
         <div className="sm:col-span-2">
+          <PipelineExecutionLimitsSection
+            idPrefix={`edit-pipeline-${pipeline.id}`}
+            testId={`edit-pipeline-execution-limits-${pipeline.id}`}
+            previewTestId={`edit-pipeline-execution-limits-preview-${pipeline.id}`}
+            draft={executionLimits}
+            validation={executionLimitsValidation}
+            workerMemory={workerMemory}
+            errorSummaryId={editFormErrorSummaryId}
+            disabled={update.isPending}
+            onChange={(patch) => {
+              setExecutionLimits((prev) => ({ ...prev, ...patch }));
+              setError(null);
+            }}
+          />
+        </div>
+        <div className="sm:col-span-2">
           <LazyInlineSection
             loader={DestinationNamingSection}
             title="Unable to load Destination Naming."
@@ -6594,7 +6688,10 @@ function EditPipelineForm({
         />
       )}
 
-      <FormErrorSummary error={error} />
+      <FormErrorSummary
+        id={editFormErrorSummaryId}
+        error={executionLimitsValidation.error ?? error}
+      />
 
       <div className="flex items-center justify-end gap-2">
         <OutlinedButton disabled={update.isPending} onClick={discardChanges}>
@@ -6609,6 +6706,7 @@ function EditPipelineForm({
             !name.trim() ||
             isScheduleInvalid ||
             (requiresClearConfirmation && !confirmClearSchedules) ||
+            Boolean(executionLimitsValidation.error) ||
             !namingValidation.isValid
           }
           pending={update.isPending}
@@ -6646,53 +6744,33 @@ function formatExecutionTimeoutCompact(secs: number): string {
   return `${secs / 60}m`;
 }
 
-const BYTES_PER_MIB = 1_048_576;
-const MAX_MEMORY_BUDGET_MIB = 4095;
-
-function formatPipelineExecutionLimitsBadge(pipe: Pipeline): string | null {
+function formatPipelineExecutionLimitsBadge(
+  pipe: Pipeline,
+  workerMemory: OnlineWorkerMemorySummary,
+): { limitsLabel: string | null; clampedMemoryLabel: string | null } {
   const parts: string[] = [];
+  let clampedMemoryLabel: string | null = null;
   if (pipe.max_concurrent_partitions != null) {
     parts.push(`Cap: ${pipe.max_concurrent_partitions}`);
   }
   if (pipe.memory_limit_bytes != null) {
-    const displayMib = Math.min(
-      MAX_MEMORY_BUDGET_MIB,
-      Math.max(1, Math.round(pipe.memory_limit_bytes / BYTES_PER_MIB)),
-    );
-    parts.push(`Mem: ${displayMib} MiB`);
+    const displayMib = bytesToPipelineMemoryMib(pipe.memory_limit_bytes);
+    const clampState = getMemoryBudgetClampState(pipe.memory_limit_bytes, workerMemory);
+    if (clampState.clamped && clampState.ceilingMib !== null) {
+      clampedMemoryLabel = `Mem: ${displayMib} MiB (clamped to ${clampState.ceilingMib} MiB)`;
+    } else {
+      parts.push(`Mem: ${displayMib} MiB`);
+    }
   }
   if (pipe.run_timeout_secs != null) {
     parts.push(`Timeout: ${formatExecutionTimeoutCompact(pipe.run_timeout_secs)}`);
   } else if (pipe.partition_timeout_secs != null) {
     parts.push(`Part timeout: ${formatExecutionTimeoutCompact(pipe.partition_timeout_secs)}`);
   }
-  return parts.length > 0 ? parts.join(' · ') : null;
-}
-
-function formatExecutionLimitsPreview(
-  maxConcurrent: number | null,
-  memoryBudgetMib: number | null,
-  runTimeoutSecs: number | null,
-  partitionTimeoutSecs: number | null,
-): string {
-  const workerPart =
-    maxConcurrent !== null
-      ? maxConcurrent === 1
-        ? 'Up to 1 worker'
-        : `Up to ${maxConcurrent} workers`
-      : 'Unlimited workers';
-  const memoryPart = memoryBudgetMib !== null ? `${memoryBudgetMib} MiB memory` : null;
-  let timeoutPart = 'no timeout';
-  if (runTimeoutSecs !== null && partitionTimeoutSecs !== null) {
-    timeoutPart = `${formatExecutionTimeoutCompact(runTimeoutSecs)} run / ${formatExecutionTimeoutCompact(partitionTimeoutSecs)} partition`;
-  } else if (runTimeoutSecs !== null) {
-    timeoutPart = `${formatExecutionTimeoutCompact(runTimeoutSecs)} run timeout`;
-  } else if (partitionTimeoutSecs !== null) {
-    timeoutPart = `${formatExecutionTimeoutCompact(partitionTimeoutSecs)} partition timeout`;
-  }
-  return memoryPart !== null
-    ? `${workerPart} · ${memoryPart} · ${timeoutPart}`
-    : `${workerPart} · ${timeoutPart}`;
+  return {
+    limitsLabel: parts.length > 0 ? parts.join(' · ') : null,
+    clampedMemoryLabel,
+  };
 }
 
 function formatBackoffSchedulePreview(
@@ -7509,10 +7587,12 @@ function useScheduleRowDrafts({
 
 function InlineScheduleEditor({
   pipeline,
+  workerMemory,
   onRegisterDirtyGuard,
   onClose,
 }: {
   pipeline: Pipeline;
+  workerMemory: OnlineWorkerMemorySummary;
   onRegisterDirtyGuard?: RegisterDirtyGuard;
   onClose: () => void;
 }) {
@@ -7536,21 +7616,7 @@ function InlineScheduleEditor({
     retryInitialDelayInput: String(pipeline.retry_initial_delay_secs ?? 10),
     retryMultiplierInput: String(pipeline.retry_backoff_multiplier ?? 2),
     retryMaxDelayInput: String(pipeline.retry_max_delay_secs ?? 300),
-    maxConcurrentInput:
-      pipeline.max_concurrent_partitions != null ? String(pipeline.max_concurrent_partitions) : '',
-    memoryBudgetMibInput:
-      pipeline.memory_limit_bytes != null
-        ? String(
-            Math.min(
-              MAX_MEMORY_BUDGET_MIB,
-              Math.max(1, Math.round(pipeline.memory_limit_bytes / BYTES_PER_MIB)),
-            ),
-          )
-        : '',
-    runTimeoutMinsInput:
-      pipeline.run_timeout_secs != null ? String(Math.round(pipeline.run_timeout_secs / 60)) : '',
-    partitionTimeoutSecsInput:
-      pipeline.partition_timeout_secs != null ? String(pipeline.partition_timeout_secs) : '',
+    executionLimits: createExecutionLimitsDraft(pipeline),
   }));
   const initialScheduleCount = useMemo(
     () => summarizePipelineSchedules(pipeline).totalCount,
@@ -7597,15 +7663,8 @@ function InlineScheduleEditor({
     initialBaseline.retryMultiplierInput,
   );
   const [retryMaxDelayInput, setRetryMaxDelayInput] = useState(initialBaseline.retryMaxDelayInput);
-  const [maxConcurrentInput, setMaxConcurrentInput] = useState(initialBaseline.maxConcurrentInput);
-  const [memoryBudgetMibInput, setMemoryBudgetMibInput] = useState(
-    initialBaseline.memoryBudgetMibInput,
-  );
-  const [runTimeoutMinsInput, setRunTimeoutMinsInput] = useState(
-    initialBaseline.runTimeoutMinsInput,
-  );
-  const [partitionTimeoutSecsInput, setPartitionTimeoutSecsInput] = useState(
-    initialBaseline.partitionTimeoutSecsInput,
+  const [executionLimits, setExecutionLimits] = useState<ExecutionLimitsDraft>(
+    () => initialBaseline.executionLimits,
   );
 
   const parsedWarnCount = Number.parseInt(warnCountInput, 10);
@@ -7617,48 +7676,11 @@ function InlineScheduleEditor({
   const parsedRetryMaxDelay = Number.parseInt(retryMaxDelayInput, 10);
   const parsedRetryMultiplier = Number.parseFloat(retryMultiplierInput);
 
-  const trimmedMaxConcurrent = maxConcurrentInput.trim();
-  const parsedMaxConcurrent =
-    trimmedMaxConcurrent === ''
-      ? null
-      : /^\d+$/.test(trimmedMaxConcurrent)
-        ? Number.parseInt(trimmedMaxConcurrent, 10)
-        : Number.NaN;
-  const trimmedMemoryBudgetMib = memoryBudgetMibInput.trim();
-  const parsedMemoryBudgetMib =
-    trimmedMemoryBudgetMib === ''
-      ? null
-      : /^\d+$/.test(trimmedMemoryBudgetMib)
-        ? Number.parseInt(trimmedMemoryBudgetMib, 10)
-        : Number.NaN;
-  const parsedMemoryLimitBytes =
-    memoryBudgetMibInput === initialBaseline.memoryBudgetMibInput
-      ? (pipeline.memory_limit_bytes ?? null)
-      : parsedMemoryBudgetMib === null
-        ? null
-        : Number.isInteger(parsedMemoryBudgetMib)
-          ? parsedMemoryBudgetMib * BYTES_PER_MIB
-          : Number.NaN;
-  const trimmedRunTimeoutMins = runTimeoutMinsInput.trim();
-  const parsedRunTimeoutMins =
-    trimmedRunTimeoutMins === ''
-      ? null
-      : /^\d+$/.test(trimmedRunTimeoutMins)
-        ? Number.parseInt(trimmedRunTimeoutMins, 10)
-        : Number.NaN;
-  const parsedRunTimeoutSecs =
-    parsedRunTimeoutMins === null
-      ? null
-      : Number.isInteger(parsedRunTimeoutMins)
-        ? parsedRunTimeoutMins * 60
-        : Number.NaN;
-  const trimmedPartitionTimeoutSecs = partitionTimeoutSecsInput.trim();
-  const parsedPartitionTimeoutSecs =
-    trimmedPartitionTimeoutSecs === ''
-      ? null
-      : /^\d+$/.test(trimmedPartitionTimeoutSecs)
-        ? Number.parseInt(trimmedPartitionTimeoutSecs, 10)
-        : Number.NaN;
+  const executionLimitsIdPrefix = `inline-schedule-${pipeline.id}`;
+  const executionLimitsValidation = useMemo(
+    () => validateExecutionLimitsDraft(executionLimits, pipeline.memory_limit_bytes ?? null),
+    [executionLimits, pipeline.memory_limit_bytes],
+  );
 
   const formErrorSummaryId = `inline-schedule-error-summary-${pipeline.id}`;
   const warnCountId = `inline-schedule-warn-count-${pipeline.id}`;
@@ -7669,11 +7691,10 @@ function InlineScheduleEditor({
   const retryInitialDelayId = `inline-schedule-retry-initial-delay-${pipeline.id}`;
   const retryMultiplierId = `inline-schedule-retry-multiplier-${pipeline.id}`;
   const retryMaxDelayId = `inline-schedule-retry-max-delay-${pipeline.id}`;
-  const maxConcurrentId = `inline-schedule-max-concurrent-${pipeline.id}`;
-  const memoryBudgetMibId = `inline-schedule-memory-budget-mib-${pipeline.id}`;
-  const memoryBudgetHintId = `inline-schedule-memory-budget-hint-${pipeline.id}`;
-  const runTimeoutMinsId = `inline-schedule-run-timeout-mins-${pipeline.id}`;
-  const partitionTimeoutSecsId = `inline-schedule-partition-timeout-secs-${pipeline.id}`;
+  const maxConcurrentId = `${executionLimitsIdPrefix}-max-concurrent`;
+  const memoryBudgetMibId = `${executionLimitsIdPrefix}-memory-budget-mib`;
+  const runTimeoutMinsId = `${executionLimitsIdPrefix}-run-timeout-mins`;
+  const partitionTimeoutSecsId = `${executionLimitsIdPrefix}-partition-timeout-secs`;
 
   const warnCountInvalidBase = !Number.isInteger(parsedWarnCount) || parsedWarnCount < 1;
   const warnDaysInvalid = !Number.isInteger(parsedWarnDays) || parsedWarnDays < 1;
@@ -7736,48 +7757,6 @@ function InlineScheduleEditor({
     retryPolicyError = 'Max backoff must be at least the initial delay and at most 86400 seconds.';
   }
 
-  const maxConcurrentInvalid =
-    parsedMaxConcurrent !== null &&
-    (!Number.isInteger(parsedMaxConcurrent) ||
-      parsedMaxConcurrent < 1 ||
-      parsedMaxConcurrent > 1000);
-  const memoryBudgetInvalid =
-    parsedMemoryBudgetMib !== null &&
-    (!Number.isInteger(parsedMemoryBudgetMib) ||
-      parsedMemoryBudgetMib < 1 ||
-      parsedMemoryBudgetMib > MAX_MEMORY_BUDGET_MIB);
-  const runTimeoutInvalidBase =
-    parsedRunTimeoutMins !== null &&
-    (!Number.isInteger(parsedRunTimeoutMins) ||
-      parsedRunTimeoutMins < 1 ||
-      parsedRunTimeoutMins > 10080);
-  const partitionTimeoutInvalidBase =
-    parsedPartitionTimeoutSecs !== null &&
-    (!Number.isInteger(parsedPartitionTimeoutSecs) ||
-      parsedPartitionTimeoutSecs < 30 ||
-      parsedPartitionTimeoutSecs > 86400);
-  const executionTimeoutOrderInvalid =
-    !runTimeoutInvalidBase &&
-    !partitionTimeoutInvalidBase &&
-    parsedRunTimeoutSecs !== null &&
-    parsedPartitionTimeoutSecs !== null &&
-    parsedPartitionTimeoutSecs > parsedRunTimeoutSecs;
-  const runTimeoutInvalid = runTimeoutInvalidBase || executionTimeoutOrderInvalid;
-  const partitionTimeoutInvalid = partitionTimeoutInvalidBase || executionTimeoutOrderInvalid;
-
-  let executionLimitsError: string | null = null;
-  if (maxConcurrentInvalid) {
-    executionLimitsError = 'Max concurrent partitions must be an integer between 1 and 1000.';
-  } else if (memoryBudgetInvalid) {
-    executionLimitsError = `Memory budget must be an integer between 1 and ${MAX_MEMORY_BUDGET_MIB} MiB.`;
-  } else if (runTimeoutInvalidBase) {
-    executionLimitsError = 'Run timeout must be between 1 and 10080 minutes (7 days).';
-  } else if (partitionTimeoutInvalidBase) {
-    executionLimitsError = 'Partition timeout must be between 30 and 86400 seconds (24 hours).';
-  } else if (executionTimeoutOrderInvalid) {
-    executionLimitsError = 'Partition timeout must not exceed run timeout.';
-  }
-
   const firstInvalidNumericFieldId = warnCountInvalidBase
     ? warnCountId
     : warnDaysInvalid
@@ -7796,13 +7775,13 @@ function InlineScheduleEditor({
                   ? retryMultiplierId
                   : retryMaxDelayInvalid
                     ? retryMaxDelayId
-                    : maxConcurrentInvalid
+                    : executionLimitsValidation.maxConcurrentInvalid
                       ? maxConcurrentId
-                      : memoryBudgetInvalid
+                      : executionLimitsValidation.memoryBudgetInvalid
                         ? memoryBudgetMibId
-                        : runTimeoutInvalidBase
+                        : executionLimitsValidation.runTimeoutInvalid
                           ? runTimeoutMinsId
-                          : partitionTimeoutInvalid
+                          : executionLimitsValidation.partitionTimeoutInvalid
                             ? partitionTimeoutSecsId
                             : null;
 
@@ -7813,15 +7792,8 @@ function InlineScheduleEditor({
     parsedRetryMultiplier,
   );
 
-  const executionLimitsPreview = formatExecutionLimitsPreview(
-    !maxConcurrentInvalid ? parsedMaxConcurrent : null,
-    !memoryBudgetInvalid ? parsedMemoryBudgetMib : null,
-    !runTimeoutInvalidBase ? parsedRunTimeoutSecs : null,
-    !partitionTimeoutInvalidBase ? parsedPartitionTimeoutSecs : null,
-  );
-
   const validationError =
-    scheduleListError ?? guardrailError ?? retryPolicyError ?? executionLimitsError;
+    scheduleListError ?? guardrailError ?? retryPolicyError ?? executionLimitsValidation.error;
   const canSave =
     !hasInvalidCron &&
     validationError === null &&
@@ -7839,10 +7811,11 @@ function InlineScheduleEditor({
     retryInitialDelayInput !== initialBaseline.retryInitialDelayInput ||
     retryMultiplierInput !== initialBaseline.retryMultiplierInput ||
     retryMaxDelayInput !== initialBaseline.retryMaxDelayInput ||
-    maxConcurrentInput !== initialBaseline.maxConcurrentInput ||
-    memoryBudgetMibInput !== initialBaseline.memoryBudgetMibInput ||
-    runTimeoutMinsInput !== initialBaseline.runTimeoutMinsInput ||
-    partitionTimeoutSecsInput !== initialBaseline.partitionTimeoutSecsInput;
+    executionLimits.maxConcurrentInput !== initialBaseline.executionLimits.maxConcurrentInput ||
+    executionLimits.memoryBudgetMibInput !== initialBaseline.executionLimits.memoryBudgetMibInput ||
+    executionLimits.runTimeoutMinsInput !== initialBaseline.executionLimits.runTimeoutMinsInput ||
+    executionLimits.partitionTimeoutSecsInput !==
+      initialBaseline.executionLimits.partitionTimeoutSecsInput;
 
   const saveDisabledReason = canSave
     ? undefined
@@ -7899,10 +7872,10 @@ function InlineScheduleEditor({
           retry_initial_delay_secs: parsedRetryInitialDelay,
           retry_max_delay_secs: parsedRetryMaxDelay,
           retry_backoff_multiplier: parsedRetryMultiplier,
-          max_concurrent_partitions: parsedMaxConcurrent,
-          run_timeout_secs: parsedRunTimeoutSecs,
-          partition_timeout_secs: parsedPartitionTimeoutSecs,
-          memory_limit_bytes: parsedMemoryLimitBytes,
+          max_concurrent_partitions: executionLimitsValidation.parsedMaxConcurrent,
+          run_timeout_secs: executionLimitsValidation.parsedRunTimeoutSecs,
+          partition_timeout_secs: executionLimitsValidation.parsedPartitionTimeoutSecs,
+          memory_limit_bytes: executionLimitsValidation.parsedMemoryLimitBytes,
         },
       });
       const savedCount = serializedSchedules.length;
@@ -7937,10 +7910,7 @@ function InlineScheduleEditor({
     parsedRetryInitialDelay,
     parsedRetryMaxDelay,
     parsedRetryMultiplier,
-    parsedMaxConcurrent,
-    parsedMemoryLimitBytes,
-    parsedRunTimeoutSecs,
-    parsedPartitionTimeoutSecs,
+    executionLimitsValidation,
     announce,
     onRegisterDirtyGuard,
     onClose,
@@ -8196,114 +8166,20 @@ function InlineScheduleEditor({
           )}
         </div>
 
-        <div
-          data-testid={`inline-schedule-execution-limits-${pipeline.id}`}
-          className="rounded-md border border-emerald-200 bg-white p-3 space-y-2.5 flex flex-col justify-between"
-        >
-          <div className="space-y-2.5">
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-700">
-                Execution Limits
-              </span>
-              <span className="text-[11px] text-emerald-700 font-medium">
-                Worker cap, memory &amp; timeouts
-              </span>
-            </div>
-
-            <div className="grid grid-cols-2 gap-2.5">
-              <label className="flex flex-col justify-start gap-1">
-                <span className="text-slate-600 font-medium">Max concurrent partitions</span>
-                <TextInput
-                  id={maxConcurrentId}
-                  type="number"
-                  min={1}
-                  max={1000}
-                  placeholder="Unlimited"
-                  invalid={maxConcurrentInvalid}
-                  aria-describedby={maxConcurrentInvalid ? formErrorSummaryId : undefined}
-                  value={maxConcurrentInput}
-                  onChange={(e) => {
-                    setMaxConcurrentInput(e.target.value);
-                    setError(null);
-                  }}
-                  className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
-                />
-              </label>
-
-              <div className="flex flex-col justify-start gap-1">
-                <label className="flex flex-col gap-1" htmlFor={memoryBudgetMibId}>
-                  <span className="text-slate-600 font-medium">Memory budget (MiB)</span>
-                  <TextInput
-                    id={memoryBudgetMibId}
-                    type="number"
-                    min={1}
-                    max={MAX_MEMORY_BUDGET_MIB}
-                    placeholder="Worker default"
-                    invalid={memoryBudgetInvalid}
-                    aria-describedby={
-                      memoryBudgetInvalid
-                        ? `${memoryBudgetHintId} ${formErrorSummaryId}`
-                        : memoryBudgetHintId
-                    }
-                    value={memoryBudgetMibInput}
-                    onChange={(e) => {
-                      setMemoryBudgetMibInput(e.target.value);
-                      setError(null);
-                    }}
-                    className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
-                  />
-                </label>
-                <span id={memoryBudgetHintId} className="text-[11px] text-slate-500">
-                  Blank uses worker default (64 MiB)
-                </span>
-              </div>
-
-              <label className="flex flex-col justify-between gap-1">
-                <span className="text-slate-600 font-medium">Run timeout (min)</span>
-                <TextInput
-                  id={runTimeoutMinsId}
-                  type="number"
-                  min={1}
-                  max={10080}
-                  placeholder="Unlimited"
-                  invalid={runTimeoutInvalid}
-                  aria-describedby={runTimeoutInvalid ? formErrorSummaryId : undefined}
-                  value={runTimeoutMinsInput}
-                  onChange={(e) => {
-                    setRunTimeoutMinsInput(e.target.value);
-                    setError(null);
-                  }}
-                  className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
-                />
-              </label>
-              <label className="flex flex-col justify-between gap-1">
-                <span className="text-slate-600 font-medium">Partition timeout (sec)</span>
-                <TextInput
-                  id={partitionTimeoutSecsId}
-                  type="number"
-                  min={30}
-                  max={86400}
-                  placeholder="Unlimited"
-                  invalid={partitionTimeoutInvalid}
-                  aria-describedby={partitionTimeoutInvalid ? formErrorSummaryId : undefined}
-                  value={partitionTimeoutSecsInput}
-                  onChange={(e) => {
-                    setPartitionTimeoutSecsInput(e.target.value);
-                    setError(null);
-                  }}
-                  className="w-full rounded-md px-2.5 py-1.5 text-xs tabular-nums"
-                />
-              </label>
-            </div>
-          </div>
-
-          <p
-            data-testid={`inline-schedule-execution-limits-preview-${pipeline.id}`}
-            className="text-[11px] font-mono text-emerald-800 bg-emerald-50/70 rounded px-2 py-1 border border-emerald-100"
-          >
-            {executionLimitsPreview}
-          </p>
-        </div>
+        <PipelineExecutionLimitsSection
+          idPrefix={executionLimitsIdPrefix}
+          testId={`inline-schedule-execution-limits-${pipeline.id}`}
+          previewTestId={`inline-schedule-execution-limits-preview-${pipeline.id}`}
+          draft={executionLimits}
+          validation={executionLimitsValidation}
+          workerMemory={workerMemory}
+          errorSummaryId={formErrorSummaryId}
+          disabled={updateSchedule.isPending}
+          onChange={(patch) => {
+            setExecutionLimits((prev) => ({ ...prev, ...patch }));
+            setError(null);
+          }}
+        />
       </div>
 
       <FormErrorSummary id={formErrorSummaryId} error={validationError ?? error} />
@@ -8329,6 +8205,7 @@ function InlineScheduleEditor({
 function CreatePipelineForm({
   initialPolicyId = null,
   hasApprover,
+  workerMemory,
   workspaceTags,
   workspaceTagsReady,
   onOpenManageTags,
@@ -8339,6 +8216,7 @@ function CreatePipelineForm({
 }: {
   initialPolicyId?: string | null;
   hasApprover?: boolean;
+  workerMemory: OnlineWorkerMemorySummary;
   workspaceTags: readonly Pipeline['tags'][number][];
   workspaceTagsReady: boolean;
   onOpenManageTags?: (returnFocusTo?: HTMLElement | null) => void;
@@ -8391,6 +8269,14 @@ function CreatePipelineForm({
   const [preRunFreshnessLimitSecs, setPreRunFreshnessLimitSecs] = useState<number>(
     DEFAULT_PRE_RUN_FRESHNESS_LIMIT_SECS,
   );
+  const [executionLimits, setExecutionLimits] = useState<ExecutionLimitsDraft>(() =>
+    createExecutionLimitsDraft(null),
+  );
+  const executionLimitsValidation = useMemo(
+    () => validateExecutionLimitsDraft(executionLimits, null),
+    [executionLimits],
+  );
+  const createFormErrorSummaryId = 'create-pipeline-error-summary';
   const [namingModeOverride, setNamingModeOverride] = useState<
     DestinationNamingDraft['mode'] | null
   >(null);
@@ -8540,6 +8426,17 @@ function CreatePipelineForm({
     ) {
       return;
     }
+    if (executionLimitsValidation.error) {
+      const targetId = executionLimitsValidation.maxConcurrentInvalid
+        ? 'create-pipeline-max-concurrent'
+        : executionLimitsValidation.memoryBudgetInvalid
+          ? 'create-pipeline-memory-budget-mib'
+          : executionLimitsValidation.runTimeoutInvalid
+            ? 'create-pipeline-run-timeout-mins'
+            : 'create-pipeline-partition-timeout-secs';
+      focusFieldById(targetId);
+      return;
+    }
     if (
       policiesQuery.isLoading ||
       policiesQuery.error ||
@@ -8572,6 +8469,18 @@ function CreatePipelineForm({
           schedules: currentSerializedSchedules,
           schedule_cron: primaryProjected ? primaryProjected.cron : null,
           schedule_timezone: primaryProjected ? (primaryProjected.timezone ?? null) : null,
+          ...(executionLimitsValidation.parsedMaxConcurrent !== null
+            ? { max_concurrent_partitions: executionLimitsValidation.parsedMaxConcurrent }
+            : {}),
+          ...(executionLimitsValidation.parsedMemoryLimitBytes !== null
+            ? { memory_limit_bytes: executionLimitsValidation.parsedMemoryLimitBytes }
+            : {}),
+          ...(executionLimitsValidation.parsedRunTimeoutSecs !== null
+            ? { run_timeout_secs: executionLimitsValidation.parsedRunTimeoutSecs }
+            : {}),
+          ...(executionLimitsValidation.parsedPartitionTimeoutSecs !== null
+            ? { partition_timeout_secs: executionLimitsValidation.parsedPartitionTimeoutSecs }
+            : {}),
           ...(effectiveNamingMode ? { destination_namespace_mode: effectiveNamingMode } : {}),
           destination_namespace_format:
             effectiveNamingMode === 'custom' ? namingDraft.format.trim() || null : null,
@@ -8778,6 +8687,22 @@ function CreatePipelineForm({
           onLimitSecsChange={setPreRunFreshnessLimitSecs}
         />
       </div>
+      <div className="sm:col-span-2">
+        <PipelineExecutionLimitsSection
+          idPrefix="create-pipeline"
+          testId="create-pipeline-execution-limits"
+          previewTestId="create-pipeline-execution-limits-preview"
+          draft={executionLimits}
+          validation={executionLimitsValidation}
+          workerMemory={workerMemory}
+          errorSummaryId={createFormErrorSummaryId}
+          disabled={create.isPending}
+          onChange={(patch) => {
+            setExecutionLimits((prev) => ({ ...prev, ...patch }));
+            setError(null);
+          }}
+        />
+      </div>
       {hasNoApprovedVersions && policy && (
         <div className="sm:col-span-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2.5 text-amber-900 space-y-2">
           <p role="status" className="font-medium">
@@ -8928,7 +8853,11 @@ function CreatePipelineForm({
       <p className="sm:col-span-2 text-slate-500">
         The source connection, sink, and target mode come from the selected policy.
       </p>
-      <FormErrorSummary error={error} className="sm:col-span-2" />
+      <FormErrorSummary
+        id={createFormErrorSummaryId}
+        error={executionLimitsValidation.error ?? error}
+        className="sm:col-span-2"
+      />
       <div className="sm:col-span-2">
         <ActionButton
           type="submit"
@@ -8940,6 +8869,7 @@ function CreatePipelineForm({
             Boolean(approvedVersionsQuery.error) ||
             effectiveVersion === null ||
             isScheduleInvalid ||
+            Boolean(executionLimitsValidation.error) ||
             !namingValidation.isValid
           }
           pending={createLock.isPending || create.isPending}
