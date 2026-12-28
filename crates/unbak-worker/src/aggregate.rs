@@ -457,8 +457,28 @@ impl AggregateStore {
         if local.is_empty() {
             return Ok(());
         }
+        let pending: Vec<(KeyDigest, AggregateAccum)> = local.into_iter().collect();
+        self.insert_sorted_entries(agg_id, pending)
+    }
+
+    /// Insert pre-sorted, deduplicated `(KeyDigest, AggregateAccum)` entries into `agg_id`,
+    /// spilling sorted runs to disk whenever [`ByteBudget`] reservations are full.
+    ///
+    /// # Errors
+    /// Returns [`unbak_core::Error`] on lock poisoning, post-seal insertion, overflow, or spill I/O.
+    pub(crate) fn insert_sorted_entries(
+        &self,
+        agg_id: &AggregateId,
+        mut pending: Vec<(KeyDigest, AggregateAccum)>,
+    ) -> unbak_core::Result<()> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        debug_assert!(
+            pending.windows(2).all(|w| w[0].0 < w[1].0),
+            "insert_sorted_entries requires strictly ascending unique KeyDigest entries"
+        );
         let max_entries_by_cap = (self.budget.capacity() / AGGREGATE_ENTRY_BYTES).max(1);
-        let mut pending: Vec<(KeyDigest, AggregateAccum)> = local.into_iter().collect();
         let mut cursor = 0usize;
 
         while cursor < pending.len() {
@@ -1329,6 +1349,192 @@ where
     Ok(())
 }
 
+fn accumulate_sorted_arrow_column(
+    sorted_rows: &[(KeyDigest, usize)],
+    values: &dyn Array,
+) -> unbak_core::Result<Vec<(KeyDigest, AggregateAccum)>> {
+    let mut out = Vec::new();
+    macro_rules! acc_int_sorted {
+        ($arr_ty:ty) => {{
+            let arr = values.as_any().downcast_ref::<$arr_ty>().ok_or_else(|| {
+                Error::data("aggregate_accumulate", "unexpected integer array downcast")
+            })?;
+            let mut i = 0usize;
+            while i < sorted_rows.len() {
+                let digest = sorted_rows[i].0;
+                let mut end = i + 1;
+                while end < sorted_rows.len() && sorted_rows[end].0 == digest {
+                    end += 1;
+                }
+                let mut sum = 0_i128;
+                let mut non_null_count = 0_u64;
+                for &(_, row) in &sorted_rows[i..end] {
+                    if arr.is_null(row) {
+                        continue;
+                    }
+                    sum = sum.checked_add(i128::from(arr.value(row))).ok_or_else(|| {
+                        Error::data("aggregate_accumulate", "cross-table sum integer overflow")
+                    })?;
+                    non_null_count = non_null_count.saturating_add(1);
+                }
+                if non_null_count > 0 {
+                    out.push((
+                        digest,
+                        AggregateAccum::Exact {
+                            sum,
+                            scale: 0,
+                            non_null_count,
+                        },
+                    ));
+                }
+                i = end;
+            }
+        }};
+    }
+
+    macro_rules! acc_float_sorted {
+        ($arr_ty:ty, $label:literal) => {{
+            let arr = values.as_any().downcast_ref::<$arr_ty>().ok_or_else(|| {
+                Error::data("aggregate_accumulate", concat!($label, " downcast failed"))
+            })?;
+            let mut i = 0usize;
+            while i < sorted_rows.len() {
+                let digest = sorted_rows[i].0;
+                let mut end = i + 1;
+                while end < sorted_rows.len() && sorted_rows[end].0 == digest {
+                    end += 1;
+                }
+                let mut sum = 0.0_f64;
+                let mut non_null_count = 0_u64;
+                for &(_, row) in &sorted_rows[i..end] {
+                    if arr.is_null(row) {
+                        continue;
+                    }
+                    let v = f64::from(arr.value(row));
+                    if !v.is_finite() {
+                        return Err(Error::data(
+                            "aggregate_accumulate",
+                            "non-finite float in cross-table sum child column",
+                        ));
+                    }
+                    if non_null_count == 0 {
+                        sum = v;
+                    } else {
+                        sum += v;
+                        if !sum.is_finite() {
+                            return Err(Error::data(
+                                "aggregate_accumulate",
+                                "cross-table sum floating-point overflow",
+                            ));
+                        }
+                    }
+                    non_null_count = non_null_count.saturating_add(1);
+                }
+                if non_null_count > 0 {
+                    out.push((
+                        digest,
+                        AggregateAccum::Float {
+                            sum,
+                            non_null_count,
+                        },
+                    ));
+                }
+                i = end;
+            }
+        }};
+    }
+
+    match values.data_type() {
+        DataType::Int8 => acc_int_sorted!(Int8Array),
+        DataType::Int16 => acc_int_sorted!(Int16Array),
+        DataType::Int32 => acc_int_sorted!(Int32Array),
+        DataType::Int64 => acc_int_sorted!(Int64Array),
+        DataType::UInt8 => acc_int_sorted!(UInt8Array),
+        DataType::UInt16 => acc_int_sorted!(UInt16Array),
+        DataType::UInt32 => acc_int_sorted!(UInt32Array),
+        DataType::UInt64 => acc_int_sorted!(UInt64Array),
+        DataType::Float32 => acc_float_sorted!(Float32Array, "Float32"),
+        DataType::Float64 => acc_float_sorted!(Float64Array, "Float64"),
+        DataType::Decimal128(_, scale) => {
+            accumulate_sorted_decimal128(sorted_rows, values, *scale, &mut out)?;
+        }
+        other => {
+            return Err(Error::data(
+                "aggregate_accumulate",
+                format!("unsupported numeric child column type `{other:?}` for cross-table sum"),
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn accumulate_sorted_decimal128(
+    sorted_rows: &[(KeyDigest, usize)],
+    values: &dyn Array,
+    scale: i8,
+    out: &mut Vec<(KeyDigest, AggregateAccum)>,
+) -> unbak_core::Result<()> {
+    let arr = values
+        .as_any()
+        .downcast_ref::<Decimal128Array>()
+        .ok_or_else(|| Error::data("aggregate_accumulate", "Decimal128 downcast failed"))?;
+    let mut i = 0usize;
+    while i < sorted_rows.len() {
+        let digest = sorted_rows[i].0;
+        let mut end = i + 1;
+        while end < sorted_rows.len() && sorted_rows[end].0 == digest {
+            end += 1;
+        }
+        let mut sum = 0_i128;
+        let mut non_null_count = 0_u64;
+        for &(_, row) in &sorted_rows[i..end] {
+            if arr.is_null(row) {
+                continue;
+            }
+            sum = sum.checked_add(arr.value(row)).ok_or_else(|| {
+                Error::data("aggregate_accumulate", "cross-table sum integer overflow")
+            })?;
+            non_null_count = non_null_count.saturating_add(1);
+        }
+        if non_null_count > 0 {
+            out.push((
+                digest,
+                AggregateAccum::Exact {
+                    sum,
+                    scale,
+                    non_null_count,
+                },
+            ));
+        }
+        i = end;
+    }
+    Ok(())
+}
+
+struct ExportKeyGroup {
+    child_key_columns: Vec<String>,
+    exports: Vec<AggregateExport>,
+}
+
+fn group_exports(exports: Vec<AggregateExport>) -> Vec<ExportKeyGroup> {
+    let mut groups: Vec<ExportKeyGroup> = Vec::new();
+    let mut index_by_key: BTreeMap<Vec<String>, usize> = BTreeMap::new();
+    for export in exports {
+        if let Some(&idx) = index_by_key.get(&export.id.child_key_columns) {
+            groups[idx].exports.push(export);
+        } else {
+            let idx = groups.len();
+            let key_cols = export.id.child_key_columns.clone();
+            index_by_key.insert(key_cols.clone(), idx);
+            groups.push(ExportKeyGroup {
+                child_key_columns: key_cols,
+                exports: vec![export],
+            });
+        }
+    }
+    groups
+}
+
 /// Child-table transform wrapper that evaluates row exclusions, executes the child table's
 /// de-identification chain, and accumulates masked numeric child values keyed by source FK tuples
 /// into [`AggregateStore`].
@@ -1336,7 +1542,7 @@ pub struct AggregateAccumulatingTransform {
     exclude_predicates: Vec<RowPredicate>,
     exclude_cache: RwLock<Option<Arc<BoundPredicateList>>>,
     inner_chain: Vec<Arc<dyn Transform>>,
-    exports: Vec<AggregateExport>,
+    export_groups: Vec<ExportKeyGroup>,
     store: Arc<AggregateStore>,
 }
 
@@ -1354,7 +1560,7 @@ impl AggregateAccumulatingTransform {
             exclude_predicates,
             exclude_cache: RwLock::new(None),
             inner_chain,
-            exports,
+            export_groups: group_exports(exports),
             store,
         }
     }
@@ -1396,35 +1602,99 @@ impl Transform for AggregateAccumulatingTransform {
             )));
         }
 
-        for export in &self.exports {
-            let val_col = out_batch
-                .column_by_name(&export.id.child_column)
-                .ok_or_else(|| {
-                    Error::data(
-                        "aggregate_accumulate",
-                        format!(
-                            "masked child column `{}` missing from child output batch",
-                            export.id.child_column
-                        ),
-                    )
-                })?;
-            self.store.accumulate_batch(
-                &export.id,
-                &filtered,
-                &export.id.child_key_columns,
-                val_col.as_ref(),
-            )?;
+        let n = filtered.num_rows();
+        let mut key_buf = Vec::new();
+        let mut sorted_rows: Vec<(KeyDigest, usize)> = Vec::new();
+
+        for group in &self.export_groups {
+            let mut val_cols: Vec<(&AggregateId, &ArrayRef)> =
+                Vec::with_capacity(group.exports.len());
+            for export in &group.exports {
+                let val_col = out_batch
+                    .column_by_name(&export.id.child_column)
+                    .ok_or_else(|| {
+                        Error::data(
+                            "aggregate_accumulate",
+                            format!(
+                                "masked child column `{}` missing from child output batch",
+                                export.id.child_column
+                            ),
+                        )
+                    })?;
+                val_cols.push((&export.id, val_col));
+            }
+
+            if n == 0 {
+                continue;
+            }
+
+            let key_indices = resolve_col_indices(filtered.schema_ref(), &group.child_key_columns)?;
+            let encoder = BatchKeyEncoder::try_new(&filtered, &key_indices)?;
+
+            sorted_rows.clear();
+            if sorted_rows.capacity() < n {
+                sorted_rows.reserve(n - sorted_rows.capacity());
+            }
+            for row in 0..n {
+                if encoder.encode_row_into(row, &mut key_buf)? {
+                    sorted_rows.push((self.store.hash_key(&key_buf), row));
+                }
+            }
+            sorted_rows.sort_unstable();
+
+            for (agg_id, val_col) in val_cols {
+                let entries = accumulate_sorted_arrow_column(&sorted_rows, val_col.as_ref())?;
+                if !entries.is_empty() {
+                    self.store.insert_sorted_entries(agg_id, entries)?;
+                }
+            }
         }
 
         Ok(out_batch)
     }
 }
 
+struct ImportKeyGroup {
+    parent_key_columns: Vec<String>,
+    imports: Vec<AggregateImport>,
+}
+
+fn group_imports(imports: Vec<AggregateImport>) -> Vec<ImportKeyGroup> {
+    let mut groups: Vec<ImportKeyGroup> = Vec::new();
+    let mut index_by_key: BTreeMap<Vec<String>, usize> = BTreeMap::new();
+    for import in imports {
+        if let Some(&idx) = index_by_key.get(&import.parent_key_columns) {
+            groups[idx].imports.push(import);
+        } else {
+            let idx = groups.len();
+            let key_cols = import.parent_key_columns.clone();
+            index_by_key.insert(key_cols.clone(), idx);
+            groups.push(ImportKeyGroup {
+                parent_key_columns: key_cols,
+                imports: vec![import],
+            });
+        }
+    }
+    groups
+}
+
+struct CachedImportGroupPlan {
+    key_indices: Vec<usize>,
+    target_indices: Vec<usize>,
+}
+
+struct CachedInjectPlan {
+    input_schema: SchemaRef,
+    output_schema: SchemaRef,
+    groups: Vec<CachedImportGroupPlan>,
+}
+
 /// Parent-table transform inserted immediately before `DeidTransform` that replaces each
 /// [`unbak_policy::ColumnRule::CrossTableSum`] target column with the exact sealed sum from [`AggregateStore`],
 /// keyed by source parent key columns.
 pub struct AggregateInjectTransform {
-    imports: Vec<AggregateImport>,
+    import_groups: Vec<ImportKeyGroup>,
+    plan_cache: RwLock<Option<Arc<CachedInjectPlan>>>,
     store: Arc<AggregateStore>,
 }
 
@@ -1432,7 +1702,74 @@ impl AggregateInjectTransform {
     /// Create a new [`AggregateInjectTransform`] injecting `imports` from `store`.
     #[must_use]
     pub fn new(imports: Vec<AggregateImport>, store: Arc<AggregateStore>) -> Self {
-        Self { imports, store }
+        Self {
+            import_groups: group_imports(imports),
+            plan_cache: RwLock::new(None),
+            store,
+        }
+    }
+
+    fn get_or_build_plan(&self, schema: &SchemaRef) -> unbak_core::Result<Arc<CachedInjectPlan>> {
+        {
+            let guard = self
+                .plan_cache
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(cached) = guard.as_ref()
+                && (Arc::ptr_eq(&cached.input_schema, schema)
+                    || cached.input_schema.as_ref() == schema.as_ref())
+            {
+                return Ok(Arc::clone(cached));
+            }
+        }
+
+        let mut fields: Vec<arrow_schema::Field> =
+            schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+        let mut groups = Vec::with_capacity(self.import_groups.len());
+
+        for group in &self.import_groups {
+            let mut target_indices = Vec::with_capacity(group.imports.len());
+            for import in &group.imports {
+                let target_idx = schema.index_of(&import.target_column).map_err(|_| {
+                    Error::data(
+                        "aggregate_inject",
+                        format!(
+                            "target column `{}` missing from parent batch",
+                            import.target_column
+                        ),
+                    )
+                })?;
+                target_indices.push(target_idx);
+                let mut meta = fields[target_idx].metadata().clone();
+                meta.insert(
+                    unbak_policy::AGGREGATE_INJECTED_METADATA_KEY.to_owned(),
+                    "true".to_owned(),
+                );
+                fields[target_idx] = fields[target_idx].clone().with_metadata(meta);
+            }
+            let key_indices = resolve_col_indices(schema, &group.parent_key_columns)?;
+            groups.push(CachedImportGroupPlan {
+                key_indices,
+                target_indices,
+            });
+        }
+
+        let output_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
+            fields,
+            schema.metadata().clone(),
+        ));
+        let plan = Arc::new(CachedInjectPlan {
+            input_schema: Arc::clone(schema),
+            output_schema,
+            groups,
+        });
+
+        let mut guard = self
+            .plan_cache
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = Some(Arc::clone(&plan));
+        Ok(plan)
     }
 }
 
@@ -1446,30 +1783,19 @@ impl Transform for AggregateInjectTransform {
     }
 
     fn apply(&self, batch: RecordBatch) -> unbak_core::Result<RecordBatch> {
-        if batch.num_rows() == 0 || self.imports.is_empty() {
+        if batch.num_rows() == 0 || self.import_groups.is_empty() {
             return Ok(batch);
         }
 
         let schema = batch.schema();
-        let mut fields: Vec<arrow_schema::Field> =
-            schema.fields().iter().map(|f| f.as_ref().clone()).collect();
+        let plan = self.get_or_build_plan(&schema)?;
         let mut columns: Vec<ArrayRef> = batch.columns().to_vec();
         let mut key_buf = Vec::new();
+        let mut queries: Vec<Option<KeyDigest>> = Vec::with_capacity(batch.num_rows());
 
-        for import in &self.imports {
-            let target_idx = schema.index_of(&import.target_column).map_err(|_| {
-                Error::data(
-                    "aggregate_inject",
-                    format!(
-                        "target column `{}` missing from parent batch",
-                        import.target_column
-                    ),
-                )
-            })?;
-            let key_indices = resolve_col_indices(&schema, &import.parent_key_columns)?;
-            let encoder = BatchKeyEncoder::try_new(&batch, &key_indices)?;
-
-            let mut queries = Vec::with_capacity(batch.num_rows());
+        for (group, group_plan) in self.import_groups.iter().zip(&plan.groups) {
+            let encoder = BatchKeyEncoder::try_new(&batch, &group_plan.key_indices)?;
+            queries.clear();
             for row in 0..batch.num_rows() {
                 if encoder.encode_row_into(row, &mut key_buf)? {
                     queries.push(Some(self.store.hash_key(&key_buf)));
@@ -1478,29 +1804,21 @@ impl Transform for AggregateInjectTransform {
                 }
             }
 
-            let sums = self.store.lookup_digests(&import.id, &queries)?;
-            let src_arr = &columns[target_idx];
-            let replaced = build_injected_array(
-                &import.target_column,
-                src_arr.as_ref(),
-                &sums,
-                import.on_empty_group,
-                import.preserve_nulls,
-            )?;
-            let mut meta = fields[target_idx].metadata().clone();
-            meta.insert(
-                unbak_policy::AGGREGATE_INJECTED_METADATA_KEY.to_owned(),
-                "true".to_owned(),
-            );
-            fields[target_idx] = fields[target_idx].clone().with_metadata(meta);
-            columns[target_idx] = replaced;
+            for (import, &target_idx) in group.imports.iter().zip(&group_plan.target_indices) {
+                let sums = self.store.lookup_digests(&import.id, &queries)?;
+                let src_arr = &columns[target_idx];
+                let replaced = build_injected_array(
+                    &import.target_column,
+                    src_arr.as_ref(),
+                    &sums,
+                    import.on_empty_group,
+                    import.preserve_nulls,
+                )?;
+                columns[target_idx] = replaced;
+            }
         }
 
-        let out_schema = Arc::new(arrow_schema::Schema::new_with_metadata(
-            fields,
-            schema.metadata().clone(),
-        ));
-        RecordBatch::try_new(out_schema, columns)
+        RecordBatch::try_new(Arc::clone(&plan.output_schema), columns)
             .map_err(|err| Error::arrow("aggregate_inject_batch", &err))
     }
 }
@@ -2087,5 +2405,420 @@ mod tests {
         let (count, fence) = merge_sorted_spill_files(&[empty_run], &merged, 16).unwrap();
         assert_eq!(count, 0);
         assert!(fence.is_none());
+
+    fn make_agg_id(child_column: &str, key_cols: &[&str]) -> AggregateId {
+        AggregateId {
+            child_table: TableId::new("dbo", "order_lines"),
+            child_column: child_column.to_owned(),
+            child_key_columns: key_cols.iter().map(|s| (*s).to_owned()).collect(),
+        }
+    }
+
+    #[test]
+    fn grouped_multi_column_exports_and_imports_handle_mixed_keys_nulls_and_fallbacks() {
+        let store = Arc::new(AggregateStore::in_temp_dir(1024 * 1024).unwrap());
+
+        // Two exports share `["customer_id"]`; a third export uses a distinct composite key
+        // `["tenant_id", "customer_id"]`.
+        let agg_subtotal = make_agg_id("subtotal", &["customer_id"]);
+        let agg_tax = make_agg_id("tax", &["customer_id"]);
+        let agg_fee = make_agg_id("fee", &["tenant_id", "customer_id"]);
+
+        let acc_transform = AggregateAccumulatingTransform::new(
+            Vec::new(),
+            Vec::new(),
+            vec![
+                AggregateExport {
+                    id: agg_subtotal.clone(),
+                },
+                AggregateExport {
+                    id: agg_fee.clone(),
+                },
+                AggregateExport {
+                    id: agg_tax.clone(),
+                },
+            ],
+            Arc::clone(&store),
+        );
+        assert_eq!(acc_transform.export_groups.len(), 2);
+        assert_eq!(acc_transform.export_groups[0].exports.len(), 2);
+        assert_eq!(acc_transform.export_groups[1].exports.len(), 1);
+
+        let child_schema = Arc::new(Schema::new(vec![
+            Field::new("tenant_id", DataType::Int64, true),
+            Field::new("customer_id", DataType::Int64, true),
+            Field::new("subtotal", DataType::Int64, true),
+            Field::new("tax", DataType::Decimal128(18, 2), true),
+            Field::new("fee", DataType::Float64, true),
+        ]));
+
+        // Row breakdown:
+        // 0: (t=1, c=10) -> subtotal=100, tax=NULL, fee=2.5   (partial null: tax all-null for c=10!)
+        // 1: (t=1, c=10) -> subtotal=50,  tax=NULL, fee=1.5   (still tax=NULL for c=10)
+        // 2: (t=1, c=20) -> subtotal=200, tax=15.00, fee=NULL (partial null: fee all-null for (1,20))
+        // 3: (t=2, c=20) -> subtotal=30,  tax=2.50,  fee=4.0  (same c=20, different tenant t=2)
+        // 4: (t=NULL, c=10) -> subtotal=10, tax=NULL, fee=99.0 (null tenant skips fee, keeps c=10)
+        // 5: (t=1, c=NULL) -> subtotal=999, tax=99.99, fee=99.0 (null customer_id skips all)
+        let child_batch = RecordBatch::try_new(
+            child_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    Some(1),
+                    Some(1),
+                    Some(2),
+                    None,
+                    Some(1),
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    Some(10),
+                    Some(10),
+                    Some(20),
+                    Some(20),
+                    Some(10),
+                    None,
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    Some(100),
+                    Some(50),
+                    Some(200),
+                    Some(30),
+                    Some(10),
+                    Some(999),
+                ])),
+                Arc::new(
+                    Decimal128Array::from(vec![
+                        None,
+                        None,
+                        Some(1500),
+                        Some(250),
+                        None,
+                        Some(9999),
+                    ])
+                    .with_precision_and_scale(18, 2)
+                    .unwrap(),
+                ),
+                Arc::new(Float64Array::from(vec![
+                    Some(2.5),
+                    Some(1.5),
+                    None,
+                    Some(4.0),
+                    Some(99.0),
+                    Some(99.0),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let _ = acc_transform.apply(child_batch).unwrap();
+        store.seal_aggregate(&agg_subtotal).unwrap();
+        store.seal_aggregate(&agg_tax).unwrap();
+        store.seal_aggregate(&agg_fee).unwrap();
+
+        // Inject into parent with mixed EmptyGroupFallback and preserve_nulls settings.
+        let inject_transform = AggregateInjectTransform::new(
+            vec![
+                AggregateImport {
+                    id: agg_subtotal,
+                    parent_key_columns: vec!["customer_id".to_owned()],
+                    target_column: "total_subtotal".to_owned(),
+                    on_empty_group: EmptyGroupFallback::Zero,
+                    preserve_nulls: true,
+                },
+                AggregateImport {
+                    id: agg_fee,
+                    parent_key_columns: vec!["tenant_id".to_owned(), "customer_id".to_owned()],
+                    target_column: "total_fee".to_owned(),
+                    on_empty_group: EmptyGroupFallback::Null,
+                    preserve_nulls: false,
+                },
+                AggregateImport {
+                    id: agg_tax,
+                    parent_key_columns: vec!["customer_id".to_owned()],
+                    target_column: "total_tax".to_owned(),
+                    on_empty_group: EmptyGroupFallback::Null,
+                    preserve_nulls: false,
+                },
+            ],
+            Arc::clone(&store),
+        );
+        assert_eq!(inject_transform.import_groups.len(), 2);
+        assert_eq!(inject_transform.import_groups[0].imports.len(), 2);
+        assert_eq!(inject_transform.import_groups[1].imports.len(), 1);
+
+        let parent_schema = Arc::new(Schema::new(vec![
+            Field::new("tenant_id", DataType::Int64, true),
+            Field::new("customer_id", DataType::Int64, true),
+            Field::new("total_subtotal", DataType::Int64, true),
+            Field::new("total_tax", DataType::Decimal128(18, 2), true),
+            Field::new("total_fee", DataType::Float64, true),
+        ]));
+
+        // Parent rows:
+        // 0: (t=1, c=10), orig subtotal=0 -> subtotal=160, tax=NULL (all child taxes were NULL -> no 0-count entry!), fee=4.0
+        // 1: (t=1, c=20), orig subtotal=NULL (preserve_nulls=true -> stays NULL), tax=17.50, fee=NULL (all child fees for (1,20) NULL)
+        // 2: (t=2, c=20), orig subtotal=1 -> subtotal=230, tax=17.50, fee=4.0
+        // 3: (t=1, c=99), orig subtotal=5 -> empty group: subtotal=0 (Zero), tax=NULL (Null), fee=NULL (Null)
+        // 4: (t=1, c=NULL), orig subtotal=5 -> null key: subtotal=0 (Zero), tax=NULL, fee=NULL
+        let parent_batch = RecordBatch::try_new(
+            parent_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![
+                    Some(1),
+                    Some(1),
+                    Some(2),
+                    Some(1),
+                    Some(1),
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    Some(10),
+                    Some(20),
+                    Some(20),
+                    Some(99),
+                    None,
+                ])),
+                Arc::new(Int64Array::from(vec![
+                    Some(0),
+                    None,
+                    Some(1),
+                    Some(5),
+                    Some(5),
+                ])),
+                Arc::new(
+                    Decimal128Array::from(vec![Some(0), None, Some(0), Some(0), Some(0)])
+                        .with_precision_and_scale(18, 2)
+                        .unwrap(),
+                ),
+                Arc::new(Float64Array::from(vec![
+                    Some(0.0),
+                    None,
+                    Some(0.0),
+                    Some(0.0),
+                    Some(0.0),
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let out = inject_transform.apply(parent_batch).unwrap();
+
+        let subtotals = out.column(2).as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(subtotals.value(0), 160);
+        assert!(subtotals.is_null(1), "preserve_nulls=true must keep NULL");
+        assert_eq!(subtotals.value(2), 230);
+        assert_eq!(subtotals.value(3), 0, "EmptyGroupFallback::Zero");
+        assert_eq!(
+            subtotals.value(4),
+            0,
+            "null key -> EmptyGroupFallback::Zero"
+        );
+
+        let taxes = out
+            .column(3)
+            .as_any()
+            .downcast_ref::<Decimal128Array>()
+            .unwrap();
+        assert!(
+            taxes.is_null(0),
+            "c=10 had only NULL tax rows; must not emit 0-count entry"
+        );
+        assert_eq!(taxes.value(1), 1750);
+        assert_eq!(taxes.value(2), 1750);
+        assert!(taxes.is_null(3));
+        assert!(taxes.is_null(4));
+
+        let fees = out
+            .column(4)
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        assert!((fees.value(0) - 4.0).abs() < 1e-9);
+        assert!(
+            fees.is_null(1),
+            "(1,20) had only NULL fee rows; must not emit 0-count entry"
+        );
+        assert!((fees.value(2) - 4.0).abs() < 1e-9);
+        assert!(fees.is_null(3));
+        assert!(fees.is_null(4));
+
+        // Verify metadata is attached only to injected target columns.
+        let out_schema = out.schema();
+        assert!(
+            !out_schema
+                .field(0)
+                .metadata()
+                .contains_key(unbak_policy::AGGREGATE_INJECTED_METADATA_KEY)
+        );
+        for idx in [2, 3, 4] {
+            assert_eq!(
+                out_schema
+                    .field(idx)
+                    .metadata()
+                    .get(unbak_policy::AGGREGATE_INJECTED_METADATA_KEY)
+                    .map(String::as_str),
+                Some("true")
+            );
+        }
+    }
+
+    #[test]
+    fn aggregate_inject_caches_output_schema_and_rebuilds_on_schema_change() {
+        let store = Arc::new(AggregateStore::in_temp_dir(1024 * 1024).unwrap());
+        let agg_a = make_agg_id("a", &["id"]);
+        let agg_b = make_agg_id("b", &["id"]);
+
+        let child_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("a", DataType::Int64, false),
+            Field::new("b", DataType::Int64, false),
+        ]));
+        let child_batch = RecordBatch::try_new(
+            child_schema,
+            vec![
+                Arc::new(Int64Array::from(vec![1, 1, 2])),
+                Arc::new(Int64Array::from(vec![10, 20, 5])),
+                Arc::new(Int64Array::from(vec![1, 2, 3])),
+            ],
+        )
+        .unwrap();
+        let acc = AggregateAccumulatingTransform::new(
+            Vec::new(),
+            Vec::new(),
+            vec![
+                AggregateExport { id: agg_a.clone() },
+                AggregateExport { id: agg_b.clone() },
+            ],
+            Arc::clone(&store),
+        );
+        let _ = acc.apply(child_batch).unwrap();
+        store.seal_aggregate(&agg_a).unwrap();
+        store.seal_aggregate(&agg_b).unwrap();
+
+        let inject = AggregateInjectTransform::new(
+            vec![
+                AggregateImport {
+                    id: agg_a,
+                    parent_key_columns: vec!["id".to_owned()],
+                    target_column: "sum_a".to_owned(),
+                    on_empty_group: EmptyGroupFallback::Zero,
+                    preserve_nulls: false,
+                },
+                AggregateImport {
+                    id: agg_b,
+                    parent_key_columns: vec!["id".to_owned()],
+                    target_column: "sum_b".to_owned(),
+                    on_empty_group: EmptyGroupFallback::Zero,
+                    preserve_nulls: false,
+                },
+            ],
+            Arc::clone(&store),
+        );
+
+        let schema_v1 = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("sum_a", DataType::Int64, false),
+            Field::new("sum_b", DataType::Int64, false),
+        ]));
+        let batch1 = RecordBatch::try_new(
+            Arc::clone(&schema_v1),
+            vec![
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![0, 0])),
+                Arc::new(Int64Array::from(vec![0, 0])),
+            ],
+        )
+        .unwrap();
+        let batch2 = RecordBatch::try_new(
+            Arc::clone(&schema_v1),
+            vec![
+                Arc::new(Int64Array::from(vec![2, 3])),
+                Arc::new(Int64Array::from(vec![0, 0])),
+                Arc::new(Int64Array::from(vec![0, 0])),
+            ],
+        )
+        .unwrap();
+        // Structurally identical schema in a fresh Arc should also reuse the cached output schema.
+        let schema_v1_clone = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int64, false),
+            Field::new("sum_a", DataType::Int64, false),
+            Field::new("sum_b", DataType::Int64, false),
+        ]));
+        let batch3 = RecordBatch::try_new(
+            schema_v1_clone,
+            vec![
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![0])),
+                Arc::new(Int64Array::from(vec![0])),
+            ],
+        )
+        .unwrap();
+
+        let out1 = inject.apply(batch1).unwrap();
+        let out2 = inject.apply(batch2).unwrap();
+        let out3 = inject.apply(batch3).unwrap();
+
+        assert!(
+            Arc::ptr_eq(&out1.schema(), &out2.schema()),
+            "consecutive batches with the same SchemaRef must reuse cached output SchemaRef"
+        );
+        assert!(
+            Arc::ptr_eq(&out1.schema(), &out3.schema()),
+            "structurally equal SchemaRef must reuse cached output SchemaRef"
+        );
+
+        // Now send a batch with a different schema (reordered columns + extra column).
+        let schema_v2 = Arc::new(Schema::new(vec![
+            Field::new("extra", DataType::Int64, false),
+            Field::new("sum_b", DataType::Int64, false),
+            Field::new("id", DataType::Int64, false),
+            Field::new("sum_a", DataType::Int64, false),
+        ]));
+        let batch4 = RecordBatch::try_new(
+            Arc::clone(&schema_v2),
+            vec![
+                Arc::new(Int64Array::from(vec![7, 8])),
+                Arc::new(Int64Array::from(vec![0, 0])),
+                Arc::new(Int64Array::from(vec![1, 2])),
+                Arc::new(Int64Array::from(vec![0, 0])),
+            ],
+        )
+        .unwrap();
+        let batch5 = RecordBatch::try_new(
+            schema_v2,
+            vec![
+                Arc::new(Int64Array::from(vec![9])),
+                Arc::new(Int64Array::from(vec![0])),
+                Arc::new(Int64Array::from(vec![1])),
+                Arc::new(Int64Array::from(vec![0])),
+            ],
+        )
+        .unwrap();
+
+        let out4 = inject.apply(batch4).unwrap();
+        let out5 = inject.apply(batch5).unwrap();
+        assert!(
+            !Arc::ptr_eq(&out1.schema(), &out4.schema()),
+            "different input schema must rebuild cached output SchemaRef"
+        );
+        assert!(
+            Arc::ptr_eq(&out4.schema(), &out5.schema()),
+            "subsequent batch with new schema must reuse refreshed output SchemaRef"
+        );
+        assert_eq!(
+            out4.column(1)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values(),
+            &[3, 3]
+        );
+        assert_eq!(
+            out4.column(3)
+                .as_any()
+                .downcast_ref::<Int64Array>()
+                .unwrap()
+                .values(),
+            &[30, 5]
+        );
     }
 }

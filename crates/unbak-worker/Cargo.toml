@@ -65,6 +65,10 @@ name = "aggregate_store_spilled_reads"
 harness = false
 
 [[bench]]
+name = "aggregate_transform_hot_path"
+harness = false
+
+[[bench]]
 name = "deid_pipeline_overlap"
 harness = false
 
