@@ -9,12 +9,15 @@ import {
 } from 'react';
 import { BookOpen, Plus, Search, Trash } from 'lucide-react';
 import type { SecretRef } from '../api/types';
-import { isGuideSectionId, type GuideSectionId } from '../lib/connectorSetupGuides';
+import {
+  isGuideSectionId,
+  useSetupGuideVisibility,
+  type GuideSectionId,
+} from '../lib/connectorSetupGuideState';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { useFilteredResultAnnouncement } from '../lib/useFilteredResultAnnouncement';
 import { AsyncSection } from './AsyncSection';
-import { TestResultBox } from './ConnectorFormFields';
-import { useSetupGuideVisibility } from './ConnectorSetupGuidePanel';
+import { TestResultBox } from './TestResultBox';
 import { EmptyState, type EmptyStateIconComponent } from './EmptyState';
 import {
   ActionButton,

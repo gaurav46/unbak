@@ -19,7 +19,7 @@ import type {
 import {
   allowedConnectorSecretPurposes,
   creatableConnectorSecretPurposes,
-} from '../components/ConnectorFormFields';
+} from '../lib/connectorFormState';
 import * as FormControlsModule from '../components/FormControls';
 import { RealtimeConnectionContext, RealtimeProvider } from '../context/RealtimeContext';
 import { SessionProvider } from '../context/SessionContext';
@@ -40,7 +40,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     // Source connection form (mssql-bak default): invalid Backup URI scheme rejected locally.
     await user.click(screen.getByRole('button', { name: /add source/i }));
     const connForm = screen.getByRole('form', { name: /register source connection/i });
-    expect(within(connForm).getByLabelText(/database filter/i)).toBeInTheDocument();
+    expect(await within(connForm).findByLabelText(/database filter/i)).toBeInTheDocument();
     await user.type(within(connForm).getByLabelText(/connection name/i), 'bad-uri-conn');
     const backupUriInput = within(connForm).getByLabelText(/backup uri/i);
     await user.click(backupUriInput);
@@ -133,7 +133,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     // Sink form (clickhouse default -> switch to iceberg): malformed Advanced JSON and bad URL scheme rejected locally, then Cancel.
     await user.click(screen.getByRole('button', { name: /add sink/i }));
     const sinkForm = screen.getByRole('form', { name: /register target sink/i });
-    const operatorSinkSecretSelect = within(sinkForm).getByLabelText(/^secret key$/i);
+    const operatorSinkSecretSelect = await within(sinkForm).findByLabelText(/^secret key$/i);
     expect(operatorSinkSecretSelect).toBeEnabled();
     expect(operatorSinkSecretSelect.tagName).toBe('SELECT');
     expect(sinkForm).not.toHaveTextContent(/\bCLI\b/i);
@@ -180,7 +180,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     // 1. Blank secret_id submits null.
     await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
     const firstForm = within(sinksSection).getByRole('form', { name: /register target sink/i });
-    await user.type(within(firstForm).getByLabelText(/sink name/i), 'unauth-sink');
+    await user.type(await within(firstForm).findByLabelText(/sink name/i), 'unauth-sink');
     await user.type(within(firstForm).getByLabelText(/endpoint url/i), 'https://ch.internal:8443');
     await user.type(within(firstForm).getByLabelText(/^database$/i), 'lower_env');
     await user.click(within(firstForm).getByRole('button', { name: /save sink/i }));
@@ -337,10 +337,10 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.click(
       within(connectionsSection).getByRole('button', { name: /^delete claims-postgres$/i }),
     );
-    const deleteDialog = screen.getByRole('dialog', { name: /delete source connection/i });
-    const confirmDeleteBtn = within(deleteDialog).getByRole('button', {
+    const confirmDeleteBtn = await screen.findByRole('button', {
       name: /delete source connection/i,
     });
+    const deleteDialog = screen.getByRole('dialog', { name: /delete source connection/i });
     expect(confirmDeleteBtn).toBeDisabled();
     await user.type(
       within(deleteDialog).getByLabelText(/type claims-postgres to confirm/i),
@@ -396,8 +396,9 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     // Create a new secret inline via + New Secret -> auto-selected in dropdown.
     await user.click(within(connForm).getByRole('button', { name: /\+ new secret/i }));
-    const dialog = await screen.findByRole('dialog');
-    await user.type(within(dialog).getByLabelText(/secret name/i), 'inline-s3-cred');
+    const secretNameInput = await screen.findByLabelText(/secret name/i);
+    const dialog = screen.getByRole('dialog');
+    await user.type(secretNameInput, 'inline-s3-cred');
     await user.type(within(dialog).getByLabelText(/secret value/i), 'super-secret-token-value');
     await user.click(within(dialog).getByRole('button', { name: /save secret/i }));
 

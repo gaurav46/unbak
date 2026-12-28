@@ -1,4 +1,14 @@
-import { memo, useCallback, useEffect, useMemo, useRef, useState, type RefObject } from 'react';
+import {
+  Suspense,
+  memo,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+  type RefObject,
+} from 'react';
 import { useQueries, useQueryClient } from '@tanstack/react-query';
 import {
   ArrowRight,
@@ -7,6 +17,7 @@ import {
   GitBranch,
   HardDrive,
   Layers,
+  LoaderCircle,
   Server,
   Sparkles,
   Trash,
@@ -44,36 +55,18 @@ import type { Connection, DiscoveryJob, SecretRef } from '../api/types';
 import { useLiveClock } from '../lib/useLiveClock';
 import type { ScreenId } from '../components/AppShell';
 import { usePickerQueryStatus } from '../components/PickerQueryState';
-import {
-  CONNECTION_FIELD_ID_SUFFIX,
-  ConnectionStructuredFields,
-  SINK_FIELD_ID_SUFFIX,
-  SinkStructuredFields,
-  connectionToForm,
-  creatableConnectorSecretPurposes,
-  emptyConnectionForm,
-  emptySinkForm,
-  sinkToForm,
-  validateAndBuildConnectionPayload,
-  validateAndBuildSinkPayload,
-  type ConnectionFormState,
-  type SinkFormState,
-} from '../components/ConnectorFormFields';
 import { ConnectorResourceSection } from '../components/ConnectorResourceSection';
-import { ConnectorSetupGuidePanel } from '../components/ConnectorSetupGuidePanel';
-import { resolveConnectorGuideKind, type GuideSectionId } from '../lib/connectorSetupGuides';
+import { DialogErrorBoundary } from '../components/DialogErrorBoundary';
+import { ErrorBoundary } from '../components/ErrorBoundary';
+import { LazyModalLoadingFallback } from '../components/LazyModalLoadingFallback';
 import { WorkerOfflineBanner } from '../components/WorkerFleetStatus';
-import { inferDefaultConnectionCredentialFormat } from '../components/ConnectionCredentialFields';
-import { CreateSecretDialog } from '../components/CreateSecretDialog';
 import { AsyncSection } from '../components/AsyncSection';
-import { DeleteResourceDialog } from '../components/DeleteResourceDialog';
 import {
   DiscoveryStatusStrip,
   isDiscoveryPendingTimedOut,
 } from '../components/DiscoveryStatusStrip';
-import { RemoveSampleDatasetDialog } from '../components/RemoveSampleDatasetDialog';
 import { EmptyState } from '../components/EmptyState';
-import { LiveStatusRegion } from '../components/LiveStatusRegion';
+import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { PermissionNotice } from '../components/PermissionNotice';
 import { ActionButton, OutlinedButton, Heading } from '../components/FormControls';
 import { PermissionGateNotice } from '../components/PermissionGateNotice';
@@ -83,9 +76,25 @@ import { StageHandoffBar } from '../components/StageHandoffBar';
 import { SampleBadge } from '../components/StatusBadge';
 import { useConnectorResourceCrud } from '../components/useConnectorResourceCrud';
 import { useSession } from '../context/SessionContext';
+import { inferDefaultConnectionCredentialFormat } from '../lib/connectionCredentialFormat';
+import {
+  CONNECTION_FIELD_ID_SUFFIX,
+  SINK_FIELD_ID_SUFFIX,
+  connectionToForm,
+  creatableConnectorSecretPurposes,
+  emptyConnectionForm,
+  emptySinkForm,
+  sinkToForm,
+  validateAndBuildConnectionPayload,
+  validateAndBuildSinkPayload,
+  type ConnectionFormState,
+  type SinkFormState,
+} from '../lib/connectorFormState';
+import { resolveConnectorGuideKind, type GuideSectionId } from '../lib/connectorSetupGuideState';
 import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import { formatShortHash } from '../lib/format';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
+import { lazyWithRetry, type ResettableLazyHandle } from '../lib/lazyWithRetry';
 import { restoreFocusOrFallback, useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 import {
@@ -97,6 +106,98 @@ import {
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import type { AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
+
+const ConnectionStructuredFields = lazyWithRetry(
+  () =>
+    import('../components/ConnectorFormFields').then((m) => ({
+      default: m.ConnectionStructuredFields,
+    })),
+  { id: 'connection-structured-fields' },
+);
+
+const SinkStructuredFields = lazyWithRetry(
+  () =>
+    import('../components/ConnectorFormFields').then((m) => ({
+      default: m.SinkStructuredFields,
+    })),
+  { id: 'sink-structured-fields' },
+);
+
+const ConnectorSetupGuidePanel = lazyWithRetry(
+  () =>
+    import('../components/ConnectorSetupGuidePanel').then((m) => ({
+      default: m.ConnectorSetupGuidePanel,
+    })),
+  { id: 'connector-setup-guide-panel' },
+);
+
+const RemoveSampleDatasetDialog = lazyWithRetry(
+  () =>
+    import('../components/RemoveSampleDatasetDialog').then((m) => ({
+      default: m.RemoveSampleDatasetDialog,
+    })),
+  { id: 'remove-sample-dataset-dialog' },
+);
+
+const DeleteResourceDialog = lazyWithRetry(
+  () =>
+    import('../components/DeleteResourceDialog').then((m) => ({
+      default: m.DeleteResourceDialog,
+    })),
+  { id: 'delete-resource-dialog' },
+);
+
+const CreateSecretDialog = lazyWithRetry(
+  () =>
+    import('../components/CreateSecretDialog').then((m) => ({
+      default: m.CreateSecretDialog,
+    })),
+  { id: 'create-secret-dialog' },
+);
+
+function LazyInlineSection({
+  loader,
+  title,
+  loadingLabel,
+  headingLevel = 'h3',
+  children,
+}: {
+  loader: ResettableLazyHandle;
+  title: string;
+  loadingLabel: string;
+  headingLevel?: 'h3' | 'h4';
+  children: ReactNode;
+}) {
+  useEffect(() => {
+    return () => {
+      loader.resetIfFailed();
+    };
+  }, [loader]);
+
+  return (
+    <ErrorBoundary
+      inline
+      headingLevel={headingLevel}
+      title={title}
+      chunkDescription="This section could not be loaded after a brief network interruption. Your current screen and unsaved changes are still intact."
+      description="Something went wrong while displaying this section. Your current screen and unsaved changes are still intact."
+      onReset={() => {
+        loader.reset();
+      }}
+    >
+      <Suspense
+        fallback={
+          <LoadingStatus className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3 text-xs font-medium text-slate-600">
+            <LoaderCircle className="h-3.5 w-3.5 animate-spin text-indigo-600" aria-hidden="true" />
+            <span>{loadingLabel}</span>
+          </LoadingStatus>
+        }
+      >
+        {children}
+      </Suspense>
+    </ErrorBoundary>
+  );
+}
 
 type RemoveSampleErrorState =
   | { readonly kind: 'none' }
@@ -374,7 +475,14 @@ export function ConnectionsSnapshotsScreen({
     setSampleActionError(null);
     setRemoveSampleError({ kind: 'none' });
     setRemoveSampleReturnFocusTarget(fallbackTarget);
+    RemoveSampleDatasetDialog.resetIfFailed();
     setRemoveSampleDialogOpen(true);
+  };
+
+  const handleCloseRemoveSampleDialog = () => {
+    RemoveSampleDatasetDialog.resetIfFailed();
+    setRemoveSampleDialogOpen(false);
+    setRemoveSampleError({ kind: 'none' });
   };
 
   const handleRetrySampleDependents = () => {
@@ -823,8 +931,27 @@ export function ConnectionsSnapshotsScreen({
     addingSinkName,
   ]);
 
+  const deleteTriggerRef = useRef<HTMLElement | null>(null);
+
+  const openDeleteDialog = (
+    target:
+      { kind: 'connection'; id: string; name: string } | { kind: 'sink'; id: string; name: string },
+  ) => {
+    deleteTriggerRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    setDeleteError(null);
+    DeleteResourceDialog.resetIfFailed();
+    setDeleteTarget(target);
+  };
+
+  const handleCloseDeleteDialog = () => {
+    DeleteResourceDialog.resetIfFailed();
+    setDeleteTarget(null);
+    setDeleteError(null);
+  };
+
   // Shared inline "+ New Secret" dialog target
-  const [secretDialogTarget, setSecretDialogTarget] = useState<
+  type SecretDialogTarget =
     | 'add-connection'
     | 'edit-connection'
     | 'add-connection-ssh'
@@ -834,9 +961,22 @@ export function ConnectionsSnapshotsScreen({
     | 'add-sink'
     | 'edit-sink'
     | 'add-sink-ssh'
-    | 'edit-sink-ssh'
-    | null
-  >(null);
+    | 'edit-sink-ssh';
+
+  const [secretDialogTarget, setSecretDialogTarget] = useState<SecretDialogTarget | null>(null);
+  const secretTriggerRef = useRef<HTMLElement | null>(null);
+
+  const openSecretDialog = (target: SecretDialogTarget) => {
+    secretTriggerRef.current =
+      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    CreateSecretDialog.resetIfFailed();
+    setSecretDialogTarget(target);
+  };
+
+  const handleCloseSecretDialog = () => {
+    CreateSecretDialog.resetIfFailed();
+    setSecretDialogTarget(null);
+  };
 
   const isSshSecretDialog =
     secretDialogTarget === 'add-connection-ssh' ||
@@ -1444,23 +1584,30 @@ export function ConnectionsSnapshotsScreen({
             onCreateSecret,
             onCreateSshTunnelSecret,
           }) => (
-            <ConnectionStructuredFields
-              mode={mode}
-              baselineSecrets={baselineSecrets}
-              idPrefix={idPrefix}
-              value={value}
-              onChange={onChange}
-              fieldErrors={fieldErrors}
-              canReadKeys={canReadCredentialKeys}
-              canManageKeys={canManageKeys}
-              keys={connectorKeys}
-              keysQueryStatus={keysQueryStatus}
-              onCreateSecret={onCreateSecret}
-              onCreateSshTunnelSecret={onCreateSshTunnelSecret}
-              onCreateTlsSecret={() =>
-                setSecretDialogTarget(mode === 'add' ? 'add-connection-tls' : 'edit-connection-tls')
-              }
-            />
+            <LazyInlineSection
+              loader={ConnectionStructuredFields}
+              title="Unable to load connection editor."
+              loadingLabel="Loading connection fields…"
+              headingLevel="h4"
+            >
+              <ConnectionStructuredFields
+                mode={mode}
+                baselineSecrets={baselineSecrets}
+                idPrefix={idPrefix}
+                value={value}
+                onChange={onChange}
+                fieldErrors={fieldErrors}
+                canReadKeys={canReadCredentialKeys}
+                canManageKeys={canManageKeys}
+                keys={connectorKeys}
+                keysQueryStatus={keysQueryStatus}
+                onCreateSecret={onCreateSecret}
+                onCreateSshTunnelSecret={onCreateSshTunnelSecret}
+                onCreateTlsSecret={() =>
+                  openSecretDialog(mode === 'add' ? 'add-connection-tls' : 'edit-connection-tls')
+                }
+              />
+            </LazyInlineSection>
           )}
           getAutoHighlightSection={(
             prev: ConnectionFormState,
@@ -1477,34 +1624,40 @@ export function ConnectionsSnapshotsScreen({
             return null;
           }}
           renderSetupGuide={({ id, value, activeSection, onSelectSection }) => (
-            <ConnectorSetupGuidePanel
-              id={id}
-              context={{
-                kind: resolveConnectorGuideKind(value.kind, 'mssql-bak'),
-                uri: value.uri,
-                accountName: value.accountName,
-                secretId: value.secretId,
-                host: value.host,
-                port: value.port,
-                database: value.database,
-                sslMode: value.sslMode,
-                sshTunnelMethod: value.sshTunnelMethod,
-                sshTunnelHost: value.sshTunnelHost,
-                sshTunnelPort: value.sshTunnelPort,
-              }}
-              activeSection={activeSection}
-              onSelectSection={onSelectSection}
-            />
+            <LazyInlineSection
+              loader={ConnectorSetupGuidePanel}
+              title="Unable to load setup guide."
+              loadingLabel="Loading setup guide…"
+              headingLevel="h4"
+            >
+              <ConnectorSetupGuidePanel
+                id={id}
+                context={{
+                  kind: resolveConnectorGuideKind(value.kind, 'mssql-bak'),
+                  uri: value.uri,
+                  accountName: value.accountName,
+                  secretId: value.secretId,
+                  host: value.host,
+                  port: value.port,
+                  database: value.database,
+                  sslMode: value.sslMode,
+                  sshTunnelMethod: value.sshTunnelMethod,
+                  sshTunnelHost: value.sshTunnelHost,
+                  sshTunnelPort: value.sshTunnelPort,
+                }}
+                activeSection={activeSection}
+                onSelectSection={onSelectSection}
+              />
+            </LazyInlineSection>
           )}
           onRequestDelete={(conn) => {
-            setDeleteError(null);
-            setDeleteTarget({ kind: 'connection', id: conn.id, name: conn.name });
+            openDeleteDialog({ kind: 'connection', id: conn.id, name: conn.name });
           }}
           onCreateSecret={(mode) =>
-            setSecretDialogTarget(mode === 'add' ? 'add-connection' : 'edit-connection')
+            openSecretDialog(mode === 'add' ? 'add-connection' : 'edit-connection')
           }
           onCreateSshTunnelSecret={(mode) =>
-            setSecretDialogTarget(mode === 'add' ? 'add-connection-ssh' : 'edit-connection-ssh')
+            openSecretDialog(mode === 'add' ? 'add-connection-ssh' : 'edit-connection-ssh')
           }
         />
 
@@ -1559,20 +1712,27 @@ export function ConnectionsSnapshotsScreen({
             onCreateSecret,
             onCreateSshTunnelSecret,
           }) => (
-            <SinkStructuredFields
-              mode={mode}
-              baselineSecrets={baselineSecrets}
-              idPrefix={idPrefix}
-              value={value}
-              onChange={onChange}
-              fieldErrors={fieldErrors}
-              canReadKeys={canReadCredentialKeys}
-              canManageKeys={canManageKeys}
-              keys={connectorKeys}
-              keysQueryStatus={keysQueryStatus}
-              onCreateSecret={onCreateSecret}
-              onCreateSshTunnelSecret={onCreateSshTunnelSecret}
-            />
+            <LazyInlineSection
+              loader={SinkStructuredFields}
+              title="Unable to load sink editor."
+              loadingLabel="Loading sink fields…"
+              headingLevel="h4"
+            >
+              <SinkStructuredFields
+                mode={mode}
+                baselineSecrets={baselineSecrets}
+                idPrefix={idPrefix}
+                value={value}
+                onChange={onChange}
+                fieldErrors={fieldErrors}
+                canReadKeys={canReadCredentialKeys}
+                canManageKeys={canManageKeys}
+                keys={connectorKeys}
+                keysQueryStatus={keysQueryStatus}
+                onCreateSecret={onCreateSecret}
+                onCreateSshTunnelSecret={onCreateSshTunnelSecret}
+              />
+            </LazyInlineSection>
           )}
           getAutoHighlightSection={(
             prev: SinkFormState,
@@ -1583,24 +1743,31 @@ export function ConnectionsSnapshotsScreen({
             return null;
           }}
           renderSetupGuide={({ id, value, activeSection, onSelectSection }) => (
-            <ConnectorSetupGuidePanel
-              id={id}
-              context={{
-                kind: resolveConnectorGuideKind(value.kind, 'clickhouse'),
-                database: value.database,
-                endpoint: value.endpoint,
-                objectStoreUrl: value.objectStoreUrl,
-                accountName: value.accountName,
-                namespace: value.namespace,
-                catalogUri: value.catalogUri,
-                secretId: value.secretId,
-                sshTunnelMethod: value.sshTunnelMethod,
-                sshTunnelHost: value.sshTunnelHost,
-                sshTunnelPort: value.sshTunnelPort,
-              }}
-              activeSection={activeSection}
-              onSelectSection={onSelectSection}
-            />
+            <LazyInlineSection
+              loader={ConnectorSetupGuidePanel}
+              title="Unable to load setup guide."
+              loadingLabel="Loading setup guide…"
+              headingLevel="h4"
+            >
+              <ConnectorSetupGuidePanel
+                id={id}
+                context={{
+                  kind: resolveConnectorGuideKind(value.kind, 'clickhouse'),
+                  database: value.database,
+                  endpoint: value.endpoint,
+                  objectStoreUrl: value.objectStoreUrl,
+                  accountName: value.accountName,
+                  namespace: value.namespace,
+                  catalogUri: value.catalogUri,
+                  secretId: value.secretId,
+                  sshTunnelMethod: value.sshTunnelMethod,
+                  sshTunnelHost: value.sshTunnelHost,
+                  sshTunnelPort: value.sshTunnelPort,
+                }}
+                activeSection={activeSection}
+                onSelectSection={onSelectSection}
+              />
+            </LazyInlineSection>
           )}
           renderRowExtra={(sink) =>
             sink.object_store_url ? (
@@ -1610,14 +1777,11 @@ export function ConnectionsSnapshotsScreen({
             ) : null
           }
           onRequestDelete={(sink) => {
-            setDeleteError(null);
-            setDeleteTarget({ kind: 'sink', id: sink.id, name: sink.name });
+            openDeleteDialog({ kind: 'sink', id: sink.id, name: sink.name });
           }}
-          onCreateSecret={(mode) =>
-            setSecretDialogTarget(mode === 'add' ? 'add-sink' : 'edit-sink')
-          }
+          onCreateSecret={(mode) => openSecretDialog(mode === 'add' ? 'add-sink' : 'edit-sink')}
           onCreateSshTunnelSecret={(mode) =>
-            setSecretDialogTarget(mode === 'add' ? 'add-sink-ssh' : 'edit-sink-ssh')
+            openSecretDialog(mode === 'add' ? 'add-sink-ssh' : 'edit-sink-ssh')
           }
         />
       </div>
@@ -1693,98 +1857,201 @@ export function ConnectionsSnapshotsScreen({
         </div>
       </section>
 
-      <RemoveSampleDatasetDialog
-        open={removeSampleDialogOpen}
-        sampleConnectionNames={sampleConnections.map((conn) => conn.name)}
-        sampleSinkNames={sampleSinks.map((sink) => sink.name)}
-        sampleSnapshotCount={sampleSnapshotCount}
-        dependentPolicies={dependentSamplePolicies.map((policy) => ({
-          id: policy.id,
-          name: policy.name,
-          archived: Boolean(policy.archived_at),
-        }))}
-        dependentPipelineNames={dependentSamplePipelines.map((pipeline) => pipeline.name)}
-        loadingDependents={loadingSampleDependents}
-        dependentsError={sampleDependentsError}
-        onRetryDependents={handleRetrySampleDependents}
-        canCascadeDelete={canCascadeDeleteSample}
-        missingCascadePermissionsLabel={missingCascadePermissionsLabel}
-        deleting={deleteSampleDataset.isPending}
-        error={removeSampleError.kind === 'message' ? removeSampleError.message : null}
-        conflictRequiresCascade={removeSampleError.kind === 'cascade-conflict'}
-        onRetryWithCascade={() => handleConfirmRemoveSampleDataset(true)}
-        returnFocusRef={
-          removeSampleReturnFocusTarget === 'load-sample-button'
-            ? loadSampleButtonRef
-            : sourcesHeadingRef
-        }
-        onCancel={() => {
-          setRemoveSampleDialogOpen(false);
-          setRemoveSampleError({ kind: 'none' });
-        }}
-        onConfirm={() => handleConfirmRemoveSampleDataset(false)}
-      />
-
-      <DeleteResourceDialog
-        key={deleteTarget ? `${deleteTarget.kind}:${deleteTarget.id}` : 'closed'}
-        open={deleteTarget !== null}
-        resourceLabel={deleteTarget?.kind === 'sink' ? 'target sink' : 'source connection'}
-        resourceName={deleteTarget?.name ?? ''}
-        impactNotice={deleteImpactNotice}
-        deleting={isDeleting}
-        error={deleteError}
-        onCancel={() => {
-          setDeleteTarget(null);
-          setDeleteError(null);
-        }}
-        onConfirm={handleConfirmDelete}
-      />
-
-      <CreateSecretDialog
-        open={secretDialogTarget !== null}
-        defaultPurpose={
-          isSshSecretDialog
-            ? 'ssh_tunnel_credential'
-            : isTlsSecretDialog
-              ? 'tls_client_cert'
-              : 'connection_credential'
-        }
-        defaultSshCredentialMode={defaultSshCredentialMode}
-        defaultConnectionCredentialFormat={defaultConnectionCredentialFormat}
-        allowedPurposes={secretDialogAllowedPurposes}
-        title={
-          isSshSecretDialog
-            ? 'New SSH Tunnel Secret'
-            : isTlsSecretDialog
-              ? 'New TLS Client Certificate Secret'
-              : 'New Credential Secret'
-        }
-        onClose={() => setSecretDialogTarget(null)}
-        onCreated={(created) => {
-          if (secretDialogTarget === 'add-connection') {
-            connCrud.setAddSecretId(created.id);
-          } else if (secretDialogTarget === 'edit-connection') {
-            connCrud.setEditSecretId(created.id);
-          } else if (secretDialogTarget === 'add-connection-ssh') {
-            connCrud.setAddSshTunnelSecretId(created.id);
-          } else if (secretDialogTarget === 'edit-connection-ssh') {
-            connCrud.setEditSshTunnelSecretId(created.id);
-          } else if (secretDialogTarget === 'add-connection-tls') {
-            connCrud.handleAddFormChange({ ...connCrud.addForm, tlsClientSecretId: created.id });
-          } else if (secretDialogTarget === 'edit-connection-tls') {
-            connCrud.handleEditFormChange({ ...connCrud.editForm, tlsClientSecretId: created.id });
-          } else if (secretDialogTarget === 'add-sink') {
-            sinkCrud.setAddSecretId(created.id);
-          } else if (secretDialogTarget === 'edit-sink') {
-            sinkCrud.setEditSecretId(created.id);
-          } else if (secretDialogTarget === 'add-sink-ssh') {
-            sinkCrud.setAddSshTunnelSecretId(created.id);
-          } else if (secretDialogTarget === 'edit-sink-ssh') {
-            sinkCrud.setEditSshTunnelSecretId(created.id);
+      {removeSampleDialogOpen && (
+        <DialogErrorBoundary
+          title="Unable to open Remove Sample Dataset"
+          chunkDescription="This dialog could not be loaded after a brief network interruption. Your current screen and session are still intact."
+          description="Something went wrong while opening this dialog. Your current screen and session are still intact."
+          dismissLabel="Close"
+          returnFocusRef={
+            removeSampleReturnFocusTarget === 'load-sample-button'
+              ? loadSampleButtonRef
+              : sourcesHeadingRef
           }
-          setSecretDialogTarget(null);
-        }}
-      />
+          onReset={() => {
+            RemoveSampleDatasetDialog.reset();
+          }}
+          onDismiss={handleCloseRemoveSampleDialog}
+        >
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                title="Remove Sample Dataset"
+                loadingLabel="Loading Remove Sample Dataset…"
+                returnFocusRef={
+                  removeSampleReturnFocusTarget === 'load-sample-button'
+                    ? loadSampleButtonRef
+                    : sourcesHeadingRef
+                }
+                onClose={handleCloseRemoveSampleDialog}
+              />
+            }
+          >
+            <RemoveSampleDatasetDialog
+              open={true}
+              sampleConnectionNames={sampleConnections.map((conn) => conn.name)}
+              sampleSinkNames={sampleSinks.map((sink) => sink.name)}
+              sampleSnapshotCount={sampleSnapshotCount}
+              dependentPolicies={dependentSamplePolicies.map((policy) => ({
+                id: policy.id,
+                name: policy.name,
+                archived: Boolean(policy.archived_at),
+              }))}
+              dependentPipelineNames={dependentSamplePipelines.map((pipeline) => pipeline.name)}
+              loadingDependents={loadingSampleDependents}
+              dependentsError={sampleDependentsError}
+              onRetryDependents={handleRetrySampleDependents}
+              canCascadeDelete={canCascadeDeleteSample}
+              missingCascadePermissionsLabel={missingCascadePermissionsLabel}
+              deleting={deleteSampleDataset.isPending}
+              error={removeSampleError.kind === 'message' ? removeSampleError.message : null}
+              conflictRequiresCascade={removeSampleError.kind === 'cascade-conflict'}
+              onRetryWithCascade={() => handleConfirmRemoveSampleDataset(true)}
+              returnFocusRef={
+                removeSampleReturnFocusTarget === 'load-sample-button'
+                  ? loadSampleButtonRef
+                  : sourcesHeadingRef
+              }
+              onCancel={handleCloseRemoveSampleDialog}
+              onConfirm={() => handleConfirmRemoveSampleDataset(false)}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
+      )}
+
+      {deleteTarget !== null && (
+        <DialogErrorBoundary
+          title={
+            deleteTarget.kind === 'sink'
+              ? 'Unable to open Delete Target Sink'
+              : 'Unable to open Delete Source Connection'
+          }
+          chunkDescription="This dialog could not be loaded after a brief network interruption. Your current screen and session are still intact."
+          description="Something went wrong while opening this dialog. Your current screen and session are still intact."
+          dismissLabel="Close"
+          returnFocusRef={deleteTriggerRef}
+          onReset={() => {
+            DeleteResourceDialog.reset();
+          }}
+          onDismiss={handleCloseDeleteDialog}
+        >
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                title={
+                  deleteTarget.kind === 'sink' ? 'Delete Target Sink' : 'Delete Source Connection'
+                }
+                loadingLabel="Loading delete confirmation…"
+                returnFocusRef={deleteTriggerRef}
+                onClose={handleCloseDeleteDialog}
+              />
+            }
+          >
+            <DeleteResourceDialog
+              key={`${deleteTarget.kind}:${deleteTarget.id}`}
+              open={true}
+              resourceLabel={deleteTarget.kind === 'sink' ? 'target sink' : 'source connection'}
+              resourceName={deleteTarget.name}
+              impactNotice={deleteImpactNotice}
+              deleting={isDeleting}
+              error={deleteError}
+              returnFocusRef={deleteTriggerRef}
+              onCancel={handleCloseDeleteDialog}
+              onConfirm={handleConfirmDelete}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
+      )}
+
+      {secretDialogTarget !== null && (
+        <DialogErrorBoundary
+          title={
+            isSshSecretDialog
+              ? 'Unable to open New SSH Tunnel Secret'
+              : isTlsSecretDialog
+                ? 'Unable to open New TLS Client Certificate Secret'
+                : 'Unable to open New Credential Secret'
+          }
+          chunkDescription="This dialog could not be loaded after a brief network interruption. Your current screen and unsaved changes are still intact."
+          description="Something went wrong while opening this dialog. Your current screen and unsaved changes are still intact."
+          dismissLabel="Close"
+          returnFocusRef={secretTriggerRef}
+          onReset={() => {
+            CreateSecretDialog.reset();
+          }}
+          onDismiss={handleCloseSecretDialog}
+        >
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                title={
+                  isSshSecretDialog
+                    ? 'New SSH Tunnel Secret'
+                    : isTlsSecretDialog
+                      ? 'New TLS Client Certificate Secret'
+                      : 'New Credential Secret'
+                }
+                loadingLabel="Loading secret dialog…"
+                returnFocusRef={secretTriggerRef}
+                onClose={handleCloseSecretDialog}
+              />
+            }
+          >
+            <CreateSecretDialog
+              open={true}
+              defaultPurpose={
+                isSshSecretDialog
+                  ? 'ssh_tunnel_credential'
+                  : isTlsSecretDialog
+                    ? 'tls_client_cert'
+                    : 'connection_credential'
+              }
+              defaultSshCredentialMode={defaultSshCredentialMode}
+              defaultConnectionCredentialFormat={defaultConnectionCredentialFormat}
+              allowedPurposes={secretDialogAllowedPurposes}
+              title={
+                isSshSecretDialog
+                  ? 'New SSH Tunnel Secret'
+                  : isTlsSecretDialog
+                    ? 'New TLS Client Certificate Secret'
+                    : 'New Credential Secret'
+              }
+              returnFocusRef={secretTriggerRef}
+              onClose={handleCloseSecretDialog}
+              onCreated={(created) => {
+                if (secretDialogTarget === 'add-connection') {
+                  connCrud.setAddSecretId(created.id);
+                } else if (secretDialogTarget === 'edit-connection') {
+                  connCrud.setEditSecretId(created.id);
+                } else if (secretDialogTarget === 'add-connection-ssh') {
+                  connCrud.setAddSshTunnelSecretId(created.id);
+                } else if (secretDialogTarget === 'edit-connection-ssh') {
+                  connCrud.setEditSshTunnelSecretId(created.id);
+                } else if (secretDialogTarget === 'add-connection-tls') {
+                  connCrud.handleAddFormChange({
+                    ...connCrud.addForm,
+                    tlsClientSecretId: created.id,
+                  });
+                } else if (secretDialogTarget === 'edit-connection-tls') {
+                  connCrud.handleEditFormChange({
+                    ...connCrud.editForm,
+                    tlsClientSecretId: created.id,
+                  });
+                } else if (secretDialogTarget === 'add-sink') {
+                  sinkCrud.setAddSecretId(created.id);
+                } else if (secretDialogTarget === 'edit-sink') {
+                  sinkCrud.setEditSecretId(created.id);
+                } else if (secretDialogTarget === 'add-sink-ssh') {
+                  sinkCrud.setAddSshTunnelSecretId(created.id);
+                } else if (secretDialogTarget === 'edit-sink-ssh') {
+                  sinkCrud.setEditSshTunnelSecretId(created.id);
+                }
+                setSecretDialogTarget(null);
+              }}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
+      )}
     </div>
   );
 }
