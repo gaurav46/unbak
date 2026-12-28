@@ -3036,10 +3036,30 @@ fn resolve_entity_type(col_rule: &PolicyColumnRule, table_rule: &PolicyTableRule
     EntityType::custom(raw).unwrap_or(EntityType::Patient)
 }
 
-fn has_column_token(lower: &str, token: &str) -> bool {
-    lower
+fn has_column_token(column: &str, token: &str) -> bool {
+    column
         .split(|c: char| !c.is_ascii_alphanumeric())
-        .any(|part| part == token)
+        .any(|segment| {
+            let bytes = segment.as_bytes();
+            let mut start = 0;
+            for i in 1..bytes.len() {
+                let prev = bytes[i - 1];
+                let curr = bytes[i];
+                let next = bytes.get(i + 1).copied();
+                let boundary = (curr.is_ascii_uppercase()
+                    && (prev.is_ascii_lowercase() || prev.is_ascii_digit()))
+                    || (prev.is_ascii_uppercase()
+                        && curr.is_ascii_uppercase()
+                        && next.is_some_and(|n| n.is_ascii_lowercase()));
+                if boundary {
+                    if segment[start..i].eq_ignore_ascii_case(token) {
+                        return true;
+                    }
+                    start = i;
+                }
+            }
+            segment[start..].eq_ignore_ascii_case(token)
+        })
 }
 
 fn infer_fake_kind(column: &str) -> FakeKind {
@@ -3077,19 +3097,19 @@ fn infer_fake_kind(column: &str) -> FakeKind {
     } else if lower.contains("mac_address")
         || lower.contains("mac_addr")
         || lower == "macaddress"
-        || has_column_token(&lower, "mac")
+        || has_column_token(column, "mac")
     {
         FakeKind::MacAddress
     } else if lower.contains("webhook_url")
-        || has_column_token(&lower, "url")
-        || has_column_token(&lower, "uri")
-        || has_column_token(&lower, "endpoint")
+        || has_column_token(column, "url")
+        || has_column_token(column, "uri")
+        || has_column_token(column, "endpoint")
     {
         FakeKind::Url
     } else if lower.contains("hostname")
         || lower.contains("host_name")
-        || has_column_token(&lower, "fqdn")
-        || has_column_token(&lower, "domain")
+        || has_column_token(column, "fqdn")
+        || has_column_token(column, "domain")
     {
         FakeKind::Hostname
     } else if lower.contains("uuid") || lower.contains("guid") {
@@ -8387,14 +8407,24 @@ mod tests {
         assert_eq!(infer_fake_kind("mac_address"), FakeKind::MacAddress);
         assert_eq!(infer_fake_kind("mac_addr"), FakeKind::MacAddress);
         assert_eq!(infer_fake_kind("device_mac"), FakeKind::MacAddress);
+        assert_eq!(infer_fake_kind("deviceMac"), FakeKind::MacAddress);
+        assert_eq!(infer_fake_kind("MACAddress"), FakeKind::MacAddress);
         assert_eq!(infer_fake_kind("url"), FakeKind::Url);
         assert_eq!(infer_fake_kind("request_uri"), FakeKind::Url);
+        assert_eq!(infer_fake_kind("requestUri"), FakeKind::Url);
         assert_eq!(infer_fake_kind("webhook_url"), FakeKind::Url);
+        assert_eq!(infer_fake_kind("webhookUrl"), FakeKind::Url);
+        assert_eq!(infer_fake_kind("webhookURL"), FakeKind::Url);
+        assert_eq!(infer_fake_kind("URLPath"), FakeKind::Url);
         assert_eq!(infer_fake_kind("api_endpoint"), FakeKind::Url);
+        assert_eq!(infer_fake_kind("apiEndpoint"), FakeKind::Url);
         assert_eq!(infer_fake_kind("hostname"), FakeKind::Hostname);
         assert_eq!(infer_fake_kind("server_host_name"), FakeKind::Hostname);
+        assert_eq!(infer_fake_kind("hostName"), FakeKind::Hostname);
         assert_eq!(infer_fake_kind("fqdn"), FakeKind::Hostname);
+        assert_eq!(infer_fake_kind("serverFqdn"), FakeKind::Hostname);
         assert_eq!(infer_fake_kind("domain"), FakeKind::Hostname);
+        assert_eq!(infer_fake_kind("primaryDomain"), FakeKind::Hostname);
         assert_eq!(infer_fake_kind("uuid"), FakeKind::Uuid);
         assert_eq!(infer_fake_kind("record_guid"), FakeKind::Uuid);
         assert_eq!(infer_fake_kind("state"), FakeKind::State);
@@ -8407,10 +8437,13 @@ mod tests {
         // Ensure substring false positives do not misclassify unrelated column names.
         assert_eq!(infer_fake_kind("statement"), FakeKind::FullName);
         assert_eq!(infer_fake_kind("curly"), FakeKind::FullName);
+        assert_eq!(infer_fake_kind("Curly"), FakeKind::FullName);
         assert_eq!(infer_fake_kind("security"), FakeKind::FullName);
+        assert_eq!(infer_fake_kind("Security"), FakeKind::FullName);
         assert_eq!(infer_fake_kind("pharmacy"), FakeKind::FullName);
         assert_eq!(infer_fake_kind("company"), FakeKind::Company);
         assert_eq!(infer_fake_kind("street_address"), FakeKind::Address);
+        assert_eq!(infer_fake_kind("streetAddress"), FakeKind::Address);
     }
 
     #[test]
