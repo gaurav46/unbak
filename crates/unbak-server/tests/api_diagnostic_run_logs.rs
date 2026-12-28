@@ -25,8 +25,8 @@ use unbak_server::models::{
     AuditListResponse, LoginResponse, Role, Run, RunLogMode, RunLogsResponse,
 };
 use unbak_server::{
-    AppState, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
-    secret_string, verify_chain,
+    AppState, EventHub, InMemoryStore, MetadataStore, NewUser, build_router, hash_password_async,
+    run_scheduler_tick, secret_string, verify_chain,
 };
 use uuid::Uuid;
 
@@ -321,6 +321,21 @@ async fn diagnostic_run_logs_enforce_rbac_redaction_encryption_audit_and_ttl() {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
 
+    // ADR 0012 SoD: default Admin does NOT hold runs:diagnostic_logs (prevents bypassing samples:unmask).
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", fx.pipeline_id),
+        Some(&fx.admin_tok),
+        Some(json!({
+            "partition_count": 1,
+            "diagnostic_logging": true,
+            "diagnostic_reason": "admin SoD boundary check"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
     // 3. Operator with runs:diagnostic_logs starts a diagnostic run with a reason.
     let (st, body) = send_json(
         &fx.app,
@@ -355,8 +370,12 @@ async fn diagnostic_run_logs_enforce_rbac_redaction_encryption_audit_and_ttl() {
     assert_eq!(st, StatusCode::OK);
     let diag_part_id: Uuid =
         serde_json::from_value(lease_body["partition"]["id"].clone()).expect("partition id");
+    let diag_part_key = lease_body["partition"]["partition_id"]
+        .as_str()
+        .expect("partition key")
+        .to_owned();
 
-    let sample_line = "transform_error column=dbo.Patients.DateOfBirth value='1984-13-42' email=patient.zero@example.org ref=123-45-6789 auth=Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig uri=postgres://svc:hunter2@db.internal:5432/prod";
+    let sample_line = "transform_error column=dbo.Patients.DateOfBirth value='1984-13-42' email=patient.zero@example.org ref=123-45-6789 auth=Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig uri=postgres://svc:hunter2@db.example:5432/prod";
     let (st, _) = send_json(
         &fx.app,
         Method::POST,
@@ -381,7 +400,8 @@ async fn diagnostic_run_logs_enforce_rbac_redaction_encryption_audit_and_ttl() {
     .await;
     assert_eq!(st, StatusCode::OK);
 
-    // 4. Verify envelope encryption at rest: raw diagnostic values must NOT appear in ciphertext.
+    // 4. Verify envelope encryption at rest: raw diagnostic values must NOT appear in ciphertext,
+    //    and each entry binds a distinct per-run/per-entry AAD secret_id (ADR 0008).
     let ciphertext = fx
         .store
         .diagnostic_run_log_ciphertext_for_test(diag_run.id)
@@ -392,6 +412,19 @@ async fn diagnostic_run_logs_enforce_rbac_redaction_encryption_audit_and_ttl() {
     assert!(!lossy.contains("1984-13-42"));
     assert!(!lossy.contains("patient.zero@example.org"));
     assert!(!lossy.contains("123-45-6789"));
+
+    let secret_ids = fx
+        .store
+        .diagnostic_run_log_secret_ids_for_test(diag_run.id)
+        .expect("secret_ids query");
+    assert_eq!(secret_ids.len(), 2);
+    let expected_prefix = format!("{}:{}:1:", diag_run.id, diag_part_key);
+    assert!(secret_ids[0].starts_with(&expected_prefix));
+    assert!(secret_ids[1].starts_with(&expected_prefix));
+    assert_ne!(
+        secret_ids[0], secret_ids[1],
+        "each diagnostic log entry must have a unique AAD secret_id"
+    );
 
     // 5. Viewer (catalog:read only) can view & download redacted logs, but gets 403 on mode=diagnostic.
     let (st, headers, bytes) = send_raw(
@@ -436,6 +469,30 @@ async fn diagnostic_run_logs_enforce_rbac_redaction_encryption_audit_and_ttl() {
             diag_run.id
         ),
         Some(&fx.viewer_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // Default Admin also gets 403 on diagnostic view/download (ADR 0012 SoD).
+    let (st, _) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!("/api/runs/{}/logs?mode=diagnostic", diag_run.id),
+        Some(&fx.admin_tok),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = send_json(
+        &fx.app,
+        Method::GET,
+        &format!(
+            "/api/runs/{}/logs/download?format=text&mode=diagnostic",
+            diag_run.id
+        ),
+        Some(&fx.admin_tok),
         None,
     )
     .await;
@@ -609,4 +666,80 @@ async fn diagnostic_run_logs_enforce_rbac_redaction_encryption_audit_and_ttl() {
         serde_json::from_slice(&bytes).expect("still redacted response");
     assert_eq!(still_redacted.entries.len(), 2);
     assert!(still_redacted.diagnostic_expired);
+}
+
+#[tokio::test]
+async fn background_scheduler_tick_purges_expired_unvisited_diagnostic_run_logs() {
+    let fx = setup_fixture().await;
+
+    // Start a diagnostic run and push an encrypted diagnostic entry.
+    let (st, body) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/pipelines/{}/runs", fx.pipeline_id),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "partition_count": 1,
+            "diagnostic_logging": true,
+            "diagnostic_reason": "Verify background TTL purge"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let diag_run: Run = serde_json::from_value(body).expect("diagnostic run");
+
+    let (st, lease_body) = send_json(
+        &fx.app,
+        Method::POST,
+        "/api/worker/lease",
+        Some(&fx.operator_tok),
+        Some(json!({ "worker_id": "worker-diag-ttl", "run_id": diag_run.id })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let part_id: Uuid =
+        serde_json::from_value(lease_body["partition"]["id"].clone()).expect("partition id");
+
+    let (st, _) = send_json(
+        &fx.app,
+        Method::POST,
+        &format!("/api/worker/partitions/{part_id}/logs"),
+        Some(&fx.operator_tok),
+        Some(json!({
+            "worker_id": "worker-diag-ttl",
+            "entries": [{
+                "level": "error",
+                "stage": "transform",
+                "message": "parse_error value='1984-13-42'"
+            }]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    assert!(
+        fx.store
+            .diagnostic_run_log_ciphertext_for_test(diag_run.id)
+            .expect("ciphertext before expiry")
+            .is_some()
+    );
+
+    // Expire the run's diagnostic TTL without ever reading its logs, then run a scheduler tick.
+    let past = Timestamp::from_millisecond(1_000_000).expect("past timestamp");
+    fx.store
+        .set_run_diagnostic_expires_at_for_test(diag_run.id, past)
+        .expect("set diagnostic expiration");
+
+    let events = EventHub::new();
+    let _ = run_scheduler_tick(fx.store.as_ref(), &events, Timestamp::now())
+        .await
+        .expect("scheduler tick");
+
+    assert!(
+        fx.store
+            .diagnostic_run_log_ciphertext_for_test(diag_run.id)
+            .expect("ciphertext after background sweep")
+            .is_none(),
+        "background scheduler tick must purge unvisited expired diagnostic run logs"
+    );
 }

@@ -2738,6 +2738,11 @@ pub trait MetadataStore: Send + Sync {
         now: Timestamp,
     ) -> Result<Vec<TimeoutWatchdogOutcome>>;
 
+    /// Purge encrypted diagnostic run log buffers whose 24-hour TTL has elapsed at `now`
+    /// (or whose parent run no longer exists / does not have diagnostic logging enabled).
+    /// Returns the number of run buffers purged.
+    async fn purge_expired_diagnostic_run_logs(&self, now: Timestamp) -> Result<usize>;
+
     /// Passively record an authenticated worker poll or heartbeat at `now`, returning a
     /// [`WorkerFleetTransition`] only when the worker joined or recovered from `stale`/`offline`.
     async fn record_worker_activity(
@@ -11970,7 +11975,7 @@ mod tests {
     #[test]
     fn sanitize_run_log_message_redacts_pii_and_sql_literals_while_preserving_diagnostics_structure()
      {
-        let raw = "stage=transform partition=3 run=550e8400-e29b-41d4-a716-446655440000 ts=2026-12-28T03:00:00Z col=dbo.Patients.DateOfBirth err=invalid literal '1984-13-42' unicode=N'Jane Doe' email=jane.doe@example.org id=123-45-6789 phone=(415) 555-0192 card=4111-1111-1111-1111 auth=Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig uri=postgres://svc:hunter2@db.internal:5432/prod";
+        let raw = "stage=transform partition=3 run=550e8400-e29b-41d4-a716-446655440000 ts=2026-12-28T03:00:00Z col=dbo.Patients.DateOfBirth err=invalid literal '1984-13-42' unicode=N'Jane Doe' email=jane.doe@example.org id=123-45-6789 phone=(415) 555-0192 card=4111-1111-1111-1111 auth=Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig uri=postgres://svc:hunter2@db.example:5432/prod";
 
         let redacted = sanitize_run_log_message(raw);
         let diagnostic = sanitize_diagnostic_run_log_message(raw);

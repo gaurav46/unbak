@@ -3524,6 +3524,7 @@ struct PartitionLogContext<'a> {
 
 #[derive(Clone)]
 struct DiagnosticRunLogEntry {
+    entry_id: Uuid,
     seq: u64,
     timestamp: Timestamp,
     run_id: Uuid,
@@ -3534,6 +3535,33 @@ struct DiagnosticRunLogEntry {
     stage: String,
     wrapped_message: Arc<Sensitive<WrappedSecret>>,
     plaintext_len: usize,
+}
+
+const DIAGNOSTIC_RUN_LOG_PURPOSE: &str = "diagnostic_run_log";
+
+fn diagnostic_run_log_secret_id(
+    run_id: Uuid,
+    partition_id: &str,
+    attempt: u32,
+    entry_id: Uuid,
+) -> String {
+    format!("{run_id}:{partition_id}:{attempt}:{entry_id}")
+}
+
+async fn decrypt_diagnostic_log_entry(
+    cipher: &EnvelopeCipher,
+    raw: &DiagnosticRunLogEntry,
+) -> Result<String> {
+    let wrapped = raw.wrapped_message.expose_secret();
+    let expected_secret_id =
+        diagnostic_run_log_secret_id(raw.run_id, &raw.partition_id, raw.attempt, raw.entry_id);
+    if wrapped.purpose != DIAGNOSTIC_RUN_LOG_PURPOSE || wrapped.secret_id != expected_secret_id {
+        return Err(ServerError::Internal(
+            "diagnostic run log envelope AAD binding mismatch".to_owned(),
+        ));
+    }
+    let decrypted = cipher.unwrap_secret(wrapped).await.map_err(map_key_error)?;
+    Ok(String::from_utf8_lossy(decrypted.expose_secret()).into_owned())
 }
 
 impl DiagnosticRunLogEntry {
@@ -11332,6 +11360,22 @@ impl InMemoryStore {
         }))
     }
 
+    /// Test helper: return the AAD `secret_id` strings bound to all retained encrypted diagnostic
+    /// log entries for a run.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn diagnostic_run_log_secret_ids_for_test(&self, run_id: Uuid) -> Result<Vec<String>> {
+        let diag = self.diagnostic_run_logs_read()?;
+        Ok(diag
+            .get(&run_id)
+            .map(|buf| {
+                buf.entries
+                    .iter()
+                    .map(|entry| entry.wrapped_message.expose_secret().secret_id.clone())
+                    .collect()
+            })
+            .unwrap_or_default())
+    }
+
     async fn reserve_audit_slot(&self) -> Result<ReservedAuditSlot<'_>> {
         self.ensure_audit_worker_started()?;
         let permit = self
@@ -15379,23 +15423,23 @@ impl InMemoryStore {
             });
         }
 
-        // Envelope-encrypt diagnostic messages off-lock using unbak_keys::EnvelopeCipher.
+        // Envelope-encrypt diagnostic messages off-lock using unbak_keys::EnvelopeCipher,
+        // binding each entry's AAD to a unique per-run/per-entry identifier (ADR 0008).
         let mut prepared_diagnostic = Vec::with_capacity(prepared_diag_plain.len());
         if let Some(expires_at) = diagnostic_expires_at {
             if now < expires_at && !prepared_diag_plain.is_empty() {
                 let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
-                let kek_id = self
-                    .kek_provider
-                    .active_kek_id()
-                    .await
-                    .map_err(map_key_error)?;
                 for (ts, level, stage, diag_msg) in prepared_diag_plain {
+                    let entry_id = Uuid::new_v4();
+                    let secret_id =
+                        diagnostic_run_log_secret_id(run_id, partition_id, attempt, entry_id);
                     let plaintext_len = diag_msg.len();
                     let wrapped = cipher
-                        .wrap_secret(&kek_id, "diagnostic_run_log", diag_msg.as_bytes())
+                        .wrap_secret(secret_id, DIAGNOSTIC_RUN_LOG_PURPOSE, diag_msg.as_bytes())
                         .await
                         .map_err(map_key_error)?;
                     prepared_diagnostic.push(DiagnosticRunLogEntry {
+                        entry_id,
                         seq: 0,
                         timestamp: ts,
                         run_id,
@@ -17564,6 +17608,43 @@ impl MetadataStore for InMemoryStore {
         }
         let mut guard = self.write()?;
         Ok(guard.reap_expired_pending_discovery_jobs(now))
+    }
+
+    async fn purge_expired_diagnostic_run_logs(&self, now: Timestamp) -> Result<usize> {
+        let candidate_run_ids: Vec<Uuid> = {
+            let diag = self.diagnostic_run_logs_read()?;
+            if diag.is_empty() {
+                return Ok(0);
+            }
+            diag.keys().copied().collect()
+        };
+
+        let expired_run_ids: Vec<Uuid> = {
+            let guard = self.read()?;
+            candidate_run_ids
+                .into_iter()
+                .filter(|run_id| match guard.runs.get(run_id) {
+                    None => true,
+                    Some(run) => {
+                        !run.diagnostic_logging
+                            || run.diagnostic_expires_at.is_some_and(|exp| now >= exp)
+                    }
+                })
+                .collect()
+        };
+
+        if expired_run_ids.is_empty() {
+            return Ok(0);
+        }
+
+        let mut diag = self.diagnostic_run_logs_write()?;
+        let mut purged = 0_usize;
+        for run_id in expired_run_ids {
+            if diag.remove(&run_id).is_some() {
+                purged = purged.saturating_add(1);
+            }
+        }
+        Ok(purged)
     }
 
     async fn reap_timed_out_executions(
@@ -25643,11 +25724,17 @@ impl MetadataStore for InMemoryStore {
                     let started_at = Timestamp::now();
                     let diagnostic_logging = req.diagnostic_logging;
                     let diagnostic_expires_at = if diagnostic_logging {
-                        started_at
-                            .checked_add(jiff::SignedDuration::from_hours(
-                                DIAGNOSTIC_RUN_LOG_TTL_HOURS,
-                            ))
-                            .ok()
+                        Some(
+                            started_at
+                                .checked_add(jiff::SignedDuration::from_hours(
+                                    DIAGNOSTIC_RUN_LOG_TTL_HOURS,
+                                ))
+                                .map_err(|err| {
+                                    ServerError::Internal(format!(
+                                        "failed to compute diagnostic run log expiry timestamp: {err}"
+                                    ))
+                                })?,
+                        )
                     } else {
                         None
                     };
@@ -27508,13 +27595,8 @@ impl MetadataStore for InMemoryStore {
                     continue;
                 }
 
-                let decrypted = cipher
-                    .unwrap_secret(raw.wrapped_message.expose_secret())
-                    .await
-                    .map_err(map_key_error)?;
-                let message = String::from_utf8_lossy(decrypted.expose_secret()).into_owned();
-
                 if let Some(ref finder) = search_finder {
+                    let message = decrypt_diagnostic_log_entry(&cipher, &raw).await?;
                     let matched = finder.is_match(&message)
                         || finder.is_match(&raw.stage)
                         || finder.is_match(&raw.partition_id)
@@ -27522,30 +27604,55 @@ impl MetadataStore for InMemoryStore {
                     if !matched {
                         continue;
                     }
-                }
 
-                total_matching = total_matching.saturating_add(1);
+                    total_matching = total_matching.saturating_add(1);
 
-                if let Some(cursor) = params.cursor
-                    && raw.seq <= cursor
-                {
-                    continue;
-                }
+                    if let Some(cursor) = params.cursor
+                        && raw.seq <= cursor
+                    {
+                        continue;
+                    }
 
-                if page.len() < limit {
-                    page.push(RunLogEntry {
-                        seq: raw.seq,
-                        timestamp: raw.timestamp,
-                        run_id: raw.run_id,
-                        partition_id: raw.partition_id,
-                        attempt: raw.attempt,
-                        worker_id: raw.worker_id,
-                        level: raw.level,
-                        stage: raw.stage,
-                        message,
-                    });
+                    if page.len() < limit {
+                        page.push(RunLogEntry {
+                            seq: raw.seq,
+                            timestamp: raw.timestamp,
+                            run_id: raw.run_id,
+                            partition_id: raw.partition_id,
+                            attempt: raw.attempt,
+                            worker_id: raw.worker_id,
+                            level: raw.level,
+                            stage: raw.stage,
+                            message,
+                        });
+                    } else {
+                        has_more = true;
+                    }
                 } else {
-                    has_more = true;
+                    total_matching = total_matching.saturating_add(1);
+
+                    if let Some(cursor) = params.cursor
+                        && raw.seq <= cursor
+                    {
+                        continue;
+                    }
+
+                    if page.len() < limit {
+                        let message = decrypt_diagnostic_log_entry(&cipher, &raw).await?;
+                        page.push(RunLogEntry {
+                            seq: raw.seq,
+                            timestamp: raw.timestamp,
+                            run_id: raw.run_id,
+                            partition_id: raw.partition_id,
+                            attempt: raw.attempt,
+                            worker_id: raw.worker_id,
+                            level: raw.level,
+                            stage: raw.stage,
+                            message,
+                        });
+                    } else {
+                        has_more = true;
+                    }
                 }
             }
 
@@ -27747,11 +27854,7 @@ impl MetadataStore for InMemoryStore {
             let cipher = EnvelopeCipher::new(Arc::clone(&self.kek_provider));
             let mut entries = Vec::with_capacity(raw_entries.len());
             for raw in raw_entries {
-                let decrypted = cipher
-                    .unwrap_secret(raw.wrapped_message.expose_secret())
-                    .await
-                    .map_err(map_key_error)?;
-                let message = String::from_utf8_lossy(decrypted.expose_secret()).into_owned();
+                let message = decrypt_diagnostic_log_entry(&cipher, &raw).await?;
                 entries.push(RunLogEntry {
                     seq: raw.seq,
                     timestamp: raw.timestamp,
@@ -30588,15 +30691,18 @@ impl MetadataStore for InMemoryStore {
     }
 }
 
-/// Scoped approver permissions that an active full administrator holding both `users:manage`
+/// Scoped SoD-excluded permissions that an active full administrator holding both `users:manage`
 /// and `roles:manage` may delegate to (or manage on) *another* user account without holding
 /// those permissions themselves.
 ///
 /// Strict non-self-escalation and unconditional four-eyes enforcement still prevent an admin
 /// from ever granting these permissions to themselves or approving their own policy versions,
 /// and narrow `users:manage`-only roles (without `roles:manage`) receive no delegation.
-const DELEGABLE_APPROVER_PERMISSIONS: &[Permission] =
-    &[Permission::SamplesUnmask, Permission::PoliciesApprove];
+const DELEGABLE_APPROVER_PERMISSIONS: &[Permission] = &[
+    Permission::SamplesUnmask,
+    Permission::PoliciesApprove,
+    Permission::RunsDiagnosticLogs,
+];
 
 fn delegable_permissions_for(actor_perms: &[Permission]) -> Vec<Permission> {
     let mut set: BTreeSet<Permission> = actor_perms.iter().copied().collect();

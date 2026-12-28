@@ -279,7 +279,6 @@ function createInitialRoles(): RoleRecord[] {
         'pipelines:manage',
         'pipelines:dry_run',
         'runs:execute',
-        'runs:diagnostic_logs',
         'keys:read',
         'keys:manage',
         'audit:read',

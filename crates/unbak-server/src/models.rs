@@ -424,7 +424,6 @@ impl Role {
                 Permission::PipelinesManage,
                 Permission::PipelinesDryRun,
                 Permission::RunsExecute,
-                Permission::RunsDiagnosticLogs,
                 Permission::KeysRead,
                 Permission::KeysManage,
                 Permission::AuditRead,
