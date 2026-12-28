@@ -70,7 +70,7 @@ impl WorkerMetrics {
         let partitions_failed = Counter::default();
         registry.register(
             "unbak_worker_partitions_failed",
-            "Total number of partitions failed by this worker",
+            "Total number of failed partition execution attempts (including retryable failures) by this worker",
             partitions_failed.clone(),
         );
 
@@ -84,14 +84,14 @@ impl WorkerMetrics {
         let byte_budget_capacity_bytes = Gauge::default();
         registry.register(
             "unbak_worker_byte_budget_capacity_bytes",
-            "Configured ByteBudget capacity in bytes for this worker",
+            "Configured ByteBudget capacity in bytes for this worker (temporarily reflects partition_budget during per-pipeline overrides)",
             byte_budget_capacity_bytes.clone(),
         );
 
         let byte_budget_in_use_bytes = Gauge::default();
         registry.register(
             "unbak_worker_byte_budget_in_use_bytes",
-            "Bytes currently reserved in this worker's ByteBudget",
+            "Bytes currently reserved in this worker's active ByteBudget (temporarily reflects partition_budget during per-pipeline overrides)",
             byte_budget_in_use_bytes.clone(),
         );
 

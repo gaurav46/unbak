@@ -981,14 +981,14 @@ async fn record_http_metrics(
     req: Request,
     next: Next,
 ) -> Response {
-    let method = req.method().as_str().to_owned();
+    let method = crate::metrics::normalize_http_method(req.method().as_str());
     let path = req.extensions().get::<MatchedPath>().map_or_else(
         || UNMATCHED_PATH_LABEL.to_owned(),
         |mp| mp.as_str().to_owned(),
     );
     let start = Instant::now();
     let response = next.run(req).await;
-    metrics.record_http_request(&method, &path, response.status().as_u16(), start.elapsed());
+    metrics.record_http_request(method, &path, response.status().as_u16(), start.elapsed());
     response
 }
 

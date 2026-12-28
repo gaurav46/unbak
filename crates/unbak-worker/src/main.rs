@@ -139,11 +139,17 @@ async fn spawn_worker_metrics_listener(
         "unbak-worker Prometheus metrics listener listening"
     );
     let router = build_metrics_router(metrics);
+    let shutdown_wait = cancel.clone().cancelled_owned();
     let handle = tokio::spawn(async move {
-        axum::serve(listener, router)
-            .with_graceful_shutdown(cancel.cancelled_owned())
-            .await
-            .context("unbak-worker Prometheus metrics listener failed")
+        unbak_server::serve_listener_with_timeouts(
+            listener,
+            router,
+            cancel,
+            shutdown_wait,
+            unbak_server::DEFAULT_HTTP1_HEADER_READ_TIMEOUT,
+        )
+        .await
+        .context("unbak-worker Prometheus metrics listener failed")
     });
     Ok((local_addr, handle))
 }

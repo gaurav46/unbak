@@ -4,29 +4,21 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::time::Duration;
 
 use anyhow::Context;
 use clap::Parser;
-use hyper::body::Incoming;
-use hyper::server::conn::http1;
-use hyper_util::rt::{TokioIo, TokioTimer};
-use hyper_util::service::TowerToHyperService;
 use tokio_util::sync::CancellationToken;
-use tower::ServiceExt as _;
 use tracing_subscriber::EnvFilter;
 use unbak_core::{SecretBytes, Zeroizing};
 use unbak_server::models::{Role, SmtpTlsMode, SystemStatusResponse};
 use unbak_server::notifications::{NotificationDispatcherConfig, spawn_notification_dispatcher};
 use unbak_server::{
-    AppState, DEFAULT_SCHEDULER_TICK_INTERVAL, DEFAULT_WORKER_SWEEP_INTERVAL, EventHub,
-    InMemoryStore, MetadataStore, NewUser, ProbePolicy, ServerMetrics, build_metrics_router,
-    build_router, dummy_password_hash_async, normalize_console_origin, secret_string,
-    spawn_scheduler, spawn_worker_fleet_sweeper,
+    AppState, DEFAULT_HTTP1_HEADER_READ_TIMEOUT, DEFAULT_SCHEDULER_TICK_INTERVAL,
+    DEFAULT_WORKER_SWEEP_INTERVAL, EventHub, InMemoryStore, MetadataStore, NewUser, ProbePolicy,
+    ServerMetrics, build_metrics_router, build_router, dummy_password_hash_async,
+    normalize_console_origin, secret_string, serve_listener_with_timeouts, spawn_scheduler,
+    spawn_worker_fleet_sweeper,
 };
-
-/// Default timeout for reading HTTP/1 request headers before closing stalled connections.
-const DEFAULT_HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// CLI value enum for workspace SMTP relay transport encryption mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
@@ -599,83 +591,6 @@ where
     .await
 }
 
-async fn serve_listener_with_timeouts<F>(
-    listener: tokio::net::TcpListener,
-    app: axum::Router,
-    shutdown_token: CancellationToken,
-    shutdown: F,
-    header_read_timeout: Duration,
-) -> anyhow::Result<()>
-where
-    F: std::future::Future<Output = ()> + Send + 'static,
-{
-    let (drain_tx, mut drain_rx) = tokio::sync::mpsc::channel::<()>(1);
-    let mut shutdown = std::pin::pin!(shutdown);
-
-    loop {
-        tokio::select! {
-            biased;
-            () = &mut shutdown => {
-                shutdown_token.cancel();
-                break;
-            }
-            accepted = listener.accept() => {
-                let (stream, peer_addr) = match accepted {
-                    Ok(conn) => conn,
-                    Err(err) => {
-                        tracing::warn!(error = %err, "failed to accept incoming TCP connection");
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                        continue;
-                    }
-                };
-                let _ = stream.set_nodelay(true);
-                let io = TokioIo::new(stream);
-                let tower_service = app
-                    .clone()
-                    .map_request(move |mut req: http::Request<Incoming>| {
-                        req.extensions_mut()
-                            .insert(axum::extract::ConnectInfo(peer_addr));
-                        req.map(axum::body::Body::new)
-                    });
-                let hyper_service = TowerToHyperService::new(tower_service);
-
-                let conn_shutdown = shutdown_token.clone();
-                let drain_guard = drain_tx.clone();
-                tokio::spawn(async move {
-                    let _drain_guard = drain_guard;
-                    let mut builder = http1::Builder::new();
-                    builder
-                        .timer(TokioTimer::new())
-                        .header_read_timeout(header_read_timeout);
-
-                    let conn = builder
-                        .serve_connection(io, hyper_service)
-                        .with_upgrades();
-                    tokio::pin!(conn);
-
-                    tokio::select! {
-                        res = &mut conn => {
-                            if let Err(err) = res {
-                                tracing::debug!(peer = %peer_addr, error = %err, "HTTP/1 connection closed with error");
-                            }
-                        }
-                        () = conn_shutdown.cancelled() => {
-                            conn.as_mut().graceful_shutdown();
-                            if let Err(err) = conn.await {
-                                tracing::debug!(peer = %peer_addr, error = %err, "HTTP/1 connection closed during shutdown");
-                            }
-                        }
-                    }
-                });
-            }
-        }
-    }
-
-    drop(drain_tx);
-    let _ = drain_rx.recv().await;
-    Ok(())
-}
-
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::fmt()
@@ -779,6 +694,8 @@ async fn shutdown_signal() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use tower::ServiceExt as _;
 
     #[tokio::test]
     async fn build_app_bootstraps_admin_rejects_missing_password_file_and_serves_gracefully() {

@@ -9,6 +9,10 @@ use axum::extract::State;
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
+use hyper::body::Incoming;
+use hyper::server::conn::http1;
+use hyper_util::rt::{TokioIo, TokioTimer};
+use hyper_util::service::TowerToHyperService;
 use jiff::Timestamp;
 use prometheus_client::encoding::EncodeLabelSet;
 use prometheus_client::encoding::text::encode;
@@ -18,6 +22,8 @@ use prometheus_client::metrics::gauge::Gauge;
 use prometheus_client::metrics::histogram::Histogram;
 use prometheus_client::metrics::info::Info;
 use prometheus_client::registry::Registry;
+use tokio_util::sync::CancellationToken;
+use tower::ServiceExt as _;
 
 use crate::store::MetadataStore;
 
@@ -29,6 +35,32 @@ pub const PROMETHEUS_CONTENT_TYPE: &str =
 /// preventing unbounded cardinality from arbitrary 404 URLs.
 pub const UNMATCHED_PATH_LABEL: &str = "unmatched";
 
+/// Fallback `method` label value used when a request carries a non-standard HTTP method,
+/// preventing unbounded cardinality from arbitrary HTTP verbs.
+pub const OTHER_METHOD_LABEL: &str = "OTHER";
+
+/// Default timeout for reading HTTP/1 request headers before closing stalled connections.
+pub const DEFAULT_HTTP1_HEADER_READ_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Normalize an HTTP method string to a bounded static label value.
+///
+/// Standard HTTP methods (`GET`, `POST`, `PUT`, `PATCH`, `DELETE`, `HEAD`, `OPTIONS`) are
+/// preserved verbatim; any other method is mapped to [`OTHER_METHOD_LABEL`] (`"OTHER"`) to
+/// prevent unbounded Prometheus metric cardinality from arbitrary HTTP verbs.
+#[must_use]
+pub fn normalize_http_method(method: &str) -> &'static str {
+    match method {
+        "GET" => "GET",
+        "POST" => "POST",
+        "PUT" => "PUT",
+        "PATCH" => "PATCH",
+        "DELETE" => "DELETE",
+        "HEAD" => "HEAD",
+        "OPTIONS" => "OPTIONS",
+        _ => OTHER_METHOD_LABEL,
+    }
+}
+
 /// Default HTTP request duration histogram buckets in seconds.
 const HTTP_DURATION_BUCKETS: &[f64] = &[
     0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0,
@@ -37,7 +69,7 @@ const HTTP_DURATION_BUCKETS: &[f64] = &[
 /// Label set for control-plane HTTP request counters and latency histograms.
 #[derive(Clone, Debug, Hash, PartialEq, Eq, EncodeLabelSet)]
 struct HttpRequestLabels {
-    method: String,
+    method: &'static str,
     path: String,
     status: u16,
 }
@@ -124,9 +156,12 @@ impl ServerMetrics {
     }
 
     /// Record a completed HTTP request in the request counter and duration histogram.
+    ///
+    /// Non-standard HTTP methods are normalized via [`normalize_http_method`] to `"OTHER"` so
+    /// arbitrary request verbs cannot grow metric label cardinality without bound.
     pub fn record_http_request(&self, method: &str, path: &str, status: u16, duration: Duration) {
         let labels = HttpRequestLabels {
-            method: method.to_owned(),
+            method: normalize_http_method(method),
             path: path.to_owned(),
             status,
         };
@@ -209,6 +244,92 @@ fn scrape_metrics_with_fleet_result(
     }
 }
 
+/// Serve an Axum [`Router`] on a bound [`tokio::net::TcpListener`] with an HTTP/1 header read
+/// timeout and graceful connection draining on shutdown.
+///
+/// Shared by `unbak-server` (control-plane API and metrics listeners) and `unbak-worker`
+/// (metrics listener) so slowloris/stalled header reads are bounded uniformly.
+///
+/// # Errors
+/// Currently infallible (`Ok(())`); returns [`anyhow::Result`] for ergonomic composition with
+/// binary entrypoints.
+pub async fn serve_listener_with_timeouts<F>(
+    listener: tokio::net::TcpListener,
+    app: axum::Router,
+    shutdown_token: CancellationToken,
+    shutdown: F,
+    header_read_timeout: Duration,
+) -> anyhow::Result<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    let (drain_tx, mut drain_rx) = tokio::sync::mpsc::channel::<()>(1);
+    let mut shutdown = std::pin::pin!(shutdown);
+
+    loop {
+        tokio::select! {
+            biased;
+            () = &mut shutdown => {
+                shutdown_token.cancel();
+                break;
+            }
+            accepted = listener.accept() => {
+                let (stream, peer_addr) = match accepted {
+                    Ok(conn) => conn,
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to accept incoming TCP connection");
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        continue;
+                    }
+                };
+                let _ = stream.set_nodelay(true);
+                let io = TokioIo::new(stream);
+                let tower_service = app
+                    .clone()
+                    .map_request(move |mut req: http::Request<Incoming>| {
+                        req.extensions_mut()
+                            .insert(axum::extract::ConnectInfo(peer_addr));
+                        req.map(axum::body::Body::new)
+                    });
+                let hyper_service = TowerToHyperService::new(tower_service);
+
+                let conn_shutdown = shutdown_token.clone();
+                let drain_guard = drain_tx.clone();
+                tokio::spawn(async move {
+                    let _drain_guard = drain_guard;
+                    let mut builder = http1::Builder::new();
+                    builder
+                        .timer(TokioTimer::new())
+                        .header_read_timeout(header_read_timeout);
+
+                    let conn = builder
+                        .serve_connection(io, hyper_service)
+                        .with_upgrades();
+                    tokio::pin!(conn);
+
+                    tokio::select! {
+                        res = &mut conn => {
+                            if let Err(err) = res {
+                                tracing::debug!(peer = %peer_addr, error = %err, "HTTP/1 connection closed with error");
+                            }
+                        }
+                        () = conn_shutdown.cancelled() => {
+                            conn.as_mut().graceful_shutdown();
+                            if let Err(err) = conn.await {
+                                tracing::debug!(peer = %peer_addr, error = %err, "HTTP/1 connection closed during shutdown");
+                            }
+                        }
+                    }
+                });
+            }
+        }
+    }
+
+    drop(drain_tx);
+    let _ = drain_rx.recv().await;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -217,7 +338,6 @@ mod tests {
     use crate::models::WorkerActivityKind;
     use axum::body::Body;
     use axum::http::Request;
-    use tower::ServiceExt as _;
 
     #[test]
     fn server_metrics_renders_http_build_and_worker_gauges() {
@@ -302,5 +422,64 @@ mod tests {
         ));
         assert!(text.contains("unbak_server_build_info{version=\""));
         assert!(text.contains("unbak_workers_active 2"));
+    }
+
+    #[test]
+    fn normalize_http_method_allowlists_standard_verbs_and_bounds_custom_methods() {
+        for standard in ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"] {
+            assert_eq!(normalize_http_method(standard), standard);
+        }
+        for custom in ["PROPFIND", "PURGE", "FOOBAR", "ARBITRARY_VERB", "get", ""] {
+            assert_eq!(normalize_http_method(custom), OTHER_METHOD_LABEL);
+        }
+
+        let metrics = ServerMetrics::new();
+        metrics.record_http_request(
+            "FOOBAR",
+            UNMATCHED_PATH_LABEL,
+            405,
+            Duration::from_millis(1),
+        );
+        metrics.record_http_request(
+            "PROPFIND",
+            UNMATCHED_PATH_LABEL,
+            405,
+            Duration::from_millis(2),
+        );
+        let rendered = metrics.render().expect("render metrics");
+        assert!(rendered.contains(
+            "unbak_http_requests_total{method=\"OTHER\",path=\"unmatched\",status=\"405\"} 2"
+        ));
+        assert!(!rendered.contains("FOOBAR"));
+        assert!(!rendered.contains("PROPFIND"));
+    }
+
+    #[tokio::test]
+    async fn api_middleware_maps_non_standard_http_methods_to_other() {
+        let store = Arc::new(InMemoryStore::new());
+        let metrics = ServerMetrics::new();
+        let state = crate::AppState::new(store).with_metrics(metrics.clone());
+        let router = crate::build_router(state);
+
+        let custom_method = axum::http::Method::from_bytes(b"FOOBAR").expect("custom method");
+        let resp = router
+            .oneshot(
+                Request::builder()
+                    .method(custom_method)
+                    .uri("/nonexistent-path")
+                    .body(Body::empty())
+                    .expect("request"),
+            )
+            .await
+            .expect("response");
+        let status = resp.status().as_u16();
+        let rendered = metrics.render().expect("render metrics");
+        assert!(
+            rendered.contains(&format!(
+                "unbak_http_requests_total{{method=\"OTHER\",path=\"unmatched\",status=\"{status}\"}} 1"
+            )),
+            "expected method=\"OTHER\" in rendered metrics:\n{rendered}"
+        );
+        assert!(!rendered.contains("FOOBAR"));
     }
 }
