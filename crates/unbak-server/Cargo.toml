@@ -125,3 +125,11 @@ harness = false
 [[bench]]
 name = "pipeline_mutation_contention"
 harness = false
+
+[[bench]]
+name = "timeout_watchdog_latency"
+harness = false
+
+[[bench]]
+name = "commit_run_contention"
+harness = false

@@ -548,6 +548,11 @@ export interface SoftDisableProps {
   preserveFocusWhenPending?: boolean;
   /** Plain-language explanation surfaced via `title` and `aria-describedby` when disabled. */
   disabledReason?: string;
+  /**
+   * Accessible name (`aria-label`) applied while `pending` is true so the accessible name
+   * stays aligned with the visible pending label (WCAG 2.2 SC 2.5.3 / SC 4.1.2).
+   */
+  pendingAriaLabel?: string;
 }
 
 const SOFT_DISABLE_CLASSES =
@@ -559,9 +564,11 @@ export function SoftDisabledButton({
   type = 'button',
   pending = false,
   preserveFocusWhenPending = true,
+  pendingAriaLabel,
   disabled,
   disabledReason,
   title,
+  'aria-label': ariaLabel,
   'aria-describedby': ariaDescribedBy,
   'aria-disabled': ariaDisabledProp,
   'aria-busy': ariaBusyProp,
@@ -591,6 +598,7 @@ export function SoftDisabledButton({
         {...props}
         type={type}
         disabled={isNativeDisabled}
+        aria-label={pending && pendingAriaLabel ? pendingAriaLabel : ariaLabel}
         aria-disabled={isSoftDisabled ? true : ariaDisabledProp}
         aria-busy={pending ? true : ariaBusyProp}
         onClick={onClick || isSoftDisabled ? handleClick : undefined}
@@ -806,15 +814,21 @@ export function ActionButton({
   iconOnly = false,
   pending = false,
   pendingLabel,
+  pendingAriaLabel,
+  'aria-label': ariaLabel,
   icon,
   children,
   className,
   ...props
 }: ActionButtonProps) {
+  const resolvedAriaLabel = pending && pendingLabel && !pendingAriaLabel ? undefined : ariaLabel;
+
   return (
     <SoftDisabledButton
       {...props}
       pending={pending}
+      aria-label={resolvedAriaLabel}
+      pendingAriaLabel={pendingAriaLabel}
       className={cx(
         'inline-flex items-center justify-center gap-1.5 rounded-full font-medium transition-colors',
         ACTION_BUTTON_TONES[tone],
