@@ -1150,12 +1150,9 @@ function SecretKeyField({
           {onCreateSecret && (
             <OutlinedButton
               disabled={!canManageKeys}
+              disabledReason={!canManageKeys ? 'Ask an Admin to create a new secret' : undefined}
               onClick={onCreateSecret}
-              title={
-                canManageKeys
-                  ? 'Create a new envelope-encrypted secret'
-                  : 'Ask an Admin to create a new secret'
-              }
+              title={canManageKeys ? 'Create a new envelope-encrypted secret' : undefined}
               className="shrink-0 whitespace-nowrap"
             >
               + New Secret
@@ -1708,11 +1705,14 @@ function PostgresTlsPanel({
                   {onCreateTlsSecret && (
                     <OutlinedButton
                       disabled={!canManageKeys}
+                      disabledReason={
+                        !canManageKeys ? 'Ask an Admin to create a new mTLS secret' : undefined
+                      }
                       onClick={onCreateTlsSecret}
                       title={
                         canManageKeys
                           ? 'Create a new envelope-encrypted mTLS client certificate secret'
-                          : 'Ask an Admin to create a new mTLS secret'
+                          : undefined
                       }
                       className="shrink-0 whitespace-nowrap"
                     >

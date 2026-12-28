@@ -478,7 +478,10 @@ describe('Schema drift ledger UI', () => {
     await user.click(screen.getByLabelText(/select dbo\.encounters telehealth_url/i));
     const bulkBar = screen.getByTestId('bulk-triage-bar');
     expect(bulkBar).toHaveTextContent('Blank keeps existing notes');
-    expect(within(bulkBar).getByRole('button', { name: /^acknowledge \(0\)$/i })).toBeDisabled();
+    expect(within(bulkBar).getByRole('button', { name: /^acknowledge \(0\)$/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
     expect(within(bulkBar).getByRole('button', { name: /^mark resolved \(1\)$/i })).toBeEnabled();
 
     // Also select an unresolved row (preferred_pronouns) and bulk acknowledge with blank note.
@@ -546,8 +549,8 @@ describe('Schema drift ledger UI', () => {
     const bulkBar = screen.getByTestId('bulk-triage-bar');
     const ackBtn = within(bulkBar).getByRole('button', { name: /^acknowledge \(3\)$/i });
     const resolveBtn = within(bulkBar).getByRole('button', { name: /^mark resolved \(4\)$/i });
-    expect(ackBtn).toBeDisabled();
-    expect(resolveBtn).toBeDisabled();
+    expect(ackBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(resolveBtn).toHaveAttribute('aria-disabled', 'true');
     expect(submittedIds).toHaveLength(0);
 
     // Check inline confirmation checkbox: bulk actions become enabled and submit when clicked.
@@ -831,8 +834,8 @@ describe('Schema drift ledger UI', () => {
     const ackBtn = within(bulkBar).getByRole('button', { name: /^acknowledge \(1\)$/i });
     const resolveBtn = within(bulkBar).getByRole('button', { name: /^mark resolved \(1\)$/i });
 
-    expect(ackBtn).toBeDisabled();
-    expect(resolveBtn).toBeDisabled();
+    expect(ackBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(resolveBtn).toHaveAttribute('aria-disabled', 'true');
     expect(ackBtn).toHaveAttribute('title', expect.stringMatching(/pipeline drift gates to load/i));
     expect(resolveBtn).toHaveAttribute(
       'title',
@@ -941,8 +944,8 @@ describe('Schema drift ledger UI', () => {
 
     const ackBtn = within(bulkBar).getByRole('button', { name: /^acknowledge \(1\)$/i });
     const resolveBtn = within(bulkBar).getByRole('button', { name: /^mark resolved \(1\)$/i });
-    expect(ackBtn).toBeDisabled();
-    expect(resolveBtn).toBeDisabled();
+    expect(ackBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(resolveBtn).toHaveAttribute('aria-disabled', 'true');
 
     // Clicking "Retry pipeline check" in the guard strip calls pipelinesQuery.refetch().
     const requestsBeforeRetry = pipelinesRequestCount;
@@ -957,8 +960,8 @@ describe('Schema drift ledger UI', () => {
     });
 
     // Still failing -> still disabled until operator checks Confirm breaking triage.
-    expect(ackBtn).toBeDisabled();
-    expect(resolveBtn).toBeDisabled();
+    expect(ackBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(resolveBtn).toHaveAttribute('aria-disabled', 'true');
 
     await user.click(
       within(screen.getByTestId('bulk-breaking-gate-guard')).getByLabelText(
@@ -1389,7 +1392,7 @@ describe('Schema drift ledger UI', () => {
 
     // Row Apply to Draft stays visible and disabled with a loading tooltip while policies load.
     const rowApplyBtn = within(legacyRow!).getByRole('button', { name: /^apply to draft$/i });
-    expect(rowApplyBtn).toBeDisabled();
+    expect(rowApplyBtn).toHaveAttribute('aria-disabled', 'true');
     expect(rowApplyBtn).toHaveAttribute('title', 'Loading active policies…');
 
     // Bulk Apply to Draft Policy states that policies are loading (not the no-policy tooltip).
@@ -1397,7 +1400,7 @@ describe('Schema drift ledger UI', () => {
     const bulkApplyBtn = within(screen.getByTestId('bulk-triage-bar')).getByRole('button', {
       name: /^apply to draft policy \(1\)$/i,
     });
-    expect(bulkApplyBtn).toBeDisabled();
+    expect(bulkApplyBtn).toHaveAttribute('aria-disabled', 'true');
     expect(bulkApplyBtn).toHaveAttribute('title', 'Loading active policies…');
 
     // Once policies resolve, both row and bulk Apply buttons become enabled.
@@ -1439,7 +1442,7 @@ describe('Schema drift ledger UI', () => {
 
     // Row Apply button remains visible and disabled with an error tooltip.
     const rowApplyBtn = within(legacyRow!).getByRole('button', { name: /^apply to draft$/i });
-    expect(rowApplyBtn).toBeDisabled();
+    expect(rowApplyBtn).toHaveAttribute('aria-disabled', 'true');
     expect(rowApplyBtn).toHaveAttribute(
       'title',
       'Active policies could not be loaded. Retry above to apply changes to a draft.',
@@ -1450,7 +1453,7 @@ describe('Schema drift ledger UI', () => {
     const bulkApplyBtn = within(screen.getByTestId('bulk-triage-bar')).getByRole('button', {
       name: /^apply to draft policy \(1\)$/i,
     });
-    expect(bulkApplyBtn).toBeDisabled();
+    expect(bulkApplyBtn).toHaveAttribute('aria-disabled', 'true');
     expect(bulkApplyBtn).not.toHaveAttribute('title', expect.stringMatching(/no active policy/i));
     expect(bulkApplyBtn).toHaveAttribute(
       'title',
@@ -1501,7 +1504,7 @@ describe('Schema drift ledger UI', () => {
     expect(within(dialog).queryByTestId('apply-drift-preview-list')).not.toBeInTheDocument();
 
     const stageBtn = within(dialog).getByRole('button', { name: /^stage draft v4$/i });
-    expect(stageBtn).toBeDisabled();
+    expect(stageBtn).toHaveAttribute('aria-disabled', 'true');
 
     // Resolving the authoritative preview unlocks the list and enables Stage Draft.
     deferredExport.finish?.();
@@ -1550,7 +1553,7 @@ describe('Schema drift ledger UI', () => {
     expect(within(dialog).queryByTestId('apply-drift-preview-list')).not.toBeInTheDocument();
 
     const stageBtn = within(dialog).getByRole('button', { name: /^stage draft v4$/i });
-    expect(stageBtn).toBeDisabled();
+    expect(stageBtn).toHaveAttribute('aria-disabled', 'true');
 
     const countBeforeRetry = previewRequests;
     failPreview = false;

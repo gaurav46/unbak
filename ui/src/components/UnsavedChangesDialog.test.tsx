@@ -202,7 +202,8 @@ describe('UnsavedChangesDialog', () => {
     ).toBeInTheDocument();
 
     const saveBtn = screen.getByRole('button', { name: /save & continue/i });
-    expect(saveBtn).toBeDisabled();
+    expect(saveBtn).not.toBeDisabled();
+    expect(saveBtn).toHaveAttribute('aria-disabled', 'true');
     expect(saveBtn).toHaveAccessibleDescription(
       'Confirm adding new high-risk permissions before saving.',
     );

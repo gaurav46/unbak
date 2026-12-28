@@ -75,6 +75,7 @@ import {
   FormField,
   OutlinedButton,
   Select,
+  SoftDisabledButton,
   Switch,
   TextInput,
   focusFieldById,
@@ -2255,7 +2256,7 @@ export function NotificationChannelsPanel({
               ref={configureSmtpButtonRef}
               onClick={openSmtpDialog}
               disabled={showSmtpLoading || showSmtpError}
-              title={
+              disabledReason={
                 showSmtpError
                   ? 'Retry loading workspace SMTP relay settings before configuring'
                   : showSmtpLoading
@@ -2607,75 +2608,78 @@ export function NotificationChannelsPanel({
             <fieldset className="space-y-1.5">
               <legend className="text-xs font-semibold text-slate-700">Target type</legend>
               <div className="grid grid-cols-3 gap-1 rounded-xl bg-slate-100 p-1">
-                <button
+                <SoftDisabledButton
                   type="button"
                   disabled={isWebhookEndpointLocked}
-                  aria-pressed={kind === 'slack_webhook'}
-                  title={
+                  disabledReason={
                     isWebhookEndpointLocked
                       ? 'Changing target type requires keys:manage (Admin role) while a signing or header secret is bound'
                       : undefined
                   }
+                  aria-pressed={kind === 'slack_webhook'}
                   onClick={() => {
                     setKind('slack_webhook');
                     setFieldErrors((prev) => ({ ...prev, recipients: undefined }));
                   }}
-                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors ${
                     kind === 'slack_webhook'
                       ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900 disabled:hover:text-slate-600'
+                      : 'text-slate-600 hover:text-slate-900 disabled:hover:text-slate-600 aria-disabled:hover:text-slate-600'
                   }`}
                 >
                   <MessageSquare className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span className="truncate">Slack webhook</span>
-                </button>
-                <button
+                </SoftDisabledButton>
+                <SoftDisabledButton
                   type="button"
                   disabled={isWebhookEndpointLocked}
-                  aria-pressed={kind === 'generic_webhook'}
-                  title={
+                  disabledReason={
                     isWebhookEndpointLocked
                       ? 'Changing target type requires keys:manage (Admin role) while a signing or header secret is bound'
                       : undefined
                   }
+                  aria-pressed={kind === 'generic_webhook'}
                   onClick={() => {
                     setKind('generic_webhook');
                     setFieldErrors((prev) => ({ ...prev, recipients: undefined }));
                   }}
-                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors ${
                     kind === 'generic_webhook'
                       ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900 disabled:hover:text-slate-600'
+                      : 'text-slate-600 hover:text-slate-900 disabled:hover:text-slate-600 aria-disabled:hover:text-slate-600'
                   }`}
                 >
                   <Globe className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span className="truncate">Generic HTTPS</span>
-                </button>
-                <button
+                </SoftDisabledButton>
+                <SoftDisabledButton
                   type="button"
                   disabled={isWebhookEndpointLocked}
-                  aria-pressed={kind === 'email'}
-                  title={
+                  disabledReason={
                     isWebhookEndpointLocked
                       ? 'Changing target type requires keys:manage (Admin role) while a signing or header secret is bound'
                       : undefined
                   }
+                  aria-pressed={kind === 'email'}
                   onClick={() => {
                     setKind('email');
                     setFieldErrors((prev) => ({ ...prev, url: undefined }));
                   }}
-                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors disabled:cursor-not-allowed disabled:opacity-60 ${
+                  className={`inline-flex items-center justify-center gap-1.5 rounded-lg px-2 py-1.5 text-xs font-semibold transition-colors ${
                     kind === 'email'
                       ? 'bg-white text-slate-900 shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900 disabled:hover:text-slate-600'
+                      : 'text-slate-600 hover:text-slate-900 disabled:hover:text-slate-600 aria-disabled:hover:text-slate-600'
                   }`}
                 >
                   <Mail className="h-3.5 w-3.5 shrink-0" aria-hidden="true" />
                   <span className="truncate">Email</span>
-                </button>
+                </SoftDisabledButton>
               </div>
               {isWebhookEndpointLocked && (
-                <p className="text-[11px] text-slate-500">
+                <p
+                  id="notif-channel-target-type-locked-reason"
+                  className="text-[11px] text-slate-500"
+                >
                   Target type requires <code className="font-mono">keys:manage</code> (Admin role)
                   while a signing or header secret is bound.
                 </p>
@@ -2963,20 +2967,20 @@ export function NotificationChannelsPanel({
                                           Secret
                                         </option>
                                       </Select>
-                                      <button
+                                      <SoftDisabledButton
                                         type="button"
                                         disabled={isHeaderRowSecretLocked}
-                                        aria-label={`Remove header ${headerRow.name.trim() || idx + 1}`}
-                                        title={
+                                        disabledReason={
                                           isHeaderRowSecretLocked
                                             ? 'Modifying secret-backed headers requires keys:manage (Admin role)'
                                             : undefined
                                         }
+                                        aria-label={`Remove header ${headerRow.name.trim() || idx + 1}`}
                                         onClick={() => removeCustomHeaderRow(headerRow.id)}
-                                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-outline bg-white text-slate-600 hover:bg-slate-100 hover:text-rose-700 disabled:cursor-not-allowed disabled:opacity-50 disabled:hover:bg-white disabled:hover:text-slate-600 focus-ring-visible"
+                                        className="inline-flex h-8 w-8 shrink-0 items-center justify-center rounded-lg border border-outline bg-white text-slate-600 hover:bg-slate-100 hover:text-rose-700 disabled:hover:bg-white disabled:hover:text-slate-600 aria-disabled:hover:bg-white aria-disabled:hover:text-slate-600 focus-ring-visible"
                                       >
                                         <Trash className="h-3.5 w-3.5" aria-hidden="true" />
-                                      </button>
+                                      </SoftDisabledButton>
                                     </div>
 
                                     {headerRow.mode === 'plain' ? (
