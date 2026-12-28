@@ -424,6 +424,51 @@ describe('LiveStatusRegion', () => {
     await user.click(screen.getByRole('button', { name: /^dismiss$/i }));
     expect(screen.getByRole('button', { name: /close drawer/i })).toHaveFocus();
   });
+
+  it('forwards optional id to the active role="status" or role="alert" node without duplicate IDs', () => {
+    const { container, rerender } = render(
+      <LiveStatusRegion
+        id="custom-range-err"
+        message={null}
+        tone="warning"
+        testId="id-status"
+        alertTestId="id-alert"
+      />,
+    );
+
+    const status = screen.getByTestId('id-status');
+    expect(status).toHaveAttribute('id', 'custom-range-err');
+    expect(container.querySelectorAll('#custom-range-err')).toHaveLength(1);
+
+    rerender(
+      <LiveStatusRegion
+        id="custom-range-err"
+        message="Start date must be on or before end date."
+        tone="warning"
+        testId="id-status"
+        alertTestId="id-alert"
+      />,
+    );
+
+    expect(screen.getByTestId('id-status')).toBe(status);
+    expect(status).toHaveAttribute('id', 'custom-range-err');
+    expect(container.querySelectorAll('#custom-range-err')).toHaveLength(1);
+
+    rerender(
+      <LiveStatusRegion
+        id="custom-range-err"
+        message="Export failed."
+        tone="error"
+        testId="id-status"
+        alertTestId="id-alert"
+      />,
+    );
+
+    expect(status).not.toHaveAttribute('id');
+    const alert = screen.getByTestId('id-alert');
+    expect(alert).toHaveAttribute('id', 'custom-range-err');
+    expect(container.querySelectorAll('#custom-range-err')).toHaveLength(1);
+  });
 });
 
 describe('LoadingStatus', () => {

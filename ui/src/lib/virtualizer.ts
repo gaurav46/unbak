@@ -101,3 +101,17 @@ export function observeWindowRectWithFallback<TItemElement extends Element, TKey
   win.addEventListener('resize', emit, { passive: true });
   return () => win.removeEventListener('resize', emit);
 }
+
+/**
+ * Computes an element's vertical offset relative to the document by walking its
+ * `offsetParent` chain and summing each `offsetTop`.
+ */
+export function measureDocumentOffsetTop(node: HTMLElement): number {
+  let top = node.offsetTop;
+  let parent = node.offsetParent;
+  while (parent instanceof HTMLElement) {
+    top += parent.offsetTop;
+    parent = parent.offsetParent;
+  }
+  return top;
+}

@@ -854,7 +854,7 @@ describe('ClassificationQueueScreen', () => {
     expect(
       await screen.findByRole('heading', { name: /custom sensitivity rule packs/i }),
     ).toBeInTheDocument();
-    expect(screen.getByText('hipaa-18')).toBeInTheDocument();
+    expect(await screen.findByText('hipaa-18')).toBeInTheDocument();
     expect(screen.getByText('secrets')).toBeInTheDocument();
     expect(screen.getByText('clinical-custom-ids')).toBeInTheDocument();
     expect(screen.getByText('regional-billing-codes')).toBeInTheDocument();
@@ -904,7 +904,7 @@ describe('ClassificationQueueScreen', () => {
 
     // Delete the newly created rule pack via DeleteResourceDialog.
     await user.click(screen.getByRole('button', { name: /delete payer-codes/i }));
-    const deleteDialog = await screen.findByRole('dialog');
+    const deleteDialog = await screen.findByRole('dialog', { name: /delete custom rule pack/i });
     await user.type(within(deleteDialog).getByRole('textbox'), 'payer-codes');
     await user.click(within(deleteDialog).getByRole('button', { name: /delete/i }));
 

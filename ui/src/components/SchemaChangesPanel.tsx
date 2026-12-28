@@ -1,4 +1,5 @@
 import {
+  Suspense,
   memo,
   useCallback,
   useEffect,
@@ -44,6 +45,7 @@ import type {
 } from '../api/types';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import { useSession } from '../context/SessionContext';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { formatChangeKindLabel } from '../lib/presentation';
 import { formatRbacRequirement } from '../lib/rbacGuidance';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
@@ -52,15 +54,32 @@ import {
   type FilterAnnouncementMode,
 } from '../lib/useFilteredResultAnnouncement';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
-import { ApplyDriftToDraftDrawer } from './ApplyDriftToDraftDrawer';
 import { AsyncSection } from './AsyncSection';
 import { DetailPopover } from './DetailPopover';
+import { DialogErrorBoundary } from './DialogErrorBoundary';
 import { EmptyState } from './EmptyState';
-import { ActionButton, Checkbox, OutlinedButton, Select, TextInput, Heading } from './FormControls';
+import {
+  ActionButton,
+  Checkbox,
+  FormField,
+  OutlinedButton,
+  Select,
+  TextInput,
+  Heading,
+} from './FormControls';
 import { InlineDisclosure } from './InlineDisclosure';
+import { LazyModalLoadingFallback } from './LazyModalLoadingFallback';
 import { LiveStatusRegion, LoadingStatus, restoreFocusOrFallback } from './LiveStatusRegion';
 import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
+
+const ApplyDriftToDraftDrawer = lazyWithRetry(
+  () =>
+    import('./ApplyDriftToDraftDrawer').then((m) => ({
+      default: m.ApplyDriftToDraftDrawer,
+    })),
+  { id: 'apply-drift-to-draft-drawer' },
+);
 
 const MAX_NOTE_BYTES = 1024;
 const LONG_RESOLUTION_NOTE_THRESHOLD = 140;
@@ -240,6 +259,7 @@ export function SchemaChangesPanel({
 
   const selectAllRef = useRef<HTMLInputElement | null>(null);
   const tableScrollRef = useRef<HTMLDivElement | null>(null);
+  const applyDrawerTriggerRef = useRef<HTMLElement | null>(null);
   const rowActionRefs = useRef<Map<string, HTMLButtonElement | null>>(new Map());
   const visibleTriageableIdSetRef = useRef<Set<string>>(new Set());
   const prevTriagingRowRef = useRef<{
@@ -470,8 +490,16 @@ export function SchemaChangesPanel({
     [applyDrawerState, activePolicies],
   );
 
+  useEffect(() => {
+    return () => {
+      ApplyDriftToDraftDrawer.resetIfFailed();
+    };
+  }, []);
+
   const handleOpenApplyDrawer = useCallback(
     (changes: readonly SchemaChange[], fromBulk: boolean) => {
+      applyDrawerTriggerRef.current =
+        document.activeElement instanceof HTMLElement ? document.activeElement : null;
       setActionError(null);
       setApplyDrawerState((prev) => ({
         openKey: (prev?.openKey ?? 0) + 1,
@@ -481,6 +509,11 @@ export function SchemaChangesPanel({
     },
     [],
   );
+
+  const handleCloseApplyDrawer = useCallback(() => {
+    ApplyDriftToDraftDrawer.resetIfFailed();
+    setApplyDrawerState(null);
+  }, []);
 
   const handleApplyRowToDraft = useCallback(
     (change: SchemaChange) => {
@@ -1331,15 +1364,41 @@ export function SchemaChangesPanel({
           </AsyncSection>
         )}
       </div>
-      <ApplyDriftToDraftDrawer
-        open={Boolean(applyDrawerState)}
-        openKey={applyDrawerState?.openKey ?? 0}
-        changes={applyDrawerState?.changes ?? []}
-        candidatePolicies={activeDrawerTarget.policies}
-        defaultPolicyId={activeDrawerTarget.defaultPolicyId}
-        onClose={() => setApplyDrawerState(null)}
-        onStaged={handleDraftStaged}
-      />
+      {applyDrawerState !== null && (
+        <DialogErrorBoundary
+          title="Unable to open Apply to Draft"
+          chunkDescription="The drift staging drawer could not be loaded after a brief network interruption. Your current schema changes and session are still intact."
+          description="Something went wrong while opening the drift staging drawer. Your current schema changes and session are still intact."
+          dismissLabel="Close"
+          returnFocusRef={applyDrawerTriggerRef}
+          onReset={() => {
+            ApplyDriftToDraftDrawer.reset();
+          }}
+          onDismiss={handleCloseApplyDrawer}
+        >
+          <Suspense
+            fallback={
+              <LazyModalLoadingFallback
+                title="Apply schema changes to draft"
+                loadingLabel="Loading apply to draft drawer…"
+                returnFocusRef={applyDrawerTriggerRef}
+                onClose={handleCloseApplyDrawer}
+              />
+            }
+          >
+            <ApplyDriftToDraftDrawer
+              open={true}
+              openKey={applyDrawerState.openKey}
+              changes={applyDrawerState.changes}
+              candidatePolicies={activeDrawerTarget.policies}
+              defaultPolicyId={activeDrawerTarget.defaultPolicyId}
+              returnFocusRef={applyDrawerTriggerRef}
+              onClose={handleCloseApplyDrawer}
+              onStaged={handleDraftStaged}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
+      )}
     </section>
   );
 }
@@ -1411,20 +1470,26 @@ function BulkTriageBar({
               <span className="ml-1.5 text-slate-600">({selectionBreakdownParts.join(' · ')})</span>
             )}
           </div>
-          <div className="flex flex-wrap items-center gap-2 min-w-0 flex-1">
-            <TextInput
-              type="text"
-              aria-label="Bulk triage note"
-              value={bulkNote}
-              disabled={isBulkPending}
-              onChange={(e) => setBulkNote(e.target.value)}
-              placeholder="Optional triage note for selected changes…"
-              className="w-full sm:w-64 rounded-md px-3 py-1.5 text-xs"
-            />
-            <span className="text-[11px] text-slate-600 whitespace-nowrap">
-              Blank keeps existing notes · No PHI · max 1,024 bytes
-            </span>
-          </div>
+          <FormField
+            layout="inline"
+            srOnlyLabel
+            label="Bulk triage note"
+            hint="Blank keeps existing notes · No PHI · max 1,024 bytes"
+            hintClassName="whitespace-nowrap"
+            className="flex flex-wrap items-center gap-2 min-w-0 flex-1"
+          >
+            {(controlProps) => (
+              <TextInput
+                {...controlProps}
+                type="text"
+                value={bulkNote}
+                disabled={isBulkPending}
+                onChange={(e) => setBulkNote(e.target.value)}
+                placeholder="Optional triage note for selected changes…"
+                className="w-full sm:w-64 rounded-md px-3 py-1.5 text-xs"
+              />
+            )}
+          </FormField>
         </div>
 
         <div className="flex flex-wrap items-center gap-2">
@@ -1613,27 +1678,36 @@ function InlineTriageForm({
       <span className="text-[11px] font-semibold text-slate-700">
         {targetStatus === 'acknowledged' ? 'Acknowledge change' : 'Mark change resolved'}
       </span>
-      <TextInput
-        ref={triageNoteInputRef}
-        type="text"
-        aria-label={
+      <FormField
+        layout="inline"
+        srOnlyLabel
+        label={
           targetStatus === 'acknowledged'
             ? `Acknowledgement note for ${targetLabel}`
             : `Resolution note for ${targetLabel}`
         }
-        value={triageNote}
-        onChange={(e) => setTriageNote(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === 'Escape' && !isPending) {
-            e.preventDefault();
-            e.stopPropagation();
-            onCancel();
-          }
-        }}
-        placeholder="Optional triage note…"
-        className="w-full rounded-md px-2 py-1 text-xs"
-      />
-      <span className="text-[11px] text-slate-600">Do not include PHI. Max 1,024 bytes.</span>
+        hint="Do not include PHI. Max 1,024 bytes."
+        className="w-full flex flex-col items-end gap-1.5"
+      >
+        {(controlProps) => (
+          <TextInput
+            {...controlProps}
+            ref={triageNoteInputRef}
+            type="text"
+            value={triageNote}
+            onChange={(e) => setTriageNote(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && !isPending) {
+                e.preventDefault();
+                e.stopPropagation();
+                onCancel();
+              }
+            }}
+            placeholder="Optional triage note…"
+            className="w-full rounded-md px-2 py-1 text-xs"
+          />
+        )}
+      </FormField>
       <div className="flex items-center gap-1.5">
         <ActionButton
           tone="outlined-primary"

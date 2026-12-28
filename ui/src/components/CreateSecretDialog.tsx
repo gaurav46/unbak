@@ -48,6 +48,7 @@ export interface CreateSecretDialogProps {
   defaultPurpose?: SecretPurposeValue;
   defaultSshCredentialMode?: SshCredentialMode;
   defaultConnectionCredentialFormat?: ConnectionCredentialFormat;
+  connectorKind?: string;
   allowedPurposes?: readonly SecretPurposeValue[];
   title?: string;
   returnFocusRef?: RefObject<HTMLElement | null>;
@@ -65,6 +66,7 @@ export function CreateSecretDialog({
   defaultPurpose = 'connection_credential',
   defaultSshCredentialMode = 'ssh_key',
   defaultConnectionCredentialFormat = 'raw',
+  connectorKind,
   allowedPurposes,
   title = 'New Envelope-Encrypted Secret',
   returnFocusRef,
@@ -423,6 +425,7 @@ export function CreateSecretDialog({
           idPrefix="create-connection-credential"
           variant="create"
           value={connectionCredential}
+          connectorKind={connectorKind}
           onChange={(next) => {
             setConnectionCredential(next);
             if (fieldErrors.secretValue || fieldErrors.connectionCredentialField) {

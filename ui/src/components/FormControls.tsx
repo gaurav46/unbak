@@ -24,6 +24,25 @@ function cx(...classes: readonly (string | false | null | undefined)[]): string 
   return classes.filter(Boolean).join(' ');
 }
 
+/**
+ * Merges space-separated `aria-describedby` ID lists, trimming whitespace, ignoring falsy values,
+ * and deduplicating tokens while preserving order. Returns `undefined` when no IDs remain.
+ */
+export function mergeDescribedBy(
+  ...ids: readonly (string | false | null | undefined)[]
+): string | undefined {
+  const tokens: string[] = [];
+  for (const entry of ids) {
+    if (!entry) continue;
+    for (const token of entry.trim().split(/\s+/)) {
+      if (token && !tokens.includes(token)) {
+        tokens.push(token);
+      }
+    }
+  }
+  return tokens.length > 0 ? tokens.join(' ') : undefined;
+}
+
 const VALID_BORDER_CLASS = 'border-outline';
 const INVALID_BORDER_CLASS = 'border-rose-600 ring-2 ring-rose-600/20 focus:border-rose-600';
 
@@ -244,13 +263,33 @@ interface FormFieldControlProps {
 export interface FormFieldProps {
   /** Optional explicit control ID; defaults to a stable `useId()` value. */
   id?: string;
-  /** Visible (or visually hidden when `srOnlyLabel` is true) label for the control. */
-  label: ReactNode;
+  /** Visible (or visually hidden when `srOnlyLabel` is true) label for the control. Omit when the control supplies its own `aria-label` or `aria-labelledby`. */
+  label?: ReactNode;
   labelClassName?: string;
   srOnlyLabel?: boolean;
+  /**
+   * Field layout mode:
+   * - `'stacked'` (default): label above control, error and `<p>` hint stacked below.
+   * - `'inline'`: compact inline layout rendering `hint` as a `<span>` without stacked top margin.
+   * - `'row'`: label and control side-by-side in a flex row, with error and `<p>` hint below.
+   */
+  layout?: 'stacked' | 'inline' | 'row';
+  /** Optional class override for the label + control wrapper when `layout="row"`. */
+  controlRowClassName?: string;
   /** Optional helper text linked via `aria-describedby`. */
   hint?: ReactNode;
   hintClassName?: string;
+  /** Optional `data-testid` applied to the primary hint element. */
+  hintTestId?: string;
+  /**
+   * Optional secondary hint element (for example, a live character counter) rendered alongside
+   * `hint` in a flex container with its own deterministic ID merged into `aria-describedby`.
+   */
+  hintTrailing?: ReactNode;
+  /** Optional class override for the flex container rendered when `hintTrailing` is present. */
+  hintContainerClassName?: string;
+  /** Optional class override for the trailing hint `<span>`. */
+  hintTrailingClassName?: string;
   /** Optional inline validation error linked via `aria-describedby` and rendered below the control. */
   error?: string | null;
   /** Live-region politeness for `FieldError` (`'alert'` for submit-time, `'polite'` for keystroke-time). */
@@ -270,8 +309,14 @@ export function FormField({
   label,
   labelClassName,
   srOnlyLabel = false,
+  layout = 'stacked',
+  controlRowClassName,
   hint,
   hintClassName,
+  hintTestId,
+  hintTrailing,
+  hintContainerClassName,
+  hintTrailingClassName,
   error,
   errorLive = 'alert',
   extraDescribedBy,
@@ -281,37 +326,104 @@ export function FormField({
   const generatedId = useId();
   const controlId = id ?? generatedId;
   const hintId = `${controlId}-hint`;
+  const hintTrailingId = `${controlId}-hint-trailing`;
   const errorId = `${controlId}-error`;
+  const hasHint = hint !== undefined && hint !== null && hint !== false && hint !== '';
+  const hasHintTrailing =
+    hintTrailing !== undefined &&
+    hintTrailing !== null &&
+    hintTrailing !== false &&
+    hintTrailing !== '';
   const hasError = Boolean(error);
 
-  const describedByParts: string[] = [];
-  if (extraDescribedBy) describedByParts.push(extraDescribedBy);
-  if (hint) describedByParts.push(hintId);
-  if (hasError) describedByParts.push(errorId);
-  const describedBy = describedByParts.length > 0 ? describedByParts.join(' ') : undefined;
+  const describedBy = mergeDescribedBy(
+    extraDescribedBy,
+    hasHint && hintId,
+    hasHintTrailing && hintTrailingId,
+    hasError && errorId,
+  );
+
+  const hasLabel = label !== undefined && label !== null && label !== false && label !== '';
+
+  const labelElement = hasLabel ? (
+    <label
+      htmlFor={controlId}
+      className={
+        srOnlyLabel
+          ? 'sr-only'
+          : layout === 'row'
+            ? (labelClassName ?? 'text-xs text-slate-600')
+            : layout === 'inline'
+              ? cx('text-xs font-medium text-slate-700', labelClassName)
+              : cx('block text-xs font-medium text-slate-700', labelClassName)
+      }
+    >
+      {label}
+    </label>
+  ) : null;
+
+  const controlElement = children({
+    id: controlId,
+    invalid: hasError,
+    'aria-invalid': hasError ? true : undefined,
+    'aria-describedby': describedBy,
+  });
+
+  const hintElement = hasHintTrailing ? (
+    <div
+      className={cx(
+        'mt-1.5 flex items-center justify-between gap-2 text-[11px] text-slate-600',
+        hintContainerClassName,
+      )}
+    >
+      {hasHint && (
+        <span id={hintId} data-testid={hintTestId} className={hintClassName}>
+          {hint}
+        </span>
+      )}
+      <span id={hintTrailingId} className={cx('shrink-0 tabular-nums', hintTrailingClassName)}>
+        {hintTrailing}
+      </span>
+    </div>
+  ) : hasHint ? (
+    layout === 'inline' ? (
+      <span
+        id={hintId}
+        data-testid={hintTestId}
+        className={cx('text-[11px] text-slate-600', hintClassName)}
+      >
+        {hint}
+      </span>
+    ) : (
+      <p
+        id={hintId}
+        data-testid={hintTestId}
+        className={
+          layout === 'row'
+            ? cx('text-[11px] text-slate-600', hintClassName)
+            : cx('mt-1 text-[11px] text-slate-500', hintClassName)
+        }
+      >
+        {hint}
+      </p>
+    )
+  ) : null;
 
   return (
     <div className={className}>
-      <label
-        htmlFor={controlId}
-        className={
-          srOnlyLabel ? 'sr-only' : cx('block text-xs font-medium text-slate-700', labelClassName)
-        }
-      >
-        {label}
-      </label>
-      {children({
-        id: controlId,
-        invalid: hasError,
-        'aria-invalid': hasError ? true : undefined,
-        'aria-describedby': describedBy,
-      })}
-      <FieldError id={errorId} error={error} live={errorLive} />
-      {hint && (
-        <p id={hintId} className={cx('mt-1 text-[11px] text-slate-500', hintClassName)}>
-          {hint}
-        </p>
+      {layout === 'row' ? (
+        <div className={controlRowClassName ?? 'flex items-center justify-between gap-3'}>
+          {labelElement}
+          {controlElement}
+        </div>
+      ) : (
+        <>
+          {labelElement}
+          {controlElement}
+        </>
       )}
+      <FieldError id={errorId} error={error} live={errorLive} />
+      {hintElement}
     </div>
   );
 }
@@ -406,15 +518,7 @@ export function CheckboxGroup({
   const resolvedErrorId = errorId ?? `${generatedId}-error`;
   const hasError = Boolean(error);
 
-  const describedByTokens: string[] = [];
-  if (ariaDescribedBy) {
-    describedByTokens.push(...ariaDescribedBy.trim().split(/\s+/).filter(Boolean));
-  }
-  if (hasError && !describedByTokens.includes(resolvedErrorId)) {
-    describedByTokens.push(resolvedErrorId);
-  }
-  const resolvedDescribedBy =
-    describedByTokens.length > 0 ? describedByTokens.join(' ') : undefined;
+  const resolvedDescribedBy = mergeDescribedBy(ariaDescribedBy, hasError && resolvedErrorId);
 
   const contextValue = useMemo<CheckboxGroupContextValue>(
     () => ({
@@ -501,15 +605,10 @@ export function Checkbox({
     resolvedAriaInvalid !== 'false',
   );
 
-  const describedByTokens: string[] = [];
-  if (ariaDescribedBy) {
-    describedByTokens.push(...ariaDescribedBy.trim().split(/\s+/).filter(Boolean));
-  }
-  if (applyGroupError && group?.errorId && !describedByTokens.includes(group.errorId)) {
-    describedByTokens.push(group.errorId);
-  }
-  const resolvedAriaDescribedBy =
-    describedByTokens.length > 0 ? describedByTokens.join(' ') : undefined;
+  const resolvedAriaDescribedBy = mergeDescribedBy(
+    ariaDescribedBy,
+    applyGroupError && group?.errorId,
+  );
 
   return (
     <input
@@ -619,9 +718,7 @@ export function SoftDisabledButton({
   const isNativeDisabled = Boolean((disabled || pending) && !isSoftDisabled);
   const showReason = isReasonSoftDisabled;
   const isTooltipVisible = showReason && tooltipOpen;
-  const describedBy = showReason
-    ? [ariaDescribedBy, reasonId].filter(Boolean).join(' ')
-    : ariaDescribedBy;
+  const describedBy = mergeDescribedBy(ariaDescribedBy, showReason && reasonId);
 
   const clearHoverTimer = useCallback(() => {
     if (hoverTimerRef.current !== null) {
