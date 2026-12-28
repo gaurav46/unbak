@@ -11355,7 +11355,7 @@ export const handlers: HttpHandler[] = [
       const watermarkColumn =
         tableRule?.mode === 'incremental'
           ? (tableRule.incremental?.watermark_column?.trim() ?? '')
-          : '';
+          : (existing?.watermark_column ?? '');
       if (!watermarkColumn) {
         throw badRequest(
           `table \`${schemaName}.${tableName}\` is not configured in incremental mode`,

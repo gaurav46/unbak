@@ -1227,11 +1227,13 @@ describe('IncrementalTableModeConfig loading skeletons, retry alerts, and scoped
     await user.click(within(reopenedForm).getByRole('button', { name: 'Save watermark' }));
 
     await waitFor(() => {
-      expect(within(statusStrip).getByRole('alert')).toHaveTextContent(/not a valid RFC 3339/i);
+      expect(within(reopenedForm).getByText(/not a valid RFC 3339/i)).toBeInTheDocument();
     });
+    expect(reopenedValueInput).toHaveAttribute('aria-invalid', 'true');
+    expect(within(statusStrip).queryByRole('alert')).not.toBeInTheDocument();
     expect(within(statusStrip).getByTestId('watermark-editor-form')).toBeInTheDocument();
 
-    // Correct the value, add a reason, and save -> updates display and announces success.
+    // Correct the value, add a reason, and save -> updates display, restores focus, and announces success.
     await user.clear(reopenedValueInput);
     await user.type(reopenedValueInput, '2026-12-25T00:00:00Z');
     await user.type(
@@ -1243,6 +1245,7 @@ describe('IncrementalTableModeConfig loading skeletons, retry alerts, and scoped
     await waitFor(() => {
       expect(within(statusStrip).queryByTestId('watermark-editor-form')).not.toBeInTheDocument();
     });
+    expect(within(statusStrip).getByRole('button', { name: 'Edit watermark' })).toHaveFocus();
     await waitFor(() => {
       expect(statusStrip).toHaveTextContent('Last committed watermark: 2026-12-25 00:00:00 UTC');
     });
