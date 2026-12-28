@@ -20,6 +20,10 @@ describe('isNumericColumnType', () => {
     expect(isNumericColumnType('Float64')).toBe(true);
     expect(isNumericColumnType('DECIMAL(18, 2)')).toBe(true);
     expect(isNumericColumnType('numeric(12,2)')).toBe(true);
+    expect(isNumericColumnType('u_int8')).toBe(true);
+    expect(isNumericColumnType('u_int16')).toBe(false);
+    expect(isNumericColumnType('u_int32')).toBe(false);
+    expect(isNumericColumnType('u_int64')).toBe(false);
     expect(isNumericColumnType('Utf8')).toBe(false);
     expect(isNumericColumnType('TEXT')).toBe(false);
     expect(isNumericColumnType('timestamp')).toBe(false);

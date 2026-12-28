@@ -15,7 +15,7 @@ export const MAX_ALGEBRAIC_AST_DEPTH = 64;
 export const MAX_ALGEBRAIC_AST_NODES = 256;
 
 const NUMERIC_TYPE_RE =
-  /^(int|int8|int16|int32|int64|uint8|uint16|uint32|uint64|u_int8|u_int16|u_int32|u_int64|bigint|smallint|tinyint|integer|float|float32|float64|double|real|decimal|numeric|number|money|smallmoney)(\s*\([^)]*\))?$/i;
+  /^(int|int8|int16|int32|int64|uint8|uint16|uint32|uint64|u_int8|bigint|smallint|tinyint|integer|float|float32|float64|double|real|decimal|numeric|number|money|smallmoney)(\s*\([^)]*\))?$/i;
 
 const CLASSIFICATION_LABELS: ReadonlySet<string> = new Set<ClassificationLabel>([
   'phi.direct',
@@ -67,7 +67,6 @@ export function isNumericColumnType(typeName: string | null | undefined): boolea
     normalized.startsWith('numeric') ||
     normalized.startsWith('int') ||
     normalized.startsWith('uint') ||
-    normalized.startsWith('u_int') ||
     normalized.startsWith('float') ||
     normalized.startsWith('double')
   ) {
@@ -543,7 +542,7 @@ export function validateCrossTableSumConfig(
   const parentFullKey = formatTableKey(ctx.parentTable.schema_name, ctx.parentTable.table_name);
   const parentCatalog = ctx.catalogTables?.get(parentFullKey);
 
-  // Target column on the parent table must be numeric (compiler.rs:1939-1948).
+  // Target column on the parent table must be numeric (compiler.rs:2311).
   if (parentCatalog) {
     const targetMeta = parentCatalog.columns.find((c) => c.name === ctx.targetColumn);
     if (targetMeta && !isNumericColumnType(targetMeta.logical_type || targetMeta.native_type)) {
