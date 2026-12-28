@@ -2307,7 +2307,7 @@ export function useRunLogs(
         signal,
       }),
     refetchInterval:
-      connectionState === 'connected'
+      isDiagnostic || connectionState === 'connected'
         ? false
         : isActiveRun
           ? import.meta.env.MODE === 'test'

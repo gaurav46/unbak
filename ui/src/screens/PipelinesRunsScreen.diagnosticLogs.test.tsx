@@ -1,10 +1,12 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { QueryClient } from '@tanstack/react-query';
+import { act, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
 import { setRunPollIntervalMs } from '../api/hooks';
 import type { Run, RunLogsResponse } from '../api/types';
+import * as RealtimeContext from '../context/RealtimeContext';
 import { PIPELINE_CLINICAL } from '../mocks/data';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
@@ -120,6 +122,7 @@ describe('PipelinesRunsScreen diagnostic run logs', () => {
     window.history.replaceState({}, '', '/');
   });
   afterEach(() => {
+    vi.useRealTimers();
     setRunPollIntervalMs(2000);
     window.history.replaceState({}, '', '/');
     vi.restoreAllMocks();
@@ -506,5 +509,238 @@ describe('PipelinesRunsScreen diagnostic run logs', () => {
     expect(expiredBanner).toHaveTextContent(/Switch back to Redacted/i);
     expect(screen.getByTestId('diagnostic-logs-status-region')).toBe(statusRegion);
     expect(statusRegion).toHaveTextContent(/Diagnostic logs expired/i);
+  });
+
+  it('renders unified expired empty state, disables filters, sends zero diagnostic requests, and switches back to redacted logs', async () => {
+    const user = userEvent.setup();
+    const expiredRun = makeDiagnosticFailedRun({
+      diagnostic_expires_at: new Date(Date.now() - 60 * 60 * 1000).toISOString(),
+    });
+    let diagnosticFetchCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json({
+          runs: [expiredRun],
+          total: 1,
+          limit: 50,
+          offset: 0,
+          has_more: false,
+        }),
+      ),
+      http.get(`${API_BASE}/runs/${expiredRun.id}`, () => HttpResponse.json(expiredRun)),
+      http.get(`${API_BASE}/runs/${expiredRun.id}/logs`, ({ request }) => {
+        const mode =
+          new URL(request.url).searchParams.get('mode') === 'diagnostic'
+            ? 'diagnostic'
+            : 'redacted';
+        if (mode === 'diagnostic') {
+          diagnosticFetchCount += 1;
+        }
+        return HttpResponse.json(makeLogsResponse(expiredRun, mode));
+      }),
+    );
+
+    window.history.replaceState({}, '', `/pipelines?runId=${expiredRun.id}`);
+    renderAppAs('riley.operator', 'pipelines');
+
+    // Header badge immediately shows Diagnostic Expired.
+    const diagBadge = await screen.findByTestId('run-detail-diagnostic-badge');
+    expect(diagBadge).toHaveTextContent('Diagnostic Expired');
+
+    // Open Job Log tab and verify redacted logs load.
+    await user.click(screen.getByRole('tab', { name: /job log/i }));
+    expect(await screen.findByText(/DOB value <redacted>/i)).toBeInTheDocument();
+
+    // Switch to Diagnostic mode on expired run.
+    await user.click(screen.getByTestId('job-log-mode-diagnostic'));
+
+    // Single unified expired empty state renders; contradictory empty-log copy never renders.
+    const emptyState = await screen.findByTestId('diagnostic-logs-expired-empty-state');
+    expect(emptyState).toHaveTextContent(/Diagnostic logs expired/i);
+    expect(emptyState).toHaveTextContent(/24-hour retention window/i);
+    expect(screen.queryByTestId('diagnostic-logs-expired-banner')).not.toBeInTheDocument();
+    expect(screen.queryByTestId('diagnostic-logs-warning-banner')).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/Workers have not shipped any structured log lines/i),
+    ).not.toBeInTheDocument();
+
+    // Filter controls are disabled and count pill shows Diagnostic · Expired.
+    expect(screen.getByLabelText(/filter logs by partition/i)).toBeDisabled();
+    expect(screen.getByLabelText(/filter logs by attempt/i)).toBeDisabled();
+    expect(screen.getByLabelText(/filter logs by level/i)).toBeDisabled();
+    expect(screen.getByLabelText(/search job logs/i)).toBeDisabled();
+    expect(screen.getByTestId('job-log-count-pill')).toHaveTextContent('Diagnostic · Expired');
+
+    // Zero network requests were sent for mode=diagnostic.
+    expect(diagnosticFetchCount).toBe(0);
+
+    // Clicking Switch to Redacted Logs returns to Redacted mode with standard logs and re-enabled filters.
+    await user.click(within(emptyState).getByRole('button', { name: /switch to redacted logs/i }));
+    expect(await screen.findByText(/DOB value <redacted>/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/filter logs by partition/i)).toBeEnabled();
+    expect(screen.getByTestId('job-log-mode-redacted')).toHaveAttribute('aria-checked', 'true');
+  });
+
+  it('updates TTL countdown live and flips badge, download menu, and log body to expired when fake timers pass diagnostic_expires_at', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const baseTime = new Date('2026-12-28T12:00:00Z').getTime();
+    vi.setSystemTime(baseTime);
+
+    const user = userEvent.setup();
+    const run = makeDiagnosticFailedRun({
+      diagnostic_expires_at: new Date(baseTime + 3 * 60 * 1000).toISOString(),
+    });
+    let diagnosticFetchCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json({ runs: [run], total: 1, limit: 50, offset: 0, has_more: false }),
+      ),
+      http.get(`${API_BASE}/runs/${run.id}`, () => HttpResponse.json(run)),
+      http.get(`${API_BASE}/runs/${run.id}/logs`, ({ request }) => {
+        const mode =
+          new URL(request.url).searchParams.get('mode') === 'diagnostic'
+            ? 'diagnostic'
+            : 'redacted';
+        if (mode === 'diagnostic') {
+          diagnosticFetchCount += 1;
+        }
+        return HttpResponse.json(makeLogsResponse(run, mode));
+      }),
+    );
+
+    window.history.replaceState({}, '', `/pipelines?runId=${run.id}`);
+    renderAppAs('riley.operator', 'pipelines');
+
+    expect(await screen.findByTestId('run-detail-diagnostic-badge')).toHaveTextContent(
+      'Diagnostic Enabled',
+    );
+
+    await user.click(screen.getByRole('tab', { name: /job log/i }));
+    await screen.findByText(/DOB value <redacted>/i);
+
+    await user.click(screen.getByTestId('job-log-mode-diagnostic'));
+    const banner = await screen.findByTestId('diagnostic-logs-warning-banner');
+    expect(banner).toHaveTextContent(/Expires in 3m\./i);
+    expect(await screen.findByText(/DOB value '1984-13-42'/i)).toBeInTheDocument();
+    expect(diagnosticFetchCount).toBe(1);
+
+    // Open download menu while active: diagnostic download buttons are available.
+    await user.click(screen.getByTestId('download-logs-menu-btn'));
+    const menu = await screen.findByTestId('download-logs-menu');
+    expect(within(menu).getByTestId('download-diagnostic-log-btn')).toBeInTheDocument();
+    expect(within(menu).queryByTestId('download-diagnostic-expired-note')).not.toBeInTheDocument();
+
+    // Advance 1 minute: remaining TTL ticks down from 3m to 2m.
+    act(() => {
+      vi.advanceTimersByTime(60_000);
+    });
+    expect(screen.getByTestId('diagnostic-logs-warning-banner')).toHaveTextContent(
+      /Expires in 2m\./i,
+    );
+
+    const removeQueriesSpy = vi.spyOn(QueryClient.prototype, 'removeQueries');
+
+    // Advance 3 more minutes (past diagnostic_expires_at): badge, download menu, and log body flip to expired.
+    act(() => {
+      vi.advanceTimersByTime(3 * 60_000);
+    });
+
+    expect(screen.getByTestId('run-detail-diagnostic-badge')).toHaveTextContent(
+      'Diagnostic Expired',
+    );
+    expect(within(menu).getByTestId('download-diagnostic-expired-note')).toBeInTheDocument();
+    expect(within(menu).queryByTestId('download-diagnostic-log-btn')).not.toBeInTheDocument();
+    expect(screen.getByTestId('diagnostic-logs-expired-empty-state')).toBeInTheDocument();
+    expect(screen.queryByText(/DOB value '1984-13-42'/i)).not.toBeInTheDocument();
+    expect(removeQueriesSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        queryKey: ['runs', run.id, 'logs'],
+      }),
+    );
+    expect(diagnosticFetchCount).toBe(1);
+  });
+
+  it('disables automatic interval polling in Diagnostic mode when WebSocket is disconnected and provides manual refresh', async () => {
+    vi.spyOn(RealtimeContext, 'useRealtimeConnectionState').mockReturnValue('disconnected');
+    setRunPollIntervalMs(25);
+
+    const user = userEvent.setup();
+    const activeRun = makeDiagnosticFailedRun({
+      status: 'running',
+      finished_at: null,
+      partitions: [
+        {
+          id: '00000000-0000-4000-8000-00000000p1a9',
+          run_id: '00000000-0000-4000-8000-00000000d1a9',
+          partition_id: 'dbo.Patients#0',
+          table_schema: 'dbo',
+          table_name: 'Patients',
+          spec: {},
+          status: 'leased',
+          attempts: 1,
+          max_attempts: 3,
+          lease_owner: 'worker-01',
+          lease_expires_at: null,
+          next_attempt_at: null,
+          checkpoint: null,
+          error_kind: null,
+          error_detail: null,
+          write_manifest: null,
+          started_at: '2026-12-28T02:14:08Z',
+          finished_at: null,
+          wave_index: 0,
+          attempt_history: [],
+        },
+      ],
+    });
+    let diagnosticFetchCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json({
+          runs: [activeRun],
+          total: 1,
+          limit: 50,
+          offset: 0,
+          has_more: false,
+        }),
+      ),
+      http.get(`${API_BASE}/runs/${activeRun.id}`, () => HttpResponse.json(activeRun)),
+      http.get(`${API_BASE}/runs/${activeRun.id}/logs`, ({ request }) => {
+        const mode =
+          new URL(request.url).searchParams.get('mode') === 'diagnostic'
+            ? 'diagnostic'
+            : 'redacted';
+        if (mode === 'diagnostic') {
+          diagnosticFetchCount += 1;
+        }
+        return HttpResponse.json(makeLogsResponse(activeRun, mode));
+      }),
+    );
+
+    window.history.replaceState({}, '', `/pipelines?runId=${activeRun.id}`);
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByTestId('run-detail-diagnostic-badge');
+    await user.click(screen.getByRole('tab', { name: /job log/i }));
+    await screen.findByText(/DOB value <redacted>/i);
+
+    await user.click(screen.getByTestId('job-log-mode-diagnostic'));
+    const banner = await screen.findByTestId('diagnostic-logs-warning-banner');
+    const refreshBtn = within(banner).getByTestId('refresh-diagnostic-logs-btn');
+    expect(refreshBtn).toHaveTextContent(/Refresh diagnostic logs/i);
+    await waitFor(() => expect(diagnosticFetchCount).toBe(1));
+
+    // Wait >5x the fallback poll interval (25ms) and verify zero automatic diagnostic refetches occur.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 160));
+    });
+    expect(diagnosticFetchCount).toBe(1);
+
+    // Clicking the manual refresh button fetches diagnostic logs once on demand.
+    await user.click(refreshBtn);
+    await waitFor(() => expect(diagnosticFetchCount).toBe(2));
   });
 });
