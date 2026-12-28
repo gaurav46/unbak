@@ -5300,7 +5300,7 @@ export const handlers: HttpHandler[] = [
       .map((p) => (p.archived_at ? `${p.name} (archived)` : p.name))
       .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     if (blockingPolicies.length > 0) {
-      if (hasPermission(caller, 'catalog:read')) {
+      if (caller.permissions.includes('catalog:read')) {
         const summary =
           blockingPolicies.length <= 3
             ? blockingPolicies.join(', ')
@@ -5512,7 +5512,7 @@ export const handlers: HttpHandler[] = [
       .map((p) => (p.archived_at ? `${p.name} (archived)` : p.name))
       .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
     if (blockingPolicies.length > 0) {
-      if (hasPermission(caller, 'catalog:read')) {
+      if (caller.permissions.includes('catalog:read')) {
         const summary =
           blockingPolicies.length <= 3
             ? blockingPolicies.join(', ')
