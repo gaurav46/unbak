@@ -2488,15 +2488,18 @@ describe('PolicyEditorScreen', () => {
     const undoBanner = screen.getByTestId('policy-undo-banner');
     expect(undoBanner).toHaveTextContent(/updated 2 columns across 2 tables/i);
 
-    // Clicking Undo reverts both tables cleanly.
+    // Clicking Undo reverts both tables cleanly (dbo.Encounters.patient_id resumes canonical
+    // FK inheritance from dbo.Patients.patient_id since format_preserving: false matches omitted).
     await user.click(within(undoBanner).getByRole('button', { name: /^undo$/i }));
     expect(screen.queryByTestId('policy-undo-banner')).not.toBeInTheDocument();
     expect(within(grid).getByLabelText('Action for dbo.Patients.patient_id')).not.toHaveValue(
       'redact',
     );
-    expect(within(grid).getByLabelText('Action for dbo.Encounters.patient_id')).not.toHaveValue(
-      'redact',
-    );
+    expect(
+      within(grid).getByRole('button', {
+        name: /override inherited fk rule for dbo\.Encounters\.patient_id/i,
+      }),
+    ).toBeInTheDocument();
 
     // Apply bulk action = tokenize + key name across both tables and save in one POST request.
     await user.selectOptions(within(bulkBar).getByLabelText(/bulk action/i), 'tokenize');
@@ -2505,9 +2508,12 @@ describe('PolicyEditorScreen', () => {
     expect(within(grid).getByLabelText('Action for dbo.Patients.patient_id')).toHaveValue(
       'tokenize',
     );
-    expect(within(grid).getByLabelText('Action for dbo.Encounters.patient_id')).toHaveValue(
-      'tokenize',
-    );
+    expect(
+      within(grid).getByRole('button', {
+        name: /override inherited fk rule for dbo\.Encounters\.patient_id/i,
+      }),
+    ).toBeInTheDocument();
+    expect(within(grid).getByText('shared-patient-key')).toBeInTheDocument();
 
     await user.click(screen.getByRole('button', { name: /save as v4 \(draft\)/i }));
     expect(await screen.findByText(/saved as draft v4\./i)).toBeInTheDocument();
@@ -2938,6 +2944,14 @@ describe('PolicyEditorScreen', () => {
     // Filter to a column on dbo.Encounters (not the active sidebar table).
     await user.type(screen.getByLabelText(/filter by table name/i), 'Encounters');
     await user.type(screen.getByLabelText(/^filter columns$/i), 'patient_id');
+
+    // dbo.Encounters.patient_id inherits canonical tokenize from dbo.Patients.patient_id;
+    // override it first to unlock the Parameters pill.
+    await user.click(
+      within(grid).getByRole('button', {
+        name: /override inherited fk rule for dbo\.Encounters\.patient_id/i,
+      }),
+    );
 
     const paramsButton = within(grid).getByRole('button', {
       name: /configure parameters for dbo\.Encounters\.patient_id/i,
