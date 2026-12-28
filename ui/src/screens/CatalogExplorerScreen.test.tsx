@@ -1689,7 +1689,7 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
       /no active unbak-worker has picked up this scan yet/i,
     );
     const queuedBtn = screen.getByRole('button', { name: /queued \(no worker\)/i });
-    expect(queuedBtn).toBeDisabled();
+    expect(queuedBtn).toHaveAttribute('aria-disabled', 'true');
     expect(queuedBtn).toHaveAccessibleDescription(
       /scan is queued waiting for an active unbak-worker/i,
     );
@@ -1757,7 +1757,7 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     const { unmount: unmountViewer } = renderAppAs('pat.viewer', 'catalog');
     expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
     const viewerRefreshBtn = screen.getByRole('button', { name: /refresh source schema/i });
-    expect(viewerRefreshBtn).toBeDisabled();
+    expect(viewerRefreshBtn).toHaveAttribute('aria-disabled', 'true');
     expect(viewerRefreshBtn).toHaveAccessibleDescription(
       /refreshing source schemas requires the operator or admin role/i,
     );
@@ -1783,7 +1783,7 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     const { unmount: unmountSample } = renderAppAs('riley.operator', 'catalog');
     expect(await screen.findByRole('heading', { name: 'dbo.Patients' })).toBeInTheDocument();
     const sampleRefreshBtn = screen.getByRole('button', { name: /refresh source schema/i });
-    expect(sampleRefreshBtn).toBeDisabled();
+    expect(sampleRefreshBtn).toHaveAttribute('aria-disabled', 'true');
     expect(sampleRefreshBtn).toHaveAccessibleDescription(
       /sample dataset snapshots are pre-populated locally and do not run worker discovery/i,
     );
@@ -1796,7 +1796,7 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
       await screen.findByRole('heading', { name: /no snapshot selected/i }),
     ).toBeInTheDocument();
     const noConnRefreshBtn = screen.getByRole('button', { name: /refresh source schema/i });
-    expect(noConnRefreshBtn).toBeDisabled();
+    expect(noConnRefreshBtn).toHaveAttribute('aria-disabled', 'true');
     expect(noConnRefreshBtn).toHaveAccessibleDescription(
       /select a source connection before refreshing its schema/i,
     );
@@ -1986,7 +1986,7 @@ describe('CatalogExplorerScreen and SnapshotPicker', () => {
     resolveDiscover();
 
     const queuedBtn = await screen.findByRole('button', { name: /queued \(no worker\)/i });
-    expect(queuedBtn).toBeDisabled();
+    expect(queuedBtn).toHaveAttribute('aria-disabled', 'true');
     const statusStrip = await screen.findByTestId('catalog-discovery-status-strip');
     await waitFor(() => {
       expect(statusStrip).toHaveFocus();

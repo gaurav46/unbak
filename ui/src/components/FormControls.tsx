@@ -2,12 +2,16 @@ import {
   createContext,
   useCallback,
   useContext,
+  useEffect,
   useId,
+  useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   type ComponentPropsWithRef,
   type ReactNode,
 } from 'react';
+import { createPortal } from 'react-dom';
 import { ArrowDown, ArrowUp, CircleExclamationPoint, LoaderCircle, X } from 'lucide-react';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
 import {
@@ -558,6 +562,10 @@ export interface SoftDisableProps {
 const SOFT_DISABLE_CLASSES =
   'disabled:cursor-not-allowed disabled:opacity-50 aria-disabled:cursor-not-allowed aria-disabled:opacity-50';
 
+const TOOLTIP_VIEWPORT_MARGIN = 8;
+const TOOLTIP_GAP = 6;
+const TOOLTIP_HOVER_CLOSE_DELAY_MS = 150;
+
 type SoftDisabledButtonProps = ComponentPropsWithRef<'button'> & SoftDisableProps;
 
 export function SoftDisabledButton({
@@ -573,44 +581,268 @@ export function SoftDisabledButton({
   'aria-disabled': ariaDisabledProp,
   'aria-busy': ariaBusyProp,
   onClick,
+  onKeyDown,
+  onFocus,
+  onBlur,
+  onMouseEnter,
+  onMouseLeave,
+  ref,
   className,
   ...props
 }: SoftDisabledButtonProps) {
   const reasonId = useId();
-  const isSoftDisabled = Boolean(preserveFocusWhenPending && pending);
+  const internalButtonRef = useRef<HTMLButtonElement | null>(null);
+  const tooltipRef = useRef<HTMLDivElement | null>(null);
+  const hoverTimerRef = useRef<number | null>(null);
+  const isFocusedRef = useRef(false);
+  const isHoveredRef = useRef(false);
+  const [tooltipOpen, setTooltipOpen] = useState(false);
+
+  const setButtonRef = useCallback(
+    (node: HTMLButtonElement | null) => {
+      internalButtonRef.current = node;
+      if (typeof ref === 'function') {
+        ref(node);
+      } else if (ref) {
+        ref.current = node;
+      }
+    },
+    [ref],
+  );
+
+  const trimmedReason = disabledReason?.trim() ?? '';
+  const isPendingSoftDisabled = Boolean(preserveFocusWhenPending && pending);
+  const isReasonSoftDisabled = Boolean(
+    disabled && trimmedReason.length > 0 && !isPendingSoftDisabled,
+  );
+  const isSoftDisabled = isPendingSoftDisabled || isReasonSoftDisabled;
   const isNativeDisabled = Boolean((disabled || pending) && !isSoftDisabled);
-  const showReason = Boolean(isNativeDisabled && disabledReason);
+  const showReason = isReasonSoftDisabled;
+  const isTooltipVisible = showReason && tooltipOpen;
   const describedBy = showReason
     ? [ariaDescribedBy, reasonId].filter(Boolean).join(' ')
     : ariaDescribedBy;
 
+  const clearHoverTimer = useCallback(() => {
+    if (hoverTimerRef.current !== null) {
+      window.clearTimeout(hoverTimerRef.current);
+      hoverTimerRef.current = null;
+    }
+  }, []);
+
+  const dismissTooltip = useCallback(() => {
+    clearHoverTimer();
+    setTooltipOpen(false);
+  }, [clearHoverTimer]);
+
+  const scheduleHoverClose = useCallback(() => {
+    clearHoverTimer();
+    hoverTimerRef.current = window.setTimeout(() => {
+      hoverTimerRef.current = null;
+      if (!isFocusedRef.current && !isHoveredRef.current) {
+        setTooltipOpen(false);
+      }
+    }, TOOLTIP_HOVER_CLOSE_DELAY_MS);
+  }, [clearHoverTimer]);
+
+  const updateTooltipPosition = useCallback(() => {
+    const triggerEl = internalButtonRef.current;
+    const tooltipEl = tooltipRef.current;
+    if (!triggerEl || !tooltipEl) return;
+
+    const triggerRect = triggerEl.getBoundingClientRect();
+    const tooltipRect = tooltipEl.getBoundingClientRect();
+    const tooltipWidth = tooltipRect.width > 0 ? tooltipRect.width : 220;
+    const tooltipHeight = tooltipRect.height > 0 ? tooltipRect.height : 36;
+
+    const preferredLeft =
+      triggerRect.right - tooltipWidth >= TOOLTIP_VIEWPORT_MARGIN &&
+      triggerRect.left + tooltipWidth > window.innerWidth - TOOLTIP_VIEWPORT_MARGIN
+        ? triggerRect.right - tooltipWidth
+        : triggerRect.left;
+    const maxLeft = Math.max(
+      TOOLTIP_VIEWPORT_MARGIN,
+      window.innerWidth - tooltipWidth - TOOLTIP_VIEWPORT_MARGIN,
+    );
+    const left = Math.min(Math.max(TOOLTIP_VIEWPORT_MARGIN, preferredLeft), maxLeft);
+
+    const aboveTop = triggerRect.top - tooltipHeight - TOOLTIP_GAP;
+    const belowTop = triggerRect.bottom + TOOLTIP_GAP;
+    const maxTop = Math.max(
+      TOOLTIP_VIEWPORT_MARGIN,
+      window.innerHeight - tooltipHeight - TOOLTIP_VIEWPORT_MARGIN,
+    );
+    const top = aboveTop >= TOOLTIP_VIEWPORT_MARGIN ? aboveTop : Math.min(belowTop, maxTop);
+
+    tooltipEl.style.left = `${left}px`;
+    tooltipEl.style.top = `${top}px`;
+  }, []);
+
+  useLayoutEffect(() => {
+    if (!isTooltipVisible) return;
+    updateTooltipPosition();
+  }, [isTooltipVisible, trimmedReason, updateTooltipPosition]);
+
+  useEffect(() => {
+    if (!isTooltipVisible) return;
+
+    const handleDocumentKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        event.stopPropagation();
+        dismissTooltip();
+      }
+    };
+
+    const handlePointerDown = (event: PointerEvent) => {
+      const target = event.target;
+      if (!(target instanceof Node)) return;
+      if (internalButtonRef.current?.contains(target) || tooltipRef.current?.contains(target)) {
+        return;
+      }
+      isHoveredRef.current = false;
+      dismissTooltip();
+    };
+
+    document.addEventListener('keydown', handleDocumentKeyDown);
+    document.addEventListener('pointerdown', handlePointerDown);
+    window.addEventListener('scroll', updateTooltipPosition, { passive: true, capture: true });
+    window.addEventListener('resize', updateTooltipPosition, { passive: true });
+
+    return () => {
+      document.removeEventListener('keydown', handleDocumentKeyDown);
+      document.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('scroll', updateTooltipPosition, true);
+      window.removeEventListener('resize', updateTooltipPosition);
+    };
+  }, [isTooltipVisible, dismissTooltip, updateTooltipPosition]);
+
+  useEffect(() => {
+    return () => {
+      clearHoverTimer();
+    };
+  }, [clearHoverTimer]);
+
   const handleClick: ComponentPropsWithRef<'button'>['onClick'] = (event) => {
     if (isSoftDisabled) {
       event.preventDefault();
+      event.stopPropagation();
+      if (showReason) {
+        clearHoverTimer();
+        setTooltipOpen(true);
+      }
       return;
     }
     onClick?.(event);
+  };
+
+  const handleKeyDown: ComponentPropsWithRef<'button'>['onKeyDown'] = (event) => {
+    if (event.key === 'Escape' && isTooltipVisible) {
+      event.preventDefault();
+      event.stopPropagation();
+      dismissTooltip();
+      return;
+    }
+    if (isSoftDisabled && (event.key === 'Enter' || event.key === ' ')) {
+      event.preventDefault();
+      event.stopPropagation();
+      return;
+    }
+    onKeyDown?.(event);
+  };
+
+  const handleFocus: ComponentPropsWithRef<'button'>['onFocus'] = (event) => {
+    isFocusedRef.current = true;
+    if (showReason) {
+      clearHoverTimer();
+      setTooltipOpen(true);
+    }
+    onFocus?.(event);
+  };
+
+  const handleBlur: ComponentPropsWithRef<'button'>['onBlur'] = (event) => {
+    isFocusedRef.current = false;
+    if (!isHoveredRef.current) {
+      dismissTooltip();
+    }
+    onBlur?.(event);
+  };
+
+  const handleMouseEnter: ComponentPropsWithRef<'button'>['onMouseEnter'] = (event) => {
+    isHoveredRef.current = true;
+    if (showReason) {
+      clearHoverTimer();
+      setTooltipOpen(true);
+    }
+    onMouseEnter?.(event);
+  };
+
+  const handleMouseLeave: ComponentPropsWithRef<'button'>['onMouseLeave'] = (event) => {
+    isHoveredRef.current = false;
+    if (!isFocusedRef.current) {
+      scheduleHoverClose();
+    }
+    onMouseLeave?.(event);
+  };
+
+  const handleTooltipMouseEnter = () => {
+    isHoveredRef.current = true;
+    clearHoverTimer();
+  };
+
+  const handleTooltipMouseLeave = () => {
+    isHoveredRef.current = false;
+    if (!isFocusedRef.current) {
+      scheduleHoverClose();
+    }
   };
 
   return (
     <>
       <button
         {...props}
+        ref={setButtonRef}
         type={type}
         disabled={isNativeDisabled}
         aria-label={pending && pendingAriaLabel ? pendingAriaLabel : ariaLabel}
         aria-disabled={isSoftDisabled ? true : ariaDisabledProp}
         aria-busy={pending ? true : ariaBusyProp}
         onClick={onClick || isSoftDisabled ? handleClick : undefined}
-        title={showReason ? (title ?? disabledReason) : title}
+        onKeyDown={onKeyDown || isSoftDisabled || showReason ? handleKeyDown : undefined}
+        onFocus={onFocus || showReason ? handleFocus : undefined}
+        onBlur={onBlur || showReason ? handleBlur : undefined}
+        onMouseEnter={onMouseEnter || showReason ? handleMouseEnter : undefined}
+        onMouseLeave={onMouseLeave || showReason ? handleMouseLeave : undefined}
+        title={showReason ? (title ?? trimmedReason) : title}
         aria-describedby={describedBy}
         className={cx(SOFT_DISABLE_CLASSES, className)}
       />
-      {showReason && (
-        <span id={reasonId} className="sr-only">
-          {disabledReason}
-        </span>
-      )}
+      {showReason &&
+        typeof document !== 'undefined' &&
+        createPortal(
+          isTooltipVisible ? (
+            <div
+              ref={tooltipRef}
+              id={reasonId}
+              role="tooltip"
+              onMouseEnter={handleTooltipMouseEnter}
+              onMouseLeave={handleTooltipMouseLeave}
+              style={{
+                position: 'fixed',
+                top: TOOLTIP_VIEWPORT_MARGIN,
+                left: TOOLTIP_VIEWPORT_MARGIN,
+              }}
+              className="z-[70] max-w-xs rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 text-left text-xs font-normal leading-snug text-slate-700 shadow-lg"
+            >
+              {trimmedReason}
+            </div>
+          ) : (
+            <span id={reasonId} hidden>
+              {trimmedReason}
+            </span>
+          ),
+          document.body,
+        )}
     </>
   );
 }

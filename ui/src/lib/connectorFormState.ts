@@ -113,6 +113,9 @@ export interface ConnectionFormState extends SshTunnelFormFields {
   sslMode: string;
   caCertificate: string;
   tlsClientSecretId: string;
+  replicationSlot: string;
+  publicationName: string;
+  initialSnapshotMode: string;
   secretId: string;
   advancedJson: string;
   aliasConflicts?: Partial<Record<ConnectionAliasFieldKey, UrlAliasConflict>>;
@@ -160,6 +163,9 @@ const KNOWN_CONN_KEYS_BY_KIND: Readonly<Record<string, ReadonlySet<string>>> = {
     'sslmode',
     'ca_certificate',
     'tls_client_secret_id',
+    'replication_slot',
+    'publication_name',
+    'initial_snapshot_mode',
     ...SSH_TUNNEL_CONFIG_KEYS,
   ]),
 };
@@ -293,6 +299,9 @@ export function emptyConnectionForm(kind: string = SOURCE_KINDS[0].value): Conne
     sslMode: PG_SSL_MODES[0],
     caCertificate: '',
     tlsClientSecretId: '',
+    replicationSlot: '',
+    publicationName: '',
+    initialSnapshotMode: 'initial',
     secretId: '',
     ...emptySshTunnelFields(),
     advancedJson: '',
@@ -330,6 +339,9 @@ export function connectionToForm(conn: Connection): ConnectionFormState {
     sslMode: isPostgres ? asString(cfg.sslmode) || PG_SSL_MODES[0] : PG_SSL_MODES[0],
     caCertificate: isPostgres ? asString(cfg.ca_certificate) : '',
     tlsClientSecretId: isPostgres ? asString(cfg.tls_client_secret_id) : '',
+    replicationSlot: isPostgres ? asString(cfg.replication_slot) : '',
+    publicationName: isPostgres ? asString(cfg.publication_name) : '',
+    initialSnapshotMode: isPostgres ? asString(cfg.initial_snapshot_mode) || 'initial' : 'initial',
     secretId: conn.secret_id ?? '',
     ...(isPostgres
       ? hydrateSshTunnelFields(cfg, conn.ssh_tunnel_secret_id)
@@ -473,6 +485,9 @@ export type ConnectionFieldKey =
   | 'database'
   | 'caCertificate'
   | 'tlsClientSecretId'
+  | 'replicationSlot'
+  | 'publicationName'
+  | 'initialSnapshotMode'
   | 'advancedJson'
   | 'secretId'
   | SshTunnelFieldKey;
@@ -549,6 +564,9 @@ export const CONNECTION_FIELD_ID_SUFFIX: Record<ConnectionFieldKey, string> = {
   database: 'database',
   caCertificate: 'ca-certificate',
   tlsClientSecretId: 'tls-client-secret',
+  replicationSlot: 'replication-slot',
+  publicationName: 'publication-name',
+  initialSnapshotMode: 'initial-snapshot-mode',
   advancedJson: 'advanced-json',
   secretId: 'secret',
   ...SSH_TUNNEL_FIELD_ID_SUFFIX,
@@ -613,6 +631,9 @@ export function validateAndBuildConnectionPayload(
     const sslMode = form.sslMode || PG_SSL_MODES[0];
     const caPem = form.caCertificate.trim();
     const tlsClientSecretId = form.tlsClientSecretId.trim();
+    const replicationSlot = form.replicationSlot.trim();
+    const publicationName = form.publicationName.trim();
+    const initialSnapshotMode = (form.initialSnapshotMode || 'initial').trim();
     if (!host) {
       recordError('host', 'Host is required for PostgreSQL sources.');
     }
@@ -621,6 +642,42 @@ export function validateAndBuildConnectionPayload(
     }
     if (!database) {
       recordError('database', 'Database is required for PostgreSQL sources.');
+    }
+    if (replicationSlot && !/^[a-z0-9_]{1,63}$/.test(replicationSlot)) {
+      recordError(
+        'replicationSlot',
+        'Replication slot must be 1–63 lowercase alphanumeric or underscore characters ([a-z0-9_]).',
+      );
+    }
+    if (publicationName && !/^[A-Za-z_][A-Za-z0-9_]{0,62}$/.test(publicationName)) {
+      recordError(
+        'publicationName',
+        'Publication name must be a valid PostgreSQL identifier (1–63 characters of [A-Za-z0-9_], starting with a letter or underscore).',
+      );
+    }
+    if (Boolean(replicationSlot) !== Boolean(publicationName)) {
+      if (!replicationSlot) {
+        recordError(
+          'replicationSlot',
+          'Replication slot is required when a publication name is configured for WAL CDC.',
+        );
+      } else {
+        recordError(
+          'publicationName',
+          'Publication name is required when a replication slot is configured for WAL CDC.',
+        );
+      }
+    }
+    if (
+      initialSnapshotMode &&
+      initialSnapshotMode !== 'initial' &&
+      initialSnapshotMode !== 'never' &&
+      initialSnapshotMode !== 'always'
+    ) {
+      recordError(
+        'initialSnapshotMode',
+        'Initial snapshot mode must be initial, never, or always.',
+      );
     }
     if (isPgTlsEnabledSslMode(sslMode)) {
       if (isPgVerifySslMode(sslMode) && !caPem) {
@@ -663,7 +720,10 @@ export function validateAndBuildConnectionPayload(
       !fieldErrors.port &&
       !fieldErrors.database &&
       !fieldErrors.caCertificate &&
-      !fieldErrors.tlsClientSecretId
+      !fieldErrors.tlsClientSecretId &&
+      !fieldErrors.replicationSlot &&
+      !fieldErrors.publicationName &&
+      !fieldErrors.initialSnapshotMode
     ) {
       config.host = host;
       config.port = portNum;
@@ -675,6 +735,13 @@ export function validateAndBuildConnectionPayload(
         }
         if (tlsClientSecretId) {
           config.tls_client_secret_id = tlsClientSecretId;
+        }
+      }
+      if (replicationSlot && publicationName) {
+        config.replication_slot = replicationSlot;
+        config.publication_name = publicationName;
+        if (initialSnapshotMode) {
+          config.initial_snapshot_mode = initialSnapshotMode;
         }
       }
     }

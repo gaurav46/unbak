@@ -241,9 +241,11 @@ async fn incremental_policy_validation_and_pipeline_watermark_api_lifecycle() {
     // 3. Reject Incremental table as FK subsetting target.
     let mut sub_inc_def = missing_inc_def.clone();
     sub_inc_def.tables[0].incremental = Some(PolicyIncrementalConfig {
+        replication_method: Default::default(),
         watermark_column: "updated_at".to_owned(),
         write_strategy: IncrementalWriteStrategy::Upsert,
         lookback_seconds: Some(300),
+        delete_mode: Default::default(),
     });
     sub_inc_def.subsetting = Some(PolicySubsettingConfig {
         targets: vec![PolicySubsetTarget {
@@ -607,9 +609,11 @@ async fn put_watermark_override_permissions_validation_canonicalization_and_audi
                 table_name: "Encounters".to_owned(),
                 mode: TableMode::Incremental,
                 incremental: Some(PolicyIncrementalConfig {
+                    replication_method: Default::default(),
                     watermark_column: "admit_date".to_owned(),
                     write_strategy: IncrementalWriteStrategy::Upsert,
                     lookback_seconds: Some(300),
+                    delete_mode: Default::default(),
                 }),
                 entity_type: None,
                 entity_key_column: None,
@@ -624,9 +628,11 @@ async fn put_watermark_override_permissions_validation_canonicalization_and_audi
                 table_name: "SequenceLog".to_owned(),
                 mode: TableMode::Incremental,
                 incremental: Some(PolicyIncrementalConfig {
+                    replication_method: Default::default(),
                     watermark_column: "seq_id".to_owned(),
                     write_strategy: IncrementalWriteStrategy::Upsert,
                     lookback_seconds: Some(0),
+                    delete_mode: Default::default(),
                 }),
                 entity_type: None,
                 entity_key_column: None,
@@ -638,9 +644,11 @@ async fn put_watermark_override_permissions_validation_canonicalization_and_audi
                 table_name: "DailyRollups".to_owned(),
                 mode: TableMode::Incremental,
                 incremental: Some(PolicyIncrementalConfig {
+                    replication_method: Default::default(),
                     watermark_column: "rollup_date".to_owned(),
                     write_strategy: IncrementalWriteStrategy::Upsert,
                     lookback_seconds: Some(0),
+                    delete_mode: Default::default(),
                 }),
                 entity_type: None,
                 entity_key_column: None,

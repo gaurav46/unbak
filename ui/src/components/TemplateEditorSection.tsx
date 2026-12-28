@@ -21,7 +21,7 @@ import type {
   PolicyTableRule,
   TransformParams,
 } from '../api/types';
-import { isLowerEnvActionForbidden } from '../lib/lowerEnvGuardrails';
+import { isLowerEnvActionForbiddenWithParams } from '../lib/lowerEnvGuardrails';
 import {
   LIQUID_FILTERS,
   type LiquidFilterSpec,
@@ -236,7 +236,7 @@ export function TemplateEditorSection({
         const lowerEnvBlocked =
           environment === 'lower-env' &&
           label !== undefined &&
-          isLowerEnvActionForbidden(environment, label, col.action);
+          isLowerEnvActionForbiddenWithParams(environment, label, col.action, col.transform_params);
         return {
           column: col.column,
           action: col.action,

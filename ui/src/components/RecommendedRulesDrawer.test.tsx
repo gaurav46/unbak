@@ -723,7 +723,8 @@ describe('RecommendedRulesDrawer', () => {
       /updating coverage/i,
     );
     const applyBtn = screen.getByTestId('recommended-rules-apply-btn');
-    expect(applyBtn).toBeDisabled();
+    expect(applyBtn).not.toBeDisabled();
+    expect(applyBtn).toHaveAttribute('aria-disabled', 'true');
     expect(applyBtn).toHaveAttribute('title', 'Waiting for coverage to finish updating');
 
     rerenderDrawer({ isSyncing: false });
@@ -1147,7 +1148,9 @@ describe('RecommendedRulesDrawer', () => {
         within(select).getByRole('option', { name: 'Categorical (blocked in lower-env)' }),
       ).toBeDisabled();
       expect(screen.getByTestId(`recommendation-blocked-hint-${colRef}`)).toHaveTextContent(
-        /Blocked in lower-env:.*noise.*categorical/,
+        colRef === 'dbo.Secrets.api_key'
+          ? /Blocked in lower-env:.*noise.*categorical/
+          : /Blocked in lower-env:.*noise.*event_timestamps/,
       );
     }
   });
@@ -1207,7 +1210,8 @@ describe('RecommendedRulesDrawer', () => {
     expect(actionSelect).toHaveAttribute('aria-describedby', blockAlert.id);
 
     const applyBtn = screen.getByTestId('recommended-rules-apply-btn');
-    expect(applyBtn).toBeDisabled();
+    expect(applyBtn).not.toBeDisabled();
+    expect(applyBtn).toHaveAttribute('aria-disabled', 'true');
 
     // Switching away from the blocked preset clears the alert, ARIA error links, and enables Apply.
     await user.selectOptions(actionSelect, 'tokenize');
