@@ -12,11 +12,12 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
 - **Never streams raw row data.** Sample values are stored masked; unmasking requires the
   `samples:unmask` permission, a non-empty business justification, and writes both `sample_access`
   and `audit_log`.
-- **Granular 18-permission RBAC, custom roles & overrides (ADR 0012):** every endpoint enforces a
+- **Granular 19-permission RBAC, custom roles & overrides (ADR 0012):** every endpoint enforces a
   specific colon-namespaced `Permission` (`catalog:read`, `connections:manage`, `docs:write`,
   `classifications:review`, `classifications:rules_manage`, `samples:view_masked`, `samples:unmask`,
   `policies:author`, `policies:approve`, `pipelines:manage`, `pipelines:dry_run`, `runs:execute`,
-  `keys:read`, `keys:manage`, `audit:read`, `users:manage`, `roles:manage`, `notifications:manage`).
+  `runs:diagnostic_logs`, `keys:read`, `keys:manage`, `audit:read`, `users:manage`, `roles:manage`,
+  `notifications:manage`).
   Five built-in roles
   (`viewer`, `data_steward`, `approver`, `operator`, `admin`) preserve separation-of-duties defaults,
   while `/api/users`, `/api/roles`, and `/api/permissions` support custom roles and per-user
@@ -31,20 +32,22 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     and enforce `granted_permissions ⊆ actor_perms` and `target_prev_perms ⊆ actor_perms` across
     all role mutations (`create_role`, `update_role`, `delete_role`) and all non-admin callers.
     As a scoped local-auth exception, active full administrators holding **both** `users:manage`
-    and `roles:manage` may delegate `{samples:unmask, policies:approve}` to (and manage/reset
-    passwords/revoke sessions/delete) *other* user accounts without holding those permissions
-    themselves; narrow `users:manage`-only roles receive no delegation. Every approver provisioning
-    and lifecycle mutation records `high_risk: true` in the `ML-DSA-65`-signed audit log, while
-    non-self-escalation and unconditional four-eyes enforcement (`author_id != approver_id`) remain
-    strictly enforced.
+    and `roles:manage` may delegate `{samples:unmask, policies:approve, runs:diagnostic_logs}` to
+    (and manage/reset passwords/revoke sessions/delete) *other* user accounts without holding those
+    permissions themselves; narrow `users:manage`-only roles receive no delegation. Every approver
+    provisioning and lifecycle mutation records `high_risk: true` in the `ML-DSA-65`-signed audit
+    log, while non-self-escalation and unconditional four-eyes enforcement
+    (`author_id != approver_id`) remain strictly enforced.
   - **Bootstrap separation of duties:** `--bootstrap-admin-user` / `--bootstrap-admin-password-file`
-    provisions an initial admin without `policies:approve` or `samples:unmask`;
-    `--bootstrap-approver-user` / `--bootstrap-approver-password-file` provisions an initial
-    `approver` account; `--bootstrap-worker-user` / `--bootstrap-worker-password-file` provisions a
-    worker service account with the built-in `operator` role (`catalog:read`, `connections:manage`,
-    `pipelines:manage`, `pipelines:dry_run`, `runs:execute`, and `notifications:manage`; narrower
-    than the bootstrap admin, but not limited to `runs:execute`) via CLI bootstrap (each
-    user/password-file pair is enforced by `clap`).
+    provisions an initial admin (`admin`, `operator`, and `data_steward` roles — without
+    `policies:approve` or `samples:unmask`, while the standalone built-in `admin` role also excludes
+    `runs:diagnostic_logs`); `--bootstrap-approver-user` / `--bootstrap-approver-password-file`
+    provisions an initial `approver` account; `--bootstrap-worker-user` /
+    `--bootstrap-worker-password-file` provisions a worker service account with the built-in
+    `operator` role (`catalog:read`, `connections:manage`, `pipelines:manage`, `pipelines:dry_run`,
+    `runs:execute`, `runs:diagnostic_logs`, and `notifications:manage`; narrower than the bootstrap
+    admin, but not limited to `runs:execute`) via CLI bootstrap (each user/password-file pair is
+    enforced by `clap`).
   - **Last-active-admin protection:** refuses mutations that would leave zero active users holding
     both `users:manage` and `roles:manage`.
   - **Self-lockout protection:** admins cannot deactivate/delete themselves or strip their own
@@ -126,14 +129,18 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     emitting `pipeline_updated`), inspect chronological run, schedule/config, auto-pause, and
     schema-change history via `GET /api/pipelines/{id}/timeline` (`catalog:read`, with optional
     `event_types` (`run`, `config_schedule`, `auto_pause`, `schema_change`), `from`, `to`, `limit`,
-    and `offset` filters), inspect or reset incremental table watermarks via
+    and `offset` filters), inspect recent sync outcomes via `GET /api/pipelines/{id}/sync-summary`
+    (`catalog:read`), inspect, set, or reset incremental table watermarks via
     `GET /api/pipelines/{id}/watermarks` (`catalog:read`),
-    `GET /api/pipelines/{id}/watermarks/{schema}/{table}` (`catalog:read`), and
+    `GET /api/pipelines/{id}/watermarks/{schema}/{table}` (`catalog:read`),
+    `PUT /api/pipelines/{id}/watermarks/{schema}/{table}` (`pipelines:manage`), and
     `DELETE /api/pipelines/{id}/watermarks/{schema}/{table}` (`pipelines:manage`), and queue
     destination clear-only runs via `POST /api/pipelines/{id}/clear`
     (`runs:execute`, HTTP `201`, accepting an optional `ClearPipelineRequest` with `selected_tables`
     to target a subset of qualified `schema.table` identifiers or omitting it to clear all policy
-    tables, emitting `run_started`).
+    tables, emitting `run_started`). Operators can also inspect aggregate run and volume usage
+    metrics via `GET /api/usage/summary` (`catalog:read`) and export usage data via
+    `GET /api/usage/export` (`catalog:read`).
   - `unbak-server` spawns a background Tokio scheduler loop (`DEFAULT_SCHEDULER_TICK_INTERVAL = 15 s`).
     On each tick, `run_scheduler_tick` calls `reap_expired_pending_discovery_jobs` to fail unleased
     `pending` discovery jobs older than `DISCOVERY_JOB_PENDING_TTL_SECS` (`300` seconds) and
@@ -264,27 +271,37 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     wait asynchronously for an Argon2id permit with reserved headroom so unauthenticated login bursts
     cannot starve administrative operations, `/healthz`, or worker lease endpoints.
 - **Lower-environment & policy validation:** `validate_policy_definition_with_lookup`,
-  `is_lower_env_action_forbidden`, and `PolicyCompiler::compile_preview` (used by
-  `POST /api/policies/{id}/preview`) require every selected column in a `lower-env` policy to carry a
-  classification, treat reviewed catalog classifications as authoritative (rejecting conflicting
-  caller-supplied labels), and forbid `keep`, `cast`, `generalize`, `categorical`, and `noise` on
-  `phi.direct` and `free_text_possible_phi` columns — as well as `redact` with `keep_last > 4`
-  (`MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST`) on `phi.direct` and `free_text_possible_phi` columns
-  directly, inside `json_mask` and `xml_mask` `path_rules`, and inside `regex_mask` capture groups
-  — and forbid `keep`, `cast`, `redact`, `generalize`, `categorical`, and `noise` on `secret`
-  columns, both on base column rules and in row-rule `column_overrides`. Policy validation
-  also enforces `json_mask` / `xml_mask` `path_rules` and `on_parse_error` bounds (including
-  lower-env restrictions and rejecting `json_mask`/`xml_mask` inside row-rule overrides),
-  intra-table `fake` `link_group` consistency (matching `key_name` and effective `entity_type`), and
-  subsetting `virtual_foreign_keys` integrity (unique edge names, selected child/parent tables, and
-  equal-length non-empty column lists).
+  `is_lower_env_action_forbidden`, `is_lower_env_action_forbidden_with_params`, and
+  `PolicyCompiler::compile_preview` (used by `POST /api/policies/{id}/preview`) require every
+  selected column in a `lower-env` policy to carry a classification, treat reviewed catalog
+  classifications as authoritative (rejecting conflicting caller-supplied labels), and
+  unconditionally forbid `keep`, `cast`, `generalize`, `find_and_replace`, `event_timestamps`, and
+  `noise` on `phi.direct` and `free_text_possible_phi` columns — while allowing `categorical` on
+  `phi.direct` and `free_text_possible_phi` only when `differential_privacy` is `true` with
+  `dp_min_category_count >= 15` and `dp_epsilon <= 2.0` (and `continuous` only when
+  `differential_privacy` is `true` with `epsilon <= 2.0`, `min_partition_size >= 25`, and explicit
+  finite `min < max` clip bounds), as well as
+  forbidding `redact` with `keep_last > 4` (`MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST`) on `phi.direct`
+  and `free_text_possible_phi` columns directly, inside `json_mask`/`xml_mask`/`html_mask`
+  `path_rules`, inside `csv_mask` `index_rules`/`default_rule`, and inside `regex_mask` capture
+  groups — and unconditionally forbid `keep`, `cast`, `redact`, `generalize`, `find_and_replace`,
+  `categorical`, `continuous`, `event_timestamps`, and `noise` on `secret` columns, both on base
+  column rules and in row-rule `column_overrides`. Policy validation also enforces
+  `json_mask` / `xml_mask` / `html_mask` / `csv_mask` `path_rules`/`index_rules` and
+  `on_parse_error` bounds (including lower-env restrictions and validating `transform_params`
+  inside row-rule overrides, rejecting missing/invalid configs), intra-table `fake` `link_group` consistency (matching `key_name` and effective
+  `entity_type`), and subsetting `virtual_foreign_keys` integrity (unique edge names, selected
+  child/parent tables, and equal-length non-empty column lists).
 - **Stateless column transform previews (`POST /api/policies/{id}/preview`):** executes real
   `unbak-deid` transforms (`tokenize_array`, `date_shift_array`, `fake_array_with_link_group`,
-  `redact_array`, `generalize_array`, `null_array`, `cast_array`, `mask_semi_structured_array`,
-  `character_scramble_array`, `regex_mask_array`, `noise_array`, `constant_array`,
-  `categorical_array`, `categorical_array_partitioned`, `custom_categorical_array`,
-  `sequential_integer_array`, `random_number_array`, `evaluate_template_row`) on
-  `tokio::task::spawn_blocking` with
+  `redact_array`, `generalize_array`, `null_array`, `cast_array`, `mask_semi_structured_array` for
+  `json_mask`/`xml_mask`/`html_mask`, `mask_csv_array` for `csv_mask`, `character_scramble_array`,
+  `regex_mask_array`, `find_and_replace_array`, `noise_array`, `constant_array`,
+  `categorical_array`, `categorical_array_partitioned`, `continuous_arrays_partitioned`,
+  `custom_categorical_array`, `sequential_integer_array`, `random_number_array`,
+  `event_timestamps_sequence_arrays`, `evaluate_template_row`, and `evaluate_algebraic_preview_row`,
+  while emitting a warning and omitting output for `cross_table_sum`, which aggregates child rows at
+  pipeline execution time) on `tokio::task::spawn_blocking` with
   deterministic ephemeral keys derived via `unbak-keys` (never touching production key material) over
   cached `masked_samples` (capped at 10 values per column, 64 columns per request, 128 KiB request
   body, and deterministic type-matched synthetic fallback when a column has no suggestion). Cached
@@ -327,13 +344,21 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
   `character_scramble` (`preserve_case`, `consistent`, `consistent_with`), `tokenize`
   (`format_preserving`), `fake` (`kind`, `link_group`, `consistent_with`), `date_shift` (`max_days`,
   `generalize_over_89`, `consistent_with`), `generalize` (`mode`), `cast` (`target_type`),
-  `json_mask` / `xml_mask` (`path_rules`, `on_parse_error`), `regex_mask` (`regex_rules`,
-  `replace_all`, `on_no_match`), `noise` (`noise_mode`, `scale`, `min`, `max`, `preserve_nulls`,
-  `consistent`, `consistent_with`), `constant` (`value`, `preserve_nulls`), `categorical`
-  (`max_categories`, `partition_by`, `max_partitions`, `consistent`, `consistent_with`),
-  `custom_categorical` (`values`, `consistent`, `consistent_with`), `sequential_integer` (`start`,
-  `step`, `preserve_nulls`), `random_number` (`min`, `max`, `preserve_nulls`, `consistent`,
-  `consistent_with`), and `template` (`template`, `preserve_nulls`, `on_null_reference`). Workspace
+  `json_mask` / `xml_mask` / `html_mask` (`path_rules`, `on_parse_error`), `csv_mask` (`delimiter`,
+  `quote_char`, `preserve_quotes`, `index_rules`, `default_rule`, `on_parse_error`), `regex_mask`
+  (`regex_rules`, `replace_all`, `on_no_match`), `find_and_replace` (`find`, `replace`,
+  `use_regex`), `noise` (`noise_mode`, `scale`, `min`, `max`, `preserve_nulls`, `consistent`,
+  `consistent_with`), `constant` (`value`, `preserve_nulls`), `categorical` (`max_categories`,
+  `partition_by`, `max_partitions`, `differential_privacy`, `dp_epsilon`, `dp_min_category_count`,
+  `consistent`, `consistent_with`), `continuous` (`link_group`, `partition_by`, `max_partitions`,
+  `min`, `max`, `differential_privacy`, `epsilon`, `min_partition_size`, `preserve_nulls`,
+  `consistent`, `consistent_with`), `custom_categorical` (`values`, `consistent`,
+  `consistent_with`), `sequential_integer` (`start`, `step`, `preserve_nulls`), `random_number`
+  (`min`, `max`, `preserve_nulls`, `consistent`, `consistent_with`), `event_timestamps`
+  (`sequence_group`, `sequence_order`, `preserve_nulls`, `consistent`, `consistent_with`),
+  `template` (`template`, `preserve_nulls`, `on_null_reference`), `algebraic` (`expression`,
+  `algebraic_on_null`, `on_divide_by_zero`), and `cross_table_sum` (`child_table`, `child_column`,
+  `child_key_columns`, `parent_key_columns`, `foreign_key_name`, `on_empty_group`). Workspace
   transform presets reject table-scoped
   `consistent_with` bindings (`validate_custom_transform_preset`).
 - **Schema-change summary & draft preview (`GET /api/schema-changes/summary`, `POST /api/schema-changes/preview-draft`):**
@@ -439,16 +464,25 @@ Axum control-plane REST & WebSocket API, granular permission RBAC & custom role 
     commit succeeded (remaining `true` even if a `fail_run` post-job script later fails, without
     rolling back committed data), and `Run.post_job_results` stores the sanitized per-script
     execution history.
-  - **Bounded run logs:** `POST /api/worker/partitions/{id}/complete` (`CompletePartitionRequest`)
-    and `POST /api/worker/partitions/{id}/fail` (`FailPartitionRequest`) accept optional inline
-    `log_entries` (`runs:execute`) to ingest value-free, sanitized partition logs during completion
-    and failure, while `POST /api/worker/partitions/{id}/logs` (`runs:execute`) handles
-    buffer-capacity overflow and cancellation flushes. Operators inspect bounded run logs
-    via `GET /api/runs/{id}/logs` (`catalog:read`, supporting `partition_id`, `attempt`, `level`
-    (`info`, `warn`, `error`), `q`, `cursor`, and `limit` query filters) and download them via
-    `GET /api/runs/{id}/logs/download` (`catalog:read`, supporting `text` or `jsonl` format,
-    capped at `MAX_RUN_LOG_BYTES_PER_RUN`, and signaling truncation via the
-    `X-Run-Logs-Truncated` response header).
+  - **Bounded & dual-tier diagnostic run logs:** `POST /api/worker/partitions/{id}/complete`
+    (`CompletePartitionRequest`) and `POST /api/worker/partitions/{id}/fail`
+    (`FailPartitionRequest`) accept optional inline `log_entries` (`runs:execute`) to ingest
+    value-free, sanitized partition logs during completion and failure, while
+    `POST /api/worker/partitions/{id}/logs` (`runs:execute`) handles buffer-capacity overflow and
+    cancellation flushes. Operators inspect bounded run logs via `GET /api/runs/{id}/logs`
+    (`catalog:read`, supporting `mode`, `partition_id`, `attempt`, `level` (`info`, `warn`,
+    `error`), `q`, `cursor`, and `limit` query filters) and download them via
+    `GET /api/runs/{id}/logs/download` (`catalog:read`, supporting `mode` and `text` or `jsonl`
+    format, capped at `MAX_RUN_LOG_BYTES_PER_RUN`, and signaling truncation via the
+    `X-Run-Logs-Truncated` response header). Opt-in dual-tier diagnostic run logs
+    (`migrations/0030_diagnostic_run_logs.up.sql` adds `diagnostic_logging`,
+    `diagnostic_expires_at`, and `diagnostic_reason` to `runs` and creates `run_diagnostic_logs`
+    storing credential-scrubbed payloads under 24-hour TTL AES-256-GCM envelope encryption with the
+    workspace KEK) require `runs:diagnostic_logs` both to enable `diagnostic_logging` on
+    `POST /api/pipelines/{id}/runs` and to read or download with `mode=diagnostic` on
+    `GET /api/runs/{id}/logs` and `GET /api/runs/{id}/logs/download`; diagnostic log access records
+    `run.diagnostic_logs.view` (returning `Cache-Control: no-store`) and
+    `run.diagnostic_logs.download` audit events.
   - `RunPartition.error_detail` is sanitized and bounded on persistence via
     [`store::sanitize_error_detail`] (stripping control characters, scrubbing URI userinfo,
     `Bearer`/`Basic` tokens, `unbak_tok_`/`unbak_pqt_` tokens, and credential key-value pairs, and
