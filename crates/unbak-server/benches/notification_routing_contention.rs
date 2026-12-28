@@ -105,6 +105,8 @@ async fn run_benchmark() {
                 snapshot_id: None,
                 partition_count: Some(16),
                 selected_tables: None,
+                diagnostic_logging: false,
+                diagnostic_reason: None,
             },
         )
         .await

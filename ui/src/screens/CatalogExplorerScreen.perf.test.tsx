@@ -281,7 +281,7 @@ describe('CatalogExplorerScreen performance benchmark (500 tables, 20,000 column
           );
           expect(within(statusStrip).getByText('Queued 15s ago')).toBeInTheDocument();
           const queuedBtn = screen.getByRole('button', { name: /queued \(no worker\)/i });
-          expect(queuedBtn).toBeDisabled();
+          expect(queuedBtn).toHaveAttribute('aria-disabled', 'true');
         }
       }
 

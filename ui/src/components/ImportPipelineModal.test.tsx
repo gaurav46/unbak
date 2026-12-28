@@ -88,7 +88,7 @@ describe('Pipelines JSON export and import UI', () => {
       renderAppAs('pat.viewer', 'pipelines');
 
       const importBtn = await screen.findByRole('button', { name: /import json/i });
-      expect(importBtn).toBeDisabled();
+      expect(importBtn).toHaveAttribute('aria-disabled', 'true');
 
       const [exportBtn] = await screen.findAllByRole('button', {
         name: /^export json for /i,

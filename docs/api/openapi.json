@@ -786,6 +786,33 @@
         ],
         "type": "object"
       },
+      "CategoricalDpPreviewSummary": {
+        "properties": {
+          "effective_threshold": {
+            "minimum": 1,
+            "type": "integer"
+          },
+          "min_category_count": {
+            "maximum": 10000,
+            "minimum": 2,
+            "type": "integer"
+          },
+          "surviving_categories": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unsuitable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "surviving_categories",
+          "min_category_count",
+          "effective_threshold",
+          "unsuitable"
+        ],
+        "type": "object"
+      },
       "CategoricalPartitionPreviewSummary": {
         "properties": {
           "largest_group_size": {
@@ -1317,6 +1344,8 @@
           "cast",
           "json_mask",
           "xml_mask",
+          "html_mask",
+          "csv_mask",
           "character_scramble",
           "regex_mask",
           "find_and_replace",
@@ -1328,7 +1357,8 @@
           "random_number",
           "template",
           "algebraic",
-          "cross_table_sum"
+          "cross_table_sum",
+          "event_timestamps"
         ],
         "type": "string"
       },
@@ -1410,6 +1440,16 @@
           },
           "column": {
             "type": "string"
+          },
+          "dp_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CategoricalDpPreviewSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "dropped": {
             "type": "boolean"
@@ -2288,6 +2328,14 @@
               "null"
             ]
           },
+          "memory_limit_bytes": {
+            "maximum": 4294967295,
+            "minimum": 1048576,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -2709,6 +2757,68 @@
           "username",
           "display_name",
           "roles"
+        ],
+        "type": "object"
+      },
+      "CsvDefaultRuleParam": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "action"
+        ],
+        "type": "object"
+      },
+      "CsvIndexRuleParam": {
+        "additionalProperties": false,
+        "properties": {
+          "action": {
+            "$ref": "#/components/schemas/ColumnAction"
+          },
+          "index": {
+            "maximum": 1023,
+            "minimum": 0,
+            "type": "integer"
+          },
+          "key_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "transform_params": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/TransformParams"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "required": [
+          "index",
+          "action"
         ],
         "type": "object"
       },
@@ -3743,6 +3853,13 @@
         ],
         "type": "object"
       },
+      "IncrementalReplicationMethod": {
+        "enum": [
+          "watermark",
+          "wal_cdc"
+        ],
+        "type": "string"
+      },
       "IncrementalWriteStrategy": {
         "enum": [
           "upsert",
@@ -4662,6 +4779,7 @@
           "pipelines:manage",
           "pipelines:dry_run",
           "runs:execute",
+          "runs:diagnostic_logs",
           "keys:read",
           "keys:manage",
           "audit:read",
@@ -4823,6 +4941,14 @@
           "max_concurrent_partitions": {
             "maximum": 1000,
             "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "memory_limit_bytes": {
+            "maximum": 4294967295,
+            "minimum": 1048576,
             "type": [
               "integer",
               "null"
@@ -5052,6 +5178,14 @@
           "max_concurrent_partitions": {
             "maximum": 1000,
             "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "memory_limit_bytes": {
+            "maximum": 4294967295,
+            "minimum": 1048576,
             "type": [
               "integer",
               "null"
@@ -6106,12 +6240,18 @@
       },
       "PolicyIncrementalConfig": {
         "properties": {
+          "delete_mode": {
+            "$ref": "#/components/schemas/WalDeleteMode"
+          },
           "lookback_seconds": {
             "minimum": 0,
             "type": [
               "integer",
               "null"
             ]
+          },
+          "replication_method": {
+            "$ref": "#/components/schemas/IncrementalReplicationMethod"
           },
           "watermark_column": {
             "type": "string"
@@ -6120,9 +6260,6 @@
             "$ref": "#/components/schemas/IncrementalWriteStrategy"
           }
         },
-        "required": [
-          "watermark_column"
-        ],
         "type": "object"
       },
       "PolicyPreviewRequest": {
@@ -8623,6 +8760,22 @@
             },
             "type": "array"
           },
+          "diagnostic_expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "diagnostic_logging": {
+            "type": "boolean"
+          },
+          "diagnostic_reason": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "failure_reason": {
             "type": [
               "string",
@@ -8898,6 +9051,13 @@
         ],
         "type": "string"
       },
+      "RunLogMode": {
+        "enum": [
+          "redacted",
+          "diagnostic"
+        ],
+        "type": "string"
+      },
       "RunLogsResponse": {
         "properties": {
           "available_attempts": {
@@ -8914,6 +9074,19 @@
             },
             "type": "array"
           },
+          "diagnostic_enabled": {
+            "type": "boolean"
+          },
+          "diagnostic_expired": {
+            "type": "boolean"
+          },
+          "diagnostic_expires_at": {
+            "format": "date-time",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "dropped_count": {
             "format": "uint64",
             "minimum": 0,
@@ -8924,6 +9097,9 @@
               "$ref": "#/components/schemas/RunLogEntry"
             },
             "type": "array"
+          },
+          "mode": {
+            "$ref": "#/components/schemas/RunLogMode"
           },
           "next_cursor": {
             "format": "uint64",
@@ -8953,6 +9129,9 @@
         },
         "required": [
           "run_id",
+          "mode",
+          "diagnostic_enabled",
+          "diagnostic_expired",
           "entries",
           "total_retained",
           "total_matching",
@@ -9027,6 +9206,14 @@
           "max_attempts": {
             "minimum": 1,
             "type": "integer"
+          },
+          "memory_limit_bytes": {
+            "maximum": 4294967295,
+            "minimum": 1048576,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "next_attempt_at": {
             "format": "date-time",
@@ -9712,6 +9899,17 @@
       },
       "StartRunRequest": {
         "properties": {
+          "diagnostic_logging": {
+            "description": "Opt-in diagnostic logging for this run (defaults to false; requires runs:diagnostic_logs).",
+            "type": "boolean"
+          },
+          "diagnostic_reason": {
+            "maxLength": 500,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "partition_count": {
             "maximum": 1024,
             "minimum": 1,
@@ -10005,6 +10203,12 @@
       },
       "TableWatermark": {
         "properties": {
+          "committed_lsn": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "last_delta_rows": {
             "minimum": 0,
             "type": "integer"
@@ -10019,6 +10223,28 @@
           "pipeline_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "publication_name": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "replication_method": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/IncrementalReplicationMethod"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "replication_slot": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "reset_at": {
             "format": "date-time",
@@ -10035,6 +10261,13 @@
           },
           "schema_name": {
             "type": "string"
+          },
+          "slot_lag_bytes": {
+            "minimum": 0,
+            "type": [
+              "integer",
+              "null"
+            ]
           },
           "table_name": {
             "type": "string"
@@ -10432,6 +10665,46 @@
               "null"
             ]
           },
+          "default_rule": {
+            "oneOf": [
+              {
+                "$ref": "#/components/schemas/CsvDefaultRuleParam"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "delimiter": {
+            "maxLength": 1,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "differential_privacy": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "dp_epsilon": {
+            "maximum": 10.0,
+            "minimum": 0.1,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "dp_min_category_count": {
+            "maximum": 10000,
+            "minimum": 2,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "expression": {
             "maxLength": 4096,
             "type": [
@@ -10464,6 +10737,20 @@
             "type": [
               "boolean",
               "null"
+            ]
+          },
+          "index_rules": {
+            "oneOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/CsvIndexRuleParam"
+                },
+                "maxItems": 64,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
             ]
           },
           "keep_last": {
@@ -10660,6 +10947,19 @@
               "null"
             ]
           },
+          "preserve_quotes": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "quote_char": {
+            "maxLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "regex_rules": {
             "oneOf": [
               {
@@ -10692,6 +10992,22 @@
             "exclusiveMinimum": 0,
             "type": [
               "number",
+              "null"
+            ]
+          },
+          "sequence_group": {
+            "maxLength": 64,
+            "minLength": 1,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "sequence_order": {
+            "maximum": 65535,
+            "minimum": 1,
+            "type": [
+              "integer",
               "null"
             ]
           },
@@ -11200,6 +11516,14 @@
               "null"
             ]
           },
+          "memory_limit_bytes": {
+            "maximum": 4294967295,
+            "minimum": 1048576,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
           "name": {
             "type": "string"
           },
@@ -11325,6 +11649,14 @@
           "max_concurrent_partitions": {
             "maximum": 1000,
             "minimum": 1,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "memory_limit_bytes": {
+            "maximum": 4294967295,
+            "minimum": 1048576,
             "type": [
               "integer",
               "null"
@@ -11995,6 +12327,13 @@
           "expires_at"
         ],
         "type": "object"
+      },
+      "WalDeleteMode": {
+        "enum": [
+          "tombstone",
+          "hard_delete"
+        ],
+        "type": "string"
       },
       "WebhookCustomHeader": {
         "additionalProperties": false,
@@ -23357,6 +23696,14 @@
           },
           {
             "in": "query",
+            "name": "mode",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/RunLogMode"
+            }
+          },
+          {
+            "in": "query",
             "name": "partition_id",
             "required": false,
             "schema": {
@@ -23427,7 +23774,7 @@
                 }
               }
             },
-            "description": "Invalid log level filter"
+            "description": "Invalid log mode or log level filter"
           },
           "401": {
             "content": {
@@ -23488,7 +23835,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "List paginated, filtered, redacted structured execution logs for a run (catalog:read)",
+        "summary": "List paginated, filtered structured execution logs for a run (catalog:read; runs:diagnostic_logs + audited when mode=diagnostic)",
         "tags": [
           "runs"
         ]
@@ -23518,6 +23865,14 @@
               ],
               "type": "string"
             }
+          },
+          {
+            "in": "query",
+            "name": "mode",
+            "required": false,
+            "schema": {
+              "$ref": "#/components/schemas/RunLogMode"
+            }
           }
         ],
         "responses": {
@@ -23539,6 +23894,26 @@
               "Content-Disposition": {
                 "description": "Attachment filename (`unbak-run-<short_id>.log` or `.jsonl`)",
                 "schema": {
+                  "type": "string"
+                }
+              },
+              "X-Run-Logs-Diagnostic-Expired": {
+                "description": "`true` if the 24-hour diagnostic retention window expired and diagnostic logs were purged",
+                "schema": {
+                  "enum": [
+                    "true",
+                    "false"
+                  ],
+                  "type": "string"
+                }
+              },
+              "X-Run-Logs-Mode": {
+                "description": "Effective log stream tier (`redacted` or `diagnostic`)",
+                "schema": {
+                  "enum": [
+                    "redacted",
+                    "diagnostic"
+                  ],
                   "type": "string"
                 }
               },
@@ -23623,7 +23998,7 @@
             "bearerAuth": []
           }
         ],
-        "summary": "Download unioned, redacted execution logs across all partition attempts for a run up to 1 MiB (catalog:read)",
+        "summary": "Download unioned execution logs across all partition attempts for a run up to 1 MiB (catalog:read; runs:diagnostic_logs + audited when mode=diagnostic)",
         "tags": [
           "runs"
         ]

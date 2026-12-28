@@ -43,7 +43,8 @@ describe('KeysSecretsScreen', () => {
     expect(notice).not.toHaveTextContent(/keys:manage/i);
 
     const newKeyBtn = screen.getByRole('button', { name: /new key \/ secret/i });
-    expect(newKeyBtn).toBeDisabled();
+    expect(newKeyBtn).not.toBeDisabled();
+    expect(newKeyBtn).toHaveAttribute('aria-disabled', 'true');
     expect(newKeyBtn).toHaveAttribute(
       'title',
       'Creating keys and secrets requires the Admin role.',
@@ -53,16 +54,19 @@ describe('KeysSecretsScreen', () => {
     );
 
     const rotateBtn = screen.getByRole('button', { name: /rotate key patient-token-key/i });
-    expect(rotateBtn).toBeDisabled();
+    expect(rotateBtn).not.toBeDisabled();
+    expect(rotateBtn).toHaveAttribute('aria-disabled', 'true');
     expect(rotateBtn).toHaveAttribute('title', 'Rotating keys requires the Admin role.');
     expect(rotateBtn).toHaveAccessibleDescription('Rotating keys requires the Admin role.');
 
     const editBtn = screen.getByRole('button', { name: /edit secret patient-token-key/i });
-    expect(editBtn).toBeDisabled();
+    expect(editBtn).not.toBeDisabled();
+    expect(editBtn).toHaveAttribute('aria-disabled', 'true');
     expect(editBtn).toHaveAttribute('title', 'Editing keys and secrets requires the Admin role.');
 
     const deleteBtn = screen.getByRole('button', { name: /delete secret patient-token-key/i });
-    expect(deleteBtn).toBeDisabled();
+    expect(deleteBtn).not.toBeDisabled();
+    expect(deleteBtn).toHaveAttribute('aria-disabled', 'true');
     expect(deleteBtn).toHaveAttribute(
       'title',
       'Deleting keys and secrets requires the Admin role.',

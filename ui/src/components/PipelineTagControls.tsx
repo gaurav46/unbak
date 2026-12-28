@@ -34,6 +34,7 @@ import {
   FieldError,
   FormErrorSummary,
   OutlinedButton,
+  SoftDisabledButton,
   TextInput,
 } from './FormControls';
 import { LiveStatusRegion } from './LiveStatusRegion';
@@ -432,11 +433,11 @@ export function InlinePipelineTagPicker({
 
   return (
     <div className="inline-flex">
-      <button
+      <SoftDisabledButton
         ref={triggerRef}
         type="button"
         disabled={!canManage}
-        title={!canManage ? MANAGE_TAGS_DISABLED_REASON : undefined}
+        disabledReason={!canManage ? MANAGE_TAGS_DISABLED_REASON : undefined}
         aria-expanded={open}
         aria-controls={open ? popoverId : undefined}
         aria-haspopup="dialog"
@@ -447,11 +448,11 @@ export function InlinePipelineTagPicker({
           setSearch('');
           setOpen((prev) => !prev);
         }}
-        className="inline-flex items-center gap-1 rounded-full border border-dashed border-outline bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 transition-colors hover:border-indigo-400 hover:text-indigo-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
+        className="inline-flex items-center gap-1 rounded-full border border-dashed border-outline bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600 transition-colors hover:border-indigo-400 hover:text-indigo-700 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
       >
         <Plus className="h-3 w-3" aria-hidden="true" />
         Tag
-      </button>
+      </SoftDisabledButton>
 
       {open &&
         createPortal(
