@@ -7982,7 +7982,7 @@ export const handlers: HttpHandler[] = [
       const warnings = [...colRes.warnings];
       let nextCol: ColumnPreviewResult = colRes;
 
-      if (hasPartition && partitionBy) {
+      if (hasPartition && partitionBy && !dpEnabled) {
         const maxPartitions = colRule.transform_params?.max_partitions ?? 1024;
         const counts = new Map<string, number>();
         for (const row of sourceRows) {

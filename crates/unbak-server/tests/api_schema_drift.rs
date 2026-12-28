@@ -1692,7 +1692,8 @@ async fn preview_schema_changes_for_draft_authoritative_rules_and_apply_parity()
             .unwrap_or_else(|| panic!("missing preview row for {col}"))
     };
 
-    // Direct PHI: default Tokenize, forbids Keep, Generalize, Cast, Noise, Categorical.
+    // Direct PHI: default Tokenize, forbids Keep, Generalize, Cast, FindAndReplace, Noise
+    // (Categorical is conditionally allowed with differential_privacy: true).
     let ssn_row = row_by_col("ssn");
     assert_eq!(ssn_row.classification, Some(ClassificationLabel::PhiDirect));
     assert_eq!(ssn_row.default_action, Some(ColumnAction::Tokenize));
@@ -1704,12 +1705,12 @@ async fn preview_schema_changes_for_draft_authoritative_rules_and_apply_parity()
             ColumnAction::Cast,
             ColumnAction::FindAndReplace,
             ColumnAction::Noise,
-            ColumnAction::Categorical,
         ]
     );
     assert!(ssn_row.editable);
 
-    // Possible PHI (Free Text): default Drop, forbids Keep, Generalize, Cast, Noise, Categorical.
+    // Possible PHI (Free Text): default Drop, forbids Keep, Generalize, Cast, FindAndReplace, Noise
+    // (Categorical is conditionally allowed with differential_privacy: true).
     let notes_row = row_by_col("clinical_notes");
     assert_eq!(
         notes_row.classification,
@@ -1724,7 +1725,6 @@ async fn preview_schema_changes_for_draft_authoritative_rules_and_apply_parity()
             ColumnAction::Cast,
             ColumnAction::FindAndReplace,
             ColumnAction::Noise,
-            ColumnAction::Categorical,
         ]
     );
 

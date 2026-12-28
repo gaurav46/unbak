@@ -1461,7 +1461,10 @@ fn apply_categorical_preview(
         profiler.finish()
     };
 
-    let partition_summary = if partition_by.is_empty() {
+    // Omit exact raw partition counts (`observed_partitions`, `largest_group_size`,
+    // `smallest_group_size`) when differential privacy is enabled so preview
+    // metadata cannot leak un-noised per-partition sizes.
+    let partition_summary = if partition_by.is_empty() || differential_privacy {
         None
     } else {
         let stats = profile.partition_stats();
@@ -8092,6 +8095,126 @@ mod tests {
                 .any(|w| w.contains("suppressed all categories") && w.contains("tokenize")),
             "expected all-suppressed warning, got {:?}",
             col.warnings
+        );
+    }
+
+    #[test]
+    fn preview_categorical_dp_omits_raw_partition_summary() {
+        let mut ctx = sample_context(PolicyEnvironment::LowerEnv);
+        let mut rows: Vec<Vec<Option<String>>> = Vec::new();
+        for i in 0..40 {
+            let group = if i < 20 { "CARDIOLOGY" } else { "ONCOLOGY" };
+            rows.push(vec![Some(group.to_owned()), Some("COMMON_DX".to_owned())]);
+        }
+        let shared = Arc::new(StoredTableSampleRows {
+            columns: vec!["dept".to_owned(), "diagnosis_category".to_owned()],
+            rows: Sensitive::new(Zeroizing::new(rows)),
+        });
+        ctx.table_rows = Some(TableCachedRows::from_shared(
+            PreviewSampleSource::CatalogUnmasked,
+            shared,
+        ));
+        ctx.catalog_columns = BTreeMap::from([
+            (
+                "dept".to_owned(),
+                CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    name: "dept".to_owned(),
+                    ordinal: 0,
+                    native_type: "varchar(64)".to_owned(),
+                    logical_type: "utf8".to_owned(),
+                    nullable: false,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: None,
+                    description: None,
+                },
+            ),
+            (
+                "diagnosis_category".to_owned(),
+                CatalogColumnDto {
+                    id: Uuid::new_v4(),
+                    name: "diagnosis_category".to_owned(),
+                    ordinal: 1,
+                    native_type: "varchar(64)".to_owned(),
+                    logical_type: "utf8".to_owned(),
+                    nullable: true,
+                    is_primary_key: false,
+                    unsupported_reason: None,
+                    classification_label: Some("phi.direct".to_owned()),
+                    description: None,
+                },
+            ),
+        ]);
+
+        let req = PolicyPreviewRequest {
+            snapshot_id: None,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "dbo".to_owned(),
+                table_name: "patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: None,
+                columns: vec![
+                    PolicyColumnRule {
+                        column: "dept".to_owned(),
+                        classification: None,
+                        action: ColumnAction::Keep,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: None,
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    },
+                    PolicyColumnRule {
+                        column: "diagnosis_category".to_owned(),
+                        classification: Some(ClassificationLabel::PhiDirect),
+                        action: ColumnAction::Categorical,
+                        entity_type: None,
+                        key_name: None,
+                        transform_params: Some(TransformParams {
+                            partition_by: Some(vec!["dept".to_owned()]),
+                            max_partitions: Some(2),
+                            differential_privacy: Some(true),
+                            dp_epsilon: Some(FiniteF64::new(1.0).expect("finite")),
+                            dp_min_category_count: Some(15),
+                            ..Default::default()
+                        }),
+                        preset_id: None,
+                        comment: None,
+                        fk_override: false,
+                    },
+                ],
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: true,
+            reason: Some("dp partitioned preview verification".to_owned()),
+        };
+
+        let resp = execute_policy_preview(&req, &ctx).expect("partitioned DP preview succeeds");
+        let col = resp
+            .columns
+            .iter()
+            .find(|c| c.column == "diagnosis_category")
+            .expect("diagnosis_category result");
+        assert!(
+            col.partition_summary.is_none(),
+            "exact raw partition_summary must be omitted when differential_privacy is true, got {:?}",
+            col.partition_summary
+        );
+        assert!(
+            !col.warnings.iter().any(|w| w.contains("max_partitions")),
+            "partition count warning must not leak observed_partitions under DP: {:?}",
+            col.warnings
+        );
+        assert!(
+            col.dp_summary.is_some(),
+            "dp_summary must still be populated for partitioned DP preview"
         );
     }
 }
