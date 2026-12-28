@@ -177,6 +177,7 @@ pub(crate) fn generalize_zip3_bytes(value: &str) -> [u8; 3] {
 ///
 /// Extracts the first 3 ASCII digits; if fewer than 3 digits exist or the 3-digit prefix is in
 /// [`HIPAA_LOW_POP_ZIP3`], returns `"000"`.
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn generalize_zip3_safe_harbor(value: &str) -> String {
     let zip3 = generalize_zip3_bytes(value);

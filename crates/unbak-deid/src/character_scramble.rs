@@ -64,6 +64,7 @@ impl Drop for ScrambleScratch {
 impl ZeroizeOnDrop for ScrambleScratch {}
 
 impl ScrambleScratch {
+    #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn with_capacity(cap: usize) -> Self {
         Self {
             out: String::with_capacity(cap),
@@ -272,6 +273,7 @@ pub(crate) fn character_scramble_str_into(
 ///
 /// # Errors
 /// Returns [`DeidError::RngFailed`] if the OS CSPRNG fails in unkeyed mode.
+#[cfg(any(test, feature = "test-support"))]
 pub fn character_scramble_str(
     value: &str,
     preserve_case: bool,

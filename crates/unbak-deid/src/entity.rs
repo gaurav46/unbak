@@ -527,6 +527,7 @@ impl<'a> EntityKeyColumn<'a> {
 ///
 /// # Errors
 /// Returns [`DeidError::MissingColumn`] or [`DeidError::UnsupportedType`].
+#[cfg(any(test, feature = "test-support"))]
 pub fn extract_entity_keys(
     batch: &RecordBatch,
     key_column: &str,
@@ -602,6 +603,7 @@ fn get_utf8_value<O: OffsetSizeTrait>(arr: &GenericStringArray<O>, row: usize) -
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn extract_utf8_keys<O: OffsetSizeTrait>(
     arr: &dyn Array,
     key_column: &str,
@@ -615,6 +617,7 @@ fn extract_utf8_keys<O: OffsetSizeTrait>(
 }
 
 /// Encode bytes as lowercase hexadecimal.
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn encode_hex_lower(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);

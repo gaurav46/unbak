@@ -48,18 +48,26 @@ pub use categorical::{
     CategoricalPartitionStats, CategoricalProfile, CategoricalProfiler, WeightedCategoryTable,
     categorical_array, categorical_array_partitioned, custom_categorical_array,
 };
-pub use character_scramble::{character_scramble_array, character_scramble_str};
+pub use character_scramble::character_scramble_array;
+#[cfg(any(test, feature = "test-support"))]
+pub use character_scramble::character_scramble_str;
 pub use constant::constant_array;
 pub use date_shift::{
-    DEFAULT_REFERENCE_DATE_DAYS, MICROS_PER_DAY, NANOS_PER_DAY, civil_from_days,
-    compute_entity_day_offset, compute_entity_day_offset_opt, date_shift_array, days_from_civil,
-    is_age_over_89, safe_harbor_over_89_bucket_day,
+    DEFAULT_REFERENCE_DATE_DAYS, MICROS_PER_DAY, NANOS_PER_DAY, civil_from_days, date_shift_array,
+    days_from_civil,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use date_shift::{
+    compute_entity_day_offset, compute_entity_day_offset_opt, is_age_over_89,
+    safe_harbor_over_89_bucket_day,
+};
+#[cfg(any(test, feature = "test-support"))]
+pub use entity::extract_entity_keys;
 pub use entity::{
     DOMAIN_CATEGORICAL, DOMAIN_CHAR_SCRAMBLE, DOMAIN_CUSTOM_CATEGORICAL, DOMAIN_DATE_SHIFT,
     DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_NOISE, DOMAIN_RANDOM_NUMBER,
     DOMAIN_RANDOM_NUMBER_REF, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG,
-    EntityLinkMap, extract_entity_keys, hmac_sha256_framed,
+    EntityLinkMap, hmac_sha256_framed,
 };
 pub use error::{DeidError, Result};
 pub use fake::fake_array_with_link_group;
@@ -70,9 +78,10 @@ pub use find_and_replace::{
 };
 pub use noise::noise_array;
 pub use random_number::random_number_array;
+#[cfg(any(test, feature = "test-support"))]
+pub use redact::generalize_zip3_safe_harbor;
 pub use redact::{
-    HIPAA_LOW_POP_ZIP3, cast_array, generalize_array, generalize_zip3_safe_harbor, null_array,
-    redact_array, redact_str,
+    HIPAA_LOW_POP_ZIP3, cast_array, generalize_array, null_array, redact_array, redact_str,
 };
 pub use regex_mask::regex_mask_array;
 pub use semi_structured::{
@@ -81,10 +90,12 @@ pub use semi_structured::{
 pub use sequential::{
     SequentialCounter, sequential_integer_array, sequential_integer_array_with_counter,
 };
-pub use template::{
-    MAX_RENDERED_TEMPLATE_BYTES, MAX_SPLIT_PARTS, evaluate_template_array, evaluate_template_row,
-};
-pub use tokenize::{tokenize_array, tokenize_str};
+#[cfg(any(test, feature = "test-support"))]
+pub use template::evaluate_template_array;
+pub use template::{MAX_RENDERED_TEMPLATE_BYTES, MAX_SPLIT_PARTS, evaluate_template_row};
+pub use tokenize::tokenize_array;
+#[cfg(any(test, feature = "test-support"))]
+pub use tokenize::tokenize_str;
 pub use transform::DeidTransform;
 pub use unbak_policy::AGGREGATE_INJECTED_METADATA_KEY;
 
