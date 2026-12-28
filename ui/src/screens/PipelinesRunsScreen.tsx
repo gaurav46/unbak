@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
   type Dispatch,
+  type FocusEvent,
   type ReactNode,
   type RefObject,
   type SetStateAction,
@@ -16,13 +17,7 @@ import {
 } from 'react';
 import { flushSync } from 'react-dom';
 import { useQueryClient } from '@tanstack/react-query';
-import {
-  defaultRangeExtractor,
-  useVirtualizer,
-  useWindowVirtualizer,
-  type Range,
-  type Virtualizer,
-} from '@tanstack/react-virtual';
+import { useVirtualizer, useWindowVirtualizer, type Virtualizer } from '@tanstack/react-virtual';
 import {
   Activity,
   ChartColumn,
@@ -210,7 +205,11 @@ import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFo
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 import { usePendingSet } from '../lib/usePendingSet';
 import { useSubmissionLock } from '../lib/useSubmissionLock';
-import { observeElementRectWithFallback, observeWindowRectWithFallback } from '../lib/virtualizer';
+import {
+  createPinnedRangeExtractor,
+  observeElementRectWithFallback,
+  observeWindowRectWithFallback,
+} from '../lib/virtualizer';
 import {
   DEFAULT_PRESET_CRON,
   SCHEDULE_INTERVAL_PRESETS,
@@ -779,17 +778,6 @@ export function PipelinesRunsScreen({
     [selectedPolicyId, onClearPolicy],
   );
 
-  const handleOpenWizard = useCallback(() => {
-    setShowCreate(false);
-    if (onUpdateWizardParams) {
-      onUpdateWizardParams({ wizard: 'setup' });
-    } else if (onNavigate) {
-      onNavigate({ screen: 'pipelines', params: { wizard: 'setup' } });
-    } else {
-      setLocalWizardOpen(true);
-    }
-  }, [onUpdateWizardParams, onNavigate]);
-
   const handleUpdateWizardRouteParams = useCallback(
     (patch: PipelineWizardParamsUpdate) => {
       onUpdateWizardParams?.({ wizard: 'setup', ...patch });
@@ -938,6 +926,21 @@ export function PipelinesRunsScreen({
     },
     [onRequestNavigation],
   );
+
+  const handleOpenWizard = useCallback(() => {
+    runWithNavigationGuard(() => {
+      setShowCreate(false);
+      setEditingPipelineId(null);
+      setEditingScheduleId(null);
+      if (onUpdateWizardParams) {
+        onUpdateWizardParams({ wizard: 'setup' });
+      } else if (onNavigate) {
+        onNavigate({ screen: 'pipelines', params: { wizard: 'setup' } });
+      } else {
+        setLocalWizardOpen(true);
+      }
+    });
+  }, [runWithNavigationGuard, onUpdateWizardParams, onNavigate]);
 
   const applyPipelineFilterChange = useCallback(
     (nextFilters: PipelineFilterCriteria, apply: () => void) => {
@@ -1584,13 +1587,37 @@ export function PipelinesRunsScreen({
                             )
                           }
                           onToggleTag={handleToggleTagFilter}
-                          onClearTags={() => setSelectedTagIds([])}
-                          onResetPopoverFilters={() => {
-                            setConnectionFilter('');
-                            setSinkFilter('');
-                            setPipelineScheduleFilter('');
-                            setSelectedTagIds([]);
-                          }}
+                          onClearTags={() =>
+                            applyPipelineFilterChange(
+                              {
+                                search: pipelineSearch,
+                                scheduleStatus: pipelineScheduleFilter,
+                                healthStatus: healthStatusFilter,
+                                connectionId: effectiveConnectionFilter,
+                                sinkId: effectiveSinkFilter,
+                                tagIds: [],
+                              },
+                              () => setSelectedTagIds([]),
+                            )
+                          }
+                          onResetPopoverFilters={() =>
+                            applyPipelineFilterChange(
+                              {
+                                search: pipelineSearch,
+                                scheduleStatus: '',
+                                healthStatus: healthStatusFilter,
+                                connectionId: '',
+                                sinkId: '',
+                                tagIds: [],
+                              },
+                              () => {
+                                setConnectionFilter('');
+                                setSinkFilter('');
+                                setPipelineScheduleFilter('');
+                                setSelectedTagIds([]);
+                              },
+                            )
+                          }
                           onOpenManageTags={handleOpenManageTags}
                         />
                         {hasPipelineFilters && filteredPipelines.length > 0 && (
@@ -3031,6 +3058,7 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
   const lastWidthRef = useRef<number | null>(null);
   const [scrollMargin, setScrollMargin] = useState(0);
   const [isTwoColumn, setIsTwoColumn] = useState<boolean>(readIsTwoColumnViewport);
+  const [focusedPipelineId, setFocusedPipelineId] = useState<string | null>(null);
 
   useEffect(() => {
     const syncViewportColumns = () => {
@@ -3061,7 +3089,12 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
   );
 
   const pinnedRowIndices = useMemo(() => {
-    if (!editingPipelineId && !editingScheduleId && expandedStatusPipelineIds.size === 0) {
+    if (
+      !editingPipelineId &&
+      !editingScheduleId &&
+      !focusedPipelineId &&
+      expandedStatusPipelineIds.size === 0
+    ) {
       return [];
     }
     const indices: number[] = [];
@@ -3073,6 +3106,7 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
           (pipe) =>
             pipe.id === editingPipelineId ||
             pipe.id === editingScheduleId ||
+            pipe.id === focusedPipelineId ||
             expandedStatusPipelineIds.has(pipe.id),
         )
       ) {
@@ -3080,22 +3114,36 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
       }
     }
     return indices;
-  }, [visualRows, editingPipelineId, editingScheduleId, expandedStatusPipelineIds]);
+  }, [
+    visualRows,
+    editingPipelineId,
+    editingScheduleId,
+    focusedPipelineId,
+    expandedStatusPipelineIds,
+  ]);
 
-  const rangeExtractor = useCallback(
-    (range: Range) => {
-      const base = defaultRangeExtractor(range);
-      if (pinnedRowIndices.length === 0) return base;
-      const merged = new Set<number>(base);
-      for (const index of pinnedRowIndices) {
-        if (index >= 0 && index < range.count) {
-          merged.add(index);
-        }
-      }
-      return Array.from(merged).sort((a, b) => a - b);
-    },
+  const rangeExtractor = useMemo(
+    () => createPinnedRangeExtractor(() => pinnedRowIndices),
     [pinnedRowIndices],
   );
+
+  const handleFocusCapture = useCallback((event: FocusEvent<HTMLDivElement>) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const cardWrapper = target.closest<HTMLElement>('[role="listitem"][data-pipeline-id]');
+    if (!cardWrapper || !gridRef.current?.contains(cardWrapper)) return;
+    const pipelineId = cardWrapper.getAttribute('data-pipeline-id');
+    if (pipelineId) {
+      setFocusedPipelineId(pipelineId);
+    }
+  }, []);
+
+  const handleBlurCapture = useCallback((event: FocusEvent<HTMLDivElement>) => {
+    const nextTarget = event.relatedTarget;
+    if (!(nextTarget instanceof Node) || !gridRef.current?.contains(nextTarget)) {
+      setFocusedPipelineId(null);
+    }
+  }, []);
 
   const virtualizer = useWindowVirtualizer({
     count: visualRows.length,
@@ -3234,6 +3282,8 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
       aria-label="Pipelines"
       data-testid="virtualized-pipelines-grid"
       data-scroll-margin={scrollMargin}
+      onFocusCapture={handleFocusCapture}
+      onBlurCapture={handleBlurCapture}
       style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative' }}
     >
       {virtualItems.flatMap((virtualRow) => {
@@ -3253,6 +3303,7 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
               role="listitem"
               aria-setsize={pipelines.length}
               aria-posinset={rowStartIndex + colIndex + 1}
+              data-pipeline-id={pipe.id}
               data-index={isPrimaryInRow ? virtualRow.index : undefined}
               data-row-index={virtualRow.index}
               data-row-kind={row.kind}

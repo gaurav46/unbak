@@ -15951,16 +15951,27 @@ describe('PipelinesRunsScreen', () => {
       await user.clear(nameInput);
       await user.type(nameInput, 'pipeline-pin-001-unsaved');
 
+      // Focus a control inside a second row (row 1, pipeline index 2) so both active-editor and focused rows are pinned.
+      const thirdCard = screen.getByTestId(`pipeline-card-${thirdId}`);
+      const thirdEditBtn = within(thirdCard).getByRole('button', { name: 'Edit pipeline-pin-003' });
+      act(() => {
+        thirdEditBtn.focus();
+      });
+      expect(document.activeElement).toBe(thirdEditBtn);
+
       // Scroll far past PIPELINE_GRID_OVERSCAN rows.
       scrollToOffset(4000);
 
+      const fifthId = manyPipelines[4]!.id;
       await waitFor(() => {
-        expect(screen.queryByTestId(`pipeline-card-${thirdId}`)).not.toBeInTheDocument();
+        expect(screen.queryByTestId(`pipeline-card-${fifthId}`)).not.toBeInTheDocument();
       });
 
-      // Pinned row 0 stays mounted exactly once at its virtual translateY offset with unsaved input intact.
+      // Both the active edited row 0 and the focused row 1 stay mounted with focus and draft intact.
       const matchingFirstCards = screen.getAllByTestId(`pipeline-card-${firstId}`);
       expect(matchingFirstCards).toHaveLength(1);
+      expect(screen.getAllByTestId(`pipeline-card-${thirdId}`)).toHaveLength(1);
+      expect(document.activeElement).toBe(thirdEditBtn);
       const pinnedRowWrapper = matchingFirstCards[0]!.closest(
         '[data-row-index="0"]',
       ) as HTMLElement;
@@ -15969,6 +15980,14 @@ describe('PipelinesRunsScreen', () => {
       expect(within(matchingFirstCards[0]!).getByLabelText(/pipeline name/i)).toHaveValue(
         'pipeline-pin-001-unsaved',
       );
+
+      // Move focus outside the grid so row 1 unmounts on scroll while row 0 remains pinned for EditPipelineForm.
+      act(() => {
+        thirdEditBtn.blur();
+      });
+      await waitFor(() => {
+        expect(screen.queryByTestId(`pipeline-card-${thirdId}`)).not.toBeInTheDocument();
+      });
 
       // Scroll back to top, cancel EditPipelineForm, and test InlineScheduleEditor pinning.
       scrollToOffset(0);
@@ -16187,7 +16206,20 @@ describe('PipelinesRunsScreen', () => {
       'clinical-unsaved-draft',
     );
 
-    // 3. Search filter excluding the edited pipeline triggers UnsavedChangesDialog; Stay keeps search empty.
+    // 3. Opening Guided Setup wizard triggers UnsavedChangesDialog; Stay preserves edits.
+    await user.click(screen.getByRole('button', { name: /guided setup/i }));
+    const wizardDialog = await screen.findByRole('dialog', { name: /unsaved pipeline changes/i });
+    await user.click(within(wizardDialog).getByRole('button', { name: /stay/i }));
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /unsaved pipeline changes/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(within(clinicalCard).getByLabelText(/pipeline name/i)).toHaveValue(
+      'clinical-unsaved-draft',
+    );
+
+    // 4. Search filter excluding the edited pipeline triggers UnsavedChangesDialog; Stay keeps search empty.
     const searchInput = screen.getByRole('searchbox', { name: /search pipelines/i });
     await user.type(searchInput, 'z');
     const filterDialog = await screen.findByRole('dialog', { name: /unsaved pipeline changes/i });
@@ -16258,13 +16290,28 @@ describe('PipelinesRunsScreen', () => {
 
   it('registers WorkspaceDirtyGuard for InlineScheduleEditor and supports Save & continue and Discard changes', async () => {
     const user = userEvent.setup();
+    let lastSchedulePayload: Record<string, unknown> | null = null;
+    server.use(
+      http.patch(`${API_BASE}/pipelines/:id/schedule`, async ({ request, params }) => {
+        lastSchedulePayload = (await request.json()) as Record<string, unknown>;
+        const state = createInitialMockState();
+        const existing = state.pipelines.find((p) => p.id === params.id) ?? state.pipelines[0]!;
+        return HttpResponse.json({
+          ...existing,
+          memory_limit_bytes:
+            typeof lastSchedulePayload.memory_limit_bytes === 'number'
+              ? lastSchedulePayload.memory_limit_bytes
+              : null,
+        });
+      }),
+    );
     renderAppAs('riley.operator', 'pipelines');
 
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     const clinicalCard = screen.getByTestId(`pipeline-card-${PIPELINE_CLINICAL}`);
     const claimsCard = screen.getByTestId(`pipeline-card-${PIPELINE_CLAIMS}`);
 
-    // Open InlineScheduleEditor, edit warning count, and switch targets via Save & continue.
+    // Open InlineScheduleEditor, edit Memory budget (MiB), and switch targets via Save & continue.
     await user.click(
       within(clinicalCard).getByRole('button', {
         name: /^(add|edit) schedule for clinical-lowerenv-to-clickhouse$/i,
@@ -16273,9 +16320,9 @@ describe('PipelinesRunsScreen', () => {
     const scheduleForm = within(clinicalCard).getByRole('form', {
       name: /edit schedule for clinical-lowerenv-to-clickhouse/i,
     });
-    const warnCountInput = within(scheduleForm).getByLabelText(/warn after failures/i);
-    await user.clear(warnCountInput);
-    await user.type(warnCountInput, '15');
+    const memoryBudgetInput = within(scheduleForm).getByLabelText(/memory budget \(mib\)/i);
+    await user.clear(memoryBudgetInput);
+    await user.type(memoryBudgetInput, '512');
 
     await user.click(
       within(claimsCard).getByRole('button', { name: 'Edit claims-to-iceberg-lake' }),
@@ -16287,6 +16334,9 @@ describe('PipelinesRunsScreen', () => {
       expect(
         screen.queryByRole('dialog', { name: /unsaved schedule changes/i }),
       ).not.toBeInTheDocument();
+    });
+    expect(lastSchedulePayload).toMatchObject({
+      memory_limit_bytes: 512 * 1024 * 1024,
     });
     await within(screen.getByTestId(`pipeline-card-${PIPELINE_CLAIMS}`)).findByRole('form', {
       name: /edit pipeline/i,

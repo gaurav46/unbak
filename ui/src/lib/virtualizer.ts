@@ -1,4 +1,49 @@
-import type { Key, Rect, Virtualizer } from '@tanstack/react-virtual';
+import {
+  defaultRangeExtractor,
+  type Key,
+  type Range,
+  type Rect,
+  type Virtualizer,
+} from '@tanstack/react-virtual';
+
+/**
+ * Returns a `@tanstack/react-virtual` `rangeExtractor` that delegates to
+ * `defaultRangeExtractor` and ensures every valid pinned index remains
+ * included in ascending order without duplicates.
+ */
+export function createPinnedRangeExtractor(
+  getPinnedIndices: () => Iterable<number | null | undefined>,
+): (range: Range) => number[] {
+  return (range) => {
+    if (range.count <= 0) {
+      return [];
+    }
+    const indexes = defaultRangeExtractor(range);
+    let merged: Set<number> | null = null;
+    for (const pinnedIndex of getPinnedIndices()) {
+      if (
+        pinnedIndex === null ||
+        pinnedIndex === undefined ||
+        !Number.isInteger(pinnedIndex) ||
+        pinnedIndex < 0 ||
+        pinnedIndex >= range.count
+      ) {
+        continue;
+      }
+      if (merged === null) {
+        if (indexes.includes(pinnedIndex)) {
+          continue;
+        }
+        merged = new Set<number>(indexes);
+      }
+      merged.add(pinnedIndex);
+    }
+    if (merged === null) {
+      return indexes;
+    }
+    return Array.from(merged).sort((a, b) => a - b);
+  };
+}
 
 /**
  * Observes a virtualizer scroll element's bounding box, falling back per axis
