@@ -1056,8 +1056,14 @@ fn enforce_lower_env_rule(
             | ColumnRule::Noise { .. } => true,
             ColumnRule::Continuous {
                 differential_privacy,
+                epsilon,
+                min_partition_size,
                 ..
-            } => !*differential_privacy,
+            } => !crate::model::is_lower_env_continuous_dp_allowed(
+                *differential_privacy,
+                epsilon.map(crate::model::FiniteF64::get),
+                *min_partition_size,
+            ),
             ColumnRule::Redact { keep_last, .. } => *keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST,
             ColumnRule::JsonMask {
                 path_rules,
@@ -1084,11 +1090,8 @@ fn enforce_lower_env_rule(
             | ColumnRule::Redact { .. }
             | ColumnRule::Generalize { .. }
             | ColumnRule::Categorical { .. }
+            | ColumnRule::Continuous { .. }
             | ColumnRule::Noise { .. } => true,
-            ColumnRule::Continuous {
-                differential_privacy,
-                ..
-            } => !*differential_privacy,
             ColumnRule::JsonMask {
                 path_rules,
                 on_parse_error,

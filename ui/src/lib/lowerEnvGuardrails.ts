@@ -8,9 +8,16 @@ import type {
 import { POLICY_COLUMN_ACTIONS } from './policyJson';
 import { isLowerEnvLeafActionBlocked, MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST } from './transformParams';
 
+const MIN_CONTINUOUS_EPSILON = 0.1;
+const MAX_LOWER_ENV_CONTINUOUS_EPSILON = 2.0;
+const DEFAULT_CONTINUOUS_EPSILON = 1.0;
+const MAX_CONTINUOUS_PARTITION_SIZE = 10_000;
+const MIN_LOWER_ENV_CONTINUOUS_PARTITION_SIZE = 25;
+const DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE = 25;
+
 /**
  * Authoritative lower-env forbidden actions per classification label, mirroring
- * `is_lower_env_action_forbidden` and `forbidden_actions_for_column` in
+ * `is_lower_env_action_forbidden_with_params` and `forbidden_actions_for_column` in
  * `crates/unbak-server/src/store.rs` and `enforce_lower_env_rule` in
  * `crates/unbak-policy/src/compiler.rs`.
  */
@@ -21,13 +28,29 @@ export function isLowerEnvActionForbidden(
   transformParams?: TransformParams | null,
 ): boolean {
   if (environment !== 'lower-env' || !label) return false;
-  if (action === 'continuous' && transformParams !== undefined) {
-    if (label === 'phi.direct' || label === 'free_text_possible_phi' || label === 'secret') {
-      return transformParams?.differential_privacy !== true;
-    }
-    return false;
-  }
   if (label === 'phi.direct' || label === 'free_text_possible_phi') {
+    if (action === 'continuous') {
+      if (transformParams?.differential_privacy !== true) {
+        return true;
+      }
+      const eps = transformParams.epsilon ?? DEFAULT_CONTINUOUS_EPSILON;
+      const minPart = transformParams.min_partition_size ?? DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE;
+      if (
+        !Number.isFinite(eps) ||
+        eps < MIN_CONTINUOUS_EPSILON ||
+        eps > MAX_LOWER_ENV_CONTINUOUS_EPSILON
+      ) {
+        return true;
+      }
+      if (
+        !Number.isInteger(minPart) ||
+        minPart < MIN_LOWER_ENV_CONTINUOUS_PARTITION_SIZE ||
+        minPart > MAX_CONTINUOUS_PARTITION_SIZE
+      ) {
+        return true;
+      }
+      return false;
+    }
     return (
       action === 'keep' ||
       action === 'generalize' ||
@@ -43,7 +66,8 @@ export function isLowerEnvActionForbidden(
       action === 'generalize' ||
       action === 'cast' ||
       action === 'noise' ||
-      action === 'categorical'
+      action === 'categorical' ||
+      action === 'continuous'
     );
   }
   return false;
@@ -143,8 +167,8 @@ export function getLowerEnvForbiddenActionReason(
   }
   if (action === 'continuous') {
     return label === 'secret'
-      ? 'Blocked in lower-env: enable Differential privacy for continuous on secret'
-      : 'Blocked in lower-env: enable Differential privacy for continuous on direct PHI';
+      ? 'Blocked in lower-env: continuous synthesis is not allowed for secret'
+      : 'Blocked in lower-env: enable Differential privacy (epsilon <= 2.0, min_partition_size >= 25) for continuous on direct PHI';
   }
   const labelText = label ?? 'sensitive';
   return `Blocked in lower-env: \`${action}\` is not allowed for ${labelText}`;

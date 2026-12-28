@@ -4013,6 +4013,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
                 | ColumnAction::Redact
                 | ColumnAction::Generalize
                 | ColumnAction::Categorical
+                | ColumnAction::Continuous
                 | ColumnAction::Noise
         ),
         ClassificationLabel::PhiQuasi
@@ -4025,9 +4026,10 @@ pub(crate) const fn is_lower_env_action_forbidden(
 /// Check whether `action` (together with optional `transform_params`) is forbidden for a column
 /// with `label` in a `lower-env` policy.
 ///
-/// In addition to [`is_lower_env_action_forbidden`], non-DP `continuous` is blocked on
-/// `phi.direct`, `free_text_possible_phi`, and `secret`, whereas DP-enabled `continuous`
-/// (`differential_privacy == Some(true)`) is allowed.
+/// In addition to [`is_lower_env_action_forbidden`] (which unconditionally blocks `continuous` on
+/// `secret`), `continuous` on `phi.direct` and `free_text_possible_phi` is blocked unless
+/// `differential_privacy == Some(true)` with `epsilon <= MAX_LOWER_ENV_CONTINUOUS_EPSILON` and
+/// `min_partition_size >= MIN_LOWER_ENV_CONTINUOUS_PARTITION_SIZE`.
 #[must_use]
 pub(crate) fn is_lower_env_action_forbidden_with_params(
     label: ClassificationLabel,
@@ -4040,12 +4042,16 @@ pub(crate) fn is_lower_env_action_forbidden_with_params(
     if action == ColumnAction::Continuous
         && matches!(
             label,
-            ClassificationLabel::PhiDirect
-                | ClassificationLabel::FreeTextPossiblePhi
-                | ClassificationLabel::Secret
+            ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi
         )
     {
-        return params.and_then(|p| p.differential_privacy) != Some(true);
+        return !unbak_policy::is_lower_env_continuous_dp_allowed(
+            params.and_then(|p| p.differential_privacy).unwrap_or(false),
+            params
+                .and_then(|p| p.epsilon)
+                .map(unbak_policy::FiniteF64::get),
+            params.and_then(|p| p.min_partition_size),
+        );
     }
     false
 }
@@ -4227,8 +4233,10 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     col.action,
                     col.transform_params.as_ref(),
                 ) {
-                    let dp_hint = if col.action == ColumnAction::Continuous {
-                        " unless `transform_params.differential_privacy: true` is enabled"
+                    let dp_hint = if col.action == ColumnAction::Continuous
+                        && label != ClassificationLabel::Secret
+                    {
+                        " unless `transform_params.differential_privacy: true` with `epsilon <= 2.0` and `min_partition_size >= 25` is configured"
                     } else {
                         ""
                     };
@@ -4705,9 +4713,14 @@ fn validate_table_template_dag(
                     "{desc} cannot reference dropped sibling column `{dep}`"
                 )));
             }
+            let dep_params = table
+                .columns
+                .iter()
+                .find(|c| c.column == *dep)
+                .and_then(|c| c.transform_params.as_ref());
             if environment == PolicyEnvironment::LowerEnv
                 && let Some(label) = dep_label
-                && is_lower_env_action_forbidden(label, dep_action)
+                && is_lower_env_action_forbidden_with_params(label, dep_action, dep_params)
             {
                 return Err(ServerError::Validation(format!(
                     "{desc} cannot reference sibling column `{dep}` ({}) with unsafe lower-env action `{}`",

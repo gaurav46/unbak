@@ -132,6 +132,15 @@ pub enum DeidError {
         max_partitions: usize,
     },
 
+    /// Invalid Differential Privacy configuration or overflowing noise scale.
+    #[error("invalid differential privacy configuration on column `{column}`: {reason}")]
+    InvalidDpConfig {
+        /// Column name (or link group label).
+        column: String,
+        /// Static validation reason (never embeds raw data).
+        reason: &'static str,
+    },
+
     /// Template rendering or intermediate filter expansion exceeded the per-row byte limit.
     #[error(
         "template output byte limit ({max_bytes}) exceeded on column `{column}` at row {row_index}"

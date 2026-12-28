@@ -2058,7 +2058,7 @@ fn continuous_policy_compilation_and_guardrails() {
                     max: Some(unbak_policy::FiniteF64::new(300_000.0).unwrap()),
                     differential_privacy: true,
                     epsilon: Some(unbak_policy::FiniteF64::new(1.0).unwrap()),
-                    min_partition_size: Some(10),
+                    min_partition_size: Some(25),
                     consistent: true,
                     key_ref: Some("k-cont".to_owned()),
                     consistent_with: None,
@@ -2075,7 +2075,7 @@ fn continuous_policy_compilation_and_guardrails() {
                     max: Some(unbak_policy::FiniteF64::new(80_000.0).unwrap()),
                     differential_privacy: true,
                     epsilon: Some(unbak_policy::FiniteF64::new(1.0).unwrap()),
-                    min_partition_size: Some(10),
+                    min_partition_size: Some(25),
                     consistent: true,
                     key_ref: Some("k-cont".to_owned()),
                     consistent_with: None,
@@ -2086,6 +2086,44 @@ fn continuous_policy_compilation_and_guardrails() {
     );
     let plan = PolicyCompiler::compile(&valid_dp, &tbl, &cls_direct).expect("valid DP continuous");
     assert!(plan.required_key_refs.contains("k-cont"));
+
+    // Lower-env guardrail unconditionally blocks continuous on `secret` even with valid DP.
+    let mut cls_secret = cls_direct.clone();
+    cls_secret.insert("salary".to_owned(), ClassificationLabel::Secret);
+    assert!(matches!(
+        PolicyCompiler::compile(&valid_dp, &tbl, &cls_secret).unwrap_err(),
+        PolicyError::LowerEnvKeepForbidden { .. }
+    ));
+
+    // Lower-env guardrail blocks weak DP continuous (epsilon > 2.0 or min_partition_size < 25)
+    // on phi.direct.
+    let weak_dp = make_policy(
+        EnvironmentTag::LowerEnv,
+        vec![
+            ColumnPolicy::new("emp_id", ColumnRule::Keep),
+            ColumnPolicy::new(
+                "salary",
+                ColumnRule::Continuous {
+                    link_group: None,
+                    partition_by: vec![],
+                    max_partitions: None,
+                    min: Some(unbak_policy::FiniteF64::new(0.0).unwrap()),
+                    max: Some(unbak_policy::FiniteF64::new(100.0).unwrap()),
+                    differential_privacy: true,
+                    epsilon: Some(unbak_policy::FiniteF64::new(5.0).unwrap()),
+                    min_partition_size: Some(25),
+                    consistent: false,
+                    key_ref: None,
+                    consistent_with: None,
+                    preserve_nulls: true,
+                },
+            ),
+        ],
+    );
+    assert!(matches!(
+        PolicyCompiler::compile(&weak_dp, &tbl, &cls_direct).unwrap_err(),
+        PolicyError::LowerEnvKeepForbidden { .. }
+    ));
 
     // Lower-env guardrail blocks non-DP continuous on phi.direct.
     let blocked_non_dp = make_policy(

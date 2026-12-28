@@ -29,7 +29,7 @@ use arrow_array::types::{
 };
 use arrow_array::{Array, ArrayRef, ArrowPrimitiveType, Decimal128Array, PrimitiveArray};
 use arrow_schema::DataType;
-use unbak_core::SecretBytes;
+use unbak_core::{BudgetPermit, ByteBudget, SecretBytes};
 use unbak_policy::{
     DEFAULT_CONTINUOUS_EPSILON, DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE,
     DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityType,
@@ -47,6 +47,7 @@ use crate::entity::{
 use crate::error::{DeidError, Result};
 
 const DEFAULT_DP_CLIP_HALF_RANGE: f64 = 1_000_000.0;
+const DEFAULT_CONTINUOUS_PROFILER_BUDGET_BYTES: usize = 64 * 1024 * 1024;
 
 /// Scrubbed pairwise correlation between two linked columns in a finalized [`ContinuousProfile`].
 #[derive(Debug, Clone, PartialEq)]
@@ -148,6 +149,17 @@ impl PartitionAccumulator {
         }
     }
 
+    fn estimated_bytes(dim: usize) -> usize {
+        let pairs = dim.saturating_mul(dim.saturating_sub(1)) / 2;
+        let col_bytes =
+            dim.saturating_mul(std::mem::size_of::<u64>() + 2 * std::mem::size_of::<f64>());
+        let pair_bytes =
+            pairs.saturating_mul(std::mem::size_of::<u64>() + 3 * std::mem::size_of::<f64>());
+        std::mem::size_of::<Self>()
+            .saturating_add(col_bytes)
+            .saturating_add(pair_bytes)
+    }
+
     #[expect(clippy::cast_precision_loss)]
     fn observe_row(&mut self, values: &[Option<f64>]) {
         let dim = values.len();
@@ -157,11 +169,28 @@ impl PartitionAccumulator {
                 let n = self.col_count[i].saturating_add(1);
                 self.col_count[i] = n;
                 let n_f = n as f64;
-                let delta = x - self.col_mean[i];
-                let mean = self.col_mean[i] + delta / n_f;
-                self.col_mean[i] = mean;
-                let delta2 = x - mean;
-                self.col_m2[i] += delta * delta2;
+                let prev_mean = self.col_mean[i];
+                let delta = x - prev_mean;
+                let mean = if delta.is_finite() {
+                    prev_mean + delta / n_f
+                } else {
+                    prev_mean + (x / n_f - prev_mean / n_f)
+                };
+                if mean.is_finite() {
+                    self.col_mean[i] = mean;
+                    let delta2 = x - mean;
+                    let term = delta * delta2;
+                    if term.is_finite() {
+                        let next_m2 = self.col_m2[i] + term;
+                        self.col_m2[i] = if next_m2.is_finite() {
+                            next_m2.max(0.0)
+                        } else {
+                            f64::MAX
+                        };
+                    } else if delta.is_finite() && delta2.is_finite() {
+                        self.col_m2[i] = f64::MAX;
+                    }
+                }
             }
         }
         if dim > 1 {
@@ -172,11 +201,34 @@ impl PartitionAccumulator {
                         let n = self.pair_count[pair_idx].saturating_add(1);
                         self.pair_count[pair_idx] = n;
                         let n_f = n as f64;
-                        let dx = xi - self.pair_mean_i[pair_idx];
-                        self.pair_mean_i[pair_idx] += dx / n_f;
-                        let dy = xj - self.pair_mean_j[pair_idx];
-                        self.pair_mean_j[pair_idx] += dy / n_f;
-                        self.pair_c_ij[pair_idx] += dx * (xj - self.pair_mean_j[pair_idx]);
+                        let prev_mean_left = self.pair_mean_i[pair_idx];
+                        let prev_mean_right = self.pair_mean_j[pair_idx];
+                        let dx = xi - prev_mean_left;
+                        let next_mean_left = if dx.is_finite() {
+                            prev_mean_left + dx / n_f
+                        } else {
+                            prev_mean_left + (xi / n_f - prev_mean_left / n_f)
+                        };
+                        let dy = xj - prev_mean_right;
+                        let next_mean_right = if dy.is_finite() {
+                            prev_mean_right + dy / n_f
+                        } else {
+                            prev_mean_right + (xj / n_f - prev_mean_right / n_f)
+                        };
+                        if next_mean_left.is_finite() && next_mean_right.is_finite() {
+                            self.pair_mean_i[pair_idx] = next_mean_left;
+                            self.pair_mean_j[pair_idx] = next_mean_right;
+                            let dy2 = xj - next_mean_right;
+                            let term = dx * dy2;
+                            if term.is_finite() {
+                                let next_c = self.pair_c_ij[pair_idx] + term;
+                                self.pair_c_ij[pair_idx] = if next_c.is_finite() {
+                                    next_c
+                                } else {
+                                    next_c.signum() * f64::MAX
+                                };
+                            }
+                        }
                     }
                     pair_idx += 1;
                 }
@@ -271,22 +323,41 @@ impl<'a> NumericColumnReader<'a> {
     }
 }
 
-fn effective_dp_clip_bounds(bounds: (Option<f64>, Option<f64>)) -> (f64, f64) {
-    match bounds {
+fn effective_dp_clip_bounds(
+    column: &str,
+    bounds: (Option<f64>, Option<f64>),
+) -> Result<(f64, f64)> {
+    let (lo, hi) = match bounds {
         (Some(lo), Some(hi)) => (lo, hi),
         (Some(lo), None) => (lo, lo + DEFAULT_DP_CLIP_HALF_RANGE),
         (None, Some(hi)) => (hi - DEFAULT_DP_CLIP_HALF_RANGE, hi),
         (None, None) => (-DEFAULT_DP_CLIP_HALF_RANGE, DEFAULT_DP_CLIP_HALF_RANGE),
+    };
+    if !lo.is_finite() || !hi.is_finite() || lo >= hi {
+        return Err(DeidError::InvalidDpConfig {
+            column: column.to_owned(),
+            reason: "clip bounds must be finite with min < max",
+        });
     }
+    let delta = hi - lo;
+    if !delta.is_finite() || delta <= 0.0 || !(delta * delta).is_finite() {
+        return Err(DeidError::InvalidDpConfig {
+            column: column.to_owned(),
+            reason: "clip bound span overflows finite DP sensitivity",
+        });
+    }
+    Ok((lo, hi))
 }
 
 /// Online Pass 1 profiler for [`unbak_policy::ColumnRule::Continuous`].
 ///
-/// Uses `O(d^2)` memory per distinct partition tuple and never buffers raw source rows.
-#[derive(Clone)]
+/// Uses `O(d^2)` memory per distinct partition tuple (budgeted via [`ByteBudget`]) and never
+/// buffers raw source rows.
 pub struct ContinuousProfiler {
     config: ContinuousProfilerConfig,
     partitions: HashMap<Vec<u8>, PartitionAccumulator>,
+    budget: ByteBudget,
+    budget_permits: Vec<BudgetPermit>,
 }
 
 impl fmt::Debug for ContinuousProfiler {
@@ -296,18 +367,99 @@ impl fmt::Debug for ContinuousProfiler {
             .field("max_partitions", &self.config.max_partitions)
             .field("observed_partitions", &self.partitions.len())
             .field("differential_privacy", &self.config.differential_privacy)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 impl ContinuousProfiler {
-    /// Create a new [`ContinuousProfiler`] from the given configuration.
+    /// Create a new [`ContinuousProfiler`] from the given configuration using the default
+    /// internal [`ByteBudget`] (64 MiB).
     #[must_use]
     pub fn new(config: ContinuousProfilerConfig) -> Self {
+        let budget = ByteBudget::new(DEFAULT_CONTINUOUS_PROFILER_BUDGET_BYTES)
+            .unwrap_or_else(|_| unreachable!("default continuous profiler budget is non-zero"));
+        Self::with_budget(config, budget)
+    }
+
+    /// Create a new [`ContinuousProfiler`] whose per-partition `O(d^2)` accumulator allocations
+    /// are accounted against `budget`.
+    #[must_use]
+    pub fn with_budget(config: ContinuousProfilerConfig, budget: ByteBudget) -> Self {
         Self {
             config,
             partitions: HashMap::new(),
+            budget,
+            budget_permits: Vec::new(),
         }
+    }
+
+    /// Validate profiler configuration (especially Differential Privacy bounds and `epsilon`).
+    ///
+    /// # Errors
+    /// Returns [`DeidError::InvalidDpConfig`] if DP is enabled with non-finite/non-positive
+    /// `epsilon`, `min_partition_size == 0`, or invalid/overflowing clip bounds.
+    #[expect(clippy::cast_precision_loss)]
+    pub fn validate_config(&self) -> Result<()> {
+        let dim = self.config.columns.len();
+        let col_label = self
+            .config
+            .columns
+            .first()
+            .map_or("<continuous>", String::as_str);
+        if dim == 0 || self.config.bounds.len() != dim {
+            return Err(DeidError::InvalidDpConfig {
+                column: col_label.to_owned(),
+                reason: "continuous profiler requires non-empty aligned columns and bounds",
+            });
+        }
+        if !self.config.differential_privacy {
+            return Ok(());
+        }
+        if !self.config.epsilon.is_finite() || self.config.epsilon <= 0.0 {
+            return Err(DeidError::InvalidDpConfig {
+                column: col_label.to_owned(),
+                reason: "epsilon must be finite and strictly positive",
+            });
+        }
+        if self.config.min_partition_size == 0 {
+            return Err(DeidError::InvalidDpConfig {
+                column: col_label.to_owned(),
+                reason: "min_partition_size must be >= 1",
+            });
+        }
+        let num_cov_entries = dim.saturating_mul(dim.saturating_add(1)) / 2;
+        let eps_count = self.config.epsilon * 0.2;
+        let eps_mean = (self.config.epsilon * 0.4) / (dim as f64);
+        let eps_cov = (self.config.epsilon * 0.4) / (num_cov_entries.max(1) as f64);
+        if !eps_count.is_finite()
+            || eps_count <= 0.0
+            || !eps_mean.is_finite()
+            || eps_mean <= 0.0
+            || !eps_cov.is_finite()
+            || eps_cov <= 0.0
+            || !(1.0 / eps_count).is_finite()
+        {
+            return Err(DeidError::InvalidDpConfig {
+                column: col_label.to_owned(),
+                reason: "epsilon split underflowed or produced non-finite scale",
+            });
+        }
+        let mut deltas = Vec::with_capacity(dim);
+        for (i, &b) in self.config.bounds.iter().enumerate() {
+            let (lo, hi) = effective_dp_clip_bounds(&self.config.columns[i], b)?;
+            deltas.push(hi - lo);
+        }
+        for i in 0..dim {
+            for j in (i + 1)..dim {
+                if !(deltas[i] * deltas[j]).is_finite() {
+                    return Err(DeidError::InvalidDpConfig {
+                        column: self.config.columns[i].clone(),
+                        reason: "pairwise clip bound product overflows finite DP sensitivity",
+                    });
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Observe a batch of aligned numeric arrays and optional partition-key arrays.
@@ -366,16 +518,20 @@ impl ContinuousProfiler {
             .map(|arr| PartitionKeyColumn::new(*arr))
             .collect::<Result<Vec<_>>>()?;
 
+        self.validate_config()?;
+
         let dp_clips: Vec<(f64, f64)> = if self.config.differential_privacy {
             self.config
                 .bounds
                 .iter()
-                .map(|&b| effective_dp_clip_bounds(b))
-                .collect()
+                .enumerate()
+                .map(|(i, &b)| effective_dp_clip_bounds(&self.config.columns[i], b))
+                .collect::<Result<Vec<_>>>()?
         } else {
             Vec::new()
         };
 
+        let acc_bytes = PartitionAccumulator::estimated_bytes(dim);
         let mut key_buf = Vec::new();
         let mut scratch = String::new();
         let mut row_vals = vec![None; dim];
@@ -394,6 +550,14 @@ impl ContinuousProfiler {
                         max_partitions: self.config.max_partitions,
                     });
                 }
+                let needed = key_buf.len().saturating_add(acc_bytes);
+                let permit = self.budget.try_acquire(needed)?.ok_or_else(|| {
+                    DeidError::Core(unbak_core::Error::BudgetExceeded {
+                        requested: needed,
+                        capacity: self.budget.capacity(),
+                    })
+                })?;
+                self.budget_permits.push(permit);
                 self.partitions
                     .insert(key_buf.clone(), PartitionAccumulator::new(dim));
             }
@@ -424,17 +588,29 @@ impl ContinuousProfiler {
     /// lower-triangular Cholesky factors `L`.
     ///
     /// # Errors
-    /// Returns [`DeidError::RngFailed`] if OS CSPRNG fails while sampling DP noise.
-    #[expect(clippy::cast_precision_loss, clippy::too_many_lines)]
+    /// Returns [`DeidError::InvalidDpConfig`] if DP parameters are invalid or overflow, or
+    /// [`DeidError::RngFailed`] if OS CSPRNG fails while sampling DP noise.
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::too_many_lines
+    )]
     pub fn finish(self) -> Result<ContinuousProfile> {
+        self.validate_config()?;
+
         let dim = self.config.columns.len();
         let mut rng = CsprngStream::default();
-        let dp_clips: Vec<(f64, f64)> = self
-            .config
-            .bounds
-            .iter()
-            .map(|&b| effective_dp_clip_bounds(b))
-            .collect();
+        let dp_clips: Vec<(f64, f64)> = if self.config.differential_privacy {
+            self.config
+                .bounds
+                .iter()
+                .enumerate()
+                .map(|(i, &b)| effective_dp_clip_bounds(&self.config.columns[i], b))
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            Vec::new()
+        };
 
         let mut distributions = HashMap::with_capacity(self.partitions.len());
         let mut observed_partitions = 0usize;
@@ -442,10 +618,11 @@ impl ContinuousProfiler {
         let mut largest_group_size = 0u64;
         let mut smallest_group_size = u64::MAX;
 
-        // Weighted aggregate accumulators across non-suppressed partitions for scrubbed preview.
+        // Chan's parallel pooled mean/covariance accumulators across non-suppressed partitions
+        // (avoids catastrophic cancellation from `E[X^2] - E[X]^2`).
         let mut agg_weight = 0.0f64;
         let mut agg_mean = vec![0.0f64; dim];
-        let mut agg_second_moment = vec![0.0f64; dim * dim];
+        let mut agg_cov_sum = vec![0.0f64; dim * dim];
 
         // Sort keys deterministically before sampling DP noise.
         let mut entries: Vec<(Vec<u8>, PartitionAccumulator)> =
@@ -453,27 +630,48 @@ impl ContinuousProfiler {
         entries.sort_by(|a, b| a.0.cmp(&b.0));
 
         let num_cov_entries = dim.saturating_mul(dim.saturating_add(1)) / 2;
-        let eps_mean = (self.config.epsilon * 0.5) / (dim.max(1) as f64);
-        let eps_cov = (self.config.epsilon * 0.5) / (num_cov_entries.max(1) as f64);
+        let eps_count = self.config.epsilon * 0.2;
+        let eps_mean = (self.config.epsilon * 0.4) / (dim.max(1) as f64);
+        let eps_cov = (self.config.epsilon * 0.4) / (num_cov_entries.max(1) as f64);
+        let min_part_f = self.config.min_partition_size as f64;
+        let col_label = self.config.columns[0].as_str();
 
         for (key, acc) in entries {
             observed_partitions += 1;
-            largest_group_size = largest_group_size.max(acc.total_rows);
-            smallest_group_size = smallest_group_size.min(acc.total_rows);
 
-            if self.config.differential_privacy
-                && acc.total_rows < (self.config.min_partition_size as u64)
-            {
-                suppressed_partitions += 1;
-                distributions.insert(key, PartitionDistribution::suppressed(dim));
-                continue;
-            }
+            // In DP mode, add Laplace noise to the partition row count BEFORE thresholding so
+            // suppression does not leak exact raw counts at the threshold boundary, and calibrate
+            // all downstream noise scales and group-size stats to the noisy/lower-bounded count.
+            let (noisy_n, n_calib) = if self.config.differential_privacy {
+                let count_noise = sample_laplace(col_label, 1.0 / eps_count, &mut rng)?;
+                let noisy_rows = (acc.total_rows as f64) + count_noise;
+                if noisy_rows < min_part_f {
+                    suppressed_partitions += 1;
+                    distributions.insert(key, PartitionDistribution::suppressed(dim));
+                    continue;
+                }
+                let eff_n = noisy_rows.max(min_part_f);
+                let eff_u64 = eff_n.round() as u64;
+                largest_group_size = largest_group_size.max(eff_u64);
+                smallest_group_size = smallest_group_size.min(eff_u64);
+                let calib = (noisy_rows - 1.0 / eps_count).max(min_part_f);
+                (eff_n, calib)
+            } else {
+                largest_group_size = largest_group_size.max(acc.total_rows);
+                smallest_group_size = smallest_group_size.min(acc.total_rows);
+                (acc.total_rows as f64, acc.total_rows as f64)
+            };
 
-            let mut means = acc.col_mean.clone();
+            let mut means: Vec<f64> = acc
+                .col_mean
+                .iter()
+                .map(|&m| if m.is_finite() { m } else { 0.0 })
+                .collect();
             let mut cov = vec![0.0f64; dim * dim];
             for i in 0..dim {
                 if acc.col_count[i] > 1 {
-                    cov[i * dim + i] = (acc.col_m2[i] / ((acc.col_count[i] - 1) as f64)).max(0.0);
+                    let var = acc.col_m2[i] / ((acc.col_count[i] - 1) as f64);
+                    cov[i * dim + i] = if var.is_finite() { var.max(0.0) } else { 0.0 };
                 }
             }
             if dim > 1 {
@@ -483,6 +681,7 @@ impl ContinuousProfiler {
                         if acc.pair_count[pair_idx] > 1 {
                             let c =
                                 acc.pair_c_ij[pair_idx] / ((acc.pair_count[pair_idx] - 1) as f64);
+                            let c = if c.is_finite() { c } else { 0.0 };
                             cov[i * dim + j] = c;
                             cov[j * dim + i] = c;
                         }
@@ -492,37 +691,36 @@ impl ContinuousProfiler {
             }
 
             if self.config.differential_privacy {
-                let col_label = self.config.columns[0].as_str();
                 for i in 0..dim {
                     let (lo, hi) = dp_clips[i];
-                    let delta = (hi - lo).max(0.0);
-                    if acc.col_count[i] > 0 && delta > 0.0 {
-                        let scale = delta / ((acc.col_count[i] as f64) * eps_mean);
-                        let noise = sample_laplace(col_label, scale, &mut rng)?;
-                        means[i] = (means[i] + noise).clamp(lo, hi);
+                    let delta = hi - lo;
+                    if acc.col_count[i] == 0 {
+                        means[i] = f64::midpoint(lo, hi);
                     }
-                    if acc.col_count[i] > 1 && delta > 0.0 {
-                        let scale = (delta * delta) / ((acc.col_count[i] as f64) * eps_cov);
-                        let noise = sample_laplace(col_label, scale, &mut rng)?;
-                        cov[i * dim + i] = (cov[i * dim + i] + noise).max(0.0);
-                    }
+                    let mean_scale = delta / (n_calib * eps_mean);
+                    let mean_noise = sample_laplace(&self.config.columns[i], mean_scale, &mut rng)?;
+                    means[i] = (means[i] + mean_noise).clamp(lo, hi);
+
+                    let var_scale = (delta * delta) / (n_calib * eps_cov);
+                    let var_noise = sample_laplace(&self.config.columns[i], var_scale, &mut rng)?;
+                    cov[i * dim + i] = (cov[i * dim + i] + var_noise).max(0.0);
                 }
                 if dim > 1 {
-                    let mut pair_idx = 0usize;
                     for i in 0..dim {
-                        let delta_i = (dp_clips[i].1 - dp_clips[i].0).max(0.0);
+                        let delta_i = dp_clips[i].1 - dp_clips[i].0;
                         for j in (i + 1)..dim {
-                            let delta_j = (dp_clips[j].1 - dp_clips[j].0).max(0.0);
-                            if acc.pair_count[pair_idx] > 1 && delta_i > 0.0 && delta_j > 0.0 {
-                                let scale = (delta_i * delta_j)
-                                    / ((acc.pair_count[pair_idx] as f64) * eps_cov);
-                                let noise = sample_laplace(col_label, scale, &mut rng)?;
-                                let max_cov = (cov[i * dim + i] * cov[j * dim + j]).sqrt();
-                                let c = (cov[i * dim + j] + noise).clamp(-max_cov, max_cov);
-                                cov[i * dim + j] = c;
-                                cov[j * dim + i] = c;
-                            }
-                            pair_idx += 1;
+                            let delta_j = dp_clips[j].1 - dp_clips[j].0;
+                            let cov_scale = (delta_i * delta_j) / (n_calib * eps_cov);
+                            let noise =
+                                sample_laplace(&self.config.columns[i], cov_scale, &mut rng)?;
+                            let max_cov = (cov[i * dim + i] * cov[j * dim + j]).sqrt();
+                            let c = if max_cov.is_finite() {
+                                (cov[i * dim + j] + noise).clamp(-max_cov, max_cov)
+                            } else {
+                                0.0
+                            };
+                            cov[i * dim + j] = c;
+                            cov[j * dim + i] = c;
                         }
                     }
                 }
@@ -531,16 +729,33 @@ impl ContinuousProfiler {
             let cholesky = cholesky_with_psd_regularization(&cov, dim);
             let has_data: Vec<bool> = acc.col_count.iter().map(|&c| c > 0).collect();
 
-            // Accumulate scrubbed aggregate stats across non-suppressed partitions.
-            let w = acc.total_rows as f64;
+            // Accumulate scrubbed aggregate stats across non-suppressed partitions via Chan's
+            // parallel pooled covariance update (uses `noisy_n` in DP mode, never raw count).
+            let w = noisy_n;
             if w > 0.0 && has_data.iter().any(|&h| h) {
-                agg_weight += w;
-                for i in 0..dim {
-                    agg_mean[i] += w * means[i];
-                    for j in 0..dim {
-                        agg_second_moment[i * dim + j] +=
-                            w * (cov[i * dim + j] + means[i] * means[j]);
+                if agg_weight == 0.0 {
+                    agg_weight = w;
+                    agg_mean.copy_from_slice(&means);
+                    for i in 0..dim {
+                        for j in 0..dim {
+                            agg_cov_sum[i * dim + j] = w * cov[i * dim + j];
+                        }
                     }
+                } else {
+                    let new_w = agg_weight + w;
+                    let deltas: Vec<f64> = (0..dim).map(|i| means[i] - agg_mean[i]).collect();
+                    let factor = (agg_weight * w) / new_w;
+                    let step = w / new_w;
+                    for i in 0..dim {
+                        agg_mean[i] += deltas[i] * step;
+                    }
+                    for i in 0..dim {
+                        for j in 0..dim {
+                            agg_cov_sum[i * dim + j] +=
+                                w * cov[i * dim + j] + deltas[i] * deltas[j] * factor;
+                        }
+                    }
+                    agg_weight = new_w;
                 }
             }
 
@@ -555,7 +770,7 @@ impl ContinuousProfiler {
             );
         }
 
-        if observed_partitions == 0 {
+        if smallest_group_size == u64::MAX {
             smallest_group_size = 0;
         }
 
@@ -565,13 +780,18 @@ impl ContinuousProfiler {
 
         if agg_weight > 0.0 {
             for i in 0..dim {
-                agg_mean[i] /= agg_weight;
-                fitted_means[i] = Some(agg_mean[i]);
+                if agg_mean[i].is_finite() {
+                    fitted_means[i] = Some(agg_mean[i]);
+                }
             }
             let mut pooled_vars = vec![0.0f64; dim];
             for i in 0..dim {
-                let var = (agg_second_moment[i * dim + i] / agg_weight - agg_mean[i] * agg_mean[i])
-                    .max(0.0);
+                let raw_var = agg_cov_sum[i * dim + i] / agg_weight;
+                let var = if raw_var.is_finite() {
+                    raw_var.max(0.0)
+                } else {
+                    0.0
+                };
                 pooled_vars[i] = var;
                 fitted_std_devs[i] = Some(var.sqrt());
             }
@@ -579,10 +799,13 @@ impl ContinuousProfiler {
                 for i in 0..dim {
                     for j in (i + 1)..dim {
                         let denom = (pooled_vars[i] * pooled_vars[j]).sqrt();
-                        let r = if denom > 0.0 {
-                            let cov_ij = agg_second_moment[i * dim + j] / agg_weight
-                                - agg_mean[i] * agg_mean[j];
-                            (cov_ij / denom).clamp(-1.0, 1.0)
+                        let r = if denom > 0.0 && denom.is_finite() {
+                            let cov_ij = agg_cov_sum[i * dim + j] / agg_weight;
+                            if cov_ij.is_finite() {
+                                (cov_ij / denom).clamp(-1.0, 1.0)
+                            } else {
+                                0.0
+                            }
                         } else {
                             0.0
                         };
@@ -747,14 +970,29 @@ fn u64_to_unit_open_zero(bits: u64) -> f64 {
 }
 
 /// Sample a Laplace(0, scale) variate from a single CSPRNG draw.
+///
+/// # Errors
+/// Returns [`DeidError::InvalidDpConfig`] if `scale` is non-finite or `<= 0.0` (or if the sampled
+/// variate overflows), or [`DeidError::RngFailed`] if the OS CSPRNG fails. Never returns `Ok(0.0)`
+/// silently on invalid scale.
 fn sample_laplace(column: &str, scale: f64, rng: &mut CsprngStream) -> Result<f64> {
     if !scale.is_finite() || scale <= 0.0 {
-        return Ok(0.0);
+        return Err(DeidError::InvalidDpConfig {
+            column: column.to_owned(),
+            reason: "laplace noise scale must be finite and strictly positive",
+        });
     }
     let bits = rng.next_u64(column, "continuous_dp")?;
     let sign = if (bits & 1) == 0 { 1.0 } else { -1.0 };
     let u = u64_to_unit_open_zero(bits);
-    Ok(-scale * sign * u.ln())
+    let sample = -scale * sign * u.ln();
+    if !sample.is_finite() {
+        return Err(DeidError::InvalidDpConfig {
+            column: column.to_owned(),
+            reason: "laplace noise sample overflowed to non-finite value",
+        });
+    }
+    Ok(sample)
 }
 
 /// Precompiled HMAC-SHA256 prefix for keyed deterministic `ColumnRule::Continuous` sampling.
@@ -910,6 +1148,15 @@ pub(crate) fn sample_continuous_group_partitioned(
             });
         }
     }
+    if let Some(indices) = row_indices
+        && indices.len() != num_rows
+    {
+        return Err(DeidError::LengthMismatch {
+            column: group_label.to_owned(),
+            expected: num_rows,
+            actual: indices.len(),
+        });
+    }
 
     let owned_prefix;
     let active_prefix: Option<&CompiledContinuousPrefixes> = if let Some(p) = precompiled {
@@ -960,7 +1207,9 @@ pub(crate) fn sample_continuous_group_partitioned(
         }
 
         if let Some(prefix) = active_prefix {
-            let key_row = row_indices.map_or(row, |indices| indices[row]);
+            let key_row = row_indices
+                .and_then(|indices| indices.get(row).copied())
+                .unwrap_or(row);
             let ent_key = entity_keys.and_then(|cols| cols.get(key_row));
             prefix.draw_standard_normals(ent_key, dim, &mut z);
         } else {
@@ -1252,11 +1501,11 @@ mod tests {
 
         let mut vals = Vec::new();
         let mut parts = Vec::new();
-        for i in 0..20 {
+        for i in 0..80 {
             vals.push(Some(50 + (i % 5)));
             parts.push("large");
         }
-        for i in 0..3 {
+        for i in 0..2 {
             vals.push(Some(90 + i));
             parts.push("small");
         }
@@ -1284,13 +1533,166 @@ mod tests {
         .unwrap();
         let out_i32 = out[0].as_any().downcast_ref::<Int32Array>().unwrap();
         // Large partition rows are synthesized; small partition rows are suppressed (NULL).
-        for row in 0..20 {
+        for row in 0..80 {
             assert!(!out_i32.is_null(row));
             let v = out_i32.value(row);
             assert!((0..=100).contains(&v));
         }
-        for row in 20..23 {
+        for row in 80..82 {
             assert!(out_i32.is_null(row));
         }
+    }
+
+    #[test]
+    fn sample_laplace_rejects_invalid_or_overflowing_scale() {
+        let mut rng = CsprngStream::default();
+        for bad_scale in [0.0, -1.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let err = sample_laplace("col", bad_scale, &mut rng)
+                .expect_err("invalid Laplace scale must return Err, never Ok(0.0)");
+            assert!(matches!(err, DeidError::InvalidDpConfig { .. }));
+        }
+    }
+
+    #[test]
+    fn dp_finish_rejects_invalid_epsilon_and_overflowing_clip_bounds() {
+        for bad_eps in [0.0, -0.5, f64::NAN, f64::INFINITY] {
+            let profiler = ContinuousProfiler::new(ContinuousProfilerConfig {
+                columns: vec!["x".to_owned()],
+                bounds: vec![(Some(0.0), Some(100.0))],
+                max_partitions: 8,
+                differential_privacy: true,
+                epsilon: bad_eps,
+                min_partition_size: 25,
+            });
+            assert!(matches!(
+                profiler.finish(),
+                Err(DeidError::InvalidDpConfig { .. })
+            ));
+        }
+
+        // `delta * delta` overflows f64::MAX (~1.8e308) when delta = 2e200.
+        let overflow_profiler = ContinuousProfiler::new(ContinuousProfilerConfig {
+            columns: vec!["x".to_owned()],
+            bounds: vec![(Some(-1e200), Some(1e200))],
+            max_partitions: 8,
+            differential_privacy: true,
+            epsilon: 1.0,
+            min_partition_size: 25,
+        });
+        assert!(matches!(
+            overflow_profiler.finish(),
+            Err(DeidError::InvalidDpConfig { .. })
+        ));
+    }
+
+    #[test]
+    fn profiler_enforces_byte_budget_on_partition_accumulators() {
+        let tiny_budget = ByteBudget::new(64).expect("tiny budget");
+        let mut profiler = ContinuousProfiler::with_budget(
+            ContinuousProfilerConfig {
+                columns: vec!["x".to_owned(), "y".to_owned()],
+                bounds: vec![(None, None), (None, None)],
+                max_partitions: 100,
+                differential_privacy: false,
+                epsilon: 1.0,
+                min_partition_size: 25,
+            },
+            tiny_budget,
+        );
+        let x: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 2.0]));
+        let y: ArrayRef = Arc::new(Float64Array::from(vec![3.0, 4.0]));
+        let parts: ArrayRef = Arc::new(StringArray::from(vec!["p1", "p2"]));
+        let err = profiler
+            .observe_arrays_with_partitions(&[x.as_ref(), y.as_ref()], &[parts.as_ref()])
+            .expect_err("tiny ByteBudget must reject partition accumulator allocation");
+        assert!(matches!(
+            err,
+            DeidError::Core(unbak_core::Error::BudgetExceeded { .. })
+        ));
+    }
+
+    #[test]
+    fn non_dp_extreme_values_and_chan_pooled_stats_remain_finite_and_accurate() {
+        // 1. Extreme values near f64::MAX must not produce NaN/inf.
+        let mut extreme = ContinuousProfiler::new(ContinuousProfilerConfig {
+            columns: vec!["x".to_owned()],
+            bounds: vec![(None, None)],
+            max_partitions: 4,
+            differential_privacy: false,
+            epsilon: 1.0,
+            min_partition_size: 25,
+        });
+        let arr: ArrayRef = Arc::new(Float64Array::from(vec![1e300, -1e300, 1e300]));
+        extreme
+            .observe_arrays_with_partitions(&[arr.as_ref()], &[])
+            .unwrap();
+        let prof = extreme.finish().unwrap();
+        assert!(prof.stats().fitted_means[0].unwrap().is_finite());
+        assert!(prof.stats().fitted_std_devs[0].unwrap().is_finite());
+
+        // 2. Large offset with small variance across two partitions (tests Chan's pooled
+        // variance without E[X^2] - E[X]^2 catastrophic cancellation).
+        let mut pooled = ContinuousProfiler::new(ContinuousProfilerConfig {
+            columns: vec!["x".to_owned()],
+            bounds: vec![(None, None)],
+            max_partitions: 4,
+            differential_privacy: false,
+            epsilon: 1.0,
+            min_partition_size: 25,
+        });
+        let base = 1e9;
+        let vals: ArrayRef = Arc::new(Float64Array::from(vec![
+            base - 1.0,
+            base + 1.0,
+            base - 1.0,
+            base + 1.0,
+        ]));
+        let parts: ArrayRef = Arc::new(StringArray::from(vec!["a", "a", "b", "b"]));
+        pooled
+            .observe_arrays_with_partitions(&[vals.as_ref()], &[parts.as_ref()])
+            .unwrap();
+        let p = pooled.finish().unwrap();
+        let std_dev = p.stats().fitted_std_devs[0].unwrap();
+        // Sample variance per partition is 2.0 (n=2, m2=2), so pooled std_dev = sqrt(2.0) ≈ 1.4142.
+        assert!(
+            (std_dev - 2.0_f64.sqrt()).abs() < 1e-6,
+            "expected ~sqrt(2) without catastrophic cancellation, got {std_dev}"
+        );
+    }
+
+    #[test]
+    fn sample_continuous_rejects_mismatched_row_indices() {
+        let mut profiler = ContinuousProfiler::new(ContinuousProfilerConfig {
+            columns: vec!["x".to_owned()],
+            bounds: vec![(None, None)],
+            max_partitions: 4,
+            differential_privacy: false,
+            epsilon: 1.0,
+            min_partition_size: 25,
+        });
+        let arr: ArrayRef = Arc::new(Float64Array::from(vec![1.0, 2.0, 3.0]));
+        profiler
+            .observe_arrays_with_partitions(&[arr.as_ref()], &[])
+            .unwrap();
+        let profile = profiler.finish().unwrap();
+        let mut rng = CsprngStream::default();
+        let err = sample_continuous_group_partitioned(
+            "x",
+            &[arr.as_ref()],
+            &profile,
+            &[],
+            &[(None, None)],
+            &[true],
+            &EntityType::Patient,
+            None,
+            None,
+            false,
+            false,
+            Some(&[0, 1]), // shorter than arr.len() == 3
+            None,
+            &mut rng,
+        )
+        .expect_err("mismatched row_indices must return LengthMismatch, not panic");
+        assert!(matches!(err, DeidError::LengthMismatch { .. }));
     }
 }

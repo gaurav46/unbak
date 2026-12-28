@@ -1498,33 +1498,47 @@ fn apply_continuous_preview(
         }
     };
     let stats = profile.stats();
-    let correlations: Vec<ContinuousCorrelationSummary> = stats
-        .correlations
+    let col_idx = profile
+        .columns()
         .iter()
-        .filter_map(|c| {
-            FiniteF64::new(c.correlation).map(|corr| ContinuousCorrelationSummary {
-                column_a: c.column_a.clone(),
-                column_b: c.column_b.clone(),
-                correlation: corr,
+        .position(|c| c == column)
+        .unwrap_or(0);
+    let (mean, std_dev, correlations) = if differential_privacy {
+        let correlations: Vec<ContinuousCorrelationSummary> = stats
+            .correlations
+            .iter()
+            .filter_map(|c| {
+                FiniteF64::new(c.correlation).map(|corr| ContinuousCorrelationSummary {
+                    column_a: c.column_a.clone(),
+                    column_b: c.column_b.clone(),
+                    correlation: corr,
+                })
             })
-        })
-        .collect();
+            .collect();
+        (
+            stats
+                .fitted_means
+                .get(col_idx)
+                .copied()
+                .flatten()
+                .and_then(FiniteF64::new),
+            stats
+                .fitted_std_devs
+                .get(col_idx)
+                .copied()
+                .flatten()
+                .and_then(FiniteF64::new),
+            correlations,
+        )
+    } else {
+        (None, None, Vec::new())
+    };
     let summary = ContinuousDistributionPreviewSummary {
         observed_partitions: stats.observed_partitions,
         max_partitions: effective_max_partitions,
         suppressed_partitions: stats.suppressed_partitions,
-        mean: stats
-            .fitted_means
-            .first()
-            .copied()
-            .flatten()
-            .and_then(FiniteF64::new),
-        std_dev: stats
-            .fitted_std_devs
-            .first()
-            .copied()
-            .flatten()
-            .and_then(FiniteF64::new),
+        mean,
+        std_dev,
         differential_privacy,
         epsilon: differential_privacy.then(|| {
             epsilon.unwrap_or_else(|| {
@@ -1549,10 +1563,13 @@ fn apply_continuous_preview(
         Some(entity_keys),
         key.as_ref(),
     ) {
-        Ok(outs) => Ok((
-            pair_inputs_and_outputs(inputs, outs[0].as_ref()),
-            Some(summary),
-        )),
+        Ok(outs) => {
+            let out_arr = outs.get(col_idx).unwrap_or(&outs[0]);
+            Ok((
+                pair_inputs_and_outputs(inputs, out_arr.as_ref()),
+                Some(summary),
+            ))
+        }
         Err(err) => {
             warnings.push(format!("preview continuous failed: {err}"));
             Ok((pair_inputs_with_null_outputs(inputs), Some(summary)))
@@ -7872,6 +7889,29 @@ mod tests {
             assert!(!w.contains("SecretDeptAlpha"));
             assert!(!w.contains("SecretDeptBeta"));
         }
+
+        // When differential_privacy is false, preview must NOT leak un-noised mean, std_dev,
+        // or correlations.
+        let mut non_dp_req = req.clone();
+        for col in &mut non_dp_req.table_rule.columns {
+            if let Some(params) = col.transform_params.as_mut() {
+                params.differential_privacy = Some(false);
+                params.epsilon = None;
+                params.min_partition_size = None;
+            }
+        }
+        let non_dp_resp =
+            execute_policy_preview(&non_dp_req, &ctx).expect("non-DP continuous preview succeeds");
+        let non_dp_summary = non_dp_resp
+            .columns
+            .iter()
+            .find(|c| c.column == "bonus")
+            .and_then(|c| c.continuous_summary.as_ref())
+            .expect("non-DP continuous_summary present");
+        assert!(!non_dp_summary.differential_privacy);
+        assert!(non_dp_summary.mean.is_none());
+        assert!(non_dp_summary.std_dev.is_none());
+        assert!(non_dp_summary.correlations.is_empty());
 
         // All synthetic samples must stay within [min, max].
         for sample in &salary_col.samples {

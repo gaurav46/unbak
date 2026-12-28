@@ -2318,8 +2318,10 @@ export function LeafTransformParamsEditor({
     const trimmedEpsilon = displayedContinuousEpsilon.trim();
     const parsedEpsilon = parseFiniteNumberDraft(displayedContinuousEpsilon);
     const epsilonError =
-      dpEnabled && trimmedEpsilon !== '' && (parsedEpsilon === null || parsedEpsilon <= 0)
-        ? 'Epsilon must be a finite number greater than 0.'
+      dpEnabled &&
+      trimmedEpsilon !== '' &&
+      (parsedEpsilon === null || parsedEpsilon < 0.1 || parsedEpsilon > 10.0)
+        ? 'Epsilon must be a finite number between 0.1 and 10.'
         : null;
     const epsilonErrorId = `${editorIdPrefix}-continuous-epsilon-error`;
 
@@ -2328,8 +2330,8 @@ export function LeafTransformParamsEditor({
     const minPartSizeError =
       dpEnabled &&
       trimmedMinPartSize !== '' &&
-      (parsedMinPartSize === null || parsedMinPartSize < 1)
-        ? 'Min partition size must be a whole number of at least 1.'
+      (parsedMinPartSize === null || parsedMinPartSize < 2 || parsedMinPartSize > 10000)
+        ? 'Min partition size must be a whole number between 2 and 10000.'
         : null;
     const minPartSizeErrorId = `${editorIdPrefix}-continuous-min-part-size-error`;
 
@@ -2576,7 +2578,8 @@ export function LeafTransformParamsEditor({
                     aria-describedby={epsilonError ? epsilonErrorId : undefined}
                     type="number"
                     step="any"
-                    min={0.0001}
+                    min={0.1}
+                    max={10}
                     placeholder="1.0"
                     value={displayedContinuousEpsilon}
                     onChange={(e) => {
@@ -2630,7 +2633,8 @@ export function LeafTransformParamsEditor({
                     invalid={Boolean(minPartSizeError)}
                     aria-describedby={minPartSizeError ? minPartSizeErrorId : undefined}
                     type="number"
-                    min={1}
+                    min={2}
+                    max={10000}
                     placeholder="25"
                     value={displayedContinuousMinPartitionSize}
                     onChange={(e) => {

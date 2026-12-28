@@ -7646,11 +7646,11 @@ export const handlers: HttpHandler[] = [
             observed_partitions: observedPartitions,
             max_partitions: maxPartitions,
             suppressed_partitions: suppressedPartitions,
-            mean: numericValues.length > 0 ? mean : null,
-            std_dev: numericValues.length > 0 ? stdDev : null,
+            mean: dpEnabled && numericValues.length > 0 ? mean : null,
+            std_dev: dpEnabled && numericValues.length > 0 ? stdDev : null,
             differential_privacy: dpEnabled,
             epsilon: dpEnabled ? (colRule.transform_params?.epsilon ?? 1.0) : null,
-            correlations,
+            correlations: dpEnabled ? correlations : [],
           },
         };
       }

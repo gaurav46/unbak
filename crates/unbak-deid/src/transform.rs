@@ -604,7 +604,7 @@ impl DeidTransform {
         Ok(())
     }
 
-    /// Finalize accumulated Pass 1 frequency and continuous profiles into immutable profiles for
+    /// Finalize accumulated Pass 1 categorical frequency profiles into immutable profiles for
     /// Pass 2 synthesis inside [`Transform::apply`].
     pub fn finalize_categorical_profiles(&mut self) {
         let profilers = std::mem::take(&mut self.categorical_profilers);
@@ -612,19 +612,37 @@ impl DeidTransform {
             self.categorical_profiles
                 .insert(col_name, entry.profiler.finish());
         }
-        let _ = self.finalize_continuous_profiles();
+    }
+
+    /// Finalize all accumulated Pass 1 categorical and continuous profiles into immutable profiles
+    /// for Pass 2 synthesis inside [`Transform::apply`].
+    ///
+    /// # Errors
+    /// Returns [`DeidError::InvalidDpConfig`] or [`DeidError::RngFailed`] if continuous profile
+    /// finalization fails.
+    pub fn finalize_profiles(&mut self) -> Result<()> {
+        self.finalize_continuous_profiles()?;
+        self.finalize_categorical_profiles();
+        Ok(())
     }
 
     /// Finalize accumulated Pass 1 [`ContinuousProfiler`]s into immutable [`ContinuousProfile`]s
     /// (applying optional Differential Privacy perturbation and Cholesky factorization).
     ///
     /// # Errors
-    /// Returns [`DeidError::RngFailed`] if OS CSPRNG fails while sampling DP noise.
+    /// Returns [`DeidError::InvalidDpConfig`] if any profiler has invalid DP parameters, or
+    /// [`DeidError::RngFailed`] if OS CSPRNG fails while sampling DP noise.
     pub fn finalize_continuous_profiles(&mut self) -> Result<()> {
+        for entry in self.continuous_profilers.values() {
+            entry.profiler.validate_config()?;
+        }
         let profilers = std::mem::take(&mut self.continuous_profilers);
+        let mut finalized = Vec::with_capacity(profilers.len());
         for (group_key, entry) in profilers {
-            self.continuous_profiles
-                .insert(group_key, entry.profiler.finish()?);
+            finalized.push((group_key, entry.profiler.finish()?));
+        }
+        for (group_key, profile) in finalized {
+            self.continuous_profiles.insert(group_key, profile);
         }
         Ok(())
     }

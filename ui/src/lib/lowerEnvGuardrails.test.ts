@@ -47,13 +47,14 @@ describe('lowerEnvGuardrails', () => {
     expect(new Set(POLICY_COLUMN_ACTIONS).size).toBe(allSchemaActions.length);
   });
 
-  it('forbids keep, generalize, cast, noise, and categorical for phi.direct and free_text_possible_phi in lower-env', () => {
+  it('forbids keep, generalize, cast, noise, categorical, and non-DP continuous for phi.direct and free_text_possible_phi in lower-env', () => {
     expect(getLowerEnvForbiddenActions('lower-env', 'phi.direct')).toEqual([
       'keep',
       'generalize',
       'cast',
       'noise',
       'categorical',
+      'continuous',
     ]);
     expect(getLowerEnvForbiddenActions('lower-env', 'free_text_possible_phi')).toEqual([
       'keep',
@@ -61,10 +62,11 @@ describe('lowerEnvGuardrails', () => {
       'cast',
       'noise',
       'categorical',
+      'continuous',
     ]);
   });
 
-  it('forbids keep, redact, generalize, cast, noise, and categorical for secret in lower-env', () => {
+  it('forbids keep, redact, generalize, cast, noise, categorical, and continuous for secret in lower-env', () => {
     expect(getLowerEnvForbiddenActions('lower-env', 'secret')).toEqual([
       'keep',
       'redact',
@@ -72,6 +74,7 @@ describe('lowerEnvGuardrails', () => {
       'cast',
       'noise',
       'categorical',
+      'continuous',
     ]);
   });
 
@@ -115,6 +118,7 @@ describe('lowerEnvGuardrails', () => {
       'cast',
       'noise',
       'categorical',
+      'continuous',
     ]);
     expect(getUnionLowerEnvForbiddenActions('lower-env', ['phi.direct', 'secret'])).toEqual([
       'keep',
@@ -123,6 +127,7 @@ describe('lowerEnvGuardrails', () => {
       'cast',
       'noise',
       'categorical',
+      'continuous',
     ]);
     expect(getUnionLowerEnvForbiddenActions('prod-analytics', ['phi.direct', 'secret'])).toEqual(
       [],
@@ -152,30 +157,59 @@ describe('lowerEnvGuardrails', () => {
       'Blocked in lower-env: resampling can leak real secrets',
     );
     expect(getLowerEnvForbiddenActionReason('continuous', 'phi.direct')).toBe(
-      'Blocked in lower-env: enable Differential privacy for continuous on direct PHI',
+      'Blocked in lower-env: enable Differential privacy (epsilon <= 2.0, min_partition_size >= 25) for continuous on direct PHI',
     );
     expect(getLowerEnvForbiddenActionReason('continuous', 'secret')).toBe(
-      'Blocked in lower-env: enable Differential privacy for continuous on secret',
+      'Blocked in lower-env: continuous synthesis is not allowed for secret',
     );
   });
 
-  it('blocks non-DP continuous on restricted labels in lower-env but allows DP-enabled continuous', () => {
-    for (const label of ['phi.direct', 'free_text_possible_phi', 'secret'] as const) {
+  it('blocks non-DP or weak-DP continuous on PHI and unconditionally blocks secret in lower-env', () => {
+    for (const label of ['phi.direct', 'free_text_possible_phi'] as const) {
+      // Omitting transformParams (undefined) or passing null/false must be forbidden.
+      expect(isLowerEnvActionForbidden('lower-env', label, 'continuous')).toBe(true);
       expect(isLowerEnvActionForbidden('lower-env', label, 'continuous', null)).toBe(true);
       expect(
         isLowerEnvActionForbidden('lower-env', label, 'continuous', {
           differential_privacy: false,
         }),
       ).toBe(true);
+      // Weak DP parameters (epsilon > 2.0 or min_partition_size < 25) must be forbidden.
+      expect(
+        isLowerEnvActionForbidden('lower-env', label, 'continuous', {
+          differential_privacy: true,
+          epsilon: 5.0,
+          min_partition_size: 25,
+        }),
+      ).toBe(true);
       expect(
         isLowerEnvActionForbidden('lower-env', label, 'continuous', {
           differential_privacy: true,
           epsilon: 1.0,
+          min_partition_size: 10,
+        }),
+      ).toBe(true);
+      // Valid lower-env DP parameters are allowed.
+      expect(
+        isLowerEnvActionForbidden('lower-env', label, 'continuous', {
+          differential_privacy: true,
+          epsilon: 1.0,
+          min_partition_size: 25,
           min: 0,
           max: 100,
         }),
       ).toBe(false);
     }
+    // Secret is unconditionally forbidden in lower-env even with DP enabled.
+    expect(isLowerEnvActionForbidden('lower-env', 'secret', 'continuous')).toBe(true);
+    expect(
+      isLowerEnvActionForbidden('lower-env', 'secret', 'continuous', {
+        differential_privacy: true,
+        epsilon: 1.0,
+        min_partition_size: 25,
+      }),
+    ).toBe(true);
+
     expect(isLowerEnvActionForbidden('lower-env', 'confidential', 'continuous', null)).toBe(false);
     expect(isLowerEnvActionForbidden('prod-analytics', 'phi.direct', 'continuous', null)).toBe(
       false,

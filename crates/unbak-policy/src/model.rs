@@ -189,8 +189,28 @@ pub const MAX_CATEGORICAL_PARTITIONS_LIMIT: usize = 10_000;
 /// Default Differential Privacy budget (`epsilon`) for [`ColumnRule::Continuous`] when DP is enabled.
 pub const DEFAULT_CONTINUOUS_EPSILON: f64 = 1.0;
 
+/// Minimum allowed Differential Privacy budget (`epsilon`) for [`ColumnRule::Continuous`].
+pub const MIN_CONTINUOUS_EPSILON: f64 = 0.1;
+
+/// Maximum allowed Differential Privacy budget (`epsilon`) for [`ColumnRule::Continuous`].
+pub const MAX_CONTINUOUS_EPSILON: f64 = 10.0;
+
+/// Maximum allowed Differential Privacy budget (`epsilon`) for [`ColumnRule::Continuous`] on
+/// `phi.direct` / `free_text_possible_phi` columns in `lower-env`.
+pub const MAX_LOWER_ENV_CONTINUOUS_EPSILON: f64 = 2.0;
+
 /// Default minimum partition row count for [`ColumnRule::Continuous`] when Differential Privacy is enabled.
 pub const DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE: usize = 25;
+
+/// Minimum allowed `min_partition_size` for [`ColumnRule::Continuous`] when DP is enabled.
+pub const MIN_CONTINUOUS_PARTITION_SIZE: usize = 2;
+
+/// Maximum allowed `min_partition_size` for [`ColumnRule::Continuous`] when DP is enabled.
+pub const MAX_CONTINUOUS_PARTITION_SIZE: usize = 10_000;
+
+/// Minimum required `min_partition_size` for [`ColumnRule::Continuous`] on
+/// `phi.direct` / `free_text_possible_phi` columns in `lower-env`.
+pub const MIN_LOWER_ENV_CONTINUOUS_PARTITION_SIZE: usize = 25;
 
 /// Maximum number of custom category entries allowed in [`ColumnRule::CustomCategorical`].
 pub const MAX_CUSTOM_CATEGORIES: usize = 1_024;
@@ -293,25 +313,64 @@ pub fn validate_max_partitions(
 /// Validate optional `epsilon` and `min_partition_size` bounds for [`ColumnRule::Continuous`].
 ///
 /// # Errors
-/// Returns an actionable validation error string when `epsilon` is `<= 0.0` or non-finite, or when
-/// `min_partition_size` is `0`.
+/// Returns an actionable validation error string when:
+/// - `differential_privacy` is `false` and `epsilon` or `min_partition_size` is set,
+/// - `epsilon` is non-finite or outside `[MIN_CONTINUOUS_EPSILON, MAX_CONTINUOUS_EPSILON]`, or
+/// - `min_partition_size` is outside `[MIN_CONTINUOUS_PARTITION_SIZE, MAX_CONTINUOUS_PARTITION_SIZE]`.
 pub fn validate_continuous_dp_params(
     differential_privacy: bool,
     epsilon: Option<f64>,
     min_partition_size: Option<usize>,
 ) -> std::result::Result<(), String> {
-    if let Some(eps) = epsilon
-        && (!eps.is_finite() || eps <= 0.0)
-    {
+    if !differential_privacy {
+        if epsilon.is_some() {
+            return Err(
+                "`continuous` `epsilon` can only be set when `differential_privacy` is `true`"
+                    .to_owned(),
+            );
+        }
+        if min_partition_size.is_some() {
+            return Err(
+                "`continuous` `min_partition_size` can only be set when `differential_privacy` is `true`"
+                    .to_owned(),
+            );
+        }
+        return Ok(());
+    }
+    let eps = epsilon.unwrap_or(DEFAULT_CONTINUOUS_EPSILON);
+    if !eps.is_finite() || !(MIN_CONTINUOUS_EPSILON..=MAX_CONTINUOUS_EPSILON).contains(&eps) {
         return Err(format!(
-            "`continuous` `epsilon` must be finite and > 0.0 (got {eps})"
+            "`continuous` `epsilon` must be finite and in [{MIN_CONTINUOUS_EPSILON}, {MAX_CONTINUOUS_EPSILON}] (got {eps})"
         ));
     }
-    if let Some(0) = min_partition_size {
-        return Err("`continuous` `min_partition_size` must be >= 1 (got 0)".to_owned());
+    let min_part = min_partition_size.unwrap_or(DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE);
+    if !(MIN_CONTINUOUS_PARTITION_SIZE..=MAX_CONTINUOUS_PARTITION_SIZE).contains(&min_part) {
+        return Err(format!(
+            "`continuous` `min_partition_size` must be in [{MIN_CONTINUOUS_PARTITION_SIZE}, {MAX_CONTINUOUS_PARTITION_SIZE}] (got {min_part})"
+        ));
     }
-    let _ = differential_privacy;
     Ok(())
+}
+
+/// Return `true` when a [`ColumnRule::Continuous`] configuration satisfies the `lower-env`
+/// Differential Privacy guardrails for `phi.direct` / `free_text_possible_phi` columns
+/// (`differential_privacy == true`, `epsilon <= MAX_LOWER_ENV_CONTINUOUS_EPSILON`, and
+/// `min_partition_size >= MIN_LOWER_ENV_CONTINUOUS_PARTITION_SIZE`).
+#[must_use]
+pub fn is_lower_env_continuous_dp_allowed(
+    differential_privacy: bool,
+    epsilon: Option<f64>,
+    min_partition_size: Option<usize>,
+) -> bool {
+    if !differential_privacy {
+        return false;
+    }
+    let eps = epsilon.unwrap_or(DEFAULT_CONTINUOUS_EPSILON);
+    let min_part = min_partition_size.unwrap_or(DEFAULT_CONTINUOUS_MIN_PARTITION_SIZE);
+    eps.is_finite()
+        && (MIN_CONTINUOUS_EPSILON..=MAX_LOWER_ENV_CONTINUOUS_EPSILON).contains(&eps)
+        && (MIN_LOWER_ENV_CONTINUOUS_PARTITION_SIZE..=MAX_CONTINUOUS_PARTITION_SIZE)
+            .contains(&min_part)
 }
 
 /// Synthetic data category produced by [`ColumnRule::Fake`].
@@ -1486,5 +1545,51 @@ mod tests {
         let legacy: ColumnPolicy = serde_json::from_str(legacy_json).expect("deserialize legacy");
         assert_eq!(legacy.name, "ssn");
         assert_eq!(legacy.comment, None);
+    }
+
+    #[test]
+    fn continuous_dp_param_bounds_and_lower_env_guardrails() {
+        // DP disabled rejects dangling epsilon / min_partition_size.
+        assert!(validate_continuous_dp_params(false, None, None).is_ok());
+        assert!(validate_continuous_dp_params(false, Some(1.0), None).is_err());
+        assert!(validate_continuous_dp_params(false, None, Some(25)).is_err());
+
+        // DP enabled enforces strict [0.1, 10.0] epsilon and [2, 10_000] min_partition_size.
+        assert!(validate_continuous_dp_params(true, None, None).is_ok());
+        assert!(validate_continuous_dp_params(true, Some(0.1), Some(2)).is_ok());
+        assert!(validate_continuous_dp_params(true, Some(10.0), Some(10_000)).is_ok());
+        assert!(validate_continuous_dp_params(true, Some(0.0), Some(25)).is_err());
+        assert!(validate_continuous_dp_params(true, Some(0.05), Some(25)).is_err());
+        assert!(validate_continuous_dp_params(true, Some(1e100), Some(25)).is_err());
+        assert!(validate_continuous_dp_params(true, Some(f64::NAN), Some(25)).is_err());
+        assert!(validate_continuous_dp_params(true, Some(f64::INFINITY), Some(25)).is_err());
+        assert!(validate_continuous_dp_params(true, Some(1.0), Some(0)).is_err());
+        assert!(validate_continuous_dp_params(true, Some(1.0), Some(1)).is_err());
+        assert!(validate_continuous_dp_params(true, Some(1.0), Some(10_001)).is_err());
+
+        // Lower-env DP guardrails require differential_privacy == true, epsilon <= 2.0,
+        // and min_partition_size >= 25.
+        assert!(!is_lower_env_continuous_dp_allowed(false, None, None));
+        assert!(!is_lower_env_continuous_dp_allowed(
+            true,
+            Some(1e100),
+            Some(1)
+        ));
+        assert!(!is_lower_env_continuous_dp_allowed(
+            true,
+            Some(2.5),
+            Some(25)
+        ));
+        assert!(!is_lower_env_continuous_dp_allowed(
+            true,
+            Some(1.0),
+            Some(24)
+        ));
+        assert!(is_lower_env_continuous_dp_allowed(true, None, None));
+        assert!(is_lower_env_continuous_dp_allowed(
+            true,
+            Some(2.0),
+            Some(25)
+        ));
     }
 }
