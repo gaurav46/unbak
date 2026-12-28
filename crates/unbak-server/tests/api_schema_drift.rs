@@ -1692,7 +1692,7 @@ async fn preview_schema_changes_for_draft_authoritative_rules_and_apply_parity()
             .unwrap_or_else(|| panic!("missing preview row for {col}"))
     };
 
-    // Direct PHI: default Tokenize, forbids Keep, Generalize, Cast, Noise, Categorical.
+    // Direct PHI: default Tokenize, forbids Keep, Generalize, Cast, FindAndReplace, Noise, Categorical, EventTimestamps.
     let ssn_row = row_by_col("ssn");
     assert_eq!(ssn_row.classification, Some(ClassificationLabel::PhiDirect));
     assert_eq!(ssn_row.default_action, Some(ColumnAction::Tokenize));
@@ -1705,11 +1705,12 @@ async fn preview_schema_changes_for_draft_authoritative_rules_and_apply_parity()
             ColumnAction::FindAndReplace,
             ColumnAction::Noise,
             ColumnAction::Categorical,
+            ColumnAction::EventTimestamps,
         ]
     );
     assert!(ssn_row.editable);
 
-    // Possible PHI (Free Text): default Drop, forbids Keep, Generalize, Cast, Noise, Categorical.
+    // Possible PHI (Free Text): default Drop, forbids Keep, Generalize, Cast, FindAndReplace, Noise, Categorical, EventTimestamps.
     let notes_row = row_by_col("clinical_notes");
     assert_eq!(
         notes_row.classification,
@@ -1725,10 +1726,11 @@ async fn preview_schema_changes_for_draft_authoritative_rules_and_apply_parity()
             ColumnAction::FindAndReplace,
             ColumnAction::Noise,
             ColumnAction::Categorical,
+            ColumnAction::EventTimestamps,
         ]
     );
 
-    // Secret: default Drop, forbids Keep, Redact, Generalize, Cast, Noise, Categorical.
+    // Secret: default Drop, forbids Keep, Redact, Generalize, Cast, FindAndReplace, Noise, Categorical, EventTimestamps.
     let secret_row = row_by_col("signing_secret");
     assert_eq!(secret_row.classification, Some(ClassificationLabel::Secret));
     assert_eq!(secret_row.default_action, Some(ColumnAction::Drop));
@@ -1742,6 +1744,7 @@ async fn preview_schema_changes_for_draft_authoritative_rules_and_apply_parity()
             ColumnAction::FindAndReplace,
             ColumnAction::Noise,
             ColumnAction::Categorical,
+            ColumnAction::EventTimestamps,
         ]
     );
 
