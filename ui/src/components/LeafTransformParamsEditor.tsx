@@ -25,6 +25,7 @@ import {
   FAKE_KINDS,
   formatFakeKind,
   SIMPLE_CAST_TYPES,
+  validateFindAndReplaceParams,
   validateSequenceGroupName,
 } from '../lib/transformParams';
 import {
@@ -38,7 +39,15 @@ import {
   MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
 } from '../lib/lowerEnvGuardrails';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
-import { Checkbox, FieldError, FormField, Select, Switch, TextInput } from './FormControls';
+import {
+  Checkbox,
+  FieldError,
+  FormField,
+  Select,
+  Switch,
+  TextInput,
+  mergeDescribedBy,
+} from './FormControls';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 
 type TemporalGeneralizeModeKey =
@@ -142,6 +151,11 @@ export interface KeyReferenceFieldProps {
   editable: boolean;
   compact?: boolean;
   showUnregisteredBadge?: boolean;
+  /** Optional helper text rendered below the control and linked via `aria-describedby`. */
+  hint?: ReactNode;
+  hintClassName?: string;
+  /** Additional external element ID(s) to merge into `aria-describedby`. */
+  'aria-describedby'?: string;
   onChange: (nextKey: string | null) => void;
 }
 
@@ -157,6 +171,9 @@ export function KeyReferenceField({
   editable,
   compact = false,
   showUnregisteredBadge = false,
+  hint,
+  hintClassName,
+  'aria-describedby': ariaDescribedBy,
   onChange,
 }: KeyReferenceFieldProps) {
   const generatedId = useId();
@@ -165,6 +182,12 @@ export function KeyReferenceField({
   const useSelect = canReadKeys || tokenizationKeys.length > 0;
   const isUnregistered =
     useSelect && trimmedValue.length > 0 && !tokenizationKeys.some((k) => k.name === trimmedValue);
+  const hasHint = hint !== undefined && hint !== null && hint !== false && hint !== '';
+  const hintId = `${controlId}-hint`;
+  const hasKeysQueryError = Boolean(!keysQueryStatus?.isLoading && keysQueryStatus?.error);
+  const errorBannerId = hasKeysQueryError ? `${controlId}-error` : undefined;
+  const describedBy = mergeDescribedBy(ariaDescribedBy, hasHint && hintId);
+  const fallbackDescribedBy = mergeDescribedBy(describedBy, errorBannerId);
 
   return (
     <div className={compact ? 'space-y-1' : 'space-y-1.5'}>
@@ -188,6 +211,8 @@ export function KeyReferenceField({
       {useSelect ? (
         <QueryBackedSelect
           id={controlId}
+          aria-describedby={describedBy}
+          errorId={errorBannerId}
           isLoading={keysQueryStatus?.isLoading}
           error={keysQueryStatus?.error}
           isFetching={keysQueryStatus?.isFetching}
@@ -197,6 +222,7 @@ export function KeyReferenceField({
           fallbackContent={
             <TextInput
               id={controlId}
+              aria-describedby={fallbackDescribedBy}
               disabled={!editable}
               value={value ?? ''}
               onChange={(e) => onChange(e.target.value || null)}
@@ -228,6 +254,7 @@ export function KeyReferenceField({
       ) : (
         <TextInput
           id={controlId}
+          aria-describedby={describedBy}
           disabled={!editable}
           value={value ?? ''}
           onChange={(e) => onChange(e.target.value || null)}
@@ -238,6 +265,11 @@ export function KeyReferenceField({
               : 'w-full rounded-md px-2.5 py-1.5 font-mono text-xs'
           }
         />
+      )}
+      {hasHint && (
+        <p id={hintId} className={`text-[11px] text-slate-500 ${hintClassName ?? ''}`.trim()}>
+          {hint}
+        </p>
       )}
     </div>
   );
@@ -2056,20 +2088,7 @@ export function LeafTransformParamsEditor({
     const findValue = params?.find ?? '';
     const replaceValue = params?.replace ?? '';
     const useRegex = params?.use_regex === true;
-    const findBytes = new TextEncoder().encode(findValue).length;
-
-    let findError: string | null = null;
-    if (useRegex && findValue.length > 0) {
-      if (findBytes > 1024) {
-        findError = 'Regular expression exceeds maximum of 1024 bytes.';
-      } else {
-        try {
-          new RegExp(findValue, 'g');
-        } catch {
-          findError = 'Invalid regular expression syntax.';
-        }
-      }
-    }
+    const { findError, replaceError } = validateFindAndReplaceParams(params);
 
     const findInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
       <TextInput
@@ -2108,6 +2127,7 @@ export function LeafTransformParamsEditor({
     );
 
     const findErrorId = `${editorIdPrefix}-find-error`;
+    const replaceErrorId = `${editorIdPrefix}-replace-error`;
 
     return (
       <div className={compact ? 'space-y-2' : 'space-y-3'}>
@@ -2129,13 +2149,20 @@ export function LeafTransformParamsEditor({
         )}
 
         {compact ? (
-          <label className={labelClass}>
-            Replace
-            {replaceInput()}
-          </label>
+          <div>
+            <label className={labelClass}>
+              Replace
+              {replaceInput({
+                invalid: Boolean(replaceError),
+                'aria-describedby': replaceError ? replaceErrorId : undefined,
+              })}
+            </label>
+            <FieldError id={replaceErrorId} error={replaceError} live="polite" />
+          </div>
         ) : (
           <FormField
             label="Replace"
+            error={replaceError}
             hint="Leave blank to remove matched text."
             className="space-y-1"
           >

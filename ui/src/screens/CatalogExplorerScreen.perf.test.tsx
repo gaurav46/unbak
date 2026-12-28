@@ -1,4 +1,4 @@
-import { act, fireEvent, screen, within } from '@testing-library/react';
+import { act, fireEvent, screen, waitFor, within } from '@testing-library/react';
 import { http, HttpResponse } from 'msw';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
@@ -383,7 +383,9 @@ describe('CatalogExplorerScreen performance benchmark (500 tables, 20,000 column
 
       // Switch to Schema Changes tab and verify 20 more 1-second ticks produce 0 SchemaChangesPanel renders.
       fireEvent.click(screen.getByRole('tab', { name: /schema changes/i }));
-      expect(changesPanelRenderSpy.mock.calls.length).toBeGreaterThan(0);
+      await waitFor(() => {
+        expect(changesPanelRenderSpy.mock.calls.length).toBeGreaterThan(0);
+      });
 
       sidebarRenderSpy.mockClear();
       columnPanelRenderSpy.mockClear();

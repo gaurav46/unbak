@@ -33,6 +33,7 @@ use unbak_core::{
 use unbak_types::LogicalType;
 
 use crate::error::{BakError, BakResult};
+use crate::le::{read_i32_le, read_i64_le, read_u32_le, read_u64_le};
 
 /// 4-byte magic identifying a clean-room columnstore segment payload.
 pub const SEGMENT_MAGIC: [u8; 4] = *b"CSSG";
@@ -262,8 +263,10 @@ impl ColumnstoreDictionary {
             });
         }
         let value_kind = hdr[5];
-        let entry_count = usize::try_from(u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]))
-            .map_err(|_| BakError::Overflow {
+        let raw_entry_count = read_u32_le(hdr, 8).ok_or(BakError::InvalidColumnstore {
+            detail: "columnstore dictionary shorter than 12-byte header",
+        })?;
+        let entry_count = usize::try_from(raw_entry_count).map_err(|_| BakError::Overflow {
             context: "columnstore_dict_entry_count",
         })?;
         if entry_count > MAX_DICTIONARY_ENTRIES {
@@ -463,11 +466,10 @@ impl<'a> ColumnstoreSegment<'a> {
     /// buffers.
     #[expect(clippy::too_many_lines)]
     pub fn parse(bytes: &'a [u8]) -> BakResult<Self> {
-        let hdr = bytes
-            .get(0..SEGMENT_HEADER_SIZE)
-            .ok_or(BakError::InvalidColumnstore {
-                detail: "columnstore segment shorter than 56-byte header",
-            })?;
+        let hdr_err = || BakError::InvalidColumnstore {
+            detail: "columnstore segment shorter than 56-byte header",
+        };
+        let hdr = bytes.get(0..SEGMENT_HEADER_SIZE).ok_or_else(hdr_err)?;
         if hdr.get(0..4) != Some(SEGMENT_MAGIC.as_slice()) {
             return Err(BakError::InvalidColumnstore {
                 detail: "invalid columnstore segment magic (expected CSSG)",
@@ -482,12 +484,10 @@ impl<'a> ColumnstoreSegment<'a> {
         let encoding_tag = hdr[5];
         let bit_width = hdr[6];
         let flags = hdr[7];
-        let segment_id = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]);
-        let column_id = i32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]);
-        let rowgroup_id = u64::from_le_bytes([
-            hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
-        ]);
-        let row_count = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+        let segment_id = read_u32_le(hdr, 8).ok_or_else(hdr_err)?;
+        let column_id = read_i32_le(hdr, 12).ok_or_else(hdr_err)?;
+        let rowgroup_id = read_u64_le(hdr, 16).ok_or_else(hdr_err)?;
+        let row_count = read_u32_le(hdr, 24).ok_or_else(hdr_err)?;
         if row_count > MAX_ROWGROUP_ROWS {
             return Err(BakError::DecompressionBomb {
                 context: "columnstore_row_count",
@@ -496,16 +496,10 @@ impl<'a> ColumnstoreSegment<'a> {
             });
         }
 
-        let base_value = i64::from_le_bytes([
-            hdr[28], hdr[29], hdr[30], hdr[31], hdr[32], hdr[33], hdr[34], hdr[35],
-        ]);
-        let min_value = i64::from_le_bytes([
-            hdr[36], hdr[37], hdr[38], hdr[39], hdr[40], hdr[41], hdr[42], hdr[43],
-        ]);
-        let max_value = i64::from_le_bytes([
-            hdr[44], hdr[45], hdr[46], hdr[47], hdr[48], hdr[49], hdr[50], hdr[51],
-        ]);
-        let payload_len = u32::from_le_bytes([hdr[52], hdr[53], hdr[54], hdr[55]]);
+        let base_value = read_i64_le(hdr, 28).ok_or_else(hdr_err)?;
+        let min_value = read_i64_le(hdr, 36).ok_or_else(hdr_err)?;
+        let max_value = read_i64_le(hdr, 44).ok_or_else(hdr_err)?;
+        let payload_len = read_u32_le(hdr, 52).ok_or_else(hdr_err)?;
 
         let encoding = match encoding_tag {
             1 => {
@@ -596,13 +590,11 @@ impl<'a> ColumnstoreSegment<'a> {
                 }
             }
             ColumnstoreEncoding::ValueRle { .. } | ColumnstoreEncoding::DictionaryRle => {
-                let rc_raw = payload.get(0..4).ok_or(BakError::InvalidColumnstore {
-                    detail: "RLE segment missing 4-byte run_count",
-                })?;
-                let run_count = usize::try_from(u32::from_le_bytes([
-                    rc_raw[0], rc_raw[1], rc_raw[2], rc_raw[3],
-                ]))
-                .map_err(|_| BakError::Overflow {
+                let raw_run_count =
+                    read_u32_le(payload, 0).ok_or(BakError::InvalidColumnstore {
+                        detail: "RLE segment missing 4-byte run_count",
+                    })?;
+                let run_count = usize::try_from(raw_run_count).map_err(|_| BakError::Overflow {
                     context: "columnstore_rle_run_count",
                 })?;
                 if run_count > MAX_RLE_RUNS {
@@ -864,13 +856,12 @@ fn read_var_dict_entry(body: &[u8], off: usize) -> BakResult<(&[u8], usize)> {
     let len_end = off.checked_add(4).ok_or(BakError::Overflow {
         context: "dict_var_len_end",
     })?;
-    let len_b = body.get(off..len_end).ok_or(BakError::InvalidColumnstore {
+    let raw_len = read_u32_le(body, off).ok_or(BakError::InvalidColumnstore {
         detail: "variable dictionary truncated at entry length",
     })?;
-    let len = usize::try_from(u32::from_le_bytes([len_b[0], len_b[1], len_b[2], len_b[3]]))
-        .map_err(|_| BakError::Overflow {
-            context: "dict_var_entry_len",
-        })?;
+    let len = usize::try_from(raw_len).map_err(|_| BakError::Overflow {
+        context: "dict_var_entry_len",
+    })?;
     let val_end = len_end.checked_add(len).ok_or(BakError::Overflow {
         context: "dict_var_val_end",
     })?;
@@ -1036,10 +1027,9 @@ fn unpack_bitpacked_unaligned_le57(
     let mut remaining = slice_rows;
     while remaining > 0 {
         let byte_idx = bit_pos >> 3;
-        let Some(w) = payload.get(byte_idx..byte_idx + 8) else {
+        let Some(word) = read_u64_le(payload, byte_idx) else {
             break;
         };
-        let word = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
         out.push((word >> (bit_pos & 7)) & mask);
         bit_pos += bw;
         remaining -= 1;
@@ -1063,8 +1053,10 @@ fn unpack_bitpacked_unaligned_58_to_63(
         let Some(w) = payload.get(byte_idx..byte_idx + 9) else {
             break;
         };
+        let Some(word) = read_u64_le(w, 0) else {
+            break;
+        };
         let bit_in_byte = bit_pos & 7;
-        let word = u64::from_le_bytes([w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]]);
         let mut val = word >> bit_in_byte;
         if bit_in_byte + bw > 64 {
             val |= u64::from(w[8]) << (64 - bit_in_byte);
@@ -1105,13 +1097,10 @@ fn unpack_bitpacked_tail_scalar(
 }
 
 fn read_rle_run_count(payload: &[u8]) -> BakResult<usize> {
-    let rc_raw = payload.get(0..4).ok_or(BakError::InvalidColumnstore {
+    let raw_count = read_u32_le(payload, 0).ok_or(BakError::InvalidColumnstore {
         detail: "RLE payload missing run_count",
     })?;
-    usize::try_from(u32::from_le_bytes([
-        rc_raw[0], rc_raw[1], rc_raw[2], rc_raw[3],
-    ]))
-    .map_err(|_| BakError::Overflow {
+    usize::try_from(raw_count).map_err(|_| BakError::Overflow {
         context: "rle_run_count",
     })
 }
@@ -1120,18 +1109,13 @@ fn read_rle_run_entry(payload: &[u8], pos: usize) -> BakResult<(u64, usize, usiz
     let entry_end = pos.checked_add(12).ok_or(BakError::Overflow {
         context: "rle_entry_end",
     })?;
-    let entry = payload
-        .get(pos..entry_end)
-        .ok_or(BakError::InvalidColumnstore {
-            detail: "RLE run entry truncated",
-        })?;
-    let code = u64::from_le_bytes([
-        entry[0], entry[1], entry[2], entry[3], entry[4], entry[5], entry[6], entry[7],
-    ]);
-    let run_len = usize::try_from(u32::from_le_bytes([
-        entry[8], entry[9], entry[10], entry[11],
-    ]))
-    .map_err(|_| BakError::Overflow {
+    let entry_err = || BakError::InvalidColumnstore {
+        detail: "RLE run entry truncated",
+    };
+    let entry = payload.get(pos..entry_end).ok_or_else(entry_err)?;
+    let code = read_u64_le(entry, 0).ok_or_else(entry_err)?;
+    let raw_run_len = read_u32_le(entry, 8).ok_or_else(entry_err)?;
+    let run_len = usize::try_from(raw_run_len).map_err(|_| BakError::Overflow {
         context: "rle_run_len",
     })?;
     if run_len == 0 {

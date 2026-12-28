@@ -9,7 +9,7 @@ import {
   useRef,
   useState,
   type Dispatch,
-  type ReactNode,
+  type FocusEvent,
   type RefObject,
   type SetStateAction,
   type SubmitEvent,
@@ -148,7 +148,6 @@ import type { RegisterDirtyGuard, RequestNavigation } from '../lib/dirtyGuard';
 import type { PipelineWizardRouteParams } from '../lib/pipelineSetupWizard';
 import { DialogErrorBoundary } from '../components/DialogErrorBoundary';
 import { EmptyState } from '../components/EmptyState';
-import { ErrorBoundary } from '../components/ErrorBoundary';
 import {
   ActionButton,
   Checkbox,
@@ -165,6 +164,7 @@ import {
 } from '../components/FormControls';
 import { InlineConfirmAction } from '../components/InlineConfirmAction';
 import { InlineDisclosure } from '../components/InlineDisclosure';
+import { LazyInlineSection } from '../components/LazyInlineSection';
 import { LazyModalLoadingFallback } from '../components/LazyModalLoadingFallback';
 import { LiveStatusRegion, LoadingStatus } from '../components/LiveStatusRegion';
 import { ModalDialog } from '../components/ModalDialog';
@@ -204,7 +204,12 @@ import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFo
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 import { usePendingSet } from '../lib/usePendingSet';
 import { useSubmissionLock } from '../lib/useSubmissionLock';
-import { observeElementRectWithFallback, observeWindowRectWithFallback } from '../lib/virtualizer';
+import { useWindowVirtualizerGeometry } from '../lib/useWindowVirtualizerGeometry';
+import {
+  createFocusPinnedRangeExtractor,
+  observeElementRectWithFallback,
+  observeWindowRectWithFallback,
+} from '../lib/virtualizer';
 import {
   DEFAULT_PRESET_CRON,
   SCHEDULE_INTERVAL_PRESETS,
@@ -248,7 +253,7 @@ import { buildAbsoluteRouteUrl, type AppRoute } from '../lib/router';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import { useCopyFeedback } from '../lib/useCopyFeedback';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
-import { lazyWithRetry, type ResettableLazyHandle } from '../lib/lazyWithRetry';
+import { lazyWithRetry } from '../lib/lazyWithRetry';
 import { useLiveClock } from '../lib/useLiveClock';
 
 const PipelineSyncStatusPanel = lazyWithRetry(
@@ -290,50 +295,6 @@ const PostJobScriptsEditor = lazyWithRetry(
     })),
   { id: 'post-job-scripts-editor' },
 );
-
-function LazyInlineSection({
-  loader,
-  title,
-  loadingLabel,
-  headingLevel = 'h3',
-  children,
-}: {
-  loader: ResettableLazyHandle;
-  title: string;
-  loadingLabel: string;
-  headingLevel?: 'h3' | 'h4';
-  children: ReactNode;
-}) {
-  useEffect(() => {
-    return () => {
-      loader.resetIfFailed();
-    };
-  }, [loader]);
-
-  return (
-    <ErrorBoundary
-      inline
-      headingLevel={headingLevel}
-      title={title}
-      chunkDescription="This section could not be loaded after a brief network interruption. Your current screen and unsaved changes are still intact."
-      description="Something went wrong while displaying this section. Your current screen and unsaved changes are still intact."
-      onReset={() => {
-        loader.reset();
-      }}
-    >
-      <Suspense
-        fallback={
-          <LoadingStatus className="flex items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 px-4 py-3 text-xs font-medium text-slate-600">
-            <LoaderCircle className="h-3.5 w-3.5 animate-spin text-indigo-600" aria-hidden="true" />
-            <span>{loadingLabel}</span>
-          </LoadingStatus>
-        }
-      >
-        {children}
-      </Suspense>
-    </ErrorBoundary>
-  );
-}
 
 const RUN_STATUS_OPTIONS: readonly RunStatus[] = [
   'planned',
@@ -2018,16 +1979,6 @@ const PIPELINE_GRID_ROW_GAP_PX = 16;
 const PIPELINE_GRID_OVERSCAN = 3;
 const PIPELINE_GRID_FALLBACK_RECT = { width: 1024, height: 768 } as const;
 
-function measureDocumentOffsetTop(node: HTMLElement): number {
-  let top = node.offsetTop;
-  let parent = node.offsetParent;
-  while (parent instanceof HTMLElement) {
-    top += parent.offsetTop;
-    parent = parent.offsetParent;
-  }
-  return top;
-}
-
 function readIsTwoColumnViewport(): boolean {
   if (typeof window === 'undefined') return true;
   if (typeof window.matchMedia === 'function') {
@@ -2824,9 +2775,9 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
   onSelectRunFromSummary,
 }: VirtualizedPipelinesGridProps) {
   const gridRef = useRef<HTMLDivElement | null>(null);
-  const lastWidthRef = useRef<number | null>(null);
-  const [scrollMargin, setScrollMargin] = useState(0);
+  const measureVirtualizerRef = useRef<(() => void) | null>(null);
   const [isTwoColumn, setIsTwoColumn] = useState<boolean>(readIsTwoColumnViewport);
+  const [focusedPipelineId, setFocusedPipelineId] = useState<string | null>(null);
 
   useEffect(() => {
     const syncViewportColumns = () => {
@@ -2856,6 +2807,47 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
     [pipelines, expandedStatusPipelineIds, editingScheduleId, canCreate, isTwoColumn],
   );
 
+  const scrollMargin = useWindowVirtualizerGeometry({
+    containerRef: gridRef,
+    ancestorLevels: 2,
+    layoutSyncKey,
+    measureKey: `${layoutSyncKey}:${isTwoColumn ? 2 : 1}`,
+    onMeasure: () => {
+      measureVirtualizerRef.current?.();
+    },
+  });
+
+  const focusedRowIndex = useMemo(() => {
+    if (!focusedPipelineId) return null;
+    const rowIndex = visualRows.findIndex((row) =>
+      row.pipelines.some((pipe) => pipe.id === focusedPipelineId),
+    );
+    return rowIndex >= 0 ? rowIndex : null;
+  }, [focusedPipelineId, visualRows]);
+
+  const rangeExtractor = useMemo(
+    () => createFocusPinnedRangeExtractor(() => focusedRowIndex),
+    [focusedRowIndex],
+  );
+
+  const handleFocusCapture = useCallback((event: FocusEvent<HTMLDivElement>) => {
+    const target = event.target;
+    if (!(target instanceof Element)) return;
+    const cardWrapper = target.closest<HTMLElement>('[role="listitem"][data-pipeline-id]');
+    if (!cardWrapper || !gridRef.current?.contains(cardWrapper)) return;
+    const pipelineId = cardWrapper.getAttribute('data-pipeline-id');
+    if (pipelineId) {
+      setFocusedPipelineId(pipelineId);
+    }
+  }, []);
+
+  const handleBlurCapture = useCallback((event: FocusEvent<HTMLDivElement>) => {
+    const nextTarget = event.relatedTarget;
+    if (!(nextTarget instanceof Node) || !gridRef.current?.contains(nextTarget)) {
+      setFocusedPipelineId(null);
+    }
+  }, []);
+
   const virtualizer = useWindowVirtualizer({
     count: visualRows.length,
     getItemKey: (index) => {
@@ -2871,67 +2863,21 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
     },
     measureElement: measurePipelineRowElement,
     observeElementRect: observeWindowRectWithFallback,
+    rangeExtractor,
     initialRect: PIPELINE_GRID_FALLBACK_RECT,
     overscan: PIPELINE_GRID_OVERSCAN,
     gap: PIPELINE_GRID_ROW_GAP_PX,
     scrollMargin,
   });
 
-  const syncGridGeometry = useCallback(
-    (forceMeasure = false) => {
-      const node = gridRef.current;
-      if (!node) return;
-
-      const nextMargin = measureDocumentOffsetTop(node);
-      setScrollMargin((prev) => (prev === nextMargin ? prev : nextMargin));
-
-      const nextWidth = node.getBoundingClientRect().width || node.offsetWidth;
-      const widthChanged = lastWidthRef.current !== null && lastWidthRef.current !== nextWidth;
-      lastWidthRef.current = nextWidth;
-
-      if (forceMeasure || widthChanged) {
-        virtualizer.measure();
-      }
-    },
-    [virtualizer],
-  );
-
-  const previousLayoutSyncRef = useRef(`${layoutSyncKey}:${isTwoColumn ? 2 : 1}`);
   useLayoutEffect(() => {
-    const nextKey = `${layoutSyncKey}:${isTwoColumn ? 2 : 1}`;
-    const layoutChanged = previousLayoutSyncRef.current !== nextKey;
-    previousLayoutSyncRef.current = nextKey;
-    syncGridGeometry(layoutChanged);
-  }, [layoutSyncKey, isTwoColumn, syncGridGeometry]);
-
-  useLayoutEffect(() => {
-    const node = gridRef.current;
-    if (!node) return;
-
-    const handleResize = () => {
-      syncGridGeometry(true);
+    measureVirtualizerRef.current = () => {
+      virtualizer.measure();
     };
-
-    const observer =
-      typeof ResizeObserver !== 'undefined'
-        ? new ResizeObserver(() => {
-            syncGridGeometry(false);
-          })
-        : null;
-
-    observer?.observe(node);
-    if (node.parentElement) {
-      observer?.observe(node.parentElement);
-    }
-    if (node.parentElement?.parentElement) {
-      observer?.observe(node.parentElement.parentElement);
-    }
-    window.addEventListener('resize', handleResize);
     return () => {
-      observer?.disconnect();
-      window.removeEventListener('resize', handleResize);
+      measureVirtualizerRef.current = null;
     };
-  }, [syncGridGeometry]);
+  }, [virtualizer]);
 
   // Observe right-column cards in paired rows so dynamic height changes (e.g. opening
   // EditPipelineForm on the right-hand card) trigger row height re-measurement on the row's
@@ -2992,6 +2938,8 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
       aria-label="Pipelines"
       data-testid="virtualized-pipelines-grid"
       data-scroll-margin={scrollMargin}
+      onFocusCapture={handleFocusCapture}
+      onBlurCapture={handleBlurCapture}
       style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative' }}
     >
       {virtualItems.flatMap((virtualRow) => {
@@ -3011,6 +2959,7 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
               role="listitem"
               aria-setsize={pipelines.length}
               aria-posinset={rowStartIndex + colIndex + 1}
+              data-pipeline-id={pipe.id}
               data-index={isPrimaryInRow ? virtualRow.index : undefined}
               data-row-index={virtualRow.index}
               data-row-kind={row.kind}

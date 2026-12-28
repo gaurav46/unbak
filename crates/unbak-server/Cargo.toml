@@ -133,3 +133,7 @@ harness = false
 [[bench]]
 name = "commit_run_contention"
 harness = false
+
+[[bench]]
+name = "run_deactivation_contention"
+harness = false

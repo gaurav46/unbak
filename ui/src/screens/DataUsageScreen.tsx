@@ -1,9 +1,20 @@
-import { ArrowDown, ArrowUp, ArrowUpDown, ChartColumn, Download, Search } from 'lucide-react';
-import { useMemo, useRef, useState } from 'react';
+import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  ChartColumn,
+  Download,
+  RefreshCw,
+  Search,
+  X,
+} from 'lucide-react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { errorMessage } from '../api/client';
 import {
+  useConnections,
   useExportUsageReport,
   usePipelines,
+  useSinks,
   useUsageSummary,
   type UsageQueryFilters,
 } from '../api/hooks';
@@ -11,9 +22,11 @@ import type { PipelineUsageRollup, PlannedReadMode, TableUsageRollup } from '../
 import { EmptyState } from '../components/EmptyState';
 import { ActionButton, ClearableTextInput, Heading, Select } from '../components/FormControls';
 import { LiveStatusRegion } from '../components/LiveStatusRegion';
+import { PermissionGateNotice } from '../components/PermissionGateNotice';
 import { QueryErrorBanner } from '../components/QueryErrorBanner';
 import { ScrollableRegion } from '../components/ScrollableRegion';
 import { SkeletonBlock } from '../components/Skeleton';
+import { useSession } from '../context/SessionContext';
 import { triggerBlobDownload } from '../lib/export';
 import {
   formatBytes,
@@ -22,12 +35,21 @@ import {
   formatRelativeTime,
   formatTimestamp,
 } from '../lib/format';
+import { buildDefaultScreenAction } from '../lib/screenAccess';
+import type { ScreenId } from '../lib/screenMeta';
+import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 
 type DateRangePreset = '7d' | '30d' | '90d' | 'custom';
 type BreakdownMode = 'pipeline' | 'table';
 type SortColumn =
   'name' | 'read_mode' | 'runs' | 'rows_in' | 'rows_out' | 'bytes_written' | 'last_run';
 type SortDirection = 'asc' | 'desc';
+type BreakdownViewState =
+  | { kind: 'invalid_range' }
+  | { kind: 'loading' }
+  | { kind: 'error' }
+  | { kind: 'empty' }
+  | { kind: 'ready' };
 
 const DATE_PRESETS: readonly { id: DateRangePreset; label: string; days?: number }[] = [
   { id: '7d', label: '7d', days: 7 },
@@ -75,22 +97,60 @@ function ReadModePill({ mode }: { mode: PlannedReadMode }) {
   );
 }
 
+function formatAnchorTime(ms: number): string {
+  return new Intl.DateTimeFormat(undefined, {
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(new Date(ms));
+}
+
+interface UsageFilterPatch {
+  pipelineId?: string | null;
+  connectionId?: string | null;
+  sinkId?: string | null;
+}
+
+const FILTER_ANNOUNCE_DEBOUNCE_MS = 300;
+
+type FilterAnnounceMode = 'debounced' | 'immediate';
+
+function dateRangeSummaryLabel(
+  datePreset: DateRangePreset,
+  fromDate: string,
+  toDate: string,
+): string {
+  switch (datePreset) {
+    case '7d':
+      return 'last 7 days';
+    case '30d':
+      return 'last 30 days';
+    case '90d':
+      return 'last 90 days';
+    case 'custom':
+      return fromDate && toDate ? `${fromDate} to ${toDate}` : 'custom date range';
+  }
+}
+
 export interface DataUsageScreenProps {
-  initialPipelineId?: string;
-  initialConnectionId?: string;
-  initialSinkId?: string;
-  onPipelineFilterChange?: (pipelineId: string | undefined) => void;
+  pipelineId?: string;
+  connectionId?: string;
+  sinkId?: string;
+  onSelectScreen?: (screen: ScreenId) => void;
+  onFiltersChange?: (patch: UsageFilterPatch) => void;
 }
 
 export function DataUsageScreen({
-  initialPipelineId,
-  initialConnectionId,
-  initialSinkId,
-  onPipelineFilterChange,
+  pipelineId,
+  connectionId,
+  sinkId,
+  onSelectScreen,
+  onFiltersChange,
 }: DataUsageScreenProps) {
+  const { user, hasPermission } = useSession();
+  const canReadCatalog = hasPermission('catalog:read');
+  const activePipelineId = pipelineId ?? '';
   const [datePreset, setDatePreset] = useState<DateRangePreset>('30d');
   const [{ fromDate, toDate }, setCustomDates] = useState(defaultCustomDates);
-  const [pipelineId, setPipelineId] = useState<string>(initialPipelineId ?? '');
   const [searchQuery, setSearchQuery] = useState('');
   const [breakdownMode, setBreakdownMode] = useState<BreakdownMode>('pipeline');
   const [sortColumn, setSortColumn] = useState<SortColumn>('bytes_written');
@@ -99,9 +159,23 @@ export function DataUsageScreen({
     tone: 'success' | 'warning' | 'error';
     message: string;
   } | null>(null);
-  const [retryRequested, setRetryRequested] = useState(false);
-  const [referenceNowMs] = useState(() => Date.now());
+  const [retryingUsageError, setRetryingUsageError] = useState<{
+    scope: string;
+    error: unknown;
+  } | null>(null);
+  const [retryingPipelinesError, setRetryingPipelinesError] = useState<unknown>(null);
+  const [filterAnnouncement, setFilterAnnouncement] = useState<string | null>(null);
+  const [filterAnnounceSeq, setFilterAnnounceSeq] = useState(0);
+  const pendingFilterAnnounceRef = useRef<FilterAnnounceMode | null>(null);
+  const [windowAnchorMs, setWindowAnchorMs] = useState(() => Date.now());
   const downloadButtonRef = useRef<HTMLButtonElement>(null);
+  const pipelineSelectRef = useRef<HTMLSelectElement>(null);
+  const customRangeErrorId = useId();
+
+  const notifyFilterChange = useCallback((mode: FilterAnnounceMode) => {
+    pendingFilterAnnounceRef.current = mode;
+    setFilterAnnounceSeq((seq) => seq + 1);
+  }, []);
 
   const customRangeInvalid =
     datePreset === 'custom' && Boolean(fromDate) && Boolean(toDate) && fromDate > toDate;
@@ -114,34 +188,69 @@ export function DataUsageScreen({
     } else {
       const preset = DATE_PRESETS.find((p) => p.id === datePreset);
       const days = preset?.days ?? 30;
-      const to = new Date(referenceNowMs);
-      const from = new Date(referenceNowMs - days * 24 * 60 * 60 * 1000);
+      const to = new Date(windowAnchorMs);
+      const from = new Date(windowAnchorMs - days * 24 * 60 * 60 * 1000);
       filters.from = from.toISOString();
       filters.to = to.toISOString();
     }
-    if (pipelineId) {
-      filters.pipeline_id = pipelineId;
+    if (activePipelineId) {
+      filters.pipeline_id = activePipelineId;
     }
-    if (initialConnectionId) {
-      filters.connection_id = initialConnectionId;
+    if (connectionId) {
+      filters.connection_id = connectionId;
     }
-    if (initialSinkId) {
-      filters.sink_id = initialSinkId;
+    if (sinkId) {
+      filters.sink_id = sinkId;
     }
     return filters;
-  }, [
-    datePreset,
-    fromDate,
-    toDate,
-    pipelineId,
-    initialConnectionId,
-    initialSinkId,
-    referenceNowMs,
-  ]);
+  }, [datePreset, fromDate, toDate, activePipelineId, connectionId, sinkId, windowAnchorMs]);
 
-  const pipelinesQuery = usePipelines();
-  const usageQuery = useUsageSummary(queryFilters, { enabled: !customRangeInvalid });
+  const pipelinesQuery = usePipelines(canReadCatalog);
+  const connectionsQuery = useConnections({ enabled: canReadCatalog && Boolean(connectionId) });
+  const sinksQuery = useSinks({ enabled: canReadCatalog && Boolean(sinkId) });
+  const usageQuery = useUsageSummary(queryFilters, {
+    enabled: canReadCatalog && !customRangeInvalid,
+  });
   const exportUsage = useExportUsageReport();
+
+  const activeChips = useMemo(() => {
+    const chips: {
+      key: 'connection' | 'sink';
+      kindLabel: 'Connection' | 'Sink';
+      valueLabel: string;
+      onDismiss: () => void;
+    }[] = [];
+    if (connectionId) {
+      const resolvedName =
+        connectionsQuery.data?.find((conn) => conn.id === connectionId)?.name ?? connectionId;
+      chips.push({
+        key: 'connection',
+        kindLabel: 'Connection',
+        valueLabel: resolvedName,
+        onDismiss: () => onFiltersChange?.({ connectionId: null }),
+      });
+    }
+    if (sinkId) {
+      const resolvedName = sinksQuery.data?.find((sink) => sink.id === sinkId)?.name ?? sinkId;
+      chips.push({
+        key: 'sink',
+        kindLabel: 'Sink',
+        valueLabel: resolvedName,
+        onDismiss: () => onFiltersChange?.({ sinkId: null }),
+      });
+    }
+    return chips;
+  }, [connectionId, sinkId, connectionsQuery.data, sinksQuery.data, onFiltersChange]);
+
+  const { armRemovalFocus, getItemRef: getChipRemoveButtonRef } = useListRemovalFocus({
+    itemCount: activeChips.length,
+    fallbackRef: pipelineSelectRef,
+  });
+
+  const armClearFiltersFocus = useDismissFocusRestore({
+    isVisible: activeChips.length > 0,
+    returnFocusRef: pipelineSelectRef,
+  });
 
   const summary = usageQuery.data;
   const activeSearch = searchQuery.trim().toLowerCase();
@@ -232,8 +341,28 @@ export function DataUsageScreen({
   };
 
   const handlePipelineChange = (nextId: string) => {
-    setPipelineId(nextId);
-    onPipelineFilterChange?.(nextId || undefined);
+    if (nextId) {
+      onFiltersChange?.({ pipelineId: nextId });
+    } else {
+      onFiltersChange?.({ pipelineId: null, connectionId: null, sinkId: null });
+    }
+    notifyFilterChange('immediate');
+  };
+
+  const handleClearFilters = () => {
+    armClearFiltersFocus();
+    setSearchQuery('');
+    onFiltersChange?.({ pipelineId: null, connectionId: null, sinkId: null });
+    notifyFilterChange('immediate');
+  };
+
+  const handleRefresh = () => {
+    const now = Date.now();
+    const willChangePresetWindow = datePreset !== 'custom' && now !== windowAnchorMs;
+    setWindowAnchorMs(now);
+    if (!willChangePresetWindow && !customRangeInvalid) {
+      void usageQuery.refetch();
+    }
   };
 
   const handleDownloadCsv = async () => {
@@ -291,433 +420,325 @@ export function DataUsageScreen({
   const activeRowsCount =
     breakdownMode === 'pipeline' ? filteredPipelines.length : filteredTables.length;
 
-  return (
-    <div className="space-y-4">
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div className="space-y-1">
-          <Heading level="section">Data Usage</Heading>
-          <p className="text-sm text-slate-600">
-            Workspace row and byte volume across committed pipeline runs
-          </p>
-        </div>
-        <ActionButton
-          ref={downloadButtonRef}
-          pending={exportUsage.isPending}
-          pendingLabel="Exporting…"
-          disabled={customRangeInvalid}
-          disabledReason="Fix the custom date range before downloading."
-          onClick={() => void handleDownloadCsv()}
-          icon={<Download className="h-4 w-4" aria-hidden="true" />}
-          data-testid="usage-download-csv-btn"
-        >
-          Download CSV
-        </ActionButton>
-      </div>
+  const selectedPipelineName = useMemo(() => {
+    if (!activePipelineId) return null;
+    return pipelinesQuery.data?.find((p) => p.id === activePipelineId)?.name ?? 'selected pipeline';
+  }, [activePipelineId, pipelinesQuery.data]);
 
-      {exportNotice && (
-        <LiveStatusRegion
-          message={exportNotice.message}
-          tone={exportNotice.tone}
-          onDismiss={() => setExportNotice(null)}
-          dismissLabel="Dismiss usage export status"
-          returnFocusRef={downloadButtonRef}
-        />
-      )}
+  const trimmedSearch = searchQuery.trim();
 
-      {customRangeInvalid && (
-        <LiveStatusRegion
-          message="Start date must be on or before end date."
-          tone="warning"
-          variant="compact"
-        />
-      )}
+  useEffect(() => {
+    if (!canReadCatalog) {
+      return;
+    }
+    const mode = pendingFilterAnnounceRef.current;
+    if (!mode) {
+      return;
+    }
+    if (customRangeInvalid) {
+      pendingFilterAnnounceRef.current = null;
+      return;
+    }
+    if (usageQuery.isPending || usageQuery.isFetching) {
+      return;
+    }
+    if (usageQuery.isError) {
+      pendingFilterAnnounceRef.current = null;
+      return;
+    }
 
-      {usageQuery.isError && !retryRequested && (
-        <QueryErrorBanner
-          error={usageQuery.error}
-          title="Unable to load workspace usage"
-          fallback="The usage aggregation service did not respond."
-          onRetry={() => {
-            setRetryRequested(true);
-            void usageQuery.refetch().finally(() => setRetryRequested(false));
-          }}
-          isRetrying={usageQuery.isFetching}
-          tone="error"
-          testId="usage-query-error"
-        />
-      )}
+    const emit = () => {
+      pendingFilterAnnounceRef.current = null;
+      const singularNoun = breakdownMode === 'pipeline' ? 'pipeline' : 'table';
+      const pluralNoun = breakdownMode === 'pipeline' ? 'pipelines' : 'tables';
+      const rangeLabel = dateRangeSummaryLabel(datePreset, fromDate, toDate);
+      const searchPart = trimmedSearch ? ` matching "${trimmedSearch}"` : '';
+      const pipelinePart = selectedPipelineName ? ` in ${selectedPipelineName}` : '';
 
-      {/* Four-metric summary strip */}
-      <section
-        aria-label="Usage summary"
-        className="rounded-xl border border-slate-200 bg-white overflow-hidden"
-        data-testid="usage-summary-strip"
-      >
-        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200">
-          <div className="px-4 py-3.5 flex flex-col gap-1">
-            <span className="text-xs font-medium text-slate-600">Rows read</span>
-            {usageQuery.isPending ? (
-              <SkeletonBlock className="h-7 w-28" />
-            ) : (
-              <span
-                className="text-2xl font-semibold font-mono tabular-nums text-slate-900"
-                data-testid="usage-metric-rows-in"
-              >
-                {formatNumber(summary?.rows_in ?? 0)}
-              </span>
-            )}
-          </div>
-          <div className="px-4 py-3.5 flex flex-col gap-1">
-            <span className="text-xs font-medium text-slate-600">Rows written</span>
-            {usageQuery.isPending ? (
-              <SkeletonBlock className="h-7 w-28" />
-            ) : (
-              <span
-                className="text-2xl font-semibold font-mono tabular-nums text-slate-900"
-                data-testid="usage-metric-rows-out"
-              >
-                {formatNumber(summary?.rows_out ?? 0)}
-              </span>
-            )}
-          </div>
-          <div className="px-4 py-3.5 flex flex-col gap-1">
-            <span className="text-xs font-medium text-slate-600">Data written</span>
-            {usageQuery.isPending ? (
-              <SkeletonBlock className="h-7 w-24" />
-            ) : (
-              <span
-                className="text-2xl font-semibold font-mono tabular-nums text-slate-900"
-                data-testid="usage-metric-bytes-written"
-              >
-                {formatBytes(summary?.bytes_written ?? 0)}
-              </span>
-            )}
-          </div>
-          <div className="px-4 py-3.5 flex flex-col gap-1">
-            <span className="text-xs font-medium text-slate-600">Committed runs</span>
-            {usageQuery.isPending ? (
-              <SkeletonBlock className="h-7 w-16" />
-            ) : (
-              <span
-                className="text-2xl font-semibold font-mono tabular-nums text-slate-900"
-                data-testid="usage-metric-total-runs"
-              >
-                {formatNumber(summary?.total_runs ?? 0)}
-              </span>
-            )}
-          </div>
-        </div>
-      </section>
+      if (activeRowsCount === 0) {
+        if (trimmedSearch || activePipelineId) {
+          setFilterAnnouncement(`No ${pluralNoun}${searchPart}${pipelinePart} for ${rangeLabel}.`);
+        } else {
+          const groupingLabel = breakdownMode === 'pipeline' ? 'by pipeline' : 'by table';
+          setFilterAnnouncement(`No committed runs (${groupingLabel}) for ${rangeLabel}.`);
+        }
+        return;
+      }
 
-      {/* Filter & breakdown toolbar */}
-      <section
-        aria-label="Usage filters"
-        className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 flex flex-col gap-3"
-      >
-        <div className="flex flex-wrap items-center justify-between gap-3">
-          <div aria-label="Date range" className="flex flex-wrap items-center gap-1" role="group">
-            {DATE_PRESETS.map((preset) => {
-              const active = datePreset === preset.id;
-              return (
-                <button
-                  key={preset.id}
-                  type="button"
-                  aria-pressed={active}
-                  onClick={() => setDatePreset(preset.id)}
-                  data-testid={`usage-range-${preset.id}`}
-                  className={
-                    active
-                      ? 'px-3 py-1.5 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200 transition-colors focus-ring-visible cursor-pointer'
-                      : 'px-3 py-1.5 rounded-full text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 border border-transparent transition-colors focus-ring-visible cursor-pointer'
-                  }
-                >
-                  {preset.label}
-                </button>
-              );
-            })}
-          </div>
+      const noun = activeRowsCount === 1 ? singularNoun : pluralNoun;
+      setFilterAnnouncement(
+        `Showing ${activeRowsCount} ${noun}${searchPart}${pipelinePart} for ${rangeLabel}.`,
+      );
+    };
 
-          <div className="flex flex-wrap items-center gap-2 flex-1 justify-end min-w-0">
-            <ClearableTextInput
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              onClear={() => setSearchQuery('')}
-              clearLabel="Clear search filter"
-              placeholder="Filter pipelines or tables..."
-              aria-label="Filter pipelines or tables"
-              leadingIcon={<Search className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />}
-              containerClassName="w-full sm:w-64"
-              className="h-8 w-full rounded-lg border border-slate-200 bg-white text-xs text-slate-900 placeholder:text-slate-400"
-              data-testid="usage-search-input"
-            />
+    if (mode === 'immediate') {
+      emit();
+      return;
+    }
 
-            <Select
-              aria-label="Filter by pipeline"
-              value={pipelineId}
-              onChange={(e) => handlePipelineChange(e.target.value)}
-              className="h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-900 w-full sm:w-48"
-              data-testid="usage-pipeline-filter"
-            >
-              <option value="">All pipelines</option>
-              {(pipelinesQuery.data ?? []).map((p) => (
-                <option key={p.id} value={p.id}>
-                  {p.name}
-                </option>
-              ))}
-            </Select>
+    const timer = window.setTimeout(emit, FILTER_ANNOUNCE_DEBOUNCE_MS);
+    return () => {
+      window.clearTimeout(timer);
+    };
+  }, [
+    activePipelineId,
+    activeRowsCount,
+    breakdownMode,
+    canReadCatalog,
+    customRangeInvalid,
+    datePreset,
+    filterAnnounceSeq,
+    fromDate,
+    selectedPipelineName,
+    toDate,
+    trimmedSearch,
+    usageQuery.isError,
+    usageQuery.isFetching,
+    usageQuery.isPending,
+  ]);
 
-            <div
-              aria-label="Breakdown grouping"
-              className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5"
-              role="group"
-            >
-              <button
-                type="button"
-                aria-pressed={breakdownMode === 'pipeline'}
-                onClick={() => setBreakdownMode('pipeline')}
-                data-testid="usage-view-pipeline"
-                className={
-                  breakdownMode === 'pipeline'
-                    ? 'px-3 py-1 rounded-md text-xs font-semibold bg-white text-slate-900 border border-slate-200 transition-colors focus-ring-visible cursor-pointer'
-                    : 'px-3 py-1 rounded-md text-xs font-medium text-slate-600 hover:text-slate-900 border border-transparent transition-colors focus-ring-visible cursor-pointer'
-                }
-              >
-                By pipeline
-              </button>
-              <button
-                type="button"
-                aria-pressed={breakdownMode === 'table'}
-                onClick={() => setBreakdownMode('table')}
-                data-testid="usage-view-table"
-                className={
-                  breakdownMode === 'table'
-                    ? 'px-3 py-1 rounded-md text-xs font-semibold bg-white text-slate-900 border border-slate-200 transition-colors focus-ring-visible cursor-pointer'
-                    : 'px-3 py-1 rounded-md text-xs font-medium text-slate-600 hover:text-slate-900 border border-transparent transition-colors focus-ring-visible cursor-pointer'
-                }
-              >
-                By table
-              </button>
+  if (!canReadCatalog) {
+    return (
+      <PermissionGateNotice
+        title="Catalog read permission required"
+        actionDescription="Viewing workspace data usage and exporting usage reports"
+        requiredPermissions={['catalog:read']}
+        username={user?.username ?? ''}
+        effectivePermissions={user?.permissions ?? []}
+        primaryAction={buildDefaultScreenAction('usage', user?.permissions ?? [], onSelectScreen)}
+      />
+    );
+  }
+
+  const hasActiveFilters = Boolean(activeSearch || activePipelineId || connectionId || sinkId);
+
+  const usageQueryScope = JSON.stringify({
+    datePreset,
+    fromDate,
+    toDate,
+    activePipelineId,
+    connectionId: connectionId ?? '',
+    sinkId: sinkId ?? '',
+  });
+  const activeRetryingUsageError =
+    retryingUsageError?.scope === usageQueryScope ? retryingUsageError.error : null;
+  const usageBannerError =
+    usageQuery.error ?? (usageQuery.isFetching ? activeRetryingUsageError : null);
+  const hasUsageError = !customRangeInvalid && (usageQuery.isError || usageBannerError !== null);
+  const isUsageLoading = !customRangeInvalid && usageQuery.isLoading && !hasUsageError;
+  const isMetricsUnavailable = customRangeInvalid || !summary;
+
+  const pipelinesBannerError =
+    pipelinesQuery.error ?? (pipelinesQuery.isFetching ? retryingPipelinesError : null);
+  const hasPipelinesError = pipelinesQuery.isError || pipelinesBannerError !== null;
+
+  const breakdownState: BreakdownViewState = customRangeInvalid
+    ? { kind: 'invalid_range' }
+    : isUsageLoading
+      ? { kind: 'loading' }
+      : hasUsageError
+        ? { kind: 'error' }
+        : activeRowsCount === 0
+          ? { kind: 'empty' }
+          : { kind: 'ready' };
+
+  const breakdownAriaLabel = breakdownMode === 'pipeline' ? 'Usage by pipeline' : 'Usage by table';
+
+  const renderBreakdownContent = () => {
+    switch (breakdownState.kind) {
+      case 'invalid_range':
+        return (
+          <section
+            aria-label={breakdownAriaLabel}
+            className="rounded-xl border border-slate-200 bg-white px-6 py-8 text-center"
+            data-testid="usage-breakdown-invalid-range"
+          >
+            <p className="text-sm font-semibold text-slate-900">Invalid custom date range</p>
+            <p className="mt-1 text-xs text-slate-600">
+              Set the From date on or before the To date to load usage breakdowns.
+            </p>
+          </section>
+        );
+      case 'loading':
+        return (
+          <section
+            aria-label={breakdownAriaLabel}
+            className="rounded-xl border border-slate-200 bg-white overflow-hidden"
+          >
+            <div className="p-4 space-y-3">
+              <SkeletonBlock className="h-8 w-full" />
+              <SkeletonBlock className="h-8 w-full" />
+              <SkeletonBlock className="h-8 w-full" />
             </div>
-          </div>
-        </div>
-
-        {datePreset === 'custom' && (
-          <div className="flex flex-wrap items-center gap-3 border-t border-slate-200 pt-2.5 text-xs">
-            <label className="flex items-center gap-2 text-slate-700">
-              <span className="font-medium">From</span>
-              <input
-                type="date"
-                value={fromDate}
-                onChange={(e) => setCustomDates((prev) => ({ ...prev, fromDate: e.target.value }))}
-                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-indigo-600 focus:outline-hidden focus:ring-1 focus:ring-indigo-600"
-                data-testid="usage-custom-from"
-              />
-            </label>
-            <label className="flex items-center gap-2 text-slate-700">
-              <span className="font-medium">To</span>
-              <input
-                type="date"
-                value={toDate}
-                onChange={(e) => setCustomDates((prev) => ({ ...prev, toDate: e.target.value }))}
-                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-indigo-600 focus:outline-hidden focus:ring-1 focus:ring-indigo-600"
-                data-testid="usage-custom-to"
-              />
-            </label>
-          </div>
-        )}
-      </section>
-
-      {/* Breakdown table */}
-      {usageQuery.isPending ? (
-        <section
-          aria-label={breakdownMode === 'pipeline' ? 'Usage by pipeline' : 'Usage by table'}
-          className="rounded-xl border border-slate-200 bg-white overflow-hidden"
-        >
-          <div className="p-4 space-y-3">
-            <SkeletonBlock className="h-8 w-full" />
-            <SkeletonBlock className="h-8 w-full" />
-            <SkeletonBlock className="h-8 w-full" />
-          </div>
-        </section>
-      ) : activeRowsCount === 0 ? (
-        <EmptyState
-          icon={ChartColumn}
-          title={
-            activeSearch || pipelineId
-              ? 'No matching usage records'
-              : 'No committed runs in this date range'
-          }
-          description={
-            activeSearch || pipelineId
-              ? 'Try clearing your search or selecting a broader date range.'
-              : 'Once pipelines commit runs in the selected period, row and byte volume totals will appear here.'
-          }
-        />
-      ) : (
-        <section
-          aria-label={breakdownMode === 'pipeline' ? 'Usage by pipeline' : 'Usage by table'}
-          className="rounded-xl border border-slate-200 bg-white overflow-hidden"
-        >
-          <ScrollableRegion ariaLabel="Data usage breakdown table">
-            <table className="w-full border-collapse text-left">
-              <thead>
-                <tr className="bg-slate-50 border-b border-slate-200">
-                  <th
-                    scope="col"
-                    aria-sort={ariaSortFor('name')}
-                    className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSort('name')}
-                      className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
+          </section>
+        );
+      case 'error':
+        return (
+          <section
+            aria-label={breakdownAriaLabel}
+            className="rounded-xl border border-slate-200 bg-white px-6 py-8 text-center"
+            data-testid="usage-breakdown-error"
+          >
+            <p className="text-sm font-semibold text-slate-900">Usage breakdown unavailable</p>
+            <p className="mt-1 text-xs text-slate-600">
+              Select Retry in the error banner above to reload workspace usage.
+            </p>
+          </section>
+        );
+      case 'empty':
+        return (
+          <EmptyState
+            icon={ChartColumn}
+            title={
+              hasActiveFilters
+                ? 'No matching usage records'
+                : 'No committed runs in this date range'
+            }
+            description={
+              hasActiveFilters
+                ? 'Try clearing your filters or selecting a broader date range.'
+                : 'Once pipelines commit runs in the selected period, row and byte volume totals will appear here.'
+            }
+            action={
+              hasActiveFilters ? (
+                <ActionButton tone="outlined" onClick={handleClearFilters}>
+                  Clear filters
+                </ActionButton>
+              ) : undefined
+            }
+          />
+        );
+      case 'ready':
+        return (
+          <section
+            aria-label={breakdownAriaLabel}
+            className="rounded-xl border border-slate-200 bg-white overflow-hidden"
+          >
+            <ScrollableRegion ariaLabel="Data usage breakdown table">
+              <table className="w-full border-collapse text-left">
+                <thead>
+                  <tr className="bg-slate-50 border-b border-slate-200">
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('name')}
+                      className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600"
                     >
-                      <span>{breakdownMode === 'pipeline' ? 'Pipeline' : 'Table'}</span>
-                      {renderSortIcon('name')}
-                    </button>
-                  </th>
-                  <th
-                    scope="col"
-                    aria-sort={ariaSortFor('read_mode')}
-                    className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSort('read_mode')}
-                      className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
-                    >
-                      <span>Read mode</span>
-                      {renderSortIcon('read_mode')}
-                    </button>
-                  </th>
-                  <th
-                    scope="col"
-                    aria-sort={ariaSortFor('runs')}
-                    className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSort('runs')}
-                      className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
-                    >
-                      <span>Runs</span>
-                      {renderSortIcon('runs')}
-                    </button>
-                  </th>
-                  <th
-                    scope="col"
-                    aria-sort={ariaSortFor('rows_in')}
-                    className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSort('rows_in')}
-                      className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
-                    >
-                      <span>Rows read</span>
-                      {renderSortIcon('rows_in')}
-                    </button>
-                  </th>
-                  <th
-                    scope="col"
-                    aria-sort={ariaSortFor('rows_out')}
-                    className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSort('rows_out')}
-                      className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
-                    >
-                      <span>Rows written</span>
-                      {renderSortIcon('rows_out')}
-                    </button>
-                  </th>
-                  <th
-                    scope="col"
-                    aria-sort={ariaSortFor('bytes_written')}
-                    className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSort('bytes_written')}
-                      className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
-                      data-testid="usage-sort-bytes-written"
-                    >
-                      <span>Data written</span>
-                      {renderSortIcon('bytes_written')}
-                    </button>
-                  </th>
-                  <th
-                    scope="col"
-                    aria-sort={ariaSortFor('last_run')}
-                    className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
-                  >
-                    <button
-                      type="button"
-                      onClick={() => handleSort('last_run')}
-                      className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
-                    >
-                      <span>Last run</span>
-                      {renderSortIcon('last_run')}
-                    </button>
-                  </th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-200" data-testid="usage-table-body">
-                {breakdownMode === 'pipeline'
-                  ? filteredPipelines.map((row) => (
-                      <tr
-                        key={row.pipeline_id ?? `deleted:${row.pipeline_name}`}
-                        className="hover:bg-slate-50 transition-colors"
+                      <button
+                        type="button"
+                        onClick={() => handleSort('name')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
                       >
-                        <td className="px-4 py-3 text-sm">
-                          <span
-                            className={
-                              row.deleted
-                                ? 'font-normal text-slate-500'
-                                : 'font-medium text-slate-900'
-                            }
-                          >
-                            {row.pipeline_name}
-                          </span>
-                          {row.deleted && (
-                            <span className="ml-1.5 text-xs text-slate-500">(deleted)</span>
-                          )}
-                        </td>
-                        <td className="px-4 py-3">
-                          <ReadModePill mode={row.read_mode} />
-                        </td>
-                        <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                          {formatNumber(row.run_count)}
-                        </td>
-                        <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                          {formatNumber(row.rows_in)}
-                        </td>
-                        <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                          {formatNumber(row.rows_out)}
-                        </td>
-                        <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
-                          {formatBytes(row.bytes_written)}
-                        </td>
-                        <td
-                          className="px-4 py-3 text-xs font-mono tabular-nums text-slate-600 text-right"
-                          title={row.last_run_at ? formatTimestamp(row.last_run_at) : undefined}
-                        >
-                          {row.last_run_at
-                            ? formatRelativeTime(row.last_run_at, { nowMs: referenceNowMs })
-                            : '—'}
-                        </td>
-                      </tr>
-                    ))
-                  : filteredTables.map((row) => {
-                      const qualified = formatQualifiedTableName(row.table_schema, row.table_name);
-                      return (
+                        <span>{breakdownMode === 'pipeline' ? 'Pipeline' : 'Table'}</span>
+                        {renderSortIcon('name')}
+                      </button>
+                    </th>
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('read_mode')}
+                      className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSort('read_mode')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
+                      >
+                        <span>Read mode</span>
+                        {renderSortIcon('read_mode')}
+                      </button>
+                    </th>
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('runs')}
+                      className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSort('runs')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
+                      >
+                        <span>Runs</span>
+                        {renderSortIcon('runs')}
+                      </button>
+                    </th>
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('rows_in')}
+                      className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSort('rows_in')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
+                      >
+                        <span>Rows read</span>
+                        {renderSortIcon('rows_in')}
+                      </button>
+                    </th>
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('rows_out')}
+                      className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSort('rows_out')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
+                      >
+                        <span>Rows written</span>
+                        {renderSortIcon('rows_out')}
+                      </button>
+                    </th>
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('bytes_written')}
+                      className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSort('bytes_written')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
+                        data-testid="usage-sort-bytes-written"
+                      >
+                        <span>Data written</span>
+                        {renderSortIcon('bytes_written')}
+                      </button>
+                    </th>
+                    <th
+                      scope="col"
+                      aria-sort={ariaSortFor('last_run')}
+                      className="px-4 py-2.5 text-xs font-semibold uppercase tracking-wider text-slate-600 text-right"
+                    >
+                      <button
+                        type="button"
+                        onClick={() => handleSort('last_run')}
+                        className="inline-flex items-center gap-1 hover:text-slate-900 focus-ring-visible cursor-pointer"
+                      >
+                        <span>Last run</span>
+                        {renderSortIcon('last_run')}
+                      </button>
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200" data-testid="usage-table-body">
+                  {breakdownMode === 'pipeline'
+                    ? filteredPipelines.map((row) => (
                         <tr
-                          key={`${qualified}:${row.read_mode}`}
+                          key={row.pipeline_id ?? `deleted:${row.pipeline_name}`}
                           className="hover:bg-slate-50 transition-colors"
                         >
-                          <td className="px-4 py-3 text-sm font-medium font-mono text-slate-900">
-                            {qualified}
+                          <td className="px-4 py-3 text-sm">
+                            <span
+                              className={
+                                row.deleted
+                                  ? 'font-normal text-slate-500'
+                                  : 'font-medium text-slate-900'
+                              }
+                            >
+                              {row.pipeline_name}
+                            </span>
+                            {row.deleted && (
+                              <span className="ml-1.5 text-xs text-slate-500">(deleted)</span>
+                            )}
                           </td>
                           <td className="px-4 py-3">
                             <ReadModePill mode={row.read_mode} />
@@ -739,17 +760,438 @@ export function DataUsageScreen({
                             title={row.last_run_at ? formatTimestamp(row.last_run_at) : undefined}
                           >
                             {row.last_run_at
-                              ? formatRelativeTime(row.last_run_at, { nowMs: referenceNowMs })
+                              ? formatRelativeTime(row.last_run_at, { nowMs: windowAnchorMs })
                               : '—'}
                           </td>
                         </tr>
-                      );
-                    })}
-              </tbody>
-            </table>
-          </ScrollableRegion>
-        </section>
+                      ))
+                    : filteredTables.map((row) => {
+                        const qualified = formatQualifiedTableName(
+                          row.table_schema,
+                          row.table_name,
+                        );
+                        return (
+                          <tr
+                            key={`${qualified}:${row.read_mode}`}
+                            className="hover:bg-slate-50 transition-colors"
+                          >
+                            <td className="px-4 py-3 text-sm font-medium font-mono text-slate-900">
+                              {qualified}
+                            </td>
+                            <td className="px-4 py-3">
+                              <ReadModePill mode={row.read_mode} />
+                            </td>
+                            <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
+                              {formatNumber(row.run_count)}
+                            </td>
+                            <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
+                              {formatNumber(row.rows_in)}
+                            </td>
+                            <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
+                              {formatNumber(row.rows_out)}
+                            </td>
+                            <td className="px-4 py-3 text-xs font-mono tabular-nums text-slate-900 text-right">
+                              {formatBytes(row.bytes_written)}
+                            </td>
+                            <td
+                              className="px-4 py-3 text-xs font-mono tabular-nums text-slate-600 text-right"
+                              title={row.last_run_at ? formatTimestamp(row.last_run_at) : undefined}
+                            >
+                              {row.last_run_at
+                                ? formatRelativeTime(row.last_run_at, { nowMs: windowAnchorMs })
+                                : '—'}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                </tbody>
+              </table>
+            </ScrollableRegion>
+          </section>
+        );
+      default: {
+        const _exhaustive: never = breakdownState;
+        return _exhaustive;
+      }
+    }
+  };
+
+  return (
+    <div className="space-y-4">
+      <div>
+        <div className="flex flex-wrap items-start justify-between gap-4">
+          <div className="space-y-1">
+            <Heading level="section">Data Usage</Heading>
+            <p className="text-sm text-slate-600">
+              Workspace row and byte volume across committed pipeline runs
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <span
+              className="text-xs font-medium text-slate-600"
+              title={formatTimestamp(new Date(windowAnchorMs).toISOString())}
+              data-testid="usage-window-anchor-label"
+            >
+              Updated {formatAnchorTime(windowAnchorMs)}
+            </span>
+            <ActionButton
+              tone="outlined"
+              pending={usageQuery.isFetching}
+              pendingLabel="Refreshing…"
+              disabled={customRangeInvalid}
+              disabledReason="Fix the custom date range before refreshing."
+              onClick={handleRefresh}
+              icon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
+              data-testid="usage-refresh-btn"
+            >
+              Refresh
+            </ActionButton>
+            <ActionButton
+              ref={downloadButtonRef}
+              pending={exportUsage.isPending}
+              pendingLabel="Exporting…"
+              disabled={customRangeInvalid}
+              disabledReason="Fix the custom date range before downloading."
+              onClick={() => void handleDownloadCsv()}
+              icon={<Download className="h-4 w-4" aria-hidden="true" />}
+              data-testid="usage-download-csv-btn"
+            >
+              Download CSV
+            </ActionButton>
+          </div>
+        </div>
+
+        <LiveStatusRegion
+          message={exportNotice?.message ?? null}
+          tone={exportNotice?.tone ?? 'success'}
+          onDismiss={() => setExportNotice(null)}
+          dismissLabel="Dismiss usage export status"
+          returnFocusRef={downloadButtonRef}
+          className="mt-4"
+          testId="usage-export-status"
+          alertTestId="usage-export-alert"
+        />
+
+        <LiveStatusRegion
+          message={filterAnnouncement}
+          tone="info"
+          variant="inline"
+          className="sr-only"
+          testId="usage-filter-status"
+        />
+      </div>
+
+      {hasUsageError && (
+        <QueryErrorBanner
+          error={usageBannerError}
+          title="Unable to load workspace usage"
+          fallback="The usage aggregation service did not respond."
+          onRetry={() => {
+            const retryScope = usageQueryScope;
+            setRetryingUsageError({ scope: retryScope, error: usageBannerError });
+            const now = Date.now();
+            const willChangePresetWindow = datePreset !== 'custom' && now !== windowAnchorMs;
+            setWindowAnchorMs(now);
+            if (!willChangePresetWindow) {
+              void usageQuery.refetch().finally(() => {
+                setRetryingUsageError((prev) => (prev?.scope === retryScope ? null : prev));
+              });
+            }
+          }}
+          isRetrying={usageQuery.isFetching}
+          tone="error"
+          testId="usage-query-error"
+        />
       )}
+
+      {/* Four-metric summary strip */}
+      <section
+        aria-label="Usage summary"
+        className="rounded-xl border border-slate-200 bg-white overflow-hidden"
+        data-testid="usage-summary-strip"
+      >
+        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 divide-y sm:divide-y-0 sm:divide-x divide-slate-200">
+          <div className="px-4 py-3.5 flex flex-col gap-1">
+            <span className="text-xs font-medium text-slate-600">Rows read</span>
+            {isUsageLoading ? (
+              <SkeletonBlock className="h-7 w-28" />
+            ) : (
+              <span
+                className={`text-2xl font-semibold font-mono tabular-nums ${
+                  isMetricsUnavailable ? 'text-slate-400' : 'text-slate-900'
+                }`}
+                data-testid="usage-metric-rows-in"
+              >
+                {isMetricsUnavailable ? '--' : formatNumber(summary.rows_in)}
+              </span>
+            )}
+          </div>
+          <div className="px-4 py-3.5 flex flex-col gap-1">
+            <span className="text-xs font-medium text-slate-600">Rows written</span>
+            {isUsageLoading ? (
+              <SkeletonBlock className="h-7 w-28" />
+            ) : (
+              <span
+                className={`text-2xl font-semibold font-mono tabular-nums ${
+                  isMetricsUnavailable ? 'text-slate-400' : 'text-slate-900'
+                }`}
+                data-testid="usage-metric-rows-out"
+              >
+                {isMetricsUnavailable ? '--' : formatNumber(summary.rows_out)}
+              </span>
+            )}
+          </div>
+          <div className="px-4 py-3.5 flex flex-col gap-1">
+            <span className="text-xs font-medium text-slate-600">Data written</span>
+            {isUsageLoading ? (
+              <SkeletonBlock className="h-7 w-24" />
+            ) : (
+              <span
+                className={`text-2xl font-semibold font-mono tabular-nums ${
+                  isMetricsUnavailable ? 'text-slate-400' : 'text-slate-900'
+                }`}
+                data-testid="usage-metric-bytes-written"
+              >
+                {isMetricsUnavailable ? '--' : formatBytes(summary.bytes_written)}
+              </span>
+            )}
+          </div>
+          <div className="px-4 py-3.5 flex flex-col gap-1">
+            <span className="text-xs font-medium text-slate-600">Committed runs</span>
+            {isUsageLoading ? (
+              <SkeletonBlock className="h-7 w-16" />
+            ) : (
+              <span
+                className={`text-2xl font-semibold font-mono tabular-nums ${
+                  isMetricsUnavailable ? 'text-slate-400' : 'text-slate-900'
+                }`}
+                data-testid="usage-metric-total-runs"
+              >
+                {isMetricsUnavailable ? '--' : formatNumber(summary.total_runs)}
+              </span>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {hasPipelinesError && (
+        <QueryErrorBanner
+          error={pipelinesBannerError}
+          title="Unable to load pipeline filter list"
+          fallback="Usage totals are still available, but the pipeline filter options could not be loaded."
+          onRetry={() => {
+            setRetryingPipelinesError(pipelinesBannerError);
+            void pipelinesQuery.refetch().finally(() => {
+              setRetryingPipelinesError(null);
+            });
+          }}
+          isRetrying={pipelinesQuery.isFetching}
+          tone="warning"
+          compact
+          testId="usage-pipelines-query-error"
+        />
+      )}
+
+      {/* Filter & breakdown toolbar */}
+      <section
+        aria-label="Usage filters"
+        className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 flex flex-col gap-3"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div aria-label="Date range" className="flex flex-wrap items-center gap-1" role="group">
+            {DATE_PRESETS.map((preset) => {
+              const active = datePreset === preset.id;
+              return (
+                <button
+                  key={preset.id}
+                  type="button"
+                  aria-pressed={active}
+                  onClick={() => {
+                    if (preset.id !== 'custom') {
+                      setWindowAnchorMs(Date.now());
+                    }
+                    setDatePreset(preset.id);
+                    notifyFilterChange('immediate');
+                  }}
+                  data-testid={`usage-range-${preset.id}`}
+                  className={
+                    active
+                      ? 'px-3 py-1.5 rounded-full text-xs font-semibold bg-indigo-50 text-indigo-800 border border-indigo-200 transition-colors focus-ring-visible cursor-pointer'
+                      : 'px-3 py-1.5 rounded-full text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 border border-transparent transition-colors focus-ring-visible cursor-pointer'
+                  }
+                >
+                  {preset.label}
+                </button>
+              );
+            })}
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 flex-1 justify-end min-w-0">
+            <ClearableTextInput
+              value={searchQuery}
+              onChange={(e) => {
+                setSearchQuery(e.target.value);
+                notifyFilterChange('debounced');
+              }}
+              onClear={() => {
+                setSearchQuery('');
+                notifyFilterChange('immediate');
+              }}
+              clearLabel="Clear search filter"
+              placeholder="Filter pipelines or tables..."
+              aria-label="Filter pipelines or tables"
+              leadingIcon={<Search className="h-3.5 w-3.5 text-slate-400" aria-hidden="true" />}
+              containerClassName="w-full sm:w-64"
+              className="h-8 w-full rounded-lg border border-slate-200 bg-white text-xs text-slate-900 placeholder:text-slate-400"
+              data-testid="usage-search-input"
+            />
+
+            <Select
+              ref={pipelineSelectRef}
+              aria-label="Filter by pipeline"
+              value={activePipelineId}
+              onChange={(e) => handlePipelineChange(e.target.value)}
+              className="h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-900 w-full sm:w-48"
+              data-testid="usage-pipeline-filter"
+            >
+              <option value="">All pipelines</option>
+              {(pipelinesQuery.data ?? []).map((p) => (
+                <option key={p.id} value={p.id}>
+                  {p.name}
+                </option>
+              ))}
+            </Select>
+
+            <div
+              aria-label="Breakdown grouping"
+              className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-50 p-0.5"
+              role="group"
+            >
+              <button
+                type="button"
+                aria-pressed={breakdownMode === 'pipeline'}
+                onClick={() => {
+                  setBreakdownMode('pipeline');
+                  notifyFilterChange('immediate');
+                }}
+                data-testid="usage-view-pipeline"
+                className={
+                  breakdownMode === 'pipeline'
+                    ? 'px-3 py-1 rounded-md text-xs font-semibold bg-white text-slate-900 border border-slate-200 transition-colors focus-ring-visible cursor-pointer'
+                    : 'px-3 py-1 rounded-md text-xs font-medium text-slate-600 hover:text-slate-900 border border-transparent transition-colors focus-ring-visible cursor-pointer'
+                }
+              >
+                By pipeline
+              </button>
+              <button
+                type="button"
+                aria-pressed={breakdownMode === 'table'}
+                onClick={() => {
+                  setBreakdownMode('table');
+                  notifyFilterChange('immediate');
+                }}
+                data-testid="usage-view-table"
+                className={
+                  breakdownMode === 'table'
+                    ? 'px-3 py-1 rounded-md text-xs font-semibold bg-white text-slate-900 border border-slate-200 transition-colors focus-ring-visible cursor-pointer'
+                    : 'px-3 py-1 rounded-md text-xs font-medium text-slate-600 hover:text-slate-900 border border-transparent transition-colors focus-ring-visible cursor-pointer'
+                }
+              >
+                By table
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {activeChips.length > 0 && (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-2.5"
+            data-testid="usage-active-filters-strip"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-slate-600">Active filters:</span>
+              {activeChips.map((chip, index) => (
+                <span
+                  key={chip.key}
+                  className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 pl-2.5 pr-1 py-0.5 text-xs font-medium text-indigo-800"
+                  data-testid={`usage-filter-chip-${chip.key}`}
+                >
+                  <span>
+                    {chip.kindLabel}: {chip.valueLabel}
+                  </span>
+                  <button
+                    ref={getChipRemoveButtonRef(index)}
+                    type="button"
+                    aria-label={`Remove ${chip.kindLabel} filter: ${chip.valueLabel}`}
+                    onClick={() => {
+                      armRemovalFocus(index);
+                      chip.onDismiss();
+                    }}
+                    data-testid={`usage-filter-chip-${chip.key}-remove`}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-full text-indigo-700 hover:bg-indigo-100 hover:text-indigo-900 transition-colors focus-ring-visible cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </span>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={handleClearFilters}
+              data-testid="usage-clear-filters-btn"
+              className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-full transition-colors focus-ring-visible cursor-pointer"
+            >
+              Clear filters
+            </button>
+          </div>
+        )}
+
+        {datePreset === 'custom' && (
+          <div className="flex flex-wrap items-center gap-3 border-t border-slate-200 pt-2.5 text-xs">
+            <label className="flex items-center gap-2 text-slate-700">
+              <span className="font-medium">From</span>
+              <input
+                type="date"
+                value={fromDate}
+                onChange={(e) => {
+                  setCustomDates((prev) => ({ ...prev, fromDate: e.target.value }));
+                  notifyFilterChange('immediate');
+                }}
+                aria-invalid={customRangeInvalid || undefined}
+                aria-describedby={customRangeInvalid ? customRangeErrorId : undefined}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-indigo-600 focus:outline-hidden focus:ring-1 focus:ring-indigo-600"
+                data-testid="usage-custom-from"
+              />
+            </label>
+            <label className="flex items-center gap-2 text-slate-700">
+              <span className="font-medium">To</span>
+              <input
+                type="date"
+                value={toDate}
+                onChange={(e) => {
+                  setCustomDates((prev) => ({ ...prev, toDate: e.target.value }));
+                  notifyFilterChange('immediate');
+                }}
+                aria-invalid={customRangeInvalid || undefined}
+                aria-describedby={customRangeInvalid ? customRangeErrorId : undefined}
+                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs text-slate-900 focus:border-indigo-600 focus:outline-hidden focus:ring-1 focus:ring-indigo-600"
+                data-testid="usage-custom-to"
+              />
+            </label>
+          </div>
+        )}
+
+        <LiveStatusRegion
+          id={customRangeErrorId}
+          message={customRangeInvalid ? 'Start date must be on or before end date.' : null}
+          tone="warning"
+          variant="compact"
+          testId="usage-custom-range-error"
+        />
+      </section>
+
+      {/* Breakdown table */}
+      {renderBreakdownContent()}
     </div>
   );
 }

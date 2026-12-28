@@ -1742,4 +1742,94 @@ describe('RulePackEditorDrawer', () => {
       rafSpy.mockRestore();
     }
   });
+
+  it('blocks quick-create find_and_replace preset submission when params are invalid and enables it once valid', async () => {
+    const user = userEvent.setup();
+    const capturedBodies: unknown[] = [];
+    server.use(
+      http.post(`${API_BASE}/transform-presets`, async ({ request }) => {
+        const body = await request.json();
+        capturedBodies.push(body);
+        return HttpResponse.json(
+          {
+            id: '00000000-0000-0000-0000-000000000999',
+            name: 'Quick Host Rewrite',
+            description: '',
+            action: 'find_and_replace',
+            key_name: null,
+            transform_params: {
+              find: '(?i)prod\\.example',
+              replace: 'staging.example',
+              use_regex: true,
+            },
+            built_in: false,
+            created_at: '2026-12-28T00:00:00Z',
+            updated_at: '2026-12-28T00:00:00Z',
+          },
+          { status: 201 },
+        );
+      }),
+    );
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+    });
+
+    render(
+      <LiveAnnouncerProvider>
+        <QueryClientProvider client={queryClient}>
+          <RulePackEditorDrawer
+            open
+            mode="edit"
+            initialPack={makeRulePack()}
+            saving={false}
+            serverError={null}
+            onClose={() => {}}
+            onSubmit={() => {}}
+          />
+        </QueryClientProvider>
+      </LiveAnnouncerProvider>,
+    );
+
+    const rule1 = screen.getByRole('group', { name: 'Rule #1' });
+    await user.click(within(rule1).getByRole('button', { name: /new preset/i }));
+    const quickCard = screen.getByTestId('rule-quick-create-preset-0');
+
+    await user.type(within(quickCard).getByLabelText('Preset Name'), 'Quick Host Rewrite');
+    await user.selectOptions(within(quickCard).getByLabelText('Action'), 'find_and_replace');
+
+    const saveBindBtn = within(quickCard).getByRole('button', { name: /save & bind/i });
+    const findInput = within(quickCard).getByLabelText('Find');
+    const replaceInput = within(quickCard).getByLabelText('Replace');
+    const regexCheckbox = within(quickCard).getByLabelText('Use regular expression');
+
+    // Empty find disables Save & Bind immediately.
+    expect(saveBindBtn).toBeDisabled();
+
+    // Unsupported backreference keeps Save & Bind disabled.
+    await user.click(regexCheckbox);
+    fireEvent.change(findInput, { target: { value: '(prod)\\1' } });
+    expect(within(quickCard).getByText(/backreferences/i)).toBeInTheDocument();
+    expect(saveBindBtn).toBeDisabled();
+
+    // Valid Rust inline-flag regex enables Save & Bind and creates the preset.
+    fireEvent.change(findInput, { target: { value: '(?i)prod\\.example' } });
+    fireEvent.change(replaceInput, { target: { value: 'staging.example' } });
+    expect(saveBindBtn).toBeEnabled();
+
+    await user.click(saveBindBtn);
+    await waitFor(() => {
+      expect(capturedBodies).toHaveLength(1);
+    });
+    expect(capturedBodies[0]).toEqual({
+      name: 'Quick Host Rewrite',
+      description: '',
+      action: 'find_and_replace',
+      key_name: null,
+      transform_params: {
+        find: '(?i)prod\\.example',
+        replace: 'staging.example',
+        use_regex: true,
+      },
+    });
+  });
 });

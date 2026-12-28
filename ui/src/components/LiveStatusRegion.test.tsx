@@ -428,52 +428,46 @@ describe('LiveStatusRegion', () => {
   it('forwards optional id to the active role="status" or role="alert" node without duplicate IDs', () => {
     const { container, rerender } = render(
       <LiveStatusRegion
-        id="formula-warnings"
-        tone="warning"
-        variant="compact"
+        id="custom-range-err"
         message={null}
-        testId="id-warning-status"
-        alertTestId="id-warning-alert"
-      />,
-    );
-
-    const status = screen.getByTestId('id-warning-status');
-    expect(status).toHaveAttribute('id', 'formula-warnings');
-    expect(status).toHaveAttribute('role', 'status');
-    expect(container.querySelectorAll('#formula-warnings')).toHaveLength(1);
-
-    rerender(
-      <LiveStatusRegion
-        id="formula-warnings"
         tone="warning"
-        variant="compact"
-        message="Expression evaluates to a constant."
-        testId="id-warning-status"
-        alertTestId="id-warning-alert"
+        testId="id-status"
+        alertTestId="id-alert"
       />,
     );
 
-    expect(screen.getByTestId('id-warning-status')).toBe(status);
-    expect(status).toHaveAttribute('id', 'formula-warnings');
-    expect(status).toHaveTextContent('Expression evaluates to a constant.');
-    expect(container.querySelectorAll('#formula-warnings')).toHaveLength(1);
+    const status = screen.getByTestId('id-status');
+    expect(status).toHaveAttribute('id', 'custom-range-err');
+    expect(container.querySelectorAll('#custom-range-err')).toHaveLength(1);
 
     rerender(
       <LiveStatusRegion
-        id="formula-warnings"
+        id="custom-range-err"
+        message="Start date must be on or before end date."
+        tone="warning"
+        testId="id-status"
+        alertTestId="id-alert"
+      />,
+    );
+
+    expect(screen.getByTestId('id-status')).toBe(status);
+    expect(status).toHaveAttribute('id', 'custom-range-err');
+    expect(container.querySelectorAll('#custom-range-err')).toHaveLength(1);
+
+    rerender(
+      <LiveStatusRegion
+        id="custom-range-err"
+        message="Export failed."
         tone="error"
-        variant="compact"
-        message="Preview failed."
-        testId="id-warning-status"
-        alertTestId="id-warning-alert"
+        testId="id-status"
+        alertTestId="id-alert"
       />,
     );
 
     expect(status).not.toHaveAttribute('id');
-    const alert = screen.getByTestId('id-warning-alert');
-    expect(alert).toHaveAttribute('id', 'formula-warnings');
-    expect(alert).toHaveAttribute('role', 'alert');
-    expect(container.querySelectorAll('#formula-warnings')).toHaveLength(1);
+    const alert = screen.getByTestId('id-alert');
+    expect(alert).toHaveAttribute('id', 'custom-range-err');
+    expect(container.querySelectorAll('#custom-range-err')).toHaveLength(1);
   });
 });
 

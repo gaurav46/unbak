@@ -468,8 +468,8 @@ pub fn resolve_destination_target(
         validate_destination_naming_config(cfg)?;
     }
 
-    let mode = naming.map_or_else(
-        || match sink_kind {
+    let mode = naming.map_or(
+        match sink_kind {
             DestinationSinkKind::ClickHouse => DestinationNamespaceMode::DestinationDefined,
             DestinationSinkKind::Iceberg => DestinationNamespaceMode::SourceDefined,
         },

@@ -25,6 +25,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use unbak_core::{BudgetPermit, ByteBudget, Error as CoreError};
 
 use crate::error::{BakError, BakResult};
+use crate::le::{read_i16_le, read_i32_le, read_u16_le, read_u32_le};
 use crate::page::Page;
 #[cfg(any(test, feature = "test-support"))]
 use crate::page::{PAGE_SIZE, PageType, is_zeroed_page};
@@ -204,13 +205,19 @@ pub fn parse_row_overflow_pointer(raw: &[u8]) -> BakResult<RowOverflowPointer> {
         });
     }
 
+    let ptr_err = || BakError::InvalidLob {
+        file_id: 0,
+        page_id: 0,
+        slot: 0,
+        detail: "RowOverflowPointer must be exactly 24 bytes",
+    };
     let level = raw[1];
     let update_seq = raw[3];
-    let timestamp = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-    let length = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
-    let page_id = i32::from_le_bytes([raw[16], raw[17], raw[18], raw[19]]);
-    let file_id = i16::from_le_bytes([raw[20], raw[21]]);
-    let slot = u16::from_le_bytes([raw[22], raw[23]]);
+    let timestamp = read_u32_le(raw, 4).ok_or_else(ptr_err)?;
+    let length = read_u32_le(raw, 12).ok_or_else(ptr_err)?;
+    let page_id = read_i32_le(raw, 16).ok_or_else(ptr_err)?;
+    let file_id = read_i16_le(raw, 20).ok_or_else(ptr_err)?;
+    let slot = read_u16_le(raw, 22).ok_or_else(ptr_err)?;
 
     Ok(RowOverflowPointer {
         pointer_type,
@@ -253,18 +260,19 @@ fn parse_complex_pointer_ref(raw: &[u8]) -> BakResult<ComplexPointerRef<'_>> {
             raw,
         )?)),
         COMPLEX_PTR_TEXT => {
+            let text_err = || BakError::InvalidLob {
+                file_id: 0,
+                page_id: 0,
+                slot: 0,
+                detail: "direct TextPointer must be exactly 16 bytes",
+            };
             if raw.len() != TEXT_POINTER_SIZE {
-                return Err(BakError::InvalidLob {
-                    file_id: 0,
-                    page_id: 0,
-                    slot: 0,
-                    detail: "direct TextPointer must be exactly 16 bytes",
-                });
+                return Err(text_err());
             }
-            let timestamp = u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]);
-            let page_id = i32::from_le_bytes([raw[8], raw[9], raw[10], raw[11]]);
-            let file_id = i16::from_le_bytes([raw[12], raw[13]]);
-            let slot = u16::from_le_bytes([raw[14], raw[15]]);
+            let timestamp = read_u32_le(raw, 4).ok_or_else(text_err)?;
+            let page_id = read_i32_le(raw, 8).ok_or_else(text_err)?;
+            let file_id = read_i16_le(raw, 12).ok_or_else(text_err)?;
+            let slot = read_u16_le(raw, 14).ok_or_else(text_err)?;
             Ok(ComplexPointerRef::DirectText {
                 timestamp,
                 target: LobAddress {
@@ -275,18 +283,19 @@ fn parse_complex_pointer_ref(raw: &[u8]) -> BakResult<ComplexPointerRef<'_>> {
             })
         }
         COMPLEX_PTR_IN_ROW_ROOT => {
+            let hdr_err = || BakError::InvalidLob {
+                file_id: 0,
+                page_id: 0,
+                slot: 0,
+                detail: "InRowLobRoot shorter than 12-byte header",
+            };
             let hdr = raw
                 .get(0..IN_ROW_LOB_ROOT_HEADER_SIZE)
-                .ok_or(BakError::InvalidLob {
-                    file_id: 0,
-                    page_id: 0,
-                    slot: 0,
-                    detail: "InRowLobRoot shorter than 12-byte header",
-                })?;
+                .ok_or_else(hdr_err)?;
             let level = hdr[1];
-            let timestamp = u32::from_le_bytes([hdr[4], hdr[5], hdr[6], hdr[7]]);
-            let cur_links = u16::from_le_bytes([hdr[8], hdr[9]]);
-            let max_links = u16::from_le_bytes([hdr[10], hdr[11]]);
+            let timestamp = read_u32_le(hdr, 4).ok_or_else(hdr_err)?;
+            let cur_links = read_u16_le(hdr, 8).ok_or_else(hdr_err)?;
+            let max_links = read_u16_le(hdr, 10).ok_or_else(hdr_err)?;
             let link_count = usize::from(cur_links);
             if link_count > MAX_LOB_CHAIN_NODES {
                 return Err(BakError::DecompressionBomb {
@@ -358,10 +367,12 @@ pub fn parse_complex_pointer(raw: &[u8]) -> BakResult<ParsedComplexPointer> {
 }
 
 fn decode_child_link(entry: &[u8; LOB_CHILD_LINK_SIZE]) -> LobChildLink {
-    let size = u32::from_le_bytes([entry[0], entry[1], entry[2], entry[3]]);
-    let page_id = i32::from_le_bytes([entry[4], entry[5], entry[6], entry[7]]);
-    let file_id = i16::from_le_bytes([entry[8], entry[9]]);
-    let slot = u16::from_le_bytes([entry[10], entry[11]]);
+    let (chunks4, _) = entry.as_chunks::<4>();
+    let (chunks2, _) = chunks4[2].as_chunks::<2>();
+    let size = u32::from_le_bytes(chunks4[0]);
+    let page_id = i32::from_le_bytes(chunks4[1]);
+    let file_id = i16::from_le_bytes(chunks2[0]);
+    let slot = u16::from_le_bytes(chunks2[1]);
     LobChildLink {
         size,
         target: LobAddress {
@@ -643,16 +654,17 @@ fn parse_lob_fragment(raw_page: &[u8], addr: LobAddress) -> BakResult<(BlobFragm
         detail: "target LOB slot is unused or deleted",
     })?;
 
+    let hdr_err = || BakError::InvalidLob {
+        file_id: addr.file_id,
+        page_id: addr.page_id,
+        slot: addr.slot,
+        detail: "LOB fragment shorter than 14-byte header",
+    };
     let hdr = rec_slice
         .get(0..BLOB_FRAGMENT_HEADER_SIZE)
-        .ok_or(BakError::InvalidLob {
-            file_id: addr.file_id,
-            page_id: addr.page_id,
-            slot: addr.slot,
-            detail: "LOB fragment shorter than 14-byte header",
-        })?;
+        .ok_or_else(hdr_err)?;
 
-    let frag_len = usize::from(u16::from_le_bytes([hdr[2], hdr[3]]));
+    let frag_len = usize::from(read_u16_le(hdr, 2).ok_or_else(hdr_err)?);
     if frag_len < BLOB_FRAGMENT_HEADER_SIZE || frag_len > rec_slice.len() {
         return Err(BakError::InvalidLob {
             file_id: addr.file_id,
@@ -662,7 +674,7 @@ fn parse_lob_fragment(raw_page: &[u8], addr: LobAddress) -> BakResult<(BlobFragm
         });
     }
 
-    let blob_type_raw = u16::from_le_bytes([hdr[12], hdr[13]]);
+    let blob_type_raw = read_u16_le(hdr, 12).ok_or_else(hdr_err)?;
     let blob_type = BlobFragmentType::from_raw(blob_type_raw, addr)?;
     let body = rec_slice
         .get(BLOB_FRAGMENT_HEADER_SIZE..frag_len)
@@ -715,16 +727,14 @@ fn push_lob_node_children(
         BlobFragmentType::Data | BlobFragmentType::SmallRoot => return Ok(()),
     };
 
-    let node_hdr = body.get(0..layout.hdr_len).ok_or(BakError::InvalidLob {
+    let node_err = || BakError::InvalidLob {
         file_id: addr.file_id,
         page_id: addr.page_id,
         slot: addr.slot,
         detail: layout.short_detail,
-    })?;
-    let cur_links = usize::from(u16::from_le_bytes([
-        node_hdr[layout.cur_links_off],
-        node_hdr[layout.cur_links_off + 1],
-    ]));
+    };
+    let node_hdr = body.get(0..layout.hdr_len).ok_or_else(node_err)?;
+    let cur_links = usize::from(read_u16_le(node_hdr, layout.cur_links_off).ok_or_else(node_err)?);
     let next_depth = depth.checked_add(1).ok_or(BakError::Overflow {
         context: layout.depth_overflow_ctx,
     })?;
@@ -811,16 +821,33 @@ impl LobPageLruCache {
     }
 
     /// Returns `true` if `key` is currently cached.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn contains_key(&self, key: (i16, i32)) -> bool {
         self.map.contains_key(&key)
     }
 
-    /// Look up `key` in O(1), promoting it to the MRU head on hit.
-    pub(crate) fn get(&mut self, key: (i16, i32)) -> Option<&[u8]> {
+    /// Look up `key` in O(1), promoting it to the MRU head on hit and returning its slot index
+    /// for subsequent [`Self::page_by_index`] access without a second map probe.
+    pub(crate) fn get_index(&mut self, key: (i16, i32)) -> Option<usize> {
         let idx = *self.map.get(&key)?;
         self.move_to_front(idx);
-        self.entries.get(idx).map(|e| e.page.as_slice())
+        Some(idx)
+    }
+
+    /// Borrow the cached page bytes at `idx` returned by [`Self::get_index`].
+    #[must_use]
+    pub(crate) fn page_by_index(&self, idx: usize) -> &[u8] {
+        self.entries
+            .get(idx)
+            .map_or(&[], |entry| entry.page.as_slice())
+    }
+
+    /// Look up `key` in O(1), promoting it to the MRU head on hit.
+    #[cfg(test)]
+    pub(crate) fn get(&mut self, key: (i16, i32)) -> Option<&[u8]> {
+        let idx = self.get_index(key)?;
+        Some(self.page_by_index(idx))
     }
 
     /// Insert `page_bytes` (length `PAGE_SIZE`) for `key`, evicting the LRU tail and reusing its
@@ -1430,6 +1457,34 @@ mod tests {
         assert!(cache.get((1, 20)).is_none());
         assert_eq!(cache.get((1, 10)).expect("p1 retained")[0], 0x11);
         assert_eq!(cache.get((1, 30)).expect("p3 retained")[0], 0x33);
+    }
+
+    #[test]
+    fn lob_page_lru_cache_get_index_and_page_by_index_promote_and_borrow() {
+        let mut cache = LobPageLruCache::new(2);
+        let p1 = vec![0x11u8; PAGE_SIZE];
+        let p2 = vec![0x22u8; PAGE_SIZE];
+        let p3 = vec![0x33u8; PAGE_SIZE];
+
+        let _ = cache.insert((1, 10), &p1);
+        let _ = cache.insert((1, 20), &p2);
+
+        assert!(cache.get_index((1, 99)).is_none());
+        assert_eq!(cache.page_by_index(usize::MAX), []);
+
+        // Single-probe lookup promotes (1, 10) to MRU head so (1, 20) becomes the LRU tail.
+        let idx1 = cache.get_index((1, 10)).expect("hit p1");
+        assert_eq!(cache.page_by_index(idx1), p1.as_slice());
+
+        // Inserting (1, 30) evicts (1, 20), proving get_index promoted (1, 10).
+        let _ = cache.insert((1, 30), &p3);
+        assert!(!cache.contains_key((1, 20)));
+        assert!(cache.get_index((1, 20)).is_none());
+
+        let idx1_after = cache.get_index((1, 10)).expect("p1 retained");
+        assert_eq!(cache.page_by_index(idx1_after), p1.as_slice());
+        let idx3 = cache.get_index((1, 30)).expect("p3 retained");
+        assert_eq!(cache.page_by_index(idx3), p3.as_slice());
     }
 
     #[test]

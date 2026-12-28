@@ -28,6 +28,7 @@ import type {
 } from '../api/types';
 import {
   isNumericColumnType,
+  resolveColumnOutputType,
   validateAlgebraicExpression,
   validateCrossTableSumConfig,
 } from '../lib/algebraicParser';
@@ -158,14 +159,29 @@ export function NumericRuleDrawer({
     columnRule.action === 'cross_table_sum' ? 'cross_table_sum' : 'algebraic';
   const parentTableKey = formatTableKey(tableRule.schema_name, tableRule.table_name);
 
-  // Discover all FK relationships (catalog + virtual) pointing to this parent table.
+  const policyTableByKey = useMemo(
+    () => new Map(allTables.map((t) => [formatTableKey(t.schema_name, t.table_name), t])),
+    [allTables],
+  );
+
+  // Discover all eligible FK relationships (catalog + virtual) pointing to this parent table
+  // from allow-listed child tables whose mode emits rows.
   const joinOptions = useMemo<DiscoveredJoinOption[]>(() => {
     const out: DiscoveredJoinOption[] = [];
     const seen = new Set<string>();
+    const isEligibleChild = (childKey: string): boolean => {
+      if (childKey === parentTableKey) return false;
+      const childPolicy = policyTableByKey.get(childKey);
+      return Boolean(
+        childPolicy &&
+        childPolicy.mode !== 'truncate' &&
+        childPolicy.mode !== 'preserve_destination',
+      );
+    };
 
     if (catalogTables) {
       for (const [childKey, catTable] of catalogTables.entries()) {
-        if (childKey === parentTableKey) continue;
+        if (!isEligibleChild(childKey)) continue;
         for (const fk of catTable.foreign_keys ?? []) {
           const refKey = formatTableKey(fk.referenced_schema, fk.referenced_table);
           if (refKey !== parentTableKey) continue;
@@ -190,6 +206,7 @@ export function NumericRuleDrawer({
       const refKey = formatTableKey(vfk.parent_schema, vfk.parent_table);
       if (refKey !== parentTableKey) continue;
       const childKey = formatTableKey(vfk.child_schema, vfk.child_table);
+      if (!isEligibleChild(childKey)) continue;
       const fkLabelName = vfk.name ?? `vfk_${vfk.child_table}_${vfk.parent_table}`;
       const id = `${childKey}::${fkLabelName}`;
       if (seen.has(id)) continue;
@@ -207,7 +224,7 @@ export function NumericRuleDrawer({
     }
 
     return out;
-  }, [catalogTables, virtualForeignKeys, parentTableKey, tableRule.table_name]);
+  }, [catalogTables, virtualForeignKeys, parentTableKey, tableRule.table_name, policyTableByKey]);
 
   // Initial state for Cross-Table Sum
   const defaultJoin = joinOptions[0] ?? null;
@@ -267,47 +284,64 @@ export function NumericRuleDrawer({
     [joinOptions, childTable],
   );
 
-  // Numeric columns on the selected child table.
+  // Numeric columns on the selected child table that are allow-listed in childPolicy.columns,
+  // not dropped, and produce a numeric output type after any `cast` rule.
   const childNumericColumns = useMemo(() => {
     if (!childTable) return [];
     const childPolicy = allTables.find(
       (t) =>
         formatTableKey(t.schema_name, t.table_name) === childTable || t.table_name === childTable,
     );
-    const childCatalog = catalogTables?.get(childTable);
-    const ruleByCol = new Map((childPolicy?.columns ?? []).map((c) => [c.column, c]));
+    if (!childPolicy) return [];
+    const childKey = formatTableKey(childPolicy.schema_name, childPolicy.table_name);
+    const childCatalog = catalogTables?.get(childKey) ?? catalogTables?.get(childTable);
+    const ruleByCol = new Map(childPolicy.columns.map((c) => [c.column, c]));
 
     if (childCatalog) {
       return childCatalog.columns
         .filter((c) => {
           const rule = ruleByCol.get(c.name);
-          if (rule?.action === 'drop') return false;
+          if (!rule || rule.action === 'drop') return false;
           if (childKeyColumns.includes(c.name) && c.is_primary_key) return false;
-          return isNumericColumnType(c.logical_type || c.native_type);
+          return isNumericColumnType(resolveColumnOutputType(rule, c));
         })
-        .map((c) => ({
-          name: c.name,
-          typeLabel: (c.native_type || c.logical_type || 'NUMERIC').toUpperCase(),
-          ruleLabel: formatColumnActionLabel(ruleByCol.get(c.name)?.action ?? 'keep'),
-        }));
+        .map((c) => {
+          const rule = ruleByCol.get(c.name)!;
+          const outputType = resolveColumnOutputType(rule, c);
+          return {
+            name: c.name,
+            typeLabel: (outputType || c.native_type || c.logical_type || 'NUMERIC').toUpperCase(),
+            ruleLabel: formatColumnActionLabel(rule.action),
+          };
+        });
     }
 
-    return (childPolicy?.columns ?? [])
-      .filter((c) => c.action !== 'drop')
+    return childPolicy.columns
+      .filter((c) => {
+        if (c.action === 'drop') return false;
+        const outputType = resolveColumnOutputType(c, null);
+        if (outputType && !isNumericColumnType(outputType)) return false;
+        return true;
+      })
       .map((c) => ({
         name: c.column,
-        typeLabel: 'NUMERIC',
+        typeLabel: (resolveColumnOutputType(c, null) || 'NUMERIC').toUpperCase(),
         ruleLabel: formatColumnActionLabel(c.action),
       }));
   }, [childTable, allTables, catalogTables, childKeyColumns]);
 
-  // Auto-select first numeric column when childTable changes and current childColumn isn't present.
+  // Auto-select first numeric column only when childColumn is empty (new rule or child table change),
+  // preserving any already-saved invalid childColumn so existing broken rules stay inspectable.
   const effectiveChildColumn = useMemo(() => {
-    if (childColumn && childNumericColumns.some((c) => c.name === childColumn)) {
+    if (childColumn) {
       return childColumn;
     }
-    return childNumericColumns[0]?.name ?? childColumn;
+    return childNumericColumns[0]?.name ?? '';
   }, [childColumn, childNumericColumns]);
+
+  const hasSavedInvalidChildColumn =
+    Boolean(effectiveChildColumn) &&
+    !childNumericColumns.some((col) => col.name === effectiveChildColumn);
 
   // Catalog columns map for the current parent table (used in Algebraic mode).
   const parentCatalogColumns = useMemo<ReadonlyMap<string, CatalogColumn>>(() => {
@@ -370,6 +404,7 @@ export function NumericRuleDrawer({
           targetColumn: columnRule.column,
           allTables,
           catalogTables,
+          virtualForeignKeys,
           environment,
         },
       ),
@@ -383,6 +418,7 @@ export function NumericRuleDrawer({
       columnRule.column,
       allTables,
       catalogTables,
+      virtualForeignKeys,
       environment,
     ],
   );
@@ -667,6 +703,7 @@ export function NumericRuleDrawer({
   const childColInvalid =
     hasCrossTableErrors &&
     (!effectiveChildColumn.trim() ||
+      hasSavedInvalidChildColumn ||
       crossTableValidation.errors.some((e) => /child column|column ".*?" does not exist/i.test(e)));
 
   const childTableDescribedBy =
@@ -699,7 +736,6 @@ export function NumericRuleDrawer({
 
   const warningMessage =
     activeWarnings.length > 0 && activeErrors.length === 0 ? activeWarnings.join(' ') : null;
-
   const hasCurrentPreview = canPreview && isValid && previewState.dataKey === previewDraftKey;
   const activePreviewError = hasCurrentPreview ? previewState.error : null;
   const visiblePreviewRows =
@@ -873,7 +909,10 @@ export function NumericRuleDrawer({
                     onChange={(e) => setChildColumn(e.target.value)}
                     className="w-full rounded-md px-3 py-2 font-mono text-xs text-ink"
                   >
-                    {childNumericColumns.length === 0 ? (
+                    {hasSavedInvalidChildColumn && (
+                      <option value={effectiveChildColumn}>{effectiveChildColumn} (invalid)</option>
+                    )}
+                    {childNumericColumns.length === 0 && !hasSavedInvalidChildColumn ? (
                       <option value="">No numeric columns available</option>
                     ) : (
                       childNumericColumns.map((col) => (

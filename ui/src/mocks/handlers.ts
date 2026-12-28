@@ -15261,13 +15261,12 @@ function mockTransformSamples(
           return { input, output: input };
         }
         if (params?.use_regex) {
-          try {
-            const re = new RegExp(find, 'g');
-            // Use replacer function so `$` sequences in `replace` stay literal (matching regex::NoExpand).
-            return { input, output: input.replace(re, () => replace) };
-          } catch {
+          const re = compileRustRegexForJs(find, 'g');
+          if (!re) {
             return { input, output: null };
           }
+          // Use replacer function so `$` sequences in `replace` stay literal (matching regex::NoExpand).
+          return { input, output: input.replace(re, () => replace) };
         }
         return { input, output: input.split(find).join(replace) };
       }

@@ -1,5 +1,8 @@
 import { Check, Lock } from 'lucide-react';
-import type { ConnectionCredentialFormat } from '../lib/connectionCredentialFormat';
+import {
+  resolveDatabaseUsernameGuidance,
+  type ConnectionCredentialFormat,
+} from '../lib/connectionCredentialFormat';
 import { FormField, TextInput } from './FormControls';
 
 export type { ConnectionCredentialFormat } from '../lib/connectionCredentialFormat';
@@ -248,6 +251,7 @@ export interface ConnectionCredentialFieldsProps {
   variant: 'create' | 'edit';
   value: ConnectionCredentialValue;
   onChange: (next: ConnectionCredentialValue) => void;
+  connectorKind?: string;
   error?: string | null;
   errorField?: ConnectionCredentialErrorField;
   disabled?: boolean;
@@ -258,12 +262,14 @@ export function ConnectionCredentialFields({
   variant,
   value,
   onChange,
+  connectorKind,
   error,
   errorField,
   disabled = false,
 }: ConnectionCredentialFieldsProps) {
   const isEdit = variant === 'edit';
   const isStructured = value.format !== 'raw';
+  const databaseUsernameGuidance = resolveDatabaseUsernameGuidance(connectorKind);
 
   const helperText = isEdit
     ? isStructured
@@ -295,7 +301,11 @@ export function ConnectionCredentialFields({
                 aria-pressed={active}
                 onClick={() => onChange({ ...value, format: option.value })}
                 className={`focus-ring-visible inline-flex items-center justify-center gap-1 px-2 py-2 text-center text-[11px] leading-tight transition-colors disabled:opacity-50 ${
-                  idx > 0 ? 'border-l border-outline' : ''
+                  idx === 1 || idx === 3
+                    ? 'border-l border-outline'
+                    : idx === 2
+                      ? 'sm:border-l sm:border-outline'
+                      : ''
                 } ${idx >= 2 ? 'border-t border-outline sm:border-t-0' : ''} ${
                   active
                     ? 'bg-indigo-100 font-semibold text-indigo-900'
@@ -491,7 +501,11 @@ export function ConnectionCredentialFields({
 
       {value.format === 'database' && (
         <div className="space-y-3">
-          <FormField id={`${idPrefix}-username`} label="Username (optional)">
+          <FormField
+            id={`${idPrefix}-username`}
+            label="Username (optional)"
+            hint={databaseUsernameGuidance.hint}
+          >
             {(controlProps) => (
               <TextInput
                 {...controlProps}
@@ -501,7 +515,7 @@ export function ConnectionCredentialFields({
                 disabled={disabled}
                 value={value.username}
                 onChange={(e) => onChange({ ...value, username: e.target.value })}
-                placeholder="e.g. unbak_reader (defaults to postgres if omitted)"
+                placeholder={databaseUsernameGuidance.placeholder}
                 className="mt-1 w-full rounded-md px-2.5 py-1.5 text-sm font-mono"
               />
             )}
