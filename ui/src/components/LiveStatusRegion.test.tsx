@@ -425,21 +425,55 @@ describe('LiveStatusRegion', () => {
     expect(screen.getByRole('button', { name: /close drawer/i })).toHaveFocus();
   });
 
-  it('forwards optional id to the persistent role="status" element for aria-describedby references', () => {
-    render(
+  it('forwards optional id to the active role="status" or role="alert" node without duplicate IDs', () => {
+    const { container, rerender } = render(
       <LiveStatusRegion
         id="formula-warnings"
         tone="warning"
         variant="compact"
-        message="Expression evaluates to a constant."
+        message={null}
         testId="id-warning-status"
+        alertTestId="id-warning-alert"
       />,
     );
 
     const status = screen.getByTestId('id-warning-status');
     expect(status).toHaveAttribute('id', 'formula-warnings');
     expect(status).toHaveAttribute('role', 'status');
+    expect(container.querySelectorAll('#formula-warnings')).toHaveLength(1);
+
+    rerender(
+      <LiveStatusRegion
+        id="formula-warnings"
+        tone="warning"
+        variant="compact"
+        message="Expression evaluates to a constant."
+        testId="id-warning-status"
+        alertTestId="id-warning-alert"
+      />,
+    );
+
+    expect(screen.getByTestId('id-warning-status')).toBe(status);
+    expect(status).toHaveAttribute('id', 'formula-warnings');
     expect(status).toHaveTextContent('Expression evaluates to a constant.');
+    expect(container.querySelectorAll('#formula-warnings')).toHaveLength(1);
+
+    rerender(
+      <LiveStatusRegion
+        id="formula-warnings"
+        tone="error"
+        variant="compact"
+        message="Preview failed."
+        testId="id-warning-status"
+        alertTestId="id-warning-alert"
+      />,
+    );
+
+    expect(status).not.toHaveAttribute('id');
+    const alert = screen.getByTestId('id-warning-alert');
+    expect(alert).toHaveAttribute('id', 'formula-warnings');
+    expect(alert).toHaveAttribute('role', 'alert');
+    expect(container.querySelectorAll('#formula-warnings')).toHaveLength(1);
   });
 });
 

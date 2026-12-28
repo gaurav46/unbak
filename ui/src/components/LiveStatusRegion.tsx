@@ -14,7 +14,7 @@ export interface LiveStatusAction {
 }
 
 export interface LiveStatusRegionProps {
-  /** Optional `id` forwarded to the persistent `role="status"` element (e.g. for `aria-describedby`). */
+  /** Optional DOM `id` applied to the active `role="status"` or `role="alert"` container (for `aria-describedby` wiring). */
   id?: string;
   /** Current status or error message. Pass `null` or `""` when idle. */
   message: string | null;
@@ -216,8 +216,8 @@ export function LiveStatusRegion({
         <div className={politeMessage ? politeContentClass : undefined}>
           {politeMessage && resolvedIcon}
           <div
-            id={id}
             ref={statusRef}
+            id={!isError ? id : undefined}
             tabIndex={statusRef ? -1 : undefined}
             role="status"
             aria-live="polite"
@@ -255,6 +255,7 @@ export function LiveStatusRegion({
 
       {alertMessage && (
         <div
+          id={isError ? id : undefined}
           role="alert"
           data-testid={alertTestId}
           className={`w-full rounded-xl border px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-sm font-medium ${styles.container} ${className ?? ''}`}
