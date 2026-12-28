@@ -16,6 +16,7 @@ arrow-array.workspace = true
 arrow-schema.workspace = true
 arrow-select.workspace = true
 async-trait.workspace = true
+axum.workspace = true
 base64.workspace = true
 clap.workspace = true
 futures.workspace = true
@@ -23,6 +24,7 @@ getrandom.workspace = true
 hex.workspace = true
 hmac.workspace = true
 jiff.workspace = true
+prometheus-client.workspace = true
 reqwest.workspace = true
 russh.workspace = true
 rustls.workspace = true
@@ -50,7 +52,6 @@ zeroize.workspace = true
 [dev-dependencies]
 arrow-ipc.workspace = true
 async-trait.workspace = true
-axum.workspace = true
 sink-clickhouse.workspace = true
 source-mssql-bak = { workspace = true, features = ["test-support"] }
 source-postgres = { workspace = true, features = ["test-support"] }

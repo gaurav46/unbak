@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,7 +15,10 @@ use unbak_core::{Sensitive, Zeroizing};
 use unbak_keys::{FileKekProvider, KekProvider};
 use unbak_server::models::PartitionWriteManifest;
 use unbak_server::probes::ProbePolicy;
-use unbak_worker::{HttpLeaseClient, LoginRetryPolicy, WorkerConfig, WorkerRunner};
+use unbak_worker::{
+    HttpLeaseClient, LoginRetryPolicy, WorkerConfig, WorkerMetrics, WorkerRunner,
+    build_metrics_router,
+};
 
 #[derive(Debug, Parser)]
 #[command(
@@ -77,6 +81,12 @@ struct WorkerArgs {
     /// unconditionally blocked.
     #[arg(long, default_value_t = false)]
     allow_loopback_probes: bool,
+
+    /// Optional socket address to bind the dedicated Prometheus `/metrics` scrape listener on
+    /// (e.g. `127.0.0.1:9464`). Falls back to `UNBAK_METRICS_BIND` when omitted. When unset, no
+    /// metrics port is opened.
+    #[arg(long)]
+    metrics_bind: Option<SocketAddr>,
 }
 
 impl WorkerArgs {
@@ -88,10 +98,74 @@ impl WorkerArgs {
     }
 }
 
+fn resolve_worker_metrics_bind(
+    cli_metrics_bind: Option<SocketAddr>,
+    env_metrics_bind: Option<&std::ffi::OsStr>,
+) -> anyhow::Result<Option<SocketAddr>> {
+    if let Some(addr) = cli_metrics_bind {
+        return Ok(Some(addr));
+    }
+    let Some(raw_os) = env_metrics_bind else {
+        return Ok(None);
+    };
+    let raw = raw_os
+        .to_str()
+        .ok_or_else(|| anyhow::anyhow!("invalid UNBAK_METRICS_BIND: value must be valid UTF-8"))?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let parsed: SocketAddr = trimmed.parse().with_context(|| {
+        format!(
+            "invalid UNBAK_METRICS_BIND `{trimmed}`: expected a socket address (e.g. 127.0.0.1:9464)"
+        )
+    })?;
+    Ok(Some(parsed))
+}
+
+async fn spawn_worker_metrics_listener(
+    metrics_bind: SocketAddr,
+    metrics: WorkerMetrics,
+    cancel: CancellationToken,
+) -> anyhow::Result<(SocketAddr, tokio::task::JoinHandle<anyhow::Result<()>>)> {
+    let listener = tokio::net::TcpListener::bind(metrics_bind)
+        .await
+        .with_context(|| {
+            format!("failed to bind unbak-worker Prometheus metrics listener on {metrics_bind}")
+        })?;
+    let local_addr = listener.local_addr().unwrap_or(metrics_bind);
+    tracing::info!(
+        addr = %local_addr,
+        "unbak-worker Prometheus metrics listener listening"
+    );
+    let router = build_metrics_router(metrics);
+    let handle = tokio::spawn(async move {
+        axum::serve(listener, router)
+            .with_graceful_shutdown(cancel.cancelled_owned())
+            .await
+            .context("unbak-worker Prometheus metrics listener failed")
+    });
+    Ok((local_addr, handle))
+}
+
 async fn run_worker(
     args: WorkerArgs,
     cancel: CancellationToken,
     max_idle_polls: Option<usize>,
+) -> anyhow::Result<usize> {
+    let metrics_bind = resolve_worker_metrics_bind(
+        args.metrics_bind,
+        std::env::var_os("UNBAK_METRICS_BIND").as_deref(),
+    )?;
+    run_worker_with_metrics_bind(args, cancel, max_idle_polls, metrics_bind, None).await
+}
+
+async fn run_worker_with_metrics_bind(
+    args: WorkerArgs,
+    cancel: CancellationToken,
+    max_idle_polls: Option<usize>,
+    metrics_bind: Option<SocketAddr>,
+    bound_metrics_tx: Option<tokio::sync::oneshot::Sender<SocketAddr>>,
 ) -> anyhow::Result<usize> {
     let probe_policy = args.probe_policy();
     let client = match (args.token_file, args.username, args.password_file) {
@@ -137,13 +211,26 @@ async fn run_worker(
             "DEV-ONLY: --allow-loopback-probes is enabled; worker-side probes may target loopback addresses (127.0.0.0/8, ::1, localhost). Never enable this flag in production."
         );
     }
-    let runner = WorkerRunner::new(cfg)?;
+    let metrics = WorkerMetrics::new();
+    let runner = WorkerRunner::new(cfg)?.with_metrics(metrics.clone());
+
+    let metrics_cancel = cancel.child_token();
+    let metrics_handle = if let Some(addr) = metrics_bind {
+        let (local_addr, handle) =
+            spawn_worker_metrics_listener(addr, metrics, metrics_cancel.clone()).await?;
+        if let Some(tx) = bound_metrics_tx {
+            let _ = tx.send(local_addr);
+        }
+        Some(handle)
+    } else {
+        None
+    };
 
     tracing::info!(
         worker_id = %args.worker_id,
         "unbak-worker starting discovery and partition lease loop"
     );
-    let completed = runner
+    let loop_result = runner
         .run_lease_loop_with_checkpoints(
             &client,
             None,
@@ -171,8 +258,22 @@ async fn run_worker(
                 Ok((manifest, Vec::new()))
             },
         )
-        .await?;
+        .await;
 
+    metrics_cancel.cancel();
+    if let Some(handle) = metrics_handle {
+        match handle.await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "worker Prometheus metrics listener exited with error");
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "worker Prometheus metrics listener task join failed");
+            }
+        }
+    }
+
+    let completed = loop_result?;
     tracing::info!(completed_items = completed, "unbak-worker stopped cleanly");
     Ok(completed)
 }
@@ -723,5 +824,211 @@ mod tests {
         .expect("parse heartbeat interval flag");
         assert_eq!(hb_args.heartbeat_interval_ms, Some(2000));
         assert_eq!(default_args.heartbeat_interval_ms, None);
+    }
+
+    #[test]
+    fn worker_metrics_bind_flag_and_env_fallback() {
+        assert_eq!(resolve_worker_metrics_bind(None, None).expect("none"), None);
+        assert_eq!(
+            resolve_worker_metrics_bind(None, Some(std::ffi::OsStr::new("  "))).expect("blank"),
+            None
+        );
+        let env_addr: SocketAddr = "127.0.0.1:9464".parse().expect("addr");
+        assert_eq!(
+            resolve_worker_metrics_bind(None, Some(std::ffi::OsStr::new("127.0.0.1:9464")))
+                .expect("env"),
+            Some(env_addr)
+        );
+        let cli_addr: SocketAddr = "127.0.0.1:9466".parse().expect("cli");
+        assert_eq!(
+            resolve_worker_metrics_bind(
+                Some(cli_addr),
+                Some(std::ffi::OsStr::new("127.0.0.1:9464"))
+            )
+            .expect("cli precedence"),
+            Some(cli_addr)
+        );
+        assert!(
+            resolve_worker_metrics_bind(None, Some(std::ffi::OsStr::new("not-an-addr"))).is_err()
+        );
+
+        let parsed = WorkerArgs::try_parse_from([
+            "unbak-worker",
+            "--token-file",
+            "/tmp/worker.tok",
+            "--metrics-bind",
+            "127.0.0.1:9464",
+        ])
+        .expect("parse --metrics-bind");
+        assert_eq!(parsed.metrics_bind, Some(env_addr));
+    }
+
+    #[tokio::test]
+    async fn worker_metrics_listener_serves_partition_and_budget_metrics() {
+        let tmp_dir = std::env::temp_dir().join(format!("unbak-worker-metrics-{}", Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp_dir).expect("mkdir");
+        let token_path = tmp_dir.join("worker.tok");
+        std::fs::write(&token_path, "synthetic_worker_metrics_token\n").expect("write token");
+
+        let row_id = Uuid::new_v4();
+        let part = RunPartition {
+            id: row_id,
+            run_id: Uuid::new_v4(),
+            partition_id: "part-metrics-1".to_owned(),
+            table_schema: "dbo".to_owned(),
+            table_name: "patients".to_owned(),
+            spec: serde_json::json!({}),
+            status: PartitionStatus::Leased,
+            lease_owner: Some("w-metrics".to_owned()),
+            lease_expires_at: None,
+            next_attempt_at: None,
+            attempts: 1,
+            max_attempts: 3,
+            checkpoint: None,
+            write_manifest: None,
+            error_kind: None,
+            error_detail: None,
+            failure_origin: None,
+            error_category: None,
+            started_at: None,
+            finished_at: None,
+            wave_index: None,
+            attempt_history: Vec::new(),
+            memory_limit_bytes: None,
+        };
+        let mut done_part = part.clone();
+        done_part.status = PartitionStatus::Completed;
+
+        let responses = Arc::new(Mutex::new(VecDeque::from(vec![
+            http_json(
+                &serde_json::to_string(&serde_json::json!({
+                    "kind": "partition",
+                    "partition": part.clone(),
+                }))
+                .expect("json"),
+            ),
+            http_json(&serde_json::to_string(&done_part).expect("json")),
+        ])));
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let cp_addr = listener.local_addr().expect("addr");
+        let cp_cancel = CancellationToken::new();
+        let cp_cancel_task = cp_cancel.clone();
+        let server_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = cp_cancel_task.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let Ok((mut sock, _)) = accepted else {
+                            break;
+                        };
+                        let mut buf = vec![0u8; 4096];
+                        let n = sock.read(&mut buf).await.unwrap_or(0);
+                        let req = String::from_utf8_lossy(&buf[..n]);
+                        let resp = if req.contains("POST /api/worker/partitions/") && req.contains("/logs ") {
+                            http_json(r#"{"accepted":0,"truncated":false,"total_retained":0}"#)
+                        } else if let Some(next) = responses.lock().expect("lock").pop_front() {
+                            next
+                        } else {
+                            http_json(r#"{"kind":"none"}"#)
+                        };
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        let _ = sock.shutdown().await;
+                    }
+                }
+            }
+        });
+
+        let args = WorkerArgs::try_parse_from([
+            "unbak-worker",
+            "--server-url",
+            &format!("http://{cp_addr}"),
+            "--worker-id",
+            "w-metrics",
+            "--token-file",
+            token_path.to_str().expect("str"),
+            "--memory-limit-bytes",
+            "1048576",
+            "--poll-interval-ms",
+            "20",
+            "--metrics-bind",
+            "127.0.0.1:0",
+        ])
+        .expect("parse args");
+        let metrics_bind = args.metrics_bind;
+        let cancel = CancellationToken::new();
+        let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
+        let worker_cancel = cancel.clone();
+        let scrape_cancel = cancel.clone();
+        let cp_cancel_scrape = cp_cancel.clone();
+
+        let worker_fut =
+            run_worker_with_metrics_bind(args, worker_cancel, None, metrics_bind, Some(bound_tx));
+        let scrape_fut = async move {
+            let metrics_addr = bound_rx.await.expect("receive bound metrics addr");
+            let http = reqwest::Client::new();
+
+            // Poll /metrics until the leased partition completes.
+            let mut last_body = String::new();
+            let mut saw_completed = false;
+            for _ in 0..50 {
+                let resp = http
+                    .get(format!("http://{metrics_addr}/metrics"))
+                    .send()
+                    .await
+                    .expect("GET /metrics");
+                assert_eq!(resp.status(), reqwest::StatusCode::OK);
+                let ct = resp
+                    .headers()
+                    .get(reqwest::header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("");
+                assert_eq!(ct, unbak_worker::PROMETHEUS_CONTENT_TYPE);
+                last_body = resp.text().await.expect("metrics text");
+                if last_body.contains("unbak_worker_partitions_completed_total 1") {
+                    saw_completed = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                saw_completed,
+                "expected completed partition metric in:\n{last_body}"
+            );
+            assert!(
+                last_body.contains("unbak_worker_partitions_leased_total 1"),
+                "expected leased partition counter in:\n{last_body}"
+            );
+            assert!(
+                last_body.contains("unbak_worker_partitions_failed_total 0"),
+                "expected failed partition counter in:\n{last_body}"
+            );
+            assert!(
+                last_body.contains("unbak_worker_poll_iterations_total "),
+                "expected poll iterations counter in:\n{last_body}"
+            );
+            assert!(
+                last_body.contains("unbak_worker_byte_budget_capacity_bytes 1048576"),
+                "expected byte budget capacity gauge in:\n{last_body}"
+            );
+            assert!(
+                last_body.contains("unbak_worker_byte_budget_in_use_bytes 0"),
+                "expected byte budget in-use gauge in:\n{last_body}"
+            );
+            assert!(
+                last_body.contains("unbak_worker_build_info{version=\""),
+                "expected worker build info in:\n{last_body}"
+            );
+
+            scrape_cancel.cancel();
+            cp_cancel_scrape.cancel();
+        };
+
+        let (worker_res, ()) = tokio::join!(worker_fut, scrape_fut);
+        let completed = worker_res.expect("worker exit cleanly");
+        assert_eq!(completed, 1);
+        server_task.await.expect("join mock control plane");
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
