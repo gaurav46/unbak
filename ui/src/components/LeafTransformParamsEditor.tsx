@@ -24,6 +24,7 @@ import {
   FAKE_KINDS,
   formatFakeKind,
   SIMPLE_CAST_TYPES,
+  validateFindAndReplaceParams,
 } from '../lib/transformParams';
 import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { Checkbox, FieldError, FormField, Select, TextInput } from './FormControls';
@@ -1832,20 +1833,7 @@ export function LeafTransformParamsEditor({
     const findValue = params?.find ?? '';
     const replaceValue = params?.replace ?? '';
     const useRegex = params?.use_regex === true;
-    const findBytes = new TextEncoder().encode(findValue).length;
-
-    let findError: string | null = null;
-    if (useRegex && findValue.length > 0) {
-      if (findBytes > 1024) {
-        findError = 'Regular expression exceeds maximum of 1024 bytes.';
-      } else {
-        try {
-          new RegExp(findValue, 'g');
-        } catch {
-          findError = 'Invalid regular expression syntax.';
-        }
-      }
-    }
+    const { findError, replaceError } = validateFindAndReplaceParams(params);
 
     const findInput = (extraProps?: Partial<ComponentProps<typeof TextInput>>) => (
       <TextInput
@@ -1884,6 +1872,7 @@ export function LeafTransformParamsEditor({
     );
 
     const findErrorId = `${editorIdPrefix}-find-error`;
+    const replaceErrorId = `${editorIdPrefix}-replace-error`;
 
     return (
       <div className={compact ? 'space-y-2' : 'space-y-3'}>
@@ -1905,13 +1894,20 @@ export function LeafTransformParamsEditor({
         )}
 
         {compact ? (
-          <label className={labelClass}>
-            Replace
-            {replaceInput()}
-          </label>
+          <div>
+            <label className={labelClass}>
+              Replace
+              {replaceInput({
+                invalid: Boolean(replaceError),
+                'aria-describedby': replaceError ? replaceErrorId : undefined,
+              })}
+            </label>
+            <FieldError id={replaceErrorId} error={replaceError} live="polite" />
+          </div>
         ) : (
           <FormField
             label="Replace"
+            error={replaceError}
             hint="Leave blank to remove matched text."
             className="space-y-1"
           >

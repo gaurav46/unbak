@@ -1914,4 +1914,53 @@ describe('TransformPresetsScreen', () => {
       include_overrides: false,
     });
   });
+
+  it('blocks creating a find_and_replace preset when params are invalid and succeeds with valid Rust regex', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'presets');
+
+    const createTrigger = await screen.findByRole('button', { name: /new preset/i });
+    await user.click(createTrigger);
+
+    const dialog = screen.getByRole('dialog', { name: /new transform preset/i });
+    await user.type(within(dialog).getByLabelText('Preset name'), 'Env Host Rewrite');
+    await user.selectOptions(within(dialog).getByLabelText('Transform action'), 'find_and_replace');
+
+    const submitBtn = within(dialog).getByRole('button', { name: /create preset/i });
+    const findInput = within(dialog).getByLabelText(/^find$/i);
+    const replaceInput = within(dialog).getByLabelText(/^replace$/i);
+    const regexCheckbox = within(dialog).getByLabelText(/use regular expression/i);
+
+    // Seeded empty find immediately disables submission and shows required error.
+    expect(within(dialog).getByText(/find text is required/i)).toBeInTheDocument();
+    expect(submitBtn).toBeDisabled();
+
+    // Unsupported lookaround regex keeps submission disabled.
+    await user.click(regexCheckbox);
+    fireEvent.change(findInput, { target: { value: '(?!staging)prod' } });
+    expect(within(dialog).getByText(/lookahead/i)).toBeInTheDocument();
+    expect(submitBtn).toBeDisabled();
+
+    // Valid Rust inline-flag regex enables submission, then oversized replace disables it again.
+    fireEvent.change(findInput, { target: { value: '(?i)prod\\.example' } });
+    expect(submitBtn).toBeEnabled();
+
+    fireEvent.change(replaceInput, { target: { value: 'a'.repeat(4097) } });
+    expect(
+      within(dialog).getByText(/replacement text exceeds maximum of 4096 bytes/i),
+    ).toBeInTheDocument();
+    expect(submitBtn).toBeDisabled();
+
+    // Fixing replace allows creating the preset.
+    fireEvent.change(replaceInput, { target: { value: 'staging.example' } });
+    expect(submitBtn).toBeEnabled();
+    await user.click(submitBtn);
+
+    await waitFor(() => {
+      expect(
+        screen.queryByRole('dialog', { name: /new transform preset/i }),
+      ).not.toBeInTheDocument();
+    });
+    expect(await screen.findByRole('button', { name: /Env Host Rewrite/i })).toBeInTheDocument();
+  });
 });

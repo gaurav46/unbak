@@ -563,6 +563,104 @@ export function validateRustRegexPattern(pattern: string): string | null {
   }
 }
 
+/** Maximum UTF-8 byte length for a `find_and_replace` regex pattern (mirrors `MAX_REGEX_PATTERN_BYTES`). */
+export const MAX_FIND_REPLACE_REGEX_BYTES = 1024;
+
+/** Maximum UTF-8 byte length for a literal `find_and_replace` search string (mirrors `MAX_FIND_REPLACE_LITERAL_BYTES`). */
+export const MAX_FIND_REPLACE_LITERAL_BYTES = 4096;
+
+/** Maximum UTF-8 byte length for a `find_and_replace` replacement string (mirrors `MAX_FIND_REPLACE_REPLACEMENT_BYTES`). */
+export const MAX_FIND_REPLACE_REPLACEMENT_BYTES = 4096;
+
+export interface FindAndReplaceValidationResult {
+  findError: string | null;
+  replaceError: string | null;
+  valid: boolean;
+}
+
+const FIND_AND_REPLACE_UTF8_ENCODER = new TextEncoder();
+
+/**
+ * Validate `find_and_replace` transform parameters matching backend
+ * `validate_find_and_replace_params` in `crates/unbak-policy/src/regex_mask.rs`:
+ * - requires non-empty `find`,
+ * - caps `replace` at 4096 UTF-8 bytes (empty `replace` is allowed to delete matches),
+ * - when `use_regex` is `true`, caps `find` at 1024 UTF-8 bytes and validates via `validateRustRegexPattern`,
+ * - when `use_regex` is `false`, caps literal `find` at 4096 UTF-8 bytes.
+ */
+export function validateFindAndReplaceParams(
+  params?: TransformParams | null,
+): FindAndReplaceValidationResult {
+  const findValue = params?.find ?? '';
+  const replaceValue = params?.replace ?? '';
+  const useRegex = params?.use_regex === true;
+
+  let findError: string | null = null;
+  if (findValue.length === 0) {
+    findError = useRegex ? 'Regular expression pattern is required.' : 'Find text is required.';
+  } else if (useRegex) {
+    if (FIND_AND_REPLACE_UTF8_ENCODER.encode(findValue).length > MAX_FIND_REPLACE_REGEX_BYTES) {
+      findError = `Regular expression exceeds maximum of ${MAX_FIND_REPLACE_REGEX_BYTES} bytes.`;
+    } else {
+      findError = validateRustRegexPattern(findValue);
+    }
+  } else if (
+    FIND_AND_REPLACE_UTF8_ENCODER.encode(findValue).length > MAX_FIND_REPLACE_LITERAL_BYTES
+  ) {
+    findError = `Find text exceeds maximum of ${MAX_FIND_REPLACE_LITERAL_BYTES} bytes.`;
+  }
+
+  let replaceError: string | null = null;
+  if (
+    FIND_AND_REPLACE_UTF8_ENCODER.encode(replaceValue).length > MAX_FIND_REPLACE_REPLACEMENT_BYTES
+  ) {
+    replaceError = `Replacement text exceeds maximum of ${MAX_FIND_REPLACE_REPLACEMENT_BYTES} bytes.`;
+  }
+
+  return {
+    findError,
+    replaceError,
+    valid: findError === null && replaceError === null,
+  };
+}
+
+/**
+ * Return the first `find_and_replace` validation error for a column action (including nested
+ * `find_and_replace` sub-rules inside `json_mask`, `xml_mask`, or `regex_mask`), or `null` when valid.
+ */
+export function getFindAndReplaceValidationError(
+  action: ColumnAction,
+  params?: TransformParams | null,
+): string | null {
+  if (action === 'find_and_replace') {
+    const result = validateFindAndReplaceParams(params);
+    return result.findError ?? result.replaceError;
+  }
+  if (action === 'json_mask' || action === 'xml_mask') {
+    for (const rule of params?.path_rules ?? []) {
+      if (rule.action === 'find_and_replace') {
+        const result = validateFindAndReplaceParams(rule.transform_params);
+        if (!result.valid) {
+          return result.findError ?? result.replaceError;
+        }
+      }
+    }
+  }
+  if (action === 'regex_mask') {
+    for (const rule of params?.regex_rules ?? []) {
+      for (const group of rule.groups ?? []) {
+        if (group.action === 'find_and_replace') {
+          const result = validateFindAndReplaceParams(group.transform_params);
+          if (!result.valid) {
+            return result.findError ?? result.replaceError;
+          }
+        }
+      }
+    }
+  }
+  return null;
+}
+
 /**
  * Compile a Rust `regex` pattern into a JS `RegExp` for client-side live preview
  * highlighting, translating Rust inline flags and appending `extraFlags` (e.g. `'gd'`).

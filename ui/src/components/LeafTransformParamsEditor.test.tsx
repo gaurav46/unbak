@@ -1,5 +1,5 @@
 import { useState } from 'react';
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 import type { TransformParams } from '../api/types';
@@ -722,6 +722,83 @@ describe('LeafTransformParamsEditor', () => {
         replace: 'bar',
         use_regex: true,
       });
+    });
+
+    it('validates empty find, Rust regex inline flags, lookarounds, backreferences, and UTF-8 byte limits in full mode', async () => {
+      const user = userEvent.setup();
+
+      function ValidationHarness({ initial }: { initial: TransformParams }) {
+        const [params, setParams] = useState<TransformParams | null>(initial);
+        return (
+          <LeafTransformParamsEditor
+            action="find_and_replace"
+            params={params}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="far-validation"
+            onChange={setParams}
+          />
+        );
+      }
+
+      render(<ValidationHarness initial={{ find: '', replace: '', use_regex: false }} />);
+
+      const findInput = screen.getByLabelText(/^find$/i);
+      const replaceInput = screen.getByLabelText(/^replace$/i);
+      const regexCheckbox = screen.getByLabelText(/use regular expression/i);
+
+      // Empty find shows required error immediately.
+      expect(screen.getByText(/find text is required/i)).toBeInTheDocument();
+      expect(findInput).toHaveAttribute('aria-invalid', 'true');
+
+      // 2000-byte string is valid in literal mode (<= 4096) but invalid in regex mode (> 1024).
+      fireEvent.change(findInput, { target: { value: 'a'.repeat(2000) } });
+      expect(screen.queryByText(/exceeds maximum/i)).not.toBeInTheDocument();
+      expect(findInput).not.toHaveAttribute('aria-invalid', 'true');
+
+      await user.click(regexCheckbox);
+      expect(
+        screen.getByText(/regular expression exceeds maximum of 1024 bytes/i),
+      ).toBeInTheDocument();
+      expect(findInput).toHaveAttribute('aria-invalid', 'true');
+
+      // Rust inline flags like (?i) are accepted without error.
+      fireEvent.change(findInput, { target: { value: '(?i)prod\\.example' } });
+      expect(findInput).not.toHaveAttribute('aria-invalid', 'true');
+
+      // Lookaheads and backreferences are rejected.
+      fireEvent.change(findInput, { target: { value: '(?=prod)prod' } });
+      expect(screen.getByText(/lookahead/i)).toBeInTheDocument();
+
+      fireEvent.change(findInput, { target: { value: '(prod)\\1' } });
+      expect(screen.getByText(/backreferences/i)).toBeInTheDocument();
+
+      // Oversized replace (> 4096 UTF-8 bytes) renders replaceError on Replace field.
+      fireEvent.change(findInput, { target: { value: '(?i)prod' } });
+      fireEvent.change(replaceInput, { target: { value: 'é'.repeat(2049) } });
+      expect(
+        screen.getByText(/replacement text exceeds maximum of 4096 bytes/i),
+      ).toBeInTheDocument();
+      expect(replaceInput).toHaveAttribute('aria-invalid', 'true');
+    });
+
+    it('renders compact replaceError and findError when limits are exceeded', () => {
+      renderEditor({
+        action: 'find_and_replace',
+        compact: true,
+        params: {
+          find: 'é'.repeat(2049),
+          replace: 'é'.repeat(2049),
+          use_regex: false,
+        },
+      });
+
+      expect(screen.getByText(/find text exceeds maximum of 4096 bytes/i)).toBeInTheDocument();
+      expect(
+        screen.getByText(/replacement text exceeds maximum of 4096 bytes/i),
+      ).toBeInTheDocument();
+      expect(screen.getByLabelText('Find')).toHaveAttribute('aria-invalid', 'true');
+      expect(screen.getByLabelText('Replace')).toHaveAttribute('aria-invalid', 'true');
     });
   });
 });

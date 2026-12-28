@@ -57,7 +57,11 @@ import {
   inspectRegexPattern,
   isLowerEnvLeafActionBlocked,
   isRegexGroupActionBlockedInLowerEnv,
+  MAX_FIND_REPLACE_LITERAL_BYTES,
+  MAX_FIND_REPLACE_REGEX_BYTES,
+  MAX_FIND_REPLACE_REPLACEMENT_BYTES,
   normalizeRowOverride,
+  validateRustRegexPattern,
 } from '../lib/transformParams';
 
 /** Deterministic UUID-shaped ids so tests and screenshots are stable. */
@@ -1811,18 +1815,24 @@ export function validateTransformParams(
   }
   if (action === 'find_and_replace') {
     const find = params.find ?? '';
+    const replace = params.replace ?? '';
+    const encoder = new TextEncoder();
     if (find.length === 0) {
       return `${context}: \`find_and_replace\` \`find\` must be non-empty`;
     }
+    if (encoder.encode(replace).length > MAX_FIND_REPLACE_REPLACEMENT_BYTES) {
+      return `${context}: \`find_and_replace\` \`replace\` exceeds maximum of ${MAX_FIND_REPLACE_REPLACEMENT_BYTES} bytes`;
+    }
     if (params.use_regex) {
-      if (new TextEncoder().encode(find).length > 1024) {
-        return `${context}: \`find_and_replace\` regex pattern exceeds maximum of 1024 bytes`;
+      if (encoder.encode(find).length > MAX_FIND_REPLACE_REGEX_BYTES) {
+        return `${context}: \`find_and_replace\` regex pattern exceeds maximum of ${MAX_FIND_REPLACE_REGEX_BYTES} bytes`;
       }
-      try {
-        new RegExp(find, 'g');
-      } catch (err) {
-        return `${context}: invalid \`find_and_replace\` regex pattern: ${String(err)}`;
+      const regexErr = validateRustRegexPattern(find);
+      if (regexErr) {
+        return `${context}: invalid \`find_and_replace\` regex pattern: ${regexErr}`;
       }
+    } else if (encoder.encode(find).length > MAX_FIND_REPLACE_LITERAL_BYTES) {
+      return `${context}: \`find_and_replace\` literal \`find\` exceeds maximum of ${MAX_FIND_REPLACE_LITERAL_BYTES} bytes`;
     }
   }
 
