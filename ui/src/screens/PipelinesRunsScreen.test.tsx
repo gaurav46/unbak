@@ -605,9 +605,16 @@ describe('PipelinesRunsScreen', () => {
     const detail = await screen.findByRole('article', { name: `Run ${failedRunId}` });
     expect(within(detail).getByText('failed (data)')).toBeInTheDocument();
     expect(within(detail).getByText('unsupported column type on dbo.Patients')).toBeInTheDocument();
-    expect(within(detail).getByRole('button', { name: /re-run pipeline/i })).toBeDisabled();
-    expect(within(detail).getByRole('button', { name: /retry failed partitions/i })).toBeDisabled();
-    expect(within(detail).getByRole('button', { name: /retry partition part-04/i })).toBeDisabled();
+    expect(within(detail).getByRole('button', { name: /re-run pipeline/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
+    expect(
+      within(detail).getByRole('button', { name: /retry failed partitions/i }),
+    ).toHaveAttribute('aria-disabled', 'true');
+    expect(
+      within(detail).getByRole('button', { name: /retry partition part-04/i }),
+    ).toHaveAttribute('aria-disabled', 'true');
   });
 
   it('lets an operator retry all failed partitions or a single failed partition in place', async () => {
@@ -1043,7 +1050,7 @@ describe('PipelinesRunsScreen', () => {
       within(auditorDetail).getByRole('button', { name: /retry failed partitions \(1\)/i }),
       within(auditorDetail).getByRole('button', { name: /retry partition dbo\.Encounters#0/i }),
     ]) {
-      expect(btn).toBeDisabled();
+      expect(btn).toHaveAttribute('aria-disabled', 'true');
       expect(btn).toHaveAttribute('title', roleReason);
       expect(btn).toHaveAccessibleDescription(roleReason);
     }
@@ -1058,7 +1065,7 @@ describe('PipelinesRunsScreen', () => {
       within(operatorDetail).getByRole('button', { name: /retry failed partitions \(1\)/i }),
       within(operatorDetail).getByRole('button', { name: /retry partition dbo\.Encounters#0/i }),
     ]) {
-      expect(btn).toBeDisabled();
+      expect(btn).toHaveAttribute('aria-disabled', 'true');
       expect(btn).toHaveAttribute('title', stageReason);
       expect(btn).toHaveAccessibleDescription(stageReason);
     }
@@ -1378,7 +1385,7 @@ describe('PipelinesRunsScreen', () => {
     const viewerView = renderAppAs('pat.viewer', 'pipelines');
     expect(await screen.findByRole('heading', { name: /no pipelines yet/i })).toBeInTheDocument();
     const disabledNewPipeline = screen.getByRole('button', { name: /new pipeline/i });
-    expect(disabledNewPipeline).toBeDisabled();
+    expect(disabledNewPipeline).toHaveAttribute('aria-disabled', 'true');
     expect(disabledNewPipeline).toHaveAttribute(
       'title',
       'Creating pipelines requires the Operator or Admin role.',
@@ -1823,10 +1830,10 @@ describe('PipelinesRunsScreen', () => {
 
     expect(
       await screen.findByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i }),
-    ).toBeDisabled();
+    ).toHaveAttribute('aria-disabled', 'true');
     expect(
       screen.getByRole('button', { name: /delete clinical-lowerenv-to-clickhouse/i }),
-    ).toBeDisabled();
+    ).toHaveAttribute('aria-disabled', 'true');
   });
 
   it('validates 5-field UTC cron expressions live in CreatePipelineForm and shows next run preview', async () => {
@@ -2107,7 +2114,7 @@ describe('PipelinesRunsScreen', () => {
     expect(notice).toHaveTextContent(/view only/i);
 
     const newPipelineBtn = screen.getByRole('button', { name: /new pipeline/i });
-    expect(newPipelineBtn).toBeDisabled();
+    expect(newPipelineBtn).toHaveAttribute('aria-disabled', 'true');
     expect(newPipelineBtn).toHaveAttribute(
       'title',
       'Creating pipelines requires the Operator or Admin role.',
@@ -2117,7 +2124,7 @@ describe('PipelinesRunsScreen', () => {
     );
 
     const editBtn = screen.getByRole('button', { name: /edit clinical-lowerenv-to-clickhouse/i });
-    expect(editBtn).toBeDisabled();
+    expect(editBtn).toHaveAttribute('aria-disabled', 'true');
     expect(editBtn).toHaveAccessibleDescription(
       'Editing pipelines requires the Operator or Admin role.',
     );
@@ -2125,7 +2132,7 @@ describe('PipelinesRunsScreen', () => {
     const deleteBtn = screen.getByRole('button', {
       name: /delete clinical-lowerenv-to-clickhouse/i,
     });
-    expect(deleteBtn).toBeDisabled();
+    expect(deleteBtn).toHaveAttribute('aria-disabled', 'true');
     expect(deleteBtn).toHaveAccessibleDescription(
       'Deleting pipelines requires the Operator or Admin role.',
     );
@@ -2133,7 +2140,7 @@ describe('PipelinesRunsScreen', () => {
     const dryRunBtn = screen.getByRole('button', {
       name: /dry run \(plan\) clinical-lowerenv-to-clickhouse/i,
     });
-    expect(dryRunBtn).toBeDisabled();
+    expect(dryRunBtn).toHaveAttribute('aria-disabled', 'true');
     expect(dryRunBtn).toHaveAttribute(
       'title',
       'Running a dry-run plan requires the Data Steward, Operator, or Admin role.',
@@ -2145,7 +2152,7 @@ describe('PipelinesRunsScreen', () => {
     const startRunBtn = screen.getByRole('button', {
       name: /start run clinical-lowerenv-to-clickhouse/i,
     });
-    expect(startRunBtn).toBeDisabled();
+    expect(startRunBtn).toHaveAttribute('aria-disabled', 'true');
     expect(startRunBtn).toHaveAttribute(
       'title',
       'Starting a run requires the Operator or Admin role.',
@@ -2165,7 +2172,7 @@ describe('PipelinesRunsScreen', () => {
     await user.type(screen.getByLabelText(/open run by id/i), failedRunId);
     await user.click(screen.getByRole('button', { name: /^open$/i }));
     const rerunBtn = await screen.findByRole('button', { name: /re-run pipeline/i });
-    expect(rerunBtn).toBeDisabled();
+    expect(rerunBtn).toHaveAttribute('aria-disabled', 'true');
     expect(rerunBtn).toHaveAttribute(
       'title',
       'Re-running a pipeline requires the Operator or Admin role.',
@@ -2193,10 +2200,13 @@ describe('PipelinesRunsScreen', () => {
       name: /dry run \(plan\) clinical-lowerenv-to-clickhouse/i,
     });
     expect(dryRunBtn).toBeEnabled();
-    expect(screen.getByRole('button', { name: /new pipeline/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /new pipeline/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
     expect(
       screen.getByRole('button', { name: /start run clinical-lowerenv-to-clickhouse/i }),
-    ).toBeDisabled();
+    ).toHaveAttribute('aria-disabled', 'true');
   });
 
   it('shows no permission notice when every pipeline action is allowed', async () => {
@@ -3121,10 +3131,13 @@ describe('PipelinesRunsScreen', () => {
     renderAppAs('pat.viewer', 'pipelines');
 
     await screen.findByRole('heading', { name: 'claims-to-iceberg-lake' });
-    expect(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /clone claims-to-iceberg-lake/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
     expect(
       screen.getByRole('button', { name: /run with options claims-to-iceberg-lake/i }),
-    ).toBeDisabled();
+    ).toHaveAttribute('aria-disabled', 'true');
     expect(screen.getByLabelText(/select pipeline claims-to-iceberg-lake/i)).toBeDisabled();
     expect(
       screen.queryByRole('region', { name: /bulk schedule actions/i }),
@@ -10570,7 +10583,7 @@ describe('PipelinesRunsScreen', () => {
 
     await screen.findByRole('heading', { name: 'clinical-lowerenv-to-clickhouse' });
     const clearCardBtn = screen.getByTestId(`clear-destination-btn-${PIPELINE_CLINICAL}`);
-    expect(clearCardBtn).toBeDisabled();
+    expect(clearCardBtn).toHaveAttribute('aria-disabled', 'true');
     expect(clearCardBtn).toHaveAttribute(
       'title',
       'Clearing destination tables requires the Operator or Admin role.',
@@ -10581,7 +10594,7 @@ describe('PipelinesRunsScreen', () => {
     });
     await user.click(statusToggle);
     const tableClearBtn = await screen.findByTestId('clear-table-btn-dbo.Patients');
-    expect(tableClearBtn).toBeDisabled();
+    expect(tableClearBtn).toHaveAttribute('aria-disabled', 'true');
     expect(tableClearBtn).toHaveAttribute(
       'title',
       'Clearing destination tables requires the Operator or Admin role.',
@@ -10729,7 +10742,7 @@ describe('PipelinesRunsScreen', () => {
       window.history.replaceState(null, '', `/pipelines?runId=${deletedPipelineClearRunId}`);
       const thirdRender = renderAppAs('riley.operator');
       const deletedRetryBtn = await screen.findByTestId('run-detail-retry-clear-btn');
-      expect(deletedRetryBtn).toBeDisabled();
+      expect(deletedRetryBtn).toHaveAttribute('aria-disabled', 'true');
       expect(deletedRetryBtn).toHaveAttribute(
         'title',
         'Cannot retry clearing because the parent pipeline was deleted.',
@@ -10740,7 +10753,7 @@ describe('PipelinesRunsScreen', () => {
       window.history.replaceState(null, '', `/pipelines?runId=${abortedFullClearRunId}`);
       const fourthRender = renderAppAs('pat.viewer');
       const viewerRetryBtn = await screen.findByTestId('run-detail-retry-clear-btn');
-      expect(viewerRetryBtn).toBeDisabled();
+      expect(viewerRetryBtn).toHaveAttribute('aria-disabled', 'true');
       expect(viewerRetryBtn).toHaveAttribute(
         'title',
         'Clearing destination tables requires the Operator or Admin role.',

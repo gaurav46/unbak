@@ -85,7 +85,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       within(secretSelect).queryByRole('option', { name: /dob-date-shift-key/i }),
     ).not.toBeInTheDocument();
     const newSecretBtn = within(connForm).getByRole('button', { name: /\+ new secret/i });
-    expect(newSecretBtn).toBeDisabled();
+    expect(newSecretBtn).toHaveAttribute('aria-disabled', 'true');
     expect(connForm).not.toHaveTextContent(/\bCLI\b/i);
     expect(connForm).toHaveTextContent(/Keys & Secrets/i);
 
@@ -520,7 +520,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     const scanButton = screen.getByRole('button', {
       name: /scan for snapshots on clinical-backups-s3/i,
     });
-    expect(scanButton).toBeDisabled();
+    expect(scanButton).toHaveAttribute('aria-disabled', 'true');
   });
 
   it('shows a timeout warning when a discovery job stays pending and supports Retry Scan on failure', async () => {
@@ -857,7 +857,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     const queuedPill = await screen.findByRole('button', {
       name: /scan queued \(no worker\) on prod-postgres/i,
     });
-    expect(queuedPill).toBeDisabled();
+    expect(queuedPill).toHaveAttribute('aria-disabled', 'true');
     expect(queuedPill).toHaveTextContent('Queued (no worker)');
 
     // Polite status region excludes elapsed timestamp and buttons, and stays constant across 1s ticks.
@@ -1482,10 +1482,10 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(await within(viewerSinks).findByText(/no target sinks yet/i)).toBeInTheDocument();
     const viewerAddSources = within(viewerSources).getAllByRole('button', { name: /add source/i });
     expect(viewerAddSources).toHaveLength(1);
-    expect(viewerAddSources[0]).toBeDisabled();
+    expect(viewerAddSources[0]).toHaveAttribute('aria-disabled', 'true');
     const viewerAddSinks = within(viewerSinks).getAllByRole('button', { name: /add sink/i });
     expect(viewerAddSinks).toHaveLength(1);
-    expect(viewerAddSinks[0]).toBeDisabled();
+    expect(viewerAddSinks[0]).toHaveAttribute('aria-disabled', 'true');
     unmount();
 
     // Operator with connections:manage -> empty state CTA opens the form and shows Saving… while pending.
@@ -2412,31 +2412,31 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(notice).toHaveTextContent(/operator or admin role/i);
 
     const addSource = screen.getByRole('button', { name: /add source/i });
-    expect(addSource).toBeDisabled();
+    expect(addSource).toHaveAttribute('aria-disabled', 'true');
     expect(addSource).toHaveAccessibleDescription(
       'Registering source connections requires the Operator or Admin role.',
     );
 
     const addSink = screen.getByRole('button', { name: /add sink/i });
-    expect(addSink).toBeDisabled();
+    expect(addSink).toHaveAttribute('aria-disabled', 'true');
     expect(addSink).toHaveAccessibleDescription(
       'Registering target sinks requires the Operator or Admin role.',
     );
 
     const testSource = screen.getByRole('button', { name: /test clinical-backups-s3/i });
-    expect(testSource).toBeDisabled();
+    expect(testSource).toHaveAttribute('aria-disabled', 'true');
     expect(testSource).toHaveAccessibleDescription(
       'Testing source connections requires the Operator or Admin role.',
     );
 
     const editSource = screen.getByRole('button', { name: /edit clinical-backups-s3/i });
-    expect(editSource).toBeDisabled();
+    expect(editSource).toHaveAttribute('aria-disabled', 'true');
     expect(editSource).toHaveAccessibleDescription(
       'Editing source connections requires the Operator or Admin role.',
     );
 
     const deleteSource = screen.getByRole('button', { name: /delete clinical-backups-s3/i });
-    expect(deleteSource).toBeDisabled();
+    expect(deleteSource).toHaveAttribute('aria-disabled', 'true');
     expect(deleteSource).toHaveAccessibleDescription(
       'Deleting source connections requires the Operator or Admin role.',
     );
@@ -2444,7 +2444,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     const scanBtn = screen.getByRole('button', {
       name: /scan for snapshots on clinical-backups-s3/i,
     });
-    expect(scanBtn).toBeDisabled();
+    expect(scanBtn).toHaveAttribute('aria-disabled', 'true');
     expect(scanBtn).toHaveAccessibleDescription(
       'Scanning sources requires the Operator or Admin role.',
     );
@@ -2523,13 +2523,13 @@ describe('ConnectionsSnapshotsScreen', () => {
     );
 
     const addSourceBtn = screen.getByRole('button', { name: /add source/i });
-    expect(addSourceBtn).toBeDisabled();
+    expect(addSourceBtn).toHaveAttribute('aria-disabled', 'true');
     expect(addSourceBtn).toHaveAccessibleDescription(
       'Registering source connections requires the Operator or Admin role.',
     );
 
     const addSinkBtn = screen.getByRole('button', { name: /add sink/i });
-    expect(addSinkBtn).toBeDisabled();
+    expect(addSinkBtn).toHaveAttribute('aria-disabled', 'true');
     expect(addSinkBtn).toHaveAccessibleDescription(
       'Registering target sinks requires the Operator or Admin role.',
     );
@@ -2537,7 +2537,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     const disabledScanBtn = screen.getByRole('button', {
       name: /scan for snapshots on clinical-backups-s3/i,
     });
-    expect(disabledScanBtn).toBeDisabled();
+    expect(disabledScanBtn).toHaveAttribute('aria-disabled', 'true');
     expect(disabledScanBtn).toHaveAccessibleDescription(
       'Scanning sources requires the Operator or Admin role.',
     );
@@ -4054,7 +4054,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     });
     expect(
       within(invalidSinkDialog).getByRole('button', { name: /save & continue/i }),
-    ).toBeDisabled();
+    ).toHaveAttribute('aria-disabled', 'true');
     expect(within(invalidSinkDialog).getByRole('button', { name: /^stay$/i })).toBeEnabled();
     expect(
       within(invalidSinkDialog).getByRole('button', { name: /discard changes/i }),
@@ -5073,7 +5073,10 @@ describe('ConnectionsSnapshotsScreen', () => {
       await waitFor(() => {
         expect(readinessFetches).toBeGreaterThan(fetchesBeforeDelete);
       });
-      expect(screen.getByRole('button', { name: /open catalog/i })).toBeDisabled();
+      expect(screen.getByRole('button', { name: /open catalog/i })).toHaveAttribute(
+        'aria-disabled',
+        'true',
+      );
     });
 
     it('shows the persistent Sample Dataset bar when all five onboarding steps are complete and displays RBAC note for Viewers', async () => {
@@ -5343,7 +5346,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       const sourceRowTestBtn = within(sourcesSection).getByRole('button', {
         name: /test sample-clinical-bak/i,
       });
-      expect(sourceRowTestBtn).toBeDisabled();
+      expect(sourceRowTestBtn).toHaveAttribute('aria-disabled', 'true');
       expect(sourceRowTestBtn).toHaveAttribute(
         'title',
         'Synthetic sample connectors use local fixtures and cannot run live probes.',
@@ -5353,7 +5356,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       const sinkRowTestBtn = within(sinksSection).getByRole('button', {
         name: /test sample-clickhouse-sandbox/i,
       });
-      expect(sinkRowTestBtn).toBeDisabled();
+      expect(sinkRowTestBtn).toHaveAttribute('aria-disabled', 'true');
       expect(sinkRowTestBtn).toHaveAttribute(
         'title',
         'Synthetic sample connectors use local fixtures and cannot run live probes.',
@@ -5370,7 +5373,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       const sourceEditTestBtn = within(sourceEditForm).getByRole('button', {
         name: /test connection/i,
       });
-      expect(sourceEditTestBtn).toBeDisabled();
+      expect(sourceEditTestBtn).toHaveAttribute('aria-disabled', 'true');
       expect(sourceEditTestBtn).toHaveAttribute(
         'title',
         'Synthetic sample connectors use local fixtures and cannot run live probes.',
@@ -5386,7 +5389,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       const sinkEditTestBtn = within(sinkEditForm).getByRole('button', {
         name: /test sink/i,
       });
-      expect(sinkEditTestBtn).toBeDisabled();
+      expect(sinkEditTestBtn).toHaveAttribute('aria-disabled', 'true');
       expect(sinkEditTestBtn).toHaveAttribute(
         'title',
         'Synthetic sample connectors use local fixtures and cannot run live probes.',
@@ -6569,7 +6572,10 @@ describe('ConnectionsSnapshotsScreen', () => {
       expect(within(dialog).getByTestId('remove-sample-dataset-loading')).toHaveTextContent(
         /checking dependent policies and pipelines/i,
       );
-      expect(within(dialog).getByRole('button', { name: /remove sample data/i })).toBeDisabled();
+      expect(within(dialog).getByRole('button', { name: /remove sample data/i })).toHaveAttribute(
+        'aria-disabled',
+        'true',
+      );
 
       resolveArchivedPolicies();
 
@@ -6801,7 +6807,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       const confirmButton = within(dialog).getByRole('button', {
         name: /remove sample data & dependents/i,
       });
-      expect(confirmButton).toBeDisabled();
+      expect(confirmButton).toHaveAttribute('aria-disabled', 'true');
       expect(confirmButton).toHaveAttribute('title', expect.stringMatching(/policies:author/i));
       expect(confirmButton).toHaveAccessibleDescription(/policies:author/i);
       expect(deleteRequests).toEqual([null]);
@@ -7201,7 +7207,10 @@ describe('ConnectionsSnapshotsScreen', () => {
 
     const dialog = await screen.findByTestId('remove-sample-dataset-dialog');
     expect(dialog).toHaveTextContent(/checking dependent policies and pipelines/i);
-    expect(within(dialog).getByRole('button', { name: /remove sample data/i })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: /remove sample data/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
 
     resolveFirstPolicies();
     const errorAlert = await within(dialog).findByTestId('remove-sample-dependents-error');
@@ -7440,7 +7449,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     expect(invalidCompositeDialog).toHaveTextContent(/analytics-clickhouse/i);
     expect(
       within(invalidCompositeDialog).getByRole('button', { name: /save & continue/i }),
-    ).toBeDisabled();
+    ).toHaveAttribute('aria-disabled', 'true');
     await user.click(within(invalidCompositeDialog).getByRole('button', { name: /^stay$/i }));
     expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
 
@@ -7656,7 +7665,7 @@ describe('ConnectionsSnapshotsScreen', () => {
     const queuedBtn = await screen.findByRole('button', {
       name: /scan queued \(no worker\) on focus-timeout-source/i,
     });
-    expect(queuedBtn).toBeDisabled();
+    expect(queuedBtn).toHaveAttribute('aria-disabled', 'true');
 
     const timeoutMessage = await screen.findByText(/no active/i);
     const statusStrip = timeoutMessage.closest('[tabindex="-1"]');
@@ -8216,7 +8225,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       const queuedBtn = screen.getByRole('button', {
         name: /scan queued \(no worker\) on clock-isolation-source/i,
       });
-      expect(queuedBtn).toBeDisabled();
+      expect(queuedBtn).toHaveAttribute('aria-disabled', 'true');
       const timeoutMessage = screen.getByText(/has picked up this scan yet/i);
       expect(timeoutMessage).toHaveTextContent(
         /no active unbak-worker has picked up this scan yet/i,

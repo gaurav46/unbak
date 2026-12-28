@@ -1154,7 +1154,10 @@ describe('AccountScreen', () => {
     await user.click(screen.getByRole('button', { name: /create api token/i }));
     const dialog = screen.getByRole('dialog', { name: /create personal api token/i });
 
-    expect(within(dialog).getByRole('button', { name: /^worker$/i })).toBeDisabled();
+    const workerPresetBtn = within(dialog).getByRole('button', { name: /^worker$/i });
+    expect(workerPresetBtn).not.toBeDisabled();
+    expect(workerPresetBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(workerPresetBtn).toHaveAccessibleDescription('Requires runs:execute permission');
     expect(await within(dialog).findByLabelText('Read Catalog')).toBeChecked();
     expect(within(dialog).queryByLabelText('Execute Runs & Workers')).not.toBeInTheDocument();
     expect(within(dialog).queryByLabelText('Manage Users & Sessions')).not.toBeInTheDocument();
@@ -1603,8 +1606,10 @@ describe('AccountScreen', () => {
     expect(within(sessionsTable).getByText('Current session')).toBeInTheDocument();
 
     const signOutOthersBtn = screen.getByRole('button', { name: /sign out other devices/i });
-    expect(signOutOthersBtn).toBeDisabled();
+    expect(signOutOthersBtn).not.toBeDisabled();
+    expect(signOutOthersBtn).toHaveAttribute('aria-disabled', 'true');
     expect(signOutOthersBtn).toHaveAttribute('title', 'No other active sessions to sign out');
+    expect(signOutOthersBtn).toHaveAccessibleDescription('No other active sessions to sign out');
   });
 
   it('allows revoking an individual session and signing out all other devices while preserving current session and API tokens', async () => {
@@ -1691,7 +1696,10 @@ describe('AccountScreen', () => {
       /signed out 1 other device/i,
     );
     expect(within(sessionsTable).getByText('Chrome on macOS')).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: /sign out other devices/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /sign out other devices/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
 
     // Personal API token remains intact after revoking sessions.
     expect(within(tokensTable).getByText('nightly-iceberg-ci')).toBeInTheDocument();

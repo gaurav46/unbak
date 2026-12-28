@@ -1357,7 +1357,7 @@ export function ConnectionsSnapshotsScreen({
                 label: 'Open Catalog',
                 onClick: openCatalog,
                 disabled: !hasSnapshots,
-                title: hasSnapshots
+                disabledReason: hasSnapshots
                   ? undefined
                   : hasConnections
                     ? 'Discover a snapshot on a registered source before opening the catalog'
@@ -2100,7 +2100,9 @@ const ConnectionScanActionButton = memo(function ConnectionScanActionButton({
     if (!wasQueued && isQueuedNoWorker && scanButtonFocusedRef.current) {
       scanButtonFocusedRef.current = false;
       const active = document.activeElement;
-      const activeIsDisabledScan = active === ref.current && Boolean(ref.current?.disabled);
+      const activeIsDisabledScan =
+        active === ref.current &&
+        Boolean(ref.current?.disabled || ref.current?.getAttribute('aria-disabled') === 'true');
       if (active === null || active === document.body || activeIsDisabledScan) {
         restoreFocusOrFallback(statusStripRef.current ? statusStripRef : headingRef);
       }
@@ -2140,7 +2142,10 @@ const ConnectionScanActionButton = memo(function ConnectionScanActionButton({
         scanButtonFocusedRef.current = true;
       }}
       onBlur={(event) => {
-        if (!event.currentTarget.disabled) {
+        if (
+          !event.currentTarget.disabled &&
+          event.currentTarget.getAttribute('aria-disabled') !== 'true'
+        ) {
           scanButtonFocusedRef.current = false;
         }
       }}
