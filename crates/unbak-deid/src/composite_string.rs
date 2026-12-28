@@ -29,6 +29,62 @@ use crate::noise::NoiseScratch;
 use crate::path_automaton::PathAutomatonScratch;
 use crate::tokenize::FpeScratch;
 
+/// Lifetime-free metadata and value location for a single parsed CSV field.
+#[derive(Clone, Copy, Zeroize)]
+pub(crate) struct CsvFieldSlot {
+    pub(crate) start: usize,
+    pub(crate) end: usize,
+    pub(crate) in_owned: bool,
+    pub(crate) was_quoted: bool,
+    pub(crate) dropped: bool,
+}
+
+impl CsvFieldSlot {
+    pub(crate) const fn borrowed(start: usize, end: usize, was_quoted: bool) -> Self {
+        Self {
+            start,
+            end,
+            in_owned: false,
+            was_quoted,
+            dropped: false,
+        }
+    }
+
+    pub(crate) const fn owned(start: usize, end: usize, was_quoted: bool) -> Self {
+        Self {
+            start,
+            end,
+            in_owned: true,
+            was_quoted,
+            dropped: false,
+        }
+    }
+}
+
+/// Lifetime-free per-batch scratch storage for CSV parsing and leaf replacements.
+/// Reuses allocation capacity across rows and automatically zeroizes all field spans and
+/// owned/unescaped strings on drop.
+#[derive(Default, Zeroize, ZeroizeOnDrop)]
+pub(crate) struct CsvScratch {
+    pub(crate) fields: Vec<CsvFieldSlot>,
+    pub(crate) owned_buf: String,
+}
+
+impl CsvScratch {
+    pub(crate) fn clear(&mut self) {
+        self.fields.clear();
+        self.owned_buf.clear();
+    }
+
+    pub(crate) fn field_str<'a>(&'a self, raw: &'a str, slot: CsvFieldSlot) -> &'a str {
+        if slot.in_owned {
+            self.owned_buf.get(slot.start..slot.end).unwrap_or("")
+        } else {
+            raw.get(slot.start..slot.end).unwrap_or("")
+        }
+    }
+}
+
 /// Ephemeral per-batch scratch buffers reused across all rows and leaves of a composite string
 /// column transformation. Automatically zeroized on drop.
 #[derive(Default, Zeroize, ZeroizeOnDrop)]
@@ -40,6 +96,7 @@ pub(crate) struct SemiStructuredScratch {
     pub(crate) out_buf: String,
     pub(crate) serialize_buf: String,
     pub(crate) path_automaton: PathAutomatonScratch,
+    pub(crate) csv: CsvScratch,
 }
 
 /// Borrowed per-row transformation context passed to leaf scalar masking helpers inside composite
