@@ -74,10 +74,11 @@ export function NumericRuleDrawer({
       discoverParentJoinOptions({
         parentTableKey,
         parentTableName: tableRule.table_name,
+        allTables,
         catalogTables,
         virtualForeignKeys,
       }),
-    [parentTableKey, tableRule.table_name, catalogTables, virtualForeignKeys],
+    [parentTableKey, tableRule.table_name, allTables, catalogTables, virtualForeignKeys],
   );
 
   // Initial state for Cross-Table Sum
@@ -203,6 +204,7 @@ export function NumericRuleDrawer({
           targetColumn: columnRule.column,
           allTables,
           catalogTables,
+          virtualForeignKeys,
           environment,
         },
       ),
@@ -216,6 +218,7 @@ export function NumericRuleDrawer({
       columnRule.column,
       allTables,
       catalogTables,
+      virtualForeignKeys,
       environment,
     ],
   );

@@ -18,6 +18,7 @@ import type {
 } from '../api/types';
 import {
   isNumericColumnType,
+  resolveColumnOutputType,
   type AlgebraicValidationResult,
   type CrossTableSumValidationResult,
 } from '../lib/algebraicParser';
@@ -135,16 +136,34 @@ export function formatNumericTableKey(schema: string, table: string): string {
 export function discoverParentJoinOptions(options: {
   parentTableKey: string;
   parentTableName: string;
+  allTables?: readonly PolicyTableRule[];
   catalogTables?: ReadonlyMap<string, CatalogTable>;
   virtualForeignKeys?: readonly PolicyVirtualForeignKey[];
 }): DiscoveredJoinOption[] {
-  const { parentTableKey, parentTableName, catalogTables, virtualForeignKeys = [] } = options;
+  const {
+    parentTableKey,
+    parentTableName,
+    allTables,
+    catalogTables,
+    virtualForeignKeys = [],
+  } = options;
   const out: DiscoveredJoinOption[] = [];
   const seen = new Set<string>();
+  const policyTableByKey = allTables
+    ? new Map(allTables.map((t) => [formatNumericTableKey(t.schema_name, t.table_name), t]))
+    : null;
+  const isEligibleChild = (childKey: string): boolean => {
+    if (childKey === parentTableKey) return false;
+    if (!policyTableByKey) return true;
+    const childPolicy = policyTableByKey.get(childKey);
+    return Boolean(
+      childPolicy && childPolicy.mode !== 'truncate' && childPolicy.mode !== 'preserve_destination',
+    );
+  };
 
   if (catalogTables) {
     for (const [childKey, catTable] of catalogTables.entries()) {
-      if (childKey === parentTableKey) continue;
+      if (!isEligibleChild(childKey)) continue;
       for (const fk of catTable.foreign_keys ?? []) {
         const refKey = formatNumericTableKey(fk.referenced_schema, fk.referenced_table);
         if (refKey !== parentTableKey) continue;
@@ -169,6 +188,7 @@ export function discoverParentJoinOptions(options: {
     const refKey = formatNumericTableKey(vfk.parent_schema, vfk.parent_table);
     if (refKey !== parentTableKey) continue;
     const childKey = formatNumericTableKey(vfk.child_schema, vfk.child_table);
+    if (!isEligibleChild(childKey)) continue;
     const fkLabelName = vfk.name ?? `vfk_${vfk.child_table}_${vfk.parent_table}`;
     const id = `${childKey}::${fkLabelName}`;
     if (seen.has(id)) continue;
@@ -202,29 +222,40 @@ export function getChildNumericColumns(options: {
       formatNumericTableKey(t.schema_name, t.table_name) === childTable ||
       t.table_name === childTable,
   );
-  const childCatalog = catalogTables?.get(childTable);
-  const ruleByCol = new Map((childPolicy?.columns ?? []).map((c) => [c.column, c]));
+  if (!childPolicy) return [];
+  const childKey = formatNumericTableKey(childPolicy.schema_name, childPolicy.table_name);
+  const childCatalog = catalogTables?.get(childKey) ?? catalogTables?.get(childTable);
+  const ruleByCol = new Map(childPolicy.columns.map((c) => [c.column, c]));
 
   if (childCatalog) {
     return childCatalog.columns
       .filter((c) => {
         const rule = ruleByCol.get(c.name);
-        if (rule?.action === 'drop') return false;
+        if (!rule || rule.action === 'drop') return false;
         if (childKeyColumns.includes(c.name) && c.is_primary_key) return false;
-        return isNumericColumnType(c.logical_type || c.native_type);
+        return isNumericColumnType(resolveColumnOutputType(rule, c));
       })
-      .map((c) => ({
-        name: c.name,
-        typeLabel: (c.native_type || c.logical_type || 'NUMERIC').toUpperCase(),
-        ruleLabel: formatColumnActionLabel(ruleByCol.get(c.name)?.action ?? 'keep'),
-      }));
+      .map((c) => {
+        const rule = ruleByCol.get(c.name)!;
+        const outputType = resolveColumnOutputType(rule, c);
+        return {
+          name: c.name,
+          typeLabel: (outputType || c.native_type || c.logical_type || 'NUMERIC').toUpperCase(),
+          ruleLabel: formatColumnActionLabel(rule.action),
+        };
+      });
   }
 
-  return (childPolicy?.columns ?? [])
-    .filter((c) => c.action !== 'drop')
+  return childPolicy.columns
+    .filter((c) => {
+      if (c.action === 'drop') return false;
+      const outputType = resolveColumnOutputType(c, null);
+      if (outputType && !isNumericColumnType(outputType)) return false;
+      return true;
+    })
     .map((c) => ({
       name: c.column,
-      typeLabel: 'NUMERIC',
+      typeLabel: (resolveColumnOutputType(c, null) || 'NUMERIC').toUpperCase(),
       ruleLabel: formatColumnActionLabel(c.action),
     }));
 }
@@ -233,10 +264,10 @@ export function resolveEffectiveChildColumn(
   childColumn: string,
   childNumericColumns: readonly ChildNumericColumnOption[],
 ): string {
-  if (childColumn && childNumericColumns.some((c) => c.name === childColumn)) {
+  if (childColumn) {
     return childColumn;
   }
-  return childNumericColumns[0]?.name ?? childColumn;
+  return childNumericColumns[0]?.name ?? '';
 }
 
 export function buildParentCatalogColumnsMap(options: {
@@ -605,6 +636,10 @@ export function NumericRuleEditorSection({
     'child_table';
   const parentKeyDisplay = values.parentKeyColumns[0] ?? 'id';
 
+  const hasSavedInvalidChildColumn =
+    Boolean(values.childColumn) &&
+    !childNumericColumns.some((col) => col.name === values.childColumn);
+
   const selectedJoinId =
     joinsForSelectedChild.find((j) => j.foreignKeyName === values.foreignKeyName)?.id ??
     joinsForSelectedChild[0]?.id ??
@@ -784,7 +819,10 @@ export function NumericRuleEditorSection({
               onChange={(e) => onChangeValues({ childColumn: e.target.value })}
               className="w-full rounded-md px-3 py-2 font-mono text-xs text-ink"
             >
-              {childNumericColumns.length === 0 ? (
+              {hasSavedInvalidChildColumn && (
+                <option value={values.childColumn}>{values.childColumn} (invalid)</option>
+              )}
+              {childNumericColumns.length === 0 && !hasSavedInvalidChildColumn ? (
                 <option value="">No numeric columns available</option>
               ) : (
                 childNumericColumns.map((col) => (

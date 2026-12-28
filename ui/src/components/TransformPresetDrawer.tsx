@@ -93,6 +93,7 @@ import {
   formatNoMatchFallback,
   formatParseErrorFallback,
   getConsistentWithFromParams,
+  getFindAndReplaceValidationError,
   inspectRegexPattern,
   isLowerEnvLeafActionBlocked,
   LEAF_COLUMN_ACTIONS,
@@ -832,10 +833,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       discoverParentJoinOptions({
         parentTableKey,
         parentTableName: tableRule.table_name,
+        allTables: numericAllTables,
         catalogTables,
         virtualForeignKeys,
       }),
-    [parentTableKey, tableRule.table_name, catalogTables, virtualForeignKeys],
+    [parentTableKey, tableRule.table_name, numericAllTables, catalogTables, virtualForeignKeys],
   );
   const defaultNumericJoin = numericJoinOptions[0] ?? null;
 
@@ -946,6 +948,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           targetColumn: effectiveRule.column,
           allTables: numericAllTables,
           catalogTables,
+          virtualForeignKeys,
           environment,
         },
       ),
@@ -959,6 +962,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       effectiveRule.column,
       numericAllTables,
       catalogTables,
+      virtualForeignKeys,
       environment,
     ],
   );
@@ -1151,11 +1155,18 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     });
   };
 
+  const findAndReplaceValidationError = getFindAndReplaceValidationError(
+    effectiveRule.action,
+    params,
+  );
+  const hasInvalidFindAndReplace = findAndReplaceValidationError !== null;
+
   const isApplyOverrideDisabled =
     !draftPredicate.trim() ||
     hasActiveLinkGroupError ||
     hasInvalidTemplate ||
     hasInvalidNumeric ||
+    hasInvalidFindAndReplace ||
     (!isTemplateAction &&
       !isNumericAction &&
       canPreview &&
@@ -1177,6 +1188,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       return;
     }
     if (hasInvalidTemplate || hasInvalidNumeric) {
+      return;
+    }
+    if (hasInvalidFindAndReplace) {
+      setPredicateError(null);
+      setOverrideError(findAndReplaceValidationError);
       return;
     }
     if (
@@ -1247,6 +1263,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       return;
     }
     if (hasInvalidTemplate || hasInvalidNumeric) {
+      return;
+    }
+    if (hasInvalidFindAndReplace) {
+      setPresetNameError(null);
+      setPresetError(findAndReplaceValidationError);
       return;
     }
     const resolvedParams = resolvePendingNumericParams();
@@ -2771,7 +2792,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
               </OutlinedButton>
               <ActionButton
                 type="submit"
-                disabled={hasActiveLinkGroupError || hasInvalidTemplate || hasInvalidNumeric}
+                disabled={
+                  hasActiveLinkGroupError ||
+                  hasInvalidTemplate ||
+                  hasInvalidNumeric ||
+                  hasInvalidFindAndReplace
+                }
                 pending={createPreset.isPending || updatePreset.isPending}
                 pendingLabel="Saving…"
                 preserveFocusWhenPending

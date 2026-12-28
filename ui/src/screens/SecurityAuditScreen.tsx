@@ -58,6 +58,7 @@ import { verifyAuditEntriesInWorker, type ClientAuditVerifyResult } from '../lib
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import type { ScreenId } from '../lib/screenMeta';
 import { useDebouncedValue } from '../lib/useDebouncedValue';
+import { useWindowVirtualizerGeometry } from '../lib/useWindowVirtualizerGeometry';
 
 const AUDIT_PAGE_SIZE = 100;
 
@@ -228,16 +229,6 @@ function extractJustification(metadata: unknown): string | null {
     }
   }
   return null;
-}
-
-function measureDocumentOffsetTop(node: HTMLElement): number {
-  let top = node.offsetTop;
-  let parent = node.offsetParent;
-  while (parent instanceof HTMLElement) {
-    top += parent.offsetTop;
-    parent = parent.offsetParent;
-  }
-  return top;
 }
 
 interface ServerChainStatusDisplay {
@@ -1542,8 +1533,19 @@ const VirtualizedAuditEntriesList = memo(function VirtualizedAuditEntriesList({
   layoutSyncKey: string;
 }) {
   const listRef = useRef<HTMLDivElement | null>(null);
-  const lastWidthRef = useRef<number | null>(null);
-  const [scrollMargin, setScrollMargin] = useState(0);
+  const measureVirtualizerRef = useRef<(() => void) | null>(null);
+  const hasSelectedEntry = selectedEntryId !== null;
+  const observedRefs = useMemo(() => [bannersContainerRef], [bannersContainerRef]);
+
+  const scrollMargin = useWindowVirtualizerGeometry({
+    containerRef: listRef,
+    observedRefs,
+    layoutSyncKey,
+    measureKey: hasSelectedEntry,
+    onMeasure: () => {
+      measureVirtualizerRef.current?.();
+    },
+  });
 
   const virtualizer = useWindowVirtualizer({
     count: entries.length,
@@ -1553,61 +1555,14 @@ const VirtualizedAuditEntriesList = memo(function VirtualizedAuditEntriesList({
     scrollMargin,
   });
 
-  const hasSelectedEntry = selectedEntryId !== null;
-  const previousHasSelectedEntryRef = useRef(hasSelectedEntry);
-
-  const syncListGeometry = useCallback(
-    (forceMeasure = false) => {
-      const node = listRef.current;
-      if (!node) return;
-
-      const nextMargin = measureDocumentOffsetTop(node);
-      setScrollMargin((prev) => (prev === nextMargin ? prev : nextMargin));
-
-      const nextWidth = node.getBoundingClientRect().width || node.offsetWidth;
-      const widthChanged = lastWidthRef.current !== null && lastWidthRef.current !== nextWidth;
-      lastWidthRef.current = nextWidth;
-
-      if (forceMeasure || widthChanged) {
-        virtualizer.measure();
-      }
-    },
-    [virtualizer],
-  );
-
   useLayoutEffect(() => {
-    const selectionLayoutToggled = previousHasSelectedEntryRef.current !== hasSelectedEntry;
-    previousHasSelectedEntryRef.current = hasSelectedEntry;
-    syncListGeometry(selectionLayoutToggled);
-  }, [hasSelectedEntry, layoutSyncKey, syncListGeometry]);
-
-  useLayoutEffect(() => {
-    const node = listRef.current;
-    if (!node) return;
-
-    const handleResize = () => {
-      syncListGeometry(true);
+    measureVirtualizerRef.current = () => {
+      virtualizer.measure();
     };
-
-    const observer =
-      typeof ResizeObserver !== 'undefined'
-        ? new ResizeObserver(() => {
-            syncListGeometry(false);
-          })
-        : null;
-
-    observer?.observe(node);
-    const bannersNode = bannersContainerRef.current;
-    if (bannersNode) {
-      observer?.observe(bannersNode);
-    }
-
-    window.addEventListener('resize', handleResize);
     return () => {
-      observer?.disconnect();
-      window.removeEventListener('resize', handleResize);
+      measureVirtualizerRef.current = null;
     };
-  }, [bannersContainerRef, syncListGeometry]);
+  }, [virtualizer]);
 
   const virtualItems = virtualizer.getVirtualItems();
 

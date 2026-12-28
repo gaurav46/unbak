@@ -6828,4 +6828,86 @@ describe('TransformPresetDrawer', () => {
       expect(onApply).not.toHaveBeenCalled();
     });
   });
+
+  it('blocks Apply override and preset creation when find_and_replace params are invalid and allows valid Rust regex', async () => {
+    const user = userEvent.setup();
+    const onApply = vi.fn();
+    const onClose = vi.fn();
+    const queryClient = createQueryClient();
+    const session = issueMockSession('casey.admin');
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <SessionProvider initialSession={session}>
+          <TransformPresetDrawer
+            policyId={POLICY_CLINICAL}
+            snapshotId={SNAP_CLINICAL_FULL}
+            environment="prod-analytics"
+            tableRule={SAMPLE_TABLE_RULE}
+            columnRule={{ ...SAMPLE_COLUMN_RULE, classification: 'public' }}
+            presets={SAMPLE_PRESETS}
+            editable
+            canAuthor
+            canPreview={false}
+            onUpdateColumn={vi.fn()}
+            onClose={onClose}
+            conditionalOverride={{
+              rowRuleIndex: 0,
+              predicate: "region = 'EU'",
+              override: {
+                action: 'find_and_replace',
+                transform_params: { find: '', replace: '', use_regex: false },
+              },
+              onApply,
+            }}
+          />
+        </SessionProvider>
+      </QueryClientProvider>,
+    );
+
+    const dialog = screen.getByRole('dialog', { name: /configure conditional override/i });
+    const applyBtn = within(dialog).getByTestId('apply-override-button');
+    const findInput = within(dialog).getByLabelText(/^find$/i);
+    const replaceInput = within(dialog).getByLabelText(/^replace$/i);
+    const regexCheckbox = within(dialog).getByLabelText(/use regular expression/i);
+
+    // Empty find blocks Apply override immediately.
+    expect(applyBtn).toBeDisabled();
+
+    // Open Save as preset form -> Create preset button is also disabled while find is empty.
+    await user.click(within(dialog).getByRole('button', { name: /save as preset/i }));
+    const saveForm = within(dialog).getByTestId('preset-save-form');
+    const createPresetBtn = within(saveForm).getByRole('button', { name: /create preset/i });
+    expect(createPresetBtn).toBeDisabled();
+
+    // Enter a Rust-unsupported lookahead regex -> still disabled.
+    await user.click(regexCheckbox);
+    fireEvent.change(findInput, { target: { value: '(?=prod)prod' } });
+    expect(within(dialog).getByText(/lookahead/i)).toBeInTheDocument();
+    expect(applyBtn).toBeDisabled();
+    expect(createPresetBtn).toBeDisabled();
+
+    // Enter a valid Rust inline-flag regex -> both buttons enable.
+    fireEvent.change(findInput, { target: { value: '(?i)prod\\.example' } });
+    expect(applyBtn).toBeEnabled();
+    expect(createPresetBtn).toBeEnabled();
+
+    // Oversized replacement (> 4096 UTF-8 bytes) disables both buttons again.
+    fireEvent.change(replaceInput, { target: { value: 'é'.repeat(2049) } });
+    expect(applyBtn).toBeDisabled();
+    expect(createPresetBtn).toBeDisabled();
+
+    // Valid replacement re-enables and applies cleanly.
+    fireEvent.change(replaceInput, { target: { value: 'staging.example' } });
+    expect(applyBtn).toBeEnabled();
+    await user.click(applyBtn);
+    expect(onApply).toHaveBeenCalledWith("region = 'EU'", {
+      action: 'find_and_replace',
+      transform_params: {
+        find: '(?i)prod\\.example',
+        replace: 'staging.example',
+        use_regex: true,
+      },
+    });
+  });
 });

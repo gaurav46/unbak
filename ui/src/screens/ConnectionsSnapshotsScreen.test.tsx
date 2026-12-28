@@ -3136,10 +3136,8 @@ describe('ConnectionsSnapshotsScreen', () => {
     await user.type(within(connForm).getByLabelText(/backup uri/i), 'sample.bak');
     await user.click(within(connForm).getByRole('button', { name: /test connection/i }));
 
-    // Transitions into Running on worker once first poll returns leased status.
-    expect(
-      await within(connForm).findByText(/partial check · running on worker/i),
-    ).toBeInTheDocument();
+    // Transitions into Verifying on worker once first poll returns leased status.
+    expect(await within(connForm).findByText(/^verifying on worker$/i)).toBeInTheDocument();
     expect(within(connForm).getByText('worker-local-1')).toBeInTheDocument();
     expect(
       within(connForm).getByText(
@@ -3228,16 +3226,39 @@ describe('ConnectionsSnapshotsScreen', () => {
           ],
         }),
       ),
-      http.get(`${API_BASE}/probe-jobs/:job_id`, ({ params }) =>
-        HttpResponse.json({
+      http.get(`${API_BASE}/probe-jobs/:job_id`, ({ params }) => {
+        const isSink = params.job_id === sinkJobId;
+        return HttpResponse.json({
           id: String(params.job_id),
-          target_kind: params.job_id === sinkJobId ? 'sink' : 'connection',
-          connector_kind: params.job_id === sinkJobId ? 'clickhouse' : 'mssql-bak',
-          status: 'pending',
+          target_kind: isSink ? 'sink' : 'connection',
+          connector_kind: isSink ? 'clickhouse' : 'mssql-bak',
+          status: 'completed',
           steps: [],
+          result: {
+            ok: false,
+            status: 'warning',
+            total_latency_ms: isSink ? 5008 : 5005,
+            job_id: String(params.job_id),
+            steps: [
+              {
+                name: 'Configuration',
+                status: 'pass',
+                message: isSink ? 'ClickHouse endpoint verified' : 'Local backup path verified',
+                latency_ms: 0,
+              },
+              {
+                name: 'Worker verification',
+                status: 'warning',
+                message:
+                  'Live worker verification timed out; no active worker leased this probe job',
+                latency_ms: isSink ? 5008 : 5005,
+              },
+            ],
+          },
           created_at: '2026-12-21T00:00:00Z',
-        }),
-      ),
+          finished_at: '2026-12-21T00:00:05Z',
+        });
+      }),
     );
 
     renderAppAs('riley.operator', 'connections');
@@ -5905,7 +5926,7 @@ describe('ConnectionsSnapshotsScreen', () => {
       ).toHaveAttribute('aria-pressed', 'true');
       await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
 
-      // 3. postgres source -> Database Credentials
+      // 3. postgres source (add) -> Database Credentials with PostgreSQL username guidance
       await user.selectOptions(within(addSourceForm).getByLabelText(/source kind/i), 'postgres');
       await user.click(within(addSourceForm).getByRole('button', { name: /\+ new secret/i }));
       dialog = await screen.findByRole('dialog');
@@ -5913,9 +5934,14 @@ describe('ConnectionsSnapshotsScreen', () => {
         'aria-pressed',
         'true',
       );
+      expect(within(dialog).getByLabelText(/username \(optional\)/i)).toHaveAttribute(
+        'placeholder',
+        'e.g. unbak_ro',
+      );
+      expect(within(dialog).getByText('Leave blank to default to postgres.')).toBeInTheDocument();
       await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
 
-      // 4. clickhouse sink -> Database Credentials
+      // 4. clickhouse sink (add) -> Database Credentials with ClickHouse username guidance
       const sinksSection = await screen.findByRole('region', { name: /target sinks/i });
       await user.click(within(sinksSection).getByRole('button', { name: /add sink/i }));
       const addSinkForm = within(sinksSection).getByRole('form', {
@@ -5927,6 +5953,58 @@ describe('ConnectionsSnapshotsScreen', () => {
         'aria-pressed',
         'true',
       );
+      expect(within(dialog).getByLabelText(/username \(optional\)/i)).toHaveAttribute(
+        'placeholder',
+        'e.g. unbak_writer',
+      );
+      expect(
+        within(dialog).getByText('Leave blank to use the ClickHouse default user.'),
+      ).toBeInTheDocument();
+      expect(dialog.textContent).not.toMatch(/postgres|unbak_reader/i);
+    });
+
+    it('passes active connectorKind from edit PostgreSQL source and edit ClickHouse sink forms to inline CreateSecretDialog', async () => {
+      const user = userEvent.setup();
+      renderAppAs('casey.admin', 'connections');
+
+      const sourcesSection = await screen.findByRole('region', { name: /source connections/i });
+      await within(sourcesSection).findByText('claims-postgres');
+      const sinksSection = await screen.findByRole('region', { name: /target sinks/i });
+      await within(sinksSection).findByText('clickhouse-lower-env');
+
+      // 1. postgres source (edit) -> Database Credentials with PostgreSQL username guidance
+      await user.click(
+        within(sourcesSection).getByRole('button', { name: /^edit claims-postgres$/i }),
+      );
+      const editSourceForm = within(sourcesSection).getByRole('form', {
+        name: /edit source connection claims-postgres/i,
+      });
+      await user.click(within(editSourceForm).getByRole('button', { name: /\+ new secret/i }));
+      let dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByLabelText(/username \(optional\)/i)).toHaveAttribute(
+        'placeholder',
+        'e.g. unbak_ro',
+      );
+      expect(within(dialog).getByText('Leave blank to default to postgres.')).toBeInTheDocument();
+      await user.click(within(dialog).getByRole('button', { name: /^cancel$/i }));
+
+      // 2. clickhouse sink (edit) -> Database Credentials with ClickHouse username guidance
+      await user.click(
+        within(sinksSection).getByRole('button', { name: /^edit clickhouse-lower-env$/i }),
+      );
+      const editSinkForm = within(sinksSection).getByRole('form', {
+        name: /edit target sink clickhouse-lower-env/i,
+      });
+      await user.click(within(editSinkForm).getByRole('button', { name: /\+ new secret/i }));
+      dialog = await screen.findByRole('dialog');
+      expect(within(dialog).getByLabelText(/username \(optional\)/i)).toHaveAttribute(
+        'placeholder',
+        'e.g. unbak_writer',
+      );
+      expect(
+        within(dialog).getByText('Leave blank to use the ClickHouse default user.'),
+      ).toBeInTheDocument();
+      expect(dialog.textContent).not.toMatch(/postgres|unbak_reader/i);
     });
 
     it('restores keyboard focus after sample dataset actions without stealing focus from Getting Started', async () => {

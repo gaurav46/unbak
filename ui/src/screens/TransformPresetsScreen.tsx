@@ -85,6 +85,7 @@ import {
   actionSupportsKeyName,
   formatColumnActionLabel,
   getConsistentWithFromParams,
+  getFindAndReplaceValidationError,
   LEAF_COLUMN_ACTIONS,
   MAX_LINK_GROUP_LEN,
   sanitizeTransformParamsForAction,
@@ -817,6 +818,9 @@ export function TransformPresetsScreen({
         ? validateLinkGroupName(draftParams.link_group)
         : null;
 
+  const findAndReplaceValidationError = getFindAndReplaceValidationError(draftAction, draftParams);
+  const hasInvalidFindAndReplace = findAndReplaceValidationError !== null;
+
   const handleSubmitEditor = async (event: SubmitEvent<HTMLFormElement>) => {
     event.preventDefault();
     if (createPreset.isPending || updatePreset.isPending) return;
@@ -830,6 +834,10 @@ export function TransformPresetsScreen({
     }
     if (draftAction === 'fake' && linkGroupError) {
       focusFieldById(linkGroupFieldId);
+      return;
+    }
+    if (hasInvalidFindAndReplace) {
+      setEditorSubmitError(findAndReplaceValidationError);
       return;
     }
     const flushedParams =
@@ -1796,6 +1804,7 @@ export function TransformPresetsScreen({
             </OutlinedButton>
             <ActionButton
               type="submit"
+              disabled={hasInvalidFindAndReplace}
               pending={editorPending}
               pendingLabel="Saving…"
               preserveFocusWhenPending
@@ -1860,24 +1869,22 @@ export function TransformPresetsScreen({
         </FormField>
 
         {actionSupportsKeyName(draftAction, draftParams) && (
-          <div className="space-y-1">
-            <KeyReferenceField
-              label="Logical key name (optional)"
-              emptyOptionLabel="No default key (use policy/column key)"
-              placeholder="e.g. patient-token-key"
-              value={draftKeyName}
-              tokenizationKeys={tokenizationKeys}
-              canReadKeys={canReadKeys}
-              keysQueryStatus={keysQueryStatus}
-              editable={true}
-              onChange={setDraftKeyName}
-            />
-            {draftParams?.consistent === true && (
-              <p className="text-[11px] text-slate-500">
-                Preserved when Consistent mode is enabled
-              </p>
-            )}
-          </div>
+          <KeyReferenceField
+            label="Logical key name (optional)"
+            emptyOptionLabel="No default key (use policy/column key)"
+            placeholder="e.g. patient-token-key"
+            value={draftKeyName}
+            tokenizationKeys={tokenizationKeys}
+            canReadKeys={canReadKeys}
+            keysQueryStatus={keysQueryStatus}
+            editable={true}
+            hint={
+              draftParams?.consistent === true
+                ? 'Preserved when Consistent mode is enabled'
+                : undefined
+            }
+            onChange={setDraftKeyName}
+          />
         )}
 
         <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">
