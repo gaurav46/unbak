@@ -159,10 +159,11 @@ impl<'a> RowByteTracker<'a> {
             return Ok(());
         }
         self.pending_bytes = 0;
+        let total = self.used_bytes.saturating_add(bytes);
         let permit = b
             .try_acquire(bytes)?
             .ok_or_else(|| unbak_core::Error::BudgetExceeded {
-                requested: bytes,
+                requested: total,
                 capacity: b.capacity(),
             })?;
         if let Some(existing) = self.permit.as_mut() {
@@ -170,13 +171,101 @@ impl<'a> RowByteTracker<'a> {
         } else {
             self.permit = Some(permit);
         }
-        self.used_bytes = self.used_bytes.saturating_add(bytes);
+        self.used_bytes = total;
         Ok(())
     }
 
     fn into_permit(mut self) -> Result<Option<BudgetPermit>> {
         self.flush()?;
         Ok(self.permit)
+    }
+}
+
+struct CsvByteTracker<'a> {
+    row: RowByteTracker<'a>,
+    owned_buf_charged: usize,
+    owned_field_tmp_charged: usize,
+}
+
+impl<'a> CsvByteTracker<'a> {
+    const fn new(budget: Option<&'a ByteBudget>) -> Self {
+        Self {
+            row: RowByteTracker::new(budget),
+            owned_buf_charged: 0,
+            owned_field_tmp_charged: 0,
+        }
+    }
+
+    fn reserve(&mut self, bytes: usize) -> Result<()> {
+        self.row.reserve(bytes)
+    }
+
+    fn sync_scratch_capacities(&mut self, csv: &CsvScratch) -> Result<()> {
+        Self::sync_buf_capacity(&mut self.row, &csv.owned_buf, &mut self.owned_buf_charged)?;
+        Self::sync_buf_capacity(
+            &mut self.row,
+            &csv.owned_field_tmp,
+            &mut self.owned_field_tmp_charged,
+        )
+    }
+
+    fn sync_buf_capacity(
+        row: &mut RowByteTracker<'_>,
+        buf: &String,
+        charged: &mut usize,
+    ) -> Result<()> {
+        let cap = buf.capacity();
+        if cap > *charged {
+            row.reserve(cap.saturating_sub(*charged))?;
+            *charged = cap;
+        }
+        Ok(())
+    }
+
+    fn push_owned_str(&mut self, owned_buf: &mut String, s: &str) -> Result<()> {
+        Self::push_str_budgeted(&mut self.row, owned_buf, &mut self.owned_buf_charged, s)
+    }
+
+    fn push_owned_char(&mut self, owned_buf: &mut String, ch: char) -> Result<()> {
+        Self::push_char_budgeted(&mut self.row, owned_buf, &mut self.owned_buf_charged, ch)
+    }
+
+    fn push_tmp_str(&mut self, tmp: &mut String, s: &str) -> Result<()> {
+        Self::push_str_budgeted(&mut self.row, tmp, &mut self.owned_field_tmp_charged, s)
+    }
+
+    fn push_str_budgeted(
+        row: &mut RowByteTracker<'_>,
+        buf: &mut String,
+        charged: &mut usize,
+        s: &str,
+    ) -> Result<()> {
+        let needed = buf.len().saturating_add(s.len());
+        if needed > *charged {
+            row.reserve(needed.saturating_sub(*charged))?;
+            *charged = needed;
+        }
+        buf.push_str(s);
+        Self::sync_buf_capacity(row, buf, charged)
+    }
+
+    fn push_char_budgeted(
+        row: &mut RowByteTracker<'_>,
+        buf: &mut String,
+        charged: &mut usize,
+        ch: char,
+    ) -> Result<()> {
+        let needed = buf.len().saturating_add(ch.len_utf8());
+        if needed > *charged {
+            row.reserve(needed.saturating_sub(*charged))?;
+            *charged = needed;
+        }
+        buf.push(ch);
+        Self::sync_buf_capacity(row, buf, charged)
+    }
+
+    fn into_permit(self) -> Result<Option<BudgetPermit>> {
+        self.row.into_permit()
     }
 }
 
@@ -2714,17 +2803,12 @@ pub(crate) fn mutate_xml_element_leaf<'a>(
 // Clean-room RFC 4180 CSV cell parser, evaluator, and serializer
 // ---------------------------------------------------------------------------
 
-struct ParsedCsvPermit {
-    _permit: Option<BudgetPermit>,
-}
-
 fn push_csv_field(
     csv: &mut CsvScratch,
     slot: CsvFieldSlot,
-    owned_bytes: usize,
-    tracker: &mut RowByteTracker<'_>,
+    tracker: &mut CsvByteTracker<'_>,
 ) -> Result<()> {
-    tracker.reserve(std::mem::size_of::<CsvFieldSlot>().saturating_add(owned_bytes))?;
+    tracker.reserve(std::mem::size_of::<CsvFieldSlot>())?;
     csv.fields.push(slot);
     Ok(())
 }
@@ -2733,13 +2817,13 @@ fn push_trailing_empty_csv_field(
     csv: &mut CsvScratch,
     column: &str,
     budget: &mut TraversalBudget,
-    tracker: &mut RowByteTracker<'_>,
+    tracker: &mut CsvByteTracker<'_>,
 ) -> Result<bool> {
     if csv.fields.len() >= MAX_CSV_FIELDS_PER_CELL {
         return Ok(false);
     }
     budget.consume_step(column)?;
-    push_csv_field(csv, CsvFieldSlot::borrowed(0, 0, false), 0, tracker)?;
+    push_csv_field(csv, CsvFieldSlot::borrowed(0, 0, false), tracker)?;
     Ok(true)
 }
 
@@ -2749,11 +2833,11 @@ fn parse_csv_cell(
     quote_char: Option<char>,
     column: &str,
     budget: &mut TraversalBudget,
-    byte_budget: Option<&ByteBudget>,
+    tracker: &mut CsvByteTracker<'_>,
     csv: &mut CsvScratch,
-) -> Result<Option<ParsedCsvPermit>> {
+) -> Result<bool> {
     csv.clear();
-    let mut tracker = RowByteTracker::new(byte_budget);
+    tracker.sync_scratch_capacities(csv)?;
     let mut pos = 0_usize;
     let len = raw.len();
     let ascii_delim = delimiter.is_ascii().then_some(delimiter as u8);
@@ -2766,7 +2850,8 @@ fn parse_csv_cell(
 
     loop {
         if csv.fields.len() >= MAX_CSV_FIELDS_PER_CELL {
-            return Ok(None);
+            csv.clear();
+            return Ok(false);
         }
         budget.consume_step(column)?;
 
@@ -2775,19 +2860,21 @@ fn parse_csv_cell(
             && rest.starts_with(q)
         {
             pos = pos.saturating_add(q.len_utf8());
-            let Some((slot, owned_bytes, next_pos, had_delim)) =
-                parse_csv_quoted_field(raw, pos, delimiter, q, &mut csv.owned_buf)
+            let Some((slot, next_pos, had_delim)) =
+                parse_csv_quoted_field(raw, pos, delimiter, q, &mut csv.owned_buf, tracker)?
             else {
-                return Ok(None);
+                csv.clear();
+                return Ok(false);
             };
-            push_csv_field(csv, slot, owned_bytes, &mut tracker)?;
+            push_csv_field(csv, slot, tracker)?;
             pos = next_pos;
             if !had_delim {
                 break;
             }
             if pos == len {
-                if !push_trailing_empty_csv_field(csv, column, budget, &mut tracker)? {
-                    return Ok(None);
+                if !push_trailing_empty_csv_field(csv, column, budget, tracker)? {
+                    csv.clear();
+                    return Ok(false);
                 }
                 break;
             }
@@ -2802,61 +2889,47 @@ fn parse_csv_cell(
             for (rel, &b) in rest.as_bytes().iter().enumerate() {
                 if b == delim_byte {
                     let end = start.saturating_add(rel);
-                    push_csv_field(
-                        csv,
-                        CsvFieldSlot::borrowed(start, end, false),
-                        0,
-                        &mut tracker,
-                    )?;
+                    push_csv_field(csv, CsvFieldSlot::borrowed(start, end, false), tracker)?;
                     pos = end.saturating_add(1);
                     found_delim = true;
                     break;
                 }
                 if quote_byte == Some(b) {
                     // Bare quote inside an unquoted field violates RFC 4180.
-                    return Ok(None);
+                    csv.clear();
+                    return Ok(false);
                 }
             }
         } else {
             for (rel, ch) in rest.char_indices() {
                 if ch == delimiter {
                     let end = start.saturating_add(rel);
-                    push_csv_field(
-                        csv,
-                        CsvFieldSlot::borrowed(start, end, false),
-                        0,
-                        &mut tracker,
-                    )?;
+                    push_csv_field(csv, CsvFieldSlot::borrowed(start, end, false), tracker)?;
                     pos = end.saturating_add(ch.len_utf8());
                     found_delim = true;
                     break;
                 }
                 if quote_char == Some(ch) {
                     // Bare quote inside an unquoted field violates RFC 4180.
-                    return Ok(None);
+                    csv.clear();
+                    return Ok(false);
                 }
             }
         }
         if !found_delim {
-            push_csv_field(
-                csv,
-                CsvFieldSlot::borrowed(start, len, false),
-                0,
-                &mut tracker,
-            )?;
+            push_csv_field(csv, CsvFieldSlot::borrowed(start, len, false), tracker)?;
             break;
         }
         if pos == len {
-            if !push_trailing_empty_csv_field(csv, column, budget, &mut tracker)? {
-                return Ok(None);
+            if !push_trailing_empty_csv_field(csv, column, budget, tracker)? {
+                csv.clear();
+                return Ok(false);
             }
             break;
         }
     }
 
-    Ok(Some(ParsedCsvPermit {
-        _permit: tracker.into_permit()?,
-    }))
+    Ok(true)
 }
 
 fn parse_csv_quoted_field(
@@ -2865,8 +2938,11 @@ fn parse_csv_quoted_field(
     delimiter: char,
     quote: char,
     owned_buf: &mut String,
-) -> Option<(CsvFieldSlot, usize, usize, bool)> {
-    let rest = raw.get(start_after_open..)?;
+    tracker: &mut CsvByteTracker<'_>,
+) -> Result<Option<(CsvFieldSlot, usize, bool)>> {
+    let Some(rest) = raw.get(start_after_open..) else {
+        return Ok(None);
+    };
     if delimiter.is_ascii() && quote.is_ascii() {
         parse_csv_quoted_field_ascii(
             raw,
@@ -2875,9 +2951,18 @@ fn parse_csv_quoted_field(
             delimiter as u8,
             quote,
             owned_buf,
+            tracker,
         )
     } else {
-        parse_csv_quoted_field_utf8(raw, rest, start_after_open, delimiter, quote, owned_buf)
+        parse_csv_quoted_field_utf8(
+            raw,
+            rest,
+            start_after_open,
+            delimiter,
+            quote,
+            owned_buf,
+            tracker,
+        )
     }
 }
 
@@ -2888,7 +2973,8 @@ fn parse_csv_quoted_field_ascii(
     delim_byte: u8,
     quote: char,
     owned_buf: &mut String,
-) -> Option<(CsvFieldSlot, usize, usize, bool)> {
+    tracker: &mut CsvByteTracker<'_>,
+) -> Result<Option<(CsvFieldSlot, usize, bool)>> {
     let quote_byte = quote as u8;
     let bytes = rest.as_bytes();
     let mut owned_start = 0_usize;
@@ -2904,69 +2990,60 @@ fn parse_csv_quoted_field_ascii(
                         owned_start = owned_buf.len();
                         has_escaped_quote = true;
                     }
-                    owned_buf.push_str(rest.get(seg_start..rel)?);
-                    owned_buf.push(quote);
+                    let Some(seg) = rest.get(seg_start..rel) else {
+                        return Ok(None);
+                    };
+                    tracker.push_owned_str(owned_buf, seg)?;
+                    tracker.push_owned_char(owned_buf, quote)?;
                     rel = rel.saturating_add(2);
                     seg_start = rel;
                     continue;
                 }
                 Some(next_b) if next_b == delim_byte => {
-                    let (slot, owned_bytes) = if has_escaped_quote {
-                        owned_buf.push_str(rest.get(seg_start..rel)?);
+                    let slot = if has_escaped_quote {
+                        let Some(seg) = rest.get(seg_start..rel) else {
+                            return Ok(None);
+                        };
+                        tracker.push_owned_str(owned_buf, seg)?;
                         let owned_end = owned_buf.len();
-                        (
-                            CsvFieldSlot::owned(owned_start, owned_end, true),
-                            owned_end.saturating_sub(owned_start),
-                        )
+                        CsvFieldSlot::owned(owned_start, owned_end, true)
                     } else {
-                        (
-                            CsvFieldSlot::borrowed(
-                                start_after_open,
-                                start_after_open.saturating_add(rel),
-                                true,
-                            ),
-                            0,
+                        CsvFieldSlot::borrowed(
+                            start_after_open,
+                            start_after_open.saturating_add(rel),
+                            true,
                         )
                     };
                     let after_delim = start_after_open.saturating_add(rel).saturating_add(2);
-                    return Some((slot, owned_bytes, after_delim, true));
+                    return Ok(Some((slot, after_delim, true)));
                 }
                 Some(_) => {
                     // Unexpected character after closing quote before delimiter.
-                    if has_escaped_quote {
-                        owned_buf.truncate(owned_start);
-                    }
-                    return None;
+                    return Ok(None);
                 }
                 None => {
                     // Closing quote at end of cell.
-                    let (slot, owned_bytes) = if has_escaped_quote {
-                        owned_buf.push_str(rest.get(seg_start..rel)?);
+                    let slot = if has_escaped_quote {
+                        let Some(seg) = rest.get(seg_start..rel) else {
+                            return Ok(None);
+                        };
+                        tracker.push_owned_str(owned_buf, seg)?;
                         let owned_end = owned_buf.len();
-                        (
-                            CsvFieldSlot::owned(owned_start, owned_end, true),
-                            owned_end.saturating_sub(owned_start),
-                        )
+                        CsvFieldSlot::owned(owned_start, owned_end, true)
                     } else {
-                        (
-                            CsvFieldSlot::borrowed(
-                                start_after_open,
-                                start_after_open.saturating_add(rel),
-                                true,
-                            ),
-                            0,
+                        CsvFieldSlot::borrowed(
+                            start_after_open,
+                            start_after_open.saturating_add(rel),
+                            true,
                         )
                     };
-                    return Some((slot, owned_bytes, raw.len(), false));
+                    return Ok(Some((slot, raw.len(), false)));
                 }
             }
         }
         rel = rel.saturating_add(1);
     }
-    if has_escaped_quote {
-        owned_buf.truncate(owned_start);
-    }
-    None
+    Ok(None)
 }
 
 fn parse_csv_quoted_field_utf8(
@@ -2976,7 +3053,8 @@ fn parse_csv_quoted_field_utf8(
     delimiter: char,
     quote: char,
     owned_buf: &mut String,
-) -> Option<(CsvFieldSlot, usize, usize, bool)> {
+    tracker: &mut CsvByteTracker<'_>,
+) -> Result<Option<(CsvFieldSlot, usize, bool)>> {
     let mut owned_start = 0_usize;
     let mut has_escaped_quote = false;
     let mut chars = rest.char_indices().peekable();
@@ -2987,68 +3065,49 @@ fn parse_csv_quoted_field_utf8(
                 if next_ch == quote {
                     if !has_escaped_quote {
                         owned_start = owned_buf.len();
-                        owned_buf.push_str(rest.get(..rel)?);
+                        let Some(prefix) = rest.get(..rel) else {
+                            return Ok(None);
+                        };
+                        tracker.push_owned_str(owned_buf, prefix)?;
                         has_escaped_quote = true;
                     }
-                    owned_buf.push(quote);
+                    tracker.push_owned_char(owned_buf, quote)?;
                     let _ = chars.next();
                     continue;
                 }
                 if next_ch == delimiter {
-                    let (slot, owned_bytes) = if has_escaped_quote {
+                    let slot = if has_escaped_quote {
                         let owned_end = owned_buf.len();
-                        (
-                            CsvFieldSlot::owned(owned_start, owned_end, true),
-                            owned_end.saturating_sub(owned_start),
-                        )
+                        CsvFieldSlot::owned(owned_start, owned_end, true)
                     } else {
-                        (
-                            CsvFieldSlot::borrowed(
-                                start_after_open,
-                                start_after_open.saturating_add(rel),
-                                true,
-                            ),
-                            0,
+                        CsvFieldSlot::borrowed(
+                            start_after_open,
+                            start_after_open.saturating_add(rel),
+                            true,
                         )
                     };
                     let after_delim =
                         start_after_open + rel + quote.len_utf8() + delimiter.len_utf8();
-                    return Some((slot, owned_bytes, after_delim, true));
+                    return Ok(Some((slot, after_delim, true)));
                 }
                 // Unexpected character after closing quote before delimiter.
-                if has_escaped_quote {
-                    owned_buf.truncate(owned_start);
-                }
-                return None;
+                return Ok(None);
             }
             // Closing quote at end of cell.
-            let (slot, owned_bytes) = if has_escaped_quote {
+            let slot = if has_escaped_quote {
                 let owned_end = owned_buf.len();
-                (
-                    CsvFieldSlot::owned(owned_start, owned_end, true),
-                    owned_end.saturating_sub(owned_start),
-                )
+                CsvFieldSlot::owned(owned_start, owned_end, true)
             } else {
-                (
-                    CsvFieldSlot::borrowed(
-                        start_after_open,
-                        start_after_open.saturating_add(rel),
-                        true,
-                    ),
-                    0,
-                )
+                CsvFieldSlot::borrowed(start_after_open, start_after_open.saturating_add(rel), true)
             };
-            return Some((slot, owned_bytes, raw.len(), false));
+            return Ok(Some((slot, raw.len(), false)));
         }
         if has_escaped_quote {
-            owned_buf.push(ch);
+            tracker.push_owned_char(owned_buf, ch)?;
         }
     }
-    if has_escaped_quote {
-        owned_buf.truncate(owned_start);
-    }
     // Unterminated quoted field.
-    None
+    Ok(None)
 }
 
 fn apply_csv_leaf_to_field<'a>(
@@ -3056,19 +3115,28 @@ fn apply_csv_leaf_to_field<'a>(
     field_idx: usize,
     rule: &'a CompiledLeafRule,
     ctx: &mut RowTransformCtx<'a, '_>,
-    owned_field_tmp: &mut Zeroizing<String>,
+    tracker: &mut CsvByteTracker<'_>,
 ) -> Result<bool> {
     let slot = ctx.scratch.csv.fields[field_idx];
     let action = if slot.in_owned {
-        owned_field_tmp.clear();
-        owned_field_tmp.push_str(
-            ctx.scratch
-                .csv
-                .owned_buf
-                .get(slot.start..slot.end)
-                .unwrap_or(""),
-        );
-        apply_leaf_rule(owned_field_tmp.as_str(), rule, ctx)?
+        let mut tmp = Zeroizing::new(std::mem::take(&mut ctx.scratch.csv.owned_field_tmp));
+        tmp.zeroize();
+        let val = ctx
+            .scratch
+            .csv
+            .owned_buf
+            .get(slot.start..slot.end)
+            .unwrap_or("");
+        let copy_res = tracker.push_tmp_str(&mut tmp, val);
+        if let Err(err) = copy_res {
+            tmp.zeroize();
+            ctx.scratch.csv.owned_field_tmp = std::mem::take(&mut *tmp);
+            return Err(err);
+        }
+        let res = apply_leaf_rule(tmp.as_str(), rule, ctx);
+        tmp.zeroize();
+        ctx.scratch.csv.owned_field_tmp = std::mem::take(&mut *tmp);
+        res?
     } else {
         let value = raw.get(slot.start..slot.end).unwrap_or("");
         apply_leaf_rule(value, rule, ctx)?
@@ -3089,7 +3157,7 @@ fn apply_csv_leaf_to_field<'a>(
         }
         LeafActionResult::ReplaceOutBuf => {
             let start = ctx.scratch.csv.owned_buf.len();
-            ctx.scratch.csv.owned_buf.push_str(&ctx.scratch.out_buf);
+            tracker.push_owned_str(&mut ctx.scratch.csv.owned_buf, &ctx.scratch.out_buf)?;
             let end = ctx.scratch.csv.owned_buf.len();
             let slot = &mut ctx.scratch.csv.fields[field_idx];
             slot.start = start;
@@ -3099,7 +3167,7 @@ fn apply_csv_leaf_to_field<'a>(
         }
         LeafActionResult::ReplaceFpeBuf => {
             let start = ctx.scratch.csv.owned_buf.len();
-            ctx.scratch.csv.owned_buf.push_str(&ctx.scratch.fpe.out);
+            tracker.push_owned_str(&mut ctx.scratch.csv.owned_buf, &ctx.scratch.fpe.out)?;
             let end = ctx.scratch.csv.owned_buf.len();
             let slot = &mut ctx.scratch.csv.fields[field_idx];
             slot.start = start;
@@ -3109,12 +3177,13 @@ fn apply_csv_leaf_to_field<'a>(
         }
         LeafActionResult::ReplaceScrambleBuf => {
             let start = ctx.scratch.csv.owned_buf.len();
-            ctx.scratch
-                .csv
-                .owned_buf
-                .push_str(ctx.scratch.scramble.as_str());
-            let end = ctx.scratch.csv.owned_buf.len();
+            let push_res = tracker.push_owned_str(
+                &mut ctx.scratch.csv.owned_buf,
+                ctx.scratch.scramble.as_str(),
+            );
             ctx.scratch.scramble.clear_output_and_zeroize();
+            push_res?;
+            let end = ctx.scratch.csv.owned_buf.len();
             let slot = &mut ctx.scratch.csv.fields[field_idx];
             slot.start = start;
             slot.end = end;
@@ -3123,7 +3192,7 @@ fn apply_csv_leaf_to_field<'a>(
         }
         LeafActionResult::ReplaceStr(s) => {
             let start = ctx.scratch.csv.owned_buf.len();
-            ctx.scratch.csv.owned_buf.push_str(s);
+            tracker.push_owned_str(&mut ctx.scratch.csv.owned_buf, s)?;
             let end = ctx.scratch.csv.owned_buf.len();
             let slot = &mut ctx.scratch.csv.fields[field_idx];
             slot.start = start;
@@ -3198,28 +3267,28 @@ fn mask_csv_cell<'a>(
     budget: &mut TraversalBudget,
     byte_budget: Option<&ByteBudget>,
 ) -> Result<DocumentMaskOutcome> {
-    let Some(_permit) = parse_csv_cell(
+    let mut tracker = CsvByteTracker::new(byte_budget);
+    if !parse_csv_cell(
         raw,
         plan.delimiter,
         plan.quote_char,
         ctx.column,
         budget,
-        byte_budget,
+        &mut tracker,
         &mut ctx.scratch.csv,
-    )?
-    else {
+    )? {
+        let _permit = tracker.into_permit()?;
         return Ok(DocumentMaskOutcome::ParseError);
-    };
+    }
 
     let mut modified = false;
-    let mut owned_field_tmp = Zeroizing::new(String::new());
     let field_count = ctx.scratch.csv.fields.len();
     for field_idx in 0..field_count {
         let matched_rules = plan.rules_for_field(field_idx);
         if !matched_rules.is_empty() {
             for leaf in matched_rules {
                 budget.consume_step(ctx.column)?;
-                if apply_csv_leaf_to_field(raw, field_idx, leaf, ctx, &mut owned_field_tmp)? {
+                if apply_csv_leaf_to_field(raw, field_idx, leaf, ctx, &mut tracker)? {
                     modified = true;
                 }
                 if ctx.scratch.csv.fields[field_idx].dropped {
@@ -3228,11 +3297,13 @@ fn mask_csv_cell<'a>(
             }
         } else if let Some(default_leaf) = &plan.default_rule {
             budget.consume_step(ctx.column)?;
-            if apply_csv_leaf_to_field(raw, field_idx, default_leaf, ctx, &mut owned_field_tmp)? {
+            if apply_csv_leaf_to_field(raw, field_idx, default_leaf, ctx, &mut tracker)? {
                 modified = true;
             }
         }
     }
+
+    let _permit = tracker.into_permit()?;
 
     if !modified {
         return Ok(DocumentMaskOutcome::Unmodified);
@@ -7054,17 +7125,20 @@ mod tests {
         let mut budget =
             TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat::Csv, 0);
         let mut scratch = CsvScratch::default();
-        let _ = parse_csv_cell(
-            raw,
-            ',',
-            Some('"'),
-            "billing_csv",
-            &mut budget,
-            None,
-            &mut scratch,
-        )
-        .expect("budget")
-        .expect("valid csv");
+        let mut tracker = CsvByteTracker::new(None);
+        assert!(
+            parse_csv_cell(
+                raw,
+                ',',
+                Some('"'),
+                "billing_csv",
+                &mut budget,
+                &mut tracker,
+                &mut scratch,
+            )
+            .expect("budget"),
+            "valid csv"
+        );
         scratch
             .fields
             .iter()
@@ -7847,17 +7921,20 @@ mod tests {
         let mut budget =
             TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat::Csv, 0);
         let mut scratch = CsvScratch::default();
-        let _ = parse_csv_cell(
-            out_arr.value(0),
-            '§',
-            Some('«'),
-            "utf8_delim_csv",
-            &mut budget,
-            None,
-            &mut scratch,
-        )
-        .expect("budget")
-        .expect("valid utf8 csv");
+        let mut tracker = CsvByteTracker::new(None);
+        assert!(
+            parse_csv_cell(
+                out_arr.value(0),
+                '§',
+                Some('«'),
+                "utf8_delim_csv",
+                &mut budget,
+                &mut tracker,
+                &mut scratch,
+            )
+            .expect("budget"),
+            "valid utf8 csv"
+        );
         assert_eq!(scratch.fields.len(), 4);
         assert_eq!(
             scratch.field_str(out_arr.value(0), scratch.fields[0]),
@@ -8056,6 +8133,234 @@ mod tests {
         assert_eq!(stats.in_use, 0);
     }
 
+    #[test]
+    fn csv_mask_owned_buf_budget_enforced_for_multi_rule_replacements() {
+        let keys = test_keys();
+
+        // Multiple Replace* rules targeting the same field accumulate in `owned_buf` and must
+        // be bounded by `ByteBudget` (and `owned_field_tmp` is reused on `CsvScratch`).
+        let multi_rules: Vec<CsvIndexMaskRule> = (0..20)
+            .map(|_| CsvIndexMaskRule {
+                index: 0,
+                rule: Box::new(ColumnRule::Redact {
+                    mask_char: '*',
+                    keep_last: 4,
+                }),
+            })
+            .collect();
+        let wide_field = "x".repeat(256);
+        let arr = StringArray::from(vec![Some(wide_field.as_str())]);
+        let tight = ByteBudget::new(1024).expect("tight budget");
+        let err = run_standalone_composite_string_with_budget(
+            "multi_replace_csv",
+            &arr,
+            None,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+            Some(&tight),
+            || {
+                CompiledSemiStructuredPlan::compile_csv(
+                    "multi_replace_csv",
+                    ',',
+                    Some('"'),
+                    true,
+                    &multi_rules,
+                    None,
+                    &EntityType::Patient,
+                    &keys,
+                )
+            },
+            |plan, exec_ctx| {
+                mask_semi_structured_array_compiled(
+                    "multi_replace_csv",
+                    &arr,
+                    plan,
+                    ParseErrorFallback::FailRun,
+                    exec_ctx,
+                )
+            },
+        )
+        .expect_err("accumulated Replace* outputs must exceed tight ByteBudget");
+        assert!(matches!(
+            err,
+            DeidError::Core(unbak_core::Error::BudgetExceeded { .. })
+        ));
+        assert_eq!(tight.stats().in_use, 0);
+
+        let generous = ByteBudget::new(64 * 1024).expect("generous budget");
+        let out = run_standalone_composite_string_with_budget(
+            "multi_replace_csv",
+            &arr,
+            None,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+            Some(&generous),
+            || {
+                CompiledSemiStructuredPlan::compile_csv(
+                    "multi_replace_csv",
+                    ',',
+                    Some('"'),
+                    true,
+                    &multi_rules,
+                    None,
+                    &EntityType::Patient,
+                    &keys,
+                )
+            },
+            |plan, exec_ctx| {
+                mask_semi_structured_array_compiled(
+                    "multi_replace_csv",
+                    &arr,
+                    plan,
+                    ParseErrorFallback::FailRun,
+                    exec_ctx,
+                )
+            },
+        )
+        .expect("generous budget succeeds");
+        let out_arr = out.as_any().downcast_ref::<StringArray>().expect("utf8");
+        assert_eq!(out_arr.value(0).len(), 256);
+        assert!(generous.stats().peak_in_use >= 20 * 256);
+        assert_eq!(generous.stats().in_use, 0);
+    }
+
+    #[test]
+    fn csv_mask_quoted_parse_error_and_flush_budget_accounting() {
+        let keys = test_keys();
+
+        // 1. Unterminated quoted field with escaped quotes must reserve BEFORE growing `owned_buf`
+        //    and fail with `BudgetExceeded` (not `ParseError` after unbounded allocation).
+        let mut malformed = String::from("\"");
+        malformed.push_str(&"a".repeat(2048));
+        malformed.push_str("\"\"");
+        malformed.push_str(&"b".repeat(2048));
+        // Deliberately missing closing quote.
+        let mut scratch = CsvScratch::default();
+        let mut traversal =
+            TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat::Csv, 0);
+        let parse_tight = ByteBudget::new(512).expect("parse tight budget");
+        let mut tracker = CsvByteTracker::new(Some(&parse_tight));
+        let parse_err = parse_csv_cell(
+            &malformed,
+            ',',
+            Some('"'),
+            "malformed_csv",
+            &mut traversal,
+            &mut tracker,
+            &mut scratch,
+        )
+        .expect_err("quoted field growth beyond budget must fail before allocating");
+        assert!(matches!(
+            parse_err,
+            DeidError::Core(unbak_core::Error::BudgetExceeded { .. })
+        ));
+        assert!(
+            scratch.owned_buf.capacity() <= 512,
+            "owned_buf must not allocate past tight budget (cap={})",
+            scratch.owned_buf.capacity()
+        );
+        drop(tracker);
+        assert_eq!(parse_tight.stats().in_use, 0);
+
+        // 3. Contended budget on a malformed quoted field that fits under capacity (4096) but
+        //    exceeds available free bytes (128) must fail on flush even when parse returns error.
+        let contended = ByteBudget::new(4096).expect("contended budget");
+        let held = contended
+            .try_acquire(3968)
+            .expect("acquire")
+            .expect("permit");
+        let short_malformed = format!("\"{}\"\"unterminated", "z".repeat(256));
+        let bad_arr = StringArray::from(vec![Some(short_malformed.as_str())]);
+        let simple_rules = vec![CsvIndexMaskRule {
+            index: 0,
+            rule: Box::new(ColumnRule::Null),
+        }];
+        let contended_err = run_standalone_composite_string_with_budget(
+            "contended_parse_err",
+            &bad_arr,
+            None,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+            Some(&contended),
+            || {
+                CompiledSemiStructuredPlan::compile_csv(
+                    "contended_parse_err",
+                    ',',
+                    Some('"'),
+                    true,
+                    &simple_rules,
+                    None,
+                    &EntityType::Patient,
+                    &keys,
+                )
+            },
+            |plan, exec_ctx| {
+                mask_semi_structured_array_compiled(
+                    "contended_parse_err",
+                    &bad_arr,
+                    plan,
+                    ParseErrorFallback::Null,
+                    exec_ctx,
+                )
+            },
+        )
+        .expect_err("contended budget must reject retained owned_buf capacity even on parse error");
+        assert!(matches!(
+            contended_err,
+            DeidError::Core(unbak_core::Error::BudgetExceeded { .. })
+        ));
+        drop(held);
+        assert_eq!(contended.stats().in_use, 0);
+    }
+
+    #[test]
+    fn row_byte_tracker_flush_error_reports_cumulative_requested_bytes() {
+        let flush_budget = ByteBudget::new(8192).expect("flush budget");
+        let mut flush_tracker = RowByteTracker::new(Some(&flush_budget));
+        flush_tracker
+            .reserve(ROW_BYTE_TRACKER_FLUSH_THRESHOLD)
+            .expect("first chunk flushes cleanly");
+        let held_rest = flush_budget
+            .try_acquire(4000)
+            .expect("acquire")
+            .expect("permit");
+        flush_tracker
+            .reserve(256)
+            .expect("fits capacity, pending flush");
+        let flush_err = flush_tracker
+            .into_permit()
+            .expect_err("second flush must fail on contended budget");
+        assert!(matches!(
+            flush_err,
+            DeidError::Core(unbak_core::Error::BudgetExceeded {
+                requested: 4352,
+                capacity: 8192,
+            })
+        ));
+        drop(held_rest);
+        assert_eq!(flush_budget.stats().in_use, 0);
+    }
+
+    #[test]
+    fn csv_scratch_clear_resets_lengths_and_preserves_capacity() {
+        let mut scratch = CsvScratch::default();
+        scratch.fields.push(CsvFieldSlot::owned(0, 16, true));
+        scratch.owned_buf.push_str("synthetic-secret-value");
+        scratch.owned_field_tmp.push_str("synthetic-tmp-value");
+        let fields_cap = scratch.fields.capacity();
+        let owned_cap = scratch.owned_buf.capacity();
+        let tmp_cap = scratch.owned_field_tmp.capacity();
+        assert!(fields_cap > 0 && owned_cap > 0 && tmp_cap > 0);
+
+        scratch.clear();
+        assert!(scratch.fields.is_empty());
+        assert_eq!(scratch.owned_buf, "");
+        assert_eq!(scratch.owned_field_tmp, "");
+        assert_eq!(scratch.fields.capacity(), fields_cap);
+        assert_eq!(scratch.owned_buf.capacity(), owned_cap);
+        assert_eq!(scratch.owned_field_tmp.capacity(), tmp_cap);
+    }
+
     proptest::proptest! {
         #[test]
         fn prop_csv_mask_roundtrips_arbitrary_rfc4180_cells(
@@ -8110,17 +8415,19 @@ mod tests {
                 .value(0);
             let mut budget = TraversalBudget::new(MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat::Csv, 0);
             let mut scratch = CsvScratch::default();
-            let _ = parse_csv_cell(
-                rendered,
-                ',',
-                Some('"'),
-                "prop_csv",
-                &mut budget,
-                None,
-                &mut scratch,
-            )
-            .expect("budget")
-            .expect("output is valid rfc4180");
+            let mut tracker = CsvByteTracker::new(None);
+            proptest::prop_assert!(
+                parse_csv_cell(
+                    rendered,
+                    ',',
+                    Some('"'),
+                    "prop_csv",
+                    &mut budget,
+                    &mut tracker,
+                    &mut scratch,
+                )
+                .expect("budget")
+            );
             proptest::prop_assert_eq!(scratch.fields.len(), fields.len());
             for (idx, expected) in fields.iter().enumerate().skip(1) {
                 let actual = scratch.field_str(rendered, scratch.fields[idx]);

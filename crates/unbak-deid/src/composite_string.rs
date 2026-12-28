@@ -68,12 +68,14 @@ impl CsvFieldSlot {
 pub(crate) struct CsvScratch {
     pub(crate) fields: Vec<CsvFieldSlot>,
     pub(crate) owned_buf: String,
+    pub(crate) owned_field_tmp: String,
 }
 
 impl CsvScratch {
     pub(crate) fn clear(&mut self) {
-        self.fields.clear();
-        self.owned_buf.clear();
+        self.fields.zeroize();
+        self.owned_buf.zeroize();
+        self.owned_field_tmp.zeroize();
     }
 
     pub(crate) fn field_str<'a>(&'a self, raw: &'a str, slot: CsvFieldSlot) -> &'a str {
