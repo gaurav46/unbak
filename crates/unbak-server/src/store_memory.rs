@@ -620,6 +620,20 @@ fn validate_ssh_tunnel_secret_reference(
     )
 }
 
+fn validate_sink_object_store_url(kind: &str, object_store_url: Option<&str>) -> Result<()> {
+    if let Some(url) = object_store_url {
+        validate_object_store_url(url)?;
+    }
+    if kind.trim().eq_ignore_ascii_case("iceberg")
+        && object_store_url.map(str::trim).unwrap_or("").is_empty()
+    {
+        return Err(ServerError::Validation(
+            "Apache Iceberg sink requires a non-empty `object_store_url`".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn validate_connector_ssh_tunnel_fields(
     target_kind: ProbeJobTargetKind,
     connector_kind: &str,
@@ -17043,9 +17057,7 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         reject_credential_keys_in_config(&req.config)?;
-        if let Some(ref url) = req.object_store_url {
-            validate_object_store_url(url)?;
-        }
+        validate_sink_object_store_url(&req.kind, req.object_store_url.as_deref())?;
         self.audited_write(|guard| {
             if guard.sinks.values().any(|s| s.name == req.name) {
                 return Err(ServerError::Conflict(format!(
@@ -17151,6 +17163,7 @@ impl MetadataStore for InMemoryStore {
                 Some(opt) => opt,
                 None => existing.object_store_url.clone(),
             };
+            validate_sink_object_store_url(&next_kind, next_object_store_url.as_deref())?;
             let next_config = req.config.unwrap_or_else(|| existing.config.clone());
             let next_secret_id = match req.secret_id {
                 Some(opt) => opt,
@@ -62301,7 +62314,7 @@ mod tests {
                     name: "sink-arc-preview".to_owned(),
                     kind: "iceberg".to_owned(),
                     config: json!({"warehouse_root": "/tmp/warehouse"}),
-                    object_store_url: None,
+                    object_store_url: Some("file:///tmp/warehouse".to_owned()),
                     secret_id: None,
                     ssh_tunnel_secret_id: None,
                 },
@@ -74770,6 +74783,150 @@ mod tests {
                 .expect("release wait");
             handle.await.expect("join").expect("query ok");
         }
+    }
+
+    #[tokio::test]
+    async fn create_sink_requires_non_empty_object_store_url_for_iceberg() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "iceberg_create_admin", vec![Role::Admin]).await;
+
+        for (kind, object_store_url) in [
+            ("iceberg", None),
+            ("  ICEBERG ", None),
+            ("iceberg", Some("   ".to_owned())),
+        ] {
+            let err = store
+                .create_sink(
+                    &admin,
+                    CreateSinkRequest {
+                        name: format!("bad-iceberg-{kind}"),
+                        kind: kind.to_owned(),
+                        config: json!({"namespace": "claims_lake"}),
+                        object_store_url,
+                        secret_id: None,
+                        ssh_tunnel_secret_id: None,
+                    },
+                )
+                .await
+                .expect_err("iceberg sink without object_store_url must fail");
+            assert!(
+                matches!(err, ServerError::Validation(_)),
+                "expected Validation error for kind={kind:?}, got {err:?}"
+            );
+        }
+
+        // Non-Iceberg sinks keep object_store_url optional.
+        let ch_sink = store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "ch-no-object-store".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    config: json!({"endpoint": "https://ch.example.com:8443", "database": "analytics"}),
+                    object_store_url: None,
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("clickhouse sink without object_store_url should succeed");
+        assert!(ch_sink.object_store_url.is_none());
+    }
+
+    #[tokio::test]
+    async fn update_sink_requires_non_empty_object_store_url_for_iceberg() {
+        let store = InMemoryStore::new();
+        let admin = mk_fast_user(&store, "iceberg_update_admin", vec![Role::Admin]).await;
+
+        let ch_sink = store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "ch-to-iceberg".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    config: json!({"endpoint": "https://ch.example.com:8443", "database": "analytics"}),
+                    object_store_url: None,
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("clickhouse sink should succeed");
+
+        let switch_err = store
+            .update_sink(
+                &admin,
+                ch_sink.id,
+                UpdateSinkRequest {
+                    name: None,
+                    kind: Some("  Iceberg ".to_owned()),
+                    object_store_url: None,
+                    config: None,
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect_err("switching sink to iceberg without object_store_url must fail");
+        assert!(
+            matches!(switch_err, ServerError::Validation(_)),
+            "expected Validation error, got {switch_err:?}"
+        );
+
+        let ice_sink = store
+            .create_sink(
+                &admin,
+                CreateSinkRequest {
+                    name: "valid-iceberg".to_owned(),
+                    kind: "iceberg".to_owned(),
+                    config: json!({"namespace": "claims_lake"}),
+                    object_store_url: Some("s3://synthetic-warehouse/iceberg/".to_owned()),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("valid iceberg sink should succeed");
+
+        let renamed = store
+            .update_sink(
+                &admin,
+                ice_sink.id,
+                UpdateSinkRequest {
+                    name: Some("valid-iceberg-renamed".to_owned()),
+                    kind: None,
+                    object_store_url: None,
+                    config: None,
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("metadata-only update keeping object_store_url should succeed");
+        assert_eq!(
+            renamed.object_store_url.as_deref(),
+            Some("s3://synthetic-warehouse/iceberg/")
+        );
+
+        let clear_err = store
+            .update_sink(
+                &admin,
+                ice_sink.id,
+                UpdateSinkRequest {
+                    name: None,
+                    kind: None,
+                    object_store_url: Some(None),
+                    config: None,
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect_err("clearing object_store_url on iceberg sink must fail");
+        assert!(
+            matches!(clear_err, ServerError::Validation(_)),
+            "expected Validation error when clearing object_store_url, got {clear_err:?}"
+        );
     }
 }
 

@@ -839,4 +839,267 @@ describe('diffPolicyDefinitions', () => {
     expect(diffPolicyDefinitions(makeDef(undefined), makeDef('   '))).toEqual([]);
     expect(diffPolicyDefinitions(makeDef(undefined), makeDef('PatID'))).toEqual([]);
   });
+
+  it('emits structured diff entries for csv_mask parser options, index rules, index order, and default rule', () => {
+    const makeCsvPolicy = (
+      params: NonNullable<
+        PolicyDefinition['tables'][number]['columns'][number]['transform_params']
+      >,
+    ): PolicyDefinition => ({
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Exports',
+          columns: [
+            {
+              column: 'csv_line',
+              action: 'csv_mask',
+              classification: 'phi.direct',
+              transform_params: params,
+            },
+          ],
+          rows: [],
+        },
+      ],
+    });
+
+    const v1 = makeCsvPolicy({
+      delimiter: ',',
+      quote_char: '"',
+      preserve_quotes: true,
+      index_rules: [
+        { index: 0, action: 'redact', transform_params: { mask_char: '*', keep_last: 2 } },
+        {
+          index: 1,
+          action: 'tokenize',
+          key_name: 'csv-k1',
+          transform_params: { format_preserving: false },
+        },
+        { index: 2, action: 'null' },
+      ],
+      default_rule: { action: 'keep' },
+      on_parse_error: 'null',
+    });
+
+    // Identical csv_mask policy produces no diff entries.
+    expect(diffPolicyDefinitions(v1, v1)).toEqual([]);
+
+    // Editing parser options, per-index rules, and default rule emits granular rows.
+    const v2 = makeCsvPolicy({
+      delimiter: '|',
+      quote_char: "'",
+      preserve_quotes: false,
+      index_rules: [
+        { index: 0, action: 'redact', transform_params: { mask_char: '#', keep_last: 0 } },
+        {
+          index: 1,
+          action: 'tokenize',
+          key_name: 'csv-k2',
+          transform_params: { format_preserving: true },
+        },
+        {
+          index: 3,
+          action: 'find_and_replace',
+          transform_params: { find: 'foo', replace: '', use_regex: false },
+        },
+      ],
+      default_rule: { action: 'redact', transform_params: { mask_char: 'X', keep_last: 0 } },
+      on_parse_error: 'fail_run',
+    });
+
+    expect(diffPolicyDefinitions(v1, v2)).toEqual([
+      {
+        changeType: 'changed',
+        table: 'dbo.Exports',
+        target: 'column csv_line',
+        before:
+          'CSV Mask · Direct PHI · delimiter="," · quote_char="\\"" · preserve_quotes=true · on_parse_error=null',
+        after:
+          'CSV Mask · Direct PHI · delimiter="|" · quote_char="\'" · preserve_quotes=false · on_parse_error=fail_run',
+      },
+      {
+        changeType: 'removed',
+        table: 'dbo.Exports',
+        target: 'column csv_line · index 2',
+        before: 'null',
+        after: null,
+      },
+      {
+        changeType: 'changed',
+        table: 'dbo.Exports',
+        target: 'column csv_line · index 0',
+        before: 'redact(mask_char=*, keep_last=2)',
+        after: 'redact(mask_char=#, keep_last=0)',
+      },
+      {
+        changeType: 'changed',
+        table: 'dbo.Exports',
+        target: 'column csv_line · index 1',
+        before: 'tokenize(key=csv-k1, fpe=false)',
+        after: 'tokenize(key=csv-k2, fpe=true)',
+      },
+      {
+        changeType: 'added',
+        table: 'dbo.Exports',
+        target: 'column csv_line · index 3',
+        before: null,
+        after: 'find_and_replace(find="foo", replace="", use_regex=false)',
+      },
+      {
+        changeType: 'changed',
+        table: 'dbo.Exports',
+        target: 'column csv_line · default rule',
+        before: 'keep',
+        after: 'redact(mask_char=X, keep_last=0)',
+      },
+    ]);
+
+    // Pure index reordering emits a single `index order` entry.
+    const orderA = makeCsvPolicy({
+      delimiter: ',',
+      index_rules: [
+        { index: 0, action: 'redact', transform_params: { keep_last: 4 } },
+        { index: 2, action: 'tokenize', key_name: 'csv-k1' },
+      ],
+    });
+    const orderB = makeCsvPolicy({
+      delimiter: ',',
+      index_rules: [
+        { index: 2, action: 'tokenize', key_name: 'csv-k1' },
+        { index: 0, action: 'redact', transform_params: { keep_last: 4 } },
+      ],
+    });
+    expect(diffPolicyDefinitions(orderA, orderB)).toEqual([
+      {
+        changeType: 'changed',
+        table: 'dbo.Exports',
+        target: 'column csv_line · index order',
+        before: '0 → 2',
+        after: '2 → 0',
+      },
+    ]);
+
+    // Adding and removing default_rule emits added/removed default rule entries.
+    const withDefault = makeCsvPolicy({
+      delimiter: ',',
+      index_rules: [{ index: 0, action: 'null' }],
+      default_rule: { action: 'null' },
+    });
+    const withoutDefault = makeCsvPolicy({
+      delimiter: ',',
+      index_rules: [{ index: 0, action: 'null' }],
+    });
+    expect(diffPolicyDefinitions(withoutDefault, withDefault)).toEqual([
+      {
+        changeType: 'added',
+        table: 'dbo.Exports',
+        target: 'column csv_line · default rule',
+        before: null,
+        after: 'null',
+      },
+    ]);
+    expect(diffPolicyDefinitions(withDefault, withoutDefault)).toEqual([
+      {
+        changeType: 'removed',
+        table: 'dbo.Exports',
+        target: 'column csv_line · default rule',
+        before: 'null',
+        after: null,
+      },
+    ]);
+  });
+
+  it('surfaces find_and_replace column and row-override edits including empty replace and use_regex toggles', () => {
+    const v1: PolicyDefinition = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Notes',
+          columns: [
+            {
+              column: 'body',
+              action: 'find_and_replace',
+              classification: 'phi.direct',
+              transform_params: {
+                find: 'Acme Corp',
+                replace: '[REDACTED]',
+                use_regex: false,
+              },
+            },
+          ],
+          rows: [
+            {
+              when: "kind = 'note'",
+              column_overrides: {
+                body: {
+                  action: 'find_and_replace',
+                  transform_params: { find: 'foo', replace: 'bar', use_regex: false },
+                },
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const v2: PolicyDefinition = {
+      tables: [
+        {
+          schema_name: 'dbo',
+          table_name: 'Notes',
+          columns: [
+            {
+              column: 'body',
+              action: 'find_and_replace',
+              classification: 'phi.direct',
+              transform_params: {
+                find: 'Acme\\s+Corp',
+                replace: '',
+                use_regex: true,
+              },
+            },
+          ],
+          rows: [
+            {
+              when: "kind = 'note'",
+              column_overrides: {
+                body: {
+                  action: 'find_and_replace',
+                  transform_params: { find: 'foo', replace: '', use_regex: true },
+                },
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    expect(diffPolicyDefinitions(v1, v2)).toEqual([
+      {
+        changeType: 'changed',
+        table: 'dbo.Notes',
+        target: 'column body',
+        before:
+          'Find and Replace · Direct PHI · find="Acme Corp" · replace="[REDACTED]" · use_regex=false',
+        after:
+          'Find and Replace · Direct PHI · find="Acme\\\\s+Corp" · replace="" · use_regex=true',
+      },
+      {
+        changeType: 'removed',
+        table: 'dbo.Notes',
+        target: 'row rule',
+        before:
+          'when kind = \'note\': body → find_and_replace (find="foo", replace="bar", use_regex=false)',
+        after: null,
+      },
+      {
+        changeType: 'added',
+        table: 'dbo.Notes',
+        target: 'row rule',
+        before: null,
+        after:
+          'when kind = \'note\': body → find_and_replace (find="foo", replace="", use_regex=true)',
+      },
+    ]);
+  });
 });

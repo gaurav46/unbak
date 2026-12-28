@@ -1,8 +1,11 @@
-import { screen, waitFor, within } from '@testing-library/react';
+import { fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { http, HttpResponse } from 'msw';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { App } from '../App';
 import { API_BASE } from '../api/client';
+import { defaultWizardState, loadWizardState, saveWizardState } from '../lib/pipelineSetupWizard';
+import { issueMockSession } from '../mocks/handlers';
 import { server } from '../mocks/server';
 import { renderAppAs } from '../test/renderApp';
 
@@ -671,5 +674,892 @@ describe('GuidedPipelineSetupWizard', () => {
     await user.click(guidedBtn);
 
     expect(await screen.findByTestId('guided-pipeline-setup-wizard')).toBeInTheDocument();
+  });
+
+  it('clears policy, version, snapshot, and pipeline name when changing source by click, keyboard, or inline registration, and preserves state on re-selection', async () => {
+    const user = userEvent.setup();
+    const USER_ID = '00000000-0000-4000-8001-000000000006';
+    const CONN_B = '00000000-0000-4000-8002-000000000002';
+    const CONN_NEW = '00000000-0000-4000-8002-000000000999';
+
+    let connectionsList: Record<string, unknown>[] = [
+      {
+        id: CONN_CLINICAL,
+        name: 'clinical-source-a',
+        kind: 'mssql-bak',
+        config: { uri: 's3://synthetic-backups/a/' },
+        secret_id: null,
+        created_by: USER_ID,
+        created_at: '2026-12-01T00:00:00Z',
+      },
+      {
+        id: CONN_B,
+        name: 'billing-source-b',
+        kind: 'mssql-bak',
+        config: { uri: 's3://synthetic-backups/b/' },
+        secret_id: null,
+        created_by: USER_ID,
+        created_at: '2026-12-02T00:00:00Z',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/connections`, () => HttpResponse.json(connectionsList)),
+      http.get(`${API_BASE}/connections/${CONN_B}/snapshots`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_B}/discovery-jobs`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_NEW}/snapshots`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_NEW}/discovery-jobs`, () => HttpResponse.json([])),
+      http.post(`${API_BASE}/connections`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        const created = {
+          id: CONN_NEW,
+          name: body.name,
+          kind: body.kind,
+          config: body.config,
+          secret_id: null,
+          created_by: USER_ID,
+          created_at: '2026-12-20T00:00:00Z',
+        };
+        connectionsList = [...connectionsList, created];
+        return HttpResponse.json(created, { status: 201 });
+      }),
+    );
+
+    // Seed an existing complete selection on Step 1
+    saveWizardState(USER_ID, {
+      ...defaultWizardState(),
+      activeStep: 1,
+      connectionId: CONN_CLINICAL,
+      snapshotId: SNAP_CLINICAL,
+      sinkId: SINK_CH,
+      policyId: POLICY_CLINICAL,
+      policyVersion: 2,
+      pipelineName: 'custom-clinical-pipe',
+    });
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=1&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}&policyId=${POLICY_CLINICAL}&version=2`,
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const sourceA = await within(wizard).findByRole('radio', { name: /clinical-source-a/i });
+    const sourceB = await within(wizard).findByRole('radio', { name: /billing-source-b/i });
+
+    // Before changing source, Steps 4 and 5 are jumpable
+    const stepper = within(wizard).getByRole('list', { name: /pipeline setup steps/i });
+    await waitFor(() => {
+      expect(within(stepper).getByRole('button', { name: /schedule/i })).toBeInTheDocument();
+    });
+
+    // Re-selecting the already-selected source keeps policyId, policyVersion, snapshotId, and pipelineName intact
+    await user.click(sourceA);
+    expect(loadWizardState(USER_ID)).toMatchObject({
+      connectionId: CONN_CLINICAL,
+      snapshotId: SNAP_CLINICAL,
+      policyId: POLICY_CLINICAL,
+      policyVersion: 2,
+      pipelineName: 'custom-clinical-pipe',
+    });
+
+    // Clicking a different source clears snapshotId, policyId, policyVersion, and pipelineName
+    await user.click(sourceB);
+    await waitFor(() => {
+      expect(loadWizardState(USER_ID)).toMatchObject({
+        connectionId: CONN_B,
+        snapshotId: null,
+        sinkId: SINK_CH,
+        policyId: null,
+        policyVersion: null,
+        pipelineName: '',
+      });
+    });
+    expect(new URLSearchParams(window.location.search).get('policyId')).toBeNull();
+    expect(new URLSearchParams(window.location.search).get('snapshotId')).toBeNull();
+    expect(within(stepper).queryByRole('button', { name: /approval handoff/i })).toBeNull();
+    expect(within(stepper).queryByRole('button', { name: /schedule/i })).toBeNull();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /policy selection cleared for the new endpoint pair/i,
+    );
+
+    // Re-select source A + policy, then switch via keyboard arrow navigation
+    await user.click(sourceA);
+    await user.click(within(stepper).getByRole('button', { name: /tables & policy/i }));
+    const policyRadio = await within(wizard).findByRole('radio', {
+      name: /lower-env clinical de-id/i,
+    });
+    await user.click(policyRadio);
+    await user.click(within(stepper).getByRole('button', { name: /^1.*source$|source/i }));
+
+    const sourceAAgain = await within(wizard).findByRole('radio', { name: /clinical-source-a/i });
+    sourceAAgain.focus();
+    await user.keyboard('{ArrowRight}');
+    await waitFor(() => {
+      expect(loadWizardState(USER_ID)).toMatchObject({
+        connectionId: CONN_B,
+        snapshotId: null,
+        policyId: null,
+        policyVersion: null,
+        pipelineName: '',
+      });
+    });
+
+    // Re-select source A + policy, then register a new source inline
+    await user.click(sourceAAgain);
+    await user.click(within(stepper).getByRole('button', { name: /tables & policy/i }));
+    await user.click(
+      await within(wizard).findByRole('radio', { name: /lower-env clinical de-id/i }),
+    );
+    await user.click(within(stepper).getByRole('button', { name: /^1.*source$|source/i }));
+
+    await user.click(within(wizard).getByRole('button', { name: /register new source/i }));
+    await user.type(await within(wizard).findByLabelText(/connection name/i), 'inline-source-c');
+    await user.type(
+      within(wizard).getByLabelText(/backup uri/i),
+      's3://synthetic-backups/inline-c/',
+    );
+    await user.click(within(wizard).getByRole('button', { name: /^register source$/i }));
+
+    await waitFor(() => {
+      expect(loadWizardState(USER_ID)).toMatchObject({
+        connectionId: CONN_NEW,
+        snapshotId: null,
+        policyId: null,
+        policyVersion: null,
+        pipelineName: '',
+      });
+    });
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /registered source inline-source-c.*policy selection cleared/i,
+    );
+  });
+
+  it('clears policy, version, and pipeline name while keeping source and snapshot when changing sink by click, keyboard, or inline registration', async () => {
+    const user = userEvent.setup();
+    const USER_ID = '00000000-0000-4000-8001-000000000006';
+    const SINK_B = '00000000-0000-4000-8003-000000000002';
+    const SINK_NEW = '00000000-0000-4000-8003-000000000999';
+
+    let sinksList: Record<string, unknown>[] = [
+      {
+        id: SINK_CH,
+        name: 'clickhouse-lower-env',
+        kind: 'clickhouse',
+        config: { endpoint: 'https://ch.internal:8443', database: 'analytics' },
+        secret_id: null,
+        created_by: USER_ID,
+        created_at: '2026-12-01T00:00:00Z',
+      },
+      {
+        id: SINK_B,
+        name: 'iceberg-staging-lake',
+        kind: 'iceberg',
+        config: { warehouse: 's3://synthetic-lake/staging' },
+        secret_id: null,
+        created_by: USER_ID,
+        created_at: '2026-12-02T00:00:00Z',
+      },
+    ];
+
+    server.use(
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(sinksList)),
+      http.post(`${API_BASE}/sinks`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        const created = {
+          id: SINK_NEW,
+          name: body.name,
+          kind: body.kind,
+          config: body.config,
+          secret_id: null,
+          created_by: USER_ID,
+          created_at: '2026-12-20T00:00:00Z',
+        };
+        sinksList = [...sinksList, created];
+        return HttpResponse.json(created, { status: 201 });
+      }),
+    );
+
+    saveWizardState(USER_ID, {
+      ...defaultWizardState(),
+      activeStep: 2,
+      connectionId: CONN_CLINICAL,
+      snapshotId: SNAP_CLINICAL,
+      sinkId: SINK_CH,
+      policyId: POLICY_CLINICAL,
+      policyVersion: 2,
+      pipelineName: 'custom-clinical-pipe',
+    });
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=2&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}&policyId=${POLICY_CLINICAL}&version=2`,
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const sinkA = await within(wizard).findByRole('radio', { name: /clickhouse-lower-env/i });
+    const sinkB = await within(wizard).findByRole('radio', { name: /iceberg-staging-lake/i });
+    const stepper = within(wizard).getByRole('list', { name: /pipeline setup steps/i });
+
+    await waitFor(() => {
+      expect(within(stepper).getByRole('button', { name: /schedule/i })).toBeInTheDocument();
+    });
+
+    // Re-selecting the current sink preserves policyId, policyVersion, and pipelineName
+    await user.click(sinkA);
+    expect(loadWizardState(USER_ID)).toMatchObject({
+      connectionId: CONN_CLINICAL,
+      snapshotId: SNAP_CLINICAL,
+      sinkId: SINK_CH,
+      policyId: POLICY_CLINICAL,
+      policyVersion: 2,
+      pipelineName: 'custom-clinical-pipe',
+    });
+
+    // Clicking a different sink clears policyId, policyVersion, and pipelineName while keeping connectionId & snapshotId
+    await user.click(sinkB);
+    await waitFor(() => {
+      expect(loadWizardState(USER_ID)).toMatchObject({
+        connectionId: CONN_CLINICAL,
+        snapshotId: SNAP_CLINICAL,
+        sinkId: SINK_B,
+        policyId: null,
+        policyVersion: null,
+        pipelineName: '',
+      });
+    });
+    expect(within(stepper).queryByRole('button', { name: /approval handoff/i })).toBeNull();
+    expect(within(stepper).queryByRole('button', { name: /schedule/i })).toBeNull();
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /policy selection cleared for the new endpoint pair/i,
+    );
+
+    // Re-select sink A + policy, then switch via keyboard arrow navigation
+    await user.click(sinkA);
+    await user.click(within(stepper).getByRole('button', { name: /tables & policy/i }));
+    await user.click(
+      await within(wizard).findByRole('radio', { name: /lower-env clinical de-id/i }),
+    );
+    await user.click(within(stepper).getByRole('button', { name: /target sink/i }));
+
+    const sinkAAgain = await within(wizard).findByRole('radio', { name: /clickhouse-lower-env/i });
+    sinkAAgain.focus();
+    await user.keyboard('{ArrowRight}');
+    await waitFor(() => {
+      expect(loadWizardState(USER_ID)).toMatchObject({
+        connectionId: CONN_CLINICAL,
+        snapshotId: SNAP_CLINICAL,
+        sinkId: SINK_B,
+        policyId: null,
+        policyVersion: null,
+        pipelineName: '',
+      });
+    });
+
+    // Re-select sink A + policy, then register a new sink inline
+    await user.click(sinkAAgain);
+    await user.click(within(stepper).getByRole('button', { name: /tables & policy/i }));
+    await user.click(
+      await within(wizard).findByRole('radio', { name: /lower-env clinical de-id/i }),
+    );
+    await user.click(within(stepper).getByRole('button', { name: /target sink/i }));
+
+    await user.click(within(wizard).getByRole('button', { name: /register new sink/i }));
+    await user.type(await within(wizard).findByLabelText(/sink name/i), 'inline-sink-c');
+    await user.type(within(wizard).getByLabelText(/endpoint url/i), 'https://ch2.internal:8443');
+    await user.type(within(wizard).getByLabelText(/database/i), 'analytics_c');
+    await user.click(within(wizard).getByRole('button', { name: /^register sink$/i }));
+
+    await waitFor(() => {
+      expect(loadWizardState(USER_ID)).toMatchObject({
+        connectionId: CONN_CLINICAL,
+        snapshotId: SNAP_CLINICAL,
+        sinkId: SINK_NEW,
+        policyId: null,
+        policyVersion: null,
+        pipelineName: '',
+      });
+    });
+    expect(screen.getByTestId('live-announcer')).toHaveTextContent(
+      /registered sink inline-sink-c.*policy selection cleared/i,
+    );
+  });
+
+  it('ignores mismatched policy deep links, blocks Step 5 submission, and renders a recovery banner back to Step 3', async () => {
+    const user = userEvent.setup();
+    const OTHER_SINK_ID = '00000000-0000-4000-8003-000000000099';
+    let postPipelineCalled = false;
+
+    server.use(
+      http.get(`${API_BASE}/sinks`, () =>
+        HttpResponse.json([
+          {
+            id: SINK_CH,
+            name: 'clickhouse-lower-env',
+            kind: 'clickhouse',
+            config: { endpoint: 'https://ch.internal:8443', database: 'analytics' },
+            secret_id: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-01T00:00:00Z',
+          },
+          {
+            id: OTHER_SINK_ID,
+            name: 'clickhouse-other-sink',
+            kind: 'clickhouse',
+            config: { endpoint: 'https://ch-other.internal:8443', database: 'other' },
+            secret_id: null,
+            created_by: '00000000-0000-4000-8001-000000000001',
+            created_at: '2026-12-02T00:00:00Z',
+          },
+        ]),
+      ),
+      http.post(`${API_BASE}/pipelines`, () => {
+        postPipelineCalled = true;
+        return HttpResponse.json({ id: 'should-not-happen' }, { status: 201 });
+      }),
+    );
+
+    // POLICY_CLINICAL is scoped to (CONN_CLINICAL, SINK_CH), NOT OTHER_SINK_ID
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=5&connectionId=${CONN_CLINICAL}&sinkId=${OTHER_SINK_ID}&policyId=${POLICY_CLINICAL}&version=1`,
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByTestId('wizard-step-5')).toBeInTheDocument();
+
+    // Recovery banner is shown on Step 5
+    const banner = await within(wizard).findByTestId('step-5-policy-mismatch-banner');
+    expect(banner).toHaveAttribute('role', 'alert');
+    expect(banner).toHaveTextContent(/policy does not match selected source and target sink/i);
+
+    // Stepper does not allow jumping to Step 4 (since selectedPolicy is null)
+    const stepper = within(wizard).getByRole('list', { name: /pipeline setup steps/i });
+    expect(within(stepper).queryByRole('button', { name: /approval handoff/i })).toBeNull();
+
+    // Create Pipeline button is disabled
+    const createBtn = within(wizard).getByRole('button', { name: /create pipeline/i });
+    expect(createBtn).toHaveAttribute('aria-disabled', 'true');
+
+    // Programmatic form submit is also blocked by handleCreatePipeline guard
+    const step5Form = within(wizard).getByTestId('wizard-step-5');
+    fireEvent.submit(step5Form);
+    expect(postPipelineCalled).toBe(false);
+    expect(
+      await within(wizard).findByText(
+        /selected policy does not match the chosen source and target sink/i,
+      ),
+    ).toBeInTheDocument();
+
+    // Recovery action navigates directly back to Step 3
+    await user.click(within(banner).getByRole('button', { name: /back to tables & policy/i }));
+    expect(await within(wizard).findByTestId('wizard-step-3')).toBeInTheDocument();
+  });
+
+  it('keeps Discover Snapshots focusable with aria-disabled and disabledReason while a discovery scan is active', async () => {
+    const user = userEvent.setup();
+    let activeJob: Record<string, unknown> | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () =>
+        HttpResponse.json(activeJob ? [activeJob] : []),
+      ),
+      http.post(`${API_BASE}/connections/${CONN_CLINICAL}/discover`, () => {
+        activeJob = {
+          id: '00000000-0000-4000-8010-000000000101',
+          connection_id: CONN_CLINICAL,
+          status: 'pending',
+          started_at: '2026-12-20T00:00:00Z',
+          completed_at: null,
+          error_message: null,
+          created_at: '2026-12-20T00:00:00Z',
+        };
+        return HttpResponse.json(activeJob, { status: 202 });
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=1&connectionId=${CONN_CLINICAL}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const discoverBtn = await within(wizard).findByRole('button', {
+      name: /discover snapshots/i,
+    });
+    discoverBtn.focus();
+    expect(discoverBtn).toHaveFocus();
+
+    await user.click(discoverBtn);
+
+    await waitFor(() => {
+      expect(discoverBtn).toHaveTextContent(/discovery in progress/i);
+    });
+    expect(discoverBtn).not.toBeDisabled();
+    expect(discoverBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(discoverBtn).toHaveFocus();
+
+    const describedById = discoverBtn.getAttribute('aria-describedby');
+    expect(describedById).toBeTruthy();
+    const reasonEl = document.getElementById(describedById!);
+    expect(reasonEl).toHaveTextContent(/snapshot discovery scan is already running/i);
+  });
+
+  it('renders pending classifications inside a keyboard-focusable ScrollableRegion even for read-only users', async () => {
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: SNAP_CLINICAL,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'clinical-2026-12-20.bak',
+            database_name: 'clinical',
+            discovered_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/catalog`, () =>
+        HttpResponse.json({
+          snapshot_id: SNAP_CLINICAL,
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'patients',
+              columns: [{ name: 'ssn', data_type: 'varchar', nullable: false }],
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/classifications`, () =>
+        HttpResponse.json({
+          items: [
+            {
+              id: '00000000-0000-4000-8007-000000000901',
+              snapshot_id: SNAP_CLINICAL,
+              table_ref: 'dbo.patients',
+              column_name: 'ssn',
+              suggested_label: 'PHI.SSN',
+              confidence: 0.99,
+              detector: 'regex',
+              evidence: {},
+              masked_samples: [],
+              recommended_action: 'drop',
+              status: 'pending',
+            },
+          ],
+          total: 1,
+          snapshot_total: 1,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+          has_reviewed: false,
+          tables: ['dbo.patients'],
+        }),
+      ),
+    );
+
+    const baseSession = issueMockSession('casey.admin');
+    const readOnlyReviewerSession = {
+      ...baseSession,
+      user: {
+        ...baseSession.user,
+        permissions: baseSession.user.permissions.filter((p) => p !== 'classifications:review'),
+      },
+    };
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=3&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}`,
+    );
+    render(<App initialScreen="pipelines" initialSession={readOnlyReviewerSession} />);
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByText(/dbo\.patients\.ssn/i)).toBeInTheDocument();
+    expect(within(wizard).queryByRole('button', { name: /^accept$/i })).not.toBeInTheDocument();
+
+    const scrollRegion = within(wizard).getByRole('region', {
+      name: /detected phi & secret classifications \(1 pending review\)/i,
+    });
+    expect(scrollRegion).toHaveAttribute('tabindex', '0');
+    const labelledById = scrollRegion.getAttribute('aria-labelledby');
+    expect(labelledById).toBeTruthy();
+    expect(document.getElementById(labelledById!)).toHaveTextContent(
+      /detected phi & secret classifications \(1 pending review\)/i,
+    );
+  });
+
+  it('preserves focus during classification review mutations, hands off focus on removal, and keeps focus on failure', async () => {
+    const user = userEvent.setup();
+    const SUGGESTION_1 = '00000000-0000-4000-8007-000000000911';
+    const SUGGESTION_2 = '00000000-0000-4000-8007-000000000912';
+
+    let items = [
+      {
+        id: SUGGESTION_1,
+        snapshot_id: SNAP_CLINICAL,
+        table_ref: 'dbo.patients',
+        column_name: 'ssn',
+        suggested_label: 'PHI.SSN',
+        confidence: 0.99,
+        detector: 'regex',
+        evidence: {},
+        masked_samples: [],
+        recommended_action: 'drop',
+        status: 'pending',
+      },
+      {
+        id: SUGGESTION_2,
+        snapshot_id: SNAP_CLINICAL,
+        table_ref: 'dbo.patients',
+        column_name: 'email',
+        suggested_label: 'PII.EMAIL',
+        confidence: 0.95,
+        detector: 'regex',
+        evidence: {},
+        masked_samples: [],
+        recommended_action: 'hash',
+        status: 'pending',
+      },
+    ];
+
+    let releaseFirstMutation: (() => void) | null = null;
+    let shouldFailNext = false;
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: SNAP_CLINICAL,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'clinical-2026-12-20.bak',
+            database_name: 'clinical',
+            discovered_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/catalog`, () =>
+        HttpResponse.json({
+          snapshot_id: SNAP_CLINICAL,
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'patients',
+              columns: [
+                { name: 'ssn', data_type: 'varchar', nullable: false },
+                { name: 'email', data_type: 'varchar', nullable: true },
+              ],
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/classifications`, () =>
+        HttpResponse.json({
+          items,
+          total: items.length,
+          snapshot_total: items.length,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+          has_reviewed: true,
+          tables: ['dbo.patients'],
+        }),
+      ),
+      http.post(`${API_BASE}/classifications/:id/review`, async ({ params }) => {
+        if (params.id === SUGGESTION_1 && releaseFirstMutation === null) {
+          await new Promise<void>((resolve) => {
+            releaseFirstMutation = resolve;
+          });
+        }
+        if (shouldFailNext) {
+          shouldFailNext = false;
+          return HttpResponse.json({ error: 'simulated failure' }, { status: 500 });
+        }
+        let updated: (typeof items)[number] | undefined;
+        items = items.map((item) => {
+          if (item.id === params.id) {
+            updated = { ...item, status: 'accepted' };
+            return updated;
+          }
+          return item;
+        });
+        return HttpResponse.json(updated ?? { id: params.id, status: 'accepted' });
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=3&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByText(/dbo\.patients\.ssn/i)).toBeInTheDocument();
+
+    const acceptButtons = within(wizard).getAllByRole('button', { name: /^accept$/i });
+    expect(acceptButtons).toHaveLength(2);
+    const firstAccept = acceptButtons[0]!;
+    firstAccept.focus();
+    await user.click(firstAccept);
+
+    // While mutation is in flight, Accept stays focusable via soft-disable pending state
+    await waitFor(() => {
+      expect(firstAccept).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(firstAccept).not.toBeDisabled();
+    expect(firstAccept).toHaveAttribute('aria-disabled', 'true');
+    expect(firstAccept).toHaveFocus();
+
+    // Complete first mutation -> focus transfers to the surviving row's Accept button
+    releaseFirstMutation!();
+    await waitFor(() => {
+      expect(within(wizard).queryByText(/dbo\.patients\.ssn/i)).not.toBeInTheDocument();
+    });
+    const survivingAccept = within(wizard).getByRole('button', { name: /^accept$/i });
+    expect(survivingAccept).toHaveFocus();
+
+    // Failed mutation keeps focus on the activated Reject button without jumping
+    shouldFailNext = true;
+    const rejectBtn = within(wizard).getByRole('button', { name: /^reject$/i });
+    rejectBtn.focus();
+    await user.click(rejectBtn);
+    await waitFor(() => {
+      expect(rejectBtn).not.toHaveAttribute('aria-busy', 'true');
+    });
+    expect(within(wizard).getByText(/dbo\.patients\.email/i)).toBeInTheDocument();
+    expect(rejectBtn).toHaveFocus();
+
+    // Succeeding on the last pending item transfers focus to Select all
+    await user.click(rejectBtn);
+    await waitFor(() => {
+      expect(within(wizard).queryByText(/dbo\.patients\.email/i)).not.toBeInTheDocument();
+    });
+    const selectAllBtn = within(wizard).getByRole('button', { name: /select all/i });
+    expect(selectAllBtn).toHaveFocus();
+  });
+
+  it('groups allow-list checkboxes in CheckboxGroup, announces empty warning via LiveStatusRegion, and restores focus from Clear to Select all', async () => {
+    const user = userEvent.setup();
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: SNAP_CLINICAL,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'clinical-2026-12-20.bak',
+            database_name: 'clinical',
+            discovered_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/catalog`, () =>
+        HttpResponse.json({
+          snapshot_id: SNAP_CLINICAL,
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'patients',
+              columns: [{ name: 'id', data_type: 'int', nullable: false }],
+            },
+            {
+              schema_name: 'dbo',
+              table_name: 'visits',
+              columns: [{ name: 'id', data_type: 'int', nullable: false }],
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/classifications`, () =>
+        HttpResponse.json({
+          items: [],
+          total: 0,
+          snapshot_total: 0,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+          has_reviewed: false,
+          tables: ['dbo.patients', 'dbo.visits'],
+        }),
+      ),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=3&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const allowListGroup = await within(wizard).findByRole('group', {
+      name: /tables to allow-list \(0 of 2\)/i,
+    });
+    expect(allowListGroup.tagName).toBe('FIELDSET');
+
+    // Empty-selection warning is linked via aria-describedby to a persistent role="status" node
+    const warningId = allowListGroup.getAttribute('aria-describedby');
+    expect(warningId).toBeTruthy();
+    const warningNode = document.getElementById(warningId!);
+    expect(warningNode).toHaveAttribute('role', 'status');
+    expect(warningNode).toHaveAttribute('aria-live', 'polite');
+    expect(warningNode).toHaveTextContent(
+      /select at least one table to explicitly allow-list in this deny-by-default draft/i,
+    );
+
+    // Untouched checkboxes are not marked aria-invalid
+    const checkboxes = within(allowListGroup).getAllByRole('checkbox');
+    expect(checkboxes).toHaveLength(2);
+    for (const checkbox of checkboxes) {
+      expect(checkbox).not.toHaveAttribute('aria-invalid', 'true');
+    }
+
+    // Select all hides the warning text while keeping the status node mounted
+    const selectAllBtn = within(allowListGroup).getByRole('button', { name: /select all/i });
+    await user.click(selectAllBtn);
+    expect(allowListGroup).not.toHaveAttribute('aria-describedby');
+    expect(document.getElementById(warningId!)).toBeInTheDocument();
+    expect(document.getElementById(warningId!)).toHaveTextContent('');
+
+    // Activating Clear unmounts Clear, restores focus to Select all, and re-announces the warning
+    const clearBtn = within(allowListGroup).getByRole('button', { name: /^clear$/i });
+    clearBtn.focus();
+    await user.click(clearBtn);
+
+    expect(
+      within(allowListGroup).queryByRole('button', { name: /^clear$/i }),
+    ).not.toBeInTheDocument();
+    expect(selectAllBtn).toHaveFocus();
+    expect(allowListGroup).toHaveAttribute('aria-describedby', warningId);
+    expect(document.getElementById(warningId!)).toHaveTextContent(
+      /select at least one table to explicitly allow-list in this deny-by-default draft/i,
+    );
+  });
+
+  it('restores focus to a surviving Remove button or Add schedule when removing Step 5 schedule rows', async () => {
+    const user = userEvent.setup();
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=5&connectionId=${CONN_CLINICAL}&sinkId=${SINK_CH}&policyId=${POLICY_CLINICAL}&version=1`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const step5 = await within(wizard).findByTestId('wizard-step-5');
+    const addScheduleBtn = within(step5).getByRole('button', { name: /add schedule/i });
+
+    // Add two additional schedules (3 total)
+    await user.click(addScheduleBtn);
+    await user.click(addScheduleBtn);
+
+    // Removing schedule 2 transfers focus to the next surviving Remove button (now Schedule 2)
+    const remove2 = within(step5).getByRole('button', { name: /remove schedule 2/i });
+    remove2.focus();
+    await user.click(remove2);
+
+    const remainingRemove2 = within(step5).getByRole('button', { name: /remove schedule 2/i });
+    expect(remainingRemove2).toHaveFocus();
+
+    // Removing the second of two schedules hides all Remove buttons and falls back to Add schedule
+    await user.click(remainingRemove2);
+    expect(
+      within(step5).queryByRole('button', { name: /remove schedule/i }),
+    ).not.toBeInTheDocument();
+    expect(addScheduleBtn).toHaveFocus();
+  });
+
+  it('forwards object_store_url when testing and registering an inline Apache Iceberg sink', async () => {
+    const user = userEvent.setup();
+    const NEW_SINK_ID = '00000000-0000-4000-8004-000000000955';
+    let testPayload: Record<string, unknown> | null = null;
+    let createPayload: Record<string, unknown> | null = null;
+    let sinks: Record<string, unknown>[] = [];
+
+    server.use(
+      http.get(`${API_BASE}/sinks`, () => HttpResponse.json(sinks)),
+      http.post(`${API_BASE}/sinks/test`, async ({ request }) => {
+        testPayload = (await request.json()) as Record<string, unknown>;
+        return HttpResponse.json({
+          ok: true,
+          steps: [
+            {
+              name: 'Configuration valid',
+              status: 'pass',
+              message: 'Iceberg warehouse configuration is valid.',
+              latency_ms: 1,
+            },
+          ],
+        });
+      }),
+      http.post(`${API_BASE}/sinks`, async ({ request }) => {
+        createPayload = (await request.json()) as Record<string, unknown>;
+        const created = {
+          id: NEW_SINK_ID,
+          name: createPayload.name,
+          kind: createPayload.kind,
+          object_store_url: createPayload.object_store_url ?? null,
+          config: createPayload.config,
+          secret_id: createPayload.secret_id ?? null,
+          created_by: '00000000-0000-4000-8001-000000000001',
+          created_at: '2026-12-20T00:00:00Z',
+        };
+        sinks = [created];
+        return HttpResponse.json(created, { status: 201 });
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=2&connectionId=${CONN_CLINICAL}`,
+    );
+
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(await within(wizard).findByTestId('wizard-step-2')).toBeInTheDocument();
+
+    await user.click(within(wizard).getByRole('button', { name: /register new sink/i }));
+    await user.selectOptions(await within(wizard).findByLabelText(/sink engine/i), 'iceberg');
+    await user.type(within(wizard).getByLabelText(/sink name/i), 'wizard-iceberg-lake');
+    await user.type(
+      within(wizard).getByLabelText(/object store url/i),
+      's3://synthetic-warehouse/iceberg/',
+    );
+    await user.type(within(wizard).getByLabelText(/namespace/i), 'claims_lake');
+
+    await user.click(within(wizard).getByRole('button', { name: /^test sink$/i }));
+    await waitFor(() => expect(testPayload).not.toBeNull());
+    expect(testPayload).toMatchObject({
+      kind: 'iceberg',
+      object_store_url: 's3://synthetic-warehouse/iceberg/',
+      config: { namespace: 'claims_lake' },
+    });
+
+    await user.click(within(wizard).getByRole('button', { name: /^register sink$/i }));
+    await waitFor(() => expect(createPayload).not.toBeNull());
+    expect(createPayload).toMatchObject({
+      name: 'wizard-iceberg-lake',
+      kind: 'iceberg',
+      object_store_url: 's3://synthetic-warehouse/iceberg/',
+      config: { namespace: 'claims_lake' },
+    });
+    await waitFor(() => {
+      expect(
+        within(wizard).getByRole('radio', { name: /wizard-iceberg-lake/i }),
+      ).toBeInTheDocument();
+    });
   });
 });

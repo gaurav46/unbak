@@ -1,4 +1,5 @@
 import type {
+  CsvIndexRuleParam,
   PathRuleParam,
   PolicyColumnRule,
   PolicyDefinition,
@@ -18,6 +19,7 @@ import {
   formatTableMode,
 } from './presentation';
 import {
+  formatCsvRuleActionForDiff,
   formatPathRuleActionForDiff,
   formatRowOverrideSummary,
   formatTransformParamsForDiff,
@@ -28,7 +30,7 @@ export type ChangeType = 'added' | 'removed' | 'changed';
 export interface PolicyDiffEntry {
   changeType: ChangeType;
   table: string;
-  /** What changed within the table: `table`, `table mode`, `subsetting`, `column <name>`, `column <name> · path <path>`, `row rule` or `entity binding`. */
+  /** What changed within the table: `table`, `table mode`, `subsetting`, `column <name>`, `column <name> · path <path>`, `column <name> · index <N>`, `column <name> · index order`, `column <name> · default rule`, `row rule` or `entity binding`. */
   target: string;
   before: string | null;
   after: string | null;
@@ -37,6 +39,13 @@ export interface PolicyDiffEntry {
 export interface PathRuleDiffEntry {
   changeType: ChangeType;
   path: string;
+  before: string | null;
+  after: string | null;
+}
+
+interface CsvIndexRuleDiffEntry {
+  changeType: ChangeType;
+  index: string;
   before: string | null;
   after: string | null;
 }
@@ -124,6 +133,86 @@ function describeColumnWithoutPathRules(c: PolicyColumnRule): string {
   if (c.key_name) parts.push(`key=${c.key_name}`);
   if (c.fk_override) parts.push('fk_override=true');
   parts.push(...formatTransformParamsForDiff(stripPathRules(c.transform_params)));
+  const comment = c.comment?.trim();
+  if (comment) parts.push(`comment=${JSON.stringify(comment)}`);
+  return parts.join(' · ');
+}
+
+function indexCsvRules(
+  rules: readonly CsvIndexRuleParam[],
+): Array<{ lookupKey: string; displayIndex: string; rule: CsvIndexRuleParam }> {
+  const counts = new Map<number, number>();
+  return rules.map((rule) => {
+    const seen = (counts.get(rule.index) ?? 0) + 1;
+    counts.set(rule.index, seen);
+    const displayIndex = seen === 1 ? String(rule.index) : `${rule.index} (#${seen})`;
+    return { lookupKey: displayIndex, displayIndex, rule };
+  });
+}
+
+function diffCsvIndexRules(
+  beforeRules: readonly CsvIndexRuleParam[],
+  afterRules: readonly CsvIndexRuleParam[],
+): CsvIndexRuleDiffEntry[] {
+  const prevIndexed = indexCsvRules(beforeRules);
+  const nextIndexed = indexCsvRules(afterRules);
+  const prevMap = new Map(prevIndexed.map((item) => [item.lookupKey, item]));
+  const nextMap = new Map(nextIndexed.map((item) => [item.lookupKey, item]));
+  const entries: CsvIndexRuleDiffEntry[] = [];
+
+  for (const item of prevIndexed) {
+    if (!nextMap.has(item.lookupKey)) {
+      entries.push({
+        changeType: 'removed',
+        index: item.displayIndex,
+        before: formatCsvRuleActionForDiff(item.rule),
+        after: null,
+      });
+    }
+  }
+
+  for (const item of nextIndexed) {
+    const prev = prevMap.get(item.lookupKey);
+    const afterDesc = formatCsvRuleActionForDiff(item.rule);
+    if (!prev) {
+      entries.push({
+        changeType: 'added',
+        index: item.displayIndex,
+        before: null,
+        after: afterDesc,
+      });
+    } else {
+      const beforeDesc = formatCsvRuleActionForDiff(prev.rule);
+      if (beforeDesc !== afterDesc) {
+        entries.push({
+          changeType: 'changed',
+          index: item.displayIndex,
+          before: beforeDesc,
+          after: afterDesc,
+        });
+      }
+    }
+  }
+
+  return entries;
+}
+
+function stripCsvRules(params: TransformParams | null | undefined): TransformParams | null {
+  if (!params) return null;
+  const rest: TransformParams = { ...params };
+  delete rest.index_rules;
+  delete rest.default_rule;
+  return Object.keys(rest).length > 0 ? rest : null;
+}
+
+function describeColumnWithoutCsvRules(c: PolicyColumnRule): string {
+  const parts = [formatColumnAction(c.action), formatClassificationLabel(c.classification)];
+  const outputName = c.output_name?.trim();
+  if (outputName && outputName !== c.column) parts.push(`output_name=${outputName}`);
+  if (c.entity_type) parts.push(`entity=${c.entity_type}`);
+  if (c.key_name) parts.push(`key=${c.key_name}`);
+  if (c.fk_override) parts.push('fk_override=true');
+  parts.push(...formatTransformParamsForDiff(stripCsvRules(c.transform_params)));
   const comment = c.comment?.trim();
   if (comment) parts.push(`comment=${JSON.stringify(comment)}`);
   return parts.join(' · ');
@@ -379,6 +468,64 @@ export function diffPolicyDefinitions(
             target: `column ${col} · path order`,
             before: prevPathRules.map((r) => r.path).join(' → '),
             after: nextPathRules.map((r) => r.path).join(' → '),
+          });
+        }
+      } else if (p.action === 'csv_mask' && c.action === 'csv_mask') {
+        const prevColBase = describeColumnWithoutCsvRules(p);
+        const nextColBase = describeColumnWithoutCsvRules(c);
+        if (prevColBase !== nextColBase) {
+          entries.push({
+            changeType: 'changed',
+            table: name,
+            target: `column ${col}`,
+            before: prevColBase,
+            after: nextColBase,
+          });
+        }
+        const prevIndexRules = p.transform_params?.index_rules ?? [];
+        const nextIndexRules = c.transform_params?.index_rules ?? [];
+        const indexDiffs = diffCsvIndexRules(prevIndexRules, nextIndexRules);
+        if (indexDiffs.length > 0) {
+          for (const id of indexDiffs) {
+            entries.push({
+              changeType: id.changeType,
+              table: name,
+              target: `column ${col} · index ${id.index}`,
+              before: id.before,
+              after: id.after,
+            });
+          }
+        } else {
+          const prevOrder = prevIndexRules.map((r) => String(r.index)).join(' → ');
+          const nextOrder = nextIndexRules.map((r) => String(r.index)).join(' → ');
+          if (prevOrder !== nextOrder) {
+            entries.push({
+              changeType: 'changed',
+              table: name,
+              target: `column ${col} · index order`,
+              before: prevOrder,
+              after: nextOrder,
+            });
+          }
+        }
+        const prevDefaultRule = p.transform_params?.default_rule
+          ? formatCsvRuleActionForDiff(p.transform_params.default_rule)
+          : null;
+        const nextDefaultRule = c.transform_params?.default_rule
+          ? formatCsvRuleActionForDiff(c.transform_params.default_rule)
+          : null;
+        if (prevDefaultRule !== nextDefaultRule) {
+          entries.push({
+            changeType:
+              prevDefaultRule && nextDefaultRule
+                ? 'changed'
+                : nextDefaultRule
+                  ? 'added'
+                  : 'removed',
+            table: name,
+            target: `column ${col} · default rule`,
+            before: prevDefaultRule,
+            after: nextDefaultRule,
           });
         }
       } else if (describeColumn(p) !== describeColumn(c)) {
