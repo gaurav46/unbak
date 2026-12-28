@@ -1550,10 +1550,11 @@ export function validateTransformParams(
     params.default_rule !== undefined;
   const hasCharScrambleOnly = params.preserve_case !== undefined;
   const hasConsistent = params.consistent !== undefined;
-  const hasCategorical =
-    params.max_categories !== undefined ||
-    params.partition_by !== undefined ||
-    params.max_partitions !== undefined;
+  const hasCategoricalOnly = params.max_categories !== undefined;
+  const hasPartitionParams =
+    params.partition_by !== undefined || params.max_partitions !== undefined;
+  const hasEventTimestampsOnly =
+    params.sequence_group !== undefined || params.sequence_order !== undefined;
   const hasCustomCategorical = params.values !== undefined;
   const hasRegexMask =
     params.regex_rules !== undefined ||
@@ -1606,9 +1607,10 @@ export function validateTransformParams(
     action !== 'noise' &&
     action !== 'categorical' &&
     action !== 'custom_categorical' &&
-    action !== 'random_number'
+    action !== 'random_number' &&
+    action !== 'event_timestamps'
   ) {
-    return `${context}: \`consistent\` parameter is only valid for \`character_scramble\`, \`noise\`, \`categorical\`, \`custom_categorical\`, or \`random_number\`, not \`${action}\``;
+    return `${context}: \`consistent\` parameter is only valid for \`character_scramble\`, \`noise\`, \`categorical\`, \`custom_categorical\`, \`random_number\`, or \`event_timestamps\`, not \`${action}\``;
   }
   if (hasRegexMask && action !== 'regex_mask') {
     return `${context}: regex_mask parameters (\`regex_rules\`, \`replace_all\`, \`on_no_match\`) are only valid for action \`regex_mask\`, not \`${action}\``;
@@ -1636,9 +1638,10 @@ export function validateTransformParams(
     action !== 'random_number' &&
     action !== 'template' &&
     action !== 'algebraic' &&
-    action !== 'cross_table_sum'
+    action !== 'cross_table_sum' &&
+    action !== 'event_timestamps'
   ) {
-    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, \`random_number\`, \`template\`, \`algebraic\`, or \`cross_table_sum\`, not \`${action}\``;
+    return `${context}: \`preserve_nulls\` parameter is only valid for \`noise\`, \`constant\`, \`sequential_integer\`, \`random_number\`, \`template\`, \`algebraic\`, \`cross_table_sum\`, or \`event_timestamps\`, not \`${action}\``;
   }
   if (hasTemplateOnly && action !== 'template') {
     return `${context}: template parameters (\`template\`, \`on_null_reference\`) are only valid for action \`template\`, not \`${action}\``;
@@ -1698,8 +1701,27 @@ export function validateTransformParams(
       return `${context}: \`noise\` min (${params.min}) cannot exceed max (${params.max})`;
     }
   }
-  if (hasCategorical && action !== 'categorical') {
-    return `${context}: categorical parameters (\`max_categories\`, \`partition_by\`, \`max_partitions\`) are only valid for action \`categorical\`, not \`${action}\``;
+  if (hasCategoricalOnly && action !== 'categorical') {
+    return `${context}: categorical parameter (\`max_categories\`) is only valid for action \`categorical\`, not \`${action}\``;
+  }
+  if (hasPartitionParams && action !== 'categorical' && action !== 'event_timestamps') {
+    return `${context}: partition parameters (\`partition_by\`, \`max_partitions\`) are only valid for \`categorical\` or \`event_timestamps\`, not \`${action}\``;
+  }
+  if (hasEventTimestampsOnly && action !== 'event_timestamps') {
+    return `${context}: event_timestamps parameters (\`sequence_group\`, \`sequence_order\`) are only valid for action \`event_timestamps\`, not \`${action}\``;
+  }
+  if (action === 'event_timestamps') {
+    const hasGroup =
+      params.sequence_group !== undefined &&
+      params.sequence_group !== null &&
+      params.sequence_group.trim().length > 0;
+    const hasOrder = params.sequence_order !== undefined && params.sequence_order !== null;
+    if (hasGroup !== hasOrder) {
+      return `${context}: \`event_timestamps\` requires both \`sequence_group\` and \`sequence_order\` when linking a sequence`;
+    }
+    if (hasOrder && (!Number.isInteger(params.sequence_order) || params.sequence_order! < 1)) {
+      return `${context}: \`event_timestamps\` sequence_order must be an integer >= 1`;
+    }
   }
   if (
     params.max_partitions !== undefined &&

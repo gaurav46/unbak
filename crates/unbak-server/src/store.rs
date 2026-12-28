@@ -4110,8 +4110,9 @@ pub fn has_full_admin_permissions(permissions: &[Permission]) -> bool {
 ///
 /// Mirrors `unbak_policy::PolicyCompiler`'s lower-env guardrails:
 /// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, `generalize`,
-///   `categorical`, and `noise`.
-/// - `secret` forbids `keep`, `cast`, `redact`, `generalize`, `categorical`, and `noise`.
+///   `categorical`, `event_timestamps`, and `noise`.
+/// - `secret` forbids `keep`, `cast`, `redact`, `generalize`, `categorical`, `event_timestamps`,
+///   and `noise`.
 pub(crate) const fn is_lower_env_action_forbidden(
     label: ClassificationLabel,
     action: ColumnAction,
@@ -4123,6 +4124,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
                 | ColumnAction::Cast
                 | ColumnAction::Generalize
                 | ColumnAction::Categorical
+                | ColumnAction::EventTimestamps
                 | ColumnAction::Noise
                 | ColumnAction::FindAndReplace
         ),
@@ -4133,6 +4135,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
                 | ColumnAction::Redact
                 | ColumnAction::Generalize
                 | ColumnAction::Categorical
+                | ColumnAction::EventTimestamps
                 | ColumnAction::Noise
                 | ColumnAction::FindAndReplace
         ),
@@ -4320,6 +4323,7 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     | ColumnAction::Categorical
                     | ColumnAction::CustomCategorical
                     | ColumnAction::RandomNumber
+                    | ColumnAction::EventTimestamps
             ) && let Some(key) = col.key_name.as_deref()
                 && !key.trim().is_empty()
                 && !action_supports_key_name_with_params(col.action, col.transform_params.as_ref())
@@ -4457,6 +4461,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 if override_action == ColumnAction::CrossTableSum {
                     return Err(ServerError::Validation(format!(
                         "row rule override on `{table_key}.{col_name}` cannot use `cross_table_sum`; configure it on the column rule"
+                    ));
+                }
+                if override_action == ColumnAction::EventTimestamps {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override on `{table_key}.{col_name}` cannot use `event_timestamps`; configure `event_timestamps` on the base column rule"
                     )));
                 }
                 if environment == PolicyEnvironment::LowerEnv
@@ -4537,6 +4546,7 @@ pub(crate) fn validate_policy_definition_with_lookup(
         }
 
         validate_table_template_dag(table, &table_key, &col_info, environment)?;
+        validate_table_event_timestamps(table, &table_key, &col_info, environment)?;
     }
 
     if let Some(ref sub) = definition.subsetting {
@@ -4867,6 +4877,79 @@ fn validate_table_template_dag(
     Ok(())
 }
 
+/// Validate `event_timestamps` sequence groups, unique `sequence_order` values, and `partition_by`
+/// sibling column rules (including `lower-env` sensitivity guardrails) for `table`.
+fn validate_table_event_timestamps(
+    table: &crate::models::PolicyTableRule,
+    table_key: &str,
+    col_info: &BTreeMap<&str, (Option<ClassificationLabel>, ColumnAction)>,
+    environment: PolicyEnvironment,
+) -> Result<()> {
+    let mut seq_orders: BTreeMap<String, BTreeMap<u16, &str>> = BTreeMap::new();
+    for col in &table.columns {
+        if col.action != ColumnAction::EventTimestamps {
+            continue;
+        }
+        let Some(params) = col.transform_params.as_ref() else {
+            continue;
+        };
+        if let (Some(raw_group), Some(order)) =
+            (params.sequence_group.as_deref(), params.sequence_order)
+        {
+            let group = unbak_policy::validate_sequence_group(raw_group).map_err(|reason| {
+                ServerError::Validation(format!("column `{table_key}.{}` {reason}", col.column))
+            })?;
+            let orders = seq_orders.entry(group.clone()).or_default();
+            if let Some(prev_col) = orders.insert(order, col.column.as_str()) {
+                return Err(ServerError::Validation(format!(
+                    "table `{table_key}` sequence_group `{group}` has duplicate sequence_order {order} on columns `{prev_col}` and `{}`",
+                    col.column
+                )));
+            }
+        }
+        if let Some(part_cols) = params.partition_by.as_ref() {
+            for raw_part in part_cols {
+                let part = raw_part.trim();
+                if part == col.column {
+                    return Err(ServerError::Validation(format!(
+                        "column `{table_key}.{}` `partition_by` cannot reference itself",
+                        col.column
+                    )));
+                }
+                let Some((part_label, part_action)) = col_info.get(part).copied() else {
+                    return Err(ServerError::Validation(format!(
+                        "column `{table_key}.{}` `partition_by` references unknown or unlisted sibling column `{part}`",
+                        col.column
+                    )));
+                };
+                if !matches!(part_action, ColumnAction::Keep | ColumnAction::Categorical) {
+                    return Err(ServerError::Validation(format!(
+                        "column `{table_key}.{}` `partition_by` sibling column `{part}` must use `keep` or `categorical` (got `{}`)",
+                        col.column,
+                        part_action.as_str()
+                    )));
+                }
+                if environment == PolicyEnvironment::LowerEnv
+                    && let Some(label) = part_label
+                    && matches!(
+                        label,
+                        ClassificationLabel::PhiDirect
+                            | ClassificationLabel::FreeTextPossiblePhi
+                            | ClassificationLabel::Secret
+                    )
+                {
+                    return Err(ServerError::Validation(format!(
+                        "lower-env policy forbids `event_timestamps` column `{table_key}.{}` from partitioning by {} column `{part}`",
+                        col.column,
+                        label.as_str()
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Extract a deterministic elementary cycle path via DFS over nodes with remaining
 /// `in_degree > 0`, excluding downstream nodes that are merely blocked by the cycle.
 fn find_store_template_cycle<'a>(
@@ -4958,6 +5041,7 @@ pub fn validate_transform_params(
         Template,
         Algebraic,
         CrossTableSum,
+        EventTimestamps,
     }
 
     let allowed_group = match action {
@@ -4984,6 +5068,7 @@ pub fn validate_transform_params(
         ColumnAction::Template => Some(ParamGroup::Template),
         ColumnAction::Algebraic => Some(ParamGroup::Algebraic),
         ColumnAction::CrossTableSum => Some(ParamGroup::CrossTableSum),
+        ColumnAction::EventTimestamps => Some(ParamGroup::EventTimestamps),
     };
 
     let fake_field = match (params.kind.is_some(), params.link_group.is_some()) {
@@ -4992,7 +5077,7 @@ pub fn validate_transform_params(
         (false, true) => Some("link_group"),
         (false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 19] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 20] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -5069,10 +5154,7 @@ pub fn validate_transform_params(
         ),
         (
             ParamGroup::Categorical,
-            (params.max_categories.is_some()
-                || params.partition_by.is_some()
-                || params.max_partitions.is_some())
-            .then_some("max_categories/partition_by/max_partitions"),
+            params.max_categories.is_some().then_some("max_categories"),
         ),
         (
             ParamGroup::CustomCategorical,
@@ -5104,6 +5186,11 @@ pub fn validate_transform_params(
                 || params.on_empty_group.is_some())
             .then_some("child_table/child_column/key_columns/on_empty_group"),
         ),
+        (
+            ParamGroup::EventTimestamps,
+            (params.sequence_group.is_some() || params.sequence_order.is_some())
+                .then_some("sequence_group/sequence_order"),
+        ),
     ];
 
     let wrong_field = match allowed_group {
@@ -5117,6 +5204,14 @@ pub fn validate_transform_params(
                 .then_some("min/max")
             })
             .or_else(|| {
+                ((params.partition_by.is_some() || params.max_partitions.is_some())
+                    && !matches!(
+                        allowed,
+                        ParamGroup::Categorical | ParamGroup::EventTimestamps
+                    ))
+                .then_some("partition_by/max_partitions")
+            })
+            .or_else(|| {
                 (params.consistent.is_some()
                     && !matches!(
                         allowed,
@@ -5125,6 +5220,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Categorical
                             | ParamGroup::CustomCategorical
                             | ParamGroup::RandomNumber
+                            | ParamGroup::EventTimestamps
                     ))
                 .then_some("consistent")
             })
@@ -5139,6 +5235,7 @@ pub fn validate_transform_params(
                             | ParamGroup::RandomNumber
                             | ParamGroup::DateShift
                             | ParamGroup::Fake
+                            | ParamGroup::EventTimestamps
                     ))
                 .then_some("consistent_with")
             })
@@ -5153,6 +5250,7 @@ pub fn validate_transform_params(
                             | ParamGroup::Template
                             | ParamGroup::Algebraic
                             | ParamGroup::CrossTableSum
+                            | ParamGroup::EventTimestamps
                     ))
                 .then_some("preserve_nulls")
             }),
@@ -5270,6 +5368,7 @@ pub fn validate_transform_params(
                 | ColumnAction::Categorical
                 | ColumnAction::CustomCategorical
                 | ColumnAction::RandomNumber
+                | ColumnAction::EventTimestamps
         ) && params.consistent != Some(true)
         {
             return Err(ServerError::Validation(format!(
@@ -5283,6 +5382,33 @@ pub fn validate_transform_params(
         && let Err(reason) = unbak_policy::validate_link_group(raw_group)
     {
         return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+    }
+
+    match (params.sequence_group.as_deref(), params.sequence_order) {
+        (Some(raw_group), Some(order)) => {
+            if let Err(reason) = unbak_policy::validate_sequence_group(raw_group) {
+                return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+            }
+            if order == 0 {
+                return Err(ServerError::Validation(format!(
+                    "{target_desc} `event_timestamps` requires `sequence_order` >= 1 (got 0)"
+                )));
+            }
+        }
+        (Some(raw_group), None) => {
+            if let Err(reason) = unbak_policy::validate_sequence_group(raw_group) {
+                return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+            }
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `event_timestamps` sets `sequence_group` without `sequence_order` (>= 1)"
+            )));
+        }
+        (None, Some(_)) => {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `event_timestamps` sets `sequence_order` without `sequence_group`"
+            )));
+        }
+        (None, None) => {}
     }
 
     if let Some(target_type) = params.target_type.as_ref()
@@ -5794,6 +5920,7 @@ const fn semi_structured_leaf_action(
         ColumnAction::Template | ColumnAction::Algebraic | ColumnAction::CrossTableSum => {
             SemiStructuredLeafAction::Template
         }
+        ColumnAction::EventTimestamps => SemiStructuredLeafAction::EventTimestamps,
     }
 }
 
@@ -5933,6 +6060,15 @@ fn map_semi_structured_validation_error(
         } => {
             format!(
                 "{target_desc} index_rules[{rule_pos}] field index {field_index} must be < {max}"
+            )
+        }
+        SemiStructuredValidationError::NestedEventTimestampsForbidden {
+            outer_format,
+            index,
+        } => {
+            format!(
+                "{target_desc} path_rules[{index}] cannot use `event_timestamps` inside `{}`",
+                outer_format.rule_label()
             )
         }
     };
@@ -8218,7 +8354,8 @@ pub const fn action_supports_key_name_with_params(
         | ColumnAction::Noise
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
-        | ColumnAction::RandomNumber => match params {
+        | ColumnAction::RandomNumber
+        | ColumnAction::EventTimestamps => match params {
             Some(p) => matches!(p.consistent, Some(true)),
             None => false,
         },
@@ -8414,7 +8551,8 @@ pub fn action_supports_consistent_with(
         | ColumnAction::Noise
         | ColumnAction::Categorical
         | ColumnAction::CustomCategorical
-        | ColumnAction::RandomNumber => params.is_some_and(|p| p.consistent == Some(true)),
+        | ColumnAction::RandomNumber
+        | ColumnAction::EventTimestamps => params.is_some_and(|p| p.consistent == Some(true)),
         _ => false,
     }
 }
@@ -8527,8 +8665,10 @@ pub fn apply_preset_params_preserving_consistent_with(
         let target = next.get_or_insert_with(TransformParams::default);
         target.consistent_with = Some(binding.to_owned());
     }
-    if action == ColumnAction::Categorical
-        && let Some(existing_partitions) = existing_params.and_then(|p| p.partition_by.as_ref())
+    if matches!(
+        action,
+        ColumnAction::Categorical | ColumnAction::EventTimestamps
+    ) && let Some(existing_partitions) = existing_params.and_then(|p| p.partition_by.as_ref())
     {
         let cleaned_partitions: Vec<String> = existing_partitions
             .iter()
@@ -11575,6 +11715,8 @@ mod tests {
             preserve_quotes: None,
             index_rules: None,
             default_rule: None,
+            sequence_group: None,
+            sequence_order: None,
         };
 
         // For JsonMask, peel off each preceding disallowed group in exact precedence order.
@@ -12111,6 +12253,7 @@ mod tests {
                 ColumnAction::FindAndReplace,
                 ColumnAction::Noise,
                 ColumnAction::Categorical,
+                ColumnAction::EventTimestamps,
             ]
         );
         assert_eq!(
@@ -12125,6 +12268,7 @@ mod tests {
                 ColumnAction::FindAndReplace,
                 ColumnAction::Noise,
                 ColumnAction::Categorical,
+                ColumnAction::EventTimestamps,
             ]
         );
         assert_eq!(
@@ -12140,6 +12284,7 @@ mod tests {
                 ColumnAction::FindAndReplace,
                 ColumnAction::Noise,
                 ColumnAction::Categorical,
+                ColumnAction::EventTimestamps,
             ]
         );
 

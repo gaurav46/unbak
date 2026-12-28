@@ -4265,7 +4265,7 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template", "algebraic", "cross_table_sum"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template", "algebraic", "cross_table_sum", "event_timestamps"] }),
     );
     add(
         "NoiseMode",
@@ -4642,6 +4642,19 @@ fn build_schemas() -> Value {
         props.insert(
             "default_rule".to_owned(),
             json!({ "oneOf": [ref_schema("CsvDefaultRuleParam"), { "type": "null" }] }),
+        );
+    }
+    if let Some(props) = transform_params_schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        props.insert(
+            "sequence_group".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 64 }),
+        );
+        props.insert(
+            "sequence_order".to_owned(),
+            json!({ "type": ["integer", "null"], "minimum": 1, "maximum": 65535 }),
         );
     }
     add("TransformParams", transform_params_schema);

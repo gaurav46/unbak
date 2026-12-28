@@ -2689,11 +2689,13 @@ pub enum ColumnAction {
     Algebraic,
     /// Multi-wave cross-table sum aggregating a masked numeric child column into a parent column.
     CrossTableSum,
+    /// Two-pass empirical temporal generator with optional linked sequences and sibling-column partitioning.
+    EventTimestamps,
 }
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 25] = [
+    pub const ALL: [Self; 26] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -2719,6 +2721,7 @@ impl ColumnAction {
         Self::Template,
         Self::Algebraic,
         Self::CrossTableSum,
+        Self::EventTimestamps,
     ];
 
     /// Canonical snake_case wire representation.
@@ -2749,6 +2752,7 @@ impl ColumnAction {
             Self::Template => "template",
             Self::Algebraic => "algebraic",
             Self::CrossTableSum => "cross_table_sum",
+            Self::EventTimestamps => "event_timestamps",
         }
     }
 }
@@ -3079,6 +3083,12 @@ pub struct TransformParams {
     /// Optional default leaf rule applied to unmapped CSV fields for `csv_mask` (`None` keeps unmapped fields verbatim).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_rule: Option<Box<CsvDefaultRuleParam>>,
+    /// Optional sequence group name linking multiple `event_timestamps` columns in chronological order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_group: Option<String>,
+    /// 1-based chronological stage position within `sequence_group` for `event_timestamps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_order: Option<u16>,
 }
 
 impl TransformParams {
@@ -3133,6 +3143,8 @@ impl TransformParams {
             && self.preserve_quotes.is_none()
             && self.index_rules.is_none()
             && self.default_rule.is_none()
+            && self.sequence_group.is_none()
+            && self.sequence_order.is_none()
     }
 }
 
@@ -8713,6 +8725,7 @@ mod tests {
                 ColumnAction::Template => 22,
                 ColumnAction::Algebraic => 23,
                 ColumnAction::CrossTableSum => 24,
+                ColumnAction::EventTimestamps => 25,
             }
         }
 

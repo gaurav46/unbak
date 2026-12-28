@@ -471,6 +471,13 @@ pub const fn validate_regex_group_leaf_action(
                 nested_action: "cross_table_sum",
             })
         }
+        SemiStructuredLeafAction::EventTimestamps => {
+            Err(RegexMaskValidationError::NestedCompositeForbidden {
+                rule_index,
+                group_index,
+                nested_action: "event_timestamps",
+            })
+        }
         _ => Ok(()),
     }
 }

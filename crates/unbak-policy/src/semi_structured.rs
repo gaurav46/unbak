@@ -106,6 +106,8 @@ pub enum SemiStructuredLeafAction {
     Algebraic,
     /// Cross-table `cross_table_sum` rollup (forbidden as a semi-structured leaf action).
     CrossTableSum,
+    /// Two-pass `event_timestamps` synthesizer (forbidden inside a semi-structured mask).
+    EventTimestamps,
 }
 
 impl SemiStructuredLeafAction {
@@ -138,6 +140,7 @@ impl SemiStructuredLeafAction {
             Self::Template => "template",
             Self::Algebraic => "algebraic",
             Self::CrossTableSum => "cross_table_sum",
+            Self::EventTimestamps => "event_timestamps",
         }
     }
 
@@ -185,6 +188,7 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
             ColumnRule::Template { .. } => Self::Template,
             ColumnRule::Algebraic { .. } => Self::Algebraic,
             ColumnRule::CrossTableSum { .. } => Self::CrossTableSum,
+            ColumnRule::EventTimestamps { .. } => Self::EventTimestamps,
         }
     }
 }
@@ -240,6 +244,13 @@ pub enum SemiStructuredValidationError {
     },
     /// A path sub-rule attempted to use cross-column `template` inside a semi-structured mask.
     NestedTemplateForbidden {
+        /// Outer semi-structured format (`Json` or `Xml`).
+        outer_format: SemiStructuredFormat,
+        /// Zero-based index into `path_rules`.
+        index: usize,
+    },
+    /// A path sub-rule attempted to use two-pass `event_timestamps` inside a semi-structured mask.
+    NestedEventTimestampsForbidden {
         /// Outer semi-structured format (`Json` or `Xml`).
         outer_format: SemiStructuredFormat,
         /// Zero-based index into `path_rules`.
@@ -365,6 +376,16 @@ impl fmt::Display for SemiStructuredValidationError {
                 write!(
                     f,
                     "cannot use `template` inside `{}` at path_rules[{index}]",
+                    outer_format.rule_label()
+                )
+            }
+            Self::NestedEventTimestampsForbidden {
+                outer_format,
+                index,
+            } => {
+                write!(
+                    f,
+                    "cannot use `event_timestamps` inside `{}` at path_rules[{index}]",
                     outer_format.rule_label()
                 )
             }
@@ -544,6 +565,14 @@ pub const fn validate_semi_structured_leaf_nesting(
             outer_format: format,
             index,
         });
+    }
+    if matches!(action, SemiStructuredLeafAction::EventTimestamps) {
+        return Err(
+            SemiStructuredValidationError::NestedEventTimestampsForbidden {
+                outer_format: format,
+                index,
+            },
+        );
     }
 
     Ok(())

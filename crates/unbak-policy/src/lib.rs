@@ -36,17 +36,16 @@ pub use fk_propagation::{
 };
 pub use model::{
     AlgebraicNullPolicy, ClassificationLabel, ColumnPolicy, ColumnRule, CsvIndexMaskRule,
-    CustomCategoryValue, CycleBreakEdge, DEFAULT_MAX_CATEGORICAL_DISTINCT,
-    DEFAULT_MAX_CATEGORICAL_PARTITIONS, DivisionByZeroBehavior, EmptyGroupFallback, EntityBinding,
-    EntityType, EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode, IncrementalReplicationMethod,
-    IncrementalTableConfig, IncrementalWriteStrategy, LookupTableMode,
-    MAX_CATEGORICAL_DISTINCT_LIMIT, MAX_CATEGORICAL_PARTITIONS_LIMIT, MAX_CSV_FIELD_INDEX,
-    MAX_CSV_INDEX_RULES, MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN, NoMatchFallback, NoiseMode,
-    NullReferenceBehavior, OutOfSubsetTableMode, ParseErrorFallback, PathMaskRule, PolicySpec,
-    PolicyState, RegexMaskRule, RowRule, SubsetTarget, SubsettingConfig, TableMode, TablePolicy,
-    VirtualForeignKey, WalDeleteMode, validate_custom_categories, validate_link_group,
-    validate_max_categories,
-    validate_max_partitions,
+    CustomCategoryValue, CycleBreakEdge, DEFAULT_EVENT_TIMESTAMP_BINS,
+    DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS, DivisionByZeroBehavior,
+    EmptyGroupFallback, EntityBinding, EntityType, EnvironmentTag, FakeKind, FiniteF64,
+    GeneralizeMode, IncrementalReplicationMethod, IncrementalTableConfig, IncrementalWriteStrategy,
+    LookupTableMode, MAX_CATEGORICAL_DISTINCT_LIMIT, MAX_CATEGORICAL_PARTITIONS_LIMIT,
+    MAX_CSV_FIELD_INDEX, MAX_CSV_INDEX_RULES, MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN,
+    NoMatchFallback, NoiseMode, NullReferenceBehavior, OutOfSubsetTableMode, ParseErrorFallback,
+    PathMaskRule, PolicySpec, PolicyState, RegexMaskRule, RowRule, SubsetTarget, SubsettingConfig,
+    TableMode, TablePolicy, VirtualForeignKey, WalDeleteMode, validate_custom_categories,
+    validate_link_group, validate_max_categories, validate_max_partitions, validate_sequence_group,
 };
 pub use path::{
     JsonPath, JsonPathSegment, MAX_PATH_EXPRESSION_BYTES, MAX_PATH_RULES, MAX_PATH_SEGMENTS,

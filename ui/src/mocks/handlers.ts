@@ -8034,10 +8034,16 @@ export const handlers: HttpHandler[] = [
       const partitionBy = colRule?.transform_params?.partition_by?.filter(
         (c) => c.trim().length > 0,
       );
-      if (colRule?.action !== 'categorical' || !partitionBy || partitionBy.length === 0) {
+      if (
+        (colRule?.action !== 'categorical' && colRule?.action !== 'event_timestamps') ||
+        !partitionBy ||
+        partitionBy.length === 0
+      ) {
         return colRes;
       }
-      const maxPartitions = colRule.transform_params?.max_partitions ?? 1024;
+      const maxPartitions =
+        colRule.transform_params?.max_partitions ??
+        (colRule.action === 'event_timestamps' ? 1000 : 1024);
       const counts = new Map<string, number>();
       for (const row of sourceRows) {
         const keyParts = partitionBy.map((partCol) => {
@@ -15123,6 +15129,26 @@ function mockTransformSamples(
           : `${policyId}|${tableRef}|${column}|${input}|row-${idx}`;
         const pickIdx = Number.parseInt(deterministicHex(seed, 8), 16) % inputs.length;
         return { input, output: inputs[pickIdx] ?? inputs[0] ?? input };
+      }
+      case 'event_timestamps': {
+        const stageOrder = params?.sequence_order ?? 1;
+        const seqGroup = params?.sequence_group?.trim() || column;
+        const consistent = Boolean(params?.consistent);
+        const baseSeed = consistent
+          ? `${policyId}|${keyName}|${tableRef}|${seqGroup}|${idx}`
+          : `${policyId}|${tableRef}|${seqGroup}|row-${idx}`;
+        const baseOffsetMins = Number.parseInt(deterministicHex(baseSeed, 6), 16) % (30 * 24 * 60);
+        // Add monotonically increasing stage durations so stage 1 <= stage 2 <= stage 3
+        let cumulativeMins = baseOffsetMins;
+        for (let s = 2; s <= stageOrder; s += 1) {
+          const stageSeed = `${baseSeed}|stage-${s}`;
+          const deltaMins = 15 + (Number.parseInt(deterministicHex(stageSeed, 4), 16) % 180);
+          cumulativeMins += deltaMins;
+        }
+        const baseEpochMs = Date.UTC(2025, 2, 1, 8, 0, 0);
+        const dt = new Date(baseEpochMs + cumulativeMins * 60_000);
+        const iso = dt.toISOString().replace('T', ' ').slice(0, 19);
+        return { input, output: iso };
       }
       case 'custom_categorical': {
         const entries = params?.values ?? [];

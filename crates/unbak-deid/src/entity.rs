@@ -68,6 +68,12 @@ pub const DOMAIN_RANDOM_NUMBER: &[u8] = b"unbak:random-number:v1";
 /// Domain-separation tag for cross-column keyed deterministic random number generation (`consistent_with`).
 pub const DOMAIN_RANDOM_NUMBER_REF: &[u8] = b"unbak:random-number-ref:v1";
 
+/// Domain-separation tag for keyed deterministic event timestamp synthesis.
+pub const DOMAIN_EVENT_TIMESTAMPS: &[u8] = b"unbak:event-timestamps:v1";
+
+/// Domain-separation tag for cross-column keyed deterministic event timestamp synthesis (`consistent_with`).
+pub const DOMAIN_EVENT_TIMESTAMPS_REF: &[u8] = b"unbak:event-timestamps-ref:v1";
+
 /// 1-byte presence tag marking a `NULL` entity key (cannot collide with any non-null key string).
 pub const ENTITY_KEY_ABSENT_TAG: &[u8] = &[0x00];
 

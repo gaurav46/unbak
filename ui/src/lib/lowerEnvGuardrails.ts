@@ -26,7 +26,8 @@ export function isLowerEnvActionForbidden(
       action === 'cast' ||
       action === 'noise' ||
       action === 'categorical' ||
-      action === 'find_and_replace'
+      action === 'find_and_replace' ||
+      action === 'event_timestamps'
     );
   }
   if (label === 'secret') {
@@ -37,7 +38,8 @@ export function isLowerEnvActionForbidden(
       action === 'cast' ||
       action === 'noise' ||
       action === 'categorical' ||
-      action === 'find_and_replace'
+      action === 'find_and_replace' ||
+      action === 'event_timestamps'
     );
   }
   return false;
@@ -130,7 +132,7 @@ export function getLowerEnvForbiddenActionReason(
   action: ColumnAction,
   label: ClassificationLabel | null | undefined,
 ): string {
-  if (action === 'categorical') {
+  if (action === 'categorical' || action === 'event_timestamps') {
     return label === 'secret'
       ? 'Blocked in lower-env: resampling can leak real secrets'
       : 'Blocked in lower-env: resampling can leak real PHI';

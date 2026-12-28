@@ -49,6 +49,7 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   template: 'Template',
   algebraic: 'Algebraic',
   cross_table_sum: 'Cross-Table Sum',
+  event_timestamps: 'Event Timestamps',
 };
 
 const TABLE_MODE_LABELS: Record<TableMode, string> = {
