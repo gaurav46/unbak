@@ -1180,10 +1180,38 @@ impl WalCdcStreamTask {
     }
 }
 
+enum WalFeederItem {
+    Chunk {
+        msgs: Vec<PgWalMessage>,
+        permit: BudgetPermit,
+        ack: Option<tokio::sync::oneshot::Sender<()>>,
+    },
+    Drain(tokio::sync::oneshot::Sender<()>),
+}
+
+fn flush_wal_decoder_blocking(
+    handle: &tokio::runtime::Handle,
+    decoder: &mut WalCdcBatchDecoder,
+    budget: &ByteBudget,
+    tracker: Option<&Arc<CheckpointTracker>>,
+    cancel: &CancellationToken,
+    tx: &mpsc::Sender<CoreResult<(RecordBatch, BudgetPermit)>>,
+) -> CoreResult<bool> {
+    if let Some((batch, max_lsn)) = decoder.finish().map_err(CoreError::from)? {
+        match handle.block_on(send_wal_batch(batch, max_lsn, tracker, budget, cancel, tx))? {
+            SendOutcome::Sent => Ok(true),
+            SendOutcome::Closed => Ok(false),
+            SendOutcome::Cancelled => Err(CoreError::Cancelled),
+        }
+    } else {
+        Ok(true)
+    }
+}
+
 fn run_blocking_wal_worker(
     handle: &tokio::runtime::Handle,
     mut decoder: WalCdcBatchDecoder,
-    mut msg_rx: mpsc::Receiver<(Vec<PgWalMessage>, BudgetPermit)>,
+    mut msg_rx: mpsc::Receiver<WalFeederItem>,
     budget: &ByteBudget,
     tracker: Option<&Arc<CheckpointTracker>>,
     cancel: &CancellationToken,
@@ -1194,7 +1222,7 @@ fn run_blocking_wal_worker(
         if cancel.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
-        let (msgs, permit) = match msg_rx.try_recv() {
+        let item = match msg_rx.try_recv() {
             Ok(item) => item,
             Err(mpsc::error::TryRecvError::Empty) => {
                 match handle.block_on(recv_cancellable(&mut msg_rx, cancel)) {
@@ -1206,39 +1234,72 @@ fn run_blocking_wal_worker(
             Err(mpsc::error::TryRecvError::Disconnected) => break,
         };
 
-        let mut remaining_bytes: usize = msgs.iter().map(|m| m.payload.len().max(1)).sum();
-        let mut chunk_permit = Some(permit);
-        for msg in msgs {
-            let msg_bytes = msg.payload.len().max(1);
-            remaining_bytes = remaining_bytes.saturating_sub(msg_bytes);
-            let msg_permit = if let Some(ref mut cp) = chunk_permit {
-                if cp.bytes() > msg_bytes {
-                    Some(cp.split(msg_bytes)?)
-                } else {
-                    chunk_permit.take()
+        match item {
+            WalFeederItem::Drain(ack) => {
+                if !flush_wal_decoder_blocking(handle, &mut decoder, budget, tracker, cancel, tx)? {
+                    closed = true;
+                    break;
                 }
-            } else {
-                None
-            };
+                let _ = ack.send(());
+            }
+            WalFeederItem::Chunk { msgs, permit, ack } => {
+                let mut remaining_bytes: usize = msgs
+                    .iter()
+                    .map(|m| m.payload.len().max(1))
+                    .fold(0usize, usize::saturating_add);
+                let mut chunk_permit = Some(permit);
+                for msg in msgs {
+                    let msg_bytes = msg.payload.len().max(1);
+                    remaining_bytes = remaining_bytes.saturating_sub(msg_bytes);
+                    let mut msg_permit = if let Some(ref mut cp) = chunk_permit {
+                        if cp.bytes() > msg_bytes {
+                            Some(cp.split(msg_bytes)?)
+                        } else {
+                            chunk_permit.take()
+                        }
+                    } else {
+                        None
+                    };
 
-            let keep_going = decoder.push_message_blocking(
-                handle,
-                msg,
-                msg_permit,
-                &mut chunk_permit,
-                remaining_bytes,
-                cancel,
-                |batch, lsn| match handle
-                    .block_on(send_wal_batch(batch, lsn, tracker, budget, cancel, tx))?
-                {
-                    SendOutcome::Sent => Ok(true),
-                    SendOutcome::Closed => Ok(false),
-                    SendOutcome::Cancelled => Err(CoreError::Cancelled),
-                },
-            )?;
-            if !keep_going {
-                closed = true;
-                break;
+                    let keep_going = decoder.push_message_blocking(
+                        handle,
+                        &msg,
+                        &mut msg_permit,
+                        &mut chunk_permit,
+                        remaining_bytes,
+                        cancel,
+                        |batch, lsn| match handle
+                            .block_on(send_wal_batch(batch, lsn, tracker, budget, cancel, tx))?
+                        {
+                            SendOutcome::Sent => Ok(true),
+                            SendOutcome::Closed => Ok(false),
+                            SendOutcome::Cancelled => Err(CoreError::Cancelled),
+                        },
+                    )?;
+                    drop(msg);
+                    drop(msg_permit);
+                    if !keep_going {
+                        closed = true;
+                        break;
+                    }
+                }
+                drop(chunk_permit);
+                if let Some(ack_tx) = ack {
+                    if !closed
+                        && !flush_wal_decoder_blocking(
+                            handle,
+                            &mut decoder,
+                            budget,
+                            tracker,
+                            cancel,
+                            tx,
+                        )?
+                    {
+                        closed = true;
+                        break;
+                    }
+                    let _ = ack_tx.send(());
+                }
             }
         }
     }
@@ -1251,12 +1312,7 @@ fn run_blocking_wal_worker(
         return Err(CoreError::Cancelled);
     }
 
-    if let Some((batch, max_lsn)) = decoder.finish().map_err(CoreError::from)? {
-        match handle.block_on(send_wal_batch(batch, max_lsn, tracker, budget, cancel, tx))? {
-            SendOutcome::Sent | SendOutcome::Closed => {}
-            SendOutcome::Cancelled => return Err(CoreError::Cancelled),
-        }
-    }
+    let _ = flush_wal_decoder_blocking(handle, &mut decoder, budget, tracker, cancel, tx)?;
     Ok(())
 }
 
@@ -1328,7 +1384,7 @@ enum FeederNext {
 async fn next_wal_feeder_message(
     wal_stream: &mut PgWalByteStream,
     pending_msg: &mut Option<PgWalMessage>,
-    msg_tx: &mpsc::Sender<(Vec<PgWalMessage>, BudgetPermit)>,
+    msg_tx: &mpsc::Sender<WalFeederItem>,
     cancel: &CancellationToken,
 ) -> FeederNext {
     if let Some(m) = pending_msg.take() {
@@ -1347,9 +1403,173 @@ async fn next_wal_feeder_message(
     }
 }
 
+enum OversizedSendOutcome {
+    Sent,
+    Closed,
+}
+
+async fn await_worker_ack(
+    ack_rx: tokio::sync::oneshot::Receiver<()>,
+    cancel: &CancellationToken,
+) -> CoreResult<OversizedSendOutcome> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(CoreError::Cancelled),
+        res = ack_rx => match res {
+            Ok(()) => Ok(OversizedSendOutcome::Sent),
+            Err(_) => Ok(OversizedSendOutcome::Closed),
+        },
+    }
+}
+
+/// Send an oversized WAL message (`payload.len() > raw_chunk_target_bytes`) without trapping
+/// `ByteBudget` permits in `msg_tx` alongside other chunks.
+///
+/// 1. Fails fast with `CoreError::BudgetExceeded` if the message alone exceeds `budget.capacity()`.
+/// 2. Sends a `Drain` barrier and waits for the worker to drain `msg_tx` and flush buffered rows
+///    so zero permits are trapped in flight before acquiring `first_bytes`.
+/// 3. Sends the single oversized message with an `ack` and waits for the worker to finish it
+///    before the feeder acquires permits for any subsequent chunk.
+async fn send_oversized_wal_message(
+    first_msg: PgWalMessage,
+    first_bytes: usize,
+    slot: mpsc::Permit<'_, WalFeederItem>,
+    msg_tx: &mpsc::Sender<WalFeederItem>,
+    budget: &ByteBudget,
+    cancel: &CancellationToken,
+) -> CoreResult<OversizedSendOutcome> {
+    let cap = budget.capacity();
+    if first_bytes > cap {
+        drop(slot);
+        return Err(CoreError::BudgetExceeded {
+            requested: first_bytes,
+            capacity: cap,
+        });
+    }
+
+    let (drain_tx, drain_rx) = tokio::sync::oneshot::channel();
+    slot.send(WalFeederItem::Drain(drain_tx));
+    if matches!(
+        await_worker_ack(drain_rx, cancel).await?,
+        OversizedSendOutcome::Closed
+    ) {
+        return Ok(OversizedSendOutcome::Closed);
+    }
+
+    let next_slot = match reserve_cancellable(msg_tx, cancel).await {
+        ReserveOutcome::Permit(permit) => permit,
+        ReserveOutcome::Closed => return Ok(OversizedSendOutcome::Closed),
+        ReserveOutcome::Cancelled => return Err(CoreError::Cancelled),
+    };
+    let chunk_permit = match budget.try_acquire(first_bytes)? {
+        Some(permit) => permit,
+        None => budget.acquire_cancellable(first_bytes, cancel).await?,
+    };
+    let (ack_tx, ack_rx) = tokio::sync::oneshot::channel();
+    next_slot.send(WalFeederItem::Chunk {
+        msgs: vec![first_msg],
+        permit: chunk_permit,
+        ack: Some(ack_tx),
+    });
+    await_worker_ack(ack_rx, cancel).await
+}
+
+async fn reserve_wal_feeder_slot<'a>(
+    msg_tx: &'a mpsc::Sender<WalFeederItem>,
+    cancel: &CancellationToken,
+) -> ReserveOutcome<'a, WalFeederItem> {
+    match msg_tx.try_reserve() {
+        Ok(permit) => ReserveOutcome::Permit(permit),
+        Err(mpsc::error::TrySendError::Closed(())) => ReserveOutcome::Closed,
+        Err(mpsc::error::TrySendError::Full(())) => reserve_cancellable(msg_tx, cancel).await,
+    }
+}
+
+async fn run_wal_feeder_loop(
+    mut wal_stream: PgWalByteStream,
+    target_lsn: u64,
+    msg_tx: &mpsc::Sender<WalFeederItem>,
+    budget: &ByteBudget,
+    raw_chunk_target_bytes: usize,
+    cancel: &CancellationToken,
+) -> CoreResult<()> {
+    let mut pending_msg: Option<PgWalMessage> = None;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(CoreError::Cancelled);
+        }
+        let slot = match reserve_wal_feeder_slot(msg_tx, cancel).await {
+            ReserveOutcome::Permit(permit) => permit,
+            ReserveOutcome::Closed => return Ok(()),
+            ReserveOutcome::Cancelled => return Err(CoreError::Cancelled),
+        };
+
+        let first_msg = match next_wal_feeder_message(
+            &mut wal_stream,
+            &mut pending_msg,
+            msg_tx,
+            cancel,
+        )
+        .await
+        {
+            FeederNext::Message(m) => m,
+            FeederNext::Stop => {
+                drop(slot);
+                return Ok(());
+            }
+            FeederNext::Error(err) => {
+                drop(slot);
+                return Err(err);
+            }
+        };
+        if first_msg.lsn > target_lsn {
+            drop(slot);
+            return Ok(());
+        }
+
+        let first_bytes = first_msg.payload.len().max(1);
+        if first_bytes > raw_chunk_target_bytes {
+            match send_oversized_wal_message(first_msg, first_bytes, slot, msg_tx, budget, cancel)
+                .await?
+            {
+                OversizedSendOutcome::Sent => continue,
+                OversizedSendOutcome::Closed => return Ok(()),
+            }
+        }
+
+        let polled = collect_ready_wal_messages(
+            &mut wal_stream,
+            first_msg,
+            target_lsn,
+            raw_chunk_target_bytes,
+            cancel,
+        );
+        pending_msg = polled.overflow_msg;
+        let chunk_permit = match budget.try_acquire(polled.chunk_bytes)? {
+            Some(permit) => permit,
+            None => {
+                budget
+                    .acquire_cancellable(polled.chunk_bytes, cancel)
+                    .await?
+            }
+        };
+        slot.send(WalFeederItem::Chunk {
+            msgs: polled.msgs,
+            permit: chunk_permit,
+            ack: None,
+        });
+        if let Some(err) = polled.deferred_err {
+            return Err(err);
+        }
+        if polled.stream_eof {
+            return Ok(());
+        }
+    }
+}
+
 #[expect(clippy::too_many_arguments)]
 async fn run_wal_stream_decoder(
-    mut wal_stream: PgWalByteStream,
+    wal_stream: PgWalByteStream,
     target_lsn: u64,
     decoder: WalCdcBatchDecoder,
     budget: Arc<ByteBudget>,
@@ -1359,7 +1579,7 @@ async fn run_wal_stream_decoder(
     msg_channel_cap: usize,
     raw_chunk_target_bytes: usize,
 ) -> CoreResult<()> {
-    let (msg_tx, msg_rx) = mpsc::channel::<(Vec<PgWalMessage>, BudgetPermit)>(msg_channel_cap);
+    let (msg_tx, msg_rx) = mpsc::channel::<WalFeederItem>(msg_channel_cap);
     let worker_cancel = cancel.child_token();
     let handle = tokio::runtime::Handle::current();
 
@@ -1377,78 +1597,17 @@ async fn run_wal_stream_decoder(
         )
     });
 
-    let mut feeder_err: Option<CoreError> = None;
-    let mut pending_msg: Option<PgWalMessage> = None;
-    loop {
-        if cancel.is_cancelled() {
-            feeder_err = Some(CoreError::Cancelled);
-            break;
-        }
-        let slot = match msg_tx.try_reserve() {
-            Ok(permit) => permit,
-            Err(mpsc::error::TrySendError::Closed(())) => break,
-            Err(mpsc::error::TrySendError::Full(())) => {
-                match reserve_cancellable(&msg_tx, cancel).await {
-                    ReserveOutcome::Permit(permit) => permit,
-                    ReserveOutcome::Closed => break,
-                    ReserveOutcome::Cancelled => {
-                        feeder_err = Some(CoreError::Cancelled);
-                        break;
-                    }
-                }
-            }
-        };
+    let feeder_res = run_wal_feeder_loop(
+        wal_stream,
+        target_lsn,
+        &msg_tx,
+        &budget,
+        raw_chunk_target_bytes,
+        cancel,
+    )
+    .await;
 
-        let first_msg =
-            match next_wal_feeder_message(&mut wal_stream, &mut pending_msg, &msg_tx, cancel).await
-            {
-                FeederNext::Message(m) => m,
-                FeederNext::Stop => {
-                    drop(slot);
-                    break;
-                }
-                FeederNext::Error(err) => {
-                    drop(slot);
-                    feeder_err = Some(err);
-                    break;
-                }
-            };
-        if first_msg.lsn > target_lsn {
-            drop(slot);
-            break;
-        }
-
-        let polled = collect_ready_wal_messages(
-            &mut wal_stream,
-            first_msg,
-            target_lsn,
-            raw_chunk_target_bytes,
-            cancel,
-        );
-        pending_msg = polled.overflow_msg;
-        let permit_res = match budget.try_acquire(polled.chunk_bytes) {
-            Ok(Some(permit)) => Ok(permit),
-            Ok(None) => budget.acquire_cancellable(polled.chunk_bytes, cancel).await,
-            Err(err) => Err(err),
-        };
-        match permit_res {
-            Ok(chunk_permit) => slot.send((polled.msgs, chunk_permit)),
-            Err(err) => {
-                drop(slot);
-                feeder_err = Some(err);
-                break;
-            }
-        }
-        if let Some(err) = polled.deferred_err {
-            feeder_err = Some(err);
-            break;
-        }
-        if polled.stream_eof {
-            break;
-        }
-    }
-
-    if let Some(err) = feeder_err {
+    if let Err(err) = feeder_res {
         worker_cancel.cancel();
         drop(msg_tx);
         let _ = worker_handle.await;

@@ -746,3 +746,94 @@ async fn wal_update_pk_change_emits_tombstone_and_upsert_in_order() {
     assert!(!deleted.value(1), "new PK must emit live upsert second");
     assert_eq!(budget.stats().in_use, 0);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn oversized_first_msg_under_tight_budget_drains_without_deadlock_or_budget_exceeded() {
+    // Tight budget where `raw_chunk_target_bytes` (~1 KiB) is much smaller than individual
+    // large WAL messages (~5 KiB), and two large messages cannot fit in budget simultaneously.
+    const BUDGET_BYTES: usize = 8 * 1024;
+    const LARGE_PAYLOAD_BYTES: usize = 5 * 1024;
+    const SMALL_PAYLOAD_BYTES: usize = 128;
+
+    let meta = build_table_meta("wal_tight_oversized", 20, LARGE_PAYLOAD_BYTES);
+    let table_id = meta.id.clone();
+    let rel_id = 91u32;
+    let small_pad = "s".repeat(SMALL_PAYLOAD_BYTES);
+    let large_pad = "L".repeat(LARGE_PAYLOAD_BYTES);
+
+    let mut msgs = vec![relation_msg(rel_id, "wal_tight_oversized", 0x1000)];
+    let mut expected_rows = 0usize;
+    let mut lsn = 0x1000u64;
+    for i in 0..24usize {
+        lsn += 16;
+        let payload = if i % 3 == 1 {
+            format!("big-{i:02}-{large_pad}").into_bytes()
+        } else {
+            format!("sml-{i:02}-{small_pad}").into_bytes()
+        };
+        msgs.push(PgWalMessage {
+            lsn,
+            payload: encode_pgoutput_insert(
+                rel_id,
+                &[
+                    PgTupleColumn::Text((i + 1).to_string().into_bytes()),
+                    PgTupleColumn::Text(payload),
+                ],
+            ),
+        });
+        expected_rows += 1;
+    }
+
+    let backend = Arc::new(SyntheticWalBackend {
+        tables: vec![meta],
+        snapshot_wire: vec![Arc::from(Vec::new())],
+        wal_messages: vec![Arc::from(msgs)],
+        snapshot_lsn: 0x1000,
+        target_lsn: lsn,
+        inject_stream_err_at: None,
+    });
+    let source = PostgresSource::new(backend).with_config(PostgresConfig {
+        target_partitions: 1,
+        target_batch_bytes: 2 * 1024,
+        channel_capacity: 2,
+        ..PostgresConfig::default()
+    });
+
+    let budget = Arc::new(ByteBudget::new(BUDGET_BYTES).expect("budget"));
+    let ctx = Ctx::new(
+        RunId::new("wal-tight-oversized-first-msg"),
+        Arc::clone(&budget),
+        CancellationToken::new(),
+    );
+    let projection = Projection::new(vec!["id".to_owned(), "payload".to_owned()]).expect("proj");
+    let mut wal_cfg = WalCdcConfig::new("tight_oversized_slot", "test_pub");
+    wal_cfg.initial_snapshot_mode = InitialSnapshotMode::Never;
+
+    let batches: Vec<RecordBatch> = tokio::time::timeout(Duration::from_secs(10), async {
+        let (stream, _summary) = source
+            .read_wal_cdc(&ctx, &table_id, &projection, &wal_cfg, Some(0x1000))
+            .await?;
+        stream.try_collect().await
+    })
+    .await
+    .expect("interleaved oversized WAL messages must not deadlock under tight budget")
+    .expect("interleaved oversized WAL messages must not trigger spurious BudgetExceeded");
+
+    let mut seen_ids = Vec::with_capacity(expected_rows);
+    for batch in batches {
+        let ids = batch
+            .column_by_name("id")
+            .expect("id")
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("Int64Array");
+        for row in 0..ids.len() {
+            seen_ids.push(ids.value(row));
+        }
+    }
+
+    let expected_ids: Vec<i64> = (1..=i64::try_from(expected_rows).expect("i64")).collect();
+    assert_eq!(seen_ids, expected_ids);
+    assert!(budget.stats().peak_in_use <= BUDGET_BYTES);
+    assert_eq!(budget.stats().in_use, 0);
+}
