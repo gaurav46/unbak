@@ -1709,7 +1709,6 @@ export function PipelinesRunsScreen({
         pipelineFilter={pipelineFilter}
         onChangePipelineFilter={updatePipelineFilter}
         effectiveSelectedRunId={effectiveSelectedRunId}
-        hasControlledRunSelection={Boolean(onSelectRun)}
         onSelectRun={selectRun}
         externalRunSelection={externalRunSelection}
         onActiveRunIdChange={setActiveRunId}
@@ -2962,7 +2961,6 @@ interface RunsHistorySectionProps {
   pipelineFilter: string;
   onChangePipelineFilter: (next: string) => void;
   effectiveSelectedRunId: string | null;
-  hasControlledRunSelection: boolean;
   onSelectRun: (runId: string | null) => void;
   externalRunSelection: ExternalRunSelectionRequest | null;
   onActiveRunIdChange: (runId: string | null) => void;
@@ -2988,7 +2986,6 @@ const RunsHistorySection = memo(function RunsHistorySection({
   pipelineFilter,
   onChangePipelineFilter,
   effectiveSelectedRunId,
-  hasControlledRunSelection,
   onSelectRun,
   externalRunSelection,
   onActiveRunIdChange,
