@@ -925,21 +925,23 @@ fn offset_to_usize<O: OffsetSizeTrait>(offset: O, col_name: &str) -> Result<usiz
 
 #[cold]
 #[inline(never)]
-fn write_varlen_slice_long(slice: &[u8], out: &mut Vec<u8>) {
-    write_leb128_u64(slice.len() as u64, out);
+fn write_varlen_slice_long(slice: &[u8], label: &'static str, out: &mut Vec<u8>) -> Result<()> {
+    write_leb128_u64(usize_to_u64(slice.len(), label)?, out);
     out.extend_from_slice(slice);
+    Ok(())
 }
 
 #[inline]
-fn write_varlen_slice_reserved(slice: &[u8], out: &mut Vec<u8>) {
+fn write_varlen_slice_reserved(slice: &[u8], label: &'static str, out: &mut Vec<u8>) -> Result<()> {
     let len = slice.len();
     if let Ok(short_len) = u8::try_from(len)
         && short_len < 0x80
     {
         out.push(short_len);
         out.extend_from_slice(slice);
+        Ok(())
     } else {
-        write_varlen_slice_long(slice, out);
+        write_varlen_slice_long(slice, label, out)
     }
 }
 
@@ -1668,7 +1670,7 @@ fn write_varlen_column_bounded<T: ByteArrayType>(
                     let Some(slice) = data.get(prev..end) else {
                         return Err(invalid_varlen_offset_err(col.name).into());
                     };
-                    write_varlen_slice_reserved(slice, out);
+                    write_varlen_slice_reserved(slice, label, out)?;
                     prev = end;
                 }
             } else {
@@ -1679,7 +1681,7 @@ fn write_varlen_column_bounded<T: ByteArrayType>(
                         let Some(slice) = data.get(prev..end) else {
                             return Err(invalid_varlen_offset_err(col.name).into());
                         };
-                        write_varlen_slice_reserved(slice, out);
+                        write_varlen_slice_reserved(slice, label, out)?;
                     } else {
                         out.push(0u8);
                     }
@@ -1699,7 +1701,7 @@ fn write_varlen_column_bounded<T: ByteArrayType>(
                     let Some(slice) = data.get(prev..end) else {
                         return Err(invalid_varlen_offset_err(col.name).into());
                     };
-                    write_varlen_slice_reserved(slice, out);
+                    write_varlen_slice_reserved(slice, label, out)?;
                 } else {
                     out.push(0u8);
                 }
@@ -1714,7 +1716,7 @@ fn write_varlen_column_bounded<T: ByteArrayType>(
             let Some(slice) = data.get(prev..end) else {
                 return Err(invalid_varlen_offset_err(col.name).into());
             };
-            write_varlen_slice_reserved(slice, out);
+            write_varlen_slice_reserved(slice, label, out)?;
             prev = end;
         }
     }
