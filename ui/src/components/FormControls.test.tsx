@@ -393,6 +393,34 @@ describe('FormControls', () => {
     );
   });
 
+  it('omits the label span in ActionButton when children is omitted or empty string, while rendering numeric 0', () => {
+    const { rerender } = render(
+      <ActionButton
+        tone="outlined"
+        iconOnly
+        aria-label="More options"
+        icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
+      />,
+    );
+    const omittedBtn = screen.getByRole('button', { name: 'More options' });
+    expect(omittedBtn.querySelector('span')).toBeNull();
+
+    rerender(
+      <ActionButton
+        tone="outlined"
+        iconOnly
+        aria-label="More options"
+        icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
+      >
+        {''}
+      </ActionButton>,
+    );
+    expect(screen.getByRole('button', { name: 'More options' }).querySelector('span')).toBeNull();
+
+    rerender(<ActionButton tone="outlined">{0}</ActionButton>);
+    expect(screen.getByRole('button', { name: '0' }).querySelector('span')).toHaveTextContent('0');
+  });
+
   it('keeps ActionButton and OutlinedButton focusable with aria-disabled="true", aria-describedby, visible focus/hover tooltip, and activation blocking when disabled with disabledReason', async () => {
     const user = userEvent.setup();
     const onStart = vi.fn();

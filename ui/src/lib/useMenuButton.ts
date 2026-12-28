@@ -5,12 +5,17 @@ import {
   useState,
   type Dispatch,
   type KeyboardEvent as ReactKeyboardEvent,
+  type MouseEvent as ReactMouseEvent,
   type RefObject,
   type SetStateAction,
 } from 'react';
 import { useDismissiblePopover } from './useDismissiblePopover';
 
 const FOCUSABLE_MENU_ITEM_SELECTOR = '[role="menuitem"]:not([disabled])';
+
+function isTriggerDisabled(trigger: HTMLButtonElement | null): boolean {
+  return Boolean(trigger && (trigger.disabled || trigger.getAttribute('aria-disabled') === 'true'));
+}
 
 export interface UseMenuButtonOptions {
   /** Optional external ref callback forwarded whenever the trigger element mounts or unmounts. */
@@ -25,7 +30,7 @@ export interface UseMenuButtonResult {
   triggerRef: RefObject<HTMLButtonElement | null>;
   setTriggerRef: (el: HTMLButtonElement | null) => void;
   menuRef: RefObject<HTMLDivElement | null>;
-  handleTriggerClick: () => void;
+  handleTriggerClick: (event?: ReactMouseEvent<HTMLButtonElement>) => void;
   handleTriggerKeyDown: (event: ReactKeyboardEvent<HTMLButtonElement>) => void;
   handleMenuKeyDown: (event: ReactKeyboardEvent<HTMLDivElement>) => void;
 }
@@ -99,17 +104,17 @@ export function useMenuButton(options: UseMenuButtonOptions = {}): UseMenuButton
     },
   });
 
-  const handleTriggerClick = useCallback(() => {
+  const handleTriggerClick = useCallback((event?: ReactMouseEvent<HTMLButtonElement>) => {
+    if (isTriggerDisabled(event?.currentTarget ?? triggerRef.current)) {
+      return;
+    }
     focusTargetOnOpenRef.current = 'first';
     setOpen((prev) => !prev);
   }, []);
 
   const handleTriggerKeyDown = useCallback(
     (event: ReactKeyboardEvent<HTMLButtonElement>) => {
-      if (
-        event.currentTarget.disabled ||
-        event.currentTarget.getAttribute('aria-disabled') === 'true'
-      ) {
+      if (isTriggerDisabled(event.currentTarget)) {
         return;
       }
       if (event.key === 'ArrowDown') {

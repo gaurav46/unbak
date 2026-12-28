@@ -389,11 +389,15 @@ describe('useMenuButton', () => {
     expect(screen.queryByRole('menu', { name: 'Test actions' })).not.toBeInTheDocument();
   });
 
-  it('does not open the menu on ArrowDown or ArrowUp when the trigger has aria-disabled="true" or disabled', async () => {
+  it('does not open the menu on click, ArrowDown, or ArrowUp when the trigger has aria-disabled="true" or disabled', async () => {
     const user = userEvent.setup();
     const { rerender } = render(<MenuButtonHarness triggerAriaDisabled />);
 
     const trigger = screen.getByRole('button', { name: 'Actions' });
+    await user.click(trigger);
+    expect(screen.queryByRole('menu', { name: 'Test actions' })).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+
     trigger.focus();
     expect(trigger).toHaveFocus();
 
@@ -406,6 +410,7 @@ describe('useMenuButton', () => {
     expect(trigger).toHaveAttribute('aria-expanded', 'false');
 
     rerender(<MenuButtonHarness triggerDisabled />);
+    fireEvent.click(trigger);
     fireEvent.keyDown(trigger, { key: 'ArrowDown' });
     fireEvent.keyDown(trigger, { key: 'ArrowUp' });
     expect(screen.queryByRole('menu', { name: 'Test actions' })).not.toBeInTheDocument();
