@@ -5313,9 +5313,11 @@ function PolicyVersionEditor({
               environment={policy.environment}
               tableRule={paramRule}
               columnRule={activeParamColumn}
-              catalogColumns={catalogTableByKey
-                .get(tableKey(paramRule))
-                ?.columns.map((c) => ({ name: c.name, dataType: c.logical_type }))}
+              catalogColumns={catalogTableByKey.get(tableKey(paramRule))?.columns.map((c) => ({
+                name: c.name,
+                dataType: c.logical_type,
+                classification: (c.classification_label as ClassificationLabel | null) ?? null,
+              }))}
               catalogClassifications={paramCatalogClassifications}
               presets={transformPresets}
               presetsQueryStatus={presetsQueryStatus}
@@ -5353,9 +5355,11 @@ function PolicyVersionEditor({
               environment={policy.environment}
               tableRule={overrideRule}
               columnRule={activeOverrideColumn}
-              catalogColumns={catalogTableByKey
-                .get(tableKey(overrideRule))
-                ?.columns.map((c) => ({ name: c.name, dataType: c.logical_type }))}
+              catalogColumns={catalogTableByKey.get(tableKey(overrideRule))?.columns.map((c) => ({
+                name: c.name,
+                dataType: c.logical_type,
+                classification: (c.classification_label as ClassificationLabel | null) ?? null,
+              }))}
               catalogClassifications={overrideCatalogClassifications}
               presets={transformPresets}
               presetsQueryStatus={presetsQueryStatus}
@@ -6504,6 +6508,7 @@ function TableRuleEditor({
                 catalogColumns={catalog?.columns.map((c) => ({
                   name: c.name,
                   dataType: c.logical_type,
+                  classification: (c.classification_label as ClassificationLabel | null) ?? null,
                 }))}
                 presets={transformPresets}
                 presetsQueryStatus={presetsQueryStatus}
