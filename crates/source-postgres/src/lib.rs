@@ -47,10 +47,11 @@ pub use type_mapper::{
 };
 pub use wal_cdc::{
     CDC_IS_DELETED_COLUMN, CDC_VERSION_COLUMN, DEFAULT_SLOT_LAG_WARNING_BYTES, InitialSnapshotMode,
-    MAX_WAL_COLUMNS, MAX_WAL_MESSAGE_BYTES, PgOutputColumn, PgOutputMessage, PgTupleColumn,
-    PgWalByteStream, PgWalMessage, WalCdcBatchDecoder, WalCdcConfig, WalPreflightReport,
-    WalRunSummary, WalSlotInfo, WalStreamRequest, attach_cdc_metadata_columns,
-    build_wal_cdc_arrow_schema, decode_pgoutput_message,
+    MAX_PG_SNAPSHOT_NAME_LEN, MAX_WAL_COLUMNS, MAX_WAL_MESSAGE_BYTES, MAX_WAL_RELATIONS,
+    PgOutputColumn, PgOutputMessage, PgTupleColumn, PgWalByteStream, PgWalMessage,
+    WalCdcBatchDecoder, WalCdcConfig, WalPreflightReport, WalRunSummary, WalSlotInfo,
+    WalStreamRequest, attach_cdc_metadata_columns, build_wal_cdc_arrow_schema,
+    decode_pgoutput_message, validate_pg_snapshot_name,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use wal_cdc::{

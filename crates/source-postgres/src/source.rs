@@ -68,7 +68,7 @@ use crate::query::{
 use crate::wal_cdc::{
     InitialSnapshotMode, PgWalByteStream, PgWalMessage, WalCdcBatchDecoder, WalCdcConfig,
     WalPreflightReport, WalRunSummary, WalSlotInfo, WalStreamRequest, attach_cdc_metadata_columns,
-    build_wal_cdc_arrow_schema,
+    build_wal_cdc_arrow_schema, validate_pg_snapshot_name,
 };
 
 /// Default target number of deterministic key-range partitions per table.
@@ -163,6 +163,28 @@ pub struct CopyRequest {
     pub parsed_predicate: Option<ParsedPredicate>,
     /// Optional row cap (used for [`Source::sample`]).
     pub limit: Option<usize>,
+    /// Optional exported PostgreSQL transaction snapshot identifier (`SET TRANSACTION SNAPSHOT`)
+    /// binding initial WAL CDC `COPY` snapshots to the exact replication slot creation point.
+    pub snapshot_name: Option<String>,
+}
+
+impl CopyRequest {
+    /// Return the validated `SET TRANSACTION SNAPSHOT '<snapshot_name>'` SQL statement when this
+    /// request is bound to an exported PostgreSQL replication slot snapshot.
+    ///
+    /// Live [`PostgresBackend`] drivers MUST execute this inside a `BEGIN TRANSACTION ISOLATION
+    /// LEVEL REPEATABLE READ READ ONLY` transaction before running [`CopyQuery::sql`] so the
+    /// initial snapshot is strictly consistent with the slot's `consistent_point_lsn`.
+    ///
+    /// # Errors
+    /// Returns [`PgSourceError::InvalidIdentifier`] if `snapshot_name` fails strict validation.
+    pub fn set_transaction_snapshot_sql(&self) -> PgResult<Option<String>> {
+        let Some(ref name) = self.snapshot_name else {
+            return Ok(None);
+        };
+        validate_pg_snapshot_name(name)?;
+        Ok(Some(format!("SET TRANSACTION SNAPSHOT '{name}'")))
+    }
 }
 
 /// Pluggable PostgreSQL transport backend for [`PostgresSource`].
@@ -469,12 +491,28 @@ impl PostgresSource {
         limit: Option<usize>,
         checkpoint: Option<&PartitionCheckpoint>,
     ) -> CoreResult<SendableBatchStream> {
+        self.stream_copy_with_checkpoint_and_snapshot(ctx, selection, spec, limit, checkpoint, None)
+            .await
+    }
+
+    async fn stream_copy_with_checkpoint_and_snapshot(
+        &self,
+        ctx: &Ctx,
+        selection: &Selection,
+        spec: Option<&PartitionSpec>,
+        limit: Option<usize>,
+        checkpoint: Option<&PartitionCheckpoint>,
+        snapshot_name: Option<&str>,
+    ) -> CoreResult<SendableBatchStream> {
         if ctx.is_cancelled() {
             return Err(CoreError::Cancelled);
         }
 
         if let Some(cp) = checkpoint {
             cp.validate()?;
+        }
+        if let Some(name) = snapshot_name {
+            validate_pg_snapshot_name(name).map_err(CoreError::from)?;
         }
 
         let cached_catalog = self.cached_catalog(ctx).await?;
@@ -520,6 +558,7 @@ impl PostgresSource {
                 track_ctid,
                 order_by,
                 limit,
+                snapshot_name,
             )
             .await?;
 
@@ -559,6 +598,7 @@ impl PostgresSource {
         include_ctid: bool,
         order_by: Option<&str>,
         limit: Option<usize>,
+        snapshot_name: Option<&str>,
     ) -> CoreResult<PgCopyByteStream> {
         let (query, parsed_predicate) = build_copy_query_with_ctid(
             table_meta,
@@ -580,6 +620,7 @@ impl PostgresSource {
             include_ctid,
             parsed_predicate,
             limit,
+            snapshot_name: snapshot_name.map(str::to_owned),
         };
 
         match self.backend.copy_to_stdout_stream(ctx, copy_req).await {
@@ -612,6 +653,7 @@ impl PostgresSource {
                     include_ctid,
                     parsed_predicate: fallback_pred,
                     limit,
+                    snapshot_name: snapshot_name.map(str::to_owned),
                 };
                 self.backend
                     .copy_to_stdout_stream(ctx, fallback_req)
@@ -778,8 +820,16 @@ impl PostgresSource {
         let target_lsn = slot_info.current_wal_lsn.max(wal_start_lsn);
 
         let snapshot_stream = if perform_snapshot {
-            let selection = Selection::new(table.clone(), resolved_projection.clone());
-            Some(self.stream_copy(ctx, &selection, None, None).await?)
+            Some(
+                self.open_wal_initial_snapshot(
+                    ctx,
+                    table,
+                    &resolved_projection,
+                    &cdc.replication_slot,
+                    slot_info.snapshot_name.as_deref(),
+                )
+                .await?,
+            )
         } else {
             None
         };
@@ -829,6 +879,34 @@ impl PostgresSource {
             ctx.cancel().clone(),
         );
         Ok((stream_out, summary))
+    }
+
+    async fn open_wal_initial_snapshot(
+        &self,
+        ctx: &Ctx,
+        table: &TableId,
+        resolved_projection: &Projection,
+        replication_slot: &str,
+        snapshot_name: Option<&str>,
+    ) -> CoreResult<SendableBatchStream> {
+        let snapshot_name = snapshot_name.ok_or_else(|| {
+            CoreError::from(PgSourceError::WalPreflightFailed {
+                reason: format!(
+                    "initial WAL CDC snapshot for slot `{replication_slot}` requires an exported PostgreSQL transaction snapshot (`SET TRANSACTION SNAPSHOT`); recreate the slot or set `initial_snapshot_mode = never`"
+                ),
+            })
+        })?;
+        validate_pg_snapshot_name(snapshot_name).map_err(CoreError::from)?;
+        let selection = Selection::new(table.clone(), resolved_projection.clone());
+        self.stream_copy_with_checkpoint_and_snapshot(
+            ctx,
+            &selection,
+            None,
+            None,
+            None,
+            Some(snapshot_name),
+        )
+        .await
     }
 
     /// Advance the PostgreSQL replication slot's confirmed flush LSN.
@@ -986,19 +1064,20 @@ impl WalCdcStreamTask {
                 break;
             }
             match self.decoder.push_message(&msg, &self.cancel).await {
-                Ok(Some((batch, max_lsn))) => {
-                    if let Some(ref t) = self.tracker {
-                        t.record_source_batch_cursor(CheckpointCursor::PgWalLsn {
-                            lsn: max_lsn.max(1),
-                        });
-                    }
-                    if send_cancellable(&self.tx, &self.cancel, Ok(batch)).await
-                        != SendOutcome::Sent
-                    {
-                        return;
+                Ok(batches) => {
+                    for (batch, max_lsn) in batches {
+                        if let Some(ref t) = self.tracker {
+                            t.record_source_batch_cursor(CheckpointCursor::PgWalLsn {
+                                lsn: max_lsn.max(1),
+                            });
+                        }
+                        if send_cancellable(&self.tx, &self.cancel, Ok(batch)).await
+                            != SendOutcome::Sent
+                        {
+                            return;
+                        }
                     }
                 }
-                Ok(None) => {}
                 Err(err) => {
                     let _ =
                         send_cancellable(&self.tx, &self.cancel, Err(CoreError::from(err))).await;
@@ -2196,8 +2275,13 @@ impl PostgresBackend for InMemoryPostgresBackend {
             return Err(PgSourceError::Core(CoreError::Cancelled));
         }
 
+        let snapshot_sql = request.set_transaction_snapshot_sql()?;
+
         // Record executed SQL without holding the lock across any `.await`.
         if let Ok(mut log) = self.executed_queries.lock() {
+            if let Some(stmt) = snapshot_sql {
+                log.push(stmt);
+            }
             log.push(request.query.sql().to_owned());
         }
 
@@ -3370,6 +3454,7 @@ mod tests {
             include_ctid: false,
             parsed_predicate: None,
             limit: None,
+            snapshot_name: None,
         };
         assert!(matches!(
             backend

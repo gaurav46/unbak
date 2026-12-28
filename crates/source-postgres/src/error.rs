@@ -158,6 +158,28 @@ pub enum PgSourceError {
         /// Static operation name.
         operation: &'static str,
     },
+
+    /// Encountered an unchanged `TOASTed` column (`'u'`) in a `pgoutput` tuple without a concrete
+    /// value, which cannot be safely materialized without overwriting existing downstream data.
+    #[error(
+        "pgoutput tuple for table `{table}` column `{column}` contains an unchanged TOASTed value ('u'); configure `ALTER TABLE {table} REPLICA IDENTITY FULL` or exclude the TOASTed column from the projection"
+    )]
+    UnchangedToastColumn {
+        /// Schema-qualified table identifier.
+        table: String,
+        /// Projected column name.
+        column: String,
+    },
+
+    /// Received a `TRUNCATE` WAL message for a tracked CDC table, which cannot be represented as
+    /// row-level tombstones without an initial snapshot resync.
+    #[error(
+        "pgoutput TRUNCATE received for tracked table `{table}`; reset the LSN checkpoint and run a fresh initial snapshot to stay consistent"
+    )]
+    UnsupportedWalTruncate {
+        /// Schema-qualified table identifier.
+        table: String,
+    },
 }
 
 impl From<PgSourceError> for CoreError {

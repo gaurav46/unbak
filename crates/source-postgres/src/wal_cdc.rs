@@ -34,6 +34,33 @@ pub const MAX_WAL_COLUMNS: usize = 1_600;
 /// Maximum length in bytes of a single `pgoutput` wire message (`64 MiB`).
 pub const MAX_WAL_MESSAGE_BYTES: usize = 64 * 1024 * 1024;
 
+/// Maximum number of distinct PostgreSQL relation OIDs cached by a single [`WalCdcBatchDecoder`].
+pub const MAX_WAL_RELATIONS: usize = 4_096;
+
+/// Maximum byte length of a PostgreSQL exported transaction snapshot identifier (`SET TRANSACTION
+/// SNAPSHOT`).
+pub const MAX_PG_SNAPSHOT_NAME_LEN: usize = 64;
+
+/// Validate a PostgreSQL exported transaction snapshot identifier (`00000003-00000001-1`) before
+/// interpolating it into `SET TRANSACTION SNAPSHOT '<name>'`.
+///
+/// # Errors
+/// Returns [`PgSourceError::InvalidIdentifier`] if `snapshot_name` is empty, exceeds
+/// [`MAX_PG_SNAPSHOT_NAME_LEN`], or contains characters outside `[0-9A-Fa-f-]`.
+pub fn validate_pg_snapshot_name(snapshot_name: &str) -> PgResult<()> {
+    if snapshot_name.is_empty()
+        || snapshot_name.len() > MAX_PG_SNAPSHOT_NAME_LEN
+        || !snapshot_name
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() || b == b'-')
+    {
+        return Err(PgSourceError::InvalidIdentifier {
+            reason: "PostgreSQL snapshot_name must be 1..=64 characters of [0-9A-Fa-f-]",
+        });
+    }
+    Ok(())
+}
+
 /// Synthetic CDC metadata column recording the monotonic LSN version (`Int64`).
 pub const CDC_VERSION_COLUMN: &str = "_version";
 
@@ -698,15 +725,17 @@ pub struct WalCdcBatchDecoder {
     cdc_schema: SchemaRef,
     /// Projected column names (excluding synthetic `_version` / `_is_deleted`).
     projected_columns: Vec<String>,
-    /// Active relation metadata keyed by PostgreSQL relation OID.
+    /// Indices into `projected_columns` that belong to the table's primary key.
+    primary_key_indices: Vec<usize>,
+    /// Active relation metadata keyed by PostgreSQL relation OID (capped at [`MAX_WAL_RELATIONS`]).
     relations: BTreeMap<u32, RelationBinding>,
     /// Buffered decoded rows awaiting flush into an Arrow `RecordBatch`.
     buffered_rows: Vec<DecodedWalRow>,
     /// Estimated byte size of `buffered_rows`.
     buffered_bytes: usize,
-    /// Target flush threshold in bytes.
+    /// Target flush threshold in bytes (clamped to `budget.capacity()`).
     target_batch_bytes: usize,
-    /// Last LSN observed among buffered rows.
+    /// Maximum LSN observed among buffered rows.
     last_buffered_lsn: Option<u64>,
     /// Shared worker `ByteBudget` enforcing bounded WAL memory.
     budget: Arc<ByteBudget>,
@@ -741,15 +770,22 @@ impl WalCdcBatchDecoder {
             .iter()
             .map(|f| f.name().clone())
             .collect();
+        let primary_key_indices: Vec<usize> = primary_key
+            .iter()
+            .filter_map(|pk| projected_columns.iter().position(|col| col == pk))
+            .collect();
         let cdc_schema = build_wal_cdc_arrow_schema(projected_schema, primary_key);
+        let budget_cap = budget.capacity().max(1);
+        let effective_target = target_batch_bytes.max(1).min(budget_cap);
         Self {
             table,
             cdc_schema,
             projected_columns,
+            primary_key_indices,
             relations: BTreeMap::new(),
             buffered_rows: Vec::new(),
             buffered_bytes: 0,
-            target_batch_bytes: target_batch_bytes.max(1024),
+            target_batch_bytes: effective_target,
             last_buffered_lsn: None,
             budget,
             held_permits: Vec::new(),
@@ -762,17 +798,17 @@ impl WalCdcBatchDecoder {
         Arc::clone(&self.cdc_schema)
     }
 
-    /// Feed a single raw [`PgWalMessage`]. Returns `Some((batch, max_lsn))` when the batch reaches
-    /// `target_batch_bytes`.
+    /// Feed a single raw [`PgWalMessage`]. Returns any flushed `(RecordBatch, max_lsn)` batches
+    /// (zero, one, or more when budget pressure or PK-updating `UPDATE`s trigger an immediate flush).
     ///
     /// # Errors
-    /// Returns [`PgSourceError`] if wire decoding, budget acquisition, cancellation, or Arrow
-    /// conversion fails.
+    /// Returns [`PgSourceError`] if wire decoding, budget acquisition, cancellation, `TRUNCATE` on
+    /// the tracked table, unchanged `TOAST` column materialization, or Arrow conversion fails.
     pub async fn push_message(
         &mut self,
         msg: &PgWalMessage,
         cancel: &CancellationToken,
-    ) -> PgResult<Option<(RecordBatch, u64)>> {
+    ) -> PgResult<Vec<(RecordBatch, u64)>> {
         let decoded = decode_pgoutput_message(&msg.payload)?;
         match decoded {
             PgOutputMessage::Relation {
@@ -782,6 +818,16 @@ impl WalCdcBatchDecoder {
                 columns,
                 ..
             } => {
+                if !self.relations.contains_key(&relation_id)
+                    && self.relations.len() >= MAX_WAL_RELATIONS
+                {
+                    return Err(PgSourceError::LimitExceeded {
+                        offset: 0,
+                        reason: format!(
+                            "pgoutput relation cache exceeded maximum of {MAX_WAL_RELATIONS} entries"
+                        ),
+                    });
+                }
                 let rel_table = TableId::new(namespace, name);
                 let col_indices = self
                     .projected_columns
@@ -795,31 +841,62 @@ impl WalCdcBatchDecoder {
                         col_indices,
                     },
                 );
-                Ok(None)
+                Ok(Vec::new())
             }
             PgOutputMessage::Insert { relation_id, tuple } => {
-                self.buffer_tuple(relation_id, &tuple, msg.lsn, false, cancel)
+                self.buffer_tuple(relation_id, &tuple, None, msg.lsn, false, cancel)
                     .await
             }
             PgOutputMessage::Update {
                 relation_id,
+                old_tuple,
                 new_tuple,
                 ..
             } => {
-                self.buffer_tuple(relation_id, &new_tuple, msg.lsn, false, cancel)
-                    .await
+                let mut batches = Vec::new();
+                if let Some(ref old) = old_tuple
+                    && self.primary_key_changed(relation_id, old, &new_tuple)
+                {
+                    // Emit a delete tombstone for the old primary key before upserting the new key.
+                    batches.extend(
+                        self.buffer_tuple(relation_id, old, None, msg.lsn, true, cancel)
+                            .await?,
+                    );
+                }
+                batches.extend(
+                    self.buffer_tuple(
+                        relation_id,
+                        &new_tuple,
+                        old_tuple.as_deref(),
+                        msg.lsn,
+                        false,
+                        cancel,
+                    )
+                    .await?,
+                );
+                Ok(batches)
             }
             PgOutputMessage::Delete {
                 relation_id,
                 old_tuple,
                 ..
             } => {
-                self.buffer_tuple(relation_id, &old_tuple, msg.lsn, true, cancel)
+                self.buffer_tuple(relation_id, &old_tuple, None, msg.lsn, true, cancel)
                     .await
             }
-            PgOutputMessage::Begin { .. }
-            | PgOutputMessage::Commit { .. }
-            | PgOutputMessage::Truncate { .. } => Ok(None),
+            PgOutputMessage::Truncate { relation_ids, .. } => {
+                if relation_ids.iter().any(|rel_id| {
+                    self.relations
+                        .get(rel_id)
+                        .is_some_and(|binding| binding.table == self.table)
+                }) {
+                    return Err(PgSourceError::UnsupportedWalTruncate {
+                        table: self.table.to_string(),
+                    });
+                }
+                Ok(Vec::new())
+            }
+            PgOutputMessage::Begin { .. } | PgOutputMessage::Commit { .. } => Ok(Vec::new()),
         }
     }
 
@@ -834,19 +911,52 @@ impl WalCdcBatchDecoder {
         self.flush_buffered()
     }
 
+    fn primary_key_changed(
+        &self,
+        relation_id: u32,
+        old_tuple: &[PgTupleColumn],
+        new_tuple: &[PgTupleColumn],
+    ) -> bool {
+        if self.primary_key_indices.is_empty() {
+            return false;
+        }
+        let Some(binding) = self.relations.get(&relation_id) else {
+            return false;
+        };
+        if binding.table != self.table {
+            return false;
+        }
+        self.primary_key_indices.iter().any(|&proj_idx| {
+            let Some(tuple_idx) = binding.col_indices.get(proj_idx).and_then(|opt| *opt) else {
+                return false;
+            };
+            let old_val = old_tuple.get(tuple_idx);
+            let new_val = new_tuple.get(tuple_idx);
+            // Only treat concrete differing values as a PK change (ignore Null/UnchangedToast).
+            matches!(
+                (old_val, new_val),
+                (
+                    Some(PgTupleColumn::Text(_) | PgTupleColumn::Binary(_)),
+                    Some(PgTupleColumn::Text(_) | PgTupleColumn::Binary(_))
+                )
+            ) && old_val != new_val
+        })
+    }
+
     async fn buffer_tuple(
         &mut self,
         relation_id: u32,
         tuple: &[PgTupleColumn],
+        fallback_old_tuple: Option<&[PgTupleColumn]>,
         lsn: u64,
         is_deleted: bool,
         cancel: &CancellationToken,
-    ) -> PgResult<Option<(RecordBatch, u64)>> {
+    ) -> PgResult<Vec<(RecordBatch, u64)>> {
         let Some(binding) = self.relations.get(&relation_id) else {
-            return Ok(None);
+            return Ok(Vec::new());
         };
         if binding.table != self.table {
-            return Ok(None);
+            return Ok(Vec::new());
         }
         let version = i64::try_from(lsn).map_err(|_| PgSourceError::MalformedWalMessage {
             offset: 0,
@@ -855,11 +965,27 @@ impl WalCdcBatchDecoder {
 
         let mut projected_vals = Vec::with_capacity(self.projected_columns.len());
         let mut row_bytes: usize = 32;
-        for col_idx_opt in &binding.col_indices {
-            let val = col_idx_opt
+        for (proj_idx, col_idx_opt) in binding.col_indices.iter().enumerate() {
+            let mut val = col_idx_opt
                 .and_then(|idx| tuple.get(idx))
                 .cloned()
                 .unwrap_or(PgTupleColumn::Null);
+            if matches!(val, PgTupleColumn::UnchangedToast) {
+                if is_deleted {
+                    // Delete tombstones only identify rows by key; non-key columns are null.
+                    val = PgTupleColumn::Null;
+                } else if let Some(old_val) = col_idx_opt
+                    .and_then(|idx| fallback_old_tuple.and_then(|old| old.get(idx)))
+                    .filter(|v| !matches!(v, PgTupleColumn::UnchangedToast))
+                {
+                    val = old_val.clone();
+                } else {
+                    return Err(PgSourceError::UnchangedToastColumn {
+                        table: self.table.to_string(),
+                        column: self.projected_columns[proj_idx].clone(),
+                    });
+                }
+            }
             row_bytes = row_bytes.saturating_add(match &val {
                 PgTupleColumn::Text(b) | PgTupleColumn::Binary(b) => b.len().saturating_add(16),
                 PgTupleColumn::Null | PgTupleColumn::UnchangedToast => 8,
@@ -867,7 +993,19 @@ impl WalCdcBatchDecoder {
             projected_vals.push(val);
         }
 
-        let permit = self.budget.acquire_cancellable(row_bytes, cancel).await?;
+        let mut flushed = Vec::new();
+        let permit = if let Some(permit) = self.budget.try_acquire(row_bytes)? {
+            permit
+        } else {
+            // Flush buffered rows and release held permits BEFORE blocking on ByteBudget so
+            // we never self-deadlock on FIFO permits already held by this decoder.
+            if !self.buffered_rows.is_empty()
+                && let Some(batch) = self.flush_buffered()?
+            {
+                flushed.push(batch);
+            }
+            self.budget.acquire_cancellable(row_bytes, cancel).await?
+        };
         self.held_permits.push(permit);
         self.buffered_rows.push(DecodedWalRow {
             values: projected_vals,
@@ -875,13 +1013,14 @@ impl WalCdcBatchDecoder {
             is_deleted,
         });
         self.buffered_bytes = self.buffered_bytes.saturating_add(row_bytes);
-        self.last_buffered_lsn = Some(lsn);
+        self.last_buffered_lsn = Some(self.last_buffered_lsn.map_or(lsn, |prev| prev.max(lsn)));
 
-        if self.buffered_bytes >= self.target_batch_bytes {
-            self.flush_buffered()
-        } else {
-            Ok(None)
+        if self.buffered_bytes >= self.target_batch_bytes
+            && let Some(batch) = self.flush_buffered()?
+        {
+            flushed.push(batch);
         }
+        Ok(flushed)
     }
 
     fn flush_buffered(&mut self) -> PgResult<Option<(RecordBatch, u64)>> {
@@ -895,9 +1034,10 @@ impl WalCdcBatchDecoder {
         }
 
         let mut arrays: Vec<ArrayRef> = Vec::with_capacity(self.cdc_schema.fields().len());
+        let table_name = self.table.to_string();
         for (col_idx, col_name) in self.projected_columns.iter().enumerate() {
             let field = self.cdc_schema.field(col_idx);
-            let arr = build_arrow_column(field, col_name, col_idx, &rows)?;
+            let arr = build_arrow_column(&table_name, field, col_name, col_idx, &rows)?;
             arrays.push(arr);
         }
 
@@ -918,28 +1058,36 @@ impl WalCdcBatchDecoder {
     }
 }
 
+fn unchanged_toast_err(table: &str, col_name: &str) -> PgSourceError {
+    PgSourceError::UnchangedToastColumn {
+        table: table.to_owned(),
+        column: col_name.to_owned(),
+    }
+}
+
 fn build_arrow_column(
+    table: &str,
     field: &Field,
     col_name: &str,
     col_idx: usize,
     rows: &[DecodedWalRow],
 ) -> PgResult<ArrayRef> {
     match field.data_type() {
-        DataType::Boolean => build_bool_col(col_name, col_idx, rows),
-        DataType::Int8 => build_int8_col(col_name, col_idx, rows),
-        DataType::Int16 => build_int16_col(col_name, col_idx, rows),
-        DataType::Int32 => build_int32_col(col_name, col_idx, rows),
-        DataType::Int64 => build_int64_col(col_name, col_idx, rows),
-        DataType::UInt8 => build_uint8_col(col_name, col_idx, rows),
-        DataType::Float32 => build_f32_col(col_name, col_idx, rows),
-        DataType::Float64 => build_f64_col(col_name, col_idx, rows),
-        DataType::Utf8 => build_utf8_col(col_name, col_idx, rows),
-        DataType::LargeUtf8 => build_large_utf8_col(col_name, col_idx, rows),
-        DataType::Binary => Ok(build_binary_col(col_idx, rows)),
-        DataType::LargeBinary => Ok(build_large_binary_col(col_idx, rows)),
-        DataType::Date32 => build_date32_col(col_name, col_idx, rows),
+        DataType::Boolean => build_bool_col(table, col_name, col_idx, rows),
+        DataType::Int8 => build_int8_col(table, col_name, col_idx, rows),
+        DataType::Int16 => build_int16_col(table, col_name, col_idx, rows),
+        DataType::Int32 => build_int32_col(table, col_name, col_idx, rows),
+        DataType::Int64 => build_int64_col(table, col_name, col_idx, rows),
+        DataType::UInt8 => build_uint8_col(table, col_name, col_idx, rows),
+        DataType::Float32 => build_f32_col(table, col_name, col_idx, rows),
+        DataType::Float64 => build_f64_col(table, col_name, col_idx, rows),
+        DataType::Utf8 => build_utf8_col(table, col_name, col_idx, rows),
+        DataType::LargeUtf8 => build_large_utf8_col(table, col_name, col_idx, rows),
+        DataType::Binary => build_binary_col(table, col_name, col_idx, rows),
+        DataType::LargeBinary => build_large_binary_col(table, col_name, col_idx, rows),
+        DataType::Date32 => build_date32_col(table, col_name, col_idx, rows),
         DataType::Timestamp(TimeUnit::Microsecond, _) => {
-            build_ts_micros_col(col_name, col_idx, rows)
+            build_ts_micros_col(table, col_name, col_idx, rows)
         }
         other => Err(PgSourceError::UnsupportedArrowType {
             column: col_name.to_owned(),
@@ -958,30 +1106,52 @@ fn parse_text_str<'a>(bytes: &'a [u8], col_name: &str, row_idx: usize) -> PgResu
     })
 }
 
-fn build_bool_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> PgResult<ArrayRef> {
+fn build_bool_col(
+    table: &str,
+    col_name: &str,
+    col_idx: usize,
+    rows: &[DecodedWalRow],
+) -> PgResult<ArrayRef> {
     let mut b = BooleanBuilder::with_capacity(rows.len());
     for (row_idx, row) in rows.iter().enumerate() {
         match &row.values[col_idx] {
-            PgTupleColumn::Null | PgTupleColumn::UnchangedToast => b.append_null(),
+            PgTupleColumn::Null => b.append_null(),
+            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
             PgTupleColumn::Text(bytes) => {
                 let s = parse_text_str(bytes, col_name, row_idx)?;
                 let val = matches!(s, "t" | "true" | "1");
                 b.append_value(val);
             }
             PgTupleColumn::Binary(bytes) => {
-                let val = bytes.first().copied().unwrap_or(0) != 0;
-                b.append_value(val);
+                let [byte]: [u8; 1] =
+                    bytes
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| PgSourceError::MalformedField {
+                            row_index: row_idx,
+                            col_index: col_idx,
+                            column: col_name.to_owned(),
+                            offset: 0,
+                            reason: "expected 1-byte binary boolean".to_owned(),
+                        })?;
+                b.append_value(byte != 0);
             }
         }
     }
     Ok(Arc::new(b.finish()))
 }
 
-fn build_int8_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> PgResult<ArrayRef> {
+fn build_int8_col(
+    table: &str,
+    col_name: &str,
+    col_idx: usize,
+    rows: &[DecodedWalRow],
+) -> PgResult<ArrayRef> {
     let mut b = Int8Builder::with_capacity(rows.len());
     for (row_idx, row) in rows.iter().enumerate() {
         match &row.values[col_idx] {
-            PgTupleColumn::Null | PgTupleColumn::UnchangedToast => b.append_null(),
+            PgTupleColumn::Null => b.append_null(),
+            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
             PgTupleColumn::Text(bytes) => {
                 let s = parse_text_str(bytes, col_name, row_idx)?;
                 let v = s.parse::<i8>().map_err(|_| PgSourceError::MalformedField {
@@ -994,22 +1164,35 @@ fn build_int8_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> PgR
                 b.append_value(v);
             }
             PgTupleColumn::Binary(bytes) => {
-                let v = bytes
-                    .first()
-                    .copied()
-                    .map_or(0, |byte| i8::from_be_bytes([byte]));
-                b.append_value(v);
+                let [byte]: [u8; 1] =
+                    bytes
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| PgSourceError::MalformedField {
+                            row_index: row_idx,
+                            col_index: col_idx,
+                            column: col_name.to_owned(),
+                            offset: 0,
+                            reason: "expected 1-byte binary int8".to_owned(),
+                        })?;
+                b.append_value(i8::from_be_bytes([byte]));
             }
         }
     }
     Ok(Arc::new(b.finish()))
 }
 
-fn build_int16_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> PgResult<ArrayRef> {
+fn build_int16_col(
+    table: &str,
+    col_name: &str,
+    col_idx: usize,
+    rows: &[DecodedWalRow],
+) -> PgResult<ArrayRef> {
     let mut b = Int16Builder::with_capacity(rows.len());
     for (row_idx, row) in rows.iter().enumerate() {
         match &row.values[col_idx] {
-            PgTupleColumn::Null | PgTupleColumn::UnchangedToast => b.append_null(),
+            PgTupleColumn::Null => b.append_null(),
+            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
             PgTupleColumn::Text(bytes) => {
                 let s = parse_text_str(bytes, col_name, row_idx)?;
                 let v = s
@@ -1042,11 +1225,17 @@ fn build_int16_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> Pg
     Ok(Arc::new(b.finish()))
 }
 
-fn build_int32_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> PgResult<ArrayRef> {
+fn build_int32_col(
+    table: &str,
+    col_name: &str,
+    col_idx: usize,
+    rows: &[DecodedWalRow],
+) -> PgResult<ArrayRef> {
     let mut b = Int32Builder::with_capacity(rows.len());
     for (row_idx, row) in rows.iter().enumerate() {
         match &row.values[col_idx] {
-            PgTupleColumn::Null | PgTupleColumn::UnchangedToast => b.append_null(),
+            PgTupleColumn::Null => b.append_null(),
+            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
             PgTupleColumn::Text(bytes) => {
                 let s = parse_text_str(bytes, col_name, row_idx)?;
                 let v = s
@@ -1079,11 +1268,17 @@ fn build_int32_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> Pg
     Ok(Arc::new(b.finish()))
 }
 
-fn build_int64_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> PgResult<ArrayRef> {
+fn build_int64_col(
+    table: &str,
+    col_name: &str,
+    col_idx: usize,
+    rows: &[DecodedWalRow],
+) -> PgResult<ArrayRef> {
     let mut b = Int64Builder::with_capacity(rows.len());
     for (row_idx, row) in rows.iter().enumerate() {
         match &row.values[col_idx] {
-            PgTupleColumn::Null | PgTupleColumn::UnchangedToast => b.append_null(),
+            PgTupleColumn::Null => b.append_null(),
+            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
             PgTupleColumn::Text(bytes) => {
                 let s = parse_text_str(bytes, col_name, row_idx)?;
                 let v = s
@@ -1116,11 +1311,17 @@ fn build_int64_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> Pg
     Ok(Arc::new(b.finish()))
 }
 
-fn build_uint8_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> PgResult<ArrayRef> {
+fn build_uint8_col(
+    table: &str,
+    col_name: &str,
+    col_idx: usize,
+    rows: &[DecodedWalRow],
+) -> PgResult<ArrayRef> {
     let mut b = UInt8Builder::with_capacity(rows.len());
     for (row_idx, row) in rows.iter().enumerate() {
         match &row.values[col_idx] {
-            PgTupleColumn::Null | PgTupleColumn::UnchangedToast => b.append_null(),
+            PgTupleColumn::Null => b.append_null(),
+            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
             PgTupleColumn::Text(bytes) => {
                 let s = parse_text_str(bytes, col_name, row_idx)?;
                 let v = s.parse::<u8>().map_err(|_| PgSourceError::MalformedField {
@@ -1133,18 +1334,35 @@ fn build_uint8_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> Pg
                 b.append_value(v);
             }
             PgTupleColumn::Binary(bytes) => {
-                b.append_value(bytes.first().copied().unwrap_or(0));
+                let [byte]: [u8; 1] =
+                    bytes
+                        .as_slice()
+                        .try_into()
+                        .map_err(|_| PgSourceError::MalformedField {
+                            row_index: row_idx,
+                            col_index: col_idx,
+                            column: col_name.to_owned(),
+                            offset: 0,
+                            reason: "expected 1-byte binary uint8".to_owned(),
+                        })?;
+                b.append_value(byte);
             }
         }
     }
     Ok(Arc::new(b.finish()))
 }
 
-fn build_f32_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> PgResult<ArrayRef> {
+fn build_f32_col(
+    table: &str,
+    col_name: &str,
+    col_idx: usize,
+    rows: &[DecodedWalRow],
+) -> PgResult<ArrayRef> {
     let mut b = Float32Builder::with_capacity(rows.len());
     for (row_idx, row) in rows.iter().enumerate() {
         match &row.values[col_idx] {
-            PgTupleColumn::Null | PgTupleColumn::UnchangedToast => b.append_null(),
+            PgTupleColumn::Null => b.append_null(),
+            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
             PgTupleColumn::Text(bytes) => {
                 let s = parse_text_str(bytes, col_name, row_idx)?;
                 let v = s
@@ -1177,11 +1395,17 @@ fn build_f32_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> PgRe
     Ok(Arc::new(b.finish()))
 }
 
-fn build_f64_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> PgResult<ArrayRef> {
+fn build_f64_col(
+    table: &str,
+    col_name: &str,
+    col_idx: usize,
+    rows: &[DecodedWalRow],
+) -> PgResult<ArrayRef> {
     let mut b = Float64Builder::with_capacity(rows.len());
     for (row_idx, row) in rows.iter().enumerate() {
         match &row.values[col_idx] {
-            PgTupleColumn::Null | PgTupleColumn::UnchangedToast => b.append_null(),
+            PgTupleColumn::Null => b.append_null(),
+            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
             PgTupleColumn::Text(bytes) => {
                 let s = parse_text_str(bytes, col_name, row_idx)?;
                 let v = s
@@ -1214,11 +1438,17 @@ fn build_f64_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> PgRe
     Ok(Arc::new(b.finish()))
 }
 
-fn build_utf8_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> PgResult<ArrayRef> {
+fn build_utf8_col(
+    table: &str,
+    col_name: &str,
+    col_idx: usize,
+    rows: &[DecodedWalRow],
+) -> PgResult<ArrayRef> {
     let mut b = StringBuilder::new();
     for (row_idx, row) in rows.iter().enumerate() {
         match &row.values[col_idx] {
-            PgTupleColumn::Null | PgTupleColumn::UnchangedToast => b.append_null(),
+            PgTupleColumn::Null => b.append_null(),
+            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
             PgTupleColumn::Text(bytes) | PgTupleColumn::Binary(bytes) => {
                 let s = parse_text_str(bytes, col_name, row_idx)?;
                 b.append_value(s);
@@ -1229,6 +1459,7 @@ fn build_utf8_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> PgR
 }
 
 fn build_large_utf8_col(
+    table: &str,
     col_name: &str,
     col_idx: usize,
     rows: &[DecodedWalRow],
@@ -1236,7 +1467,8 @@ fn build_large_utf8_col(
     let mut b = LargeStringBuilder::new();
     for (row_idx, row) in rows.iter().enumerate() {
         match &row.values[col_idx] {
-            PgTupleColumn::Null | PgTupleColumn::UnchangedToast => b.append_null(),
+            PgTupleColumn::Null => b.append_null(),
+            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
             PgTupleColumn::Text(bytes) | PgTupleColumn::Binary(bytes) => {
                 let s = parse_text_str(bytes, col_name, row_idx)?;
                 b.append_value(s);
@@ -1246,33 +1478,51 @@ fn build_large_utf8_col(
     Ok(Arc::new(b.finish()))
 }
 
-fn build_binary_col(col_idx: usize, rows: &[DecodedWalRow]) -> ArrayRef {
+fn build_binary_col(
+    table: &str,
+    col_name: &str,
+    col_idx: usize,
+    rows: &[DecodedWalRow],
+) -> PgResult<ArrayRef> {
     let mut b = BinaryBuilder::new();
     for row in rows {
         match &row.values[col_idx] {
-            PgTupleColumn::Null | PgTupleColumn::UnchangedToast => b.append_null(),
+            PgTupleColumn::Null => b.append_null(),
+            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
             PgTupleColumn::Text(bytes) | PgTupleColumn::Binary(bytes) => b.append_value(bytes),
         }
     }
-    Arc::new(b.finish())
+    Ok(Arc::new(b.finish()))
 }
 
-fn build_large_binary_col(col_idx: usize, rows: &[DecodedWalRow]) -> ArrayRef {
+fn build_large_binary_col(
+    table: &str,
+    col_name: &str,
+    col_idx: usize,
+    rows: &[DecodedWalRow],
+) -> PgResult<ArrayRef> {
     let mut b = LargeBinaryBuilder::new();
     for row in rows {
         match &row.values[col_idx] {
-            PgTupleColumn::Null | PgTupleColumn::UnchangedToast => b.append_null(),
+            PgTupleColumn::Null => b.append_null(),
+            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
             PgTupleColumn::Text(bytes) | PgTupleColumn::Binary(bytes) => b.append_value(bytes),
         }
     }
-    Arc::new(b.finish())
+    Ok(Arc::new(b.finish()))
 }
 
-fn build_date32_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> PgResult<ArrayRef> {
+fn build_date32_col(
+    table: &str,
+    col_name: &str,
+    col_idx: usize,
+    rows: &[DecodedWalRow],
+) -> PgResult<ArrayRef> {
     let mut b = Date32Builder::with_capacity(rows.len());
     for (row_idx, row) in rows.iter().enumerate() {
         match &row.values[col_idx] {
-            PgTupleColumn::Null | PgTupleColumn::UnchangedToast => b.append_null(),
+            PgTupleColumn::Null => b.append_null(),
+            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
             PgTupleColumn::Text(bytes) => {
                 let s = parse_text_str(bytes, col_name, row_idx)?;
                 let days = s
@@ -1306,6 +1556,7 @@ fn build_date32_col(col_name: &str, col_idx: usize, rows: &[DecodedWalRow]) -> P
 }
 
 fn build_ts_micros_col(
+    table: &str,
     col_name: &str,
     col_idx: usize,
     rows: &[DecodedWalRow],
@@ -1313,7 +1564,8 @@ fn build_ts_micros_col(
     let mut b = TimestampMicrosecondBuilder::with_capacity(rows.len());
     for (row_idx, row) in rows.iter().enumerate() {
         match &row.values[col_idx] {
-            PgTupleColumn::Null | PgTupleColumn::UnchangedToast => b.append_null(),
+            PgTupleColumn::Null => b.append_null(),
+            PgTupleColumn::UnchangedToast => return Err(unchanged_toast_err(table, col_name)),
             PgTupleColumn::Text(bytes) => {
                 let s = parse_text_str(bytes, col_name, row_idx)?;
                 let us = s
@@ -1626,5 +1878,436 @@ mod tests {
             slot_exists: true,
         };
         assert!(ok.validate("unbak_pub").is_ok());
+    }
+
+    fn encode_pgoutput_truncate(options: u8, relation_ids: &[u32]) -> Vec<u8> {
+        let mut buf = Vec::new();
+        buf.push(b'T');
+        let nrels = u32::try_from(relation_ids.len()).unwrap_or(u32::MAX);
+        buf.extend_from_slice(&nrels.to_be_bytes());
+        buf.push(options);
+        for &rel_id in relation_ids {
+            buf.extend_from_slice(&rel_id.to_be_bytes());
+        }
+        buf
+    }
+
+    #[tokio::test]
+    async fn unchanged_toast_is_rejected_without_old_tuple_and_resolved_with_replica_identity_full()
+    {
+        let cancel = CancellationToken::new();
+        let base_schema = Arc::new(Schema::new(vec![
+            Field::new("order_id", DataType::Int64, false),
+            Field::new("payload", DataType::Utf8, true),
+        ]));
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+        let mut decoder = WalCdcBatchDecoder::new(
+            TableId::new("public", "orders"),
+            &base_schema,
+            &["order_id".to_owned()],
+            64 * 1024,
+            budget,
+        );
+
+        let rel = encode_pgoutput_relation(
+            16384,
+            "public",
+            "orders",
+            b'd',
+            &[
+                PgOutputColumn {
+                    flags: 1,
+                    name: "order_id".to_owned(),
+                    type_oid: 20,
+                    type_modifier: -1,
+                },
+                PgOutputColumn {
+                    flags: 0,
+                    name: "payload".to_owned(),
+                    type_oid: 25,
+                    type_modifier: -1,
+                },
+            ],
+        );
+        decoder
+            .push_message(
+                &PgWalMessage {
+                    lsn: 0x100,
+                    payload: rel,
+                },
+                &cancel,
+            )
+            .await
+            .expect("relation");
+
+        // UPDATE with UnchangedToast and no old_tuple must fail cleanly rather than corrupting to NULL.
+        let bad_update = encode_pgoutput_update(
+            16384,
+            None,
+            &[
+                PgTupleColumn::Text(b"101".to_vec()),
+                PgTupleColumn::UnchangedToast,
+            ],
+        );
+        let err = decoder
+            .push_message(
+                &PgWalMessage {
+                    lsn: 0x200,
+                    payload: bad_update,
+                },
+                &cancel,
+            )
+            .await
+            .expect_err("UnchangedToast must be rejected");
+        assert!(matches!(err, PgSourceError::UnchangedToastColumn { .. }));
+        assert!(err.to_string().contains("REPLICA IDENTITY FULL"));
+
+        // UPDATE with REPLICA IDENTITY FULL carrying the concrete value in old_tuple resolves safely.
+        let full_update = encode_pgoutput_update(
+            16384,
+            Some(&[
+                PgTupleColumn::Text(b"101".to_vec()),
+                PgTupleColumn::Text(b"large-toasted-json".to_vec()),
+            ]),
+            &[
+                PgTupleColumn::Text(b"101".to_vec()),
+                PgTupleColumn::UnchangedToast,
+            ],
+        );
+        decoder
+            .push_message(
+                &PgWalMessage {
+                    lsn: 0x300,
+                    payload: full_update,
+                },
+                &cancel,
+            )
+            .await
+            .expect("old_tuple concrete fallback");
+        let (batch, max_lsn) = decoder.finish().expect("finish").expect("batch");
+        assert_eq!(max_lsn, 0x300);
+        let payloads = batch
+            .column(1)
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("payload");
+        assert_eq!(payloads.value(0), "large-toasted-json");
+    }
+
+    #[tokio::test]
+    async fn byte_budget_flushes_before_blocking_to_prevent_deadlock() {
+        let cancel = CancellationToken::new();
+        let base_schema = Arc::new(Schema::new(vec![
+            Field::new("order_id", DataType::Int64, false),
+            Field::new("status", DataType::Utf8, true),
+        ]));
+        // Deliberately tiny budget (160 bytes) with oversized target_batch_bytes (64 KiB) AND
+        // a concurrent permit holding 64 bytes so remaining budget (96 bytes) fits only 1 row.
+        let budget = Arc::new(ByteBudget::new(160).expect("budget"));
+        let _external_permit = budget.acquire(64).await.expect("external permit");
+
+        let mut decoder = WalCdcBatchDecoder::new(
+            TableId::new("public", "orders"),
+            &base_schema,
+            &["order_id".to_owned()],
+            64 * 1024,
+            Arc::clone(&budget),
+        );
+
+        let mut emitted = Vec::new();
+        for (lsn, payload) in sample_orders_wal_messages() {
+            let batches = tokio::time::timeout(
+                std::time::Duration::from_secs(2),
+                decoder.push_message(&PgWalMessage { lsn, payload }, &cancel),
+            )
+            .await
+            .expect("must not deadlock on ByteBudget")
+            .expect("decode");
+            emitted.extend(batches);
+        }
+        if let Some(last) = decoder.finish().expect("finish") {
+            emitted.push(last);
+        }
+
+        let total_rows: usize = emitted.iter().map(|(b, _)| b.num_rows()).sum();
+        assert_eq!(total_rows, 3);
+        assert!(
+            emitted.len() >= 2,
+            "expected mid-batch flushes under tight ByteBudget"
+        );
+    }
+
+    #[tokio::test]
+    async fn relation_cache_enforces_max_wal_relations_cap() {
+        let cancel = CancellationToken::new();
+        let base_schema = Arc::new(Schema::new(vec![Field::new("id", DataType::Int64, false)]));
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+        let mut decoder = WalCdcBatchDecoder::new(
+            TableId::new("public", "orders"),
+            &base_schema,
+            &["id".to_owned()],
+            64 * 1024,
+            budget,
+        );
+        let cols = [PgOutputColumn {
+            flags: 1,
+            name: "id".to_owned(),
+            type_oid: 20,
+            type_modifier: -1,
+        }];
+        for oid in 0..u32::try_from(MAX_WAL_RELATIONS).expect("u32") {
+            let payload = encode_pgoutput_relation(oid, "public", "other", b'd', &cols);
+            decoder
+                .push_message(&PgWalMessage { lsn: 1, payload }, &cancel)
+                .await
+                .expect("within cap");
+        }
+        // Updating an existing OID is still permitted.
+        let update_existing = encode_pgoutput_relation(0, "public", "other", b'd', &cols);
+        decoder
+            .push_message(
+                &PgWalMessage {
+                    lsn: 2,
+                    payload: update_existing,
+                },
+                &cancel,
+            )
+            .await
+            .expect("in-place relation update allowed");
+
+        // Adding one more distinct OID beyond MAX_WAL_RELATIONS fails cleanly.
+        let overflow_oid = u32::try_from(MAX_WAL_RELATIONS).expect("u32");
+        let overflow_payload =
+            encode_pgoutput_relation(overflow_oid, "public", "overflow", b'd', &cols);
+        let err = decoder
+            .push_message(
+                &PgWalMessage {
+                    lsn: 3,
+                    payload: overflow_payload,
+                },
+                &cancel,
+            )
+            .await
+            .expect_err("relation cap exceeded");
+        assert!(matches!(err, PgSourceError::LimitExceeded { .. }));
+    }
+
+    fn sample_items_relation() -> Vec<u8> {
+        encode_pgoutput_relation(
+            1,
+            "public",
+            "items",
+            b'd',
+            &[
+                PgOutputColumn {
+                    flags: 1,
+                    name: "id".to_owned(),
+                    type_oid: 18,
+                    type_modifier: -1,
+                },
+                PgOutputColumn {
+                    flags: 0,
+                    name: "flag".to_owned(),
+                    type_oid: 16,
+                    type_modifier: -1,
+                },
+                PgOutputColumn {
+                    flags: 0,
+                    name: "code".to_owned(),
+                    type_oid: 18,
+                    type_modifier: -1,
+                },
+            ],
+        )
+    }
+
+    #[tokio::test]
+    async fn lsn_tracking_is_monotonic_and_empty_binary_primitives_are_rejected() {
+        let cancel = CancellationToken::new();
+        let base_schema = Arc::new(Schema::new(vec![
+            Field::new("id", DataType::Int8, false),
+            Field::new("flag", DataType::Boolean, true),
+            Field::new("code", DataType::UInt8, true),
+        ]));
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+        let mut decoder = WalCdcBatchDecoder::new(
+            TableId::new("public", "items"),
+            &base_schema,
+            &["id".to_owned()],
+            64 * 1024,
+            budget,
+        );
+        decoder
+            .push_message(
+                &PgWalMessage {
+                    lsn: 0x10,
+                    payload: sample_items_relation(),
+                },
+                &cancel,
+            )
+            .await
+            .expect("relation");
+
+        // Out-of-order LSN (0x500 then 0x300) must retain max LSN (0x500).
+        for (lsn, id, flag, code) in [(0x500_u64, 7_u8, 1_u8, 9_u8), (0x300, 8, 0, 10)] {
+            let payload = encode_pgoutput_insert(
+                1,
+                &[
+                    PgTupleColumn::Binary(vec![id]),
+                    PgTupleColumn::Binary(vec![flag]),
+                    PgTupleColumn::Binary(vec![code]),
+                ],
+            );
+            decoder
+                .push_message(&PgWalMessage { lsn, payload }, &cancel)
+                .await
+                .expect("row");
+        }
+        let (_, max_lsn) = decoder.finish().expect("finish").expect("batch");
+        assert_eq!(max_lsn, 0x500);
+
+        // Empty binary int8 slice must fail rather than silently becoming 0.
+        let empty_int8 = encode_pgoutput_insert(
+            1,
+            &[
+                PgTupleColumn::Binary(vec![]),
+                PgTupleColumn::Binary(vec![1]),
+                PgTupleColumn::Binary(vec![1]),
+            ],
+        );
+        decoder
+            .push_message(
+                &PgWalMessage {
+                    lsn: 0x600,
+                    payload: empty_int8,
+                },
+                &cancel,
+            )
+            .await
+            .expect("buffered");
+        let err = decoder.finish().expect_err("empty binary int8 must fail");
+        assert!(matches!(err, PgSourceError::MalformedField { .. }));
+    }
+
+    fn orders_decoder() -> WalCdcBatchDecoder {
+        let base_schema = Arc::new(Schema::new(vec![
+            Field::new("order_id", DataType::Int64, false),
+            Field::new("status", DataType::Utf8, true),
+        ]));
+        let budget = Arc::new(ByteBudget::new(1024 * 1024).expect("budget"));
+        WalCdcBatchDecoder::new(
+            TableId::new("public", "orders"),
+            &base_schema,
+            &["order_id".to_owned()],
+            64 * 1024,
+            budget,
+        )
+    }
+
+    fn orders_relation_cols() -> [PgOutputColumn; 2] {
+        [
+            PgOutputColumn {
+                flags: 1,
+                name: "order_id".to_owned(),
+                type_oid: 20,
+                type_modifier: -1,
+            },
+            PgOutputColumn {
+                flags: 0,
+                name: "status".to_owned(),
+                type_oid: 25,
+                type_modifier: -1,
+            },
+        ]
+    }
+
+    #[tokio::test]
+    async fn update_pk_change_emits_tombstone_and_truncate_on_tracked_table_is_rejected() {
+        let cancel = CancellationToken::new();
+        let mut decoder = orders_decoder();
+        let cols = orders_relation_cols();
+        for (oid, name) in [(16384_u32, "orders"), (16385, "other_tbl")] {
+            let payload = encode_pgoutput_relation(oid, "public", name, b'd', &cols);
+            decoder
+                .push_message(
+                    &PgWalMessage {
+                        lsn: 0x100,
+                        payload,
+                    },
+                    &cancel,
+                )
+                .await
+                .expect("rel");
+        }
+
+        // PK update (101 -> 202) emits delete tombstone for 101 followed by upsert for 202.
+        let pk_update = encode_pgoutput_update(
+            16384,
+            Some(&[
+                PgTupleColumn::Text(b"101".to_vec()),
+                PgTupleColumn::Text(b"open".to_vec()),
+            ]),
+            &[
+                PgTupleColumn::Text(b"202".to_vec()),
+                PgTupleColumn::Text(b"migrated".to_vec()),
+            ],
+        );
+        decoder
+            .push_message(
+                &PgWalMessage {
+                    lsn: 0x200,
+                    payload: pk_update,
+                },
+                &cancel,
+            )
+            .await
+            .expect("pk update");
+        let (batch, max_lsn) = decoder.finish().expect("finish").expect("batch");
+        assert_eq!(max_lsn, 0x200);
+        assert_eq!(batch.num_rows(), 2);
+        let ids = batch
+            .column(0)
+            .as_any()
+            .downcast_ref::<Int64Array>()
+            .expect("order_id");
+        let deleted = batch
+            .column(3)
+            .as_any()
+            .downcast_ref::<BooleanArray>()
+            .expect("_is_deleted");
+        assert_eq!((ids.value(0), deleted.value(0)), (101, true));
+        assert_eq!((ids.value(1), deleted.value(1)), (202, false));
+
+        // TRUNCATE on an unrelated table is ignored; on the tracked table it fails closed.
+        decoder
+            .push_message(
+                &PgWalMessage {
+                    lsn: 0x300,
+                    payload: encode_pgoutput_truncate(0, &[16385]),
+                },
+                &cancel,
+            )
+            .await
+            .expect("unrelated truncate ignored");
+        let err = decoder
+            .push_message(
+                &PgWalMessage {
+                    lsn: 0x400,
+                    payload: encode_pgoutput_truncate(0, &[16384]),
+                },
+                &cancel,
+            )
+            .await
+            .expect_err("tracked truncate must fail");
+        assert!(matches!(err, PgSourceError::UnsupportedWalTruncate { .. }));
+    }
+
+    #[test]
+    fn snapshot_name_validation_accepts_pg_format_and_rejects_injection() {
+        assert!(validate_pg_snapshot_name("00000003-00000001-1").is_ok());
+        assert!(validate_pg_snapshot_name("0000000A-000000FF-12").is_ok());
+        assert!(validate_pg_snapshot_name("").is_err());
+        assert!(validate_pg_snapshot_name("00000003-00000001-1'; DROP TABLE x; --").is_err());
+        assert!(validate_pg_snapshot_name(&"a".repeat(MAX_PG_SNAPSHOT_NAME_LEN + 1)).is_err());
     }
 }

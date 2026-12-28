@@ -2170,7 +2170,7 @@ async fn probe_postgres_read_access(
         let _ = pg_send_message(&mut stream, b'X', &[]).await;
         return failure;
     } else {
-        extract_pg_wal_publication(config).is_some()
+        extract_pg_wal_config(config).is_some()
     };
 
     let _ = pg_send_message(&mut stream, b'X', &[]).await;
@@ -2189,7 +2189,7 @@ async fn probe_postgres_read_access(
     }
 }
 
-fn extract_pg_wal_publication(config: &serde_json::Value) -> Option<&str> {
+fn extract_pg_wal_config(config: &serde_json::Value) -> Option<(&str, &str)> {
     let obj = config.as_object()?;
     let slot = obj
         .get("replication_slot")
@@ -2201,8 +2201,7 @@ fn extract_pg_wal_publication(config: &serde_json::Value) -> Option<&str> {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
-    let _ = slot;
-    Some(pub_name)
+    Some((slot, pub_name))
 }
 
 async fn probe_postgres_wal_prerequisites(
@@ -2210,7 +2209,21 @@ async fn probe_postgres_wal_prerequisites(
     config: &serde_json::Value,
     started: Instant,
 ) -> Option<ProbeStepResult> {
-    let pub_name = extract_pg_wal_publication(config)?;
+    let (slot_name, pub_name) = extract_pg_wal_config(config)?;
+
+    // Validate replication_slot against PostgreSQL's slot naming rules ([a-z0-9_], 1..=63).
+    let valid_slot = slot_name.len() <= 63
+        && slot_name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if !valid_slot {
+        return Some(fatal_step(
+            "Read Access",
+            started,
+            "Invalid PostgreSQL `replication_slot` identifier".to_owned(),
+            Some("Use a valid PostgreSQL replication slot name (`[a-z0-9_]{1,63}`).".to_owned()),
+        ));
+    }
 
     // Ensure publication_name is a safe PostgreSQL identifier before interpolating into SQL.
     let mut pub_bytes = pub_name.bytes();
@@ -5703,5 +5716,20 @@ mod tests {
         let bad_pub_res = probe_postgres_read_access(bad_pub_stream, &cfg).await;
         assert_eq!(bad_pub_res.status, ProbeStepStatus::Fatal);
         assert!(bad_pub_res.message.contains("unbak_pub"));
+
+        // 5. Invalid replication_slot identifier -> Fatal
+        let bad_slot_cfg = serde_json::json!({
+            "host": "127.0.0.1",
+            "database": "app",
+            "replication_slot": "INVALID-SLOT;DROP",
+            "publication_name": "unbak_pub",
+        });
+        let bad_slot_addr = spawn_mock_pg_wal_probe_server("logical", true, true).await;
+        let bad_slot_stream = PgStream::Plain(Box::new(
+            TcpStream::connect(bad_slot_addr).await.expect("connect"),
+        ));
+        let bad_slot_res = probe_postgres_read_access(bad_slot_stream, &bad_slot_cfg).await;
+        assert_eq!(bad_slot_res.status, ProbeStepStatus::Fatal);
+        assert!(bad_slot_res.message.contains("replication_slot"));
     }
 }

@@ -241,6 +241,21 @@ async fn postgres_wal_cdc_snapshot_dml_clickhouse_and_crash_replay_safety() {
     );
     assert_eq!(summary1.target_lsn, 0x1310);
 
+    // Initial snapshot COPY must bind to the slot's exported transaction snapshot.
+    let executed = backend.executed_queries();
+    let snap_pos = executed
+        .iter()
+        .position(|q| q == "SET TRANSACTION SNAPSHOT '00000003-00000001-1'")
+        .expect("expected SET TRANSACTION SNAPSHOT statement for initial WAL CDC snapshot");
+    let copy_pos = executed
+        .iter()
+        .position(|q| q.starts_with("COPY "))
+        .expect("expected COPY statement for initial snapshot");
+    assert!(
+        snap_pos < copy_pos,
+        "SET TRANSACTION SNAPSHOT must precede initial snapshot COPY"
+    );
+
     // Verify snapshot + INSERT + UPDATE + DELETE rows and _is_deleted tombstones.
     let total_rows: usize = batches1.iter().map(RecordBatch::num_rows).sum();
     assert_eq!(total_rows, 4, "1 snapshot + 3 WAL DML events");
