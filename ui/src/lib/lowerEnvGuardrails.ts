@@ -6,7 +6,12 @@ import type {
   TransformPresetRecord,
 } from '../api/types';
 import { POLICY_COLUMN_ACTIONS } from './policyJson';
-import { isLowerEnvLeafActionBlocked, MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST } from './transformParams';
+import {
+  DEFAULT_GEO_MIN_CELL_COUNT,
+  isLowerEnvLeafActionBlocked,
+  MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST,
+  MIN_LOWER_ENV_GEO_CELL_COUNT,
+} from './transformParams';
 
 export const DEFAULT_CATEGORICAL_DP_EPSILON = 1.0;
 export const MIN_CATEGORICAL_DP_EPSILON = 0.1;
@@ -140,8 +145,8 @@ export function isLowerEnvActionForbiddenWithParams(
     return !isContinuousDpLowerEnvSafe(transformParams);
   }
   if (action === 'geo' && (label === 'phi.direct' || label === 'free_text_possible_phi')) {
-    const minCellCount = transformParams?.min_cell_count ?? 5;
-    return minCellCount < 15;
+    const minCellCount = transformParams?.min_cell_count ?? DEFAULT_GEO_MIN_CELL_COUNT;
+    return !Number.isInteger(minCellCount) || minCellCount < MIN_LOWER_ENV_GEO_CELL_COUNT;
   }
   return false;
 }

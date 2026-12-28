@@ -21,8 +21,8 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `ColumnRule::CustomCategorical`, `ColumnRule::SequentialInteger`, `ColumnRule::RandomNumber`,
   `ColumnRule::Continuous { partition_by, max_partitions, link_group, differential_privacy, epsilon, min_partition_size, .. }`,
   `ColumnRule::Template`, `ColumnRule::Algebraic` (`AlgebraicNullPolicy`,
-  `DivisionByZeroBehavior`), `ColumnRule::CrossTableSum` (`EmptyGroupFallback`), and
-  `ColumnRule::EventTimestamps`, `NullReferenceBehavior`, `PathMaskRule`, `ParseErrorFallback`,
+  `DivisionByZeroBehavior`), `ColumnRule::CrossTableSum` (`EmptyGroupFallback`),
+  `ColumnRule::EventTimestamps`, and `ColumnRule::Geo` (`GeoRole`), `NullReferenceBehavior`, `PathMaskRule`, `ParseErrorFallback`,
   `RegexMaskRule`, `NoMatchFallback`, `NoiseMode`, `FiniteF64`, `CustomCategoryValue`, `RowRule`,
   `EntityBinding`, `EnvironmentTag`, `EntityType`, `PolicyState`, `SubsettingConfig`,
   `LookupTableMode` (`full`, `referenced_only`), `OutOfSubsetTableMode` (`full`, `truncate`),
@@ -97,12 +97,16 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   `PhiDirect` and `FreeTextPossiblePhi` only when `is_lower_env_continuous_dp_allowed` passes
   (`differential_privacy: true`, `min_partition_size >= 25` /
   `MIN_LOWER_ENV_CONTINUOUS_PARTITION_SIZE`, and `epsilon <= 2.0` /
-  `MAX_LOWER_ENV_CONTINUOUS_EPSILON`). On `ClassificationLabel::Secret` columns,
+  `MAX_LOWER_ENV_CONTINUOUS_EPSILON`), and `ColumnRule::Geo` is allowed on `PhiDirect` and
+  `FreeTextPossiblePhi` only when `is_lower_env_geo_allowed` passes (`min_cell_count >= 15` /
+  `MIN_LOWER_ENV_GEO_CELL_COUNT`, paired by `geo_group` into exact `(latitude, longitude)` pairs
+  with matching parameters). On `ClassificationLabel::Secret` columns,
   `enforce_lower_env_rule` unconditionally rejects `ColumnRule::Keep`, `ColumnRule::Cast(_)`,
   `ColumnRule::Redact { .. }`, `ColumnRule::Generalize { .. }`, `ColumnRule::Categorical { .. }`
   (even with differential privacy enabled), `ColumnRule::Continuous { .. }` (even with differential
-  privacy enabled), `ColumnRule::EventTimestamps { .. }`, `ColumnRule::Noise { .. }`, and
-  `ColumnRule::FindAndReplace { .. }` — both directly and inside `RowRule::ConditionalColumn`.
+  privacy enabled), `ColumnRule::EventTimestamps { .. }`, `ColumnRule::Geo { .. }`,
+  `ColumnRule::Noise { .. }`, and `ColumnRule::FindAndReplace { .. }` — both directly and inside
+  `RowRule::ConditionalColumn`.
   For `ColumnRule::JsonMask`, `ColumnRule::XmlMask`, and `ColumnRule::HtmlMask`,
   `is_lower_env_semi_structured_forbidden` enforces the same posture on `on_parse_error`
   (`ParseErrorFallback::Keep` forbidden on `PhiDirect`/`FreeTextPossiblePhi`/`Secret`, and

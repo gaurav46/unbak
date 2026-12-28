@@ -6,7 +6,7 @@ Arrow-native deterministic de-identification engine for unbak
 ## Purpose
 
 Implements `unbak_core::Transform` via [`DeidTransform`](src/transform.rs) operating directly on
-Arrow `RecordBatch`es with 17 de-identification techniques:
+Arrow `RecordBatch`es with 18 de-identification techniques:
 
 1. **Deterministic Tokenization** (`tokenize.rs`): domain-separated, `u32` big-endian
    length-prefixed `HMAC-SHA256` via `hmac_sha256_framed` / `FramedHmacPrefix` (`DOMAIN_TOKENIZE`
@@ -135,11 +135,20 @@ Arrow `RecordBatch`es with 17 de-identification techniques:
     unkeyed CSPRNG or keyed HMAC-SHA256 (`DOMAIN_CONTINUOUS` / `DOMAIN_CONTINUOUS_LINKED` /
     `DOMAIN_CONTINUOUS_REF` / `DOMAIN_CONTINUOUS_LINKED_REF`, optionally seeded by
     `consistent_with`).
+18. **Two-Pass Density-Aware Geographic Resampling** (`geo.rs`): two-pass `GeoProfiler` /
+    `GeoProfile` and `geo_pair_arrays` count non-null `(lat, lon)` coordinate pairs per
+    `grid_size_km` × `grid_size_km` global grid cell under a bounded `ByteBudget` (retaining the
+    `BudgetPermit` on the finalized `GeoProfile` while dropping sparse cells), then resample paired
+    `Float32`, `Float64`, or `Decimal128` columns uniformly inside their qualifying cell
+    (`count >= min_cell_count`) or the nearest qualifying cell by Haversine distance with polar
+    clamping (`[-90, 90]`), antimeridian wrapping (`[-180, 180]`), paired `NULL` preservation,
+    `DeidError::GeoNoQualifyingCells` fail-closed handling, and unkeyed CSPRNG or keyed
+    HMAC-SHA256 (`DOMAIN_GEO` / `DOMAIN_GEO_REF`, optionally seeded by `consistent_with`).
 
 Also enforces compiled `RowRule::ExcludeWhen` row filtering, `RowRule::ConditionalColumn` per-row
 overrides, `consistent_with` / `consistency_key_column` reference-column seeding across
 `character_scramble`, `date_shift`, `fake`, `noise`, `categorical`, `custom_categorical`,
-`random_number`, `continuous`, and `event_timestamps`, cross-table sum aggregate injection
+`random_number`, `continuous`, `event_timestamps`, and `geo`, cross-table sum aggregate injection
 (`AGGREGATE_INJECTED_METADATA_KEY`), and automatic dropping of hidden helper columns
 (`CompiledTablePlan::hidden_columns`).
 

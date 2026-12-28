@@ -5020,20 +5020,21 @@ fn validate_table_template_dag(
     Ok(())
 }
 
-/// Validate `event_timestamps` sequence groups, unique `sequence_order` values, and `partition_by`
-/// sibling column rules (including `lower-env` sensitivity guardrails) for `table`.
+/// Validate paired `geo` coordinate groups (`geo_group` cardinality, role pairing, and matching
+/// parameters including `entity_type`) for `table`.
 fn validate_table_geo_groups(
     table: &crate::models::PolicyTableRule,
     table_key: &str,
 ) -> Result<()> {
     type GeoColInfo<'a> = (
         &'a crate::models::PolicyColumnRule,
-        f64,
+        u64,
         usize,
         bool,
         Option<&'a str>,
         Option<&'a str>,
         bool,
+        Option<&'a str>,
     );
     struct GeoGroupPair<'a> {
         lat: Option<GeoColInfo<'a>>,
@@ -5066,10 +5067,13 @@ fn validate_table_geo_groups(
         let group = unbak_policy::validate_geo_group(raw_group).map_err(|reason| {
             ServerError::Validation(format!("column `{table_key}.{}` {reason}", col.column))
         })?;
-        let grid_size_km = params.grid_size_km.map_or(
-            unbak_policy::DEFAULT_GEO_GRID_SIZE_KM,
-            unbak_policy::FiniteF64::get,
-        );
+        let grid_size_km_bits = params
+            .grid_size_km
+            .map_or(
+                unbak_policy::DEFAULT_GEO_GRID_SIZE_KM,
+                unbak_policy::FiniteF64::get,
+            )
+            .to_bits();
         let min_cell_count = params
             .min_cell_count
             .unwrap_or(unbak_policy::DEFAULT_GEO_MIN_CELL_COUNT);
@@ -5085,6 +5089,11 @@ fn validate_table_geo_groups(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         let preserve_nulls = params.preserve_nulls.unwrap_or(true);
+        let entity_type = col
+            .entity_type
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
 
         let entry = groups.entry(group.clone()).or_insert(GeoGroupPair {
             lat: None,
@@ -5104,30 +5113,32 @@ fn validate_table_geo_groups(
         }
         *slot = Some((
             col,
-            grid_size_km,
+            grid_size_km_bits,
             min_cell_count,
             consistent,
             key_name,
             consistent_with,
             preserve_nulls,
+            entity_type,
         ));
     }
 
     for (group, pair) in groups {
         match (pair.lat, pair.lon) {
             (
-                Some((lat_col, lat_grid, lat_min, lat_cons, lat_key, lat_cw, lat_nulls)),
-                Some((lon_col, lon_grid, lon_min, lon_cons, lon_key, lon_cw, lon_nulls)),
+                Some((lat_col, lat_grid, lat_min, lat_cons, lat_key, lat_cw, lat_nulls, lat_et)),
+                Some((lon_col, lon_grid, lon_min, lon_cons, lon_key, lon_cw, lon_nulls, lon_et)),
             ) => {
-                if (lat_grid - lon_grid).abs() > f64::EPSILON
+                if lat_grid != lon_grid
                     || lat_min != lon_min
                     || lat_cons != lon_cons
                     || lat_key != lon_key
                     || lat_cw != lon_cw
                     || lat_nulls != lon_nulls
+                    || lat_et != lon_et
                 {
                     return Err(ServerError::Validation(format!(
-                        "table `{table_key}` geo_group `{group}` paired columns `{}` and `{}` must have identical `grid_size_km`, `min_cell_count`, `consistent`, `key_name`, `consistent_with`, and `preserve_nulls`",
+                        "table `{table_key}` geo_group `{group}` paired columns `{}` and `{}` must have identical `grid_size_km`, `min_cell_count`, `consistent`, `key_name`, `consistent_with`, `preserve_nulls`, and `entity_type`",
                         lat_col.column, lon_col.column
                     )));
                 }
@@ -5151,6 +5162,8 @@ fn validate_table_geo_groups(
     Ok(())
 }
 
+/// Validate `event_timestamps` sequence groups, unique `sequence_order` values, and `partition_by`
+/// sibling column rules (including `lower-env` sensitivity guardrails) for `table`.
 fn validate_table_event_timestamps(
     table: &crate::models::PolicyTableRule,
     table_key: &str,

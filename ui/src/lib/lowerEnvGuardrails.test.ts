@@ -110,9 +110,16 @@ describe('lowerEnvGuardrails', () => {
       }),
     ).toBe(true);
 
-    // Geo requires min_cell_count >= 15 on phi.direct and free_text_possible_phi in lower-env.
+    // Geo defaults min_cell_count to 15 (allowed) and requires >= 15 on phi.direct and free_text_possible_phi in lower-env.
     for (const label of ['phi.direct', 'free_text_possible_phi'] as const) {
-      expect(isLowerEnvActionForbiddenWithParams('lower-env', label, 'geo', null)).toBe(true);
+      expect(isLowerEnvActionForbiddenWithParams('lower-env', label, 'geo', null)).toBe(false);
+      expect(
+        isLowerEnvActionForbiddenWithParams('lower-env', label, 'geo', {
+          role: 'latitude',
+          geo_group: 'patient_home',
+          grid_size_km: 10,
+        }),
+      ).toBe(false);
       expect(
         isLowerEnvActionForbiddenWithParams('lower-env', label, 'geo', {
           role: 'latitude',

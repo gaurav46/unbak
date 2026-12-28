@@ -1661,6 +1661,8 @@ struct GeoGroupEntry {
     key_ref: Option<String>,
     consistent_with: Option<String>,
     preserve_nulls: bool,
+    entity_type: Option<EntityType>,
+    entity_key_column: Option<String>,
 }
 
 #[expect(clippy::too_many_lines)]
@@ -1704,12 +1706,14 @@ fn validate_geo_groups(table_name: &str, output_columns: &mut [CompiledColumnPla
                 || entry.key_ref != *key_ref
                 || entry.consistent_with != *consistent_with
                 || entry.preserve_nulls != *preserve_nulls
+                || entry.entity_type != col.entity_type
+                || entry.entity_key_column != col.entity_key_column
             {
                 return Err(PolicyError::InvalidRule {
                     table: table_name.to_owned(),
                     column: col.name.clone(),
                     reason: format!(
-                        "`geo` group `{geo_group}` parameters (`grid_size_km`, `min_cell_count`, `consistent`, `key_ref`, `consistent_with`, `preserve_nulls`) must match paired column `{}`",
+                        "`geo` group `{geo_group}` parameters (`grid_size_km`, `min_cell_count`, `consistent`, `key_ref`, `consistent_with`, `preserve_nulls`, `entity_type`, `entity_key_column`) must match paired column `{}`",
                         entry.first_col
                     ),
                 });
@@ -1732,6 +1736,8 @@ fn validate_geo_groups(table_name: &str, output_columns: &mut [CompiledColumnPla
                     key_ref: key_ref.clone(),
                     consistent_with: consistent_with.clone(),
                     preserve_nulls: *preserve_nulls,
+                    entity_type: col.entity_type.clone(),
+                    entity_key_column: col.entity_key_column.clone(),
                 },
             );
         }

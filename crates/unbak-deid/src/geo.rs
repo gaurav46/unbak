@@ -16,8 +16,9 @@ use std::sync::Arc;
 use arrow_array::builder::{Decimal128Builder, Float32Builder, Float64Builder};
 use arrow_array::{Array, ArrayRef, Decimal128Array, Float32Array, Float64Array};
 use arrow_schema::DataType;
-use unbak_core::{BudgetPermit, ByteBudget, SecretBytes};
+use unbak_core::{BudgetPermit, ByteBudget, SecretBytes, Sensitive};
 use unbak_policy::EntityType;
+use zeroize::Zeroizing;
 
 use crate::csprng::CsprngStream;
 use crate::downcast;
@@ -33,8 +34,9 @@ const KM_PER_DEGREE_LAT: f64 = 111.32;
 /// Mean Earth radius in kilometers for Haversine great-circle distance.
 const EARTH_RADIUS_KM: f64 = 6_371.008_8;
 
-/// Conservative byte accounting per distinct [`GeoCellKey`] entry in [`GeoProfiler`].
-const ESTIMATED_CELL_ENTRY_BYTES: usize = 48;
+/// Conservative byte accounting per distinct [`GeoCellKey`] entry in [`GeoProfiler`] (covers both
+/// Pass 1 `HashMap` storage and Pass 2 retained [`GeoProfile`] qualifying cell + weight entries).
+const ESTIMATED_CELL_ENTRY_BYTES: usize = 80;
 
 /// Default [`ByteBudget`] capacity (`16 MiB`) bounding Pass 1 [`GeoProfiler`] state when no
 /// external worker budget is supplied.
@@ -188,102 +190,159 @@ impl GeoCoordType {
     }
 }
 
-#[expect(
-    clippy::cast_precision_loss,
-    reason = "Decimal128 coordinates in [-180, 180] convert cleanly to f64"
-)]
-fn extract_coord_f64(column: &str, array: &dyn Array) -> Result<(Vec<Option<f64>>, GeoCoordType)> {
-    let kind = GeoCoordType::from_data_type(column, array.data_type())?;
-    let mut out = Vec::with_capacity(array.len());
-    match kind {
-        GeoCoordType::Float64 => {
-            let arr = downcast::<Float64Array>(array, column, "geo")?;
-            for i in 0..arr.len() {
-                if arr.is_null(i) {
-                    out.push(None);
-                } else {
-                    let v = arr.value(i);
-                    out.push(v.is_finite().then_some(v));
-                }
+/// Zero-allocation typed coordinate reader over a single Arrow array.
+enum CoordReader<'a> {
+    Float64(&'a Float64Array),
+    Float32(&'a Float32Array),
+    Decimal128 {
+        arr: &'a Decimal128Array,
+        factor: f64,
+        precision: u8,
+        scale: i8,
+    },
+}
+
+impl<'a> CoordReader<'a> {
+    fn new(column: &str, array: &'a dyn Array) -> Result<Self> {
+        match GeoCoordType::from_data_type(column, array.data_type())? {
+            GeoCoordType::Float64 => Ok(Self::Float64(downcast::<Float64Array>(
+                array, column, "geo",
+            )?)),
+            GeoCoordType::Float32 => Ok(Self::Float32(downcast::<Float32Array>(
+                array, column, "geo",
+            )?)),
+            GeoCoordType::Decimal128 { precision, scale } => {
+                let arr = downcast::<Decimal128Array>(array, column, "geo")?;
+                let factor = 10_f64.powi(i32::from(scale));
+                Ok(Self::Decimal128 {
+                    arr,
+                    factor,
+                    precision,
+                    scale,
+                })
             }
         }
-        GeoCoordType::Float32 => {
-            let arr = downcast::<Float32Array>(array, column, "geo")?;
-            for i in 0..arr.len() {
-                if arr.is_null(i) {
-                    out.push(None);
+    }
+
+    const fn coord_type(&self) -> GeoCoordType {
+        match *self {
+            Self::Float64(_) => GeoCoordType::Float64,
+            Self::Float32(_) => GeoCoordType::Float32,
+            Self::Decimal128 {
+                precision, scale, ..
+            } => GeoCoordType::Decimal128 { precision, scale },
+        }
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_precision_loss,
+        reason = "Decimal128 coordinates in [-180, 180] convert cleanly to f64"
+    )]
+    fn get(&self, row: usize) -> Option<f64> {
+        match *self {
+            Self::Float64(arr) => {
+                if arr.is_null(row) {
+                    None
                 } else {
-                    let v = f64::from(arr.value(i));
-                    out.push(v.is_finite().then_some(v));
+                    let v = arr.value(row);
+                    v.is_finite().then_some(v)
                 }
             }
-        }
-        GeoCoordType::Decimal128 { scale, .. } => {
-            let arr = downcast::<Decimal128Array>(array, column, "geo")?;
-            let factor = 10_f64.powi(i32::from(scale));
-            for i in 0..arr.len() {
-                if arr.is_null(i) {
-                    out.push(None);
+            Self::Float32(arr) => {
+                if arr.is_null(row) {
+                    None
                 } else {
-                    let v = (arr.value(i) as f64) / factor;
-                    out.push(v.is_finite().then_some(v));
+                    let v = f64::from(arr.value(row));
+                    v.is_finite().then_some(v)
+                }
+            }
+            Self::Decimal128 { arr, factor, .. } => {
+                if arr.is_null(row) {
+                    None
+                } else {
+                    let v = (arr.value(row) as f64) / factor;
+                    v.is_finite().then_some(v)
                 }
             }
         }
     }
-    Ok((out, kind))
 }
 
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "clamped coordinates in [-180, 180] fit cleanly in f32 and scaled Decimal128"
-)]
-fn build_coord_array(column: &str, kind: GeoCoordType, values: &[Option<f64>]) -> Result<ArrayRef> {
-    match kind {
-        GeoCoordType::Float64 => {
-            let mut builder = Float64Builder::with_capacity(values.len());
-            for &val in values {
-                match val {
-                    Some(v) => builder.append_value(v),
-                    None => builder.append_null(),
+/// Streaming typed Arrow coordinate builder avoiding intermediate `Vec<Option<f64>>` buffers.
+enum CoordBuilder {
+    Float64(Float64Builder),
+    Float32(Float32Builder),
+    Decimal128 {
+        builder: Decimal128Builder,
+        factor: f64,
+        max_abs: i128,
+    },
+}
+
+impl CoordBuilder {
+    fn with_capacity(kind: GeoCoordType, len: usize) -> Self {
+        match kind {
+            GeoCoordType::Float64 => Self::Float64(Float64Builder::with_capacity(len)),
+            GeoCoordType::Float32 => Self::Float32(Float32Builder::with_capacity(len)),
+            GeoCoordType::Decimal128 { precision, scale } => {
+                let builder = Decimal128Builder::with_capacity(len)
+                    .with_data_type(DataType::Decimal128(precision, scale));
+                let factor = 10_f64.powi(i32::from(scale));
+                let max_abs = 10_i128
+                    .checked_pow(u32::from(precision))
+                    .map_or(i128::MAX, |p| p - 1);
+                Self::Decimal128 {
+                    builder,
+                    factor,
+                    max_abs,
                 }
             }
-            Ok(Arc::new(builder.finish()))
         }
-        GeoCoordType::Float32 => {
-            let mut builder = Float32Builder::with_capacity(values.len());
-            for &val in values {
-                match val {
-                    Some(v) => builder.append_value(v as f32),
-                    None => builder.append_null(),
+    }
+
+    #[inline]
+    #[expect(
+        clippy::cast_possible_truncation,
+        reason = "clamped coordinates in [-180, 180] fit cleanly in f32 and scaled Decimal128"
+    )]
+    fn append_value(&mut self, column: &str, v: f64) -> Result<()> {
+        match self {
+            Self::Float64(builder) => builder.append_value(v),
+            Self::Float32(builder) => builder.append_value(v as f32),
+            Self::Decimal128 {
+                builder,
+                factor,
+                max_abs,
+            } => {
+                let scaled = (v * *factor).round();
+                if !scaled.is_finite() {
+                    return Err(DeidError::IntegerOverflow {
+                        column: column.to_owned(),
+                        operation: "geo",
+                    });
                 }
+                let raw = (scaled as i128).clamp(-*max_abs, *max_abs);
+                builder.append_value(raw);
             }
-            Ok(Arc::new(builder.finish()))
         }
-        GeoCoordType::Decimal128 { precision, scale } => {
-            let mut builder = Decimal128Builder::with_capacity(values.len())
-                .with_data_type(DataType::Decimal128(precision, scale));
-            let factor = 10_f64.powi(i32::from(scale));
-            let max_abs = 10_i128
-                .checked_pow(u32::from(precision))
-                .map_or(i128::MAX, |p| p - 1);
-            for &val in values {
-                match val {
-                    Some(v) => {
-                        let scaled = (v * factor).round();
-                        if !scaled.is_finite() {
-                            return Err(DeidError::IntegerOverflow {
-                                column: column.to_owned(),
-                                operation: "geo",
-                            });
-                        }
-                        let raw = (scaled as i128).clamp(-max_abs, max_abs);
-                        builder.append_value(raw);
-                    }
-                    None => builder.append_null(),
-                }
-            }
-            Ok(Arc::new(builder.finish()))
+        Ok(())
+    }
+
+    #[inline]
+    fn append_null(&mut self) {
+        match self {
+            Self::Float64(builder) => builder.append_null(),
+            Self::Float32(builder) => builder.append_null(),
+            Self::Decimal128 { builder, .. } => builder.append_null(),
+        }
+    }
+
+    fn finish(self) -> ArrayRef {
+        match self {
+            Self::Float64(mut builder) => Arc::new(builder.finish()),
+            Self::Float32(mut builder) => Arc::new(builder.finish()),
+            Self::Decimal128 { mut builder, .. } => Arc::new(builder.finish()),
         }
     }
 }
@@ -415,10 +474,10 @@ impl GeoProfiler {
                 actual: lon_arr.len(),
             });
         }
-        let (lats, _) = extract_coord_f64(lat_col, lat_arr)?;
-        let (lons, _) = extract_coord_f64(lon_col, lon_arr)?;
-        for (lat_opt, lon_opt) in lats.into_iter().zip(lons) {
-            let (Some(lat), Some(lon)) = (lat_opt, lon_opt) else {
+        let lat_reader = CoordReader::new(lat_col, lat_arr)?;
+        let lon_reader = CoordReader::new(lon_col, lon_arr)?;
+        for row in 0..lat_arr.len() {
+            let (Some(lat), Some(lon)) = (lat_reader.get(row), lon_reader.get(row)) else {
                 continue;
             };
             let key = cell_key_for_point(lat, lon, self.grid_size_km);
@@ -434,23 +493,23 @@ impl GeoProfiler {
     }
 
     /// Finalize accumulated Pass 1 cell counts into an immutable [`GeoProfile`].
+    ///
+    /// Sparse cells (`count < min_cell_count`) are dropped immediately so only qualifying cells
+    /// remain resident in Pass 2, and the profiler's [`BudgetPermit`] transfers into the returned
+    /// [`GeoProfile`] until it is dropped.
     #[must_use]
     pub fn finish(self) -> GeoProfile {
         let min_count = self.min_cell_count as u64;
         let mut qualifying: Vec<(GeoCellKey, GeoCellBounds, u64)> = Vec::new();
-        let mut qualifying_counts: HashMap<GeoCellKey, u64> = HashMap::new();
-        let mut all_counts: HashMap<GeoCellKey, u64> = HashMap::with_capacity(self.counts.len());
 
         for (key, count) in self.counts {
-            all_counts.insert(key, count);
             if count >= min_count {
                 let bounds = cell_bounds(key, self.grid_size_km);
                 qualifying.push((key, bounds, count));
-                qualifying_counts.insert(key, count);
             }
         }
-        // Deterministic ordering by GeoCellKey for reproducible nearest-cell tie-breaking and
-        // weighted sampling.
+        // Deterministic ordering by GeoCellKey (lat_idx, then lon_idx) enables O(log Q) exact
+        // lookup, latitude-band-pruned nearest-cell search, and reproducible tie-breaking.
         qualifying.sort_by_key(|(k, _, _)| *k);
 
         let mut cumulative_weights = Vec::with_capacity(qualifying.len());
@@ -460,66 +519,78 @@ impl GeoProfiler {
             cumulative_weights.push(total_qualifying_weight);
         }
 
-        // Precompute nearest qualifying cell for every observed sparse cell.
-        let mut sparse_fallback: HashMap<GeoCellKey, usize> = HashMap::new();
-        if !qualifying.is_empty() {
-            for (&key, &count) in &all_counts {
-                if count < min_count {
-                    let src_bounds = cell_bounds(key, self.grid_size_km);
-                    let nearest_idx = find_nearest_qualifying_idx(
-                        src_bounds.center_lat,
-                        src_bounds.center_lon,
-                        &qualifying,
-                    );
-                    sparse_fallback.insert(key, nearest_idx);
-                }
-            }
-        }
-
         GeoProfile {
             geo_group: self.geo_group,
             grid_size_km: self.grid_size_km,
             min_cell_count: self.min_cell_count,
             qualifying,
-            qualifying_counts,
-            all_counts,
-            sparse_fallback,
             cumulative_weights,
             total_qualifying_weight,
+            permit: self.permit,
         }
     }
 }
 
+/// Find the index of the nearest qualifying cell in `qualifying` (sorted by [`GeoCellKey`]) to
+/// `(src_key, lat, lon)` using exact Haversine distance with latitude-band pruning.
+///
+/// Because `qualifying` is sorted by `lat_idx` (monotonically increasing `center_lat`), any cell
+/// whose latitude difference `|center_lat - lat|` implies a meridional arc distance strictly
+/// greater than `best_dist` cannot beat `best_dist`, allowing outward expansion from the binary
+/// search pivot to terminate early without scanning distant bands.
 fn find_nearest_qualifying_idx(
+    src_key: GeoCellKey,
     lat: f64,
     lon: f64,
     qualifying: &[(GeoCellKey, GeoCellBounds, u64)],
 ) -> usize {
+    let clamped_lat = clamp_latitude(lat);
+    let pivot = qualifying.partition_point(|(k, _, _)| *k < src_key);
     let mut best_idx = 0usize;
     let mut best_dist = f64::INFINITY;
-    for (idx, &(_key, bounds, _count)) in qualifying.iter().enumerate() {
+
+    // Expand rightward (increasing lat_idx / center_lat).
+    for (idx, &(_key, bounds, _count)) in qualifying.iter().enumerate().skip(pivot) {
+        let lat_lb = EARTH_RADIUS_KM * (bounds.center_lat - clamped_lat).abs().to_radians();
+        if lat_lb > best_dist {
+            break;
+        }
         let dist = haversine_km(lat, lon, bounds.center_lat, bounds.center_lon);
-        // Qualifying is sorted by GeoCellKey, so strict `<` gives deterministic tie-breaking.
-        if dist < best_dist {
+        if dist < best_dist || (dist.to_bits() == best_dist.to_bits() && idx < best_idx) {
             best_dist = dist;
             best_idx = idx;
         }
     }
+
+    // Expand leftward (decreasing lat_idx / center_lat).
+    for idx in (0..pivot).rev() {
+        let (_key, bounds, _count) = qualifying[idx];
+        let lat_lb = EARTH_RADIUS_KM * (bounds.center_lat - clamped_lat).abs().to_radians();
+        if lat_lb > best_dist {
+            break;
+        }
+        let dist = haversine_km(lat, lon, bounds.center_lat, bounds.center_lon);
+        if dist < best_dist || (dist.to_bits() == best_dist.to_bits() && idx < best_idx) {
+            best_dist = dist;
+            best_idx = idx;
+        }
+    }
+
     best_idx
 }
 
 /// Immutable Pass 1 spatial density profile used during Pass 2 resampling.
-#[derive(Debug, Clone)]
+///
+/// Retains the [`BudgetPermit`] acquired during Pass 1 until dropped.
+#[derive(Debug)]
 pub struct GeoProfile {
     geo_group: String,
     grid_size_km: f64,
     min_cell_count: usize,
     qualifying: Vec<(GeoCellKey, GeoCellBounds, u64)>,
-    qualifying_counts: HashMap<GeoCellKey, u64>,
-    all_counts: HashMap<GeoCellKey, u64>,
-    sparse_fallback: HashMap<GeoCellKey, usize>,
     cumulative_weights: Vec<u64>,
     total_qualifying_weight: u64,
+    permit: Option<BudgetPermit>,
 }
 
 impl GeoProfile {
@@ -541,7 +612,16 @@ impl GeoProfile {
         self.qualifying.len()
     }
 
+    /// Bytes currently reserved from [`ByteBudget`] by this finalized profile.
+    #[must_use]
+    pub fn reserved_bytes(&self) -> usize {
+        self.permit.as_ref().map_or(0, BudgetPermit::bytes)
+    }
+
     /// Resolve a non-null `(lat, lon)` pair to its qualifying cell or nearest qualifying cell.
+    ///
+    /// For sparse cells (which are dropped on [`GeoProfiler::finish`] to bound memory),
+    /// `source_cell_count` is reported as `0`.
     ///
     /// # Errors
     /// Returns [`DeidError::GeoNoQualifyingCells`] if zero cells in the profile met
@@ -554,33 +634,31 @@ impl GeoProfile {
             });
         }
         let src_key = cell_key_for_point(lat, lon, self.grid_size_km);
-        let src_count = self.all_counts.get(&src_key).copied().unwrap_or(0);
-        if let Some(&q_count) = self.qualifying_counts.get(&src_key) {
+        if let Ok(idx) = self
+            .qualifying
+            .binary_search_by_key(&src_key, |(k, _, _)| *k)
+        {
+            let (target_cell, target_bounds, q_count) = self.qualifying[idx];
             return Ok(GeoCellResolution {
-                target_cell: src_key,
-                target_bounds: cell_bounds(src_key, self.grid_size_km),
-                source_cell_count: src_count,
+                target_cell,
+                target_bounds,
+                source_cell_count: q_count,
                 target_cell_count: q_count,
                 is_fallback: false,
             });
         }
-        let target_idx = self
-            .sparse_fallback
-            .get(&src_key)
-            .copied()
-            .unwrap_or_else(|| {
-                let src_bounds = cell_bounds(src_key, self.grid_size_km);
-                find_nearest_qualifying_idx(
-                    src_bounds.center_lat,
-                    src_bounds.center_lon,
-                    &self.qualifying,
-                )
-            });
+        let src_bounds = cell_bounds(src_key, self.grid_size_km);
+        let target_idx = find_nearest_qualifying_idx(
+            src_key,
+            src_bounds.center_lat,
+            src_bounds.center_lon,
+            &self.qualifying,
+        );
         let (target_cell, target_bounds, target_cell_count) = self.qualifying[target_idx];
         Ok(GeoCellResolution {
             target_cell,
             target_bounds,
-            source_cell_count: src_count,
+            source_cell_count: 0,
             target_cell_count,
             is_fallback: true,
         })
@@ -611,9 +689,14 @@ impl GeoProfile {
 }
 
 /// Precompiled HMAC-SHA256 prefix for deterministic `geo` resampling.
+///
+/// Uses [`ENTITY_KEY_PRESENT_TAG`] for non-null entity keys and a precomputed
+/// [`ENTITY_KEY_ABSENT_TAG`] digest for `NULL` entity keys (batch-boundary independent per ADR
+/// 0010).
 #[derive(Debug)]
 pub(crate) struct CompiledGeoPrefix {
-    prefix: FramedHmacPrefix,
+    present_prefix: FramedHmacPrefix,
+    absent_digest: Zeroizing<[u8; 32]>,
 }
 
 impl CompiledGeoPrefix {
@@ -629,24 +712,21 @@ impl CompiledGeoPrefix {
             DOMAIN_GEO
         };
         let entity_str = entity_type.to_string();
-        let prefix = FramedHmacPrefix::new(key, domain)
+        let base = FramedHmacPrefix::new(key, domain)
             .with_part(entity_str.as_bytes())
             .with_part(geo_group.as_bytes());
-        Self { prefix }
+        let present_prefix = base.with_part(ENTITY_KEY_PRESENT_TAG);
+        let absent_digest = Zeroizing::new(base.finalize_with(&[ENTITY_KEY_ABSENT_TAG]));
+        Self {
+            present_prefix,
+            absent_digest,
+        }
     }
 
-    fn derive_uniforms(&self, key_bytes: Option<&[u8]>, row_hint: Option<u64>) -> (f64, f64, f64) {
+    fn derive_uniforms(&self, key_bytes: Option<&[u8]>) -> (f64, f64, f64) {
         let digest = match key_bytes {
-            Some(bytes) => self.prefix.finalize_with(&[ENTITY_KEY_PRESENT_TAG, bytes]),
-            None => {
-                if let Some(idx) = row_hint {
-                    let idx_bytes = idx.to_le_bytes();
-                    self.prefix
-                        .finalize_with(&[ENTITY_KEY_ABSENT_TAG, &idx_bytes])
-                } else {
-                    self.prefix.finalize_with(&[ENTITY_KEY_ABSENT_TAG])
-                }
-            }
+            Some(bytes) => Zeroizing::new(self.present_prefix.finalize_with(&[bytes])),
+            None => self.absent_digest.clone(),
         };
         let u_lat = bytes_to_unit_f64(&digest[0..8]);
         let u_lon = bytes_to_unit_f64(&digest[8..16]);
@@ -715,25 +795,20 @@ pub(crate) fn geo_pair_arrays_with_context(
         });
     }
 
-    let (lats, lat_type) = extract_coord_f64(lat_col, lat_arr)?;
-    let (lons, lon_type) = extract_coord_f64(lon_col, lon_arr)?;
+    let lat_reader = CoordReader::new(lat_col, lat_arr)?;
+    let lon_reader = CoordReader::new(lon_col, lon_arr)?;
 
-    let mut out_lats: Vec<Option<f64>> = Vec::with_capacity(n);
-    let mut out_lons: Vec<Option<f64>> = Vec::with_capacity(n);
+    let mut lat_builder = CoordBuilder::with_capacity(lat_reader.coord_type(), n);
+    let mut lon_builder = CoordBuilder::with_capacity(lon_reader.coord_type(), n);
 
     for row in 0..n {
-        let (lat_opt, lon_opt) = (lats[row], lons[row]);
+        let (lat_opt, lon_opt) = (lat_reader.get(row), lon_reader.get(row));
         let (u_lat, u_lon, u_cell) = if consistent {
             let prefix = compiled_prefix.ok_or_else(|| DeidError::MissingKey {
                 key_ref: profile.geo_group.clone(),
             })?;
             let key_bytes = entity_keys.and_then(|k| k.get(row)).map(str::as_bytes);
-            let fallback_hint = if key_bytes.is_none() {
-                Some(row as u64)
-            } else {
-                None
-            };
-            prefix.derive_uniforms(key_bytes, fallback_hint)
+            prefix.derive_uniforms(key_bytes)
         } else {
             let r1 = rng.next_u64(lat_col, "geo")?.to_le_bytes();
             let r2 = rng.next_u64(lat_col, "geo")?.to_le_bytes();
@@ -749,26 +824,24 @@ pub(crate) fn geo_pair_arrays_with_context(
             (Some(lat), Some(lon)) => {
                 let res = profile.resolve_point(lat, lon)?;
                 let (new_lat, new_lon) = sample_in_bounds(res.target_bounds, u_lat, u_lon);
-                out_lats.push(Some(new_lat));
-                out_lons.push(Some(new_lon));
+                lat_builder.append_value(lat_col, new_lat)?;
+                lon_builder.append_value(lon_col, new_lon)?;
             }
             _ => {
                 if preserve_nulls {
-                    out_lats.push(None);
-                    out_lons.push(None);
+                    lat_builder.append_null();
+                    lon_builder.append_null();
                 } else {
                     let bounds = profile.pick_weighted_qualifying(u_cell)?;
                     let (new_lat, new_lon) = sample_in_bounds(bounds, u_lat, u_lon);
-                    out_lats.push(Some(new_lat));
-                    out_lons.push(Some(new_lon));
+                    lat_builder.append_value(lat_col, new_lat)?;
+                    lon_builder.append_value(lon_col, new_lon)?;
                 }
             }
         }
     }
 
-    let lat_out = build_coord_array(lat_col, lat_type, &out_lats)?;
-    let lon_out = build_coord_array(lon_col, lon_type, &out_lons)?;
-    Ok((lat_out, lon_out))
+    Ok((lat_builder.finish(), lon_builder.finish()))
 }
 
 /// Convenience public Pass 2 entry point for resampling a paired `(lat_arr, lon_arr)` using a
@@ -787,7 +860,7 @@ pub fn geo_pair_arrays(
     consistent: bool,
     entity_type: Option<&EntityType>,
     key: Option<&SecretBytes>,
-    entity_keys: Option<&arrow_array::StringArray>,
+    entity_keys: Option<&[Option<Sensitive<String>>]>,
 ) -> Result<(ArrayRef, ArrayRef)> {
     let prefix = if consistent {
         let secret = key.ok_or_else(|| DeidError::MissingKey {
@@ -803,7 +876,7 @@ pub fn geo_pair_arrays(
     } else {
         None
     };
-    let wrapped_keys = entity_keys.map(EntityKeyColumn::Utf8);
+    let wrapped_keys = entity_keys.map(EntityKeyColumn::BorrowedSlice);
     let mut rng = CsprngStream::default();
     geo_pair_arrays_with_context(
         lat_col,
@@ -822,11 +895,10 @@ pub fn geo_pair_arrays(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use arrow_array::StringArray;
 
     #[test]
     fn dense_and_sparse_cells_resample_correctly() {
-        // 20 dense points in SF + 2 sparse rural points ~15 km south.
+        // 20 dense points in SF + 1 sparse rural point ~15 km south.
         let mut lats = Vec::new();
         let mut lons = Vec::new();
         for i in 0..20 {
@@ -852,6 +924,7 @@ mod tests {
 
         let profile = profiler.finish();
         assert_eq!(profile.qualifying_cell_count(), 1);
+        assert!(profile.reserved_bytes() > 0);
 
         let dense_res = profile.resolve_point(37.7749, -122.4194).unwrap();
         assert!(!dense_res.is_fallback);
@@ -859,11 +932,13 @@ mod tests {
 
         let sparse_res = profile.resolve_point(37.6500, -122.4700).unwrap();
         assert!(sparse_res.is_fallback);
-        assert_eq!(sparse_res.source_cell_count, 1);
+        assert_eq!(sparse_res.source_cell_count, 0);
         assert_eq!(sparse_res.target_cell, dense_res.target_cell);
 
         let key = SecretBytes::new(vec![0x42; 32]);
-        let keys_arr = StringArray::from((0..22).map(|i| format!("p-{i}")).collect::<Vec<_>>());
+        let keys: Vec<Option<Sensitive<String>>> = (0..22)
+            .map(|i| Some(Sensitive::new(format!("p-{i}"))))
+            .collect();
 
         let (out_lat_1, out_lon_1) = geo_pair_arrays(
             "lat",
@@ -875,7 +950,7 @@ mod tests {
             true,
             Some(&EntityType::Patient),
             Some(&key),
-            Some(&keys_arr),
+            Some(&keys),
         )
         .unwrap();
         let (out_lat_2, out_lon_2) = geo_pair_arrays(
@@ -888,7 +963,7 @@ mod tests {
             true,
             Some(&EntityType::Patient),
             Some(&key),
-            Some(&keys_arr),
+            Some(&keys),
         )
         .unwrap();
 
@@ -913,6 +988,42 @@ mod tests {
         // Row 21 had NULL lat -> BOTH lat and lon outputs are NULL.
         assert!(first_lat.is_null(21));
         assert!(first_lon.is_null(21));
+    }
+
+    #[test]
+    fn null_entity_key_is_batch_boundary_independent() {
+        let lats = Float64Array::from(vec![37.7749; 20]);
+        let lons = Float64Array::from(vec![-122.4194; 20]);
+        let mut profiler = GeoProfiler::new("adr0010_group", 4.9, 15);
+        profiler
+            .observe_pair_arrays("lat", &lats, "lon", &lons)
+            .unwrap();
+        let profile = profiler.finish();
+
+        let key = SecretBytes::new(vec![0x77; 32]);
+        let batch_lats = Float64Array::from(vec![37.7749, 37.7749]);
+        let batch_lons = Float64Array::from(vec![-122.4194, -122.4194]);
+        let null_keys: Vec<Option<Sensitive<String>>> = vec![None, None];
+
+        let (out_lat, out_lon) = geo_pair_arrays(
+            "lat",
+            &batch_lats,
+            "lon",
+            &batch_lons,
+            &profile,
+            true,
+            true,
+            Some(&EntityType::Patient),
+            Some(&key),
+            Some(&null_keys),
+        )
+        .unwrap();
+        let lat_f = out_lat.as_any().downcast_ref::<Float64Array>().unwrap();
+        let lon_f = out_lon.as_any().downcast_ref::<Float64Array>().unwrap();
+
+        // Row 0 and row 1 both have NULL entity key -> identical deterministic output (ADR 0010).
+        assert_eq!(lat_f.value(0).to_bits(), lat_f.value(1).to_bits());
+        assert_eq!(lon_f.value(0).to_bits(), lon_f.value(1).to_bits());
     }
 
     #[test]
@@ -945,19 +1056,49 @@ mod tests {
     }
 
     #[test]
-    fn budget_exceeded_stops_unbounded_cell_growth() {
-        // 64-byte budget fits only 1 cell (48 B), fails on 2nd distinct cell.
-        let budget = ByteBudget::new(64).unwrap();
-        let mut profiler = GeoProfiler::with_budget("g_budget", 4.9, 1, budget);
+    fn budget_exceeded_and_profile_permit_lifecycle() {
+        // 100-byte budget fits only 1 cell (80 B), fails on 2nd distinct cell.
+        let tiny_budget = ByteBudget::new(100).unwrap();
+        {
+            let mut profiler = GeoProfiler::with_budget("g_budget", 4.9, 1, tiny_budget.clone());
+            let lat_arr = Float64Array::from(vec![10.0, 20.0]);
+            let lon_arr = Float64Array::from(vec![10.0, 20.0]);
+            let err = profiler
+                .observe_pair_arrays("lat", &lat_arr, "lon", &lon_arr)
+                .unwrap_err();
+            assert!(matches!(
+                err,
+                DeidError::Core(unbak_core::Error::BudgetExceeded { .. })
+            ));
+        }
+        assert_eq!(
+            tiny_budget.stats().in_use,
+            0,
+            "dropping profiler must release all ByteBudget permits"
+        );
+
+        // Within budget: permit transfers to finalized GeoProfile and releases when profile drops.
+        let budget = ByteBudget::new(512).unwrap();
+        let mut profiler = GeoProfiler::with_budget("g_retain", 4.9, 1, budget.clone());
         let lat_arr = Float64Array::from(vec![10.0, 20.0]);
         let lon_arr = Float64Array::from(vec![10.0, 20.0]);
-        let err = profiler
+        profiler
             .observe_pair_arrays("lat", &lat_arr, "lon", &lon_arr)
-            .unwrap_err();
-        assert!(matches!(
-            err,
-            DeidError::Core(unbak_core::Error::BudgetExceeded { .. })
-        ));
+            .unwrap();
+        let reserved = profiler.reserved_bytes();
+        assert_eq!(reserved, 2 * ESTIMATED_CELL_ENTRY_BYTES);
+        let profile = profiler.finish();
+        assert_eq!(
+            budget.stats().in_use,
+            reserved,
+            "finalized GeoProfile must retain ByteBudget permit"
+        );
+        drop(profile);
+        assert_eq!(
+            budget.stats().in_use,
+            0,
+            "dropping finalized GeoProfile must release ByteBudget permit"
+        );
     }
 
     #[test]

@@ -1564,17 +1564,22 @@ struct PrecomputedGeoCol {
     warnings: Vec<String>,
 }
 
+/// Maximum cluster size synthesized for `geo` previews when cached table samples are unavailable
+/// (prevents unbounded allocations when `min_cell_count` is configured up to `100_000`).
+const MAX_SYNTHETIC_GEO_PREVIEW_CLUSTER: usize = 64;
+
 /// Synthesize realistic clustered + sparse `(lat, lon)` coordinate pairs for previewing `geo`
 /// rules when cached table samples are unavailable.
 ///
-/// Guarantees at least one dense qualifying cell (`>= min_cell_count` rows in San Francisco)
-/// plus a secondary dense cluster (Oakland) and a sparse rural outlier (~14 km south) so the
-/// preview demonstrates both in-cell resampling and nearest-grid fallback.
+/// Guarantees at least one dense qualifying cell (in San Francisco) plus a secondary dense cluster
+/// (Oakland) and a sparse rural outlier (~14 km south) tightly clustered within `< 1 m` so points
+/// remain in a single cell even at `MIN_GEO_GRID_SIZE_KM = 0.01` km.
 fn synthesize_geo_preview_pairs(min_cell_count: usize) -> (Vec<Option<f64>>, Vec<Option<f64>>) {
-    let dense_sf = min_cell_count.max(15) + 5;
-    let dense_oak = min_cell_count.max(15) + 3;
-    let mut lats = Vec::with_capacity(dense_sf + dense_oak + 4);
-    let mut lons = Vec::with_capacity(dense_sf + dense_oak + 4);
+    let capped_min = min_cell_count.clamp(15, MAX_SYNTHETIC_GEO_PREVIEW_CLUSTER);
+    let dense_sf = capped_min + 5;
+    let dense_oak = capped_min + 3;
+    let mut lats = Vec::with_capacity(dense_sf + dense_oak + 5);
+    let mut lons = Vec::with_capacity(dense_sf + dense_oak + 5);
 
     // Put a representative mix in the first rows so preview rows immediately show both dense and sparse.
     // Row 0: Dense SF point
@@ -1587,23 +1592,27 @@ fn synthesize_geo_preview_pairs(min_cell_count: usize) -> (Vec<Option<f64>>, Vec
     lats.push(Some(37.8044));
     lons.push(Some(-122.2712));
     // Row 3: Second dense SF point
-    lats.push(Some(37.7792));
-    lons.push(Some(-122.4148));
+    lats.push(Some(37.774905));
+    lons.push(Some(-122.419395));
     // Row 4: Paired NULL example
     lats.push(None);
     lons.push(Some(-122.4194));
 
     for i in 0..dense_sf {
         #[expect(clippy::cast_precision_loss)]
-        let offset = (i as f64) * 0.0002;
-        lats.push(Some(37.7740 + offset));
-        lons.push(Some(-122.4200 + offset));
+        let offset_lat = ((i % 8) as f64) * 1e-6;
+        #[expect(clippy::cast_precision_loss)]
+        let offset_lon = ((i / 8) as f64) * 1e-6;
+        lats.push(Some(37.7749 + offset_lat));
+        lons.push(Some(-122.4194 + offset_lon));
     }
     for i in 0..dense_oak {
         #[expect(clippy::cast_precision_loss)]
-        let offset = (i as f64) * 0.0002;
-        lats.push(Some(37.8035 + offset));
-        lons.push(Some(-122.2720 + offset));
+        let offset_lat = ((i % 8) as f64) * 1e-6;
+        #[expect(clippy::cast_precision_loss)]
+        let offset_lon = ((i / 8) as f64) * 1e-6;
+        lats.push(Some(37.8044 + offset_lat));
+        lons.push(Some(-122.2712 + offset_lon));
     }
 
     (lats, lons)
@@ -1735,8 +1744,19 @@ fn precompute_geo_groups(
         let lat_arr = Float64Array::from(profile_lats.clone());
         let lon_arr = Float64Array::from(profile_lons.clone());
 
-        let mut profiler = GeoProfiler::new(group_name.clone(), grid_size_km, min_cell_count);
+        let effective_min_cell_count = if use_cached {
+            min_cell_count
+        } else {
+            min_cell_count.min(MAX_SYNTHETIC_GEO_PREVIEW_CLUSTER)
+        };
+        let mut profiler =
+            GeoProfiler::new(group_name.clone(), grid_size_km, effective_min_cell_count);
         let mut group_warnings = Vec::new();
+        if !use_cached && min_cell_count > MAX_SYNTHETIC_GEO_PREVIEW_CLUSTER {
+            group_warnings.push(format!(
+                "synthetic geo preview capped cluster density at {MAX_SYNTHETIC_GEO_PREVIEW_CLUSTER} rows (configured min_cell_count = {min_cell_count})"
+            ));
+        }
         if let Err(err) =
             profiler.observe_pair_arrays(&lat_col.column, &lat_arr, &lon_col.column, &lon_arr)
         {
@@ -1749,15 +1769,20 @@ fn precompute_geo_groups(
         } else {
             None
         };
-        let entity_keys_vec: Vec<Option<String>> = (0..profile_lats.len())
-            .map(|i| {
-                row_entity_keys
-                    .get(i)
-                    .and_then(|opt| opt.as_ref().map(|s| s.expose_secret().to_owned()))
-                    .or_else(|| Some(format!("preview-geo-{i}")))
-            })
-            .collect();
-        let entity_keys_arr = StringArray::from(entity_keys_vec);
+        let synthetic_entity_keys: Option<Vec<Option<Sensitive<String>>>> = if use_cached {
+            None
+        } else {
+            Some(
+                (0..profile_lats.len())
+                    .map(|i| Some(Sensitive::new(format!("preview-geo-{i}"))))
+                    .collect(),
+            )
+        };
+        let entity_keys_slice: &[Option<Sensitive<String>>] = match synthetic_entity_keys.as_deref()
+        {
+            Some(synth) => synth,
+            None => row_entity_keys,
+        };
 
         let (out_lat_opt, out_lon_opt) = match geo_pair_arrays(
             &lat_col.column,
@@ -1769,7 +1794,7 @@ fn precompute_geo_groups(
             consistent,
             Some(&lat_resolved.entity_type),
             key.as_ref(),
-            Some(&entity_keys_arr),
+            Some(entity_keys_slice),
         ) {
             Ok((out_lat, out_lon)) => {
                 let lat_f = out_lat.as_any().downcast_ref::<Float64Array>().cloned();
@@ -1809,33 +1834,50 @@ fn precompute_geo_groups(
             lon_outputs.push(fmt_coord(o_lon));
 
             if r < MAX_PREVIEW_SAMPLES {
-                let (source_cell_count, target_cell_count, is_fallback, cell_status) =
-                    match (in_lat, in_lon) {
-                        (Some(lat), Some(lon)) => match profile.resolve_point(lat, lon) {
-                            Ok(res) if res.is_fallback => (
-                                res.source_cell_count,
+                let (source_cell_count, target_cell_count, is_fallback, cell_status) = match (
+                    in_lat, in_lon,
+                ) {
+                    (Some(lat), Some(lon)) => match profile.resolve_point(lat, lon) {
+                        Ok(res) if res.is_fallback => {
+                            let src_key = unbak_deid::cell_key_for_point(lat, lon, grid_size_km);
+                            let observed_src_count = profile_lats
+                                .iter()
+                                .zip(profile_lons.iter())
+                                .filter(|&(la, lo)| {
+                                    matches!(
+                                        (la, lo),
+                                        (Some(a), Some(b))
+                                            if unbak_deid::cell_key_for_point(*a, *b, grid_size_km)
+                                                == src_key
+                                    )
+                                })
+                                .count()
+                                as u64;
+                            (
+                                observed_src_count,
                                 res.target_cell_count,
                                 true,
                                 format!(
-                                    "Nearest grid fallback ({} rows → {} rows)",
-                                    res.source_cell_count, res.target_cell_count
+                                    "Nearest grid fallback ({observed_src_count} rows → {} rows)",
+                                    res.target_cell_count
                                 ),
-                            ),
-                            Ok(res) => (
-                                res.source_cell_count,
-                                res.target_cell_count,
-                                false,
-                                format!("Qualifying cell ({} rows)", res.target_cell_count),
-                            ),
-                            Err(_) => (
-                                0,
-                                0,
-                                true,
-                                format!("No qualifying cell (< {min_cell_count} rows)"),
-                            ),
-                        },
-                        _ => (0, 0, false, "Null preserved".to_owned()),
-                    };
+                            )
+                        }
+                        Ok(res) => (
+                            res.source_cell_count,
+                            res.target_cell_count,
+                            false,
+                            format!("Qualifying cell ({} rows)", res.target_cell_count),
+                        ),
+                        Err(_) => (
+                            0,
+                            0,
+                            true,
+                            format!("No qualifying cell (< {min_cell_count} rows)"),
+                        ),
+                    },
+                    _ => (0, 0, false, "Null preserved".to_owned()),
+                };
 
                 geo_previews.push(GeoPreviewRow {
                     geo_group: group_name.clone(),

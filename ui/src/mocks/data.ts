@@ -4,6 +4,7 @@
  * backups.
  */
 import { parseTemplate } from '../lib/templateParser';
+import { DEFAULT_GEO_MIN_CELL_COUNT, MIN_LOWER_ENV_GEO_CELL_COUNT } from '../lib/transformParams';
 import type {
   ApprovalRecord,
   AuditEntry,
@@ -1840,9 +1841,9 @@ export function validateTransformParams(
     if (
       environment === 'lower-env' &&
       (classification === 'phi.direct' || classification === 'free_text_possible_phi') &&
-      (params.min_cell_count ?? 5) < 15
+      (params.min_cell_count ?? DEFAULT_GEO_MIN_CELL_COUNT) < MIN_LOWER_ENV_GEO_CELL_COUNT
     ) {
-      return `${context}: \`geo\` requires min_cell_count >= 15 on ${classification} in lower-env`;
+      return `${context}: \`geo\` requires min_cell_count >= ${MIN_LOWER_ENV_GEO_CELL_COUNT} on ${classification} in lower-env`;
     }
   }
   if (

@@ -25,10 +25,14 @@ import type {
 import {
   FAKE_KINDS,
   LEAF_COLUMN_ACTIONS,
+  MAX_GEO_GRID_SIZE_KM,
+  MAX_GEO_MIN_CELL_COUNT,
+  MIN_GEO_GRID_SIZE_KM,
   NO_MATCH_FALLBACKS,
   NOISE_MODES,
   PARSE_ERROR_FALLBACKS,
   SIMPLE_CAST_TYPES,
+  validateGeoGroupName,
   validateLinkGroupName,
   validateSequenceGroupName,
 } from './transformParams';
@@ -155,6 +159,10 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'default_rule',
   'sequence_group',
   'sequence_order',
+  'role',
+  'geo_group',
+  'grid_size_km',
+  'min_cell_count',
 ]);
 const ALLOWED_ROW_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
   'action',
@@ -1111,6 +1119,59 @@ function validateTransformParams(
       };
     }
     params.sequence_order = raw.sequence_order;
+  }
+  if (raw.role !== undefined && raw.role !== null) {
+    if (raw.role !== 'latitude' && raw.role !== 'longitude') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.role "${describeValue(raw.role)}" for ${context}: expected "latitude" or "longitude".`,
+      };
+    }
+    params.role = raw.role;
+  }
+  if (raw.geo_group !== undefined && raw.geo_group !== null) {
+    if (typeof raw.geo_group !== 'string') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.geo_group for ${context}: expected a string.`,
+      };
+    }
+    const geoErr = validateGeoGroupName(raw.geo_group);
+    if (geoErr) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.geo_group for ${context}: ${geoErr}`,
+      };
+    }
+    params.geo_group = raw.geo_group.trim();
+  }
+  if (raw.grid_size_km !== undefined && raw.grid_size_km !== null) {
+    if (
+      typeof raw.grid_size_km !== 'number' ||
+      !Number.isFinite(raw.grid_size_km) ||
+      raw.grid_size_km < MIN_GEO_GRID_SIZE_KM ||
+      raw.grid_size_km > MAX_GEO_GRID_SIZE_KM
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.grid_size_km for ${context}: expected a finite number between ${MIN_GEO_GRID_SIZE_KM} and ${MAX_GEO_GRID_SIZE_KM}.`,
+      };
+    }
+    params.grid_size_km = raw.grid_size_km;
+  }
+  if (raw.min_cell_count !== undefined && raw.min_cell_count !== null) {
+    if (
+      typeof raw.min_cell_count !== 'number' ||
+      !Number.isInteger(raw.min_cell_count) ||
+      raw.min_cell_count < 1 ||
+      raw.min_cell_count > MAX_GEO_MIN_CELL_COUNT
+    ) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.min_cell_count for ${context}: expected an integer between 1 and ${MAX_GEO_MIN_CELL_COUNT}.`,
+      };
+    }
+    params.min_cell_count = raw.min_cell_count;
   }
   return { ok: true, value: Object.keys(params).length > 0 ? params : null };
 }

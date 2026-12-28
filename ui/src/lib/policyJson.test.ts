@@ -920,4 +920,95 @@ describe('parsePolicyImportJson', () => {
       expect(res.ok).toBe(false);
     }
   });
+
+  it('parses and validates geo transform_params on import', () => {
+    const valid = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [
+              {
+                column: 'home_lat',
+                action: 'geo',
+                classification: 'phi.direct',
+                transform_params: {
+                  role: 'latitude',
+                  geo_group: 'patient_home',
+                  grid_size_km: 4.9,
+                  min_cell_count: 15,
+                  consistent: true,
+                  preserve_nulls: true,
+                },
+              },
+              {
+                column: 'home_lon',
+                action: 'geo',
+                classification: 'phi.direct',
+                transform_params: {
+                  role: 'longitude',
+                  geo_group: 'patient_home',
+                  grid_size_km: 4.9,
+                  min_cell_count: 15,
+                  consistent: true,
+                  preserve_nulls: true,
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.definition.tables[0]?.columns[0]?.transform_params).toEqual({
+        role: 'latitude',
+        geo_group: 'patient_home',
+        grid_size_km: 4.9,
+        min_cell_count: 15,
+        consistent: true,
+        preserve_nulls: true,
+      });
+      expect(valid.definition.tables[0]?.columns[1]?.transform_params).toEqual({
+        role: 'longitude',
+        geo_group: 'patient_home',
+        grid_size_km: 4.9,
+        min_cell_count: 15,
+        consistent: true,
+        preserve_nulls: true,
+      });
+    }
+
+    const rejectedCases = [
+      { role: 'altitude', geo_group: 'patient_home' },
+      { role: 'latitude', geo_group: '   ' },
+      { role: 'latitude', geo_group: 'bad group!' },
+      { role: 'latitude', geo_group: 'patient_home', grid_size_km: 0 },
+      { role: 'latitude', geo_group: 'patient_home', grid_size_km: 1001 },
+      { role: 'latitude', geo_group: 'patient_home', min_cell_count: 0 },
+      { role: 'latitude', geo_group: 'patient_home', min_cell_count: 100_001 },
+      { role: 'latitude', geo_group: 'patient_home', min_cell_count: 15.5 },
+    ];
+    for (const badParams of rejectedCases) {
+      const res = parsePolicyImportJson(
+        JSON.stringify({
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              columns: [
+                {
+                  column: 'home_lat',
+                  action: 'geo',
+                  transform_params: badParams,
+                },
+              ],
+            },
+          ],
+        }),
+      );
+      expect(res.ok).toBe(false);
+    }
+  });
 });
