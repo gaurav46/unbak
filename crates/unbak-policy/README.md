@@ -8,15 +8,21 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
 
 - Defines the canonical policy model (`PolicySpec`, `TablePolicy`, `TableMode` (`de_identify`,
   `incremental` / `TableMode::Incremental`, `truncate`, `preserve_destination` /
-  `TableMode::PreserveDestination`), `IncrementalTableConfig`, `IncrementalWriteStrategy` (`upsert`,
-  `append_only`), `ColumnPolicy` (including optional `comment` for steward/reviewer masking
-  rationale), `ColumnRule` including `ColumnRule::CharacterScramble`, `ColumnRule::Fake {
-  link_group, .. }`, `ColumnRule::Generalize` (with `GeneralizeMode`: `Zip3SafeHarbor`, `YearOnly`,
-  `MonthOnly`, `DayOnly`, `HourOnly`, `MinuteOnly`, `SecondOnly`, and `Bucket`),
-  `ColumnRule::JsonMask`, `ColumnRule::XmlMask`, `ColumnRule::RegexMask`, `ColumnRule::Noise`,
-  `ColumnRule::Constant`, `ColumnRule::Categorical { partition_by, max_partitions, .. }`,
-  `ColumnRule::CustomCategorical`, `ColumnRule::SequentialInteger`, `ColumnRule::RandomNumber`, and
-  `ColumnRule::Template`, `NullReferenceBehavior`, `PathMaskRule`, `ParseErrorFallback`,
+  `TableMode::PreserveDestination`), `IncrementalTableConfig`, `IncrementalReplicationMethod`
+  (`watermark`, `wal_cdc`), `WalDeleteMode` (`tombstone`, `hard_delete`),
+  `IncrementalWriteStrategy` (`upsert`, `append_only`), `ColumnPolicy` (including optional
+  `comment` for steward/reviewer masking rationale), `ColumnRule` including
+  `ColumnRule::CharacterScramble`, `ColumnRule::Fake { link_group, .. }`, `ColumnRule::Generalize`
+  (with `GeneralizeMode`: `Zip3SafeHarbor`, `YearOnly`, `MonthOnly`, `DayOnly`, `HourOnly`,
+  `MinuteOnly`, `SecondOnly`, and `Bucket`), `ColumnRule::JsonMask`, `ColumnRule::XmlMask`,
+  `ColumnRule::HtmlMask`, `ColumnRule::CsvMask` (`CsvIndexMaskRule`), `ColumnRule::RegexMask`,
+  `ColumnRule::FindAndReplace`, `ColumnRule::Noise`, `ColumnRule::Constant`,
+  `ColumnRule::Categorical { partition_by, max_partitions, differential_privacy, dp_epsilon, dp_min_category_count, .. }`,
+  `ColumnRule::CustomCategorical`, `ColumnRule::SequentialInteger`, `ColumnRule::RandomNumber`,
+  `ColumnRule::Continuous { partition_by, max_partitions, link_group, differential_privacy, epsilon, min_partition_size, .. }`,
+  `ColumnRule::Template`, `ColumnRule::Algebraic` (`AlgebraicNullPolicy`,
+  `DivisionByZeroBehavior`), `ColumnRule::CrossTableSum` (`EmptyGroupFallback`), and
+  `ColumnRule::EventTimestamps`, `NullReferenceBehavior`, `PathMaskRule`, `ParseErrorFallback`,
   `RegexMaskRule`, `NoMatchFallback`, `NoiseMode`, `FiniteF64`, `CustomCategoryValue`, `RowRule`,
   `EntityBinding`, `EnvironmentTag`, `EntityType`, `PolicyState`, `SubsettingConfig`,
   `LookupTableMode` (`full`, `referenced_only`), `OutOfSubsetTableMode` (`full`, `truncate`),
@@ -30,17 +36,26 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   recursive descent at `MAX_RECURSIVE_DESCENT_SEGMENTS` (`3`) and rejecting consecutive recursive
   wildcards — `..*..*` in `JsonPath::parse` and `//*//*` in `XPath::parse`) and shared stateless
   validation helpers (`semi_structured.rs`, re-exported from `lib.rs` for `unbak-policy` and
-  `unbak-server`) for path-targeted `ColumnRule::JsonMask` and `ColumnRule::XmlMask` rules.
-- Implements shared stateless `regex_mask` validation helpers (`regex_mask.rs`, re-exported from
-  `lib.rs` for `unbak-policy` and `unbak-server`) enforcing `MAX_REGEX_RULES` (`32`),
-  `MAX_REGEX_PATTERN_BYTES` (`1024`), `MAX_REGEX_COMPILED_SIZE_BYTES` (`1 << 20`), and
-  `MAX_REGEX_CAPTURE_GROUPS` (`32`), along with linear-time `regex` compilation, top-level unnamed
-  capture-group analysis, leaf-action nesting checks, and `lower-env` guardrails.
+  `unbak-server`) for path-targeted `ColumnRule::JsonMask`, `ColumnRule::XmlMask`, and
+  `ColumnRule::HtmlMask` rules as well as index-targeted `ColumnRule::CsvMask` rules
+  (`validate_csv_mask_config`, `validate_lower_env_csv_mask_rule`, `MAX_CSV_FIELD_INDEX`,
+  `MAX_CSV_INDEX_RULES`).
+- Implements shared stateless `regex_mask` and `find_and_replace` validation helpers
+  (`regex_mask.rs`, re-exported from `lib.rs` for `unbak-policy` and `unbak-server`) enforcing
+  `MAX_REGEX_RULES` (`32`), `MAX_REGEX_PATTERN_BYTES` (`1024`), `MAX_REGEX_COMPILED_SIZE_BYTES`
+  (`1 << 20`), `MAX_REGEX_CAPTURE_GROUPS` (`32`), `MAX_FIND_REPLACE_LITERAL_BYTES`, and
+  `MAX_FIND_REPLACE_REPLACEMENT_BYTES`, along with linear-time `regex` compilation, top-level
+  unnamed capture-group analysis, leaf-action nesting checks, and `lower-env` guardrails.
 - Implements compile-time Liquid-subset text template parsing and validation (`template.rs`:
   `CompiledTemplate`, `TemplateFilter`, and `SUPPORTED_TEMPLATE_FILTERS`, re-exported from
   `lib.rs`), rejecting control tags (`{% ... %}`) and enforcing bounded template size
   (`MAX_TEMPLATE_BYTES`), segment count (`MAX_TEMPLATE_PARTS`), filter chain depth
   (`MAX_FILTER_CHAIN_DEPTH`), and filter argument length (`MAX_FILTER_ARG_BYTES`).
+- Implements compile-time safe arithmetic expression parsing and validation (`algebraic.rs`:
+  `CompiledAlgebraicExpr`, `AlgebraicExpr`, `AlgebraicOp`, and `AlgebraicLiteral`, re-exported from
+  `lib.rs`) for `ColumnRule::Algebraic`, supporting `+`, `-`, `*`, `/`, unary `+`/`-`, parentheses,
+  numeric literals, and sibling column identifiers within `MAX_ALGEBRAIC_BYTES` (`4096`),
+  `MAX_ALGEBRAIC_TOKENS` (`256`), and `MAX_ALGEBRAIC_DEPTH` (`32`).
 - Implements shared diagnostic foreign-key propagation (`fk_propagation.rs`:
   `propagate_fk_diagnostics` and `FkPropagationDiagnostics`, re-exported from `lib.rs`) running a
   bounded fixed-point pass over active row-emitting tables (`TableMode::emits_source_rows`) and
@@ -54,11 +69,13 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
   with the minimal `unbak_core::Selection` required from the source, validating `consistent_with`
   reference columns against the table catalog and compiling them into `consistency_key_column` on
   `CompiledColumnPlan` / `CompiledConditionalRule`) and multi-table FK-graph
-  subsetting compilation (`subset.rs`: `PolicyCompiler::compile_policy` for `PolicyState::Approved`
-  policies and `PolicyCompiler::compile_policy_preview` for preview/validation regardless of state,
-  validating finite decimal `sample_percent` targets in `0.01..=100.0`),
-  producing a `CompiledPolicyPlan` with ordered topological `ExecutionWave`s derived by merging
-  policy-scoped `virtual_foreign_keys` with discovered catalog foreign keys.
+  subsetting and cross-table sum wave compilation (`subset.rs`: `PolicyCompiler::compile_policy`
+  for `PolicyState::Approved` policies and `PolicyCompiler::compile_policy_preview` for
+  preview/validation regardless of state, validating finite decimal `sample_percent` targets in
+  `0.01..=100.0`), producing a `CompiledPolicyPlan` with ordered topological `ExecutionWave`s
+  derived by merging policy-scoped `virtual_foreign_keys` with discovered catalog foreign keys,
+  including `AggregateExport` / `AggregateImport` (`AggregateId`, `key_scan_only`) directives for
+  `ColumnRule::CrossTableSum` child-before-parent aggregation waves.
 
 ## Invariants
 
@@ -68,17 +85,30 @@ for unbak ([ADR 0006](../../docs/adr/0006-deny-by-default.md),
 - **Classification required**: every included column must carry an approved `ClassificationLabel`
   (re-exported from `unbak-core`).
 - **Lower-env guard**: when `environment == EnvironmentTag::LowerEnv`, `enforce_lower_env_rule`
-  returns a hard compile error for `ColumnRule::Keep`, `ColumnRule::Cast(_)`,
-  `ColumnRule::Generalize { .. }`, `ColumnRule::Categorical { .. }`, `ColumnRule::Noise { .. }`,
-  and `ColumnRule::Redact` with `keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST` (`4`) on
-  `ClassificationLabel::PhiDirect` and `ClassificationLabel::FreeTextPossiblePhi` columns, and
-  rejects `ColumnRule::Keep`, `ColumnRule::Cast(_)`, `ColumnRule::Redact { .. }`,
-  `ColumnRule::Generalize { .. }`, `ColumnRule::Categorical { .. }`, and `ColumnRule::Noise { .. }`
-  on `ClassificationLabel::Secret` columns — both directly and inside `RowRule::ConditionalColumn`.
-  For `ColumnRule::JsonMask` and `ColumnRule::XmlMask`, `is_lower_env_semi_structured_forbidden`
-  enforces the same posture on `on_parse_error` (`ParseErrorFallback::Keep` forbidden on
-  `PhiDirect`/`FreeTextPossiblePhi`/`Secret`, and `ParseErrorFallback::Redact` additionally
-  forbidden on `Secret`) and on each leaf `PathMaskRule`.
+  returns a hard compile error on `ClassificationLabel::PhiDirect` and
+  `ClassificationLabel::FreeTextPossiblePhi` columns for `ColumnRule::Keep`, `ColumnRule::Cast(_)`,
+  `ColumnRule::Generalize { .. }`, `ColumnRule::Noise { .. }`, `ColumnRule::FindAndReplace { .. }`,
+  `ColumnRule::EventTimestamps { .. }`, and `ColumnRule::Redact` with
+  `keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST` (`4`). `ColumnRule::Categorical` is allowed on
+  `PhiDirect` and `FreeTextPossiblePhi` only when `is_categorical_dp_lower_env_safe` passes
+  (`differential_privacy: true`, `dp_min_category_count >= 15` /
+  `MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT`, and `dp_epsilon <= 2.0` /
+  `MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON`); similarly, `ColumnRule::Continuous` is allowed on
+  `PhiDirect` and `FreeTextPossiblePhi` only when `is_lower_env_continuous_dp_allowed` passes
+  (`differential_privacy: true`, `min_partition_size >= 25` /
+  `MIN_LOWER_ENV_CONTINUOUS_PARTITION_SIZE`, and `epsilon <= 2.0` /
+  `MAX_LOWER_ENV_CONTINUOUS_EPSILON`). On `ClassificationLabel::Secret` columns,
+  `enforce_lower_env_rule` unconditionally rejects `ColumnRule::Keep`, `ColumnRule::Cast(_)`,
+  `ColumnRule::Redact { .. }`, `ColumnRule::Generalize { .. }`, `ColumnRule::Categorical { .. }`
+  (even with differential privacy enabled), `ColumnRule::Continuous { .. }` (even with differential
+  privacy enabled), `ColumnRule::EventTimestamps { .. }`, `ColumnRule::Noise { .. }`, and
+  `ColumnRule::FindAndReplace { .. }` — both directly and inside `RowRule::ConditionalColumn`.
+  For `ColumnRule::JsonMask`, `ColumnRule::XmlMask`, and `ColumnRule::HtmlMask`,
+  `is_lower_env_semi_structured_forbidden` enforces the same posture on `on_parse_error`
+  (`ParseErrorFallback::Keep` forbidden on `PhiDirect`/`FreeTextPossiblePhi`/`Secret`, and
+  `ParseErrorFallback::Redact` additionally forbidden on `Secret`) and on each leaf `PathMaskRule`.
+  For `ColumnRule::CsvMask`, `is_lower_env_csv_mask_forbidden` enforces the same posture on
+  `on_parse_error`, each `CsvIndexMaskRule`, and the optional `default_rule`.
   For `ColumnRule::RegexMask`, `is_lower_env_regex_mask_forbidden` (delegating to
   `validate_lower_env_regex_mask_rule`) enforces the same posture on `on_no_match`
   (`NoMatchFallback::Keep` forbidden on `PhiDirect`/`FreeTextPossiblePhi`/`Secret`, and
