@@ -108,7 +108,9 @@ import type {
   PolicyPrivacySummaryRequest,
   ColumnPrivacyStatus,
   SeedSampleDatasetResponse,
+  SetTableWatermarkRequest,
   SinkPolicyTablesEntry,
+  TableWatermark,
   PolicyPrivacySummaryResponse,
   PolicySubsetEstimateRequest,
   PolicySubsetEstimateResponse,
@@ -5343,10 +5345,22 @@ export const handlers: HttpHandler[] = [
         `connection \`${conn.name}\` cannot be deleted while ${pipeCount} pipeline(s) reference it`,
       );
     }
-    const policyCount = state.policies.filter((p) => p.connection_id === id).length;
-    if (policyCount > 0) {
+    const blockingPolicies = state.policies
+      .filter((p) => p.connection_id === id)
+      .map((p) => (p.archived_at ? `${p.name} (archived)` : p.name))
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    if (blockingPolicies.length > 0) {
+      if (caller.permissions.includes('catalog:read')) {
+        const summary =
+          blockingPolicies.length <= 3
+            ? blockingPolicies.join(', ')
+            : `${blockingPolicies.slice(0, 3).join(', ')}, +${blockingPolicies.length - 3} more`;
+        throw conflict(
+          `connection \`${conn.name}\` is referenced by ${blockingPolicies.length} policy(ies) (${summary}) and cannot be deleted`,
+        );
+      }
       throw conflict(
-        `connection \`${conn.name}\` cannot be deleted while ${policyCount} policy(ies) reference it`,
+        `connection \`${conn.name}\` is referenced by ${blockingPolicies.length} policy(ies) and cannot be deleted`,
       );
     }
     const leasedDiscoveryCount = state.discoveryJobs.filter(
@@ -5543,10 +5557,22 @@ export const handlers: HttpHandler[] = [
         `sink \`${sink.name}\` cannot be deleted while ${pipeCount} pipeline(s) reference it`,
       );
     }
-    const policyCount = state.policies.filter((p) => p.sink_id === id).length;
-    if (policyCount > 0) {
+    const blockingPolicies = state.policies
+      .filter((p) => p.sink_id === id)
+      .map((p) => (p.archived_at ? `${p.name} (archived)` : p.name))
+      .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+    if (blockingPolicies.length > 0) {
+      if (caller.permissions.includes('catalog:read')) {
+        const summary =
+          blockingPolicies.length <= 3
+            ? blockingPolicies.join(', ')
+            : `${blockingPolicies.slice(0, 3).join(', ')}, +${blockingPolicies.length - 3} more`;
+        throw conflict(
+          `sink \`${sink.name}\` is referenced by ${blockingPolicies.length} policy(ies) (${summary}) and cannot be deleted`,
+        );
+      }
       throw conflict(
-        `sink \`${sink.name}\` cannot be deleted while ${policyCount} policy(ies) reference it`,
+        `sink \`${sink.name}\` is referenced by ${blockingPolicies.length} policy(ies) and cannot be deleted`,
       );
     }
     state.sinks.splice(idx, 1);
@@ -11322,6 +11348,193 @@ export const handlers: HttpHandler[] = [
       reset_at: resetAt,
     };
   }),
+  route(
+    'put',
+    '/pipelines/{id}/watermarks/{schema}/{table}',
+    async ({ params, request, caller }) => {
+      requirePermission(caller, 'pipelines:manage');
+      const pipeline = state.pipelines.find((p) => p.id === params.id);
+      if (!pipeline) {
+        throw notFound('pipeline', params.id ?? '');
+      }
+      const schemaName = (params.schema ?? '').trim();
+      const tableName = (params.table ?? '').trim();
+      if (!schemaName || !tableName) {
+        throw badRequest('schema_name and table_name must be non-empty');
+      }
+
+      const req = await jsonBody<Partial<SetTableWatermarkRequest>>(request);
+      const rawValue = typeof req?.watermark_value === 'string' ? req.watermark_value.trim() : '';
+      if (!rawValue) {
+        throw badRequest('watermark_value must be non-empty');
+      }
+      if (Array.from(rawValue).length > 128) {
+        throw badRequest('watermark_value must be at most 128 characters');
+      }
+      const rawReason = typeof req?.reason === 'string' ? req.reason.trim() : '';
+      if (rawReason.length > 500) {
+        throw badRequest('reason must be at most 500 characters');
+      }
+      const normalizedReason = rawReason || null;
+
+      const existingIndex = state.tableWatermarks.findIndex(
+        (w) =>
+          w.pipeline_id === pipeline.id &&
+          w.schema_name === schemaName &&
+          w.table_name === tableName,
+      );
+      const existing = existingIndex >= 0 ? state.tableWatermarks[existingIndex] : undefined;
+
+      const pv = state.policyVersions.find(
+        (v) => v.policy_id === pipeline.policy_id && v.version === pipeline.policy_version,
+      );
+      const tableRule = pv?.definition.tables.find(
+        (t) => t.schema_name === schemaName && t.table_name === tableName,
+      );
+
+      const connSnapshots = state.snapshots.filter(
+        (s) => s.connection_id === pipeline.connection_id,
+      );
+      const latestSnapshot = connSnapshots.at(-1);
+      const catalogTable = latestSnapshot
+        ? state.catalogs
+            .get(latestSnapshot.id)
+            ?.tables.find((t) => t.schema_name === schemaName && t.table_name === tableName)
+        : undefined;
+
+      const watermarkColumn =
+        tableRule?.mode === 'incremental'
+          ? (tableRule.incremental?.watermark_column?.trim() ?? '')
+          : (existing?.watermark_column ?? '');
+      if (!watermarkColumn) {
+        throw badRequest(
+          `table \`${schemaName}.${tableName}\` is not configured in incremental mode`,
+        );
+      }
+
+      const catalogCol = catalogTable?.columns.find((c) => c.name === watermarkColumn);
+      const watermarkType =
+        catalogCol?.logical_type ??
+        (existing && existing.watermark_column === watermarkColumn
+          ? existing.watermark_type
+          : 'timestamp_microsecond');
+      const normalizedType = watermarkType.trim().toLowerCase();
+
+      let canonicalValue: string;
+      if (
+        normalizedType === 'int8' ||
+        normalizedType === 'int16' ||
+        normalizedType === 'int32' ||
+        normalizedType === 'int' ||
+        normalizedType === 'int64' ||
+        normalizedType === 'bigint' ||
+        normalizedType === 'uint8' ||
+        normalizedType === 'tinyint'
+      ) {
+        const range =
+          normalizedType === 'int8'
+            ? { min: -128n, max: 127n, label: '8-bit signed integer' }
+            : normalizedType === 'int16'
+              ? { min: -32768n, max: 32767n, label: '16-bit signed integer' }
+              : normalizedType === 'int32' || normalizedType === 'int'
+                ? { min: -2147483648n, max: 2147483647n, label: '32-bit signed integer' }
+                : normalizedType === 'uint8' || normalizedType === 'tinyint'
+                  ? { min: 0n, max: 255n, label: '8-bit unsigned integer' }
+                  : {
+                      min: -9223372036854775808n,
+                      max: 9223372036854775807n,
+                      label: '64-bit integer',
+                    };
+        if (!/^[+-]?\d+$/.test(rawValue)) {
+          throw badRequest(`watermark_value must be a valid ${range.label}`);
+        }
+        const parsed = BigInt(rawValue);
+        if (parsed < range.min || parsed > range.max) {
+          throw badRequest(`watermark_value must be a valid ${range.label}`);
+        }
+        canonicalValue = parsed.toString();
+      } else if (normalizedType === 'date32' || normalizedType === 'date') {
+        const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(rawValue);
+        if (!m) {
+          throw badRequest('watermark_value must be a valid ISO-8601 date (YYYY-MM-DD)');
+        }
+        const year = Number(m[1]);
+        const month = Number(m[2]);
+        const day = Number(m[3]);
+        const d = new Date(Date.UTC(year, month - 1, day));
+        if (
+          Number.isNaN(d.getTime()) ||
+          d.getUTCFullYear() !== year ||
+          d.getUTCMonth() + 1 !== month ||
+          d.getUTCDate() !== day
+        ) {
+          throw badRequest('watermark_value must be a valid ISO-8601 date (YYYY-MM-DD)');
+        }
+        canonicalValue = rawValue;
+      } else if (normalizedType.includes('timestamp')) {
+        const candidate = rawValue.replace(' ', 'T');
+        const hasTz = /[tT].*(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(candidate);
+        const normalizedTs = hasTz ? candidate : `${candidate}Z`;
+        if (
+          !/^\d{4}-\d{2}-\d{2}[tT]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:[zZ]|[+-]\d{2}:?\d{2})$/.test(
+            normalizedTs,
+          )
+        ) {
+          throw badRequest('watermark_value is not a valid RFC 3339 or ISO-8601 UTC timestamp');
+        }
+        const parsedMs = Date.parse(normalizedTs);
+        if (Number.isNaN(parsedMs)) {
+          throw badRequest('watermark_value is not a valid RFC 3339 or ISO-8601 UTC timestamp');
+        }
+        canonicalValue = new Date(parsedMs).toISOString().replace(/\.000Z$/, 'Z');
+      } else {
+        throw badRequest(
+          `column type \`${watermarkType}\` is not supported for incremental watermarks`,
+        );
+      }
+
+      const updated: TableWatermark = {
+        pipeline_id: pipeline.id,
+        schema_name: schemaName,
+        table_name: tableName,
+        watermark_column: watermarkColumn,
+        watermark_value: canonicalValue,
+        watermark_type: watermarkType,
+        last_run_id: null,
+        last_delta_rows: 0,
+        updated_at: new Date().toISOString(),
+        reset_at: null,
+        reset_by: null,
+      };
+
+      if (existingIndex >= 0) {
+        state.tableWatermarks[existingIndex] = updated;
+      } else {
+        state.tableWatermarks.push(updated);
+      }
+
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'pipeline.watermark_updated',
+        resource_kind: 'pipeline_table_watermark',
+        resource_id: `${pipeline.id}:${schemaName}.${tableName}`,
+        metadata: {
+          pipeline_id: pipeline.id,
+          pipeline_name: pipeline.name,
+          schema_name: schemaName,
+          table_name: tableName,
+          watermark_column: watermarkColumn,
+          watermark_type: watermarkType,
+          previous_watermark: existing?.watermark_value ?? null,
+          new_watermark: canonicalValue,
+          reason: normalizedReason,
+        },
+      });
+
+      return { ...updated };
+    },
+  ),
   route('get', '/pipelines/{id}/sync-summary', ({ params, url, caller }) => {
     requirePermission(caller, 'catalog:read');
     const pipeline = state.pipelines.find((p) => p.id === params.id);

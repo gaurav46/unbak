@@ -69,8 +69,8 @@ use crate::models::{
     RotateSecretRequest, RulePack, Run, RunListResponse, RunLogEntry, RunLogLevel, RunLogMode,
     RunLogsResponse, RunPartition, RunStatus, ScheduledTickOutcome, SchemaChange, SchemaChangeKind,
     SchemaChangeSeverity, SchemaChangeStatus, SchemaChangesSummary, SecretRef,
-    SeedSampleDatasetResponse, SinkPolicyTablesEntry, SinkRecord, SourceSnapshot,
-    StartPostJobRequest, StartRunRequest, SuggestionStatus, TableWatermark,
+    SeedSampleDatasetResponse, SetTableWatermarkRequest, SinkPolicyTablesEntry, SinkRecord,
+    SourceSnapshot, StartPostJobRequest, StartRunRequest, SuggestionStatus, TableWatermark,
     TableWatermarkListResponse, TimeoutWatchdogOutcome, TransformParams,
     TransformPresetExportBundle, TransformPresetRecord, TransformPresetUsage, UnmaskSampleRequest,
     UnmaskSampleResponse, UpdateClassificationRulePackRequest, UpdateConnectionRequest,
@@ -3291,6 +3291,18 @@ pub trait MetadataStore: Send + Sync {
         schema_name: &str,
         table_name: &str,
     ) -> Result<ResetTableWatermarkResponse>;
+
+    /// Manually set or override a persisted table watermark cursor for an incremental table,
+    /// validating and canonicalizing the value against the column's logical type and recording
+    /// a `pipeline.watermark_updated` audit entry without mutating the immutable policy version.
+    async fn set_pipeline_table_watermark(
+        &self,
+        actor: &AuthUser,
+        pipeline_id: Uuid,
+        schema_name: &str,
+        table_name: &str,
+        req: SetTableWatermarkRequest,
+    ) -> Result<TableWatermark>;
 
     /// Start a run, emit deterministic `run_partitions`, and append an audit entry.
     async fn start_run(

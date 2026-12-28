@@ -2725,7 +2725,7 @@ export function createInitialMockState(): MockState {
       scopes: ['runs:execute'],
       created_at: '2026-11-28T10:00:00Z',
       last_used_at: '2026-12-23T11:00:00Z',
-      expires_at: '2026-12-28T10:00:00Z',
+      expires_at: new Date(Date.now() + 30 * 24 * 60 * 60 * 1000).toISOString(),
       revoked_at: null,
     },
     {

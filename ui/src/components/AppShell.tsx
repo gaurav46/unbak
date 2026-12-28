@@ -21,10 +21,10 @@ import {
   X,
 } from 'lucide-react';
 import { Suspense, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react';
-import { useSchemaChangesSummary, useSystemStatus } from '../api/hooks';
+import { useSchemaChangesSummary, useSystemStatus } from '../api/shellHooks';
+import { COMMAND_PALETTE_DIALOG_ID } from './commandPaletteConstants';
 import { CountBadge } from './CountBadge';
 import { DialogErrorBoundary } from './DialogErrorBoundary';
-import { COMMAND_PALETTE_DIALOG_ID, GlobalCommandPalette } from './GlobalCommandPalette';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { hasOpenModalDialog, ModalDialog } from './ModalDialog';
 import { RealtimeHeaderControls, RealtimeToastStack } from './RealtimeNotifications';
@@ -50,6 +50,11 @@ import { Heading } from './FormControls';
 const ChangePasswordDialog = lazyWithRetry(
   () => import('./ChangePasswordDialog').then((m) => ({ default: m.ChangePasswordDialog })),
   { id: 'change-password-dialog' },
+);
+
+const GlobalCommandPalette = lazyWithRetry(
+  () => import('./GlobalCommandPalette').then((m) => ({ default: m.GlobalCommandPalette })),
+  { id: 'global-command-palette' },
 );
 
 export { type ScreenId };
@@ -259,6 +264,12 @@ export function AppShell({
       ChangePasswordDialog.resetIfFailed();
     }
   }, [changePasswordOpen]);
+
+  useEffect(() => {
+    if (!commandPaletteOpen) {
+      GlobalCommandPalette.resetIfFailed();
+    }
+  }, [commandPaletteOpen]);
 
   useEffect(() => {
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -999,21 +1010,43 @@ export function AppShell({
         </DialogErrorBoundary>
       )}
 
-      <GlobalCommandPalette
-        open={commandPaletteOpen}
-        onClose={closeCommandPalette}
-        onNavigate={handleCommandPaletteNavigate}
-        activeScreen={activeScreen}
-        permissions={user.permissions}
-        returnFocusRef={
-          commandPaletteOrigin === 'header'
-            ? headerSearchButtonRef
-            : commandPaletteOrigin === 'desktop'
-              ? desktopSearchButtonRef
-              : undefined
-        }
-        restoreFocusRef={commandPaletteRestoreFocusRef}
-      />
+      {commandPaletteOpen && (
+        <DialogErrorBoundary
+          title="Unable to open Command Palette"
+          chunkDescription="This dialog could not be loaded after a brief network interruption. Your current screen and session are still intact."
+          description="Something went wrong while opening this dialog. Your current screen and session are still intact."
+          dismissLabel="Close"
+          returnFocusRef={
+            commandPaletteOrigin === 'header'
+              ? headerSearchButtonRef
+              : commandPaletteOrigin === 'desktop'
+                ? desktopSearchButtonRef
+                : commandPaletteShortcutTriggerRef
+          }
+          onReset={() => {
+            GlobalCommandPalette.reset();
+          }}
+          onDismiss={closeCommandPalette}
+        >
+          <Suspense fallback={null}>
+            <GlobalCommandPalette
+              open={true}
+              onClose={closeCommandPalette}
+              onNavigate={handleCommandPaletteNavigate}
+              activeScreen={activeScreen}
+              permissions={user.permissions}
+              returnFocusRef={
+                commandPaletteOrigin === 'header'
+                  ? headerSearchButtonRef
+                  : commandPaletteOrigin === 'desktop'
+                    ? desktopSearchButtonRef
+                    : commandPaletteShortcutTriggerRef
+              }
+              restoreFocusRef={commandPaletteRestoreFocusRef}
+            />
+          </Suspense>
+        </DialogErrorBoundary>
+      )}
 
       <RealtimeToastStack onNavigate={handleRouteNavigate} />
     </div>

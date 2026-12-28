@@ -11,8 +11,11 @@ use std::hint::black_box;
 use std::sync::Arc;
 use std::time::Instant;
 
-use arrow_array::{BinaryArray, Decimal128Array, Int64Array, RecordBatch, StringArray};
-use arrow_schema::{DataType, Field, Schema, SchemaRef};
+use arrow_array::{
+    ArrayRef, BinaryArray, BooleanArray, Date32Array, Decimal128Array, Float32Array, Float64Array,
+    Int16Array, Int32Array, Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray,
+};
+use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use source_postgres::{
     CopyBinaryConfig, PgCopyStreamDecoder, decode_copy_binary, encode_copy_binary_batch,
 };
@@ -108,6 +111,131 @@ fn synthetic_decimal_wire(num_rows: usize) -> (SchemaRef, Vec<u8>) {
         ],
     )
     .expect("batch");
+    let wire = encode_copy_binary_batch(&batch).expect("encode pgcopy");
+    (schema, wire)
+}
+
+#[expect(clippy::too_many_lines)]
+fn synthetic_wide_wire(num_rows: usize) -> (SchemaRef, Vec<u8>) {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("active", DataType::Boolean, false),
+        Field::new("opt_flag", DataType::Boolean, true),
+        Field::new("code_i16", DataType::Int16, false),
+        Field::new("opt_i16", DataType::Int16, true),
+        Field::new("count_i32", DataType::Int32, false),
+        Field::new("rank_i32", DataType::Int32, false),
+        Field::new("opt_i32", DataType::Int32, true),
+        Field::new("metric_i64", DataType::Int64, false),
+        Field::new("delta_i64", DataType::Int64, false),
+        Field::new("opt_i64", DataType::Int64, true),
+        Field::new("ratio_f32", DataType::Float32, false),
+        Field::new("opt_f32", DataType::Float32, true),
+        Field::new("score_f64", DataType::Float64, false),
+        Field::new("opt_f64", DataType::Float64, true),
+        Field::new("event_date", DataType::Date32, false),
+        Field::new(
+            "created_ts",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            false,
+        ),
+        Field::new(
+            "updated_ts",
+            DataType::Timestamp(TimeUnit::Microsecond, None),
+            true,
+        ),
+        Field::new("tag_a", DataType::Utf8, false),
+        Field::new("tag_b", DataType::Utf8, false),
+        Field::new("tag_c", DataType::Utf8, false),
+        Field::new("label_a", DataType::Utf8, true),
+        Field::new("label_b", DataType::Utf8, true),
+        Field::new("note", DataType::Utf8, false),
+    ]));
+
+    let mut id = Vec::with_capacity(num_rows);
+    let mut active = Vec::with_capacity(num_rows);
+    let mut opt_flag = Vec::with_capacity(num_rows);
+    let mut code_i16 = Vec::with_capacity(num_rows);
+    let mut opt_i16 = Vec::with_capacity(num_rows);
+    let mut count_i32 = Vec::with_capacity(num_rows);
+    let mut rank_i32 = Vec::with_capacity(num_rows);
+    let mut opt_i32 = Vec::with_capacity(num_rows);
+    let mut metric_i64 = Vec::with_capacity(num_rows);
+    let mut delta_i64 = Vec::with_capacity(num_rows);
+    let mut opt_i64 = Vec::with_capacity(num_rows);
+    let mut ratio_f32 = Vec::with_capacity(num_rows);
+    let mut opt_f32 = Vec::with_capacity(num_rows);
+    let mut score_f64 = Vec::with_capacity(num_rows);
+    let mut opt_f64 = Vec::with_capacity(num_rows);
+    let mut event_date = Vec::with_capacity(num_rows);
+    let mut created_ts = Vec::with_capacity(num_rows);
+    let mut updated_ts = Vec::with_capacity(num_rows);
+    let mut tag_a = Vec::with_capacity(num_rows);
+    let mut tag_b = Vec::with_capacity(num_rows);
+    let mut tag_c = Vec::with_capacity(num_rows);
+    let mut label_a = Vec::with_capacity(num_rows);
+    let mut label_b = Vec::with_capacity(num_rows);
+    let mut note = Vec::with_capacity(num_rows);
+
+    for i in 0..num_rows {
+        let i64_val = i64::try_from(i).expect("i64");
+        let i32_val = i32::try_from(i).expect("i32");
+        let i16_val = i16::try_from(i % 30_000).expect("i16");
+        id.push(i64_val + 1);
+        active.push(i % 2 == 0);
+        opt_flag.push((i % 5 != 0).then_some(i % 3 == 0));
+        code_i16.push(i16_val);
+        opt_i16.push((i % 7 != 0).then_some(i16_val.wrapping_mul(3)));
+        count_i32.push(i32_val * 10);
+        rank_i32.push(i32_val % 1024);
+        opt_i32.push((i % 4 != 0).then_some(i32_val + 42));
+        metric_i64.push(i64_val * 1_000_003);
+        delta_i64.push(if i % 2 == 0 { i64_val } else { -i64_val });
+        opt_i64.push((i % 6 != 0).then_some(i64_val * 17));
+        ratio_f32.push((i as f32) * 0.25);
+        opt_f32.push((i % 8 != 0).then_some((i as f32) * 0.125));
+        score_f64.push((i as f64) * 1.5);
+        opt_f64.push((i % 9 != 0).then_some((i as f64) * 0.0625));
+        event_date.push(19_000 + (i32_val % 1_000));
+        let base_ts = 1_700_000_000_000_000_i64 + i64_val * 1_000_000;
+        created_ts.push(base_ts);
+        updated_ts.push((i % 3 != 0).then_some(base_ts + 500_000));
+        tag_a.push(format!("cat-{:03}", i % 128));
+        tag_b.push(format!("region-{:02}", i % 16));
+        tag_c.push(format!("tier-{}", i % 4));
+        label_a.push((i % 5 != 0).then(|| format!("synthetic-label-{i:06}")));
+        label_b.push((i % 10 != 0).then(|| format!("group-{:04}", i % 256)));
+        note.push(format!("synthetic-wide-row-{i:06}-payload-data"));
+    }
+
+    let columns: Vec<ArrayRef> = vec![
+        Arc::new(Int64Array::from(id)),
+        Arc::new(BooleanArray::from(active)),
+        Arc::new(BooleanArray::from(opt_flag)),
+        Arc::new(Int16Array::from(code_i16)),
+        Arc::new(Int16Array::from(opt_i16)),
+        Arc::new(Int32Array::from(count_i32)),
+        Arc::new(Int32Array::from(rank_i32)),
+        Arc::new(Int32Array::from(opt_i32)),
+        Arc::new(Int64Array::from(metric_i64)),
+        Arc::new(Int64Array::from(delta_i64)),
+        Arc::new(Int64Array::from(opt_i64)),
+        Arc::new(Float32Array::from(ratio_f32)),
+        Arc::new(Float32Array::from(opt_f32)),
+        Arc::new(Float64Array::from(score_f64)),
+        Arc::new(Float64Array::from(opt_f64)),
+        Arc::new(Date32Array::from(event_date)),
+        Arc::new(TimestampMicrosecondArray::from(created_ts)),
+        Arc::new(TimestampMicrosecondArray::from(updated_ts)),
+        Arc::new(StringArray::from(tag_a)),
+        Arc::new(StringArray::from(tag_b)),
+        Arc::new(StringArray::from(tag_c)),
+        Arc::new(StringArray::from(label_a)),
+        Arc::new(StringArray::from(label_b)),
+        Arc::new(StringArray::from(note)),
+    ];
+
+    let batch = RecordBatch::try_new(Arc::clone(&schema), columns).expect("batch");
     let wire = encode_copy_binary_batch(&batch).expect("encode pgcopy");
     (schema, wire)
 }
@@ -225,4 +353,16 @@ fn main() {
         bench_chunked("decimal", &dec_schema, &dec_wire, chunk_bytes, ITERATIONS);
     }
     bench_single_slice("decimal", &dec_schema, &dec_wire, ITERATIONS);
+
+    let (wide_schema, wide_wire) = synthetic_wide_wire(NUM_ROWS);
+    for chunk_bytes in [512 * 1024, 64 * 1024, 16 * 1024] {
+        bench_chunked(
+            "wide_24col",
+            &wide_schema,
+            &wide_wire,
+            chunk_bytes,
+            ITERATIONS,
+        );
+    }
+    bench_single_slice("wide_24col", &wide_schema, &wide_wire, ITERATIONS);
 }
