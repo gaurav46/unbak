@@ -276,4 +276,131 @@ describe('PipelinesRunsScreen diagnostic run logs', () => {
     expect(within(menu).getByTestId('download-redacted-log-btn')).toBeInTheDocument();
     expect(within(menu).queryByTestId('download-diagnostic-log-btn')).not.toBeInTheDocument();
   });
+
+  it('supports keyboard navigation, Escape focus restoration, and focus retention during pending downloads on the Download Logs split menu', async () => {
+    const user = userEvent.setup();
+    const run = makeDiagnosticFailedRun();
+    let resolveDownload!: () => void;
+    let downloadGate = new Promise<void>((resolve) => {
+      resolveDownload = resolve;
+    });
+
+    vi.spyOn(URL, 'createObjectURL').mockReturnValue('blob:mock-download');
+    vi.spyOn(URL, 'revokeObjectURL').mockImplementation(() => {});
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json({ runs: [run], total: 1, limit: 50, offset: 0, has_more: false }),
+      ),
+      http.get(`${API_BASE}/runs/${run.id}`, () => HttpResponse.json(run)),
+      http.get(`${API_BASE}/runs/${run.id}/logs`, () =>
+        HttpResponse.json(makeLogsResponse(run, 'redacted')),
+      ),
+      http.get(`${API_BASE}/runs/${run.id}/logs/download`, async () => {
+        await downloadGate;
+        return new HttpResponse('{"seq":1}\n', {
+          status: 200,
+          headers: {
+            'Content-Type': 'text/plain; charset=utf-8',
+            'Content-Disposition': 'attachment; filename="unbak-run-00000000.log"',
+          },
+        });
+      }),
+    );
+
+    window.history.replaceState({}, '', `/pipelines?runId=${run.id}`);
+    renderAppAs('riley.operator', 'pipelines');
+
+    const trigger = await screen.findByTestId('download-logs-menu-btn');
+    expect(trigger).toHaveAttribute('aria-haspopup', 'menu');
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).not.toHaveAttribute('aria-controls');
+
+    // ArrowDown opens the menu and focuses the first menuitem.
+    trigger.focus();
+    await user.keyboard('{ArrowDown}');
+    const menu = await screen.findByTestId('download-logs-menu');
+    expect(trigger).toHaveAttribute('aria-expanded', 'true');
+    expect(trigger).toHaveAttribute('aria-controls', menu.id);
+    expect(within(menu).getByRole('separator')).toBeInTheDocument();
+
+    const redactedLog = within(menu).getByTestId('download-redacted-log-btn');
+    const redactedJsonl = within(menu).getByTestId('download-redacted-jsonl-btn');
+    const diagnosticLog = within(menu).getByTestId('download-diagnostic-log-btn');
+    const diagnosticJsonl = within(menu).getByTestId('download-diagnostic-jsonl-btn');
+
+    expect(redactedLog).toHaveFocus();
+
+    // ArrowDown, End, Home, and ArrowUp navigate menuitems and wrap.
+    await user.keyboard('{ArrowDown}');
+    expect(redactedJsonl).toHaveFocus();
+
+    await user.keyboard('{ArrowDown}');
+    expect(diagnosticLog).toHaveFocus();
+
+    await user.keyboard('{End}');
+    expect(diagnosticJsonl).toHaveFocus();
+
+    await user.keyboard('{Home}');
+    expect(redactedLog).toHaveFocus();
+
+    await user.keyboard('{ArrowUp}');
+    expect(diagnosticJsonl).toHaveFocus();
+
+    // Escape closes the menu and restores focus to download-logs-menu-btn.
+    await user.keyboard('{Escape}');
+    expect(screen.queryByTestId('download-logs-menu')).not.toBeInTheDocument();
+    expect(trigger).toHaveAttribute('aria-expanded', 'false');
+    expect(trigger).not.toHaveAttribute('aria-controls');
+    expect(trigger).toHaveFocus();
+
+    // ArrowUp opens the menu and focuses the last menuitem.
+    await user.keyboard('{ArrowUp}');
+    const reopenedMenu = await screen.findByTestId('download-logs-menu');
+    expect(within(reopenedMenu).getByTestId('download-diagnostic-jsonl-btn')).toHaveFocus();
+
+    // Activating a menuitem closes the menu and moves focus to the soft-disabled pending trigger.
+    await user.keyboard('{Home}');
+    expect(within(reopenedMenu).getByTestId('download-redacted-log-btn')).toHaveFocus();
+    await user.keyboard('{Enter}');
+
+    expect(screen.queryByTestId('download-logs-menu')).not.toBeInTheDocument();
+    await waitFor(() => {
+      expect(trigger).toHaveAttribute('aria-disabled', 'true');
+      expect(trigger).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(trigger).not.toBeDisabled();
+    expect(trigger).toHaveFocus();
+    expect(trigger.querySelectorAll('svg')).toHaveLength(1);
+
+    // While pending, ArrowDown and ArrowUp must not reopen the menu.
+    await user.keyboard('{ArrowDown}');
+    await user.keyboard('{ArrowUp}');
+    expect(screen.queryByTestId('download-logs-menu')).not.toBeInTheDocument();
+
+    // Complete the pending download and verify focus remains on the trigger.
+    resolveDownload();
+    await waitFor(() => {
+      expect(trigger).not.toHaveAttribute('aria-busy', 'true');
+      expect(trigger).not.toHaveAttribute('aria-disabled', 'true');
+    });
+    expect(trigger).toHaveFocus();
+
+    // Clicking the primary Download Logs button keeps focus on the primary button.
+    downloadGate = new Promise<void>((resolve) => {
+      resolveDownload = resolve;
+    });
+    const primaryBtn = screen.getByRole('button', { name: 'Download Logs' });
+    await user.click(primaryBtn);
+    await waitFor(() => {
+      expect(primaryBtn).toHaveAttribute('aria-busy', 'true');
+    });
+    expect(primaryBtn).toHaveFocus();
+
+    resolveDownload();
+    await waitFor(() => {
+      expect(primaryBtn).not.toHaveAttribute('aria-busy', 'true');
+    });
+    expect(primaryBtn).toHaveFocus();
+  });
 });
