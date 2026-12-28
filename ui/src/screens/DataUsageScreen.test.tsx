@@ -305,7 +305,7 @@ describe('DataUsageScreen', () => {
     fireEvent.change(toInput, { target: { value: '2026-12-01' } });
 
     expect(await screen.findByText(/start date must be on or before end date/i)).toBeVisible();
-    expect(screen.getByTestId('usage-download-csv-btn')).toBeDisabled();
+    expect(screen.getByTestId('usage-download-csv-btn')).toHaveAttribute('aria-disabled', 'true');
     expect(screen.getByTestId('usage-metric-rows-in')).toHaveTextContent('--');
     expect(screen.getByTestId('usage-metric-rows-out')).toHaveTextContent('--');
     expect(screen.getByTestId('usage-metric-bytes-written')).toHaveTextContent('--');
