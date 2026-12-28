@@ -49,6 +49,7 @@ import {
   TextInput,
   mergeDescribedBy,
 } from './FormControls';
+import { LiveStatusRegion } from './LiveStatusRegion';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
 
 type TemporalGeneralizeModeKey =
@@ -2761,7 +2762,6 @@ export function LeafTransformParamsEditor({
               id={partitionSelectId}
               disabled={!editable || eligiblePartitionColumns.length === 0}
               value=""
-              aria-label="Add partition column"
               onChange={(e) => {
                 if (e.target.value) {
                   handleAddPartitionColumn(e.target.value);
@@ -3137,7 +3137,6 @@ export function LeafTransformParamsEditor({
                 id={partitionSelectId}
                 disabled={!editable || eligiblePartitionColumns.length === 0}
                 value=""
-                aria-label="Add partition column"
                 onChange={(e) => {
                   if (e.target.value) {
                     handleAddPartitionColumn(e.target.value);
@@ -4042,6 +4041,8 @@ export function LeafTransformParamsEditor({
         ? 'Stage order must be a whole number between 1 and 65535.'
         : null;
     const sequenceOrderErrorId = `${editorIdPrefix}-sequence-order-error`;
+    const pairingWarningId = `${editorIdPrefix}-sequence-pairing-warning`;
+    const duplicateOrderConflictId = `${editorIdPrefix}-duplicate-order-conflict`;
 
     const hasGroup = trimmedGroup.length > 0;
     const hasOrder = trimmedOrder.length > 0;
@@ -4160,7 +4161,10 @@ export function LeafTransformParamsEditor({
                 <TextInput
                   disabled={!editable}
                   invalid={Boolean(sequenceGroupError)}
-                  aria-describedby={sequenceGroupError ? sequenceGroupErrorId : undefined}
+                  aria-describedby={mergeDescribedBy(
+                    sequenceGroupError ? sequenceGroupErrorId : undefined,
+                    pairingWarning ? pairingWarningId : undefined,
+                  )}
                   list={existingSequenceGroups.length > 0 ? sequenceGroupDatalistId : undefined}
                   maxLength={64}
                   placeholder="e.g. encounter_flow"
@@ -4215,7 +4219,11 @@ export function LeafTransformParamsEditor({
                 <TextInput
                   disabled={!editable}
                   invalid={Boolean(sequenceOrderError || duplicateOrderConflict)}
-                  aria-describedby={sequenceOrderError ? sequenceOrderErrorId : undefined}
+                  aria-describedby={mergeDescribedBy(
+                    sequenceOrderError ? sequenceOrderErrorId : undefined,
+                    duplicateOrderConflict ? duplicateOrderConflictId : undefined,
+                    pairingWarning ? pairingWarningId : undefined,
+                  )}
                   type="number"
                   min={1}
                   max={65535}
@@ -4271,16 +4279,20 @@ export function LeafTransformParamsEditor({
             </div>
           </div>
 
-          {pairingWarning && (
-            <p className="text-[11px] font-medium text-amber-800">{pairingWarning}</p>
-          )}
+          <LiveStatusRegion
+            id={pairingWarningId}
+            message={pairingWarning}
+            tone="warning"
+            variant="inline"
+            className="text-[11px] font-medium text-amber-800"
+          />
 
           {duplicateOrderConflict && (
-            <p role="alert" className="text-[11px] font-medium text-rose-700">
+            <FieldError id={duplicateOrderConflictId} live="alert">
               Stage order {parsedOrder} is already used by another column in{' '}
               <code className="font-mono">{trimmedGroup}</code>. Each stage must have a unique
               order.
-            </p>
+            </FieldError>
           )}
 
           {chainStages.length > 0 && (
@@ -4366,7 +4378,6 @@ export function LeafTransformParamsEditor({
                 id={partitionSelectId}
                 disabled={!editable || eligiblePartitionColumns.length === 0}
                 value=""
-                aria-label="Add partition column"
                 onChange={(e) => {
                   if (e.target.value) {
                     handleAddPartitionColumn(e.target.value);

@@ -534,7 +534,8 @@ describe('LeafTransformParamsEditor', () => {
       );
 
       // Select dropdown should include Keep, Categorical, and hidden columns, excluding self and redact.
-      const addSelect = screen.getByLabelText('Add partition column');
+      const addSelect = screen.getByRole('combobox', { name: 'Partition by' });
+      expect(addSelect).not.toHaveAttribute('aria-label');
       const optionValues = Array.from(addSelect.querySelectorAll('option')).map((o) =>
         o.getAttribute('value'),
       );
@@ -643,7 +644,7 @@ describe('LeafTransformParamsEditor', () => {
       expect(onChange).toHaveBeenLastCalledWith(null);
     });
 
-    it('restores focus to the next chip, previous chip, or Add partition column select on removal', async () => {
+    it('restores focus to the next chip, previous chip, or Partition by select on removal', async () => {
       const user = userEvent.setup();
       const columns: readonly TableColumnOption[] = [
         { name: 'diagnosis_code', dataType: 'utf8', action: 'categorical' },
@@ -695,9 +696,9 @@ describe('LeafTransformParamsEditor', () => {
         screen.getByRole('button', { name: 'Remove partition column age_band' }),
       );
 
-      // Removing the final remaining chip moves focus to the Add partition column select, not Close drawer or body.
+      // Removing the final remaining chip moves focus to the Partition by select, not Close drawer or body.
       await user.keyboard('{Enter}');
-      const addSelect = screen.getByLabelText('Add partition column');
+      const addSelect = screen.getByRole('combobox', { name: 'Partition by' });
       expect(document.activeElement).toBe(addSelect);
       expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Close drawer' }));
       expect(document.activeElement).not.toBe(document.body);
@@ -726,6 +727,10 @@ describe('LeafTransformParamsEditor', () => {
           onChange={onChange}
         />,
       );
+
+      // Partition select exposes the visible "Partition by" label as its accessible name.
+      const partitionSelect = screen.getByRole('combobox', { name: 'Partition by' });
+      expect(partitionSelect).not.toHaveAttribute('aria-label');
 
       // Toggle Differential privacy ON.
       const dpSwitch = screen.getByRole('switch', { name: 'Differential privacy' });
@@ -1147,6 +1152,10 @@ describe('LeafTransformParamsEditor', () => {
       expect(chain).toHaveTextContent('2. triage_at');
       expect(chain).toHaveTextContent('3. discharged_at');
 
+      // Partition select exposes the visible "Partition by" label as its accessible name
+      const partitionSelect = screen.getByRole('combobox', { name: 'Partition by' });
+      expect(partitionSelect).not.toHaveAttribute('aria-label');
+
       // Observed partitions summary bar
       const summary = screen.getByTestId('partition-cardinality-preview');
       expect(summary).toHaveTextContent('14 / 1,000');
@@ -1194,7 +1203,79 @@ describe('LeafTransformParamsEditor', () => {
         />,
       );
 
-      expect(screen.getByRole('alert')).toHaveTextContent(/Stage order 1 is already used/i);
+      const conflictAlert = screen.getByRole('alert');
+      expect(conflictAlert).toHaveTextContent(/Stage order 1 is already used/i);
+      expect(conflictAlert.id).toMatch(/-duplicate-order-conflict$/);
+      expect(conflictAlert.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+
+      const orderInput = screen.getByLabelText('Stage order');
+      expect(orderInput).toHaveAttribute('aria-invalid', 'true');
+      expect(orderInput).toHaveAttribute('aria-describedby', conflictAlert.id);
+      expect(orderInput).toHaveAccessibleDescription(/Stage order 1 is already used/i);
+    });
+
+    it('keeps a persistent polite status region for pairingWarning and links active warnings via aria-describedby', async () => {
+      const user = userEvent.setup();
+
+      function EventTimestampsPairingHarness() {
+        const [params, setParams] = useState<TransformParams | null>(null);
+        return (
+          <LeafTransformParamsEditor
+            action="event_timestamps"
+            params={params}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="event-ts-pairing"
+            tableColumns={[]}
+            currentColumnName="triage_at"
+            onChange={setParams}
+          />
+        );
+      }
+
+      render(<EventTimestampsPairingHarness />);
+
+      const groupInput = screen.getByLabelText('Sequence group');
+      const orderInput = screen.getByLabelText('Stage order');
+      const statusRegion = screen.getByRole('status');
+
+      // Persistent status region is mounted before any warning appears, and valid inputs do not reference it.
+      expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+      expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+      expect(statusRegion.id).toMatch(/-sequence-pairing-warning$/);
+      expect(statusRegion).toBeEmptyDOMElement();
+      expect(statusRegion).toHaveClass('sr-only');
+      expect(groupInput).not.toHaveAttribute('aria-describedby');
+      expect(orderInput).not.toHaveAttribute('aria-describedby');
+
+      // Entering Sequence group without Stage order updates the same persistent status node in place.
+      await user.type(groupInput, 'encounter_flow');
+      expect(screen.getByRole('status')).toBe(statusRegion);
+      expect(statusRegion).toHaveTextContent(/Enter a stage order/i);
+      expect(statusRegion).not.toHaveClass('sr-only');
+      expect(groupInput).toHaveAttribute('aria-describedby', statusRegion.id);
+      expect(orderInput).toHaveAttribute('aria-describedby', statusRegion.id);
+
+      // Completing Stage order clears the warning and removes aria-describedby linkage.
+      await user.type(orderInput, '2');
+      expect(screen.getByRole('status')).toBe(statusRegion);
+      expect(statusRegion).toBeEmptyDOMElement();
+      expect(statusRegion).toHaveClass('sr-only');
+      expect(groupInput).not.toHaveAttribute('aria-describedby');
+      expect(orderInput).not.toHaveAttribute('aria-describedby');
+
+      // Clearing Sequence group while Stage order is invalid merges sequenceOrderError and pairingWarning IDs.
+      await user.clear(groupInput);
+      await user.clear(orderInput);
+      await user.type(orderInput, '65536');
+      const orderErrorAlert = screen.getByRole('alert');
+      expect(orderErrorAlert).toHaveTextContent(/between 1 and 65535/i);
+      expect(statusRegion).toHaveTextContent(/Enter a sequence group name/i);
+      expect(groupInput).toHaveAttribute('aria-describedby', statusRegion.id);
+      expect(orderInput).toHaveAttribute(
+        'aria-describedby',
+        `${orderErrorAlert.id} ${statusRegion.id}`,
+      );
     });
 
     it('accepts stage order up to 65535 and rejects values above 65535', async () => {
