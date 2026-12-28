@@ -1136,4 +1136,172 @@ describe('EditSecretDialog', () => {
       /Key material for Tokenization key is generated on the server and cannot be overwritten manually\./i,
     );
   });
+
+  it('edits external secret reference, validates via Test Reference, and submits without PQC sealing', async () => {
+    const user = userEvent.setup();
+    const sealSpy = vi.spyOn(secretEnvelope, 'sealSecretForUpdate');
+    const capturedPatches: Array<Record<string, unknown>> = [];
+    const capturedValidations: Array<Record<string, unknown>> = [];
+    const onUpdated = vi.fn();
+
+    const externalSecret: SecretRef = {
+      id: 'sec-external-aws-1',
+      name: 'prod-rds-external',
+      purpose: 'connection_credential',
+      kek_id: '',
+      storage_backend: 'aws_secrets_manager',
+      external_ref: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/rds-v1',
+      algorithm: 'EXTERNAL-REF',
+      version: 2,
+      created_by: 'u-admin',
+      created_at: '2026-01-10T00:00:00Z',
+      rotated_at: null,
+      used_by: [
+        {
+          resource_kind: 'connection',
+          resource_id: 'conn-pg-1',
+          resource_name: 'prod-clinical-pg',
+        },
+      ],
+    };
+
+    server.use(
+      http.get(`${API_BASE}/keys/external-backends`, () =>
+        HttpResponse.json([
+          {
+            backend: 'aws_secrets_manager',
+            label: 'AWS Secrets Manager',
+            configured: true,
+            healthy: true,
+            message: 'Reachable',
+          },
+          {
+            backend: 'hashicorp_vault',
+            label: 'HashiCorp Vault',
+            configured: true,
+            healthy: true,
+            message: 'Reachable',
+          },
+        ]),
+      ),
+      http.post(`${API_BASE}/keys/validate-external-ref`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedValidations.push(body);
+        return HttpResponse.json({
+          valid: true,
+          syntax_valid: true,
+          backend_configured: true,
+          reachable: true,
+          message: 'External secret reference resolved successfully.',
+          hint: null,
+        });
+      }),
+      http.patch(`${API_BASE}/keys/:id`, async ({ request }) => {
+        const body = (await request.json()) as Record<string, unknown>;
+        capturedPatches.push(body);
+        return HttpResponse.json({
+          ...externalSecret,
+          name: typeof body.name === 'string' ? body.name : externalSecret.name,
+          storage_backend:
+            typeof body.storage_backend === 'string'
+              ? body.storage_backend
+              : externalSecret.storage_backend,
+          external_ref:
+            typeof body.external_ref === 'string'
+              ? body.external_ref
+              : externalSecret.external_ref,
+          version: 3,
+          rotated_at: new Date().toISOString(),
+        });
+      }),
+    );
+
+    render(<EditSecretHarness initialSecret={externalSecret} onUpdated={onUpdated} />);
+    const dialog = screen.getByRole('dialog');
+
+    // Does not render internal-envelope password input.
+    expect(within(dialog).queryByLabelText(/new secret value/i)).not.toBeInTheDocument();
+    expect(within(dialog).getByRole('button', { name: /save secret reference/i })).toBeInTheDocument();
+
+    // External reference input is prefilled with the current reference.
+    const refInput = within(dialog).getByLabelText(/external secret reference/i);
+    expect(refInput).toHaveValue(
+      'arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/rds-v1',
+    );
+
+    // Update the reference and test it via Test Reference.
+    await user.clear(refInput);
+    await user.paste('arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/rds-v2');
+    await user.click(within(dialog).getByRole('button', { name: /test reference/i }));
+
+    await waitFor(() => {
+      expect(within(dialog).getByTestId('edit-external-ref-validation-banner')).toHaveTextContent(
+        /resolved successfully/i,
+      );
+    });
+    expect(capturedValidations).toEqual([
+      {
+        storage_backend: 'aws_secrets_manager',
+        external_ref: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/rds-v2',
+      },
+    ]);
+
+    // Submit with an audit reason and verify PATCH payload does not invoke PQC sealing.
+    await user.click(within(dialog).getByLabelText(/update reason/i));
+    await user.paste('Point to rotated RDS secret ARN');
+    await user.click(within(dialog).getByRole('button', { name: /save secret reference/i }));
+
+    await waitFor(() => {
+      expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
+    });
+
+    expect(sealSpy).not.toHaveBeenCalled();
+    expect(capturedPatches).toHaveLength(1);
+    expect(capturedPatches[0]).toMatchObject({
+      name: null,
+      storage_backend: null,
+      external_ref: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/rds-v2',
+      pqc_encrypted_secret: null,
+      reason: 'Point to rotated RDS secret ARN',
+    });
+    expect(onUpdated).toHaveBeenCalledWith(
+      expect.objectContaining({
+        version: 3,
+        external_ref: 'arn:aws:secretsmanager:us-east-1:123456789012:secret:prod/rds-v2',
+      }),
+      true,
+    );
+  });
+
+  it('blocks saving an external secret with a blank external_ref and focuses the input', async () => {
+    const user = userEvent.setup();
+    const externalSecret: SecretRef = {
+      id: 'sec-external-vault-1',
+      name: 'prod-vault-cred',
+      purpose: 'connection_credential',
+      kek_id: '',
+      storage_backend: 'hashicorp_vault',
+      external_ref: 'secret/data/unbak/prod#password',
+      algorithm: 'EXTERNAL-REF',
+      version: 1,
+      created_by: 'u-admin',
+      created_at: '2026-01-10T00:00:00Z',
+      rotated_at: null,
+      used_by: [],
+    };
+
+    render(<EditSecretHarness initialSecret={externalSecret} />);
+    const dialog = screen.getByRole('dialog');
+
+    const refInput = within(dialog).getByLabelText(/external secret reference/i);
+    await user.clear(refInput);
+    await user.click(within(dialog).getByLabelText(/update reason/i));
+    await user.paste('Attempt blank external ref');
+    await user.click(within(dialog).getByRole('button', { name: /save secret reference/i }));
+
+    expect(within(dialog).getByRole('alert')).toHaveTextContent(
+      /external secret reference is required/i,
+    );
+    expect(refInput).toHaveFocus();
+  });
 });

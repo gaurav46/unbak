@@ -38,8 +38,9 @@ pub use error::{KeyError, Result};
 pub use external::{
     AwsSecretsManagerConfig, AwsSecretsManagerStore, AzureKeyVaultConfig, AzureKeyVaultStore,
     ExternalBackendHealth, ExternalSecretStore, ExternalSecretStoreRegistry,
-    GcpSecretManagerConfig, GcpSecretManagerStore, HashiCorpVaultAuth, HashiCorpVaultConfig,
-    HashiCorpVaultStore, MAX_EXTERNAL_REF_LEN, SecretStorageBackend, validate_external_ref_syntax,
+    ExternalSecretStoresConfig, GcpSecretManagerConfig, GcpSecretManagerStore, HashiCorpVaultAuth,
+    HashiCorpVaultConfig, HashiCorpVaultStore, MAX_EXTERNAL_REF_LEN, SecretStorageBackend,
+    validate_external_ref_syntax,
 };
 pub use kek::{
     DEFAULT_KEK_ID, FileKekProvider, KEK_LEN, KekMaterial, KekProvider, MAX_KEK_FILE_BYTES,

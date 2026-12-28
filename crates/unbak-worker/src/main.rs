@@ -88,6 +88,148 @@ impl WorkerArgs {
     }
 }
 
+fn read_env_string(name: &str) -> Option<String> {
+    std::env::var_os(name)
+        .and_then(|v| v.into_string().ok())
+        .map(|v| v.trim().to_owned())
+        .filter(|v| !v.is_empty())
+}
+
+fn aws_external_config_from_env() -> Option<unbak_keys::AwsSecretsManagerConfig> {
+    let explicit_region = read_env_string("UNBAK_AWS_SECRETS_REGION");
+    let enabled = read_env_string("UNBAK_AWS_SECRETS_ENABLED")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+    let region = explicit_region.or_else(|| {
+        if enabled {
+            read_env_string("AWS_REGION").or_else(|| read_env_string("AWS_DEFAULT_REGION"))
+        } else {
+            None
+        }
+    })?;
+    Some(unbak_keys::AwsSecretsManagerConfig {
+        region,
+        endpoint: read_env_string("UNBAK_AWS_SECRETS_ENDPOINT"),
+        access_key_id: read_env_string("AWS_ACCESS_KEY_ID"),
+        secret_access_key: read_env_string("AWS_SECRET_ACCESS_KEY").map(Zeroizing::new),
+        session_token: read_env_string("AWS_SESSION_TOKEN").map(Zeroizing::new),
+        role_arn: read_env_string("AWS_ROLE_ARN"),
+        web_identity_token_file: read_env_string("AWS_WEB_IDENTITY_TOKEN_FILE").map(PathBuf::from),
+        role_session_name: read_env_string("AWS_ROLE_SESSION_NAME"),
+        sts_endpoint: read_env_string("UNBAK_AWS_STS_ENDPOINT"),
+        container_credentials_uri: read_env_string("AWS_CONTAINER_CREDENTIALS_FULL_URI"),
+        container_authorization_token_file: read_env_string(
+            "AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE",
+        )
+        .map(PathBuf::from),
+    })
+}
+
+fn gcp_external_config_from_env() -> Option<unbak_keys::GcpSecretManagerConfig> {
+    let enabled = read_env_string("UNBAK_GCP_SECRETS_ENABLED")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+    let token_file = read_env_string("UNBAK_GCP_SECRETS_TOKEN_FILE").map(PathBuf::from);
+    let access_token = read_env_string("UNBAK_GCP_SECRETS_ACCESS_TOKEN").map(Zeroizing::new);
+    let endpoint = read_env_string("UNBAK_GCP_SECRETS_ENDPOINT");
+    if !enabled && token_file.is_none() && access_token.is_none() && endpoint.is_none() {
+        return None;
+    }
+    Some(unbak_keys::GcpSecretManagerConfig {
+        endpoint: endpoint.unwrap_or_else(|| "https://secretmanager.googleapis.com".to_owned()),
+        token_file,
+        access_token,
+        metadata_token_url: read_env_string("UNBAK_GCP_METADATA_URL").or_else(|| {
+            Some(
+                "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
+                    .to_owned(),
+            )
+        }),
+    })
+}
+
+fn azure_external_config_from_env() -> Option<unbak_keys::AzureKeyVaultConfig> {
+    let enabled = read_env_string("UNBAK_AZURE_KEYVAULT_ENABLED")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
+    let default_vault_url = read_env_string("UNBAK_AZURE_KEYVAULT_VAULT_URL");
+    let endpoint_override = read_env_string("UNBAK_AZURE_KEYVAULT_ENDPOINT");
+    let token_file = read_env_string("UNBAK_AZURE_KEYVAULT_TOKEN_FILE").map(PathBuf::from);
+    let access_token = read_env_string("UNBAK_AZURE_KEYVAULT_ACCESS_TOKEN").map(Zeroizing::new);
+    if !enabled
+        && default_vault_url.is_none()
+        && endpoint_override.is_none()
+        && token_file.is_none()
+        && access_token.is_none()
+    {
+        return None;
+    }
+    Some(unbak_keys::AzureKeyVaultConfig {
+        default_vault_url,
+        endpoint_override,
+        token_file,
+        access_token,
+        imds_token_url: read_env_string("UNBAK_AZURE_IMDS_URL").or_else(|| {
+            Some(
+                "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://vault.azure.net"
+                    .to_owned(),
+            )
+        }),
+    })
+}
+
+fn vault_external_config_from_env() -> anyhow::Result<Option<unbak_keys::HashiCorpVaultConfig>> {
+    let Some(address) =
+        read_env_string("UNBAK_VAULT_ADDR").or_else(|| read_env_string("VAULT_ADDR"))
+    else {
+        return Ok(None);
+    };
+    let namespace =
+        read_env_string("UNBAK_VAULT_NAMESPACE").or_else(|| read_env_string("VAULT_NAMESPACE"));
+    let kv_version = match read_env_string("UNBAK_VAULT_KV_VERSION").as_deref() {
+        Some("1") => 1,
+        _ => 2,
+    };
+    let auth = if let Some(role) = read_env_string("UNBAK_VAULT_K8S_ROLE") {
+        let mount =
+            read_env_string("UNBAK_VAULT_K8S_MOUNT").unwrap_or_else(|| "kubernetes".to_owned());
+        let jwt_path = read_env_string("UNBAK_VAULT_K8S_JWT_PATH").map_or_else(
+            || PathBuf::from("/var/run/secrets/kubernetes.io/serviceaccount/token"),
+            PathBuf::from,
+        );
+        unbak_keys::HashiCorpVaultAuth::Kubernetes {
+            mount,
+            role,
+            jwt_path,
+        }
+    } else if let Some(token_file) = read_env_string("UNBAK_VAULT_TOKEN_FILE") {
+        unbak_keys::HashiCorpVaultAuth::TokenFile(PathBuf::from(token_file))
+    } else if let Some(token) =
+        read_env_string("UNBAK_VAULT_TOKEN").or_else(|| read_env_string("VAULT_TOKEN"))
+    {
+        unbak_keys::HashiCorpVaultAuth::Token(Zeroizing::new(token))
+    } else {
+        return Err(unbak_keys::KeyError::ExternalBackendNotConfigured {
+            backend: unbak_keys::SecretStorageBackend::HashiCorpVault.as_str(),
+            hint: "UNBAK_VAULT_ADDR is set but no Vault auth is configured; set UNBAK_VAULT_TOKEN_FILE, VAULT_TOKEN, or UNBAK_VAULT_K8S_ROLE.".to_owned(),
+        }
+        .into());
+    };
+    Ok(Some(unbak_keys::HashiCorpVaultConfig {
+        address,
+        namespace,
+        kv_version,
+        auth,
+    }))
+}
+
+fn load_external_secret_stores_from_env() -> anyhow::Result<ExternalSecretStoreRegistry> {
+    let cfg = unbak_keys::ExternalSecretStoresConfig {
+        aws: aws_external_config_from_env(),
+        gcp: gcp_external_config_from_env(),
+        azure: azure_external_config_from_env(),
+        vault: vault_external_config_from_env()?,
+    };
+    ExternalSecretStoreRegistry::from_config(cfg).map_err(Into::into)
+}
+
 async fn run_worker(
     args: WorkerArgs,
     cancel: CancellationToken,
@@ -132,7 +274,7 @@ async fn run_worker(
     cfg.kek_provider =
         resolve_worker_kek_provider(args.kek_file.as_deref(), FileKekProvider::from_env)?;
     cfg.external_secret_stores = Arc::new(
-        ExternalSecretStoreRegistry::from_env()
+        load_external_secret_stores_from_env()
             .context("failed to initialize external secret store backends from environment")?,
     );
     cfg.probe_policy = probe_policy;

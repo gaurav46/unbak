@@ -39,6 +39,7 @@ ALTER TABLE secrets
             AND nonce IS NULL
             AND wrapped_dek IS NULL
             AND dek_nonce IS NULL
+            AND kek_id IS NULL
         )
     );
 

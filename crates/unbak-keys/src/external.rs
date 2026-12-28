@@ -13,24 +13,24 @@
 //!   explicit timeouts.
 
 use std::collections::BTreeMap;
-use std::env;
 use std::fmt;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD as B64;
+use futures::future::join_all;
 use hmac::{Hmac, KeyInit, Mac};
 use jiff::Timestamp;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use unbak_core::SecretBytes;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::error::{KeyError, Result};
 
@@ -45,6 +45,12 @@ const EXTERNAL_STORE_REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// Short HTTP request timeout for backend health checks (3 seconds).
 const EXTERNAL_STORE_HEALTH_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// TTL for cached external backend health check results on `GET /api/keys/metadata`.
+const HEALTH_CHECK_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// Safety margin before refreshing cached AWS STS / Pod Identity credentials.
+const AWS_CREDS_EXPIRY_SAFETY_MARGIN: Duration = Duration::from_secs(60);
 
 /// Maximum byte size for token files read from disk (64 KiB).
 const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
@@ -265,8 +271,11 @@ fn validate_gcp_ref(value: &str) -> Result<()> {
         });
     }
     let valid_segment = |seg: &str| {
-        seg.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        seg != "."
+            && seg != ".."
+            && seg
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
     };
     if !valid_segment(parts[1])
         || !valid_segment(parts[3])
@@ -274,7 +283,7 @@ fn validate_gcp_ref(value: &str) -> Result<()> {
     {
         return Err(KeyError::InvalidExternalRef {
             backend,
-            reason: "GCP project, secret, and version segments may contain only alphanumeric characters, `-`, `_`, or `.`".to_owned(),
+            reason: "GCP project, secret, and version segments must not be `.` or `..` and may contain only alphanumeric characters, `-`, `_`, or `.`".to_owned(),
         });
     }
     Ok(())
@@ -311,13 +320,17 @@ fn validate_azure_ref(value: &str) -> Result<()> {
         return Ok(());
     }
 
-    // Short form: <vault-name>/<secret-name>[/<version>] or <secret-name>[/<version>] when vault URL is configured.
+    // Short form: <vault-name>/<secret-name>[/<version>] or <secret-name> when vault URL is configured.
     let segments: Vec<&str> = value.split('/').collect();
     match segments.as_slice() {
         [name] if is_valid_azure_secret_name(name) => Ok(()),
-        [a, b] if is_valid_azure_secret_name(a) && is_valid_azure_secret_name(b) => Ok(()),
+        [vault, name]
+            if is_valid_azure_vault_name(vault) && is_valid_azure_secret_name(name) =>
+        {
+            Ok(())
+        }
         [vault, name, ver]
-            if is_valid_azure_secret_name(vault)
+            if is_valid_azure_vault_name(vault)
                 && is_valid_azure_secret_name(name)
                 && is_valid_azure_version(ver) =>
         {
@@ -328,6 +341,15 @@ fn validate_azure_ref(value: &str) -> Result<()> {
             reason: "expected Azure Key Vault URL `https://<vault>.vault.azure.net/secrets/<name>[/<version>]` or `<vault>/<secret>[/<version>]`".to_owned(),
         }),
     }
+}
+
+fn is_valid_azure_vault_name(vault: &str) -> bool {
+    let bytes = vault.as_bytes();
+    (3..=24).contains(&bytes.len())
+        && bytes.first().is_some_and(u8::is_ascii_alphabetic)
+        && bytes.last().is_some_and(u8::is_ascii_alphanumeric)
+        && !vault.contains("--")
+        && vault.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
 }
 
 fn is_valid_azure_vault_host(host: &str) -> bool {
@@ -343,11 +365,7 @@ fn is_valid_azure_vault_host(host: &str) -> bool {
         return false;
     };
     let vault = &lower[..lower.len() - suffix.len()];
-    !vault.is_empty()
-        && vault.len() <= 24
-        && !vault.starts_with('-')
-        && !vault.ends_with('-')
-        && vault.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+    is_valid_azure_vault_name(vault)
 }
 
 fn is_valid_azure_secret_name(name: &str) -> bool {
@@ -445,7 +463,10 @@ fn build_http_client(timeout: Duration) -> Result<reqwest::Client> {
         .build()
         .map_err(|err| KeyError::ExternalStoreError {
             backend: "http",
-            reason: format!("failed to initialize rustls HTTP client: {err}"),
+            reason: format!(
+                "failed to initialize rustls HTTP client: {}",
+                err.without_url()
+            ),
         })
 }
 
@@ -459,7 +480,7 @@ async fn read_bounded_body(
         .await
         .map_err(|err| KeyError::ExternalStoreError {
             backend,
-            reason: format!("failed reading response stream: {err}"),
+            reason: format!("failed reading response stream: {}", err.without_url()),
         })?
     {
         if buf.len().saturating_add(chunk.len()) > MAX_EXTERNAL_RESPONSE_BYTES {
@@ -487,11 +508,12 @@ fn read_secret_file(path: &Path, context: &'static str) -> Result<Zeroizing<Stri
             reason: format!("token file exceeds {MAX_TOKEN_FILE_BYTES} bytes"),
         });
     }
-    let text =
-        String::from_utf8(std::mem::take(&mut *raw)).map_err(|_| KeyError::InvalidKeyFile {
+    let text = Zeroizing::new(String::from_utf8(std::mem::take(&mut *raw)).map_err(|_| {
+        KeyError::InvalidKeyFile {
             path: path.display().to_string(),
             reason: "token file is not valid UTF-8".to_owned(),
-        })?;
+        }
+    })?);
     let trimmed = Zeroizing::new(text.trim().to_owned());
     if trimmed.is_empty() {
         return Err(KeyError::InvalidKeyFile {
@@ -502,13 +524,45 @@ fn read_secret_file(path: &Path, context: &'static str) -> Result<Zeroizing<Stri
     Ok(trimmed)
 }
 
-fn read_env_opt(name: &str) -> Option<String> {
-    // External secret store configuration reads standard cloud/Vault operator environment variables.
-    #[expect(clippy::disallowed_methods)]
-    env::var(name)
-        .ok()
-        .map(|v| v.trim().to_owned())
-        .filter(|v| !v.is_empty())
+/// Recursively zeroize all string values inside a `serde_json::Value` tree.
+fn zeroize_json_value(value: &mut serde_json::Value) {
+    match value {
+        serde_json::Value::String(s) => s.zeroize(),
+        serde_json::Value::Array(items) => {
+            for item in items {
+                zeroize_json_value(item);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                zeroize_json_value(v);
+            }
+        }
+        serde_json::Value::Null | serde_json::Value::Bool(_) | serde_json::Value::Number(_) => {}
+    }
+}
+
+/// RAII wrapper that recursively zeroizes all strings inside a parsed `serde_json::Value` on drop.
+struct ZeroizingJson(serde_json::Value);
+
+impl Drop for ZeroizingJson {
+    fn drop(&mut self) {
+        zeroize_json_value(&mut self.0);
+    }
+}
+
+/// Percent-encode a string for `application/x-www-form-urlencoded` form bodies (RFC 3986 unreserved).
+fn form_urlencode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for byte in input.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(char::from(byte));
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -516,18 +570,30 @@ fn read_env_opt(name: &str) -> Option<String> {
 // ---------------------------------------------------------------------------
 
 /// Configuration for [`AwsSecretsManagerStore`].
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct AwsSecretsManagerConfig {
     /// AWS region (for example `us-east-1`).
     pub region: String,
     /// Optional custom endpoint URL (for VPC endpoints or local mock tests).
     pub endpoint: Option<String>,
-    /// AWS access key ID.
+    /// Static AWS access key ID (`AWS_ACCESS_KEY_ID`).
     pub access_key_id: Option<String>,
-    /// AWS secret access key (zeroized on drop).
+    /// Static AWS secret access key (`AWS_SECRET_ACCESS_KEY`, zeroized on drop).
     pub secret_access_key: Option<Zeroizing<String>>,
-    /// Optional AWS session token for STS / IRSA / Pod Identity credentials.
+    /// Optional static AWS session token (`AWS_SESSION_TOKEN`).
     pub session_token: Option<Zeroizing<String>>,
+    /// Optional IAM role ARN for EKS IRSA (`AWS_ROLE_ARN`).
+    pub role_arn: Option<String>,
+    /// Optional OIDC web identity token file path for EKS IRSA (`AWS_WEB_IDENTITY_TOKEN_FILE`).
+    pub web_identity_token_file: Option<PathBuf>,
+    /// Optional STS session name for IRSA (`AWS_ROLE_SESSION_NAME`, defaults to `unbak-secrets`).
+    pub role_session_name: Option<String>,
+    /// Optional STS endpoint URL override (defaults to `https://sts.<region>.amazonaws.com/`).
+    pub sts_endpoint: Option<String>,
+    /// Optional EKS Pod Identity / ECS container credentials endpoint (`AWS_CONTAINER_CREDENTIALS_FULL_URI`).
+    pub container_credentials_uri: Option<String>,
+    /// Optional EKS Pod Identity authorization token file (`AWS_CONTAINER_AUTHORIZATION_TOKEN_FILE`).
+    pub container_authorization_token_file: Option<PathBuf>,
 }
 
 impl fmt::Debug for AwsSecretsManagerConfig {
@@ -535,10 +601,26 @@ impl fmt::Debug for AwsSecretsManagerConfig {
         f.debug_struct("AwsSecretsManagerConfig")
             .field("region", &self.region)
             .field("endpoint", &self.endpoint)
-            .field("has_credentials", &self.access_key_id.is_some())
+            .field("has_static_credentials", &self.access_key_id.is_some())
             .field("has_session_token", &self.session_token.is_some())
+            .field(
+                "has_irsa",
+                &(self.role_arn.is_some() && self.web_identity_token_file.is_some()),
+            )
+            .field(
+                "has_pod_identity",
+                &self.container_credentials_uri.is_some(),
+            )
             .finish_non_exhaustive()
     }
+}
+
+#[derive(Clone)]
+struct ResolvedAwsCredentials {
+    access_key_id: Zeroizing<String>,
+    secret_access_key: Zeroizing<String>,
+    session_token: Option<Zeroizing<String>>,
+    expires_at: Option<Instant>,
 }
 
 /// AWS Secrets Manager external secret store using pure-Rust `SigV4` (`HMAC-SHA256`) over `rustls`.
@@ -546,6 +628,7 @@ pub struct AwsSecretsManagerStore {
     config: AwsSecretsManagerConfig,
     client: reqwest::Client,
     health_client: reqwest::Client,
+    cached_creds: RwLock<Option<ResolvedAwsCredentials>>,
 }
 
 impl fmt::Debug for AwsSecretsManagerStore {
@@ -573,41 +656,8 @@ impl AwsSecretsManagerStore {
             config,
             client: build_http_client(EXTERNAL_STORE_REQUEST_TIMEOUT)?,
             health_client: build_http_client(EXTERNAL_STORE_HEALTH_TIMEOUT)?,
+            cached_creds: RwLock::new(None),
         })
-    }
-
-    /// Construct from environment variables when `UNBAK_AWS_SECRETS_REGION` or `AWS_REGION` (with
-    /// `UNBAK_AWS_SECRETS_ENABLED=true` or `UNBAK_AWS_SECRETS_REGION` set) is present.
-    ///
-    /// # Errors
-    /// Returns [`KeyError`] if configuration is present but invalid.
-    pub fn from_env() -> Result<Option<Self>> {
-        let explicit_region = read_env_opt("UNBAK_AWS_SECRETS_REGION");
-        let enabled_flag = read_env_opt("UNBAK_AWS_SECRETS_ENABLED")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
-        let region = explicit_region.or_else(|| {
-            if enabled_flag {
-                read_env_opt("AWS_REGION").or_else(|| read_env_opt("AWS_DEFAULT_REGION"))
-            } else {
-                None
-            }
-        });
-        let Some(region) = region else {
-            return Ok(None);
-        };
-        let endpoint = read_env_opt("UNBAK_AWS_SECRETS_ENDPOINT");
-        let access_key_id = read_env_opt("AWS_ACCESS_KEY_ID");
-        let secret_access_key = read_env_opt("AWS_SECRET_ACCESS_KEY").map(Zeroizing::new);
-        let session_token = read_env_opt("AWS_SESSION_TOKEN").map(Zeroizing::new);
-
-        Self::new(AwsSecretsManagerConfig {
-            region,
-            endpoint,
-            access_key_id,
-            secret_access_key,
-            session_token,
-        })
-        .map(Some)
     }
 
     fn endpoint_url(&self) -> String {
@@ -619,27 +669,320 @@ impl AwsSecretsManagerStore {
         })
     }
 
-    fn credentials(&self) -> Result<(&str, &str, Option<&str>)> {
-        let access = self.config.access_key_id.as_deref().ok_or_else(|| {
-            KeyError::ExternalAccessDenied {
-                backend: SecretStorageBackend::AwsSecretsManager.as_str(),
-                hint: "AWS credentials are not configured; attach an IAM role via EKS Pod Identity/IRSA or set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.".to_owned(),
+    fn sts_endpoint_url(&self) -> String {
+        self.config
+            .sts_endpoint
+            .clone()
+            .unwrap_or_else(|| format!("https://sts.{}.amazonaws.com/", self.config.region))
+    }
+
+    fn has_credential_source(&self) -> bool {
+        (self.config.access_key_id.is_some() && self.config.secret_access_key.is_some())
+            || self.config.container_credentials_uri.is_some()
+            || (self.config.role_arn.is_some() && self.config.web_identity_token_file.is_some())
+    }
+
+    async fn resolve_credentials(&self) -> Result<ResolvedAwsCredentials> {
+        let backend = SecretStorageBackend::AwsSecretsManager.as_str();
+        if let (Some(access), Some(secret)) = (
+            self.config.access_key_id.as_deref(),
+            self.config.secret_access_key.as_ref(),
+        ) {
+            return Ok(ResolvedAwsCredentials {
+                access_key_id: Zeroizing::new(access.to_owned()),
+                secret_access_key: secret.clone(),
+                session_token: self.config.session_token.clone(),
+                expires_at: None,
+            });
+        }
+
+        if let Ok(guard) = self.cached_creds.read()
+            && let Some(ref cached) = *guard
+            && cached
+                .expires_at
+                .is_some_and(|exp| exp > Instant::now() + AWS_CREDS_EXPIRY_SAFETY_MARGIN)
+        {
+            return Ok(cached.clone());
+        }
+
+        if let Some(ref uri) = self.config.container_credentials_uri {
+            let creds = self.fetch_pod_identity_credentials(uri).await?;
+            if let Ok(mut guard) = self.cached_creds.write() {
+                *guard = Some(creds.clone());
             }
-        })?;
-        let secret = self
-            .config
-            .secret_access_key
-            .as_deref()
-            .map(String::as_str)
-            .ok_or_else(|| KeyError::ExternalAccessDenied {
-                backend: SecretStorageBackend::AwsSecretsManager.as_str(),
-                hint: "AWS_SECRET_ACCESS_KEY is missing; verify IAM credentials or workload identity configuration.".to_owned(),
+            return Ok(creds);
+        }
+
+        if let (Some(role_arn), Some(token_file)) = (
+            self.config.role_arn.as_deref(),
+            self.config.web_identity_token_file.as_deref(),
+        ) {
+            let creds = self.fetch_irsa_credentials(role_arn, token_file).await?;
+            if let Ok(mut guard) = self.cached_creds.write() {
+                *guard = Some(creds.clone());
+            }
+            return Ok(creds);
+        }
+
+        Err(KeyError::ExternalAccessDenied {
+            backend,
+            hint: "AWS credentials are not configured; attach an IAM role via EKS Pod Identity/IRSA or set AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY.".to_owned(),
+        })
+    }
+
+    async fn fetch_pod_identity_credentials(&self, uri: &str) -> Result<ResolvedAwsCredentials> {
+        let backend = SecretStorageBackend::AwsSecretsManager.as_str();
+        let mut req = self.client.get(uri);
+        if let Some(ref auth_file) = self.config.container_authorization_token_file {
+            let auth_token =
+                read_secret_file(auth_file, "reading AWS container authorization token file")?;
+            req = req.header("Authorization", auth_token.as_str());
+        }
+        let resp = req
+            .send()
+            .await
+            .map_err(|err| KeyError::ExternalAccessDenied {
+                backend,
+                hint: format!(
+                    "Failed to fetch EKS Pod Identity credentials: {}",
+                    err.without_url()
+                ),
             })?;
-        Ok((
-            access,
-            secret,
-            self.config.session_token.as_deref().map(String::as_str),
-        ))
+        let status = resp.status();
+        let raw_body = read_bounded_body(resp, backend).await?;
+        if !status.is_success() {
+            return Err(KeyError::ExternalAccessDenied {
+                backend,
+                hint: format!(
+                    "AWS Pod Identity endpoint returned HTTP {}; verify Pod Identity association.",
+                    status.as_u16()
+                ),
+            });
+        }
+        let mut parsed: AwsPodIdentityResponse =
+            serde_json::from_slice(&raw_body).map_err(|_| KeyError::ExternalStoreError {
+                backend,
+                reason: "AWS Pod Identity endpoint returned an unexpected JSON response".to_owned(),
+            })?;
+        let access_key_id = Zeroizing::new(std::mem::take(&mut parsed.access_key_id));
+        let secret_access_key = Zeroizing::new(std::mem::take(&mut parsed.secret_access_key));
+        let session_token = parsed
+            .token
+            .take()
+            .filter(|t| !t.is_empty())
+            .map(Zeroizing::new);
+        if access_key_id.is_empty() || secret_access_key.is_empty() {
+            return Err(KeyError::ExternalStoreError {
+                backend,
+                reason: "AWS Pod Identity response is missing credentials".to_owned(),
+            });
+        }
+        let expires_at = parsed
+            .expiration
+            .as_deref()
+            .and_then(parse_aws_expiration_to_instant)
+            .or_else(|| Some(Instant::now() + Duration::from_secs(300)));
+        Ok(ResolvedAwsCredentials {
+            access_key_id,
+            secret_access_key,
+            session_token,
+            expires_at,
+        })
+    }
+
+    async fn fetch_irsa_credentials(
+        &self,
+        role_arn: &str,
+        token_file: &Path,
+    ) -> Result<ResolvedAwsCredentials> {
+        let backend = SecretStorageBackend::AwsSecretsManager.as_str();
+        let jwt = read_secret_file(token_file, "reading AWS web identity token file")?;
+        let session_name = self
+            .config
+            .role_session_name
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("unbak-secrets");
+        let form_body = Zeroizing::new(format!(
+            "Action=AssumeRoleWithWebIdentity&Version=2011-06-15&RoleArn={}&RoleSessionName={}&WebIdentityToken={}",
+            form_urlencode(role_arn),
+            form_urlencode(session_name),
+            form_urlencode(jwt.as_str()),
+        ));
+        let sts_url = self.sts_endpoint_url();
+        let resp = self
+            .client
+            .post(&sts_url)
+            .header("Content-Type", "application/x-www-form-urlencoded")
+            .header("Accept", "application/json")
+            .body(form_body.as_bytes().to_vec())
+            .send()
+            .await
+            .map_err(|err| KeyError::ExternalAccessDenied {
+                backend,
+                hint: format!(
+                    "Failed calling AWS STS AssumeRoleWithWebIdentity: {}",
+                    err.without_url()
+                ),
+            })?;
+        let status = resp.status();
+        let raw_body = read_bounded_body(resp, backend).await?;
+        if !status.is_success() {
+            return Err(KeyError::ExternalAccessDenied {
+                backend,
+                hint: format!(
+                    "AWS STS AssumeRoleWithWebIdentity returned HTTP {}; verify IAM role trust policy and OIDC provider.",
+                    status.as_u16()
+                ),
+            });
+        }
+
+        if let Ok(mut parsed) = serde_json::from_slice::<AwsStsJsonEnvelope>(&raw_body)
+            && let Some(mut creds) = parsed
+                .response
+                .take()
+                .and_then(|r| r.result)
+                .and_then(|r| r.credentials)
+        {
+            let access_key_id = Zeroizing::new(std::mem::take(&mut creds.access_key_id));
+            let secret_access_key = Zeroizing::new(std::mem::take(&mut creds.secret_access_key));
+            let session_token = Zeroizing::new(std::mem::take(&mut creds.session_token));
+            if access_key_id.is_empty() || secret_access_key.is_empty() || session_token.is_empty()
+            {
+                return Err(KeyError::ExternalStoreError {
+                    backend,
+                    reason: "AWS STS response contained empty credentials".to_owned(),
+                });
+            }
+            let expires_at = creds
+                .expiration
+                .and_then(parse_sts_epoch_to_instant)
+                .or_else(|| Some(Instant::now() + Duration::from_mins(15)));
+            return Ok(ResolvedAwsCredentials {
+                access_key_id,
+                secret_access_key,
+                session_token: Some(session_token),
+                expires_at,
+            });
+        }
+
+        // Fallback for STS endpoints that return XML despite `Accept: application/json`.
+        let xml = Zeroizing::new(String::from_utf8_lossy(&raw_body).into_owned());
+        let access_key_id = extract_xml_tag(&xml, "AccessKeyId").map(Zeroizing::new);
+        let secret_access_key = extract_xml_tag(&xml, "SecretAccessKey").map(Zeroizing::new);
+        let session_token = extract_xml_tag(&xml, "SessionToken").map(Zeroizing::new);
+        let expiration = extract_xml_tag(&xml, "Expiration");
+        if let (Some(ak), Some(sk), Some(st)) = (access_key_id, secret_access_key, session_token) {
+            let expires_at = expiration
+                .as_deref()
+                .and_then(parse_aws_expiration_to_instant)
+                .or_else(|| Some(Instant::now() + Duration::from_mins(15)));
+            return Ok(ResolvedAwsCredentials {
+                access_key_id: ak,
+                secret_access_key: sk,
+                session_token: Some(st),
+                expires_at,
+            });
+        }
+
+        Err(KeyError::ExternalStoreError {
+            backend,
+            reason: "AWS STS AssumeRoleWithWebIdentity returned an unexpected response".to_owned(),
+        })
+    }
+}
+
+fn extract_xml_tag(xml: &str, tag: &str) -> Option<String> {
+    let open = format!("<{tag}>");
+    let close = format!("</{tag}>");
+    let start = xml.find(&open)? + open.len();
+    let end = xml[start..].find(&close)? + start;
+    let value = xml[start..end].trim();
+    if value.is_empty() {
+        None
+    } else {
+        Some(value.to_owned())
+    }
+}
+
+fn parse_aws_expiration_to_instant(rfc3339: &str) -> Option<Instant> {
+    let ts: Timestamp = rfc3339.parse().ok()?;
+    let secs = ts.as_second().checked_sub(Timestamp::now().as_second())?;
+    if secs <= 0 {
+        None
+    } else {
+        Some(Instant::now() + Duration::from_secs(u64::try_from(secs).ok()?))
+    }
+}
+
+fn parse_sts_epoch_to_instant(epoch_secs: f64) -> Option<Instant> {
+    #[expect(clippy::cast_possible_truncation)]
+    let exp_secs = epoch_secs as i64;
+    let remaining = exp_secs.checked_sub(Timestamp::now().as_second())?;
+    if remaining <= 0 {
+        None
+    } else {
+        Some(Instant::now() + Duration::from_secs(u64::try_from(remaining).ok()?))
+    }
+}
+
+#[derive(Deserialize)]
+struct AwsPodIdentityResponse {
+    #[serde(rename = "AccessKeyId")]
+    access_key_id: String,
+    #[serde(rename = "SecretAccessKey")]
+    secret_access_key: String,
+    #[serde(rename = "Token")]
+    token: Option<String>,
+    #[serde(rename = "Expiration")]
+    expiration: Option<String>,
+}
+
+impl Drop for AwsPodIdentityResponse {
+    fn drop(&mut self) {
+        self.access_key_id.zeroize();
+        self.secret_access_key.zeroize();
+        if let Some(ref mut tok) = self.token {
+            tok.zeroize();
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct AwsStsJsonEnvelope {
+    #[serde(rename = "AssumeRoleWithWebIdentityResponse")]
+    response: Option<AwsStsJsonResponse>,
+}
+
+#[derive(Deserialize)]
+struct AwsStsJsonResponse {
+    #[serde(rename = "AssumeRoleWithWebIdentityResult")]
+    result: Option<AwsStsJsonResult>,
+}
+
+#[derive(Deserialize)]
+struct AwsStsJsonResult {
+    #[serde(rename = "Credentials")]
+    credentials: Option<AwsStsCredentials>,
+}
+
+#[derive(Deserialize)]
+struct AwsStsCredentials {
+    #[serde(rename = "AccessKeyId")]
+    access_key_id: String,
+    #[serde(rename = "SecretAccessKey")]
+    secret_access_key: String,
+    #[serde(rename = "SessionToken")]
+    session_token: String,
+    #[serde(rename = "Expiration")]
+    expiration: Option<f64>,
+}
+
+impl Drop for AwsStsCredentials {
+    fn drop(&mut self) {
+        self.access_key_id.zeroize();
+        self.secret_access_key.zeroize();
+        self.session_token.zeroize();
     }
 }
 
@@ -649,6 +992,17 @@ struct AwsGetSecretValueResponse {
     secret_string: Option<String>,
     #[serde(rename = "SecretBinary")]
     secret_binary: Option<String>,
+}
+
+impl Drop for AwsGetSecretValueResponse {
+    fn drop(&mut self) {
+        if let Some(ref mut s) = self.secret_string {
+            s.zeroize();
+        }
+        if let Some(ref mut b) = self.secret_binary {
+            b.zeroize();
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -752,7 +1106,7 @@ impl ExternalSecretStore for AwsSecretsManagerStore {
     async fn resolve_secret(&self, external_ref: &str) -> Result<SecretBytes> {
         let backend = self.backend().as_str();
         validate_external_ref_syntax(self.backend(), external_ref)?;
-        let (access_key, secret_key, session_token) = self.credentials()?;
+        let creds = self.resolve_credentials().await?;
         let url = self.endpoint_url();
         let (host, canonical_uri) = extract_host_and_path(&url)?;
         let body = serde_json::to_vec(&serde_json::json!({ "SecretId": external_ref.trim() }))
@@ -768,9 +1122,9 @@ impl ExternalSecretStore for AwsSecretsManagerStore {
             target,
             &body,
             &self.config.region,
-            access_key,
-            secret_key,
-            session_token,
+            creds.access_key_id.as_str(),
+            creds.secret_access_key.as_str(),
+            creds.session_token.as_deref().map(String::as_str),
             Timestamp::now(),
         );
 
@@ -782,8 +1136,8 @@ impl ExternalSecretStore for AwsSecretsManagerStore {
             .header("X-Amz-Date", amz_date)
             .header("Authorization", auth_header)
             .body(body);
-        if let Some(tok) = session_token {
-            req = req.header("X-Amz-Security-Token", tok);
+        if let Some(ref tok) = creds.session_token {
+            req = req.header("X-Amz-Security-Token", tok.as_str());
         }
 
         let resp = req
@@ -791,7 +1145,10 @@ impl ExternalSecretStore for AwsSecretsManagerStore {
             .await
             .map_err(|err| KeyError::ExternalStoreError {
                 backend,
-                reason: format!("request to AWS Secrets Manager failed: {err}"),
+                reason: format!(
+                    "request to AWS Secrets Manager failed: {}",
+                    err.without_url()
+                ),
             })?;
         let status = resp.status();
         let raw_body = read_bounded_body(resp, backend).await?;
@@ -831,7 +1188,7 @@ impl ExternalSecretStore for AwsSecretsManagerStore {
         if let Some(secret_str) = parsed.secret_string.take() {
             return Ok(SecretBytes::new(secret_str.into_bytes()));
         }
-        if let Some(secret_b64) = parsed.secret_binary.take() {
+        if let Some(secret_b64) = parsed.secret_binary.take().map(Zeroizing::new) {
             let decoded =
                 B64.decode(secret_b64.trim())
                     .map_err(|_| KeyError::ExternalStoreError {
@@ -849,8 +1206,7 @@ impl ExternalSecretStore for AwsSecretsManagerStore {
     }
 
     async fn health_check(&self) -> ExternalBackendHealth {
-        let configured_creds = self.credentials().is_ok();
-        if !configured_creds {
+        if !self.has_credential_source() {
             return ExternalBackendHealth {
                 backend: self.backend(),
                 label: self.backend().label().to_owned(),
@@ -944,36 +1300,6 @@ impl GcpSecretManagerStore {
         })
     }
 
-    /// Construct from environment variables when `UNBAK_GCP_SECRETS_ENABLED=true`,
-    /// `UNBAK_GCP_SECRETS_TOKEN_FILE`, `UNBAK_GCP_SECRETS_ACCESS_TOKEN`, or
-    /// `UNBAK_GCP_SECRETS_ENDPOINT` is set.
-    ///
-    /// # Errors
-    /// Returns [`KeyError`] if client initialization fails.
-    pub fn from_env() -> Result<Option<Self>> {
-        let enabled = read_env_opt("UNBAK_GCP_SECRETS_ENABLED")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
-        let token_file = read_env_opt("UNBAK_GCP_SECRETS_TOKEN_FILE").map(PathBuf::from);
-        let access_token = read_env_opt("UNBAK_GCP_SECRETS_ACCESS_TOKEN").map(Zeroizing::new);
-        let endpoint = read_env_opt("UNBAK_GCP_SECRETS_ENDPOINT");
-        if !enabled && token_file.is_none() && access_token.is_none() && endpoint.is_none() {
-            return Ok(None);
-        }
-        let metadata_token_url = read_env_opt("UNBAK_GCP_METADATA_URL").or_else(|| {
-            Some(
-                "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token"
-                    .to_owned(),
-            )
-        });
-        Self::new(GcpSecretManagerConfig {
-            endpoint: endpoint.unwrap_or_else(|| "https://secretmanager.googleapis.com".to_owned()),
-            token_file,
-            access_token,
-            metadata_token_url,
-        })
-        .map(Some)
-    }
-
     async fn bearer_token(&self) -> Result<Zeroizing<String>> {
         let backend = self.backend().as_str();
         if let Some(ref path) = self.config.token_file {
@@ -1000,12 +1326,12 @@ impl GcpSecretManagerStore {
                 });
             }
             let body = read_bounded_body(resp, backend).await?;
-            let parsed: MetadataTokenResponse =
+            let mut parsed: MetadataTokenResponse =
                 serde_json::from_slice(&body).map_err(|_| KeyError::ExternalStoreError {
                     backend,
                     reason: "unexpected token payload from GCP metadata server".to_owned(),
                 })?;
-            return Ok(Zeroizing::new(parsed.access_token));
+            return Ok(Zeroizing::new(std::mem::take(&mut parsed.access_token)));
         }
         Err(KeyError::ExternalAccessDenied {
             backend,
@@ -1019,6 +1345,12 @@ struct MetadataTokenResponse {
     access_token: String,
 }
 
+impl Drop for MetadataTokenResponse {
+    fn drop(&mut self) {
+        self.access_token.zeroize();
+    }
+}
+
 #[derive(Deserialize)]
 struct GcpAccessSecretVersionResponse {
     payload: Option<GcpSecretPayload>,
@@ -1027,6 +1359,14 @@ struct GcpAccessSecretVersionResponse {
 #[derive(Deserialize)]
 struct GcpSecretPayload {
     data: Option<String>,
+}
+
+impl Drop for GcpSecretPayload {
+    fn drop(&mut self) {
+        if let Some(ref mut d) = self.data {
+            d.zeroize();
+        }
+    }
 }
 
 #[async_trait]
@@ -1056,7 +1396,10 @@ impl ExternalSecretStore for GcpSecretManagerStore {
             .await
             .map_err(|err| KeyError::ExternalStoreError {
                 backend,
-                reason: format!("request to Google Cloud Secret Manager failed: {err}"),
+                reason: format!(
+                    "request to Google Cloud Secret Manager failed: {}",
+                    err.without_url()
+                ),
             })?;
         let status = resp.status();
         let raw_body = read_bounded_body(resp, backend).await?;
@@ -1089,12 +1432,15 @@ impl ExternalSecretStore for GcpSecretManagerStore {
                 reason: "Google Cloud Secret Manager returned an unexpected JSON response"
                     .to_owned(),
             })?;
-        let data_b64 = parsed.payload.take().and_then(|p| p.data).ok_or_else(|| {
-            KeyError::ExternalStoreError {
+        let data_b64 = parsed
+            .payload
+            .take()
+            .and_then(|mut p| p.data.take())
+            .map(Zeroizing::new)
+            .ok_or_else(|| KeyError::ExternalStoreError {
                 backend,
                 reason: "Google Cloud Secret Manager response is missing `payload.data`".to_owned(),
-            }
-        })?;
+            })?;
         let decoded = B64
             .decode(data_b64.trim())
             .map_err(|_| KeyError::ExternalStoreError {
@@ -1183,43 +1529,6 @@ impl AzureKeyVaultStore {
         })
     }
 
-    /// Construct from environment variables when `UNBAK_AZURE_KEYVAULT_ENABLED=true`,
-    /// `UNBAK_AZURE_KEYVAULT_VAULT_URL`, `UNBAK_AZURE_KEYVAULT_ENDPOINT`, or
-    /// `UNBAK_AZURE_KEYVAULT_TOKEN_FILE` is set.
-    ///
-    /// # Errors
-    /// Returns [`KeyError`] if client initialization fails.
-    pub fn from_env() -> Result<Option<Self>> {
-        let enabled = read_env_opt("UNBAK_AZURE_KEYVAULT_ENABLED")
-            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1");
-        let default_vault_url = read_env_opt("UNBAK_AZURE_KEYVAULT_VAULT_URL");
-        let endpoint_override = read_env_opt("UNBAK_AZURE_KEYVAULT_ENDPOINT");
-        let token_file = read_env_opt("UNBAK_AZURE_KEYVAULT_TOKEN_FILE").map(PathBuf::from);
-        let access_token = read_env_opt("UNBAK_AZURE_KEYVAULT_ACCESS_TOKEN").map(Zeroizing::new);
-        if !enabled
-            && default_vault_url.is_none()
-            && endpoint_override.is_none()
-            && token_file.is_none()
-            && access_token.is_none()
-        {
-            return Ok(None);
-        }
-        let imds_token_url = read_env_opt("UNBAK_AZURE_IMDS_URL").or_else(|| {
-            Some(
-                "http://169.254.169.254/metadata/identity/oauth2/token?api-version=2018-02-01&resource=https://vault.azure.net"
-                    .to_owned(),
-            )
-        });
-        Self::new(AzureKeyVaultConfig {
-            default_vault_url,
-            endpoint_override,
-            token_file,
-            access_token,
-            imds_token_url,
-        })
-        .map(Some)
-    }
-
     fn resolve_secret_url(&self, external_ref: &str) -> Result<String> {
         let backend = self.backend().as_str();
         let trimmed = external_ref.trim();
@@ -1303,12 +1612,12 @@ impl AzureKeyVaultStore {
                 });
             }
             let body = read_bounded_body(resp, backend).await?;
-            let parsed: MetadataTokenResponse =
+            let mut parsed: MetadataTokenResponse =
                 serde_json::from_slice(&body).map_err(|_| KeyError::ExternalStoreError {
                     backend,
                     reason: "unexpected token payload from Azure IMDS".to_owned(),
                 })?;
-            return Ok(Zeroizing::new(parsed.access_token));
+            return Ok(Zeroizing::new(std::mem::take(&mut parsed.access_token)));
         }
         Err(KeyError::ExternalAccessDenied {
             backend,
@@ -1321,6 +1630,14 @@ impl AzureKeyVaultStore {
 #[derive(Deserialize)]
 struct AzureSecretBundleResponse {
     value: Option<String>,
+}
+
+impl Drop for AzureSecretBundleResponse {
+    fn drop(&mut self) {
+        if let Some(ref mut v) = self.value {
+            v.zeroize();
+        }
+    }
 }
 
 #[async_trait]
@@ -1343,7 +1660,7 @@ impl ExternalSecretStore for AzureKeyVaultStore {
             .await
             .map_err(|err| KeyError::ExternalStoreError {
                 backend,
-                reason: format!("request to Azure Key Vault failed: {err}"),
+                reason: format!("request to Azure Key Vault failed: {}", err.without_url()),
             })?;
         let status = resp.status();
         let raw_body = read_bounded_body(resp, backend).await?;
@@ -1490,7 +1807,7 @@ impl HashiCorpVaultStore {
     ///
     /// # Errors
     /// Returns [`KeyError::ExternalStoreError`] if `address` is empty, `kv_version` is not 1 or 2,
-    /// or the HTTP client cannot be initialized.
+    /// Kubernetes auth `mount`/`role` is invalid, or the HTTP client cannot be initialized.
     pub fn new(config: HashiCorpVaultConfig) -> Result<Self> {
         let backend = SecretStorageBackend::HashiCorpVault.as_str();
         if config.address.trim().is_empty() {
@@ -1505,60 +1822,41 @@ impl HashiCorpVaultStore {
                 reason: "Vault KV engine version must be 1 or 2".to_owned(),
             });
         }
+        if let HashiCorpVaultAuth::Kubernetes {
+            ref mount,
+            ref role,
+            ..
+        } = config.auth
+        {
+            if role.trim().is_empty() {
+                return Err(KeyError::ExternalStoreError {
+                    backend,
+                    reason: "Vault Kubernetes auth role must be non-empty".to_owned(),
+                });
+            }
+            let trimmed_mount = mount.trim_matches('/');
+            let mount_segments: Vec<&str> = trimmed_mount.split('/').collect();
+            let valid_mount = !trimmed_mount.is_empty()
+                && mount_segments.iter().all(|seg| {
+                    !seg.is_empty()
+                        && *seg != "."
+                        && *seg != ".."
+                        && seg
+                            .chars()
+                            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+                });
+            if !valid_mount {
+                return Err(KeyError::ExternalStoreError {
+                    backend,
+                    reason: "Vault Kubernetes auth mount must be a valid path without `.` or `..` segments".to_owned(),
+                });
+            }
+        }
         Ok(Self {
             config,
             client: build_http_client(EXTERNAL_STORE_REQUEST_TIMEOUT)?,
             health_client: build_http_client(EXTERNAL_STORE_HEALTH_TIMEOUT)?,
         })
-    }
-
-    /// Construct from environment variables (`UNBAK_VAULT_ADDR` or `VAULT_ADDR`).
-    ///
-    /// # Errors
-    /// Returns [`KeyError`] if Vault address is configured without valid auth or client init fails.
-    pub fn from_env() -> Result<Option<Self>> {
-        let Some(address) = read_env_opt("UNBAK_VAULT_ADDR").or_else(|| read_env_opt("VAULT_ADDR"))
-        else {
-            return Ok(None);
-        };
-        let namespace =
-            read_env_opt("UNBAK_VAULT_NAMESPACE").or_else(|| read_env_opt("VAULT_NAMESPACE"));
-        let kv_version = match read_env_opt("UNBAK_VAULT_KV_VERSION").as_deref() {
-            Some("1") => 1,
-            _ => 2,
-        };
-        let auth = if let Some(role) = read_env_opt("UNBAK_VAULT_K8S_ROLE") {
-            let mount =
-                read_env_opt("UNBAK_VAULT_K8S_MOUNT").unwrap_or_else(|| "kubernetes".to_owned());
-            let jwt_path = read_env_opt("UNBAK_VAULT_K8S_JWT_PATH").map_or_else(
-                || PathBuf::from("/var/run/secrets/kubernetes.io/serviceaccount/token"),
-                PathBuf::from,
-            );
-            HashiCorpVaultAuth::Kubernetes {
-                mount,
-                role,
-                jwt_path,
-            }
-        } else if let Some(token_file) = read_env_opt("UNBAK_VAULT_TOKEN_FILE") {
-            HashiCorpVaultAuth::TokenFile(PathBuf::from(token_file))
-        } else if let Some(token) =
-            read_env_opt("UNBAK_VAULT_TOKEN").or_else(|| read_env_opt("VAULT_TOKEN"))
-        {
-            HashiCorpVaultAuth::Token(Zeroizing::new(token))
-        } else {
-            return Err(KeyError::ExternalBackendNotConfigured {
-                backend: SecretStorageBackend::HashiCorpVault.as_str(),
-                hint: "UNBAK_VAULT_ADDR is set but no Vault auth is configured; set UNBAK_VAULT_TOKEN_FILE, VAULT_TOKEN, or UNBAK_VAULT_K8S_ROLE.".to_owned(),
-            });
-        };
-
-        Self::new(HashiCorpVaultConfig {
-            address,
-            namespace,
-            kv_version,
-            auth,
-        })
-        .map(Some)
     }
 
     async fn resolve_vault_token(&self) -> Result<Zeroizing<String>> {
@@ -1588,7 +1886,10 @@ impl HashiCorpVaultStore {
                     .await
                     .map_err(|err| KeyError::ExternalStoreError {
                         backend,
-                        reason: format!("Vault Kubernetes auth login request failed: {err}"),
+                        reason: format!(
+                            "Vault Kubernetes auth login request failed: {}",
+                            err.without_url()
+                        ),
                     })?;
                 let status = resp.status();
                 let raw_body = read_bounded_body(resp, backend).await?;
@@ -1604,7 +1905,7 @@ impl HashiCorpVaultStore {
                         reason: format!("Vault login returned HTTP {}", status.as_u16()),
                     });
                 }
-                let parsed: VaultLoginResponse =
+                let mut parsed: VaultLoginResponse =
                     serde_json::from_slice(&raw_body).map_err(|_| {
                         KeyError::ExternalStoreError {
                             backend,
@@ -1613,7 +1914,8 @@ impl HashiCorpVaultStore {
                     })?;
                 let token = parsed
                     .auth
-                    .map(|a| a.client_token)
+                    .take()
+                    .map(|mut a| std::mem::take(&mut a.client_token))
                     .filter(|t| !t.is_empty())
                     .ok_or_else(|| KeyError::ExternalStoreError {
                         backend,
@@ -1653,6 +1955,12 @@ struct VaultLoginAuth {
     client_token: String,
 }
 
+impl Drop for VaultLoginAuth {
+    fn drop(&mut self) {
+        self.client_token.zeroize();
+    }
+}
+
 #[async_trait]
 impl ExternalSecretStore for HashiCorpVaultStore {
     fn backend(&self) -> SecretStorageBackend {
@@ -1682,7 +1990,7 @@ impl ExternalSecretStore for HashiCorpVaultStore {
             .await
             .map_err(|err| KeyError::ExternalStoreError {
                 backend,
-                reason: format!("request to HashiCorp Vault failed: {err}"),
+                reason: format!("request to HashiCorp Vault failed: {}", err.without_url()),
             })?;
         let status = resp.status();
         let raw_body = read_bounded_body(resp, backend).await?;
@@ -1707,18 +2015,20 @@ impl ExternalSecretStore for HashiCorpVaultStore {
             });
         }
 
-        let parsed: serde_json::Value =
-            serde_json::from_slice(&raw_body).map_err(|_| KeyError::ExternalStoreError {
+        let parsed = ZeroizingJson(serde_json::from_slice(&raw_body).map_err(|_| {
+            KeyError::ExternalStoreError {
                 backend,
                 reason: "HashiCorp Vault returned an unexpected JSON response".to_owned(),
-            })?;
+            }
+        })?);
         let data_obj = if self.config.kv_version == 2 {
             parsed
+                .0
                 .get("data")
                 .and_then(|d| d.get("data"))
                 .and_then(serde_json::Value::as_object)
         } else {
-            parsed.get("data").and_then(serde_json::Value::as_object)
+            parsed.0.get("data").and_then(serde_json::Value::as_object)
         }
         .ok_or_else(|| KeyError::ExternalStoreError {
             backend,
@@ -1797,10 +2107,26 @@ impl ExternalSecretStore for HashiCorpVaultStore {
 // Registry
 // ---------------------------------------------------------------------------
 
+/// Typed configuration bundle for constructing an [`ExternalSecretStoreRegistry`] from binary
+/// entrypoints (`unbak-server` / `unbak-worker`) without reading environment variables in library
+/// code.
+#[derive(Debug, Default, Clone)]
+pub struct ExternalSecretStoresConfig {
+    /// Optional AWS Secrets Manager configuration.
+    pub aws: Option<AwsSecretsManagerConfig>,
+    /// Optional Google Cloud Secret Manager configuration.
+    pub gcp: Option<GcpSecretManagerConfig>,
+    /// Optional Azure Key Vault configuration.
+    pub azure: Option<AzureKeyVaultConfig>,
+    /// Optional `HashiCorp` Vault configuration.
+    pub vault: Option<HashiCorpVaultConfig>,
+}
+
 /// Registry of configured [`ExternalSecretStore`] backends for `unbak-server` and `unbak-worker`.
 #[derive(Default)]
 pub struct ExternalSecretStoreRegistry {
     stores: BTreeMap<SecretStorageBackend, Arc<dyn ExternalSecretStore>>,
+    health_cache: RwLock<Option<(Instant, Vec<ExternalBackendHealth>)>>,
 }
 
 impl fmt::Debug for ExternalSecretStoreRegistry {
@@ -1808,7 +2134,7 @@ impl fmt::Debug for ExternalSecretStoreRegistry {
         let backends: Vec<&str> = self.stores.keys().map(|b| b.as_str()).collect();
         f.debug_struct("ExternalSecretStoreRegistry")
             .field("configured_backends", &backends)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -1819,26 +2145,24 @@ impl ExternalSecretStoreRegistry {
         Self::default()
     }
 
-    /// Load all external secret store backends configured via environment variables.
-    ///
-    /// Backends whose environment variables are unset are simply omitted; invalid configuration for
-    /// an explicitly enabled backend returns an error.
+    /// Construct a registry from typed external secret store configurations.
     ///
     /// # Errors
-    /// Returns [`KeyError`] if an explicitly configured backend fails initialization.
-    pub fn from_env() -> Result<Self> {
+    /// Returns [`KeyError`] if any explicitly configured backend fails validation or HTTP client
+    /// initialization.
+    pub fn from_config(config: ExternalSecretStoresConfig) -> Result<Self> {
         let mut registry = Self::new();
-        if let Some(aws) = AwsSecretsManagerStore::from_env()? {
-            registry.register(Arc::new(aws));
+        if let Some(aws) = config.aws {
+            registry.register(Arc::new(AwsSecretsManagerStore::new(aws)?));
         }
-        if let Some(gcp) = GcpSecretManagerStore::from_env()? {
-            registry.register(Arc::new(gcp));
+        if let Some(gcp) = config.gcp {
+            registry.register(Arc::new(GcpSecretManagerStore::new(gcp)?));
         }
-        if let Some(azure) = AzureKeyVaultStore::from_env()? {
-            registry.register(Arc::new(azure));
+        if let Some(azure) = config.azure {
+            registry.register(Arc::new(AzureKeyVaultStore::new(azure)?));
         }
-        if let Some(vault) = HashiCorpVaultStore::from_env()? {
-            registry.register(Arc::new(vault));
+        if let Some(vault) = config.vault {
+            registry.register(Arc::new(HashiCorpVaultStore::new(vault)?));
         }
         Ok(registry)
     }
@@ -1848,6 +2172,9 @@ impl ExternalSecretStoreRegistry {
         let backend = store.backend();
         if backend.is_external() {
             self.stores.insert(backend, store);
+            if let Ok(mut guard) = self.health_cache.write() {
+                *guard = None;
+            }
         }
     }
 
@@ -1912,22 +2239,40 @@ impl ExternalSecretStoreRegistry {
     }
 
     /// Return non-sensitive configuration and health status for all external backends.
+    ///
+    /// Results are cached for 30 seconds and configured backends are probed concurrently (each
+    /// bounded by `EXTERNAL_STORE_HEALTH_TIMEOUT`) so `GET /api/keys/metadata` stays fast.
     pub async fn backend_statuses(&self) -> Vec<ExternalBackendHealth> {
-        let mut out = Vec::with_capacity(SecretStorageBackend::ALL_EXTERNAL.len());
-        for backend in SecretStorageBackend::ALL_EXTERNAL {
-            if let Some(store) = self.stores.get(&backend) {
-                out.push(store.health_check().await);
-            } else {
-                out.push(ExternalBackendHealth {
-                    backend,
-                    label: backend.label().to_owned(),
-                    configured: false,
-                    healthy: false,
-                    message: Some(backend.configuration_hint().to_owned()),
-                });
-            }
+        if let Ok(guard) = self.health_cache.read()
+            && let Some((checked_at, ref cached)) = *guard
+            && checked_at.elapsed() < HEALTH_CHECK_CACHE_TTL
+        {
+            return cached.clone();
         }
-        out
+
+        let futures = SecretStorageBackend::ALL_EXTERNAL
+            .into_iter()
+            .map(|backend| {
+                let store = self.stores.get(&backend).cloned();
+                async move {
+                    if let Some(store) = store {
+                        store.health_check().await
+                    } else {
+                        ExternalBackendHealth {
+                            backend,
+                            label: backend.label().to_owned(),
+                            configured: false,
+                            healthy: false,
+                            message: Some(backend.configuration_hint().to_owned()),
+                        }
+                    }
+                }
+            });
+        let statuses = join_all(futures).await;
+        if let Ok(mut guard) = self.health_cache.write() {
+            *guard = Some((Instant::now(), statuses.clone()));
+        }
+        statuses
     }
 }
 
@@ -2001,6 +2346,20 @@ mod tests {
             validate_external_ref_syntax(SecretStorageBackend::GcpSecretManager, "my-proj/pg-cred")
                 .is_err()
         );
+        for traversal in [
+            "projects/../secrets/pg-cred",
+            "projects/./secrets/pg-cred",
+            "projects/my-proj/secrets/..",
+            "projects/my-proj/secrets/.",
+            "projects/my-proj/secrets/pg-cred/versions/..",
+            "projects/my-proj/secrets/pg-cred/versions/.",
+        ] {
+            assert!(
+                validate_external_ref_syntax(SecretStorageBackend::GcpSecretManager, traversal)
+                    .is_err(),
+                "GCP path traversal ref must be rejected: {traversal}"
+            );
+        }
 
         // Azure
         assert!(
@@ -2011,12 +2370,30 @@ mod tests {
             .is_ok()
         );
         assert!(
+            validate_external_ref_syntax(SecretStorageBackend::AzureKeyVault, "prod-vault/pg-cred")
+                .is_ok()
+        );
+        assert!(
             validate_external_ref_syntax(
                 SecretStorageBackend::AzureKeyVault,
                 "https://evil.example.com/secrets/pg-cred"
             )
             .is_err()
         );
+        for bad_azure_vault in [
+            "ab/pg-cred",
+            "1vault/pg-cred",
+            "-vault/pg-cred",
+            "vault-/pg-cred",
+            "bad--vault/pg-cred",
+            "vault-name-exceeds-24-chars/pg-cred",
+        ] {
+            assert!(
+                validate_external_ref_syntax(SecretStorageBackend::AzureKeyVault, bad_azure_vault)
+                    .is_err(),
+                "invalid Azure vault name must be rejected: {bad_azure_vault}"
+            );
+        }
 
         // Vault
         assert!(
@@ -2041,6 +2418,24 @@ mod tests {
         );
     }
 
+    #[test]
+    fn vault_kubernetes_auth_rejects_path_traversal_mount() {
+        for bad_mount in ["", ".", "..", "../sys", "kubernetes/..", "k8s?x=1"] {
+            let err = HashiCorpVaultStore::new(HashiCorpVaultConfig {
+                address: "https://vault.example.test:8200".to_owned(),
+                namespace: None,
+                kv_version: 2,
+                auth: HashiCorpVaultAuth::Kubernetes {
+                    mount: bad_mount.to_owned(),
+                    role: "unbak-server".to_owned(),
+                    jwt_path: PathBuf::from("/var/run/secrets/kubernetes.io/serviceaccount/token"),
+                },
+            })
+            .expect_err("invalid Vault K8s auth mount must be rejected");
+            assert!(matches!(err, KeyError::ExternalStoreError { .. }));
+        }
+    }
+
     #[tokio::test]
     async fn aws_secrets_manager_resolves_secret_with_sigv4_and_redacts_403() {
         let payload = serde_json::json!({ "SecretString": "pg-prod-token-val" }).to_string();
@@ -2051,7 +2446,7 @@ mod tests {
             endpoint: Some(endpoint),
             access_key_id: Some("AKIAEXAMPLE123456789".to_owned()),
             secret_access_key: Some(Zeroizing::new("synthetic-aws-signing-key".to_owned())),
-            session_token: None,
+            ..AwsSecretsManagerConfig::default()
         })
         .expect("aws store");
 
@@ -2080,7 +2475,7 @@ mod tests {
             endpoint: Some(deny_ep),
             access_key_id: Some("AKIAEXAMPLE123456789".to_owned()),
             secret_access_key: Some(Zeroizing::new("synthetic-aws-signing-key".to_owned())),
-            session_token: None,
+            ..AwsSecretsManagerConfig::default()
         })
         .expect("deny store");
         let err = deny_store
@@ -2088,6 +2483,89 @@ mod tests {
             .await
             .expect_err("must deny");
         assert!(matches!(err, KeyError::ExternalAccessDenied { .. }));
+    }
+
+    #[tokio::test]
+    async fn aws_secrets_manager_resolves_via_irsa_and_pod_identity() {
+        // 1. IRSA (STS AssumeRoleWithWebIdentity)
+        let jwt_path =
+            std::env::temp_dir().join(format!("unbak-test-irsa-jwt-{}.txt", std::process::id()));
+        std::fs::write(&jwt_path, "eyJhbGciOiJSUzI1NiJ9.synthetic.jwt").expect("write jwt");
+
+        let sts_body = serde_json::json!({
+            "AssumeRoleWithWebIdentityResponse": {
+                "AssumeRoleWithWebIdentityResult": {
+                    "Credentials": {
+                        "AccessKeyId": "ASIAEXAMPLEIRSA12345",
+                        "SecretAccessKey": "synthetic-irsa-secret-key",
+                        "SessionToken": "synthetic-irsa-session-tok",
+                        "Expiration": Timestamp::now().as_second() + 3600
+                    }
+                }
+            }
+        })
+        .to_string();
+        let (sts_ep, sts_req) = spawn_mock_http_server("200 OK", sts_body).await;
+        let (sm_ep, sm_req) = spawn_mock_http_server(
+            "200 OK",
+            serde_json::json!({ "SecretString": "irsa-resolved-cred" }).to_string(),
+        )
+        .await;
+
+        let irsa_store = AwsSecretsManagerStore::new(AwsSecretsManagerConfig {
+            region: "us-east-1".to_owned(),
+            endpoint: Some(sm_ep),
+            role_arn: Some("arn:aws:iam::482910384712:role/unbak-secrets".to_owned()),
+            web_identity_token_file: Some(jwt_path.clone()),
+            sts_endpoint: Some(sts_ep),
+            ..AwsSecretsManagerConfig::default()
+        })
+        .expect("irsa store");
+
+        let irsa_val = irsa_store
+            .resolve_secret("prod/orders-db")
+            .await
+            .expect("resolve via IRSA");
+        assert_eq!(irsa_val.expose_secret(), b"irsa-resolved-cred");
+        let raw_sts = sts_req.await.expect("sts req");
+        assert!(raw_sts.contains("Action=AssumeRoleWithWebIdentity"));
+        let raw_sm = sm_req.await.expect("sm req");
+        assert!(raw_sm.contains("ASIAEXAMPLEIRSA12345"));
+        assert!(
+            raw_sm.contains("x-amz-security-token: synthetic-irsa-session-tok")
+                || raw_sm.contains("X-Amz-Security-Token: synthetic-irsa-session-tok")
+        );
+        let _ = std::fs::remove_file(&jwt_path);
+
+        // 2. EKS Pod Identity (AWS_CONTAINER_CREDENTIALS_FULL_URI)
+        let pod_id_body = serde_json::json!({
+            "AccessKeyId": "ASIAEXAMPLEPODID1234",
+            "SecretAccessKey": "synthetic-podid-secret-key",
+            "Token": "synthetic-podid-session-tok"
+        })
+        .to_string();
+        let (pod_id_ep, _) = spawn_mock_http_server("200 OK", pod_id_body).await;
+        let (sm_ep2, sm_req2) = spawn_mock_http_server(
+            "200 OK",
+            serde_json::json!({ "SecretString": "podid-resolved-cred" }).to_string(),
+        )
+        .await;
+
+        let pod_id_store = AwsSecretsManagerStore::new(AwsSecretsManagerConfig {
+            region: "us-east-1".to_owned(),
+            endpoint: Some(sm_ep2),
+            container_credentials_uri: Some(pod_id_ep),
+            ..AwsSecretsManagerConfig::default()
+        })
+        .expect("pod id store");
+
+        let pod_id_val = pod_id_store
+            .resolve_secret("prod/orders-db")
+            .await
+            .expect("resolve via Pod Identity");
+        assert_eq!(pod_id_val.expose_secret(), b"podid-resolved-cred");
+        let raw_sm2 = sm_req2.await.expect("sm req 2");
+        assert!(raw_sm2.contains("ASIAEXAMPLEPODID1234"));
     }
 
     #[tokio::test]

@@ -39,6 +39,15 @@ is held in non-reallocating, zeroizing `unbak_core::SecretBytes` (`Zeroizing<Box
 startup hook, so operators handle swap-off and core-dump limits at the container or OS level.
 
 `unbak-server` exposes `GET /api/keys/metadata` (gated on `keys:read` or `keys:manage`) to return
-`{ active_kek_id }` without exposing key bytes for active KEK discovery, and treats
-`CreateSecretRequest.kek_id` on `POST /api/keys` as optional so omitted, `null`, or blank values
-default to the server's active KEK ID.
+`{ active_kek_id, external_backends }` without exposing key bytes for active KEK and external
+backend discovery, and treats `CreateSecretRequest.kek_id` on `POST /api/keys` as optional so
+omitted, `null`, or blank values default to the server's active KEK ID.
+
+Connector and operational credentials (`connection_credential`, `ssh_tunnel_credential`,
+`tls_client_cert`, `backup_cert`, `webhook_signing`, `smtp_credential`) may optionally use an
+external secret store backend (`aws_secrets_manager`, `gcp_secret_manager`, `azure_key_vault`, or
+`hashicorp_vault`) configured in `unbak-server` and `unbak-worker`, storing only non-sensitive
+reference pointers (`storage_backend`, `external_ref`) in `secrets` and resolving payloads directly
+into ephemeral `SecretBytes` buffers on demand. Server-generated de-identification keys
+(`tokenization`, `date_shift`, `fake_seed`) remain strictly on `internal_envelope` (`UNBAK_KEK_FILE`)
+to preserve deterministic join continuity and offline envelope encryption.

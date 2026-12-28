@@ -10514,9 +10514,7 @@ impl InMemoryStore {
             pqc_replay: Arc::new(StdMutex::new(PqcReplayState::new())),
             pqc_rotate_lock: Arc::new(AsyncMutex::new(())),
             kek_provider,
-            external_secret_stores: Arc::new(
-                ExternalSecretStoreRegistry::from_env().unwrap_or_default(),
-            ),
+            external_secret_stores: Arc::new(ExternalSecretStoreRegistry::new()),
             audit_log: Arc::new(RwLock::new(AuditLogState::default())),
             run_logs: Arc::new(RwLock::new(BTreeMap::new())),
             diagnostic_run_logs: Arc::new(RwLock::new(BTreeMap::new())),
@@ -18216,16 +18214,16 @@ impl MetadataStore for InMemoryStore {
             ));
         }
 
-        let existing_backend = {
+        let (existing_backend, existing_version) = {
             let guard = self.read()?;
             let stored = guard.secrets.get(&secret_id).ok_or(ServerError::NotFound {
                 resource: "secret",
                 id: secret_id.to_string(),
             })?;
-            stored.meta.storage_backend
+            (stored.meta.storage_backend, stored.meta.version)
         };
 
-        let mut prepared_external_update: Option<(SecretStorageBackend, String)> = None;
+        let mut prepared_external_update: Option<(SecretStorageBackend, String, u32)> = None;
         if existing_backend.is_external() {
             if requested_kek_id.is_some() || req.pqc_encrypted_secret.is_some() {
                 return Err(ServerError::Validation(
@@ -18255,7 +18253,7 @@ impl MetadataStore for InMemoryStore {
                     }
                 };
                 validate_external_ref_syntax(target_backend, &target_ref).map_err(map_key_error)?;
-                prepared_external_update = Some((target_backend, target_ref));
+                prepared_external_update = Some((target_backend, target_ref, existing_version));
             }
         } else if requested_external_ref.is_some()
             || requested_storage_backend.is_some_and(SecretStorageBackend::is_external)
@@ -18439,7 +18437,13 @@ impl MetadataStore for InMemoryStore {
                     resource: "secret",
                     id: secret_id.to_string(),
                 })?;
-                if let Some((next_backend, next_ref)) = prepared_external_update {
+                if let Some((next_backend, next_ref, expected_version)) = prepared_external_update {
+                    if stored.meta.version != expected_version {
+                        return Err(ServerError::Conflict(format!(
+                            "secret `{}` was concurrently modified (expected version {}, found {}); retry the update",
+                            stored.meta.name, expected_version, stored.meta.version
+                        )));
+                    }
                     stored.meta.storage_backend = next_backend;
                     stored.meta.external_ref = Some(next_ref.clone());
                     stored.meta.version = stored.meta.version.checked_add(1).ok_or_else(|| {
@@ -18498,6 +18502,7 @@ impl MetadataStore for InMemoryStore {
                     "name": updated.name,
                     "previous_name": if previous_name != updated.name { Some(previous_name) } else { None },
                     "purpose": updated.purpose,
+                    "storage_backend": updated.storage_backend.as_str(),
                     "kek_id": updated.kek_id,
                     "version": updated.version,
                     "value_updated": value_updated,
