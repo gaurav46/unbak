@@ -21,7 +21,7 @@ use unbak_policy::{
 };
 use unbak_types::LogicalType;
 
-use crate::algebraic::evaluate_algebraic_array;
+use crate::algebraic::{BoundAlgebraicExpr, evaluate_algebraic_array_with_siblings};
 
 use crate::categorical::{
     CategoricalDpConfig, CategoricalProfile, CategoricalProfiler, CompiledCategoricalPrefixes,
@@ -275,6 +275,12 @@ struct CompiledTemplatePlan {
     placeholder_slots: Vec<usize>,
 }
 
+struct CompiledAlgebraicPlan {
+    compiled: CompiledAlgebraicExpr,
+    bound_expr: BoundAlgebraicExpr,
+    sibling_output_indices: Vec<Option<usize>>,
+}
+
 /// Arrow-native deterministic de-identification transform executing a compiled
 /// [`CompiledTablePlan`].
 ///
@@ -306,8 +312,8 @@ pub struct DeidTransform {
     conditional_sequential_counters: Vec<Option<SequentialCounter>>,
     base_template: Vec<Option<CompiledTemplatePlan>>,
     conditional_template: Vec<Option<CompiledTemplatePlan>>,
-    base_algebraic: Vec<Option<CompiledAlgebraicExpr>>,
-    conditional_algebraic: Vec<Option<CompiledAlgebraicExpr>>,
+    base_algebraic: Vec<Option<CompiledAlgebraicPlan>>,
+    conditional_algebraic: Vec<Option<CompiledAlgebraicPlan>>,
     output_col_indices: BTreeMap<String, usize>,
     conditional_rules_by_column: Vec<Vec<usize>>,
     bound_schema: RwLock<Option<Arc<BoundSchemaCache>>>,
@@ -1323,7 +1329,7 @@ impl DeidTransform {
         compiled_column_hmac: Option<&'a CompiledColumnRuleHmac>,
         compiled_sequential_counter: Option<&'a SequentialCounter>,
         compiled_template: Option<&'a CompiledTemplatePlan>,
-        compiled_algebraic: Option<&'a CompiledAlgebraicExpr>,
+        compiled_algebraic: Option<&'a CompiledAlgebraicPlan>,
         entity_type: Option<&'a EntityType>,
         entity_key_column: Option<&'a str>,
         consistency_key_column: Option<&'a str>,
@@ -2013,45 +2019,71 @@ impl DeidTransform {
                 on_null_reference,
                 on_divide_by_zero,
             } => {
-                let owned_compiled;
-                let compiled = if let Some(c) = compiled_algebraic {
-                    c
+                if let Some(alg_plan) = compiled_algebraic {
+                    let ordered = alg_plan.compiled.referenced_columns_ordered();
+                    let mut sibling_arrays: Vec<&ArrayRef> = Vec::with_capacity(ordered.len());
+                    for (slot_idx, opt_ref_idx) in
+                        alg_plan.sibling_output_indices.iter().enumerate()
+                    {
+                        let ref_idx = opt_ref_idx.ok_or_else(|| DeidError::MissingColumn {
+                            column: ordered[slot_idx].clone(),
+                        })?;
+                        let arr = ctx.out_slots[ref_idx].as_ref().ok_or_else(|| {
+                            DeidError::MissingColumn {
+                                column: ordered[slot_idx].clone(),
+                            }
+                        })?;
+                        sibling_arrays.push(arr);
+                    }
+                    evaluate_algebraic_array_with_siblings(
+                        &col_plan.name,
+                        &alg_plan.compiled,
+                        &alg_plan.bound_expr,
+                        src_arr.as_ref(),
+                        &sibling_arrays,
+                        *preserve_nulls,
+                        *on_null_reference,
+                        *on_divide_by_zero,
+                        row_indices,
+                    )
                 } else {
-                    owned_compiled = CompiledAlgebraicExpr::parse(expression).map_err(|err| {
+                    let compiled = CompiledAlgebraicExpr::parse(expression).map_err(|err| {
                         DeidError::Policy(unbak_policy::PolicyError::InvalidRule {
                             table: self.plan.table.to_string(),
                             column: col_plan.name.clone(),
                             reason: format!("invalid `algebraic` expression: {err}"),
                         })
                     })?;
-                    &owned_compiled
-                };
-                let mut sibling_arrays: BTreeMap<&str, &ArrayRef> = BTreeMap::new();
-                for ref_col in compiled.referenced_columns_ordered() {
-                    let ref_idx =
-                        *self
-                            .output_col_indices
-                            .get(ref_col.as_str())
-                            .ok_or_else(|| DeidError::MissingColumn {
+                    let ordered = compiled.referenced_columns_ordered();
+                    let mut sibling_arrays: Vec<&ArrayRef> = Vec::with_capacity(ordered.len());
+                    for ref_col in ordered {
+                        let ref_idx =
+                            *self
+                                .output_col_indices
+                                .get(ref_col.as_str())
+                                .ok_or_else(|| DeidError::MissingColumn {
+                                    column: ref_col.clone(),
+                                })?;
+                        let arr = ctx.out_slots[ref_idx].as_ref().ok_or_else(|| {
+                            DeidError::MissingColumn {
                                 column: ref_col.clone(),
-                            })?;
-                    let arr = ctx.out_slots[ref_idx].as_ref().ok_or_else(|| {
-                        DeidError::MissingColumn {
-                            column: ref_col.clone(),
-                        }
-                    })?;
-                    sibling_arrays.insert(ref_col.as_str(), arr);
+                            }
+                        })?;
+                        sibling_arrays.push(arr);
+                    }
+                    let bound_expr = BoundAlgebraicExpr::bind(&compiled);
+                    evaluate_algebraic_array_with_siblings(
+                        &col_plan.name,
+                        &compiled,
+                        &bound_expr,
+                        src_arr.as_ref(),
+                        &sibling_arrays,
+                        *preserve_nulls,
+                        *on_null_reference,
+                        *on_divide_by_zero,
+                        row_indices,
+                    )
                 }
-                evaluate_algebraic_array(
-                    &col_plan.name,
-                    compiled,
-                    src_arr.as_ref(),
-                    &sibling_arrays,
-                    *preserve_nulls,
-                    *on_null_reference,
-                    *on_divide_by_zero,
-                    row_indices,
-                )
             }
             ColumnRule::EventTimestamps {
                 partition_by,
@@ -2853,7 +2885,8 @@ fn compile_algebraic_for_rule(
     table_name: &str,
     column: &str,
     rule: &ColumnRule,
-) -> Result<Option<CompiledAlgebraicExpr>> {
+    output_col_indices: &HashMap<&str, usize>,
+) -> Result<Option<CompiledAlgebraicPlan>> {
     let ColumnRule::Algebraic { expression, .. } = rule else {
         return Ok(None);
     };
@@ -2864,7 +2897,17 @@ fn compile_algebraic_for_rule(
             reason: format!("invalid `algebraic` expression: {err}"),
         })
     })?;
-    Ok(Some(compiled))
+    let sibling_output_indices = compiled
+        .referenced_columns_ordered()
+        .iter()
+        .map(|ref_col| output_col_indices.get(ref_col.as_str()).copied())
+        .collect();
+    let bound_expr = BoundAlgebraicExpr::bind(&compiled);
+    Ok(Some(CompiledAlgebraicPlan {
+        compiled,
+        bound_expr,
+        sibling_output_indices,
+    }))
 }
 
 type CompiledBasePlans<'a> = (
@@ -2878,7 +2921,7 @@ type CompiledBasePlans<'a> = (
     Vec<Option<CompiledColumnRuleHmac>>,
     Vec<Option<SequentialCounter>>,
     Vec<Option<CompiledTemplatePlan>>,
-    Vec<Option<CompiledAlgebraicExpr>>,
+    Vec<Option<CompiledAlgebraicPlan>>,
 );
 
 fn compile_base_column_plans<'a>(
@@ -2959,6 +3002,7 @@ fn compile_base_column_plans<'a>(
             table_name,
             &col_plan.name,
             &col_plan.rule,
+            &output_col_indices,
         )?);
         register_categorical_profiler(categorical_profilers, &col_plan.name, &col_plan.rule, ent);
     }
@@ -2989,7 +3033,7 @@ type CompiledConditionalPlans = (
     Vec<Option<CompiledColumnRuleHmac>>,
     Vec<Option<SequentialCounter>>,
     Vec<Option<CompiledTemplatePlan>>,
-    Vec<Option<CompiledAlgebraicExpr>>,
+    Vec<Option<CompiledAlgebraicPlan>>,
 );
 
 fn compile_conditional_rules(
@@ -3076,6 +3120,7 @@ fn compile_conditional_rules(
             table_name,
             &cond.column,
             &cond.rule,
+            output_col_indices,
         )?);
         register_categorical_profiler(categorical_profilers, &cond.column, &cond.rule, ent);
     }

@@ -28,10 +28,11 @@ use unbak_core::{ColumnMeta, TableId, TableMeta, Transform};
 use unbak_deid::{CategoricalProfiler, DeidTransform, EntityLinkMap};
 use unbak_keys::{EnvelopeKeyProvider, FileKekProvider};
 use unbak_policy::{
-    ClassificationLabel, ColumnPolicy, ColumnRule, CustomCategoryValue, EntityBinding, EntityType,
-    EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode,
-    NullReferenceBehavior, ParseErrorFallback, PathMaskRule, PolicyCompiler, PolicySpec,
-    PolicyState, RegexMaskRule, RowPredicate, RowRule, TablePolicy,
+    AlgebraicNullPolicy, ClassificationLabel, ColumnPolicy, ColumnRule, CustomCategoryValue,
+    DivisionByZeroBehavior, EntityBinding, EntityType, EnvironmentTag, FakeKind, FiniteF64,
+    GeneralizeMode, NoMatchFallback, NoiseMode, NullReferenceBehavior, ParseErrorFallback,
+    PathMaskRule, PolicyCompiler, PolicySpec, PolicyState, RegexMaskRule, RowPredicate, RowRule,
+    TablePolicy,
 };
 use unbak_types::{LogicalType, NativeType};
 
@@ -3377,6 +3378,254 @@ async fn run_find_and_replace_benches(keys: &EnvelopeKeyProvider) {
     bench_scenario("find_and_replace_regex_4096", &t_regex, &batch);
 }
 
+
+fn build_algebraic_batch(rows: usize) -> (TableMeta, RecordBatch) {
+    let table_id = TableId::new("dbo", "algebraic_bench");
+    let meta = TableMeta {
+        id: table_id,
+        columns: vec![
+            col_meta(0, "id", LogicalType::Int64, false),
+            col_meta(1, "qty", LogicalType::Int64, false),
+            col_meta(2, "unit_cents", LogicalType::Int64, false),
+            col_meta(3, "discount_cents", LogicalType::Int64, false),
+            col_meta(4, "fee_cents", LogicalType::Int64, false),
+            col_meta(5, "net_cents", LogicalType::Int64, false),
+            col_meta(6, "price_f64", LogicalType::Float64, false),
+            col_meta(7, "tax_rate_f64", LogicalType::Float64, false),
+            col_meta(
+                8,
+                "dec_subtotal",
+                LogicalType::Decimal {
+                    precision: 18,
+                    scale: 2,
+                },
+                false,
+            ),
+            col_meta(
+                9,
+                "dec_tax",
+                LogicalType::Decimal {
+                    precision: 18,
+                    scale: 2,
+                },
+                false,
+            ),
+            col_meta(
+                10,
+                "dec_discount",
+                LogicalType::Decimal {
+                    precision: 18,
+                    scale: 2,
+                },
+                false,
+            ),
+            col_meta(
+                11,
+                "dec_total",
+                LogicalType::Decimal {
+                    precision: 18,
+                    scale: 2,
+                },
+                false,
+            ),
+            col_meta(12, "gross_f64", LogicalType::Float64, false),
+        ],
+        primary_key: vec!["id".to_owned()],
+        foreign_keys: vec![],
+        estimated_rows: Some(rows as u64),
+        estimated_bytes: None,
+    };
+
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("id", DataType::Int64, false),
+        Field::new("qty", DataType::Int64, false),
+        Field::new("unit_cents", DataType::Int64, false),
+        Field::new("discount_cents", DataType::Int64, false),
+        Field::new("fee_cents", DataType::Int64, false),
+        Field::new("net_cents", DataType::Int64, false),
+        Field::new("price_f64", DataType::Float64, false),
+        Field::new("tax_rate_f64", DataType::Float64, false),
+        Field::new("dec_subtotal", DataType::Decimal128(18, 2), false),
+        Field::new("dec_tax", DataType::Decimal128(18, 2), false),
+        Field::new("dec_discount", DataType::Decimal128(18, 2), false),
+        Field::new("dec_total", DataType::Decimal128(18, 2), false),
+        Field::new("gross_f64", DataType::Float64, false),
+    ]));
+
+    let ids: Vec<i64> = (0..rows)
+        .map(|i| i64::try_from(100_000 + i).expect("i64"))
+        .collect();
+    let qty: Vec<i64> = (0..rows)
+        .map(|i| i64::try_from(1 + (i % 20)).expect("i64"))
+        .collect();
+    let unit_cents: Vec<i64> = (0..rows)
+        .map(|i| i64::try_from(500 + (i % 10_000)).expect("i64"))
+        .collect();
+    let discount_cents: Vec<i64> = (0..rows)
+        .map(|i| i64::try_from(i % 250).expect("i64"))
+        .collect();
+    let fee_cents: Vec<i64> = (0..rows)
+        .map(|i| i64::try_from(50 + (i % 100)).expect("i64"))
+        .collect();
+    let net_cents: Vec<i64> = vec![0; rows];
+    let price_f64: Vec<f64> = (0..rows).map(|i| 12.5 + (i % 500) as f64 * 0.25).collect();
+    let tax_rate_f64: Vec<f64> = (0..rows).map(|i| 1.05 + (i % 5) as f64 * 0.01).collect();
+    let dec_subtotal: Vec<i128> = (0..rows)
+        .map(|i| i128::try_from(10_000 + (i % 50_000)).expect("i128"))
+        .collect();
+    let dec_tax: Vec<i128> = (0..rows)
+        .map(|i| i128::try_from(500 + (i % 2_500)).expect("i128"))
+        .collect();
+    let dec_discount: Vec<i128> = (0..rows)
+        .map(|i| i128::try_from(100 + (i % 800)).expect("i128"))
+        .collect();
+    let dec_total: Vec<i128> = vec![0; rows];
+    let gross_f64: Vec<f64> = vec![0.0; rows];
+
+    let batch = RecordBatch::try_new(
+        schema,
+        vec![
+            Arc::new(Int64Array::from(ids)),
+            Arc::new(Int64Array::from(qty)),
+            Arc::new(Int64Array::from(unit_cents)),
+            Arc::new(Int64Array::from(discount_cents)),
+            Arc::new(Int64Array::from(fee_cents)),
+            Arc::new(Int64Array::from(net_cents)),
+            Arc::new(Float64Array::from(price_f64)),
+            Arc::new(Float64Array::from(tax_rate_f64)),
+            Arc::new(
+                Decimal128Array::from(dec_subtotal)
+                    .with_precision_and_scale(18, 2)
+                    .expect("dec_subtotal"),
+            ),
+            Arc::new(
+                Decimal128Array::from(dec_tax)
+                    .with_precision_and_scale(18, 2)
+                    .expect("dec_tax"),
+            ),
+            Arc::new(
+                Decimal128Array::from(dec_discount)
+                    .with_precision_and_scale(18, 2)
+                    .expect("dec_discount"),
+            ),
+            Arc::new(
+                Decimal128Array::from(dec_total)
+                    .with_precision_and_scale(18, 2)
+                    .expect("dec_total"),
+            ),
+            Arc::new(Float64Array::from(gross_f64)),
+        ],
+    )
+    .expect("algebraic bench batch");
+
+    (meta, batch)
+}
+
+async fn build_algebraic_transform(
+    meta: &TableMeta,
+    keys: &EnvelopeKeyProvider,
+    mode: &str,
+) -> DeidTransform {
+    let table_id = meta.id.clone();
+    let columns = vec![
+        ColumnPolicy::new("id", ColumnRule::Keep),
+        ColumnPolicy::new("qty", ColumnRule::Keep),
+        ColumnPolicy::new("unit_cents", ColumnRule::Keep),
+        ColumnPolicy::new("discount_cents", ColumnRule::Keep),
+        ColumnPolicy::new("fee_cents", ColumnRule::Keep),
+        ColumnPolicy::new(
+            "net_cents",
+            if mode == "int64" || mode == "mixed" {
+                ColumnRule::Algebraic {
+                    expression: "(qty * unit_cents) - discount_cents + fee_cents".to_owned(),
+                    preserve_nulls: true,
+                    on_null_reference: AlgebraicNullPolicy::PropagateNull,
+                    on_divide_by_zero: DivisionByZeroBehavior::Null,
+                }
+            } else {
+                ColumnRule::Keep
+            },
+        ),
+        ColumnPolicy::new("price_f64", ColumnRule::Keep),
+        ColumnPolicy::new("tax_rate_f64", ColumnRule::Keep),
+        ColumnPolicy::new("dec_subtotal", ColumnRule::Keep),
+        ColumnPolicy::new("dec_tax", ColumnRule::Keep),
+        ColumnPolicy::new("dec_discount", ColumnRule::Keep),
+        ColumnPolicy::new(
+            "dec_total",
+            if mode == "decimal128" || mode == "mixed" {
+                ColumnRule::Algebraic {
+                    expression: "dec_subtotal + dec_tax - dec_discount".to_owned(),
+                    preserve_nulls: true,
+                    on_null_reference: AlgebraicNullPolicy::PropagateNull,
+                    on_divide_by_zero: DivisionByZeroBehavior::Null,
+                }
+            } else {
+                ColumnRule::Keep
+            },
+        ),
+        ColumnPolicy::new(
+            "gross_f64",
+            if mode == "float64" || mode == "mixed" {
+                ColumnRule::Algebraic {
+                    expression: "(price_f64 * tax_rate_f64) + dec_subtotal - dec_discount"
+                        .to_owned(),
+                    preserve_nulls: true,
+                    on_null_reference: AlgebraicNullPolicy::PropagateNull,
+                    on_divide_by_zero: DivisionByZeroBehavior::Null,
+                }
+            } else {
+                ColumnRule::Keep
+            },
+        ),
+    ];
+
+    let policy = PolicySpec {
+        virtual_foreign_keys: Vec::new(),
+        subsetting: None,
+        id: format!("pol-bench-algebraic-{mode}"),
+        version: 1,
+        state: PolicyState::Approved,
+        environment: EnvironmentTag::LowerEnv,
+        tables: vec![TablePolicy {
+            incremental: None,
+            mode: unbak_policy::TableMode::DeIdentify,
+            table: table_id,
+            columns,
+            row_rules: vec![],
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+        }],
+    };
+
+    let classifications: BTreeMap<String, ClassificationLabel> = meta
+        .columns
+        .iter()
+        .map(|c| (c.name.clone(), ClassificationLabel::Public))
+        .collect();
+
+    let plan =
+        PolicyCompiler::compile(&policy, meta, &classifications).expect("compile algebraic policy");
+    DeidTransform::from_plan(plan, keys)
+        .await
+        .expect("build algebraic transform")
+}
+
+async fn run_algebraic_benches(keys: &EnvelopeKeyProvider) {
+    let (meta, batch) = build_algebraic_batch(ROWS_PER_BATCH);
+    let t_int = build_algebraic_transform(&meta, keys, "int64").await;
+    bench_scenario("algebraic_multi_sibling_int64_4096", &t_int, &batch);
+
+    let t_f64 = build_algebraic_transform(&meta, keys, "float64").await;
+    bench_scenario("algebraic_multi_sibling_float64_dec_4096", &t_f64, &batch);
+
+    let t_dec = build_algebraic_transform(&meta, keys, "decimal128").await;
+    bench_scenario("algebraic_multi_sibling_decimal128_4096", &t_dec, &batch);
+
+    let t_mixed = build_algebraic_transform(&meta, keys, "mixed").await;
+    bench_scenario("algebraic_multi_sibling_mixed_4096", &t_mixed, &batch);
+}
+
 fn main() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -3608,5 +3857,8 @@ fn main() {
 
         // 15. Literal and regex ColumnRule::FindAndReplace on 4,096-row batches.
         run_find_and_replace_benches(&keys).await;
+
+        // 16. Multi-sibling ColumnRule::Algebraic over Int64, Float64, and Decimal128 batches.
+        run_algebraic_benches(&keys).await;
     });
 }
