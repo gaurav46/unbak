@@ -197,4 +197,21 @@ mod tests {
         assert_eq!(hundreds.clamp(1e12), 99_999);
         assert_eq!(hundreds.clamp(-1e12), -99_999);
     }
+
+    #[test]
+    fn nan_inputs_preserve_expected_clamping_semantics() {
+        assert_eq!(clamp_to_i8(f64::NAN), 0);
+        assert_eq!(clamp_to_i16(f64::NAN), 0);
+        assert_eq!(clamp_to_i32(f64::NAN), 0);
+        assert_eq!(clamp_to_i64(f64::NAN), 0);
+        assert_eq!(clamp_to_u8(f64::NAN), 0);
+        assert!(clamp_to_f32(f64::NAN).is_nan());
+
+        let cents = Decimal128Bounds::new(6, 2);
+        assert_eq!(cents.clamp(f64::NAN), 0);
+        let overflow_bounds = Decimal128Bounds::new(39, 0);
+        assert_eq!(overflow_bounds.clamp(f64::NAN), 0);
+        let negative_scale = Decimal128Bounds::new(5, -2);
+        assert_eq!(negative_scale.clamp(f64::NAN), 0);
+    }
 }
