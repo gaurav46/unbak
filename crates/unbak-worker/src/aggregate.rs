@@ -1065,7 +1065,7 @@ fn binary_search_aggregate_page(
     let mut low = *lo;
     let mut hi = record_count;
     while low < hi {
-        let mid = low + (hi - low) / 2;
+        let mid = low.midpoint(hi);
         let start = mid.saturating_mul(AGGREGATE_ENTRY_BYTES);
         let key_end = start.saturating_add(KEY_DIGEST_BYTES);
         let Some(key_slice) = page_bytes.get(start..key_end) else {
@@ -1184,7 +1184,7 @@ fn positional_binary_search_aggregate(
     let stride = u64::try_from(AGGREGATE_ENTRY_BYTES).unwrap_or(64);
 
     while low < hi {
-        let mid = low + (hi - low) / 2;
+        let mid = low.midpoint(hi);
         let byte_offset = mid.checked_mul(stride).ok_or_else(|| {
             std::io::Error::new(std::io::ErrorKind::InvalidData, "spill offset overflow")
         })?;
