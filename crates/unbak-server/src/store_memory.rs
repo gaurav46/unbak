@@ -298,6 +298,23 @@ fn canonicalize_watermark_value(raw: &str, logical_type: &LogicalType) -> Result
     }
 }
 
+fn extract_postgres_wal_identifiers(conn: &Connection) -> (Option<String>, Option<String>) {
+    if conn.kind != "postgres" {
+        return (None, None);
+    }
+    let Some(obj) = conn.config.as_object() else {
+        return (None, None);
+    };
+    let read_opt = |key: &str| -> Option<String> {
+        obj.get(key)
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    (read_opt("replication_slot"), read_opt("publication_name"))
+}
+
 struct ResolvedWatermarkTarget {
     pipeline_name: String,
     watermark_column: String,
@@ -26304,12 +26321,24 @@ impl MetadataStore for InMemoryStore {
             ));
         }
         let mut guard = self.write()?;
-        if !guard.pipelines.contains_key(&pipeline_id) {
+        let Some(pipeline) = guard.pipelines.get(&pipeline_id) else {
             return Err(ServerError::NotFound {
                 resource: "pipeline",
                 id: pipeline_id.to_string(),
             });
-        }
+        };
+        let connection_id = pipeline.connection_id;
+        let (conn_slot, conn_pub) = guard
+            .connections
+            .get(&connection_id)
+            .map(extract_postgres_wal_identifiers)
+            .unwrap_or((None, None));
+        let key = (pipeline_id, schema_name.to_owned(), table_name.to_owned());
+        let existing = guard.pipeline_table_watermarks.get(&key);
+        let replication_slot =
+            conn_slot.or_else(|| existing.and_then(|w| w.replication_slot.clone()));
+        let publication_name =
+            conn_pub.or_else(|| existing.and_then(|w| w.publication_name.clone()));
         let is_wal_lsn = watermark_type.eq_ignore_ascii_case("pg_wal_lsn");
         let wm = TableWatermark {
             pipeline_id,
@@ -26330,13 +26359,10 @@ impl MetadataStore for InMemoryStore {
             }),
             committed_lsn: is_wal_lsn.then(|| watermark_value.to_owned()),
             slot_lag_bytes: None,
-            replication_slot: None,
-            publication_name: None,
+            replication_slot,
+            publication_name,
         };
-        guard.pipeline_table_watermarks.insert(
-            (pipeline_id, schema_name.to_owned(), table_name.to_owned()),
-            wm.clone(),
-        );
+        guard.pipeline_table_watermarks.insert(key, wm.clone());
         Ok(wm)
     }
 
@@ -26454,6 +26480,17 @@ impl MetadataStore for InMemoryStore {
             let canonical_value = canonicalize_watermark_value(&raw_value, &logical_type)?;
 
             let key = (pipeline_id, schema_owned.clone(), table_owned.clone());
+            let (conn_slot, conn_pub) = guard
+                .pipelines
+                .get(&pipeline_id)
+                .and_then(|pipeline| guard.connections.get(&pipeline.connection_id))
+                .map(extract_postgres_wal_identifiers)
+                .unwrap_or((None, None));
+            let existing = guard.pipeline_table_watermarks.get(&key);
+            let replication_slot =
+                conn_slot.or_else(|| existing.and_then(|w| w.replication_slot.clone()));
+            let publication_name =
+                conn_pub.or_else(|| existing.and_then(|w| w.publication_name.clone()));
             let wm = TableWatermark {
                 pipeline_id,
                 schema_name: schema_owned.clone(),
@@ -26469,8 +26506,8 @@ impl MetadataStore for InMemoryStore {
                 replication_method: Some(unbak_policy::IncrementalReplicationMethod::Watermark),
                 committed_lsn: None,
                 slot_lag_bytes: None,
-                replication_slot: None,
-                publication_name: None,
+                replication_slot,
+                publication_name,
             };
             guard.pipeline_table_watermarks.insert(key, wm.clone());
 
