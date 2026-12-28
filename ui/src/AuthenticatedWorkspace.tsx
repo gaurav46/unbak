@@ -1005,6 +1005,7 @@ function AuthenticatedWorkspaceContent({
               initialPipelineId={route.params.pipelineId}
               initialConnectionId={route.params.connectionId}
               initialSinkId={route.params.sinkId}
+              onSelectScreen={handleSelectScreen}
               onPipelineFilterChange={(pipelineId) => {
                 updateScreenParams(
                   'usage',
