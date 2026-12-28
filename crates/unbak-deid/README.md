@@ -37,19 +37,20 @@ Arrow `RecordBatch`es with 13 de-identification techniques:
    HIPAA Safe Harbor ZIP3 (mapping all 17 low-population prefixes to `"000"`), date/timestamp
    generalization across six granularities (`YearOnly`, `MonthOnly`, `DayOnly`, `HourOnly`,
    `MinuteOnly`, and `SecondOnly`), numeric floor-bucketing, and Arrow type casting.
-5. **Semi-Structured Path Masking** (`semi_structured.rs`, `path_automaton.rs`):
-   `mask_semi_structured_array` and `SemiStructuredFormat` (JSON backed by `serde_json` and XML)
-   applying ordered path-targeted leaf transforms (`ColumnRule::JsonMask` / `ColumnRule::XmlMask`)
-   with configurable `ParseErrorFallback` handling, a per-document traversal step cap of
-   `MAX_PATH_TRAVERSAL_STEPS` (`100_000`, re-exported from `lib.rs`) that aborts with
-   `DeidError::TraversalBudgetExceeded` when exceeded, XML `ColumnRule::Drop` semantics where
-   dropping the root element emits Arrow `NULL` (`DocumentMaskOutcome::Dropped`) and `text()` drops
-   remove `Text` and `CData` children, and mutation tracking that skips re-serialization
-   (`DocumentMaskOutcome::Unmodified`) and emits original formatting verbatim when no rule mutates
-   the parsed document. Rule execution is accelerated by a compiled single-pass path trie automaton
-   (`path_automaton.rs`) that partitions ordered `JSONPath`/`XPath` rules into minimal contiguous
-   dependency epochs and evaluates each epoch in one DOM traversal using reusable, zeroized scratch
-   buffers.
+5. **Semi-Structured Path & Delimited-Field Masking** (`semi_structured.rs`, `path_automaton.rs`):
+   `mask_semi_structured_array`, `mask_csv_array`, and `SemiStructuredFormat` (JSON backed by
+   `serde_json`, strict XML, lenient HTML5, and RFC 4180 CSV) applying ordered path- or
+   index-targeted leaf transforms (`ColumnRule::JsonMask`, `ColumnRule::XmlMask`,
+   `ColumnRule::HtmlMask`, `ColumnRule::CsvMask`) with configurable `ParseErrorFallback` handling,
+   a per-document traversal step cap of `MAX_PATH_TRAVERSAL_STEPS` (`100_000`, re-exported from
+   `lib.rs`) that aborts with `DeidError::TraversalBudgetExceeded` when exceeded, XML/HTML
+   `ColumnRule::Drop` semantics where dropping the root element emits Arrow `NULL`
+   (`DocumentMaskOutcome::Dropped`) and `text()` drops remove `Text`, `CData`, and `RawText`
+   children, and mutation tracking that skips re-serialization (`DocumentMaskOutcome::Unmodified`)
+   and emits original formatting verbatim when no rule mutates the parsed document. Rule execution
+   is accelerated by a compiled single-pass path trie automaton (`path_automaton.rs`) that
+   partitions ordered `JSONPath`/`XPath` rules into minimal contiguous dependency epochs and
+   evaluates each epoch in one DOM traversal using reusable, zeroized scratch buffers.
 6. **Character-Class Scrambling** (`character_scramble.rs`): `character_scramble_array` and
    `character_scramble_str` replace ASCII and Unicode letters with letters and digits with digits
    while preserving punctuation, whitespace, and symbols (with optional case preservation via

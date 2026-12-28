@@ -353,7 +353,8 @@ async fn incremental_watermark_full_lifecycle_pushdown_failure_safety_and_reset(
         .clone();
     let deid = DeidTransform::from_plan(table_plan, &keys)
         .await
-        .expect("deid transform");
+        .expect("deid transform")
+        .with_byte_budget(Arc::clone(&budget));
     let mut transforms: BTreeMap<TableId, Vec<Arc<dyn Transform>>> = BTreeMap::new();
     transforms.insert(table_id.clone(), vec![Arc::new(deid)]);
 

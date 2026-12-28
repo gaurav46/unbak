@@ -1447,7 +1447,8 @@ async fn p1_real_bak_to_deid_selective_e2e() {
     let deid = Arc::new(
         DeidTransform::from_plan(compiled_plan.clone(), &key_provider)
             .await
-            .expect("build DeidTransform"),
+            .expect("build DeidTransform")
+            .with_byte_budget(Arc::clone(ctx.budget())),
     );
     let transforms: Arc<Vec<Arc<dyn Transform>>> = Arc::new(vec![deid]);
 
@@ -1708,7 +1709,8 @@ async fn smoke_p1_e2e_bak_deid_clickhouse_docker() {
     let deid = Arc::new(
         DeidTransform::from_plan(compiled_plan.clone(), &key_provider)
             .await
-            .expect("build DeidTransform"),
+            .expect("build DeidTransform")
+            .with_byte_budget(Arc::clone(ctx.budget())),
     );
     let transforms: Arc<Vec<Arc<dyn Transform>>> = Arc::new(vec![deid]);
 

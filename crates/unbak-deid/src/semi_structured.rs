@@ -7108,13 +7108,7 @@ mod tests {
 
     #[test]
     fn html_mask_script_and_style_raw_text_all_actions() {
-        let html = concat!(
-            "<div>",
-            "<script>const p = \"Elena Rostova\";</script>",
-            "<style>.patient-card::after { content: \"84920194\"; }</style>",
-            "<p>ok</p>",
-            "</div>"
-        );
+        let html = "<div><script>const p = \"Elena Rostova\";</script><style>.patient-card::after { content: \"84920194\"; }</style><p>ok</p></div>";
         let arr = StringArray::from(vec![Some(html)]);
         let keys = test_keys();
         let actions: Vec<(&str, ColumnRule)> = vec![
@@ -7209,6 +7203,45 @@ mod tests {
                 _ => {}
             }
         }
+
+        // Also assert `text()` drop removes `RawText` children while keeping empty elements.
+        assert_html_raw_text_node_drop(&arr, &keys);
+    }
+
+    fn assert_html_raw_text_node_drop(arr: &StringArray, keys: &BTreeMap<String, SecretBytes>) {
+        let text_drop_rules = vec![
+            PathMaskRule {
+                path: "//script/text()".to_owned(),
+                rule: Box::new(ColumnRule::Drop),
+            },
+            PathMaskRule {
+                path: "//style/text()".to_owned(),
+                rule: Box::new(ColumnRule::Drop),
+            },
+        ];
+        let text_drop_out = mask_semi_structured_array(
+            "page_html",
+            arr,
+            SemiStructuredFormat::Html,
+            &text_drop_rules,
+            ParseErrorFallback::FailRun,
+            &EntityType::Patient,
+            None,
+            keys,
+            DEFAULT_REFERENCE_DATE_DAYS,
+            None,
+        )
+        .expect("html raw text() drop");
+        let text_drop_rendered = text_drop_out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("utf8")
+            .value(0);
+        assert!(!text_drop_rendered.contains("Elena Rostova"));
+        assert!(!text_drop_rendered.contains("84920194"));
+        assert!(text_drop_rendered.contains("<script></script>"));
+        assert!(text_drop_rendered.contains("<style></style>"));
+        assert!(text_drop_rendered.contains("<p>ok</p>"));
     }
 
     #[test]
