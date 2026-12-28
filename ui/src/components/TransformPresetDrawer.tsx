@@ -326,6 +326,58 @@ function buildRegexAfterSegments(
   return result;
 }
 
+const CSV_CUSTOM_SENTINEL = '__custom__';
+
+const CSV_DELIMITER_PRESETS = [
+  { value: ',', label: 'Comma (,)' },
+  { value: '\t', label: 'Tab (TAB)' },
+  { value: '|', label: 'Pipe (|)' },
+  { value: ';', label: 'Semicolon (;)' },
+] as const;
+
+const CSV_QUOTE_PRESETS = [
+  { value: '"', label: 'Double quote (")' },
+  { value: "'", label: "Single quote (')" },
+  { value: '', label: 'Disabled (no quoting)' },
+] as const;
+
+const CSV_DELIMITER_PRESET_VALUES = new Set<string>(CSV_DELIMITER_PRESETS.map((p) => p.value));
+const CSV_QUOTE_PRESET_VALUES = new Set<string>(CSV_QUOTE_PRESETS.map((p) => p.value));
+
+function isControlCharacter(ch: string): boolean {
+  return /^\p{Cc}$/u.test(ch);
+}
+
+function getCsvDelimiterValidationError(delimiter: string): string | null {
+  const chars = [...delimiter];
+  if (chars.length !== 1) {
+    return 'Must be a single non-control character (or tab).';
+  }
+  const ch = chars[0]!;
+  if (ch !== '\t' && (isControlCharacter(ch) || ch === '\r' || ch === '\n')) {
+    return 'Must be a single non-control character (or tab).';
+  }
+  return null;
+}
+
+function getCsvQuoteValidationError(quoteChar: string, delimiter: string): string | null {
+  if (quoteChar === '') {
+    return null;
+  }
+  const chars = [...quoteChar];
+  if (chars.length !== 1) {
+    return 'Must be a single non-control character.';
+  }
+  const ch = chars[0]!;
+  if (isControlCharacter(ch) || ch === '\r' || ch === '\n') {
+    return 'Must be a single non-control character.';
+  }
+  if (ch === delimiter) {
+    return 'Quote character must differ from delimiter.';
+  }
+  return null;
+}
+
 export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   policyId,
   snapshotId,
@@ -1494,8 +1546,22 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const csvIndexRulesParam = params?.index_rules;
   const csvDefaultRuleParam = params?.default_rule ?? null;
   const currentCsvDelimiter = params?.delimiter ?? ',';
-  const currentCsvQuoteChar = params?.quote_char === undefined ? '"' : (params.quote_char ?? '');
-  const currentCsvPreserveQuotes = params?.preserve_quotes ?? false;
+  const currentCsvQuoteChar =
+    params?.quote_char === undefined || params?.quote_char === null ? '"' : params.quote_char;
+  const currentCsvPreserveQuotes = params?.preserve_quotes ?? true;
+  const csvScopeKey = `${columnIdentityKey}:${isOverrideMode ? 'override' : 'column'}`;
+  const [customCsvDelimiterScope, setCustomCsvDelimiterScope] = useState<string | null>(null);
+  const [customCsvQuoteScope, setCustomCsvQuoteScope] = useState<string | null>(null);
+  const isCustomCsvDelimiter =
+    customCsvDelimiterScope === csvScopeKey ||
+    !CSV_DELIMITER_PRESET_VALUES.has(currentCsvDelimiter);
+  const isCustomCsvQuote =
+    customCsvQuoteScope === csvScopeKey || !CSV_QUOTE_PRESET_VALUES.has(currentCsvQuoteChar);
+  const csvDelimiterSelectValue = isCustomCsvDelimiter ? CSV_CUSTOM_SENTINEL : currentCsvDelimiter;
+  const csvQuoteSelectValue = isCustomCsvQuote ? CSV_CUSTOM_SENTINEL : currentCsvQuoteChar;
+  const csvDelimiterError = getCsvDelimiterValidationError(currentCsvDelimiter);
+  const csvQuoteError = getCsvQuoteValidationError(currentCsvQuoteChar, currentCsvDelimiter);
+  const isCsvQuotingDisabled = currentCsvQuoteChar === '';
   const currentCsvIndexRules: CsvIndexRuleParam[] = useMemo(
     () =>
       isCsvMask && csvIndexRulesParam && csvIndexRulesParam.length > 0
@@ -1533,7 +1599,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       patch.on_parse_error !== undefined ? patch.on_parse_error : currentParseErrorFallback;
     const next: TransformParams = {
       delimiter: nextDelimiter,
-      quote_char: nextQuoteChar === '' ? null : nextQuoteChar,
+      quote_char: nextQuoteChar,
       preserve_quotes: nextPreserveQuotes,
       index_rules: nextIndexRules,
       on_parse_error: nextFallback,
@@ -3441,32 +3507,63 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       {isCsvMask && (
         <div data-testid="csv-mask-rules" className="space-y-4">
           {/* Delimiter & Quoting Controls */}
-          <div className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3">
-            <div className="grid grid-cols-2 gap-2.5">
+          <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+            <div className="grid grid-cols-[minmax(0,5fr)_minmax(0,7fr)] gap-2.5">
               <FormField
                 id={`${csvRuleIdPrefix}-delimiter`}
                 label="Delimiter"
                 labelClassName="text-[11px]"
-                error={
-                  [...currentCsvDelimiter].length !== 1 ||
-                  currentCsvDelimiter === '\r' ||
-                  currentCsvDelimiter === '\n'
-                    ? 'Must be a single non-newline character.'
-                    : null
-                }
+                error={csvDelimiterError}
                 errorLive="polite"
                 className="space-y-1"
               >
                 {(controlProps) => (
-                  <TextInput
-                    {...controlProps}
-                    data-testid="csv-delimiter-input"
-                    disabled={!editable}
-                    value={currentCsvDelimiter}
-                    placeholder=","
-                    onChange={(e) => updateCsvMaskParams({ delimiter: e.target.value })}
-                    className="w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
-                  />
+                  <div className="space-y-1.5">
+                    <Select
+                      id={controlProps.id}
+                      invalid={Boolean(csvDelimiterError) && !isCustomCsvDelimiter}
+                      aria-invalid={
+                        Boolean(csvDelimiterError) && !isCustomCsvDelimiter ? true : undefined
+                      }
+                      aria-describedby={controlProps['aria-describedby']}
+                      data-testid="csv-delimiter-select"
+                      disabled={!editable}
+                      value={csvDelimiterSelectValue}
+                      onChange={(e) => {
+                        const selected = e.target.value;
+                        if (selected === CSV_CUSTOM_SENTINEL) {
+                          setCustomCsvDelimiterScope(csvScopeKey);
+                          return;
+                        }
+                        setCustomCsvDelimiterScope(null);
+                        updateCsvMaskParams({ delimiter: selected });
+                      }}
+                      className="w-full rounded-md bg-white px-2 py-1.5 text-xs"
+                    >
+                      {CSV_DELIMITER_PRESETS.map((preset) => (
+                        <option key={preset.label} value={preset.value}>
+                          {preset.label}
+                        </option>
+                      ))}
+                      <option value={CSV_CUSTOM_SENTINEL}>Custom</option>
+                    </Select>
+                    {isCustomCsvDelimiter && (
+                      <TextInput
+                        invalid={Boolean(csvDelimiterError)}
+                        aria-label="Custom delimiter character"
+                        aria-describedby={controlProps['aria-describedby']}
+                        data-testid="csv-delimiter-input"
+                        disabled={!editable}
+                        value={currentCsvDelimiter}
+                        placeholder="^"
+                        onChange={(e) => {
+                          setCustomCsvDelimiterScope(csvScopeKey);
+                          updateCsvMaskParams({ delimiter: e.target.value });
+                        }}
+                        className="w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
+                      />
+                    )}
+                  </div>
                 )}
               </FormField>
 
@@ -3474,41 +3571,88 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                 id={`${csvRuleIdPrefix}-quote`}
                 label="Quote"
                 labelClassName="text-[11px]"
-                error={
-                  currentCsvQuoteChar !== '' &&
-                  ([...currentCsvQuoteChar].length !== 1 ||
-                    currentCsvQuoteChar === '\r' ||
-                    currentCsvQuoteChar === '\n' ||
-                    currentCsvQuoteChar === currentCsvDelimiter)
-                    ? 'Single character differing from delimiter, or empty to disable.'
-                    : null
-                }
+                error={csvQuoteError}
                 errorLive="polite"
                 className="space-y-1"
               >
                 {(controlProps) => (
-                  <TextInput
-                    {...controlProps}
-                    data-testid="csv-quote-input"
-                    disabled={!editable}
-                    value={currentCsvQuoteChar}
-                    placeholder='"'
-                    onChange={(e) => updateCsvMaskParams({ quote_char: e.target.value })}
-                    className="w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
-                  />
+                  <div className="space-y-1.5">
+                    <Select
+                      id={controlProps.id}
+                      invalid={Boolean(csvQuoteError) && !isCustomCsvQuote}
+                      aria-invalid={Boolean(csvQuoteError) && !isCustomCsvQuote ? true : undefined}
+                      aria-describedby={controlProps['aria-describedby']}
+                      data-testid="csv-quote-select"
+                      disabled={!editable}
+                      value={csvQuoteSelectValue}
+                      onChange={(e) => {
+                        const selected = e.target.value;
+                        if (selected === CSV_CUSTOM_SENTINEL) {
+                          setCustomCsvQuoteScope(csvScopeKey);
+                          return;
+                        }
+                        setCustomCsvQuoteScope(null);
+                        updateCsvMaskParams({ quote_char: selected });
+                      }}
+                      className="w-full rounded-md bg-white px-2 py-1.5 text-xs"
+                    >
+                      {CSV_QUOTE_PRESETS.map((preset) => (
+                        <option key={preset.label} value={preset.value}>
+                          {preset.label}
+                        </option>
+                      ))}
+                      <option value={CSV_CUSTOM_SENTINEL}>Custom</option>
+                    </Select>
+                    {isCustomCsvQuote && (
+                      <TextInput
+                        invalid={Boolean(csvQuoteError)}
+                        aria-label="Custom quote character"
+                        aria-describedby={controlProps['aria-describedby']}
+                        data-testid="csv-quote-input"
+                        disabled={!editable}
+                        value={currentCsvQuoteChar}
+                        placeholder="`"
+                        onChange={(e) => {
+                          setCustomCsvQuoteScope(csvScopeKey);
+                          updateCsvMaskParams({ quote_char: e.target.value });
+                        }}
+                        className="w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
+                      />
+                    )}
+                  </div>
                 )}
               </FormField>
             </div>
 
-            <label className="flex items-center gap-2 text-xs text-slate-700">
-              <Checkbox
-                data-testid="csv-preserve-quotes-checkbox"
-                disabled={!editable || currentCsvQuoteChar === ''}
-                checked={currentCsvPreserveQuotes}
-                onChange={(e) => updateCsvMaskParams({ preserve_quotes: e.target.checked })}
-              />
-              <span>Preserve quotes on originally quoted fields</span>
-            </label>
+            <div className="space-y-1">
+              <label
+                className={`flex items-center gap-2 text-xs ${
+                  !editable || isCsvQuotingDisabled
+                    ? 'cursor-not-allowed text-slate-500'
+                    : 'text-slate-700'
+                }`}
+              >
+                <Checkbox
+                  data-testid="csv-preserve-quotes-checkbox"
+                  disabled={!editable || isCsvQuotingDisabled}
+                  checked={currentCsvPreserveQuotes}
+                  aria-describedby={
+                    isCsvQuotingDisabled ? `${csvRuleIdPrefix}-quote-disabled-note` : undefined
+                  }
+                  onChange={(e) => updateCsvMaskParams({ preserve_quotes: e.target.checked })}
+                />
+                <span>Preserve quotes on originally quoted fields</span>
+              </label>
+              {isCsvQuotingDisabled && (
+                <p
+                  id={`${csvRuleIdPrefix}-quote-disabled-note`}
+                  data-testid="csv-quote-disabled-note"
+                  className="pl-6 text-[11px] text-slate-500"
+                >
+                  Quoting is disabled; fields are parsed and emitted without quote wrappers.
+                </p>
+              )}
+            </div>
           </div>
 
           {/* Field Index Rules Header */}

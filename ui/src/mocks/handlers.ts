@@ -15140,8 +15140,9 @@ function mockTransformSamples(
       }
       case 'csv_mask': {
         const delimiter = params?.delimiter ?? ',';
-        const quoteChar = params?.quote_char === undefined ? '"' : (params.quote_char ?? '');
-        const preserveQuotes = params?.preserve_quotes ?? false;
+        const quoteChar =
+          params?.quote_char === undefined || params?.quote_char === null ? '"' : params.quote_char;
+        const preserveQuotes = params?.preserve_quotes ?? true;
         const fallback = params?.on_parse_error ?? 'null';
 
         const parsedFields: { value: string; quoted: boolean }[] = [];
