@@ -202,6 +202,8 @@ async fn bench_case(label: &str, iterations: usize, concurrent_policy_approvals:
                 worker_id: "hb-worker".to_owned(),
                 run_id: Some(run.id),
                 lease_ttl_secs: Some(3600),
+                default_memory_limit_bytes: None,
+                effective_memory_ceiling_bytes: None,
             },
             Timestamp::now(),
         )

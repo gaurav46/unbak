@@ -643,6 +643,8 @@ function createDefaultMockWorkers(): WorkerStatus[] {
       uptime_secs: 4 * 3600 + 18 * 60,
       activity_kind: 'discovery',
       active_job_id: 'disc-prod-postgres',
+      default_memory_limit_bytes: 64 * 1024 * 1024,
+      effective_memory_ceiling_bytes: 64 * 1024 * 1024,
     },
     {
       worker_id: 'worker-prod-east-2',
@@ -652,6 +654,8 @@ function createDefaultMockWorkers(): WorkerStatus[] {
       uptime_secs: 4 * 3600 + 12 * 60,
       activity_kind: 'idle',
       active_job_id: null,
+      default_memory_limit_bytes: 64 * 1024 * 1024,
+      effective_memory_ceiling_bytes: 64 * 1024 * 1024,
     },
   ];
 }

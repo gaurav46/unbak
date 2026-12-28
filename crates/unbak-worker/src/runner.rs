@@ -1651,8 +1651,16 @@ impl WorkerRunner {
         ) -> Fut,
         Fut: std::future::Future<Output = Result<(PartitionWriteManifest, Vec<ReportedLineageEdge>)>>,
     {
+        let default_memory_limit_bytes = u64::try_from(self.config.byte_budget_bytes).ok();
+        let effective_memory_ceiling_bytes = u64::try_from(self.effective_memory_ceiling()).ok();
         match client
-            .lease_work(&self.config.worker_id, run_id, self.config.lease_ttl_secs)
+            .lease_work_with_telemetry(
+                &self.config.worker_id,
+                run_id,
+                self.config.lease_ttl_secs,
+                default_memory_limit_bytes,
+                effective_memory_ceiling_bytes,
+            )
             .await
         {
             Ok(Some(LeasedWork::Probe { lease })) => {
@@ -1774,7 +1782,13 @@ impl WorkerRunner {
         }
 
         let part = match client
-            .lease_next(&self.config.worker_id, run_id, self.config.lease_ttl_secs)
+            .lease_next_with_telemetry(
+                &self.config.worker_id,
+                run_id,
+                self.config.lease_ttl_secs,
+                default_memory_limit_bytes,
+                effective_memory_ceiling_bytes,
+            )
             .await
         {
             Ok(Some(part)) => {
