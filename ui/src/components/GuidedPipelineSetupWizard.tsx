@@ -16,6 +16,7 @@ import {
   Check,
   ChevronRight,
   CircleCheck,
+  CircleExclamationPoint,
   Clock,
   Copy,
   Database,
@@ -128,6 +129,7 @@ import {
 } from './FormControls';
 import { LiveStatusRegion, LoadingStatus } from './LiveStatusRegion';
 import { PermissionNotice } from './PermissionNotice';
+import { QueryErrorBanner } from './QueryErrorBanner';
 import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
 import { TestResultBox } from './TestResultBox';
@@ -419,6 +421,30 @@ export function GuidedPipelineSetupWizard({
     (j) => j.status === 'pending' || j.status === 'leased',
   );
   const triggerDiscovery = useTriggerDiscovery(selectedConnection?.id ?? '');
+  const [discoveryErrorState, setDiscoveryErrorState] = useState<{
+    connectionId: string;
+    message: string;
+  } | null>(null);
+  const discoveryError =
+    discoveryErrorState && discoveryErrorState.connectionId === selectedConnection?.id
+      ? discoveryErrorState.message
+      : null;
+  const handleTriggerDiscovery = () => {
+    if (!selectedConnection) return;
+    const targetConnectionId = selectedConnection.id;
+    setDiscoveryErrorState(null);
+    triggerDiscovery.mutate(undefined, {
+      onError: (err) => {
+        setDiscoveryErrorState({
+          connectionId: targetConnectionId,
+          message: `Snapshot discovery failed: ${errorMessage(
+            err,
+            'Unable to queue discovery scan.',
+          )}`,
+        });
+      },
+    });
+  };
 
   const effectiveSnapshot = useMemo(() => {
     if (wizardState.snapshotId) {
@@ -449,7 +475,8 @@ export function GuidedPipelineSetupWizard({
   const catalogQuery = useCatalog(canReadCatalog ? (effectiveSnapshot?.id ?? null) : null);
   const catalogTables = useMemo(() => catalogQuery.data?.tables ?? [], [catalogQuery.data?.tables]);
   const isCatalogLoading = snapshotsQuery.isLoading || catalogQuery.isLoading;
-  const isCatalogError = catalogQuery.isError;
+  const isSnapshotsError = snapshotsQuery.isError;
+  const isCatalogError = isSnapshotsError || catalogQuery.isError;
   const eligibleTables = useMemo(() => getEligibleCatalogTables(catalogTables), [catalogTables]);
   const eligibleTableKeys = useMemo(
     () => new Set(eligibleTables.map((t) => tableKey(t.schema_name, t.table_name))),
@@ -518,17 +545,19 @@ export function GuidedPipelineSetupWizard({
   }, [selectedTableKeys, eligibleTableKeys]);
   const createDraftDisabledReason = isCatalogLoading
     ? 'Wait for discovered tables to finish loading.'
-    : isCatalogError
-      ? 'Retry loading discovered tables before creating a deny-by-default draft.'
-      : classificationsIncomplete
-        ? classificationsFailed
-          ? 'Retry loading classifications before creating a deny-by-default draft.'
-          : 'Wait for all classification suggestions to finish loading.'
-        : eligibleTables.length === 0
-          ? 'Discover at least one table with a supported column to create a draft.'
-          : selectedEligibleCount === 0
-            ? 'Select at least one table to allow-list.'
-            : undefined;
+    : isSnapshotsError
+      ? 'Retry loading discovered snapshots before creating a deny-by-default draft.'
+      : catalogQuery.isError
+        ? 'Retry loading discovered tables before creating a deny-by-default draft.'
+        : classificationsIncomplete
+          ? classificationsFailed
+            ? 'Retry loading classifications before creating a deny-by-default draft.'
+            : 'Wait for all classification suggestions to finish loading.'
+          : eligibleTables.length === 0
+            ? 'Discover at least one table with a supported column to create a draft.'
+            : selectedEligibleCount === 0
+              ? 'Select at least one table to allow-list.'
+              : undefined;
 
   const [draftPolicyName, setDraftPolicyName] = useState('');
   const [draftPolicyEnv, setDraftPolicyEnv] = useState<PolicyEnvironment>('lower-env');
@@ -1055,7 +1084,13 @@ export function GuidedPipelineSetupWizard({
       );
       return;
     }
-    if (isCatalogError) {
+    if (isSnapshotsError) {
+      setPolicyCreateError(
+        'Unable to load discovered snapshots for this source. Retry loading snapshots before creating a policy draft.',
+      );
+      return;
+    }
+    if (catalogQuery.isError) {
       setPolicyCreateError(
         'Unable to load discovered tables for this snapshot. Retry loading tables before creating a policy draft.',
       );
@@ -2224,23 +2259,24 @@ export function GuidedPipelineSetupWizard({
                             />
                             <span>Loading discovered tables for this snapshot…</span>
                           </LoadingStatus>
-                        ) : isCatalogError ? (
-                          <div
-                            role="alert"
-                            className="rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2.5 text-xs text-rose-900 flex flex-wrap items-center justify-between gap-2"
-                          >
-                            <span>
-                              Unable to load discovered tables for this snapshot. Retry before
-                              creating a deny-by-default policy draft.
-                            </span>
-                            <OutlinedButton
-                              size="sm"
-                              pending={catalogQuery.isRefetching}
-                              onClick={() => void catalogQuery.refetch()}
-                            >
-                              Retry
-                            </OutlinedButton>
-                          </div>
+                        ) : isSnapshotsError ? (
+                          <QueryErrorBanner
+                            compact
+                            title="Unable to load discovered snapshots"
+                            error={snapshotsQuery.error}
+                            onRetry={() => void snapshotsQuery.refetch()}
+                            isRetrying={snapshotsQuery.isFetching}
+                            testId="wizard-snapshots-error"
+                          />
+                        ) : catalogQuery.isError ? (
+                          <QueryErrorBanner
+                            compact
+                            title="Unable to load discovered tables"
+                            error={catalogQuery.error}
+                            onRetry={() => void catalogQuery.refetch()}
+                            isRetrying={catalogQuery.isFetching}
+                            testId="wizard-catalog-error"
+                          />
                         ) : catalogTables.length === 0 ? (
                           <div className="rounded-lg border border-amber-200 bg-amber-50/80 p-4">
                             <div className="flex items-start gap-2.5">
@@ -2274,7 +2310,7 @@ export function GuidedPipelineSetupWizard({
                                             ? 'Select a source connection on Step 1 first.'
                                             : undefined
                                       }
-                                      onClick={() => triggerDiscovery.mutate()}
+                                      onClick={handleTriggerDiscovery}
                                       icon={
                                         <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                                       }
@@ -2291,6 +2327,19 @@ export function GuidedPipelineSetupWizard({
                                     Back to Step 1
                                   </OutlinedButton>
                                 </div>
+                                {discoveryError && (
+                                  <div
+                                    role="alert"
+                                    data-testid="wizard-discovery-error"
+                                    className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-900"
+                                  >
+                                    <CircleExclamationPoint
+                                      className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
+                                      aria-hidden="true"
+                                    />
+                                    <p className="font-medium wrap-break-word">{discoveryError}</p>
+                                  </div>
+                                )}
                               </div>
                             </div>
                           </div>
@@ -2331,7 +2380,7 @@ export function GuidedPipelineSetupWizard({
                                                 ? 'Select a source connection on Step 1 first.'
                                                 : undefined
                                           }
-                                          onClick={() => triggerDiscovery.mutate()}
+                                          onClick={handleTriggerDiscovery}
                                           icon={
                                             <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
                                           }
@@ -2348,6 +2397,21 @@ export function GuidedPipelineSetupWizard({
                                         Back to Step 1
                                       </OutlinedButton>
                                     </div>
+                                    {discoveryError && (
+                                      <div
+                                        role="alert"
+                                        data-testid="wizard-discovery-error"
+                                        className="flex items-start gap-2 rounded-lg border border-rose-200 bg-rose-50 px-3.5 py-2 text-xs text-rose-900"
+                                      >
+                                        <CircleExclamationPoint
+                                          className="mt-0.5 h-4 w-4 shrink-0 text-rose-600"
+                                          aria-hidden="true"
+                                        />
+                                        <p className="font-medium wrap-break-word">
+                                          {discoveryError}
+                                        </p>
+                                      </div>
+                                    )}
                                   </div>
                                 </div>
                               </div>

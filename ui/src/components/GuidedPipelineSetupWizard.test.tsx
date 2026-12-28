@@ -1795,7 +1795,10 @@ describe('GuidedPipelineSetupWizard', () => {
       http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/catalog`, () => {
         catalogAttempts += 1;
         if (shouldFail) {
-          return HttpResponse.json({ error: 'catalog unavailable' }, { status: 500 });
+          return HttpResponse.json(
+            { error: { code: 'INTERNAL_ERROR', message: 'catalog unavailable' } },
+            { status: 500 },
+          );
         }
         return HttpResponse.json({
           snapshot_id: SNAP_CLINICAL,
@@ -1848,8 +1851,10 @@ describe('GuidedPipelineSetupWizard', () => {
     renderAppAs('casey.admin', 'pipelines');
 
     const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
-    const alert = await within(wizard).findByRole('alert');
-    expect(alert).toHaveTextContent(/unable to load discovered tables for this snapshot/i);
+    const alert = await within(wizard).findByTestId('wizard-catalog-error');
+    expect(alert).toHaveAttribute('role', 'alert');
+    expect(alert).toHaveTextContent(/unable to load discovered tables/i);
+    expect(alert).toHaveTextContent(/catalog unavailable/i);
     expect(within(wizard).queryByText(/snapshot discovery required/i)).toBeNull();
 
     const createDraftBtn = within(wizard).getByRole('button', { name: /create policy draft/i });
@@ -2127,5 +2132,248 @@ describe('GuidedPipelineSetupWizard', () => {
     });
     fireEvent.submit(form);
     expect(policyCreateCalls).toBe(0);
+  });
+
+  it('shows a snapshots QueryErrorBanner with Retry instead of discovery-required notice when snapshotsQuery fails', async () => {
+    const user = userEvent.setup();
+    let shouldFailSnapshots = true;
+    let snapshotAttempts = 0;
+    let policyCreateCalls = 0;
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () => {
+        snapshotAttempts += 1;
+        if (shouldFailSnapshots) {
+          return HttpResponse.json(
+            { error: { code: 'INTERNAL_ERROR', message: 'snapshots unavailable' } },
+            { status: 500 },
+          );
+        }
+        return HttpResponse.json([
+          {
+            id: SNAP_CLINICAL,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'clinical-recovered.bak',
+            database_name: 'clinical',
+            discovered_at: '2026-12-20T00:00:00Z',
+          },
+        ]);
+      }),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/catalog`, () =>
+        HttpResponse.json({
+          snapshot_id: SNAP_CLINICAL,
+          tables: [
+            {
+              id: 'tbl-recovered',
+              schema_name: 'dbo',
+              table_name: 'patients',
+              estimated_rows: 10,
+              primary_key: ['id'],
+              foreign_keys: [],
+              columns: [
+                {
+                  id: 'c-1',
+                  ordinal: 1,
+                  name: 'id',
+                  logical_type: 'int',
+                  native_type: 'int',
+                  nullable: false,
+                  is_primary_key: true,
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/classifications`, () =>
+        HttpResponse.json({
+          items: [],
+          total: 0,
+          snapshot_total: 0,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+          has_reviewed: false,
+          tables: ['dbo.patients'],
+        }),
+      ),
+      http.post(`${API_BASE}/policies`, () => {
+        policyCreateCalls += 1;
+        return HttpResponse.json({}, { status: 201 });
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=3&connectionId=${CONN_CLINICAL}&sinkId=${SINK_CH}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const alert = await within(wizard).findByTestId('wizard-snapshots-error');
+    expect(alert).toHaveAttribute('role', 'alert');
+    expect(alert).toHaveTextContent(/unable to load discovered snapshots/i);
+    expect(alert).toHaveTextContent(/snapshots unavailable/i);
+    expect(within(wizard).queryByText(/snapshot discovery required/i)).toBeNull();
+
+    const createDraftBtn = within(wizard).getByRole('button', { name: /create policy draft/i });
+    expect(createDraftBtn).toHaveAttribute('aria-disabled', 'true');
+    const describedById = createDraftBtn.getAttribute('aria-describedby');
+    expect(document.getElementById(describedById!)).toHaveTextContent(
+      /retry loading discovered snapshots/i,
+    );
+
+    const form = within(wizard).getByRole('form', {
+      name: /create deny-by-default policy draft/i,
+    });
+    fireEvent.submit(form);
+    expect(policyCreateCalls).toBe(0);
+
+    // Retry refetches snapshots and loads discovered tables
+    const attemptsBeforeRetry = snapshotAttempts;
+    shouldFailSnapshots = false;
+    await user.click(within(alert).getByRole('button', { name: /^retry$/i }));
+    expect(await within(wizard).findByRole('checkbox', { name: /dbo\.patients/i })).toBeEnabled();
+    expect(snapshotAttempts).toBeGreaterThan(attemptsBeforeRetry);
+  });
+
+  it('surfaces inline discoveryError feedback on Step 3 Discover Snapshots failures and clears on retry', async () => {
+    const user = userEvent.setup();
+    let shouldFailDiscover = true;
+    let activeJob: Record<string, unknown> | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/discovery-jobs`, () =>
+        HttpResponse.json(activeJob ? [activeJob] : []),
+      ),
+      http.post(`${API_BASE}/connections/${CONN_CLINICAL}/discover`, () => {
+        if (shouldFailDiscover) {
+          return HttpResponse.json(
+            { error: { code: 'SERVICE_UNAVAILABLE', message: 'worker offline' } },
+            { status: 503 },
+          );
+        }
+        activeJob = {
+          id: '00000000-0000-4000-8010-000000000105',
+          connection_id: CONN_CLINICAL,
+          status: 'pending',
+          started_at: '2026-12-20T00:00:00Z',
+          completed_at: null,
+          error_message: null,
+          created_at: '2026-12-20T00:00:00Z',
+        };
+        return HttpResponse.json(activeJob, { status: 202 });
+      }),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=3&connectionId=${CONN_CLINICAL}&sinkId=${SINK_CH}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    const discoverBtn = await within(wizard).findByRole('button', { name: /discover snapshots/i });
+    await user.click(discoverBtn);
+
+    const errorAlert = await within(wizard).findByTestId('wizard-discovery-error');
+    expect(errorAlert).toHaveAttribute('role', 'alert');
+    expect(errorAlert).toHaveTextContent(/snapshot discovery failed: worker offline/i);
+
+    // Retrying clears the inline error and transitions to Discovery in progress…
+    shouldFailDiscover = false;
+    await user.click(discoverBtn);
+    await waitFor(() => {
+      expect(within(wizard).queryByTestId('wizard-discovery-error')).toBeNull();
+    });
+    await waitFor(() => {
+      expect(discoverBtn).toHaveTextContent(/discovery in progress/i);
+    });
+  });
+
+  it('surfaces inline discoveryError feedback when Discover Snapshots fails in the all-unsupported-columns state', async () => {
+    const user = userEvent.setup();
+
+    server.use(
+      http.get(`${API_BASE}/policies`, () => HttpResponse.json([])),
+      http.get(`${API_BASE}/connections/${CONN_CLINICAL}/snapshots`, () =>
+        HttpResponse.json([
+          {
+            id: SNAP_CLINICAL,
+            connection_id: CONN_CLINICAL,
+            snapshot_key: 'clinical-unsupported-only.bak',
+            database_name: 'clinical',
+            discovered_at: '2026-12-20T00:00:00Z',
+          },
+        ]),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/catalog`, () =>
+        HttpResponse.json({
+          snapshot_id: SNAP_CLINICAL,
+          tables: [
+            {
+              id: 'tbl-blobs',
+              schema_name: 'dbo',
+              table_name: 'unsupported_blobs',
+              estimated_rows: 20,
+              primary_key: [],
+              foreign_keys: [],
+              columns: [
+                {
+                  id: 'c-3',
+                  ordinal: 1,
+                  name: 'payload',
+                  logical_type: 'varbinary',
+                  native_type: 'varbinary(max)',
+                  nullable: false,
+                  is_primary_key: false,
+                  unsupported_reason: 'Binary column unsupported',
+                },
+              ],
+            },
+          ],
+        }),
+      ),
+      http.get(`${API_BASE}/snapshots/${SNAP_CLINICAL}/classifications`, () =>
+        HttpResponse.json({
+          items: [],
+          total: 0,
+          snapshot_total: 0,
+          limit: 100,
+          offset: 0,
+          has_more: false,
+          has_reviewed: false,
+          tables: ['dbo.unsupported_blobs'],
+        }),
+      ),
+      http.post(`${API_BASE}/connections/${CONN_CLINICAL}/discover`, () =>
+        HttpResponse.json(
+          { error: { code: 'SERVICE_UNAVAILABLE', message: 'discovery queue full' } },
+          { status: 503 },
+        ),
+      ),
+    );
+
+    window.history.replaceState(
+      null,
+      '',
+      `/pipelines?wizard=setup&step=3&connectionId=${CONN_CLINICAL}&snapshotId=${SNAP_CLINICAL}&sinkId=${SINK_CH}`,
+    );
+    renderAppAs('casey.admin', 'pipelines');
+
+    const wizard = await screen.findByTestId('guided-pipeline-setup-wizard');
+    expect(
+      await within(wizard).findByText(/no tables with supported columns discovered/i),
+    ).toBeInTheDocument();
+
+    await user.click(within(wizard).getByRole('button', { name: /discover snapshots/i }));
+    const errorAlert = await within(wizard).findByTestId('wizard-discovery-error');
+    expect(errorAlert).toHaveAttribute('role', 'alert');
+    expect(errorAlert).toHaveTextContent(/snapshot discovery failed: discovery queue full/i);
   });
 });
