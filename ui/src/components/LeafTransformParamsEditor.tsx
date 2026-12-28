@@ -548,6 +548,335 @@ function PreserveNullsCheckbox({
   );
 }
 
+interface FlushLeafTransformDraftsInput {
+  action: ColumnAction;
+  params: TransformParams | null | undefined;
+  maxKeepLast: number;
+  gModeKey: GeneralizeModeKey;
+  cTypeKey: CastTypeKey;
+  currentBucketWidth: number;
+  currentDecimalPrecision: number;
+  currentDecimalScale: number;
+  currentFixedLen: number;
+  fullDraftSourceKey: string;
+  keepLastDraft: NumericDraft | null;
+  maxDaysDraft: NumericDraft | null;
+  bucketWidthDraft: NumericDraft | null;
+  precisionDraft: NumericDraft | null;
+  scaleDraft: NumericDraft | null;
+  fixedLenDraft: NumericDraft | null;
+  noiseScaleDraft: NumericDraft | null;
+  noiseMinDraft: NumericDraft | null;
+  noiseMaxDraft: NumericDraft | null;
+  maxCategoriesDraft: NumericDraft | null;
+  maxPartitionsDraft: NumericDraft | null;
+  dpEpsilonDraft: NumericDraft | null;
+  dpMinCategoryCountDraft: NumericDraft | null;
+  seqStartDraft: NumericDraft | null;
+  seqStepDraft: NumericDraft | null;
+  randMinDraft: NumericDraft | null;
+  randMaxDraft: NumericDraft | null;
+  sequenceGroupDraft: NumericDraft | null;
+  sequenceOrderDraft: NumericDraft | null;
+}
+
+function clearOptionalParam<K extends keyof TransformParams>(
+  current: TransformParams | null,
+  key: K,
+): TransformParams | null {
+  const copy: TransformParams = { ...current };
+  delete copy[key];
+  return Object.keys(copy).length > 0 ? copy : null;
+}
+
+function computeFlushedLeafTransformParams({
+  action,
+  params,
+  maxKeepLast,
+  gModeKey,
+  cTypeKey,
+  currentBucketWidth,
+  currentDecimalPrecision,
+  currentDecimalScale,
+  currentFixedLen,
+  fullDraftSourceKey,
+  keepLastDraft,
+  maxDaysDraft,
+  bucketWidthDraft,
+  precisionDraft,
+  scaleDraft,
+  fixedLenDraft,
+  noiseScaleDraft,
+  noiseMinDraft,
+  noiseMaxDraft,
+  maxCategoriesDraft,
+  maxPartitionsDraft,
+  dpEpsilonDraft,
+  dpMinCategoryCountDraft,
+  seqStartDraft,
+  seqStepDraft,
+  randMinDraft,
+  randMaxDraft,
+  sequenceGroupDraft,
+  sequenceOrderDraft,
+}: FlushLeafTransformDraftsInput): TransformParams | null {
+  let nextParams: TransformParams | null = params ?? null;
+
+  if (action === 'redact' && keepLastDraft && keepLastDraft.source === fullDraftSourceKey) {
+    const parsed = parseIntegerDraft(keepLastDraft.value);
+    if (parsed !== null) {
+      const clamped = Math.min(maxKeepLast, Math.max(0, parsed));
+      if (clamped !== params?.keep_last) {
+        nextParams = { ...nextParams, keep_last: clamped };
+      }
+    }
+  }
+
+  if (action === 'date_shift' && maxDaysDraft && maxDaysDraft.source === fullDraftSourceKey) {
+    const parsed = parseIntegerDraft(maxDaysDraft.value);
+    if (parsed !== null) {
+      const clamped = Math.min(MAX_SHIFT_DAYS, Math.max(1, parsed));
+      if (clamped !== params?.max_days) {
+        nextParams = { ...nextParams, max_days: clamped };
+      }
+    }
+  }
+
+  if (
+    action === 'generalize' &&
+    gModeKey === 'bucket' &&
+    bucketWidthDraft &&
+    bucketWidthDraft.source === fullDraftSourceKey
+  ) {
+    const parsed = parseIntegerDraft(bucketWidthDraft.value);
+    if (parsed !== null) {
+      const clamped = Math.max(2, parsed);
+      if (clamped !== currentBucketWidth) {
+        nextParams = { ...nextParams, mode: { bucket: clamped } };
+      }
+    }
+  }
+
+  if (action === 'cast' && cTypeKey === 'decimal') {
+    let nextPrecision = currentDecimalPrecision;
+    let nextScale = currentDecimalScale;
+    let changed = false;
+
+    if (precisionDraft && precisionDraft.source === fullDraftSourceKey) {
+      const parsed = parseIntegerDraft(precisionDraft.value);
+      if (parsed !== null) {
+        const clamped = Math.min(38, Math.max(1, parsed));
+        if (clamped !== nextPrecision) {
+          nextPrecision = clamped;
+          changed = true;
+        }
+      }
+    }
+
+    if (scaleDraft && scaleDraft.source === fullDraftSourceKey) {
+      const parsed = parseIntegerDraft(scaleDraft.value);
+      if (parsed !== null) {
+        const clamped = Math.min(nextPrecision, Math.max(0, parsed));
+        if (clamped !== nextScale) {
+          nextScale = clamped;
+          changed = true;
+        }
+      }
+    }
+
+    if (nextScale > nextPrecision) {
+      nextScale = nextPrecision;
+      changed = true;
+    }
+
+    if (changed) {
+      nextParams = {
+        ...nextParams,
+        target_type: {
+          decimal: {
+            precision: nextPrecision,
+            scale: nextScale,
+          },
+        },
+      };
+    }
+  }
+
+  if (
+    action === 'cast' &&
+    cTypeKey === 'fixed_size_binary' &&
+    fixedLenDraft &&
+    fixedLenDraft.source === fullDraftSourceKey
+  ) {
+    const parsed = parseIntegerDraft(fixedLenDraft.value);
+    if (parsed !== null) {
+      const clamped = Math.max(1, parsed);
+      if (clamped !== currentFixedLen) {
+        nextParams = { ...nextParams, target_type: { fixed_size_binary: clamped } };
+      }
+    }
+  }
+
+  if (action === 'noise') {
+    if (noiseScaleDraft && noiseScaleDraft.source === fullDraftSourceKey) {
+      const parsed = parseFiniteNumberDraft(noiseScaleDraft.value);
+      if (parsed !== null && parsed > 0 && parsed !== params?.scale) {
+        nextParams = { ...nextParams, scale: parsed };
+      }
+    }
+    if (noiseMinDraft && noiseMinDraft.source === fullDraftSourceKey) {
+      const trimmed = noiseMinDraft.value.trim();
+      if (!trimmed) {
+        nextParams = { ...nextParams, min: undefined };
+      } else {
+        const parsed = parseFiniteNumberDraft(trimmed);
+        if (parsed !== null && parsed !== params?.min) {
+          nextParams = { ...nextParams, min: parsed };
+        }
+      }
+    }
+    if (noiseMaxDraft && noiseMaxDraft.source === fullDraftSourceKey) {
+      const trimmed = noiseMaxDraft.value.trim();
+      if (!trimmed) {
+        nextParams = { ...nextParams, max: undefined };
+      } else {
+        const parsed = parseFiniteNumberDraft(trimmed);
+        if (parsed !== null && parsed !== params?.max) {
+          nextParams = { ...nextParams, max: parsed };
+        }
+      }
+    }
+  }
+
+  if (
+    action === 'categorical' &&
+    maxCategoriesDraft &&
+    maxCategoriesDraft.source === fullDraftSourceKey
+  ) {
+    const trimmed = maxCategoriesDraft.value.trim();
+    if (!trimmed) {
+      nextParams = clearOptionalParam(nextParams, 'max_categories');
+    } else {
+      const parsed = parseIntegerDraft(trimmed);
+      if (parsed !== null && parsed >= 1 && parsed <= 100000) {
+        nextParams = { ...nextParams, max_categories: parsed };
+      }
+    }
+  }
+
+  if (action === 'sequential_integer') {
+    if (seqStartDraft && seqStartDraft.source === fullDraftSourceKey) {
+      const parsed = parseIntegerDraft(seqStartDraft.value);
+      if (parsed !== null && parsed !== params?.start) {
+        nextParams = { ...nextParams, start: parsed };
+      }
+    }
+    if (seqStepDraft && seqStepDraft.source === fullDraftSourceKey) {
+      const parsed = parseIntegerDraft(seqStepDraft.value);
+      if (parsed !== null && parsed >= 1 && parsed !== params?.step) {
+        nextParams = { ...nextParams, step: parsed };
+      }
+    }
+  }
+
+  if (action === 'random_number') {
+    if (randMinDraft && randMinDraft.source === fullDraftSourceKey) {
+      const parsed = parseFiniteNumberDraft(randMinDraft.value);
+      if (parsed !== null && parsed !== params?.min) {
+        nextParams = { ...nextParams, min: parsed };
+      }
+    }
+    if (randMaxDraft && randMaxDraft.source === fullDraftSourceKey) {
+      const parsed = parseFiniteNumberDraft(randMaxDraft.value);
+      if (parsed !== null && parsed !== params?.max) {
+        nextParams = { ...nextParams, max: parsed };
+      }
+    }
+  }
+
+  if (
+    (action === 'categorical' || action === 'event_timestamps') &&
+    maxPartitionsDraft &&
+    maxPartitionsDraft.source === fullDraftSourceKey
+  ) {
+    const trimmed = maxPartitionsDraft.value.trim();
+    if (!trimmed) {
+      nextParams = clearOptionalParam(nextParams, 'max_partitions');
+    } else {
+      const parsed = parseIntegerDraft(trimmed);
+      if (parsed !== null && parsed >= 1 && parsed <= 10000) {
+        nextParams = { ...nextParams, max_partitions: parsed };
+      }
+    }
+  }
+
+  if (action === 'event_timestamps') {
+    if (sequenceGroupDraft && sequenceGroupDraft.source === fullDraftSourceKey) {
+      const trimmed = sequenceGroupDraft.value.trim();
+      if (!trimmed) {
+        nextParams = clearOptionalParam(nextParams, 'sequence_group');
+      } else if (validateSequenceGroupName(trimmed) === null) {
+        nextParams = { ...nextParams, sequence_group: trimmed };
+      }
+    }
+    if (sequenceOrderDraft && sequenceOrderDraft.source === fullDraftSourceKey) {
+      const trimmed = sequenceOrderDraft.value.trim();
+      if (!trimmed) {
+        nextParams = clearOptionalParam(nextParams, 'sequence_order');
+      } else {
+        const parsed = parseIntegerDraft(trimmed);
+        if (parsed !== null && parsed >= 1 && parsed <= 65535) {
+          nextParams = { ...nextParams, sequence_order: parsed };
+        }
+      }
+    }
+  }
+
+  if (
+    action === 'categorical' &&
+    dpEpsilonDraft &&
+    dpEpsilonDraft.source === fullDraftSourceKey &&
+    nextParams?.differential_privacy === true
+  ) {
+    const trimmed = dpEpsilonDraft.value.trim();
+    if (!trimmed) {
+      nextParams = clearOptionalParam(nextParams, 'dp_epsilon');
+    } else {
+      const parsed = Number(trimmed);
+      if (
+        Number.isFinite(parsed) &&
+        parsed >= MIN_CATEGORICAL_DP_EPSILON &&
+        parsed <= MAX_CATEGORICAL_DP_EPSILON
+      ) {
+        nextParams = { ...nextParams, dp_epsilon: parsed };
+      }
+    }
+  }
+
+  if (
+    action === 'categorical' &&
+    dpMinCategoryCountDraft &&
+    dpMinCategoryCountDraft.source === fullDraftSourceKey &&
+    nextParams?.differential_privacy === true
+  ) {
+    const trimmed = dpMinCategoryCountDraft.value.trim();
+    if (!trimmed) {
+      nextParams = clearOptionalParam(nextParams, 'dp_min_category_count');
+    } else {
+      const parsed = parseIntegerDraft(trimmed);
+      if (
+        parsed !== null &&
+        parsed >= MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT &&
+        parsed <= MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT
+      ) {
+        nextParams = { ...nextParams, dp_min_category_count: parsed };
+      }
+    }
+  }
+
+  return nextParams;
+}
+
 export function LeafTransformParamsEditor({
   action,
   params,
@@ -750,270 +1079,37 @@ export function LeafTransformParamsEditor({
   useEffect(() => {
     if (!flushRef) return;
     flushRef.current = () => {
-      let nextParams: TransformParams | null = params ?? null;
-
-      if (action === 'redact' && keepLastDraft && keepLastDraft.source === fullDraftSourceKey) {
-        const parsed = parseIntegerDraft(keepLastDraft.value);
-        if (parsed !== null) {
-          const clamped = Math.min(maxKeepLast, Math.max(0, parsed));
-          if (clamped !== params?.keep_last) {
-            nextParams = { ...nextParams, keep_last: clamped };
-          }
-        }
-      }
-
-      if (action === 'date_shift' && maxDaysDraft && maxDaysDraft.source === fullDraftSourceKey) {
-        const parsed = parseIntegerDraft(maxDaysDraft.value);
-        if (parsed !== null) {
-          const clamped = Math.min(MAX_SHIFT_DAYS, Math.max(1, parsed));
-          if (clamped !== params?.max_days) {
-            nextParams = { ...nextParams, max_days: clamped };
-          }
-        }
-      }
-
-      if (
-        action === 'generalize' &&
-        gModeKey === 'bucket' &&
-        bucketWidthDraft &&
-        bucketWidthDraft.source === fullDraftSourceKey
-      ) {
-        const parsed = parseIntegerDraft(bucketWidthDraft.value);
-        if (parsed !== null) {
-          const clamped = Math.max(2, parsed);
-          if (clamped !== currentBucketWidth) {
-            nextParams = { ...nextParams, mode: { bucket: clamped } };
-          }
-        }
-      }
-
-      if (action === 'cast' && cTypeKey === 'decimal') {
-        let nextPrecision = currentDecimal.precision;
-        let nextScale = currentDecimal.scale;
-        let changed = false;
-
-        if (precisionDraft && precisionDraft.source === fullDraftSourceKey) {
-          const parsed = parseIntegerDraft(precisionDraft.value);
-          if (parsed !== null) {
-            const clamped = Math.min(38, Math.max(1, parsed));
-            if (clamped !== nextPrecision) {
-              nextPrecision = clamped;
-              changed = true;
-            }
-          }
-        }
-
-        if (scaleDraft && scaleDraft.source === fullDraftSourceKey) {
-          const parsed = parseIntegerDraft(scaleDraft.value);
-          if (parsed !== null) {
-            const clamped = Math.min(nextPrecision, Math.max(0, parsed));
-            if (clamped !== nextScale) {
-              nextScale = clamped;
-              changed = true;
-            }
-          }
-        }
-
-        if (nextScale > nextPrecision) {
-          nextScale = nextPrecision;
-          changed = true;
-        }
-
-        if (changed) {
-          nextParams = {
-            ...nextParams,
-            target_type: {
-              decimal: {
-                precision: nextPrecision,
-                scale: nextScale,
-              },
-            },
-          };
-        }
-      }
-
-      if (
-        action === 'cast' &&
-        cTypeKey === 'fixed_size_binary' &&
-        fixedLenDraft &&
-        fixedLenDraft.source === fullDraftSourceKey
-      ) {
-        const parsed = parseIntegerDraft(fixedLenDraft.value);
-        if (parsed !== null) {
-          const clamped = Math.max(1, parsed);
-          if (clamped !== currentFixedLen) {
-            nextParams = { ...nextParams, target_type: { fixed_size_binary: clamped } };
-          }
-        }
-      }
-
-      if (action === 'noise') {
-        if (noiseScaleDraft && noiseScaleDraft.source === fullDraftSourceKey) {
-          const parsed = parseFiniteNumberDraft(noiseScaleDraft.value);
-          if (parsed !== null && parsed > 0 && parsed !== params?.scale) {
-            nextParams = { ...nextParams, scale: parsed };
-          }
-        }
-        if (noiseMinDraft && noiseMinDraft.source === fullDraftSourceKey) {
-          const trimmed = noiseMinDraft.value.trim();
-          if (!trimmed) {
-            nextParams = { ...nextParams, min: undefined };
-          } else {
-            const parsed = parseFiniteNumberDraft(trimmed);
-            if (parsed !== null && parsed !== params?.min) {
-              nextParams = { ...nextParams, min: parsed };
-            }
-          }
-        }
-        if (noiseMaxDraft && noiseMaxDraft.source === fullDraftSourceKey) {
-          const trimmed = noiseMaxDraft.value.trim();
-          if (!trimmed) {
-            nextParams = { ...nextParams, max: undefined };
-          } else {
-            const parsed = parseFiniteNumberDraft(trimmed);
-            if (parsed !== null && parsed !== params?.max) {
-              nextParams = { ...nextParams, max: parsed };
-            }
-          }
-        }
-      }
-
-      if (
-        action === 'categorical' &&
-        maxCategoriesDraft &&
-        maxCategoriesDraft.source === fullDraftSourceKey
-      ) {
-        const trimmed = maxCategoriesDraft.value.trim();
-        if (!trimmed) {
-          const copy: TransformParams = { ...nextParams };
-          delete copy.max_categories;
-          nextParams = Object.keys(copy).length > 0 ? copy : null;
-        } else {
-          const parsed = parseIntegerDraft(trimmed);
-          if (parsed !== null && parsed >= 1 && parsed <= 100000) {
-            nextParams = { ...nextParams, max_categories: parsed };
-          }
-        }
-      }
-
-      if (action === 'sequential_integer') {
-        if (seqStartDraft && seqStartDraft.source === fullDraftSourceKey) {
-          const parsed = parseIntegerDraft(seqStartDraft.value);
-          if (parsed !== null && parsed !== params?.start) {
-            nextParams = { ...nextParams, start: parsed };
-          }
-        }
-        if (seqStepDraft && seqStepDraft.source === fullDraftSourceKey) {
-          const parsed = parseIntegerDraft(seqStepDraft.value);
-          if (parsed !== null && parsed >= 1 && parsed !== params?.step) {
-            nextParams = { ...nextParams, step: parsed };
-          }
-        }
-      }
-
-      if (action === 'random_number') {
-        if (randMinDraft && randMinDraft.source === fullDraftSourceKey) {
-          const parsed = parseFiniteNumberDraft(randMinDraft.value);
-          if (parsed !== null && parsed !== params?.min) {
-            nextParams = { ...nextParams, min: parsed };
-          }
-        }
-        if (randMaxDraft && randMaxDraft.source === fullDraftSourceKey) {
-          const parsed = parseFiniteNumberDraft(randMaxDraft.value);
-          if (parsed !== null && parsed !== params?.max) {
-            nextParams = { ...nextParams, max: parsed };
-          }
-        }
-      }
-
-      if (
-        (action === 'categorical' || action === 'event_timestamps') &&
-        maxPartitionsDraft &&
-        maxPartitionsDraft.source === fullDraftSourceKey
-      ) {
-        const trimmed = maxPartitionsDraft.value.trim();
-        if (!trimmed) {
-          const copy: TransformParams = { ...nextParams };
-          delete copy.max_partitions;
-          nextParams = Object.keys(copy).length > 0 ? copy : null;
-        } else {
-          const parsed = parseIntegerDraft(trimmed);
-          if (parsed !== null && parsed >= 1 && parsed <= 10000) {
-            nextParams = { ...nextParams, max_partitions: parsed };
-          }
-        }
-      }
-
-      if (action === 'event_timestamps') {
-        if (sequenceGroupDraft && sequenceGroupDraft.source === fullDraftSourceKey) {
-          const trimmed = sequenceGroupDraft.value.trim();
-          if (!trimmed) {
-            const copy: TransformParams = { ...nextParams };
-            delete copy.sequence_group;
-            nextParams = Object.keys(copy).length > 0 ? copy : null;
-          } else if (validateSequenceGroupName(trimmed) === null) {
-            nextParams = { ...nextParams, sequence_group: trimmed };
-          }
-        }
-        if (sequenceOrderDraft && sequenceOrderDraft.source === fullDraftSourceKey) {
-          const trimmed = sequenceOrderDraft.value.trim();
-          if (!trimmed) {
-            const copy: TransformParams = { ...nextParams };
-            delete copy.sequence_order;
-            nextParams = Object.keys(copy).length > 0 ? copy : null;
-          } else {
-            const parsed = parseIntegerDraft(trimmed);
-            if (parsed !== null && parsed >= 1 && parsed <= 65535) {
-              nextParams = { ...nextParams, sequence_order: parsed };
-            }
-          }
-        }
-      }
-      if (
-        action === 'categorical' &&
-        dpEpsilonDraft &&
-        dpEpsilonDraft.source === fullDraftSourceKey &&
-        nextParams?.differential_privacy === true
-      ) {
-        const trimmed = dpEpsilonDraft.value.trim();
-        if (!trimmed) {
-          const copy: TransformParams = { ...nextParams };
-          delete copy.dp_epsilon;
-          nextParams = Object.keys(copy).length > 0 ? copy : null;
-        } else {
-          const parsed = Number(trimmed);
-          if (
-            Number.isFinite(parsed) &&
-            parsed >= MIN_CATEGORICAL_DP_EPSILON &&
-            parsed <= MAX_CATEGORICAL_DP_EPSILON
-          ) {
-            nextParams = { ...nextParams, dp_epsilon: parsed };
-          }
-        }
-      }
-
-      if (
-        action === 'categorical' &&
-        dpMinCategoryCountDraft &&
-        dpMinCategoryCountDraft.source === fullDraftSourceKey &&
-        nextParams?.differential_privacy === true
-      ) {
-        const trimmed = dpMinCategoryCountDraft.value.trim();
-        if (!trimmed) {
-          const copy: TransformParams = { ...nextParams };
-          delete copy.dp_min_category_count;
-          nextParams = Object.keys(copy).length > 0 ? copy : null;
-        } else {
-          const parsed = parseIntegerDraft(trimmed);
-          if (
-            parsed !== null &&
-            parsed >= MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT &&
-            parsed <= MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT
-          ) {
-            nextParams = { ...nextParams, dp_min_category_count: parsed };
-          }
-        }
-      }
+      const nextParams = computeFlushedLeafTransformParams({
+        action,
+        params,
+        maxKeepLast,
+        gModeKey,
+        cTypeKey,
+        currentBucketWidth,
+        currentDecimalPrecision: currentDecimal.precision,
+        currentDecimalScale: currentDecimal.scale,
+        currentFixedLen,
+        fullDraftSourceKey,
+        keepLastDraft,
+        maxDaysDraft,
+        bucketWidthDraft,
+        precisionDraft,
+        scaleDraft,
+        fixedLenDraft,
+        noiseScaleDraft,
+        noiseMinDraft,
+        noiseMaxDraft,
+        maxCategoriesDraft,
+        maxPartitionsDraft,
+        dpEpsilonDraft,
+        dpMinCategoryCountDraft,
+        seqStartDraft,
+        seqStepDraft,
+        randMinDraft,
+        randMaxDraft,
+        sequenceGroupDraft,
+        sequenceOrderDraft,
+      });
 
       setKeepLastDraft(null);
       setMaxDaysDraft(null);
