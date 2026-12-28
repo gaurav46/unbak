@@ -26,10 +26,10 @@ import { canAccessScreen } from '../lib/screenAccess';
 import { getScreenMeta, NAV_SCREEN_META, type ScreenId, type ScreenMeta } from '../lib/screenMeta';
 import { useDismissFocusRestore } from '../lib/useDismissFocusRestore';
 import { observeElementRectWithFallback } from '../lib/virtualizer';
+import { COMMAND_PALETTE_DIALOG_ID } from './commandPaletteConstants';
 import { OutlinedButton } from './FormControls';
 import { ModalDialog } from './ModalDialog';
 
-export const COMMAND_PALETTE_DIALOG_ID = 'global-command-palette';
 const COMMAND_PALETTE_TITLE_ID = 'global-command-palette-title';
 const COMMAND_PALETTE_INPUT_ID = 'global-command-palette-input';
 const COMMAND_PALETTE_LISTBOX_ID = 'global-command-palette-listbox';
