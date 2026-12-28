@@ -12,7 +12,14 @@ import {
 } from 'react';
 import { describe, expect, it, vi } from 'vitest';
 import { API_BASE } from '../api/client';
-import type { PolicyColumnRule, PolicyPreviewResponse, PolicyTableRule } from '../api/types';
+import type {
+  CatalogTable,
+  ClassificationLabel,
+  PolicyColumnRule,
+  PolicyPreviewResponse,
+  PolicyTableRule,
+  PolicyVirtualForeignKey,
+} from '../api/types';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import { SessionProvider } from '../context/SessionContext';
 import { POLICY_CLINICAL } from '../mocks/data';
@@ -116,10 +123,20 @@ function renderTablePreview({
   initialRule = SAMPLE_TABLE_RULE,
   policyId = POLICY_CLINICAL,
   username = 'alex.steward',
+  catalogColumns,
+  catalogClassifications,
+  allTables,
+  catalogTables,
+  virtualForeignKeys,
 }: {
   initialRule?: PolicyTableRule;
   policyId?: string;
   username?: string;
+  catalogColumns?: readonly { name: string; dataType?: string }[];
+  catalogClassifications?: ReadonlyMap<string, ClassificationLabel>;
+  allTables?: readonly PolicyTableRule[];
+  catalogTables?: ReadonlyMap<string, CatalogTable>;
+  virtualForeignKeys?: readonly PolicyVirtualForeignKey[];
 } = {}) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
@@ -137,6 +154,11 @@ function renderTablePreview({
         editable
         canAuthor
         canPreview
+        catalogColumns={catalogColumns}
+        catalogClassifications={catalogClassifications}
+        allTables={allTables}
+        catalogTables={catalogTables}
+        virtualForeignKeys={virtualForeignKeys}
         onUpdateColumn={(colName, patch: Partial<PolicyColumnRule>) => {
           setRule((prev) => ({
             ...prev,
@@ -860,5 +882,302 @@ describe('TablePreviewPanel', () => {
     });
     expect(screen.queryByTestId('table-preview-col-header-col_0')).not.toBeInTheDocument();
     expect(within(grid).queryByText('NULL')).not.toBeInTheDocument();
+  });
+
+  it('renders embedded numeric editor in docked mode for algebraic and cross_table_sum, refreshes table preview live, and avoids duplicate preview calls', async () => {
+    const customersRule: PolicyTableRule = {
+      schema_name: 'dbo',
+      table_name: 'Customers',
+      entity_type: 'customer',
+      entity_key_column: 'customer_id',
+      columns: [
+        { column: 'customer_id', action: 'keep', classification: 'public' },
+        { column: 'subtotal', action: 'noise', classification: 'pii' },
+        { column: 'tax', action: 'noise', classification: 'pii' },
+        {
+          column: 'grand_total',
+          action: 'algebraic',
+          classification: 'pii',
+          transform_params: {
+            expression: 'subtotal',
+            algebraic_on_null: 'propagate_null',
+            on_divide_by_zero: 'null',
+            preserve_nulls: false,
+          },
+        },
+        {
+          column: 'lifetime_spend',
+          action: 'cross_table_sum',
+          classification: 'pii',
+          transform_params: {
+            child_table: 'dbo.Transactions',
+            child_column: 'amount',
+            child_key_columns: ['customer_id'],
+            parent_key_columns: ['customer_id'],
+            foreign_key_name: 'fk_tx_customers',
+            on_empty_group: 'zero',
+            preserve_nulls: false,
+          },
+        },
+      ],
+      rows: [],
+    };
+    const transactionsRule: PolicyTableRule = {
+      schema_name: 'dbo',
+      table_name: 'Transactions',
+      columns: [
+        { column: 'tx_id', action: 'keep', classification: 'public' },
+        { column: 'customer_id', action: 'keep', classification: 'public' },
+        { column: 'amount', action: 'noise', classification: 'pii' },
+      ],
+      rows: [],
+    };
+    const catalogTables = new Map<string, CatalogTable>([
+      [
+        'dbo.Customers',
+        {
+          id: 'tbl-cust',
+          schema_name: 'dbo',
+          table_name: 'Customers',
+          primary_key: ['customer_id'],
+          foreign_keys: [],
+          columns: [
+            {
+              id: 'c1',
+              ordinal: 0,
+              name: 'customer_id',
+              logical_type: 'Int64',
+              native_type: 'BIGINT',
+              nullable: false,
+              is_primary_key: true,
+            },
+            {
+              id: 'c2',
+              ordinal: 1,
+              name: 'subtotal',
+              logical_type: 'Decimal(12,2)',
+              native_type: 'DECIMAL(12,2)',
+              nullable: false,
+              is_primary_key: false,
+            },
+            {
+              id: 'c3',
+              ordinal: 2,
+              name: 'tax',
+              logical_type: 'Decimal(12,2)',
+              native_type: 'DECIMAL(12,2)',
+              nullable: false,
+              is_primary_key: false,
+            },
+            {
+              id: 'c4',
+              ordinal: 3,
+              name: 'grand_total',
+              logical_type: 'Decimal(12,2)',
+              native_type: 'DECIMAL(12,2)',
+              nullable: false,
+              is_primary_key: false,
+            },
+            {
+              id: 'c5',
+              ordinal: 4,
+              name: 'lifetime_spend',
+              logical_type: 'Decimal(12,2)',
+              native_type: 'DECIMAL(12,2)',
+              nullable: false,
+              is_primary_key: false,
+            },
+          ],
+        },
+      ],
+      [
+        'dbo.Transactions',
+        {
+          id: 'tbl-tx',
+          schema_name: 'dbo',
+          table_name: 'Transactions',
+          primary_key: ['tx_id'],
+          foreign_keys: [
+            {
+              constraint_name: 'fk_tx_customers',
+              columns: ['customer_id'],
+              referenced_schema: 'dbo',
+              referenced_table: 'Customers',
+              referenced_columns: ['customer_id'],
+            },
+          ],
+          columns: [
+            {
+              id: 't1',
+              ordinal: 0,
+              name: 'tx_id',
+              logical_type: 'Int64',
+              native_type: 'BIGINT',
+              nullable: false,
+              is_primary_key: true,
+            },
+            {
+              id: 't2',
+              ordinal: 1,
+              name: 'customer_id',
+              logical_type: 'Int64',
+              native_type: 'BIGINT',
+              nullable: false,
+              is_primary_key: false,
+            },
+            {
+              id: 't3',
+              ordinal: 2,
+              name: 'amount',
+              logical_type: 'Decimal(12,2)',
+              native_type: 'DECIMAL(12,2)',
+              nullable: false,
+              is_primary_key: false,
+            },
+          ],
+        },
+      ],
+    ]);
+
+    const previewRequests: Array<{ column?: string | null; table_rule: PolicyTableRule }> = [];
+    server.use(
+      http.post(`${API_BASE}/policies/:id/preview`, async ({ request }) => {
+        const body = (await request.json()) as {
+          column?: string | null;
+          table_rule: PolicyTableRule;
+        };
+        previewRequests.push(body);
+        const grandCol = body.table_rule.columns.find((c) => c.column === 'grand_total');
+        const sumCol = body.table_rule.columns.find((c) => c.column === 'lifetime_spend');
+        const expr = grandCol?.transform_params?.expression ?? '';
+        const emptyFallback = sumCol?.transform_params?.on_empty_group ?? 'zero';
+        const resp: PolicyPreviewResponse = {
+          policy_id: POLICY_CLINICAL,
+          snapshot_id: null,
+          schema_name: 'dbo',
+          table_name: 'Customers',
+          sample_source: 'catalog_masked',
+          total_cached_rows: 1,
+          matched_rows: 1,
+          audit_entry_id: null,
+          columns: body.table_rule.columns.map((col) => ({
+            column: col.column,
+            action: col.action,
+            classification: col.classification ?? null,
+            dropped: false,
+            key_name: null,
+            logical_type: 'Decimal(12,2)',
+            sample_source: 'catalog_masked',
+            samples: [],
+            warnings: [],
+          })),
+          rows: [
+            {
+              row_index: 0,
+              excluded: false,
+              cells: {
+                customer_id: { input: '1', output: '1', dropped: false, overridden: false },
+                subtotal: { input: '100', output: '100', dropped: false, overridden: false },
+                tax: { input: '10', output: '10', dropped: false, overridden: false },
+                grand_total: {
+                  input: '110',
+                  output: expr.includes('tax') ? '110.00' : '100.00',
+                  dropped: false,
+                  overridden: false,
+                },
+                lifetime_spend: {
+                  input: '500',
+                  output: emptyFallback === 'null' ? null : '500.00',
+                  dropped: false,
+                  overridden: false,
+                },
+              },
+            },
+          ],
+        };
+        return HttpResponse.json(resp);
+      }),
+    );
+
+    const user = userEvent.setup();
+    renderTablePreview({
+      initialRule: customersRule,
+      allTables: [customersRule, transactionsRule],
+      catalogTables,
+    });
+
+    const grid = await screen.findByTestId('table-preview-grid');
+    expect(within(grid).getByText('100.00')).toBeInTheDocument();
+
+    // Click algebraic column header -> docked drawer embeds NumericRuleEditorSection without duplicate inline preview
+    await user.click(screen.getByTestId('table-preview-col-header-grand_total'));
+    const dockedDrawer = await screen.findByTestId('transform-preset-drawer');
+    expect(dockedDrawer.tagName).toBe('ASIDE');
+    expect(within(dockedDrawer).getByTestId('numeric-rule-editor-section')).toBeInTheDocument();
+    expect(within(dockedDrawer).queryByTestId('numeric-rule-live-preview')).not.toBeInTheDocument();
+
+    const exprInput = within(dockedDrawer).getByLabelText('Arithmetic formula');
+    expect(exprInput).toHaveValue('subtotal');
+    await user.type(exprInput, ' + tax');
+
+    await waitFor(() => {
+      expect(within(grid).getByText('110.00')).toBeInTheDocument();
+    });
+    // No single-column preview request from NumericRuleEditorSection (all requests are table-level with no `column`)
+    expect(previewRequests.every((r) => !r.column)).toBe(true);
+
+    // Click cross_table_sum column header -> docked drawer shows two-wave strip & FK join controls
+    await user.click(screen.getByTestId('table-preview-col-header-lifetime_spend'));
+    const sumDrawer = await screen.findByTestId('transform-preset-drawer');
+    expect(within(sumDrawer).getByText(/Wave 1: Transactions \(masked\)/i)).toBeInTheDocument();
+    expect(within(sumDrawer).getByLabelText('Child table')).toHaveValue('dbo.Transactions');
+    expect(within(sumDrawer).getByLabelText('Child numeric column')).toHaveValue('amount');
+    expect(within(sumDrawer).queryByTestId('numeric-rule-live-preview')).not.toBeInTheDocument();
+
+    await user.click(within(sumDrawer).getByLabelText('NULL'));
+    await waitFor(() => {
+      expect(within(grid).getByText('NULL')).toBeInTheDocument();
+    });
+    expect(previewRequests.every((r) => !r.column)).toBe(true);
+  });
+
+  it('enforces lower-env template guardrails in docked Table Preview using forwarded catalogClassifications', async () => {
+    const templateTableRule: PolicyTableRule = {
+      schema_name: 'dbo',
+      table_name: 'Patients',
+      entity_type: 'patient',
+      entity_key_column: 'patient_id',
+      columns: [
+        { column: 'patient_id', action: 'keep', classification: 'public' },
+        // Deliberately omit `classification` on the column rule so only `catalogClassifications` identifies it as phi.direct
+        { column: 'ssn', action: 'keep' },
+        {
+          column: 'display_label',
+          action: 'template',
+          classification: 'public',
+          transform_params: {
+            template: '{{ ssn }}',
+            preserve_nulls: true,
+            on_null_reference: 'empty',
+          },
+        },
+      ],
+      rows: [],
+    };
+    const catalogClassifications = new Map<string, ClassificationLabel>([['ssn', 'phi.direct']]);
+
+    const user = userEvent.setup();
+    renderTablePreview({
+      initialRule: templateTableRule,
+      catalogClassifications,
+    });
+
+    await screen.findByTestId('table-preview-grid');
+    await user.click(screen.getByTestId('table-preview-col-header-display_label'));
+    const dockedDrawer = await screen.findByTestId('transform-preset-drawer');
+
+    expect(within(dockedDrawer).getByRole('alert')).toHaveTextContent(
+      /lower-env guardrail.*ssn.*phi\.direct/i,
+    );
   });
 });

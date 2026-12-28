@@ -178,7 +178,8 @@ kubectl -n unbak create secret generic unbak-bootstrap-approver \
 #    account with the built-in Operator role on unbak-server, so workers stop signing in as `admin`;
 #    holds the same `<WORKER_ACCOUNT_PASSWORD>` as `unbak-worker-auth` below in a separate
 #    Kubernetes Secret per Risk R7). The Operator role grants catalog:read, connections:manage,
-#    pipelines:manage, pipelines:dry_run, runs:execute, and notifications:manage.
+#    pipelines:manage, pipelines:dry_run, runs:execute, runs:diagnostic_logs, and
+#    notifications:manage.
 kubectl -n unbak create secret generic unbak-bootstrap-worker \
   --from-literal=password='<WORKER_ACCOUNT_PASSWORD>'
 
