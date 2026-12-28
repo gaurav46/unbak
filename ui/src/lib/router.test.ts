@@ -732,4 +732,31 @@ describe('router', () => {
     expect(resolveHistoryMode(pipelinesRunRoute, pipelinesRoute, 'clear')).toBe('replace');
     expect(resolveHistoryMode(pipelinesRoute, pipelinesRunRoute, 'filter', 'push')).toBe('push');
   });
+
+  it('validates wizard version route parameter as a strictly positive integer', () => {
+    expect(parseRoute('/pipelines', '?wizard=setup&step=4&version=1')).toEqual({
+      screen: 'pipelines',
+      params: { wizard: 'setup', step: '4', version: '1' },
+    });
+    expect(parseRoute('/pipelines', '?wizard=setup&step=4&version=42')).toEqual({
+      screen: 'pipelines',
+      params: { wizard: 'setup', step: '4', version: '42' },
+    });
+    expect(parseRoute('/pipelines', '?wizard=setup&version=0')).toEqual({
+      screen: 'pipelines',
+      params: { wizard: 'setup' },
+    });
+    expect(parseRoute('/pipelines', '?wizard=setup&version=-2')).toEqual({
+      screen: 'pipelines',
+      params: { wizard: 'setup' },
+    });
+    expect(parseRoute('/pipelines', '?wizard=setup&version=01')).toEqual({
+      screen: 'pipelines',
+      params: { wizard: 'setup' },
+    });
+    expect(parseRoute('/pipelines', '?wizard=setup&version=abc')).toEqual({
+      screen: 'pipelines',
+      params: { wizard: 'setup' },
+    });
+  });
 });

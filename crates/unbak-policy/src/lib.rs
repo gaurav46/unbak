@@ -34,16 +34,22 @@ pub use fk_propagation::{
     FkPropagationTable, PropagatableGenerator, ResolvedFkInheritance, propagate_fk_diagnostics,
 };
 pub use model::{
-    AlgebraicNullPolicy, ClassificationLabel, ColumnPolicy, ColumnRule, CustomCategoryValue,
-    CycleBreakEdge, DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS,
-    DivisionByZeroBehavior, EmptyGroupFallback, EntityBinding, EntityType, EnvironmentTag,
-    FakeKind, FiniteF64, GeneralizeMode, IncrementalTableConfig, IncrementalWriteStrategy,
-    LookupTableMode, MAX_CATEGORICAL_DISTINCT_LIMIT, MAX_CATEGORICAL_PARTITIONS_LIMIT,
-    MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN, NoMatchFallback, NoiseMode, NullReferenceBehavior,
-    OutOfSubsetTableMode, ParseErrorFallback, PathMaskRule, PolicySpec, PolicyState, RegexMaskRule,
-    RowRule, SubsetTarget, SubsettingConfig, TableMode, TablePolicy, VirtualForeignKey,
-    validate_custom_categories, validate_link_group, validate_max_categories,
-    validate_max_partitions,
+    AlgebraicNullPolicy, ClassificationLabel, ColumnPolicy, ColumnRule, CsvIndexMaskRule,
+    CustomCategoryValue, CycleBreakEdge, DEFAULT_CATEGORICAL_DP_EPSILON,
+    DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT, DEFAULT_EVENT_TIMESTAMP_BINS,
+    DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS, DivisionByZeroBehavior,
+    EmptyGroupFallback, EntityBinding, EntityType, EnvironmentTag, FakeKind, FiniteF64,
+    GeneralizeMode, IncrementalReplicationMethod, IncrementalTableConfig, IncrementalWriteStrategy,
+    LookupTableMode, MAX_CATEGORICAL_DISTINCT_LIMIT, MAX_CATEGORICAL_DP_EPSILON,
+    MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT, MAX_CATEGORICAL_PARTITIONS_LIMIT, MAX_CSV_FIELD_INDEX,
+    MAX_CSV_INDEX_RULES, MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN,
+    MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON, MIN_CATEGORICAL_DP_EPSILON,
+    MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT, MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+    NoMatchFallback, NoiseMode, NullReferenceBehavior, OutOfSubsetTableMode, ParseErrorFallback,
+    PathMaskRule, PolicySpec, PolicyState, RegexMaskRule, RowRule, SubsetTarget, SubsettingConfig,
+    TableMode, TablePolicy, VirtualForeignKey, WalDeleteMode, is_categorical_dp_lower_env_safe,
+    validate_categorical_dp, validate_custom_categories, validate_link_group,
+    validate_max_categories, validate_max_partitions, validate_sequence_group,
 };
 pub use path::{
     JsonPath, JsonPathSegment, MAX_PATH_EXPRESSION_BYTES, MAX_PATH_RULES, MAX_PATH_SEGMENTS,
@@ -63,9 +69,11 @@ pub use regex_mask::{
 };
 pub use semi_structured::{
     SemiStructuredFormat, SemiStructuredLeafAction, SemiStructuredValidationError,
+    validate_csv_default_rule_action, validate_csv_index_entry, validate_csv_index_rules_bounds,
+    validate_csv_mask_config, validate_lower_env_csv_mask_rule,
     validate_lower_env_parse_error_fallback, validate_lower_env_semi_structured_rule,
-    validate_lower_env_semi_structured_sub_rule, validate_semi_structured_path_entry,
-    validate_semi_structured_path_rules_bounds,
+    validate_lower_env_semi_structured_sub_rule, validate_semi_structured_leaf_nesting,
+    validate_semi_structured_path_entry, validate_semi_structured_path_rules_bounds,
 };
 /// Internal Arrow field metadata key stamped by `AggregateInjectTransform` to prove that a
 /// `cross_table_sum` column holds sealed aggregate values rather than raw source cells.

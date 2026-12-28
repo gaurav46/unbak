@@ -1452,6 +1452,9 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
                 consistent_with: None,
                 partition_by: Vec::new(),
                 max_partitions: None,
+                differential_privacy: false,
+                dp_epsilon: None,
+                dp_min_category_count: None,
             },
         ),
         ColumnPolicy::new(
@@ -1488,6 +1491,9 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
             consistent_with: None,
             partition_by: Vec::new(),
             max_partitions: None,
+            differential_privacy: false,
+            dp_epsilon: None,
+            dp_min_category_count: None,
         },
     );
     let err = PolicyCompiler::compile(&bad_phi_cat, &tbl, &cls).unwrap_err();
@@ -1507,6 +1513,9 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
             consistent_with: None,
             partition_by: Vec::new(),
             max_partitions: None,
+            differential_privacy: false,
+            dp_epsilon: None,
+            dp_min_category_count: None,
         },
     );
     let err = PolicyCompiler::compile(&bad_secret_cat, &tbl, &cls).unwrap_err();
@@ -1563,6 +1572,9 @@ fn categorical_custom_categorical_and_new_fake_kinds_validation() {
             consistent_with: None,
             partition_by: Vec::new(),
             max_partitions: None,
+            differential_privacy: false,
+            dp_epsilon: None,
+            dp_min_category_count: None,
         },
     );
     let err = PolicyCompiler::compile(&bad_key_ref, &tbl, &cls).unwrap_err();
@@ -1764,6 +1776,9 @@ fn partitioned_categorical_validation_hidden_helpers_and_cycles() {
                 consistent_with: None,
                 partition_by: vec!["department".to_owned(), "region_code".to_owned()],
                 max_partitions: Some(512),
+                differential_privacy: false,
+                dp_epsilon: None,
+                dp_min_category_count: None,
             },
         ),
         ColumnPolicy::new(
@@ -1775,6 +1790,9 @@ fn partitioned_categorical_validation_hidden_helpers_and_cycles() {
                 consistent_with: None,
                 partition_by: vec!["diagnosis_code".to_owned()],
                 max_partitions: None,
+                differential_privacy: false,
+                dp_epsilon: None,
+                dp_min_category_count: None,
             },
         ),
     ]);
@@ -1815,6 +1833,9 @@ fn partitioned_categorical_validation_hidden_helpers_and_cycles() {
             consistent_with: None,
             partition_by: vec!["diagnosis_code".to_owned()],
             max_partitions: None,
+            differential_privacy: false,
+            dp_epsilon: None,
+            dp_min_category_count: None,
         },
     )]);
     assert!(matches!(
@@ -1832,6 +1853,9 @@ fn partitioned_categorical_validation_hidden_helpers_and_cycles() {
             consistent_with: None,
             partition_by: vec!["nonexistent_col".to_owned()],
             max_partitions: None,
+            differential_privacy: false,
+            dp_epsilon: None,
+            dp_min_category_count: None,
         },
     )]);
     assert!(matches!(
@@ -1851,6 +1875,9 @@ fn partitioned_categorical_validation_hidden_helpers_and_cycles() {
                 consistent_with: None,
                 partition_by: vec!["department".to_owned(), "department".to_owned()],
                 max_partitions: None,
+                differential_privacy: false,
+                dp_epsilon: None,
+                dp_min_category_count: None,
             },
         ),
     ]);
@@ -1877,6 +1904,9 @@ fn partitioned_categorical_validation_hidden_helpers_and_cycles() {
                 consistent_with: None,
                 partition_by: vec!["department".to_owned()],
                 max_partitions: None,
+                differential_privacy: false,
+                dp_epsilon: None,
+                dp_min_category_count: None,
             },
         ),
     ]);
@@ -1896,6 +1926,9 @@ fn partitioned_categorical_validation_hidden_helpers_and_cycles() {
                 consistent_with: None,
                 partition_by: vec!["sub_diagnosis".to_owned()],
                 max_partitions: None,
+                differential_privacy: false,
+                dp_epsilon: None,
+                dp_min_category_count: None,
             },
         ),
         ColumnPolicy::new(
@@ -1907,6 +1940,9 @@ fn partitioned_categorical_validation_hidden_helpers_and_cycles() {
                 consistent_with: None,
                 partition_by: vec!["diagnosis_code".to_owned()],
                 max_partitions: None,
+                differential_privacy: false,
+                dp_epsilon: None,
+                dp_min_category_count: None,
             },
         ),
     ]);
@@ -1926,6 +1962,9 @@ fn partitioned_categorical_validation_hidden_helpers_and_cycles() {
                 consistent_with: None,
                 partition_by: vec!["diagnosis_code".to_owned()],
                 max_partitions: None,
+                differential_privacy: false,
+                dp_epsilon: None,
+                dp_min_category_count: None,
             },
         ),
         ColumnPolicy::new(
@@ -1937,6 +1976,9 @@ fn partitioned_categorical_validation_hidden_helpers_and_cycles() {
                 consistent_with: None,
                 partition_by: vec!["sub_diagnosis".to_owned()],
                 max_partitions: None,
+                differential_privacy: false,
+                dp_epsilon: None,
+                dp_min_category_count: None,
             },
         ),
         ColumnPolicy::new(
@@ -1948,6 +1990,9 @@ fn partitioned_categorical_validation_hidden_helpers_and_cycles() {
                 consistent_with: None,
                 partition_by: vec!["age_band".to_owned()],
                 max_partitions: None,
+                differential_privacy: false,
+                dp_epsilon: None,
+                dp_min_category_count: None,
             },
         ),
     ]);
@@ -1968,6 +2013,9 @@ fn partitioned_categorical_validation_hidden_helpers_and_cycles() {
                 consistent_with: None,
                 partition_by: vec!["department".to_owned()],
                 max_partitions: Some(10_001),
+                differential_privacy: false,
+                dp_epsilon: None,
+                dp_min_category_count: None,
             },
         ),
     ]);
