@@ -8,7 +8,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use base64::Engine as _;
 use base64::engine::general_purpose::{STANDARD as B64, STANDARD_NO_PAD as B64_NO_PAD};
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 use sha2::{Digest, Sha256};
 use tokio::sync::watch;
 use unbak_core::SecretBytes;
@@ -78,10 +78,11 @@ use crate::models::{
     UpdateNotificationChannelRequest, UpdatePipelineRequest, UpdatePipelineScheduleRequest,
     UpdatePipelineTagRequest, UpdatePolicyRequest, UpdateRoleRequest, UpdateSecretRequest,
     UpdateSinkRequest, UpdateTransformPresetRequest, UpdateUserRequest,
-    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UserInvitation, UserProfile,
-    ValidateInvitationResponse, ValidatePasswordResetResponse, WebhookCustomHeader,
-    WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary, WorkerFleetTransition,
-    WorkerStatus, WorkspacePipelineHealthSummaryResponse, WorkspaceSmtpSettings,
+    UpdateWorkspaceSmtpSettingsRequest, UpsertDocRequest, UsageExportResult, UsageSummaryResponse,
+    UserInvitation, UserProfile, ValidateInvitationResponse, ValidatePasswordResetResponse,
+    WebhookCustomHeader, WebhookPayloadProperty, WorkerActivityKind, WorkerFleetSummary,
+    WorkerFleetTransition, WorkerStatus, WorkspacePipelineHealthSummaryResponse,
+    WorkspaceSmtpSettings,
 };
 use crate::notifications::ResolvedEventScope;
 
@@ -1129,6 +1130,15 @@ pub const MAX_AUDIT_EXPORT_LIMIT: usize = 10_000;
 /// serialized response body prevents excessive per-request memory allocation alongside the
 /// per-server export concurrency semaphore.
 pub const MAX_AUDIT_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Maximum number of CSV rows returned by a single `GET /api/usage/export` request.
+pub const MAX_USAGE_EXPORT_LIMIT: usize = 10_000;
+
+/// Maximum response payload size (16 MiB) returned by a single `GET /api/usage/export` request.
+pub const MAX_USAGE_EXPORT_BYTES: usize = 16 * 1024 * 1024;
+
+/// Default lookback window (in days) when `from` is omitted from usage report queries.
+pub const DEFAULT_USAGE_RANGE_DAYS: i64 = 30;
 
 /// Maximum character length of a personal API token name.
 pub const MAX_API_TOKEN_NAME_LEN: usize = 80;
@@ -2292,6 +2302,72 @@ pub struct PipelineListParams {
     pub sink_id: Option<Uuid>,
 }
 
+/// Filter parameters for [`MetadataStore::get_usage_summary`] and
+/// [`MetadataStore::list_usage_export`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UsageQueryParams {
+    /// Optional inclusive UTC start timestamp (defaults to 30 days before `to`).
+    pub from: Option<Timestamp>,
+    /// Optional inclusive UTC end timestamp (defaults to now).
+    pub to: Option<Timestamp>,
+    /// Optional active pipeline UUID filter.
+    pub pipeline_id: Option<Uuid>,
+    /// Optional source connection UUID filter.
+    pub connection_id: Option<Uuid>,
+    /// Optional target sink UUID filter.
+    pub sink_id: Option<Uuid>,
+    /// Whether to include non-committed runs in addition to committed runs (defaults to `false`).
+    pub include_non_committed: bool,
+}
+
+/// Validated, normalized filter parameters for workspace usage queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NormalizedUsageQueryParams {
+    /// Inclusive UTC start timestamp.
+    pub from: Timestamp,
+    /// Inclusive UTC end timestamp.
+    pub to: Timestamp,
+    /// Optional active pipeline UUID filter.
+    pub pipeline_id: Option<Uuid>,
+    /// Optional source connection UUID filter.
+    pub connection_id: Option<Uuid>,
+    /// Optional target sink UUID filter.
+    pub sink_id: Option<Uuid>,
+    /// Whether non-committed runs are included.
+    pub include_non_committed: bool,
+}
+
+impl UsageQueryParams {
+    /// Resolve default date bounds relative to `now` and reject inverted ranges (`from > to`).
+    ///
+    /// # Errors
+    /// Returns [`ServerError::Validation`] if `from > to` or if timestamp arithmetic overflows.
+    pub fn normalized(&self, now: Timestamp) -> Result<NormalizedUsageQueryParams> {
+        let to = self.to.unwrap_or(now);
+        let from = match self.from {
+            Some(ts) => ts,
+            None => to
+                .checked_sub(SignedDuration::from_hours(DEFAULT_USAGE_RANGE_DAYS * 24))
+                .map_err(|err| {
+                    ServerError::Validation(format!("invalid usage report date range: {err}"))
+                })?,
+        };
+        if from > to {
+            return Err(ServerError::Validation(
+                "`from` must be less than or equal to `to`".to_owned(),
+            ));
+        }
+        Ok(NormalizedUsageQueryParams {
+            from,
+            to,
+            pipeline_id: self.pipeline_id,
+            connection_id: self.connection_id,
+            sink_id: self.sink_id,
+            include_non_committed: self.include_non_committed,
+        })
+    }
+}
+
 /// Query filters for [`MetadataStore::list_transform_preset_usage`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TransformPresetUsageParams {
@@ -3453,6 +3529,18 @@ pub trait MetadataStore: Send + Sync {
         max_rows: usize,
     ) -> Result<AuditExportResult>;
 
+    /// Aggregate workspace row and byte usage on demand across runs and partition manifests for
+    /// `GET /api/usage/summary`.
+    async fn get_usage_summary(&self, params: UsageQueryParams) -> Result<UsageSummaryResponse>;
+
+    /// Return up to `max_rows` (capped at [`MAX_USAGE_EXPORT_LIMIT`]) flat run/table usage rows
+    /// for `GET /api/usage/export`.
+    async fn list_usage_export(
+        &self,
+        params: UsageQueryParams,
+        max_rows: usize,
+    ) -> Result<UsageExportResult>;
+
     /// Perform full SHA-256 hash-chain + NIST FIPS 204 `ML-DSA-65` signature verification across
     /// the audit log.
     async fn verify_audit_log(&self) -> Result<AuditVerifyResponse>;
@@ -4006,6 +4094,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
                 | ColumnAction::Generalize
                 | ColumnAction::Categorical
                 | ColumnAction::Noise
+                | ColumnAction::FindAndReplace
         ),
         ClassificationLabel::Secret => matches!(
             action,
@@ -4015,6 +4104,7 @@ pub(crate) const fn is_lower_env_action_forbidden(
                 | ColumnAction::Generalize
                 | ColumnAction::Categorical
                 | ColumnAction::Noise
+                | ColumnAction::FindAndReplace
         ),
         ClassificationLabel::PhiQuasi
         | ClassificationLabel::Pii
@@ -4278,6 +4368,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     "column `{table_key}.{}` action `regex_mask` requires `transform_params.regex_rules` with at least one regex rule",
                     col.column
                 )));
+            } else if col.action == ColumnAction::FindAndReplace {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `find_and_replace` requires non-empty `transform_params.find`",
+                    col.column
+                )));
             } else if col.action == ColumnAction::CustomCategorical {
                 return Err(ServerError::Validation(format!(
                     "column `{table_key}.{}` action `custom_categorical` requires `transform_params.values` with at least one category value",
@@ -4291,6 +4386,16 @@ pub(crate) fn validate_policy_definition_with_lookup(
             } else if col.action == ColumnAction::Template {
                 return Err(ServerError::Validation(format!(
                     "column `{table_key}.{}` action `template` requires `transform_params.template`",
+                    col.column
+                )));
+            } else if col.action == ColumnAction::Algebraic {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `algebraic` requires `transform_params.expression`",
+                    col.column
+                )));
+            } else if col.action == ColumnAction::CrossTableSum {
+                return Err(ServerError::Validation(format!(
+                    "column `{table_key}.{}` action `cross_table_sum` requires `transform_params.child_table` and `transform_params.child_column`",
                     col.column
                 )));
             }
@@ -4315,6 +4420,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 if override_action == ColumnAction::Drop {
                     return Err(ServerError::Validation(format!(
                         "row rule override on `{table_key}.{col_name}` cannot use `drop`; use `null` instead"
+                    )));
+                }
+                if override_action == ColumnAction::CrossTableSum {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override on `{table_key}.{col_name}` cannot use `cross_table_sum`; configure it on the column rule"
                     )));
                 }
                 if environment == PolicyEnvironment::LowerEnv
@@ -4370,6 +4480,10 @@ pub(crate) fn validate_policy_definition_with_lookup(
                     return Err(ServerError::Validation(format!(
                         "row rule override `{table_key}.{col_name}` action `regex_mask` requires `transform_params.regex_rules` with at least one regex rule"
                     )));
+                } else if override_action == ColumnAction::FindAndReplace {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override `{table_key}.{col_name}` action `find_and_replace` requires non-empty `transform_params.find`"
+                    )));
                 } else if override_action == ColumnAction::CustomCategorical {
                     return Err(ServerError::Validation(format!(
                         "row rule override `{table_key}.{col_name}` action `custom_categorical` requires `transform_params.values` with at least one category value"
@@ -4381,6 +4495,10 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 } else if override_action == ColumnAction::Template {
                     return Err(ServerError::Validation(format!(
                         "row rule override `{table_key}.{col_name}` action `template` requires `transform_params.template`"
+                    )));
+                } else if override_action == ColumnAction::Algebraic {
+                    return Err(ServerError::Validation(format!(
+                        "row rule override `{table_key}.{col_name}` action `algebraic` requires `transform_params.expression`"
                     )));
                 }
             }
@@ -4531,7 +4649,11 @@ fn validate_table_template_dag(
 ) -> Result<()> {
     let mut deps_by_col: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
-    let mut check_template = |target_col: &str, raw_template: &str, desc: &str| -> Result<()> {
+    let check_template = |deps_by_col: &mut BTreeMap<String, BTreeSet<String>>,
+                          target_col: &str,
+                          raw_template: &str,
+                          desc: &str|
+     -> Result<()> {
         let compiled = unbak_policy::template::CompiledTemplate::parse(raw_template)
             .map_err(|err| ServerError::Validation(format!("{desc} invalid template: {err}")))?;
         for dep in compiled.referenced_columns() {
@@ -4568,6 +4690,48 @@ fn validate_table_template_dag(
         Ok(())
     };
 
+    let check_algebraic = |deps_by_col: &mut BTreeMap<String, BTreeSet<String>>,
+                           target_col: &str,
+                           raw_expr: &str,
+                           desc: &str|
+     -> Result<()> {
+        let compiled = unbak_policy::CompiledAlgebraicExpr::parse(raw_expr).map_err(|err| {
+            ServerError::Validation(format!("{desc} invalid algebraic expression: {err}"))
+        })?;
+        for dep in compiled.referenced_columns_ordered() {
+            if dep == target_col {
+                return Err(ServerError::Validation(format!(
+                    "{desc} cannot reference itself (`{dep}`)"
+                )));
+            }
+            let Some((dep_label, dep_action)) = col_info.get(dep.as_str()).copied() else {
+                return Err(ServerError::Validation(format!(
+                    "{desc} references unknown or unlisted sibling column `{dep}`"
+                )));
+            };
+            if dep_action == ColumnAction::Drop {
+                return Err(ServerError::Validation(format!(
+                    "{desc} cannot reference dropped sibling column `{dep}`"
+                )));
+            }
+            if environment == PolicyEnvironment::LowerEnv
+                && let Some(label) = dep_label
+                && is_lower_env_action_forbidden(label, dep_action)
+            {
+                return Err(ServerError::Validation(format!(
+                    "{desc} cannot reference sibling column `{dep}` ({}) with unsafe lower-env action `{}`",
+                    label.as_str(),
+                    dep_action.as_str()
+                )));
+            }
+            deps_by_col
+                .entry(target_col.to_owned())
+                .or_default()
+                .insert(dep.clone());
+        }
+        Ok(())
+    };
+
     for col in &table.columns {
         if col.action == ColumnAction::Template
             && let Some(raw_template) = col
@@ -4576,8 +4740,22 @@ fn validate_table_template_dag(
                 .and_then(|p| p.template.as_deref())
         {
             check_template(
+                &mut deps_by_col,
                 &col.column,
                 raw_template,
+                &format!("column `{table_key}.{}`", col.column),
+            )?;
+        }
+        if col.action == ColumnAction::Algebraic
+            && let Some(raw_expr) = col
+                .transform_params
+                .as_ref()
+                .and_then(|p| p.expression.as_deref())
+        {
+            check_algebraic(
+                &mut deps_by_col,
+                &col.column,
+                raw_expr,
                 &format!("column `{table_key}.{}`", col.column),
             )?;
         }
@@ -4590,8 +4768,19 @@ fn validate_table_template_dag(
                     ov.transform_params().and_then(|p| p.template.as_deref())
             {
                 check_template(
+                    &mut deps_by_col,
                     col_name,
                     raw_template,
+                    &format!("row rule override `{table_key}.{col_name}`"),
+                )?;
+            }
+            if ov.action() == ColumnAction::Algebraic
+                && let Some(raw_expr) = ov.transform_params().and_then(|p| p.expression.as_deref())
+            {
+                check_algebraic(
+                    &mut deps_by_col,
+                    col_name,
+                    raw_expr,
                     &format!("row rule override `{table_key}.{col_name}`"),
                 )?;
             }
@@ -4727,6 +4916,7 @@ pub fn validate_transform_params(
         CsvMask,
         CharacterScramble,
         RegexMask,
+        FindAndReplace,
         Noise,
         Constant,
         Categorical,
@@ -4734,6 +4924,8 @@ pub fn validate_transform_params(
         SequentialInteger,
         RandomNumber,
         Template,
+        Algebraic,
+        CrossTableSum,
     }
 
     let allowed_group = match action {
@@ -4750,6 +4942,7 @@ pub fn validate_transform_params(
         ColumnAction::CsvMask => Some(ParamGroup::CsvMask),
         ColumnAction::CharacterScramble => Some(ParamGroup::CharacterScramble),
         ColumnAction::RegexMask => Some(ParamGroup::RegexMask),
+        ColumnAction::FindAndReplace => Some(ParamGroup::FindAndReplace),
         ColumnAction::Noise => Some(ParamGroup::Noise),
         ColumnAction::Constant => Some(ParamGroup::Constant),
         ColumnAction::Categorical => Some(ParamGroup::Categorical),
@@ -4757,6 +4950,8 @@ pub fn validate_transform_params(
         ColumnAction::SequentialInteger => Some(ParamGroup::SequentialInteger),
         ColumnAction::RandomNumber => Some(ParamGroup::RandomNumber),
         ColumnAction::Template => Some(ParamGroup::Template),
+        ColumnAction::Algebraic => Some(ParamGroup::Algebraic),
+        ColumnAction::CrossTableSum => Some(ParamGroup::CrossTableSum),
     };
 
     let fake_field = match (params.kind.is_some(), params.link_group.is_some()) {
@@ -4765,7 +4960,7 @@ pub fn validate_transform_params(
         (false, true) => Some("link_group"),
         (false, false) => None,
     };
-    let set_groups: [(ParamGroup, Option<&'static str>); 16] = [
+    let set_groups: [(ParamGroup, Option<&'static str>); 19] = [
         (
             ParamGroup::Redact,
             (params.mask_char.is_some() || params.keep_last.is_some())
@@ -4828,6 +5023,11 @@ pub fn validate_transform_params(
             .then_some("regex_rules/replace_all/on_no_match"),
         ),
         (
+            ParamGroup::FindAndReplace,
+            (params.find.is_some() || params.replace.is_some() || params.use_regex.is_some())
+                .then_some("find/replace/use_regex"),
+        ),
+        (
             ParamGroup::Noise,
             (params.noise_mode.is_some() || params.scale.is_some()).then_some("noise_mode/scale"),
         ),
@@ -4854,6 +5054,23 @@ pub fn validate_transform_params(
             ParamGroup::Template,
             (params.template.is_some() || params.on_null_reference.is_some())
                 .then_some("template/on_null_reference"),
+        ),
+        (
+            ParamGroup::Algebraic,
+            (params.expression.is_some()
+                || params.algebraic_on_null.is_some()
+                || params.on_divide_by_zero.is_some())
+            .then_some("expression/algebraic_on_null/on_divide_by_zero"),
+        ),
+        (
+            ParamGroup::CrossTableSum,
+            (params.child_table.is_some()
+                || params.child_column.is_some()
+                || params.child_key_columns.is_some()
+                || params.parent_key_columns.is_some()
+                || params.foreign_key_name.is_some()
+                || params.on_empty_group.is_some())
+            .then_some("child_table/child_column/key_columns/on_empty_group"),
         ),
     ];
 
@@ -4902,6 +5119,8 @@ pub fn validate_transform_params(
                             | ParamGroup::SequentialInteger
                             | ParamGroup::RandomNumber
                             | ParamGroup::Template
+                            | ParamGroup::Algebraic
+                            | ParamGroup::CrossTableSum
                     ))
                 .then_some("preserve_nulls")
             }),
@@ -5095,6 +5314,52 @@ pub fn validate_transform_params(
         }
     }
 
+    if action == ColumnAction::Algebraic {
+        let Some(raw_expr) = params.expression.as_deref() else {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `algebraic` requires a non-empty `expression`"
+            )));
+        };
+        if let Err(err) = unbak_policy::CompiledAlgebraicExpr::parse(raw_expr) {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} invalid algebraic expression: {err}"
+            )));
+        }
+    }
+
+    if action == ColumnAction::CrossTableSum {
+        let child_table = params.child_table.as_deref().map(str::trim).unwrap_or("");
+        if child_table.is_empty() {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `cross_table_sum` requires a non-empty `child_table`"
+            )));
+        }
+        let child_column = params.child_column.as_deref().map(str::trim).unwrap_or("");
+        if child_column.is_empty() {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `cross_table_sum` requires a non-empty `child_column`"
+            )));
+        }
+        match (
+            params.child_key_columns.as_ref(),
+            params.parent_key_columns.as_ref(),
+        ) {
+            (Some(ck), Some(pk)) => {
+                if ck.is_empty() || ck.len() != pk.len() {
+                    return Err(ServerError::Validation(format!(
+                        "{target_desc} `child_key_columns` and `parent_key_columns` must be non-empty and have matching lengths"
+                    )));
+                }
+            }
+            (Some(_), None) | (None, Some(_)) => {
+                return Err(ServerError::Validation(format!(
+                    "{target_desc} `child_key_columns` and `parent_key_columns` must both be set or both omitted"
+                )));
+            }
+            (None, None) => {}
+        }
+    }
+
     if let Some(format) = semi_structured_format(action) {
         let Some(path_rules) = params.path_rules.as_ref() else {
             return Err(ServerError::Validation(format!(
@@ -5156,6 +5421,10 @@ pub fn validate_transform_params(
             } else if sub.action == ColumnAction::RandomNumber {
                 return Err(ServerError::Validation(format!(
                     "{sub_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
+                )));
+            } else if sub.action == ColumnAction::FindAndReplace {
+                return Err(ServerError::Validation(format!(
+                    "{sub_desc} `find_and_replace` requires non-empty `transform_params.find`"
                 )));
             }
         }
@@ -5239,9 +5508,28 @@ pub fn validate_transform_params(
                     return Err(ServerError::Validation(format!(
                         "{sub_desc} `random_number` requires `transform_params.min` and `transform_params.max` with min < max"
                     )));
+                } else if group.action == ColumnAction::FindAndReplace {
+                    return Err(ServerError::Validation(format!(
+                        "{sub_desc} `find_and_replace` requires non-empty `transform_params.find`"
+                    )));
                 }
             }
         }
+    }
+
+    if action == ColumnAction::FindAndReplace {
+        let Some(find) = params.find.as_deref() else {
+            return Err(ServerError::Validation(format!(
+                "{target_desc} `find_and_replace` requires non-empty `find`"
+            )));
+        };
+        let use_regex = params.use_regex.unwrap_or(false);
+        unbak_policy::validate_find_and_replace_params(
+            find,
+            params.replace.as_deref().unwrap_or(""),
+            use_regex,
+        )
+        .map_err(|reason| ServerError::Validation(format!("{target_desc} {reason}")))?;
     }
 
     Ok(())
@@ -5464,13 +5752,16 @@ const fn semi_structured_leaf_action(
         ColumnAction::CsvMask => SemiStructuredLeafAction::CsvMask,
         ColumnAction::CharacterScramble => SemiStructuredLeafAction::CharacterScramble,
         ColumnAction::RegexMask => SemiStructuredLeafAction::RegexMask,
+        ColumnAction::FindAndReplace => SemiStructuredLeafAction::FindAndReplace,
         ColumnAction::Noise => SemiStructuredLeafAction::Noise,
         ColumnAction::Constant => SemiStructuredLeafAction::Constant,
         ColumnAction::Categorical => SemiStructuredLeafAction::Categorical,
         ColumnAction::CustomCategorical => SemiStructuredLeafAction::CustomCategorical,
         ColumnAction::SequentialInteger => SemiStructuredLeafAction::SequentialInteger,
         ColumnAction::RandomNumber => SemiStructuredLeafAction::RandomNumber,
-        ColumnAction::Template => SemiStructuredLeafAction::Template,
+        ColumnAction::Template | ColumnAction::Algebraic | ColumnAction::CrossTableSum => {
+            SemiStructuredLeafAction::Template
+        }
     }
 }
 
@@ -7838,6 +8129,11 @@ pub fn validate_custom_transform_preset(
         return Err(ServerError::Validation(
             "transform preset action `regex_mask` requires `transform_params.regex_rules` with at least one regex rule".to_owned(),
         ));
+    } else if action == ColumnAction::FindAndReplace {
+        return Err(ServerError::Validation(
+            "transform preset action `find_and_replace` requires non-empty `transform_params.find`"
+                .to_owned(),
+        ));
     } else if action == ColumnAction::CustomCategorical {
         return Err(ServerError::Validation(
             "transform preset action `custom_categorical` requires `transform_params.values` with at least one category value".to_owned(),
@@ -7849,6 +8145,14 @@ pub fn validate_custom_transform_preset(
     } else if action == ColumnAction::Template {
         return Err(ServerError::Validation(
             "transform preset action `template` requires `transform_params.template`".to_owned(),
+        ));
+    } else if action == ColumnAction::Algebraic {
+        return Err(ServerError::Validation(
+            "transform preset action `algebraic` requires `transform_params.expression`".to_owned(),
+        ));
+    } else if action == ColumnAction::CrossTableSum {
+        return Err(ServerError::Validation(
+            "transform preset action `cross_table_sum` requires `transform_params.child_table` and `transform_params.child_column`".to_owned(),
         ));
     }
     Ok(())
@@ -10737,6 +11041,9 @@ mod tests {
             regex_rules: None,
             replace_all: None,
             on_no_match: None,
+            find: None,
+            replace: None,
+            use_regex: None,
             noise_mode: None,
             scale: None,
             min: None,
@@ -10757,6 +11064,15 @@ mod tests {
             preserve_quotes: None,
             index_rules: None,
             default_rule: None,
+            expression: None,
+            algebraic_on_null: None,
+            on_divide_by_zero: None,
+            child_table: None,
+            child_column: None,
+            child_key_columns: None,
+            parent_key_columns: None,
+            foreign_key_name: None,
+            on_empty_group: None,
         };
 
         // For JsonMask, peel off each preceding disallowed group in exact precedence order.
@@ -10957,6 +11273,78 @@ mod tests {
             )
             .is_ok()
         );
+
+        // find_and_replace: requires non-empty find, validates regex when use_regex is true,
+        // allows empty replace, and is forbidden on sensitive labels in lower-env.
+        assert!(
+            validate_custom_transform_preset(
+                "FindAndReplace Missing Params",
+                "desc",
+                ColumnAction::FindAndReplace,
+                None,
+                None,
+            )
+            .is_err()
+        );
+        assert!(
+            validate_custom_transform_preset(
+                "FindAndReplace Empty Find",
+                "desc",
+                ColumnAction::FindAndReplace,
+                None,
+                Some(&TransformParams {
+                    find: Some(String::new()),
+                    replace: Some("staging".to_owned()),
+                    use_regex: Some(false),
+                    ..Default::default()
+                }),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_custom_transform_preset(
+                "FindAndReplace Invalid Regex",
+                "desc",
+                ColumnAction::FindAndReplace,
+                None,
+                Some(&TransformParams {
+                    find: Some("[unclosed".to_owned()),
+                    replace: Some("staging".to_owned()),
+                    use_regex: Some(true),
+                    ..Default::default()
+                }),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_custom_transform_preset(
+                "FindAndReplace Valid Literal",
+                "desc",
+                ColumnAction::FindAndReplace,
+                None,
+                Some(&TransformParams {
+                    find: Some("prod.example.test".to_owned()),
+                    replace: Some(String::new()),
+                    use_regex: Some(false),
+                    ..Default::default()
+                }),
+            )
+            .is_ok()
+        );
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+            ClassificationLabel::Secret,
+        ] {
+            assert!(is_lower_env_action_forbidden(
+                label,
+                ColumnAction::FindAndReplace
+            ));
+        }
+        assert!(!is_lower_env_action_forbidden(
+            ClassificationLabel::Confidential,
+            ColumnAction::FindAndReplace
+        ));
 
         // lower-env rejects on_no_match: keep on phi.direct.
         let mut unsafe_fallback = valid_regex_params.clone();
@@ -11218,6 +11606,7 @@ mod tests {
                 ColumnAction::Keep,
                 ColumnAction::Generalize,
                 ColumnAction::Cast,
+                ColumnAction::FindAndReplace,
                 ColumnAction::Noise,
                 ColumnAction::Categorical,
             ]
@@ -11231,6 +11620,7 @@ mod tests {
                 ColumnAction::Keep,
                 ColumnAction::Generalize,
                 ColumnAction::Cast,
+                ColumnAction::FindAndReplace,
                 ColumnAction::Noise,
                 ColumnAction::Categorical,
             ]
@@ -11245,6 +11635,7 @@ mod tests {
                 ColumnAction::Redact,
                 ColumnAction::Generalize,
                 ColumnAction::Cast,
+                ColumnAction::FindAndReplace,
                 ColumnAction::Noise,
                 ColumnAction::Categorical,
             ]

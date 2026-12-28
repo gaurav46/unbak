@@ -257,7 +257,7 @@ describe('PolicyColumnGrid column comments and filter', () => {
     // Non-forbidden sensitive column links its action select to the blockedHint via aria-describedby.
     const ssnRow = ssnSelect.closest('[role="row"]') as HTMLElement;
     const ssnHint = within(ssnRow).getByText(
-      /blocked in lower-env: keep, generalize, cast, noise, categorical/i,
+      /blocked in lower-env: keep, generalize, cast, find_and_replace, noise, categorical/i,
     );
     expect(ssnSelect).toHaveAttribute('aria-describedby', ssnHint.id);
 

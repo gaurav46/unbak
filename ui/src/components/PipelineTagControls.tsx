@@ -27,6 +27,7 @@ import { useListRemovalFocus } from '../lib/useDismissFocusRestore';
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 import {
   ActionButton,
+  CheckboxGroup,
   FieldError,
   FormErrorSummary,
   OutlinedButton,
@@ -34,6 +35,7 @@ import {
 } from './FormControls';
 import { LiveStatusRegion } from './LiveStatusRegion';
 import { ModalDialog } from './ModalDialog';
+import { ScrollableRegion } from './ScrollableRegion';
 
 export const MAX_PIPELINE_TAG_NAME_LEN = 40;
 export const MAX_TAGS_PER_PIPELINE = 10;
@@ -272,6 +274,7 @@ export function InlinePipelineTagPicker({
   const triggerRef = useRef<HTMLButtonElement | null>(null);
   const searchInputRef = useRef<HTMLInputElement | null>(null);
   const popoverId = useId();
+  const limitNoticeId = `${popoverId}-limit`;
 
   const assignedIds = useMemo(() => assignedTags.map((t) => t.id), [assignedTags]);
   const assignedSet = useMemo(() => new Set(assignedIds), [assignedIds]);
@@ -407,9 +410,18 @@ export function InlinePipelineTagPicker({
             </div>
           </div>
 
-          <div className="max-h-52 overflow-y-auto p-1.5">
+          <ScrollableRegion
+            axis="y"
+            ariaLabel={`Tags for ${pipelineName}`}
+            className="max-h-52 p-1.5"
+          >
             {filteredTags.length > 0 && (
-              <div className="space-y-0.5">
+              <CheckboxGroup
+                legend={`Assign tags (${assignedIds.length}/${MAX_TAGS_PER_PIPELINE})`}
+                srOnlyLegend
+                aria-describedby={atLimit ? limitNoticeId : undefined}
+                className="space-y-0.5"
+              >
                 {filteredTags.map((tag) => {
                   const checked = assignedSet.has(tag.id);
                   const blockedByLimit = !checked && atLimit;
@@ -430,6 +442,7 @@ export function InlinePipelineTagPicker({
                         checked={checked}
                         disabled={blockedByLimit}
                         aria-disabled={isUpdating ? 'true' : undefined}
+                        aria-describedby={blockedByLimit ? limitNoticeId : undefined}
                         onChange={() => {
                           if (isUpdating || blockedByLimit) return;
                           void handleToggle(tag.id);
@@ -444,7 +457,7 @@ export function InlinePipelineTagPicker({
                     </label>
                   );
                 })}
-              </div>
+              </CheckboxGroup>
             )}
 
             <div role="status" aria-live="polite" aria-atomic="true">
@@ -454,7 +467,7 @@ export function InlinePipelineTagPicker({
                 </p>
               )}
             </div>
-          </div>
+          </ScrollableRegion>
 
           {canQuickCreate && (
             <div className="border-t border-slate-200 bg-slate-50/70 p-2.5 space-y-2">
@@ -485,6 +498,7 @@ export function InlinePipelineTagPicker({
           <div role="status" aria-live="polite" aria-atomic="true">
             {atLimit && (
               <div
+                id={limitNoticeId}
                 data-testid={`pipeline-tag-limit-notice-${pipelineId}`}
                 className="mx-2 my-1.5 flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50/80 px-2.5 py-2 text-[11px] text-amber-900"
               >

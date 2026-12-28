@@ -21,6 +21,7 @@
 
 use arrow_array::Array;
 
+pub mod algebraic;
 pub mod categorical;
 pub mod character_scramble;
 mod composite_string;
@@ -30,6 +31,7 @@ pub mod date_shift;
 pub mod entity;
 pub mod error;
 pub mod fake;
+pub mod find_and_replace;
 pub mod noise;
 mod path_automaton;
 pub mod random_number;
@@ -41,6 +43,7 @@ pub mod template;
 pub mod tokenize;
 pub mod transform;
 
+pub use algebraic::evaluate_algebraic_array;
 pub use categorical::{
     CategoricalPartitionStats, CategoricalProfile, CategoricalProfiler, WeightedCategoryTable,
     categorical_array, categorical_array_partitioned, custom_categorical_array,
@@ -62,6 +65,9 @@ pub use error::{DeidError, Result};
 pub use fake::fake_array_with_link_group;
 #[cfg(any(test, feature = "test-support"))]
 pub use fake::{generate_fake, generate_fake_opt};
+pub use find_and_replace::{
+    CompiledFindAndReplacePlan, find_and_replace_array, find_and_replace_array_compiled,
+};
 pub use noise::noise_array;
 pub use random_number::random_number_array;
 pub use redact::{
@@ -81,6 +87,7 @@ pub use template::{
 };
 pub use tokenize::{tokenize_array, tokenize_str};
 pub use transform::DeidTransform;
+pub use unbak_policy::AGGREGATE_INJECTED_METADATA_KEY;
 
 pub(crate) fn downcast<'a, T: 'static>(
     arr: &'a dyn Array,

@@ -11,8 +11,7 @@
 //! and control-plane privacy reporting (which surfaces all inherited, overridden, and conflicting
 //! columns without short-circuiting).
 
-use std::collections::btree_map::Entry;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use unbak_core::{TableId, TableMeta};
 
@@ -323,190 +322,287 @@ pub fn is_propagatable_pk_rule(rule: &ColumnRule) -> bool {
     PropagatableGenerator::from_column_rule(rule).is_some()
 }
 
-#[derive(Debug, Clone)]
-struct PropagatedOrigin {
-    source_table: TableId,
-    source_column: String,
-    generator: PropagatableGenerator,
+struct ColumnNode<'a> {
+    table: &'a TableId,
+    column: &'a str,
+    col: &'a FkPropagationColumn,
 }
 
-/// Run the shared fixed-point foreign-key propagation engine without short-circuiting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PropagatedOriginRef<'a> {
+    source_node: usize,
+    generator: &'a PropagatableGenerator,
+}
+
+struct OutgoingEdge<'a> {
+    child_node: usize,
+    edge: &'a FkPropagationEdge,
+}
+
+enum NodeStatus<'a> {
+    Inherited,
+    Overridden,
+    DiamondConflict {
+        first_source_node: usize,
+        second_source_node: usize,
+    },
+    ExplicitRuleConflict {
+        child_rule_label: &'a str,
+        parent_rule_label: &'static str,
+    },
+}
+
+struct NodeOutcome<'a> {
+    status: NodeStatus<'a>,
+    source_node: usize,
+    edge: &'a FkPropagationEdge,
+    generator: &'a PropagatableGenerator,
+}
+
+struct PropagationState<'a> {
+    nodes: Vec<ColumnNode<'a>>,
+    active_origin: Vec<Option<PropagatedOriginRef<'a>>>,
+    resolved_gen: Vec<Option<&'a PropagatableGenerator>>,
+    outcomes: Vec<Option<NodeOutcome<'a>>>,
+    conflict_order_nodes: Vec<usize>,
+    worklist: VecDeque<usize>,
+    in_queue: Vec<bool>,
+}
+
+/// Run the shared linear worklist foreign-key propagation engine without short-circuiting.
 ///
 /// Filters `input.tables` to active row-emitting tables ([`TableMode::emits_source_rows`]),
-/// filters `input.edges` to edges between active tables minus `input.cycle_break_edges`, seeds
-/// propagatable generators, and iterates to a fixed point bounded by `edges.len().saturating_add(2)`
-/// while recording every `Inherited`, `Overridden`, and `Conflict` outcome.
+/// filters `input.edges` to edges between active tables minus `input.cycle_break_edges`, indexes
+/// outgoing edges by parent column in input order, seeds propagatable generators in `BTreeMap`
+/// order, and drains a deterministic FIFO worklist in linear time while recording every
+/// `Inherited`, `Overridden`, and `Conflict` outcome.
 #[must_use]
 pub fn propagate_fk_diagnostics(input: &FkPropagationInput) -> FkPropagationDiagnostics {
-    let mut active_tables: BTreeMap<TableId, BTreeMap<String, &FkPropagationColumn>> =
+    let mut active_tables: BTreeMap<&TableId, BTreeMap<&str, &FkPropagationColumn>> =
         BTreeMap::new();
     for table in &input.tables {
         if !table.mode.emits_source_rows() {
             continue;
         }
-        let cols = table.columns.iter().map(|c| (c.name.clone(), c)).collect();
-        active_tables.insert(table.table.clone(), cols);
+        let cols = table.columns.iter().map(|c| (c.name.as_str(), c)).collect();
+        active_tables.insert(&table.table, cols);
     }
 
-    let active_edges: Vec<&FkPropagationEdge> = input
-        .edges
+    let cycle_break_refs: HashSet<(&TableId, &str)> = input
+        .cycle_break_edges
         .iter()
-        .filter(|edge| {
-            active_tables.contains_key(&edge.child_table)
-                && active_tables.contains_key(&edge.parent_table)
-                && !input
-                    .cycle_break_edges
-                    .contains(&(edge.child_table.clone(), edge.constraint_name.clone()))
-        })
+        .map(|(table, constraint)| (table, constraint.as_str()))
         .collect();
 
-    if active_edges.is_empty() {
+    let total_cols: usize = active_tables.values().map(BTreeMap::len).sum();
+    let mut nodes = Vec::with_capacity(total_cols);
+    let mut node_index: HashMap<(&TableId, &str), usize> = HashMap::with_capacity(total_cols);
+    for (table, cols) in &active_tables {
+        for (column, col) in cols {
+            let idx = nodes.len();
+            nodes.push(ColumnNode { table, column, col });
+            node_index.insert((table, column), idx);
+        }
+    }
+
+    let num_nodes = nodes.len();
+    let mut adjacency: Vec<Vec<OutgoingEdge<'_>>> = (0..num_nodes).map(|_| Vec::new()).collect();
+    let mut has_active_edge = false;
+    for edge in &input.edges {
+        if !active_tables.contains_key(&edge.child_table)
+            || !active_tables.contains_key(&edge.parent_table)
+            || cycle_break_refs.contains(&(&edge.child_table, edge.constraint_name.as_str()))
+        {
+            continue;
+        }
+        has_active_edge = true;
+        for (child_col, parent_col) in &edge.column_pairs {
+            let Some(&parent_node) = node_index.get(&(&edge.parent_table, parent_col.as_str()))
+            else {
+                continue;
+            };
+            let Some(&child_node) = node_index.get(&(&edge.child_table, child_col.as_str())) else {
+                // Deny-by-default (ADR 0006): never auto-add unlisted columns.
+                continue;
+            };
+            if matches!(nodes[child_node].col.rule, FkColumnRuleState::Drop) {
+                continue;
+            }
+            adjacency[parent_node].push(OutgoingEdge { child_node, edge });
+        }
+    }
+
+    if !has_active_edge {
         return FkPropagationDiagnostics::default();
     }
 
-    let mut active_rules: BTreeMap<(TableId, String), PropagatedOrigin> = BTreeMap::new();
-    for (table_id, cols) in &active_tables {
-        for (col_name, col) in cols {
-            if let FkColumnRuleState::Propagatable(generator) = &col.rule {
-                active_rules.insert(
-                    (table_id.clone(), col_name.clone()),
-                    PropagatedOrigin {
-                        source_table: table_id.clone(),
-                        source_column: col_name.clone(),
-                        generator: generator.clone(),
-                    },
-                );
-            }
+    let mut state = PropagationState {
+        nodes,
+        active_origin: vec![None; num_nodes],
+        resolved_gen: vec![None; num_nodes],
+        outcomes: (0..num_nodes).map(|_| None).collect(),
+        conflict_order_nodes: Vec::new(),
+        worklist: VecDeque::new(),
+        in_queue: vec![false; num_nodes],
+    };
+
+    for node_id in 0..num_nodes {
+        if let FkColumnRuleState::Propagatable(generator) = &state.nodes[node_id].col.rule {
+            state.active_origin[node_id] = Some(PropagatedOriginRef {
+                source_node: node_id,
+                generator,
+            });
+            state.worklist.push_back(node_id);
+            state.in_queue[node_id] = true;
         }
     }
 
-    let mut diagnostics = FkPropagationDiagnostics::default();
-    let mut resolved_gen: BTreeMap<(TableId, String), PropagatableGenerator> = BTreeMap::new();
-    let max_iterations = active_edges.len().saturating_add(2);
-
-    for _ in 0..max_iterations {
-        let mut changed = false;
-        for edge in &active_edges {
-            for (child_col, parent_col) in &edge.column_pairs {
-                let Some(parent_origin) = active_rules
-                    .get(&(edge.parent_table.clone(), parent_col.clone()))
-                    .cloned()
-                else {
-                    continue;
-                };
-                if apply_diagnostic_edge(
-                    edge,
-                    child_col,
-                    &parent_origin,
-                    &active_tables,
-                    &mut active_rules,
-                    &mut resolved_gen,
-                    &mut diagnostics,
-                ) {
-                    changed = true;
-                }
-            }
-        }
-        if !changed {
-            break;
+    while let Some(parent_node) = state.worklist.pop_front() {
+        state.in_queue[parent_node] = false;
+        let Some(parent_origin) = state.active_origin[parent_node] else {
+            continue;
+        };
+        for outgoing in &adjacency[parent_node] {
+            apply_diagnostic_edge(outgoing, parent_origin, &mut state);
         }
     }
 
-    diagnostics
+    materialize_diagnostics(&state)
 }
 
-fn apply_diagnostic_edge(
-    edge: &FkPropagationEdge,
-    child_col: &str,
-    parent_origin: &PropagatedOrigin,
-    active_tables: &BTreeMap<TableId, BTreeMap<String, &FkPropagationColumn>>,
-    active_rules: &mut BTreeMap<(TableId, String), PropagatedOrigin>,
-    resolved_gen: &mut BTreeMap<(TableId, String), PropagatableGenerator>,
-    diagnostics: &mut FkPropagationDiagnostics,
-) -> bool {
-    let Some(child_cols) = active_tables.get(&edge.child_table) else {
-        return false;
-    };
-    let Some(child_col_entry) = child_cols.get(child_col).copied() else {
-        // Deny-by-default (ADR 0006): never auto-add unlisted columns.
-        return false;
-    };
+fn apply_diagnostic_edge<'a>(
+    outgoing: &OutgoingEdge<'a>,
+    parent_origin: PropagatedOriginRef<'a>,
+    state: &mut PropagationState<'a>,
+) {
+    let child_node = outgoing.child_node;
+    let child_col_entry = state.nodes[child_node].col;
     if matches!(child_col_entry.rule, FkColumnRuleState::Drop) {
-        return false;
+        return;
     }
-
-    let child_key = (edge.child_table.clone(), child_col.to_owned());
 
     if child_col_entry.fk_override {
-        if let Entry::Vacant(entry) = diagnostics.outcomes.entry(child_key) {
-            entry.insert(FkPropagationOutcome {
-                status: FkPropagationStatus::Overridden,
-                source_table: parent_origin.source_table.clone(),
-                source_column: parent_origin.source_column.clone(),
-                constraint_name: edge.constraint_name.clone(),
-                is_virtual: edge.is_virtual,
-                generator: parent_origin.generator.clone(),
+        if state.outcomes[child_node].is_none() {
+            state.outcomes[child_node] = Some(NodeOutcome {
+                status: NodeStatus::Overridden,
+                source_node: parent_origin.source_node,
+                edge: outgoing.edge,
+                generator: parent_origin.generator,
             });
-            return true;
         }
-        return false;
+        return;
     }
 
-    if let Some(prev_gen) = resolved_gen.get(&child_key) {
-        if *prev_gen != parent_origin.generator
-            && let Some(entry) = diagnostics.outcomes.get_mut(&child_key)
-            && !matches!(entry.status, FkPropagationStatus::Conflict(_))
+    if let Some(prev_gen) = state.resolved_gen[child_node] {
+        if prev_gen != parent_origin.generator
+            && let Some(entry) = state.outcomes[child_node].as_mut()
+            && !matches!(
+                entry.status,
+                NodeStatus::DiamondConflict { .. } | NodeStatus::ExplicitRuleConflict { .. }
+            )
         {
-            entry.status = FkPropagationStatus::Conflict(FkPropagationConflict::Diamond {
-                first_parent_table: entry.source_table.clone(),
-                first_parent_column: entry.source_column.clone(),
-                second_parent_table: parent_origin.source_table.clone(),
-                second_parent_column: parent_origin.source_column.clone(),
-            });
-            diagnostics.conflict_order.push(child_key);
-            return true;
+            entry.status = NodeStatus::DiamondConflict {
+                first_source_node: entry.source_node,
+                second_source_node: parent_origin.source_node,
+            };
+            state.conflict_order_nodes.push(child_node);
         }
-        return false;
+        return;
     }
 
     let status = match &child_col_entry.rule {
-        FkColumnRuleState::Keep => FkPropagationStatus::Inherited,
-        FkColumnRuleState::Propagatable(child_gen) if *child_gen == parent_origin.generator => {
-            FkPropagationStatus::Inherited
+        FkColumnRuleState::Keep => NodeStatus::Inherited,
+        FkColumnRuleState::Propagatable(child_gen) if child_gen == parent_origin.generator => {
+            NodeStatus::Inherited
         }
-        FkColumnRuleState::Propagatable(child_gen) => {
-            FkPropagationStatus::Conflict(FkPropagationConflict::ExplicitRule {
-                child_rule_label: child_gen.rule_label().to_owned(),
-                parent_rule_label: parent_origin.generator.rule_label().to_owned(),
-            })
-        }
-        FkColumnRuleState::Other { label } => {
-            FkPropagationStatus::Conflict(FkPropagationConflict::ExplicitRule {
-                child_rule_label: label.clone(),
-                parent_rule_label: parent_origin.generator.rule_label().to_owned(),
-            })
-        }
-        FkColumnRuleState::Drop => return false,
+        FkColumnRuleState::Propagatable(child_gen) => NodeStatus::ExplicitRuleConflict {
+            child_rule_label: child_gen.rule_label(),
+            parent_rule_label: parent_origin.generator.rule_label(),
+        },
+        FkColumnRuleState::Other { label } => NodeStatus::ExplicitRuleConflict {
+            child_rule_label: label.as_str(),
+            parent_rule_label: parent_origin.generator.rule_label(),
+        },
+        FkColumnRuleState::Drop => return,
     };
 
-    if matches!(status, FkPropagationStatus::Inherited) {
-        active_rules.insert(child_key.clone(), parent_origin.clone());
+    if matches!(status, NodeStatus::Inherited) {
+        let origin_changed = state.active_origin[child_node] != Some(parent_origin);
+        state.active_origin[child_node] = Some(parent_origin);
+        if origin_changed && !state.in_queue[child_node] {
+            state.worklist.push_back(child_node);
+            state.in_queue[child_node] = true;
+        }
     } else {
-        diagnostics.conflict_order.push(child_key.clone());
+        state.conflict_order_nodes.push(child_node);
     }
-    resolved_gen.insert(child_key.clone(), parent_origin.generator.clone());
-    diagnostics.outcomes.insert(
-        child_key,
-        FkPropagationOutcome {
-            status,
-            source_table: parent_origin.source_table.clone(),
-            source_column: parent_origin.source_column.clone(),
-            constraint_name: edge.constraint_name.clone(),
-            is_virtual: edge.is_virtual,
-            generator: parent_origin.generator.clone(),
-        },
-    );
-    true
+    state.resolved_gen[child_node] = Some(parent_origin.generator);
+    state.outcomes[child_node] = Some(NodeOutcome {
+        status,
+        source_node: parent_origin.source_node,
+        edge: outgoing.edge,
+        generator: parent_origin.generator,
+    });
+}
+
+fn materialize_diagnostics(state: &PropagationState<'_>) -> FkPropagationDiagnostics {
+    let mut outcomes = BTreeMap::new();
+    for (node_id, maybe_outcome) in state.outcomes.iter().enumerate() {
+        let Some(outcome) = maybe_outcome else {
+            continue;
+        };
+        let node = &state.nodes[node_id];
+        let source = &state.nodes[outcome.source_node];
+        let status = match outcome.status {
+            NodeStatus::Inherited => FkPropagationStatus::Inherited,
+            NodeStatus::Overridden => FkPropagationStatus::Overridden,
+            NodeStatus::DiamondConflict {
+                first_source_node,
+                second_source_node,
+            } => {
+                let first = &state.nodes[first_source_node];
+                let second = &state.nodes[second_source_node];
+                FkPropagationStatus::Conflict(FkPropagationConflict::Diamond {
+                    first_parent_table: first.table.clone(),
+                    first_parent_column: first.column.to_owned(),
+                    second_parent_table: second.table.clone(),
+                    second_parent_column: second.column.to_owned(),
+                })
+            }
+            NodeStatus::ExplicitRuleConflict {
+                child_rule_label,
+                parent_rule_label,
+            } => FkPropagationStatus::Conflict(FkPropagationConflict::ExplicitRule {
+                child_rule_label: child_rule_label.to_owned(),
+                parent_rule_label: parent_rule_label.to_owned(),
+            }),
+        };
+        outcomes.insert(
+            (node.table.clone(), node.column.to_owned()),
+            FkPropagationOutcome {
+                status,
+                source_table: source.table.clone(),
+                source_column: source.column.to_owned(),
+                constraint_name: outcome.edge.constraint_name.clone(),
+                is_virtual: outcome.edge.is_virtual,
+                generator: outcome.generator.clone(),
+            },
+        );
+    }
+
+    let conflict_order = state
+        .conflict_order_nodes
+        .iter()
+        .map(|&node_id| {
+            let node = &state.nodes[node_id];
+            (node.table.clone(), node.column.to_owned())
+        })
+        .collect();
+
+    FkPropagationDiagnostics {
+        outcomes,
+        conflict_order,
+    }
 }
 
 /// Propagate deterministic primary-key generators across all active row-emitting tables
@@ -598,15 +694,42 @@ pub(crate) fn propagate_fk_rules(
         .iter()
         .map(|(id, tp)| (id.clone(), (*tp).clone()))
         .collect();
-    let mut inheritance: BTreeMap<(TableId, String), ResolvedFkInheritance> = BTreeMap::new();
+    let inheritance =
+        apply_inherited_outcomes(diagnostics.outcomes, policy_tables, &mut effective_tables);
 
-    for ((child_table, child_col), outcome) in diagnostics.outcomes {
+    Ok(FkPropagationResult {
+        effective_tables,
+        inheritance,
+    })
+}
+
+fn apply_inherited_outcomes(
+    outcomes: BTreeMap<(TableId, String), FkPropagationOutcome>,
+    policy_tables: &BTreeMap<TableId, &TablePolicy>,
+    effective_tables: &mut BTreeMap<TableId, TablePolicy>,
+) -> BTreeMap<(TableId, String), ResolvedFkInheritance> {
+    let mut inheritance: BTreeMap<(TableId, String), ResolvedFkInheritance> = BTreeMap::new();
+    let mut current_table: Option<TableId> = None;
+    let mut current_col_indices: HashMap<&str, usize> = HashMap::new();
+
+    for ((child_table, child_col), outcome) in outcomes {
         if outcome.status != FkPropagationStatus::Inherited {
             continue;
         }
         let rule = outcome.generator.to_column_rule();
-        if let Some(tp) = effective_tables.get_mut(&child_table)
-            && let Some(col_policy) = tp.columns.iter_mut().find(|c| c.name == child_col)
+        if current_table.as_ref() != Some(&child_table) {
+            current_col_indices.clear();
+            if let Some(orig_tp) = policy_tables.get(&child_table) {
+                current_col_indices.reserve(orig_tp.columns.len());
+                for (idx, col) in orig_tp.columns.iter().enumerate() {
+                    current_col_indices.entry(col.name.as_str()).or_insert(idx);
+                }
+            }
+            current_table = Some(child_table.clone());
+        }
+        if let Some(&col_idx) = current_col_indices.get(child_col.as_str())
+            && let Some(tp) = effective_tables.get_mut(&child_table)
+            && let Some(col_policy) = tp.columns.get_mut(col_idx)
             && col_policy.rule == ColumnRule::Keep
         {
             col_policy.rule = rule.clone();
@@ -623,10 +746,7 @@ pub(crate) fn propagate_fk_rules(
         );
     }
 
-    Ok(FkPropagationResult {
-        effective_tables,
-        inheritance,
-    })
+    inheritance
 }
 
 fn conflict_to_policy_error(
@@ -683,6 +803,7 @@ const fn rule_kind_label(rule: &ColumnRule) -> &'static str {
         ColumnRule::HtmlMask { .. } => "html_mask",
         ColumnRule::CsvMask { .. } => "csv_mask",
         ColumnRule::RegexMask { .. } => "regex_mask",
+        ColumnRule::FindAndReplace { .. } => "find_and_replace",
         ColumnRule::Noise { .. } => "noise",
         ColumnRule::Constant { .. } => "constant",
         ColumnRule::Categorical { .. } => "categorical",
@@ -690,6 +811,8 @@ const fn rule_kind_label(rule: &ColumnRule) -> &'static str {
         ColumnRule::SequentialInteger { .. } => "sequential_integer",
         ColumnRule::RandomNumber { .. } => "random_number",
         ColumnRule::Template { .. } => "template",
+        ColumnRule::Algebraic { .. } => "algebraic",
+        ColumnRule::CrossTableSum { .. } => "cross_table_sum",
     }
 }
 
@@ -1091,5 +1214,306 @@ mod tests {
         };
         assert!(is_propagatable_pk_rule(&blank_consistent_with));
         assert!(PropagatableGenerator::from_column_rule(&blank_consistent_with).is_some());
+    }
+
+    #[test]
+    fn deep_reverse_ordered_chain_propagates_root_origin_transitively() {
+        let depth = 250;
+        let generator = PropagatableGenerator::tokenize(Some("root_key"), true);
+        let mut tables = Vec::with_capacity(depth);
+        for idx in 0..depth {
+            let rule = if idx == 0 {
+                FkColumnRuleState::Propagatable(generator.clone())
+            } else {
+                FkColumnRuleState::Keep
+            };
+            tables.push(table(
+                &TableId::new("dbo", format!("t_{idx:03}")),
+                TableMode::DeIdentify,
+                vec![col("id", rule, false)],
+            ));
+        }
+
+        // Reverse edge order: worst-case for naive fixed-point loops.
+        let mut edges = Vec::with_capacity(depth - 1);
+        for idx in (1..depth).rev() {
+            edges.push(edge(
+                &TableId::new("dbo", format!("t_{idx:03}")),
+                &TableId::new("dbo", format!("t_{:03}", idx - 1)),
+                &format!("fk_{idx:03}"),
+                false,
+                &[("id", "id")],
+            ));
+        }
+
+        let diag = propagate_fk_diagnostics(&FkPropagationInput {
+            tables,
+            edges,
+            cycle_break_edges: BTreeSet::new(),
+        });
+
+        assert_eq!(diag.outcomes.len(), depth - 1);
+        assert_eq!(diag.conflict_order, Vec::new());
+        let root = TableId::new("dbo", "t_000");
+        for idx in 1..depth {
+            let key = (TableId::new("dbo", format!("t_{idx:03}")), "id".to_owned());
+            let outcome = &diag.outcomes[&key];
+            assert_eq!(outcome.status, FkPropagationStatus::Inherited);
+            assert_eq!(outcome.source_table, root);
+            assert_eq!(outcome.source_column, "id");
+            assert_eq!(outcome.generator, generator);
+        }
+    }
+
+    #[test]
+    fn unbroken_cycles_and_self_loops_terminate_cleanly() {
+        let a = TableId::new("dbo", "cycle_a");
+        let b = TableId::new("dbo", "cycle_b");
+        let c = TableId::new("dbo", "cycle_c");
+        let generator = PropagatableGenerator::tokenize(Some("cycle_key"), false);
+
+        let input = FkPropagationInput {
+            tables: vec![
+                table(
+                    &a,
+                    TableMode::DeIdentify,
+                    vec![col(
+                        "id",
+                        FkColumnRuleState::Propagatable(generator.clone()),
+                        false,
+                    )],
+                ),
+                table(
+                    &b,
+                    TableMode::DeIdentify,
+                    vec![col("id", FkColumnRuleState::Keep, false)],
+                ),
+                table(
+                    &c,
+                    TableMode::DeIdentify,
+                    vec![col("id", FkColumnRuleState::Keep, false)],
+                ),
+            ],
+            edges: vec![
+                edge(&b, &a, "fk_b_a", false, &[("id", "id")]),
+                edge(&c, &b, "fk_c_b", false, &[("id", "id")]),
+                edge(&a, &c, "fk_a_c", false, &[("id", "id")]),
+                edge(&a, &a, "fk_a_self", false, &[("id", "id")]),
+            ],
+            cycle_break_edges: BTreeSet::new(),
+        };
+
+        let diag = propagate_fk_diagnostics(&input);
+        assert_eq!(diag.conflict_order, Vec::new());
+        for tbl in [&a, &b, &c] {
+            let outcome = &diag.outcomes[&(tbl.clone(), "id".to_owned())];
+            assert_eq!(outcome.status, FkPropagationStatus::Inherited);
+            assert_eq!(outcome.source_table, a);
+            assert_eq!(outcome.source_column, "id");
+            assert_eq!(outcome.generator, generator);
+        }
+    }
+
+    #[test]
+    fn diamond_conflicts_preserve_deterministic_first_parent_attribution_and_order() {
+        let p1 = TableId::new("dbo", "alpha_parent");
+        let p2 = TableId::new("dbo", "beta_parent");
+        let child = TableId::new("dbo", "child");
+        let gen1 = PropagatableGenerator::tokenize(Some("key_alpha"), false);
+        let gen2 = PropagatableGenerator::tokenize(Some("key_beta"), false);
+
+        let input = FkPropagationInput {
+            tables: vec![
+                table(
+                    &p2,
+                    TableMode::DeIdentify,
+                    vec![col(
+                        "id",
+                        FkColumnRuleState::Propagatable(gen2.clone()),
+                        false,
+                    )],
+                ),
+                table(
+                    &p1,
+                    TableMode::DeIdentify,
+                    vec![col(
+                        "id",
+                        FkColumnRuleState::Propagatable(gen1.clone()),
+                        false,
+                    )],
+                ),
+                table(
+                    &child,
+                    TableMode::DeIdentify,
+                    vec![
+                        col("col_first", FkColumnRuleState::Keep, false),
+                        col("col_second", FkColumnRuleState::Keep, false),
+                    ],
+                ),
+            ],
+            edges: vec![
+                edge(
+                    &child,
+                    &p1,
+                    "fk_p1",
+                    false,
+                    &[("col_first", "id"), ("col_second", "id")],
+                ),
+                edge(
+                    &child,
+                    &p2,
+                    "fk_p2",
+                    false,
+                    &[("col_first", "id"), ("col_second", "id")],
+                ),
+            ],
+            cycle_break_edges: BTreeSet::new(),
+        };
+
+        let diag = propagate_fk_diagnostics(&input);
+        assert_eq!(
+            diag.conflict_order,
+            vec![
+                (child.clone(), "col_first".to_owned()),
+                (child.clone(), "col_second".to_owned()),
+            ]
+        );
+        for col_name in ["col_first", "col_second"] {
+            let outcome = &diag.outcomes[&(child.clone(), col_name.to_owned())];
+            assert_eq!(outcome.source_table, p1);
+            assert_eq!(outcome.generator, gen1);
+            assert_eq!(
+                outcome.status,
+                FkPropagationStatus::Conflict(FkPropagationConflict::Diamond {
+                    first_parent_table: p1.clone(),
+                    first_parent_column: "id".to_owned(),
+                    second_parent_table: p2.clone(),
+                    second_parent_column: "id".to_owned(),
+                })
+            );
+        }
+    }
+
+    fn build_wide_table_fixture(
+        parent_id: &TableId,
+        child_id: &TableId,
+        filler_count: usize,
+        fk_count: usize,
+        parent_rule: &ColumnRule,
+    ) -> (TablePolicy, TablePolicy, TableMeta, TableMeta) {
+        use crate::model::ColumnPolicy;
+        use unbak_core::{ColumnMeta, ForeignKeyMeta};
+        use unbak_types::{LogicalType, NativeType};
+
+        let make_col_policy = |name: String, rule: ColumnRule| ColumnPolicy {
+            name,
+            rule,
+            fk_override: false,
+            entity_override: None,
+            comment: None,
+        };
+        let make_col_meta = |name: String, ordinal: usize, is_primary_key: bool| ColumnMeta {
+            name,
+            ordinal: u32::try_from(ordinal).expect("ordinal fits u32"),
+            native_type: NativeType::new("bigint"),
+            logical_type: LogicalType::Int64,
+            nullable: false,
+            is_primary_key,
+        };
+
+        let mut parent_cols = Vec::with_capacity(fk_count);
+        let mut parent_meta_cols = Vec::with_capacity(fk_count);
+        let mut child_cols = Vec::with_capacity(filler_count + fk_count);
+        let mut child_meta_cols = Vec::with_capacity(filler_count + fk_count);
+        let mut fk_child_cols = Vec::with_capacity(fk_count);
+        let mut fk_parent_cols = Vec::with_capacity(fk_count);
+
+        for idx in 0..filler_count {
+            let name = format!("attr_{idx:03}");
+            child_cols.push(make_col_policy(name.clone(), ColumnRule::Keep));
+            child_meta_cols.push(make_col_meta(name, idx, false));
+        }
+
+        for idx in 0..fk_count {
+            let p_name = format!("pk_{idx:02}");
+            let c_name = format!("fk_{idx:02}");
+            parent_cols.push(make_col_policy(p_name.clone(), parent_rule.clone()));
+            parent_meta_cols.push(make_col_meta(p_name.clone(), idx, idx == 0));
+            child_cols.push(make_col_policy(c_name.clone(), ColumnRule::Keep));
+            child_meta_cols.push(make_col_meta(c_name.clone(), filler_count + idx, false));
+            fk_child_cols.push(c_name);
+            fk_parent_cols.push(p_name);
+        }
+
+        let make_table_policy = |table: &TableId, columns| TablePolicy {
+            table: table.clone(),
+            mode: TableMode::DeIdentify,
+            incremental: None,
+            entity_binding: None,
+            extra_entity_keys: BTreeMap::new(),
+            columns,
+            row_rules: vec![],
+        };
+
+        let parent_tp = make_table_policy(parent_id, parent_cols);
+        let child_tp = make_table_policy(child_id, child_cols);
+        let parent_meta = TableMeta {
+            id: parent_id.clone(),
+            columns: parent_meta_cols,
+            primary_key: vec!["pk_00".to_owned()],
+            foreign_keys: vec![],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let child_meta = TableMeta {
+            id: child_id.clone(),
+            columns: child_meta_cols,
+            primary_key: vec![],
+            foreign_keys: vec![ForeignKeyMeta {
+                name: "fk_child_wide_parent".to_owned(),
+                columns: fk_child_cols,
+                referenced_table: parent_id.clone(),
+                referenced_columns: fk_parent_cols,
+            }],
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        (parent_tp, child_tp, parent_meta, child_meta)
+    }
+
+    #[test]
+    fn wide_table_propagate_fk_rules_updates_all_inherited_columns_via_index_map() {
+        let parent_id = TableId::new("dbo", "parent_wide");
+        let child_id = TableId::new("dbo", "child_wide");
+        let fk_count = 64usize;
+        let filler_count = 200usize;
+        let parent_rule = ColumnRule::Tokenize {
+            key_ref: "wide_key".to_owned(),
+            format_preserving: true,
+        };
+
+        let (parent_tp, child_tp, parent_meta, child_meta) =
+            build_wide_table_fixture(&parent_id, &child_id, filler_count, fk_count, &parent_rule);
+
+        let policy_tables = BTreeMap::from([
+            (parent_id.clone(), &parent_tp),
+            (child_id.clone(), &child_tp),
+        ]);
+        let catalog_map = BTreeMap::from([
+            (parent_id.clone(), &parent_meta),
+            (child_id.clone(), &child_meta),
+        ]);
+
+        let res = propagate_fk_rules(&policy_tables, &catalog_map, &[], &BTreeSet::new())
+            .expect("wide table propagation should succeed");
+
+        assert_eq!(res.inheritance.len(), fk_count);
+        let eff_child = &res.effective_tables[&child_id];
+        for col in eff_child.columns.iter().take(filler_count) {
+            assert_eq!(col.rule, ColumnRule::Keep);
+        }
+        for col in eff_child.columns.iter().skip(filler_count) {
+            assert_eq!(col.rule, parent_rule);
+        }
     }
 }

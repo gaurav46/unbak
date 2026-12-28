@@ -1598,12 +1598,14 @@ async fn catalog_doc_classification_review_and_sample_unmask_emit_typed_route_co
     use unbak_server::{NewClassificationSuggestion, RealtimeEventRouteContext};
 
     let srv = spawn_test_server().await;
+    let steward_password = format!("steward-{}", Uuid::new_v4());
+    let approver_password = format!("approver-{}", Uuid::new_v4());
     let steward = srv
         .store
         .create_user(NewUser {
             username: "ws.steward".to_owned(),
             display_name: "WS Steward".to_owned(),
-            password_hash: hash_password(&secret_string("steward-pass-123")).expect("hash"),
+            password_hash: hash_password(&secret_string(&steward_password)).expect("hash"),
             roles: vec![Role::DataSteward],
         })
         .await
@@ -1613,14 +1615,14 @@ async fn catalog_doc_classification_review_and_sample_unmask_emit_typed_route_co
         .create_user(NewUser {
             username: "ws.approver".to_owned(),
             display_name: "WS Approver".to_owned(),
-            password_hash: hash_password(&secret_string("approver-pass-123")).expect("hash"),
+            password_hash: hash_password(&secret_string(&approver_password)).expect("hash"),
             roles: vec![Role::Approver],
         })
         .await
         .expect("create approver");
 
-    let steward_tok = login(&srv.app, "ws.steward", "steward-pass-123").await;
-    let approver_tok = login(&srv.app, "ws.approver", "approver-pass-123").await;
+    let steward_tok = login(&srv.app, "ws.steward", &steward_password).await;
+    let approver_tok = login(&srv.app, "ws.approver", &approver_password).await;
 
     let admin_actor = AuthUser::interactive(
         srv.store

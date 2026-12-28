@@ -39,6 +39,7 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   csv_mask: 'CSV Mask',
   character_scramble: 'Character Scramble',
   regex_mask: 'Regex Mask',
+  find_and_replace: 'Find and Replace',
   noise: 'Noise',
   constant: 'Constant',
   categorical: 'Categorical',
@@ -46,6 +47,8 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   sequential_integer: 'Sequential Integer',
   random_number: 'Random Number',
   template: 'Template',
+  algebraic: 'Algebraic',
+  cross_table_sum: 'Cross-Table Sum',
 };
 
 const TABLE_MODE_LABELS: Record<TableMode, string> = {
