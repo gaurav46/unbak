@@ -4368,6 +4368,9 @@ fn build_schemas() -> Value {
                     ]
                 },
                 "max_partitions": { "type": ["integer", "null"], "minimum": 1, "maximum": 10000 },
+                "differential_privacy": { "type": ["boolean", "null"] },
+                "dp_epsilon": { "type": ["number", "null"], "minimum": 0.1, "maximum": 10.0 },
+                "dp_min_category_count": { "type": ["integer", "null"], "minimum": 2, "maximum": 10000 },
                 "template": { "type": ["string", "null"], "maxLength": 4096 },
                 "on_null_reference": { "oneOf": [ref_schema("NullReferenceBehavior"), { "type": "null" }] }
             }
@@ -5123,6 +5126,26 @@ fn build_schemas() -> Value {
         }),
     );
     add(
+        "CategoricalDpPreviewSummary",
+        json!({
+            "type": "object",
+            "required": [
+                "total_categories",
+                "suppressed_categories",
+                "surviving_categories",
+                "min_category_count",
+                "unsuitable"
+            ],
+            "properties": {
+                "total_categories": { "type": "integer", "minimum": 0 },
+                "suppressed_categories": { "type": "integer", "minimum": 0 },
+                "surviving_categories": { "type": "integer", "minimum": 0 },
+                "min_category_count": { "type": "integer", "minimum": 2, "maximum": 10000 },
+                "unsuitable": { "type": "boolean" }
+            }
+        }),
+    );
+    add(
         "ColumnPreviewResult",
         json!({
             "type": "object",
@@ -5147,7 +5170,8 @@ fn build_schemas() -> Value {
                 "samples": { "type": "array", "items": ref_schema("PreviewSamplePair") },
                 "dropped": { "type": "boolean" },
                 "warnings": { "type": "array", "items": { "type": "string" } },
-                "partition_summary": { "anyOf": [ref_schema("CategoricalPartitionPreviewSummary"), { "type": "null" }] }
+                "partition_summary": { "anyOf": [ref_schema("CategoricalPartitionPreviewSummary"), { "type": "null" }] },
+                "dp_summary": { "anyOf": [ref_schema("CategoricalDpPreviewSummary"), { "type": "null" }] }
             }
         }),
     );

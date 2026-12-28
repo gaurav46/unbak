@@ -208,6 +208,7 @@ import {
   ensureMockPqc,
   GENESIS_AUDIT_HASH,
   getLowerEnvForbiddenActions,
+  isLowerEnvActionForbiddenWithParams,
   hasFullAdminPermissions,
   MOCK_ID_KIND,
   nextAuditId,
@@ -7535,45 +7536,97 @@ export const handlers: HttpHandler[] = [
       const partitionBy = colRule?.transform_params?.partition_by?.filter(
         (c) => c.trim().length > 0,
       );
-      if (colRule?.action !== 'categorical' || !partitionBy || partitionBy.length === 0) {
+      const dpEnabled =
+        colRule?.action === 'categorical' &&
+        colRule.transform_params?.differential_privacy === true;
+      const hasPartition =
+        colRule?.action === 'categorical' && Boolean(partitionBy && partitionBy.length > 0);
+      if (!hasPartition && !dpEnabled) {
         return colRes;
       }
-      const maxPartitions = colRule.transform_params?.max_partitions ?? 1024;
-      const counts = new Map<string, number>();
-      for (const row of sourceRows) {
-        const keyParts = partitionBy.map((partCol) => {
-          const val = row[partCol];
-          return val === undefined || val === null ? '\0NULL' : `\x01${val.length}:${val}`;
-        });
-        const tupleKey = keyParts.join('|');
-        counts.set(tupleKey, (counts.get(tupleKey) ?? 0) + 1);
-      }
-      let largest = 0;
-      let smallest = counts.size > 0 ? Number.MAX_SAFE_INTEGER : 0;
-      for (const count of counts.values()) {
-        if (count > largest) largest = count;
-        if (count < smallest) smallest = count;
-      }
-      const observedPartitions = counts.size;
       const warnings = [...colRes.warnings];
-      if (observedPartitions > maxPartitions) {
-        warnings.push(
-          `categorical partition limit exceeded on column \`${colRes.column}\` (max_partitions = ${maxPartitions})`,
-        );
-      } else if (observedPartitions * 10 >= maxPartitions * 8) {
-        warnings.push(
-          `preview observed ${observedPartitions} of ${maxPartitions} max_partitions on column \`${colRes.column}\`; consider reducing partition columns or increasing max_partitions`,
-        );
+      let nextCol: ColumnPreviewResult = colRes;
+
+      if (hasPartition && partitionBy) {
+        const maxPartitions = colRule.transform_params?.max_partitions ?? 1024;
+        const counts = new Map<string, number>();
+        for (const row of sourceRows) {
+          const keyParts = partitionBy.map((partCol) => {
+            const val = row[partCol];
+            return val === undefined || val === null ? '\0NULL' : `\x01${val.length}:${val}`;
+          });
+          const tupleKey = keyParts.join('|');
+          counts.set(tupleKey, (counts.get(tupleKey) ?? 0) + 1);
+        }
+        let largest = 0;
+        let smallest = counts.size > 0 ? Number.MAX_SAFE_INTEGER : 0;
+        for (const count of counts.values()) {
+          if (count > largest) largest = count;
+          if (count < smallest) smallest = count;
+        }
+        const observedPartitions = counts.size;
+        if (observedPartitions > maxPartitions) {
+          warnings.push(
+            `categorical partition limit exceeded on column \`${colRes.column}\` (max_partitions = ${maxPartitions})`,
+          );
+        } else if (observedPartitions * 10 >= maxPartitions * 8) {
+          warnings.push(
+            `preview observed ${observedPartitions} of ${maxPartitions} max_partitions on column \`${colRes.column}\`; consider reducing partition columns or increasing max_partitions`,
+          );
+        }
+        nextCol = {
+          ...nextCol,
+          partition_summary: {
+            observed_partitions: observedPartitions,
+            max_partitions: maxPartitions,
+            largest_group_size: largest,
+            smallest_group_size: smallest,
+          },
+        };
       }
+
+      if (dpEnabled) {
+        const minCategoryCount = colRule.transform_params?.dp_min_category_count ?? 15;
+        const valueCounts = new Map<string, number>();
+        for (const row of sourceRows) {
+          const val = row[colRes.column];
+          if (val !== undefined && val !== null) {
+            valueCounts.set(val, (valueCounts.get(val) ?? 0) + 1);
+          }
+        }
+        let suppressedCategories = 0;
+        let survivingCategories = 0;
+        for (const count of valueCounts.values()) {
+          if (count < minCategoryCount) {
+            suppressedCategories += 1;
+          } else {
+            survivingCategories += 1;
+          }
+        }
+        const totalCategories = suppressedCategories + survivingCategories;
+        const unsuitable =
+          totalCategories > 0 &&
+          (survivingCategories === 0 || suppressedCategories * 2 > totalCategories);
+        if (unsuitable) {
+          warnings.push(
+            `differential privacy suppressed ${suppressedCategories} of ${totalCategories} observed categories on column \`${colRes.column}\` (min_category_count = ${minCategoryCount}); consider \`tokenize\`, \`fake\`, or \`custom_categorical\` for high-cardinality columns`,
+          );
+        }
+        nextCol = {
+          ...nextCol,
+          dp_summary: {
+            suppressed_categories: suppressedCategories,
+            surviving_categories: survivingCategories,
+            total_categories: totalCategories,
+            min_category_count: minCategoryCount,
+            unsuitable,
+          },
+        };
+      }
+
       return {
-        ...colRes,
+        ...nextCol,
         warnings,
-        partition_summary: {
-          observed_partitions: observedPartitions,
-          max_partitions: maxPartitions,
-          largest_group_size: largest,
-          smallest_group_size: smallest,
-        },
       };
     });
 
@@ -7646,6 +7699,7 @@ export const handlers: HttpHandler[] = [
             action: ColumnAction;
             classification: ClassificationLabel | null;
             comment: string | null;
+            transform_params?: TransformParams | null;
           }
         >;
       }
@@ -7653,13 +7707,19 @@ export const handlers: HttpHandler[] = [
     for (const t of resolvedDefinition.tables) {
       const colMap = new Map<
         string,
-        { action: ColumnAction; classification: ClassificationLabel | null; comment: string | null }
+        {
+          action: ColumnAction;
+          classification: ClassificationLabel | null;
+          comment: string | null;
+          transform_params?: TransformParams | null;
+        }
       >();
       for (const c of t.columns) {
         colMap.set(c.column, {
           action: c.action,
           classification: c.classification ?? null,
           comment: c.comment?.trim() || null,
+          transform_params: c.transform_params ?? null,
         });
       }
       tableRules.set(`${t.schema_name}.${t.table_name}`, {
@@ -7812,7 +7872,12 @@ export const handlers: HttpHandler[] = [
 
         const isForbiddenInLowerEnv =
           effectiveAction !== null &&
-          getLowerEnvForbiddenActions(policy.environment, effectiveLabel).includes(effectiveAction);
+          isLowerEnvActionForbiddenWithParams(
+            policy.environment,
+            effectiveLabel,
+            effectiveAction,
+            activeRule?.transform_params,
+          );
         if (
           emitsSourceRows &&
           (effectiveAction === null || effectiveAction === 'keep' || isForbiddenInLowerEnv)

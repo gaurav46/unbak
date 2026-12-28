@@ -858,4 +858,66 @@ describe('parsePolicyImportJson', () => {
       expect(tooLong.error).toMatch(/at most 500 characters/i);
     }
   });
+
+  it('validates categorical Differential Privacy parameters on JSON import', () => {
+    const valid = parsePolicyImportJson(
+      JSON.stringify({
+        tables: [
+          {
+            schema_name: 'dbo',
+            table_name: 'Patients',
+            columns: [
+              {
+                column: 'diagnosis_category',
+                action: 'categorical',
+                classification: 'phi.direct',
+                transform_params: {
+                  differential_privacy: true,
+                  dp_epsilon: 1.0,
+                  dp_min_category_count: 15,
+                },
+              },
+            ],
+          },
+        ],
+      }),
+    );
+    expect(valid.ok).toBe(true);
+    if (valid.ok) {
+      expect(valid.definition.tables[0]?.columns[0]?.transform_params).toEqual({
+        differential_privacy: true,
+        dp_epsilon: 1.0,
+        dp_min_category_count: 15,
+      });
+    }
+
+    const rejectedCases = [
+      { differential_privacy: false, dp_epsilon: 1.0 },
+      { dp_min_category_count: 15 },
+      { differential_privacy: true, dp_epsilon: 0.05 },
+      { differential_privacy: true, dp_epsilon: 10.5 },
+      { differential_privacy: true, dp_min_category_count: 1 },
+      { differential_privacy: true, dp_min_category_count: 10001 },
+    ];
+    for (const badParams of rejectedCases) {
+      const res = parsePolicyImportJson(
+        JSON.stringify({
+          tables: [
+            {
+              schema_name: 'dbo',
+              table_name: 'Patients',
+              columns: [
+                {
+                  column: 'diagnosis_category',
+                  action: 'categorical',
+                  transform_params: badParams,
+                },
+              ],
+            },
+          ],
+        }),
+      );
+      expect(res.ok).toBe(false);
+    }
+  });
 });

@@ -46,7 +46,10 @@ import type {
   UserProfile,
   WorkspaceSmtpSettings,
 } from '../api/types';
-import { getLowerEnvForbiddenActions } from '../lib/lowerEnvGuardrails';
+import {
+  getLowerEnvForbiddenActions,
+  isLowerEnvActionForbiddenWithParams,
+} from '../lib/lowerEnvGuardrails';
 import { PQC_KEM_ALGORITHM, PQC_SIG_ALGORITHM, sha256Hex } from '../lib/pqcCommon';
 import {
   generateMlDsa65Keypair,
@@ -1483,7 +1486,7 @@ function version(
 // Validation mirrored from the server (crates/unbak-server/src/store.rs validate_policy_definition)
 // ---------------------------------------------------------------------------------------------
 
-export { getLowerEnvForbiddenActions };
+export { getLowerEnvForbiddenActions, isLowerEnvActionForbiddenWithParams };
 
 export function validateTransformParams(
   action: ColumnAction,
@@ -1523,7 +1526,10 @@ export function validateTransformParams(
   const hasCategorical =
     params.max_categories !== undefined ||
     params.partition_by !== undefined ||
-    params.max_partitions !== undefined;
+    params.max_partitions !== undefined ||
+    params.differential_privacy !== undefined ||
+    params.dp_epsilon !== undefined ||
+    params.dp_min_category_count !== undefined;
   const hasCustomCategorical = params.values !== undefined;
   const hasRegexMask =
     params.regex_rules !== undefined ||
@@ -1655,7 +1661,30 @@ export function validateTransformParams(
     }
   }
   if (hasCategorical && action !== 'categorical') {
-    return `${context}: categorical parameters (\`max_categories\`, \`partition_by\`, \`max_partitions\`) are only valid for action \`categorical\`, not \`${action}\``;
+    return `${context}: categorical parameters (\`max_categories\`, \`partition_by\`, \`max_partitions\`, \`differential_privacy\`, \`dp_epsilon\`, \`dp_min_category_count\`) are only valid for action \`categorical\`, not \`${action}\``;
+  }
+  if (
+    params.differential_privacy !== true &&
+    ((params.dp_epsilon !== undefined && params.dp_epsilon !== null) ||
+      (params.dp_min_category_count !== undefined && params.dp_min_category_count !== null))
+  ) {
+    return `${context}: \`dp_epsilon\` and \`dp_min_category_count\` require \`differential_privacy: true\``;
+  }
+  if (
+    params.dp_epsilon !== undefined &&
+    params.dp_epsilon !== null &&
+    (!Number.isFinite(params.dp_epsilon) || params.dp_epsilon < 0.1 || params.dp_epsilon > 10.0)
+  ) {
+    return `${context}: \`dp_epsilon\` must be a finite number between 0.1 and 10.0`;
+  }
+  if (
+    params.dp_min_category_count !== undefined &&
+    params.dp_min_category_count !== null &&
+    (!Number.isInteger(params.dp_min_category_count) ||
+      params.dp_min_category_count < 2 ||
+      params.dp_min_category_count > 10000)
+  ) {
+    return `${context}: \`dp_min_category_count\` must be an integer between 2 and 10000`;
   }
   if (
     params.max_partitions !== undefined &&
@@ -1895,7 +1924,14 @@ export function validatePolicyDefinition(
         if (!col.classification) {
           return `lower-env policy requires every selected column to be classified (\`${key}.${col.column}\` is unclassified)`;
         }
-        if (getLowerEnvForbiddenActions(environment, col.classification).includes(col.action)) {
+        if (
+          isLowerEnvActionForbiddenWithParams(
+            environment,
+            col.classification,
+            col.action,
+            col.transform_params,
+          )
+        ) {
           return `lower-env policy forbids \`${col.action}\` on ${col.classification} column \`${key}.${col.column}\``;
         }
       }
@@ -1934,7 +1970,7 @@ export function validatePolicyDefinition(
         if (
           environment === 'lower-env' &&
           label &&
-          getLowerEnvForbiddenActions(environment, label).includes(ov.action)
+          isLowerEnvActionForbiddenWithParams(environment, label, ov.action, ov.transform_params)
         ) {
           return `lower-env row rule forbids \`${ov.action}\` override on ${label} column \`${key}.${colName}\``;
         }

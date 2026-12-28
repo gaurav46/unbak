@@ -23,8 +23,8 @@ use unbak_types::LogicalType;
 use zeroize::Zeroizing;
 
 use crate::categorical::{
-    CategoricalProfile, CategoricalProfiler, CompiledCategoricalPrefixes, WeightedCategoryTable,
-    categorical_array_with_profile, custom_categorical_array_with_table,
+    CategoricalDpConfig, CategoricalProfile, CategoricalProfiler, CompiledCategoricalPrefixes,
+    WeightedCategoryTable, categorical_array_with_profile, custom_categorical_array_with_table,
 };
 use crate::character_scramble::{
     CompiledCharacterScramblePrefixes, ScrambleScratch, character_scramble_array_with_ref,
@@ -185,6 +185,9 @@ impl<'a> BatchDeidContext<'a> {
 struct RegisteredCategoricalProfiler {
     profiler: CategoricalProfiler,
     partition_by: Vec<String>,
+    dp: Option<CategoricalDpConfig>,
+    dp_entity_type: EntityType,
+    dp_key_ref: Option<String>,
 }
 
 /// Arrow-native deterministic de-identification transform executing a compiled
@@ -429,12 +432,24 @@ impl DeidTransform {
 
     /// Finalize accumulated Pass 1 frequency profiles into immutable [`CategoricalProfile`]s for
     /// Pass 2 deterministic resampling inside [`Transform::apply`].
-    pub fn finalize_categorical_profiles(&mut self) {
+    ///
+    /// # Errors
+    /// Returns [`DeidError::RngFailed`] if the OS CSPRNG fails while drawing Laplace noise for an
+    /// unkeyed differentially private categorical column.
+    pub fn finalize_categorical_profiles(&mut self) -> Result<()> {
         let profilers = std::mem::take(&mut self.categorical_profilers);
         for (col_name, entry) in profilers {
-            self.categorical_profiles
-                .insert(col_name, entry.profiler.finish());
+            let profile = if let Some(dp) = entry.dp {
+                let key = entry.dp_key_ref.as_deref().and_then(|kr| self.keys.get(kr));
+                entry
+                    .profiler
+                    .finish_with_dp(&col_name, dp, Some(&entry.dp_entity_type), key)?
+            } else {
+                entry.profiler.finish()
+            };
+            self.categorical_profiles.insert(col_name, profile);
         }
+        Ok(())
     }
 
     fn apply_inner(&self, batch: &RecordBatch) -> Result<RecordBatch> {
@@ -1373,6 +1388,9 @@ impl DeidTransform {
                 max_categories,
                 partition_by,
                 max_partitions,
+                differential_privacy,
+                dp_epsilon,
+                dp_min_category_count,
                 ..
             } => {
                 let key_ctx = self.resolve_optional_consistent_key_context(
@@ -1418,7 +1436,25 @@ impl DeidTransform {
                         src_arr.as_ref(),
                         &src_part_arrays,
                     )?;
-                    owned_profile = profiler.finish();
+                    owned_profile = if *differential_privacy {
+                        let dp = CategoricalDpConfig {
+                            epsilon: dp_epsilon.map_or(
+                                unbak_policy::DEFAULT_CATEGORICAL_DP_EPSILON,
+                                unbak_policy::FiniteF64::get,
+                            ),
+                            min_category_count: dp_min_category_count
+                                .unwrap_or(unbak_policy::DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT),
+                        };
+                        let dp_key = if *consistent { key_ctx.key } else { None };
+                        profiler.finish_with_dp(
+                            &col_plan.name,
+                            dp,
+                            Some(key_ctx.entity_type),
+                            dp_key,
+                        )?
+                    } else {
+                        profiler.finish()
+                    };
                     &owned_profile
                 };
                 let precompiled = match compiled_column_hmac {
@@ -1845,21 +1881,38 @@ fn register_categorical_profiler(
     profilers: &mut BTreeMap<String, RegisteredCategoricalProfiler>,
     column: &str,
     rule: &ColumnRule,
+    entity_type: &EntityType,
 ) {
     if let ColumnRule::Categorical {
+        consistent,
+        key_ref,
         max_categories,
         partition_by,
         max_partitions,
+        differential_privacy,
+        dp_epsilon,
+        dp_min_category_count,
         ..
     } = rule
     {
         let cap = max_categories.unwrap_or(DEFAULT_MAX_CATEGORICAL_DISTINCT);
         let max_parts = max_partitions.unwrap_or(DEFAULT_MAX_CATEGORICAL_PARTITIONS);
+        let dp = differential_privacy.then(|| CategoricalDpConfig {
+            epsilon: dp_epsilon.map_or(
+                unbak_policy::DEFAULT_CATEGORICAL_DP_EPSILON,
+                unbak_policy::FiniteF64::get,
+            ),
+            min_category_count: dp_min_category_count
+                .unwrap_or(unbak_policy::DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT),
+        });
         profilers
             .entry(column.to_owned())
             .or_insert_with(|| RegisteredCategoricalProfiler {
                 profiler: CategoricalProfiler::new_partitioned(cap, max_parts),
                 partition_by: partition_by.clone(),
+                dp,
+                dp_entity_type: entity_type.clone(),
+                dp_key_ref: if *consistent { key_ref.clone() } else { None },
             });
     }
 }
@@ -2135,7 +2188,7 @@ fn compile_base_column_plans<'a>(
             &col_plan.name,
             &col_plan.rule,
         )?);
-        register_categorical_profiler(categorical_profilers, &col_plan.name, &col_plan.rule);
+        register_categorical_profiler(categorical_profilers, &col_plan.name, &col_plan.rule, ent);
     }
 
     Ok((
@@ -2238,7 +2291,7 @@ fn compile_conditional_rules(
             &cond.column,
             &cond.rule,
         )?);
-        register_categorical_profiler(categorical_profilers, &cond.column, &cond.rule);
+        register_categorical_profiler(categorical_profilers, &cond.column, &cond.rule, ent);
     }
 
     Ok((
@@ -5260,6 +5313,9 @@ mod tests {
                             max_categories: Some(16),
                             partition_by: Vec::new(),
                             max_partitions: None,
+                            differential_privacy: false,
+                            dp_epsilon: None,
+                            dp_min_category_count: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -5320,7 +5376,9 @@ mod tests {
         .expect("batch");
 
         xform.profile_batch(&batch).expect("profile");
-        xform.finalize_categorical_profiles();
+        xform
+            .finalize_categorical_profiles()
+            .expect("finalize categorical profiles");
         let (_out, stats) = xform.apply_inner_with_stats(&batch).expect("apply");
         assert_eq!(stats.custom_categorical_runtime_compiles, 0);
         assert_eq!(
@@ -5441,6 +5499,9 @@ mod tests {
                             max_categories: None,
                             partition_by: Vec::new(),
                             max_partitions: None,
+                            differential_privacy: false,
+                            dp_epsilon: None,
+                            dp_min_category_count: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -5569,7 +5630,9 @@ mod tests {
 
         xform.profile_batch(&batch1).expect("profile batch1");
         xform.profile_batch(&batch2).expect("profile batch2");
-        xform.finalize_categorical_profiles();
+        xform
+            .finalize_categorical_profiles()
+            .expect("finalize categorical profiles");
 
         let out1 = xform.apply(batch1).expect("apply batch1");
         let out2 = xform.apply(batch2).expect("apply batch2");
@@ -6271,6 +6334,9 @@ mod tests {
                     consistent_with: None,
                     partition_by: Vec::new(),
                     max_partitions: None,
+                    differential_privacy: false,
+                    dp_epsilon: None,
+                    dp_min_category_count: None,
                 },
             ),
             ColumnPolicy::new(
@@ -6753,7 +6819,9 @@ mod tests {
 
         let b0 = make_keyed_hmac_batch(&schema, 0);
         transform.profile_batch(&b0).unwrap();
-        transform.finalize_categorical_profiles();
+        transform
+            .finalize_categorical_profiles()
+            .expect("finalize categorical profiles");
 
         let mut profiler = CategoricalProfiler::new(16);
         profiler
@@ -7285,6 +7353,9 @@ mod tests {
                             consistent_with: None,
                             partition_by: vec!["department".into()],
                             max_partitions: Some(16),
+                            differential_privacy: false,
+                            dp_epsilon: None,
+                            dp_min_category_count: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -7296,6 +7367,9 @@ mod tests {
                             consistent_with: None,
                             partition_by: vec!["hidden_band".into()],
                             max_partitions: Some(16),
+                            differential_privacy: false,
+                            dp_epsilon: None,
+                            dp_min_category_count: None,
                         },
                     ),
                 ],
@@ -7367,7 +7441,9 @@ mod tests {
 
         transform.profile_batch(&batch1).unwrap();
         transform.profile_batch(&batch2).unwrap();
-        transform.finalize_categorical_profiles();
+        transform
+            .finalize_categorical_profiles()
+            .expect("finalize categorical profiles");
 
         // Pass 2: output schema must drop `hidden_band`.
         let out1 = transform.apply(batch1.clone()).unwrap();
@@ -7441,6 +7517,9 @@ mod tests {
                             consistent_with: None,
                             partition_by: vec!["department".into()],
                             max_partitions: Some(2),
+                            differential_privacy: false,
+                            dp_epsilon: None,
+                            dp_min_category_count: None,
                         },
                     ),
                 ],

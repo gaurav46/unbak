@@ -56,6 +56,10 @@ pub const DOMAIN_CATEGORICAL: &[u8] = b"unbak:categorical:v1";
 /// Domain-separation tag for cross-column keyed deterministic categorical resampling (`consistent_with`).
 pub const DOMAIN_CATEGORICAL_REF: &[u8] = b"unbak:categorical-ref:v1";
 
+/// Domain-separation tag for keyed deterministic Laplace noise in differentially private
+/// categorical profiling.
+pub const DOMAIN_CATEGORICAL_DP: &[u8] = b"unbak:categorical-dp:v1";
+
 /// Domain-separation tag for keyed deterministic custom categorical weighted sampling.
 pub const DOMAIN_CUSTOM_CATEGORICAL: &[u8] = b"unbak:custom-categorical:v1";
 

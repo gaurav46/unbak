@@ -29,7 +29,7 @@ use zeroize::Zeroizing;
 use crate::csprng::CsprngStream;
 use crate::downcast;
 use crate::entity::{
-    DOMAIN_CATEGORICAL, DOMAIN_CATEGORICAL_REF, DOMAIN_CUSTOM_CATEGORICAL,
+    DOMAIN_CATEGORICAL, DOMAIN_CATEGORICAL_DP, DOMAIN_CATEGORICAL_REF, DOMAIN_CUSTOM_CATEGORICAL,
     DOMAIN_CUSTOM_CATEGORICAL_REF, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG, EntityKeyColumn,
     FramedHmacPrefix,
 };
@@ -137,6 +137,59 @@ pub struct CategoricalPartitionStats {
     pub largest_group_size: u64,
     /// Row count of the smallest observed partition group.
     pub smallest_group_size: u64,
+}
+
+/// Summary statistics for differentially private [`CategoricalProfile`] rare-category suppression.
+///
+/// Contains only counts (never raw category strings or cell values).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct CategoricalDpStats {
+    /// Total distinct non-null categories observed across all partitions before suppression.
+    pub total_categories: usize,
+    /// Distinct categories dropped because their observed count was below `min_category_count`.
+    pub suppressed_categories: usize,
+    /// Distinct categories surviving suppression (`count >= min_category_count`).
+    pub surviving_categories: usize,
+}
+
+/// Differential privacy parameters applied when finalizing a [`CategoricalProfiler`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CategoricalDpConfig {
+    /// Privacy budget `epsilon` (`scale = 1.0 / epsilon`).
+    pub epsilon: f64,
+    /// Minimum observed count per partition required for a category to survive suppression.
+    pub min_category_count: usize,
+}
+
+/// Draw a Laplace(0, `scale`) sample from a uniform 64-bit integer using the top 53 bits of
+/// IEEE 754 precision, avoiding endpoints `±0.5` so `ln(1 - 2|u|)` is always finite.
+#[expect(clippy::cast_precision_loss)]
+fn sample_laplace_from_u64(bits: u64, scale: f64) -> f64 {
+    let top53 = bits >> 11;
+    let p = (top53 as f64 + 0.5) / ((1_u64 << 53) as f64);
+    let u = p - 0.5;
+    -scale * u.signum() * (1.0 - 2.0 * u.abs()).ln()
+}
+
+/// Perturb an observed category count with additive Laplace noise and clamp negative weights to 0.
+#[expect(
+    clippy::cast_precision_loss,
+    clippy::cast_possible_truncation,
+    clippy::cast_sign_loss
+)]
+fn apply_laplace_noise_to_count(count: u64, laplace: f64) -> u64 {
+    let noisy = (count as f64) + laplace;
+    if !noisy.is_finite() || noisy <= 0.0 {
+        return 0;
+    }
+    let rounded = noisy.round();
+    if rounded <= 0.0 {
+        0
+    } else if rounded >= u64::MAX as f64 {
+        u64::MAX
+    } else {
+        rounded as u64
+    }
 }
 
 #[derive(Clone, Default)]
@@ -359,7 +412,126 @@ impl CategoricalProfiler {
                 largest_group_size,
                 smallest_group_size,
             },
+            dp_stats: None,
         }
+    }
+
+    /// Finalize accumulated counts into a differentially private [`CategoricalProfile`]:
+    ///
+    /// - Drops categories whose observed count within a partition is strictly below
+    ///   `config.min_category_count`.
+    /// - Adds calibrated Laplace noise (`scale = 1.0 / config.epsilon`) to surviving counts and
+    ///   clamps negative weights to zero.
+    /// - Uses a domain-separated HMAC-SHA256 seed (`DOMAIN_CATEGORICAL_DP`) when `key` is `Some`
+    ///   (`consistent == true`), or a zeroized OS-seeded [`CsprngStream`] when `key` is `None`.
+    /// - If every category in a partition is suppressed or clamped to zero weight, the partition's
+    ///   `total_weight` is `0` so Pass 2 resampling emits `NULL` instead of verbatim rare strings.
+    ///
+    /// # Errors
+    /// Returns [`DeidError::RngFailed`] if the OS CSPRNG fails in unkeyed mode.
+    pub fn finish_with_dp(
+        self,
+        column: &str,
+        config: CategoricalDpConfig,
+        entity_type: Option<&EntityType>,
+        key: Option<&SecretBytes>,
+    ) -> Result<CategoricalProfile> {
+        let observed_partitions = self.partitions.len();
+        let mut largest_group_size: u64 = 0;
+        let mut smallest_group_size: u64 = u64::MAX;
+        let mut finalized = HashMap::with_capacity(observed_partitions);
+        let mut total_categories: usize = 0;
+        let mut suppressed_categories: usize = 0;
+        let mut surviving_categories: usize = 0;
+
+        let min_count = u64::try_from(config.min_category_count).unwrap_or(u64::MAX);
+        let scale = 1.0 / config.epsilon;
+
+        let hmac_prefix = key.map(|secret| {
+            let entity_tag = entity_type.map_or("default", EntityType::domain_tag);
+            FramedHmacPrefix::new(secret, DOMAIN_CATEGORICAL_DP)
+                .with_part(entity_tag.as_bytes())
+                .with_part(column.as_bytes())
+        });
+        let mut rng = CsprngStream::default();
+
+        // Sort partitions canonically so noise draws are independent of HashMap iteration order.
+        let mut part_entries: Vec<(Vec<u8>, PartitionAccumulator)> =
+            self.partitions.into_iter().collect();
+        part_entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+
+        for (part_key, acc) in part_entries {
+            largest_group_size = largest_group_size.max(acc.row_count);
+            smallest_group_size = smallest_group_size.min(acc.row_count);
+
+            let mut entries: Vec<(String, u64)> = acc
+                .counts
+                .into_iter()
+                .filter(|&(_, count)| count > 0)
+                .collect();
+            entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
+
+            total_categories = total_categories.saturating_add(entries.len());
+
+            let mut values = Vec::new();
+            let mut cumulative_weights = Vec::new();
+            let mut running: u64 = 0;
+
+            for (val, count) in entries {
+                if count < min_count {
+                    suppressed_categories = suppressed_categories.saturating_add(1);
+                    continue;
+                }
+                surviving_categories = surviving_categories.saturating_add(1);
+
+                let bits = if let Some(prefix) = &hmac_prefix {
+                    let digest = Zeroizing::new(
+                        prefix.finalize_with(&[part_key.as_slice(), val.as_bytes()]),
+                    );
+                    u64::from_be_bytes([
+                        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5],
+                        digest[6], digest[7],
+                    ])
+                } else {
+                    rng.next_u64(column, "categorical_dp")?
+                };
+                let laplace = sample_laplace_from_u64(bits, scale);
+                let noisy_weight = apply_laplace_noise_to_count(count, laplace);
+                if noisy_weight == 0 {
+                    continue;
+                }
+                running = running.saturating_add(noisy_weight);
+                values.push(val);
+                cumulative_weights.push(running);
+            }
+
+            finalized.insert(
+                part_key,
+                SinglePartitionProfile {
+                    values,
+                    cumulative_weights,
+                    total_weight: running,
+                },
+            );
+        }
+
+        if observed_partitions == 0 {
+            smallest_group_size = 0;
+        }
+
+        Ok(CategoricalProfile {
+            partitions: finalized,
+            stats: CategoricalPartitionStats {
+                observed_partitions,
+                largest_group_size,
+                smallest_group_size,
+            },
+            dp_stats: Some(CategoricalDpStats {
+                total_categories,
+                suppressed_categories,
+                surviving_categories,
+            }),
+        })
     }
 }
 
@@ -393,6 +565,7 @@ impl SinglePartitionProfile {
 pub struct CategoricalProfile {
     partitions: HashMap<Vec<u8>, SinglePartitionProfile>,
     stats: CategoricalPartitionStats,
+    dp_stats: Option<CategoricalDpStats>,
 }
 
 impl fmt::Debug for CategoricalProfile {
@@ -440,6 +613,13 @@ impl CategoricalProfile {
     #[must_use]
     pub const fn partition_stats(&self) -> CategoricalPartitionStats {
         self.stats
+    }
+
+    /// Return differential privacy suppression summary statistics when this profile was finalized
+    /// with [`CategoricalProfiler::finish_with_dp`], or `None` for exact frequency profiling.
+    #[must_use]
+    pub const fn dp_stats(&self) -> Option<CategoricalDpStats> {
+        self.dp_stats
     }
 }
 
@@ -1186,6 +1366,9 @@ mod tests {
                             consistent_with: None,
                             partition_by: Vec::new(),
                             max_partitions: None,
+                            differential_privacy: false,
+                            dp_epsilon: None,
+                            dp_min_category_count: None,
                         },
                     ),
                 ],
@@ -1255,7 +1438,9 @@ mod tests {
         // Pass 1: profile both batches.
         xform.profile_batch(&b1).expect("profile b1");
         xform.profile_batch(&b2).expect("profile b2");
-        xform.finalize_categorical_profiles();
+        xform
+            .finalize_categorical_profiles()
+            .expect("finalize categorical profiles");
 
         // Pass 2: transform both batches.
         let out1 = xform.apply(b1).expect("apply b1");
@@ -1677,5 +1862,164 @@ mod tests {
         let rendered = err.to_string();
         assert!(!rendered.contains("SENSITIVE_DEPT"));
         assert!(!rendered.contains("DX_SECRET"));
+    }
+
+    #[test]
+    fn dp_suppresses_rare_categories_and_never_emits_them() {
+        let mut values: Vec<Option<&str>> = Vec::new();
+        for _ in 0..40 {
+            values.push(Some("COMMON_A"));
+        }
+        for _ in 0..30 {
+            values.push(Some("COMMON_B"));
+        }
+        for _ in 0..14 {
+            values.push(Some("RARE_14"));
+        }
+        values.push(Some("UNIQUE_RARE"));
+        values.push(None);
+
+        let arr = StringArray::from(values);
+        let mut profiler = CategoricalProfiler::new(64);
+        profiler
+            .observe_array("diagnosis_category", &arr)
+            .expect("observe");
+        let profile = profiler
+            .finish_with_dp(
+                "diagnosis_category",
+                CategoricalDpConfig {
+                    epsilon: 1.0,
+                    min_category_count: 15,
+                },
+                Some(&EntityType::Patient),
+                None,
+            )
+            .expect("finish_with_dp");
+
+        let dp_stats = profile.dp_stats().expect("dp_stats must be populated");
+        assert_eq!(dp_stats.total_categories, 4);
+        assert_eq!(dp_stats.suppressed_categories, 2);
+        assert_eq!(dp_stats.surviving_categories, 2);
+
+        let out = categorical_array(
+            "diagnosis_category",
+            &arr,
+            &profile,
+            &EntityType::Patient,
+            None,
+            None,
+        )
+        .expect("categorical_array");
+        let out_str = out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+
+        assert!(out_str.is_null(out_str.len() - 1), "NULL must stay NULL");
+        for i in 0..(out_str.len() - 1) {
+            if !out_str.is_null(i) {
+                let v = out_str.value(i);
+                assert_ne!(v, "RARE_14", "rare category below min count leaked");
+                assert_ne!(v, "UNIQUE_RARE", "unique rare category leaked");
+                assert!(v == "COMMON_A" || v == "COMMON_B", "unexpected value: {v}");
+            }
+        }
+    }
+
+    #[test]
+    fn dp_all_suppressed_partition_emits_null() {
+        let diag: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("RARE_X"),
+            Some("RARE_Y"),
+            Some("RARE_Z"),
+        ]));
+        let dept: ArrayRef = Arc::new(StringArray::from(vec![
+            Some("ICU"),
+            Some("ICU"),
+            Some("ICU"),
+        ]));
+
+        let mut profiler = CategoricalProfiler::new_partitioned(64, 16);
+        profiler
+            .observe_array_with_partitions("diagnosis_category", diag.as_ref(), &[dept.as_ref()])
+            .expect("observe");
+        let profile = profiler
+            .finish_with_dp(
+                "diagnosis_category",
+                CategoricalDpConfig {
+                    epsilon: 1.0,
+                    min_category_count: 15,
+                },
+                Some(&EntityType::Patient),
+                None,
+            )
+            .expect("finish_with_dp");
+
+        let dp_stats = profile.dp_stats().expect("dp_stats");
+        assert_eq!(dp_stats.total_categories, 3);
+        assert_eq!(dp_stats.suppressed_categories, 3);
+        assert_eq!(dp_stats.surviving_categories, 0);
+
+        let out = categorical_array_partitioned(
+            "diagnosis_category",
+            diag.as_ref(),
+            &profile,
+            &[dept.as_ref()],
+            &EntityType::Patient,
+            None,
+            None,
+        )
+        .expect("resample");
+        let out_str = out
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .expect("StringArray");
+        for i in 0..out_str.len() {
+            assert!(
+                out_str.is_null(i),
+                "all-suppressed partition row {i} must emit NULL"
+            );
+        }
+    }
+
+    #[test]
+    fn dp_consistent_keyed_mode_is_deterministic() {
+        let mut values = Vec::new();
+        for _ in 0..30 {
+            values.push(Some("CAT_ALPHA"));
+        }
+        for _ in 0..25 {
+            values.push(Some("CAT_BETA"));
+        }
+        for _ in 0..5 {
+            values.push(Some("CAT_RARE"));
+        }
+        let arr = StringArray::from(values);
+        let key = SecretBytes::new(vec![0x42; 32]);
+        let cfg = CategoricalDpConfig {
+            epsilon: 0.5,
+            min_category_count: 15,
+        };
+
+        let run_once = || {
+            let mut profiler = CategoricalProfiler::new(64);
+            profiler.observe_array("dx", &arr).expect("observe");
+            let profile = profiler
+                .finish_with_dp("dx", cfg, Some(&EntityType::Patient), Some(&key))
+                .expect("finish_with_dp");
+            let out =
+                categorical_array("dx", &arr, &profile, &EntityType::Patient, None, Some(&key))
+                    .expect("resample");
+            (profile, out)
+        };
+
+        let (p1, out1) = run_once();
+        let (p2, out2) = run_once();
+        assert_eq!(p1, p2, "keyed DP profile weights must be deterministic");
+        assert_eq!(
+            out1.as_ref(),
+            out2.as_ref(),
+            "keyed DP resampled outputs must be deterministic"
+        );
     }
 }

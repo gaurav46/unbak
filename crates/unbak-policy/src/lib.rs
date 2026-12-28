@@ -31,13 +31,18 @@ pub use fk_propagation::{
 };
 pub use model::{
     ClassificationLabel, ColumnPolicy, ColumnRule, CustomCategoryValue, CycleBreakEdge,
+    DEFAULT_CATEGORICAL_DP_EPSILON, DEFAULT_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
     DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityBinding,
     EntityType, EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode, IncrementalTableConfig,
     IncrementalWriteStrategy, LookupTableMode, MAX_CATEGORICAL_DISTINCT_LIMIT,
-    MAX_CATEGORICAL_PARTITIONS_LIMIT, MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN, NoMatchFallback,
-    NoiseMode, NullReferenceBehavior, OutOfSubsetTableMode, ParseErrorFallback, PathMaskRule,
-    PolicySpec, PolicyState, RegexMaskRule, RowRule, SubsetTarget, SubsettingConfig, TableMode,
-    TablePolicy, VirtualForeignKey, validate_custom_categories, validate_link_group,
+    MAX_CATEGORICAL_DP_EPSILON, MAX_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+    MAX_CATEGORICAL_PARTITIONS_LIMIT, MAX_CUSTOM_CATEGORIES, MAX_LINK_GROUP_LEN,
+    MAX_LOWER_ENV_CATEGORICAL_DP_EPSILON, MIN_CATEGORICAL_DP_EPSILON,
+    MIN_CATEGORICAL_DP_MIN_CATEGORY_COUNT, MIN_LOWER_ENV_CATEGORICAL_DP_MIN_CATEGORY_COUNT,
+    NoMatchFallback, NoiseMode, NullReferenceBehavior, OutOfSubsetTableMode, ParseErrorFallback,
+    PathMaskRule, PolicySpec, PolicyState, RegexMaskRule, RowRule, SubsetTarget, SubsettingConfig,
+    TableMode, TablePolicy, VirtualForeignKey, is_categorical_dp_lower_env_safe,
+    validate_categorical_dp, validate_custom_categories, validate_link_group,
     validate_max_categories, validate_max_partitions,
 };
 pub use path::{

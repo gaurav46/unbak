@@ -3975,12 +3975,15 @@ pub fn has_full_admin_permissions(permissions: &[Permission]) -> bool {
     permissions.contains(&Permission::UsersManage) && permissions.contains(&Permission::RolesManage)
 }
 
-/// Returns `true` when `action` is forbidden for `label` in `lower-env`.
+/// Returns `true` when `action` is unconditionally forbidden for `label` in `lower-env`.
 ///
 /// Mirrors `unbak_policy::PolicyCompiler`'s lower-env guardrails:
-/// - `phi.direct` and `free_text_possible_phi` forbid `keep`, `cast`, `generalize`,
-///   `categorical`, and `noise`.
-/// - `secret` forbids `keep`, `cast`, `redact`, `generalize`, `categorical`, and `noise`.
+/// - `phi.direct` and `free_text_possible_phi` unconditionally forbid `keep`, `cast`, `generalize`,
+///   and `noise` (while `categorical` requires `differential_privacy: true` with
+///   `dp_min_category_count >= 15` and `dp_epsilon <= 2.0`, checked via
+///   [`is_lower_env_action_forbidden_with_params`]).
+/// - `secret` unconditionally forbids `keep`, `cast`, `redact`, `generalize`, `categorical`,
+///   and `noise`.
 pub(crate) const fn is_lower_env_action_forbidden(
     label: ClassificationLabel,
     action: ColumnAction,
@@ -3991,7 +3994,6 @@ pub(crate) const fn is_lower_env_action_forbidden(
             ColumnAction::Keep
                 | ColumnAction::Cast
                 | ColumnAction::Generalize
-                | ColumnAction::Categorical
                 | ColumnAction::Noise
         ),
         ClassificationLabel::Secret => matches!(
@@ -4008,6 +4010,32 @@ pub(crate) const fn is_lower_env_action_forbidden(
         | ClassificationLabel::Confidential
         | ClassificationLabel::Public => false,
     }
+}
+
+/// Returns `true` when `(action, params)` is forbidden for `label` in `lower-env`.
+///
+/// In addition to [`is_lower_env_action_forbidden`], enforces that `categorical` on
+/// `phi.direct` / `free_text_possible_phi` requires `differential_privacy: true` with
+/// `dp_min_category_count >= 15` and `dp_epsilon <= 2.0`.
+pub(crate) fn is_lower_env_action_forbidden_with_params(
+    label: ClassificationLabel,
+    action: ColumnAction,
+    params: Option<&TransformParams>,
+) -> bool {
+    if is_lower_env_action_forbidden(label, action) {
+        return true;
+    }
+    if matches!(
+        label,
+        ClassificationLabel::PhiDirect | ClassificationLabel::FreeTextPossiblePhi
+    ) && action == ColumnAction::Categorical
+    {
+        let dp = params.and_then(|p| p.differential_privacy).unwrap_or(false);
+        let eps = params.and_then(|p| p.dp_epsilon);
+        let min_count = params.and_then(|p| p.dp_min_category_count);
+        return !unbak_policy::is_categorical_dp_lower_env_safe(dp, eps, min_count);
+    }
+    false
 }
 
 /// Return the authoritative list of [`ColumnAction`] values forbidden for a column with `label`
@@ -4165,7 +4193,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                         col.column
                     )));
                 };
-                if is_lower_env_action_forbidden(label, col.action) {
+                if is_lower_env_action_forbidden_with_params(
+                    label,
+                    col.action,
+                    col.transform_params.as_ref(),
+                ) {
                     return Err(ServerError::Validation(format!(
                         "lower-env policy forbids `{}` on {} column `{table_key}.{}`",
                         col.action.as_str(),
@@ -4298,7 +4330,11 @@ pub(crate) fn validate_policy_definition_with_lookup(
                 }
                 if environment == PolicyEnvironment::LowerEnv
                     && let Some(label) = label_opt
-                    && is_lower_env_action_forbidden(label, override_action)
+                    && is_lower_env_action_forbidden_with_params(
+                        label,
+                        override_action,
+                        override_spec.transform_params(),
+                    )
                 {
                     return Err(ServerError::Validation(format!(
                         "lower-env row rule forbids `{}` override on {} column `{table_key}.{col_name}`",
@@ -4525,9 +4561,14 @@ fn validate_table_template_dag(
                     "{desc} cannot reference dropped sibling column `{dep}`"
                 )));
             }
+            let dep_params = table
+                .columns
+                .iter()
+                .find(|c| c.column.trim() == dep)
+                .and_then(|c| c.transform_params.as_ref());
             if environment == PolicyEnvironment::LowerEnv
                 && let Some(label) = dep_label
-                && is_lower_env_action_forbidden(label, dep_action)
+                && is_lower_env_action_forbidden_with_params(label, dep_action, dep_params)
             {
                 return Err(ServerError::Validation(format!(
                     "{desc} cannot reference sibling column `{dep}` ({}) with unsafe lower-env action `{}`",
@@ -4791,8 +4832,11 @@ pub fn validate_transform_params(
             ParamGroup::Categorical,
             (params.max_categories.is_some()
                 || params.partition_by.is_some()
-                || params.max_partitions.is_some())
-            .then_some("max_categories/partition_by/max_partitions"),
+                || params.max_partitions.is_some()
+                || params.differential_privacy.is_some()
+                || params.dp_epsilon.is_some()
+                || params.dp_min_category_count.is_some())
+            .then_some("max_categories/partition_by/max_partitions/differential_privacy"),
         ),
         (
             ParamGroup::CustomCategorical,
@@ -4999,6 +5043,14 @@ pub fn validate_transform_params(
     }
 
     if let Err(reason) = unbak_policy::validate_max_partitions(params.max_partitions) {
+        return Err(ServerError::Validation(format!("{target_desc} {reason}")));
+    }
+
+    if let Err(reason) = unbak_policy::validate_categorical_dp(
+        params.differential_privacy.unwrap_or(false),
+        params.dp_epsilon,
+        params.dp_min_category_count,
+    ) {
         return Err(ServerError::Validation(format!("{target_desc} {reason}")));
     }
 
@@ -10417,6 +10469,9 @@ mod tests {
             max_categories: None,
             partition_by: None,
             max_partitions: None,
+            differential_privacy: None,
+            dp_epsilon: None,
+            dp_min_category_count: None,
             consistent_with: None,
             start: None,
             step: None,
@@ -10884,7 +10939,6 @@ mod tests {
                 ColumnAction::Generalize,
                 ColumnAction::Cast,
                 ColumnAction::Noise,
-                ColumnAction::Categorical,
             ]
         );
         assert_eq!(
@@ -10897,7 +10951,6 @@ mod tests {
                 ColumnAction::Generalize,
                 ColumnAction::Cast,
                 ColumnAction::Noise,
-                ColumnAction::Categorical,
             ]
         );
         assert_eq!(
@@ -10914,6 +10967,59 @@ mod tests {
                 ColumnAction::Categorical,
             ]
         );
+
+        // Parameter-aware lower-env guardrails for `categorical`:
+        // blocked without DP or with weak DP bounds; allowed with DP enabled,
+        // dp_min_category_count >= 15, and dp_epsilon <= 2.0 on phi.direct / free_text_possible_phi;
+        // always blocked on secret.
+        let safe_dp = TransformParams {
+            differential_privacy: Some(true),
+            dp_epsilon: Some(unbak_policy::FiniteF64::new(1.0).expect("finite")),
+            dp_min_category_count: Some(15),
+            ..Default::default()
+        };
+        let high_eps_dp = TransformParams {
+            differential_privacy: Some(true),
+            dp_epsilon: Some(unbak_policy::FiniteF64::new(2.5).expect("finite")),
+            dp_min_category_count: Some(15),
+            ..Default::default()
+        };
+        let low_count_dp = TransformParams {
+            differential_privacy: Some(true),
+            dp_epsilon: Some(unbak_policy::FiniteF64::new(1.0).expect("finite")),
+            dp_min_category_count: Some(10),
+            ..Default::default()
+        };
+        for label in [
+            ClassificationLabel::PhiDirect,
+            ClassificationLabel::FreeTextPossiblePhi,
+        ] {
+            assert!(is_lower_env_action_forbidden_with_params(
+                label,
+                ColumnAction::Categorical,
+                None
+            ));
+            assert!(is_lower_env_action_forbidden_with_params(
+                label,
+                ColumnAction::Categorical,
+                Some(&high_eps_dp)
+            ));
+            assert!(is_lower_env_action_forbidden_with_params(
+                label,
+                ColumnAction::Categorical,
+                Some(&low_count_dp)
+            ));
+            assert!(!is_lower_env_action_forbidden_with_params(
+                label,
+                ColumnAction::Categorical,
+                Some(&safe_dp)
+            ));
+        }
+        assert!(is_lower_env_action_forbidden_with_params(
+            ClassificationLabel::Secret,
+            ColumnAction::Categorical,
+            Some(&safe_dp)
+        ));
 
         for allowed_label in [
             None,

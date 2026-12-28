@@ -42,8 +42,9 @@ pub mod tokenize;
 pub mod transform;
 
 pub use categorical::{
-    CategoricalPartitionStats, CategoricalProfile, CategoricalProfiler, WeightedCategoryTable,
-    categorical_array, categorical_array_partitioned, custom_categorical_array,
+    CategoricalDpConfig, CategoricalDpStats, CategoricalPartitionStats, CategoricalProfile,
+    CategoricalProfiler, WeightedCategoryTable, categorical_array, categorical_array_partitioned,
+    custom_categorical_array,
 };
 pub use character_scramble::{character_scramble_array, character_scramble_str};
 pub use constant::constant_array;
@@ -53,10 +54,10 @@ pub use date_shift::{
     is_age_over_89, safe_harbor_over_89_bucket_day,
 };
 pub use entity::{
-    DOMAIN_CATEGORICAL, DOMAIN_CHAR_SCRAMBLE, DOMAIN_CUSTOM_CATEGORICAL, DOMAIN_DATE_SHIFT,
-    DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_NOISE, DOMAIN_RANDOM_NUMBER,
-    DOMAIN_RANDOM_NUMBER_REF, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG, ENTITY_KEY_PRESENT_TAG,
-    EntityLinkMap, extract_entity_keys, hmac_sha256_framed,
+    DOMAIN_CATEGORICAL, DOMAIN_CATEGORICAL_DP, DOMAIN_CHAR_SCRAMBLE, DOMAIN_CUSTOM_CATEGORICAL,
+    DOMAIN_DATE_SHIFT, DOMAIN_FAKE, DOMAIN_FAKE_LINKED, DOMAIN_FPE, DOMAIN_NOISE,
+    DOMAIN_RANDOM_NUMBER, DOMAIN_RANDOM_NUMBER_REF, DOMAIN_TOKENIZE, ENTITY_KEY_ABSENT_TAG,
+    ENTITY_KEY_PRESENT_TAG, EntityLinkMap, extract_entity_keys, hmac_sha256_framed,
 };
 pub use error::{DeidError, Result};
 pub use fake::fake_array_with_link_group;

@@ -57,6 +57,7 @@ import {
   getLowerEnvForbiddenActions,
   getLowerEnvRecommendedSafeAction,
   getPresetLowerEnvBlockReason,
+  isLowerEnvActionForbiddenWithParams,
 } from '../lib/lowerEnvGuardrails';
 import { POLICY_COLUMN_ACTIONS, POLICY_ROW_OVERRIDE_ACTIONS } from '../lib/policyJson';
 import { isModifiedClick, serializeRoute } from '../lib/router';
@@ -409,7 +410,12 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     () => new Set<ColumnAction>(lowerEnvForbiddenActions),
     [lowerEnvForbiddenActions],
   );
-  const isCurrentActionForbidden = lowerEnvForbiddenSet.has(effectiveRule.action);
+  const isCurrentActionForbidden = isLowerEnvActionForbiddenWithParams(
+    environment,
+    effectiveRule.classification,
+    effectiveRule.action,
+    effectiveRule.transform_params,
+  );
   const safeReplacementAction = getLowerEnvRecommendedSafeAction(effectiveRule.classification);
   const blockedActionsHint = formatLowerEnvBlockedHint(lowerEnvForbiddenActions);
   const forbiddenActionReason = isCurrentActionForbidden
@@ -2254,6 +2260,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
           partitionSummary={
             (docked ? dockedPreviewColumnResult : previewColumnResult)?.partition_summary ?? null
           }
+          dpSummary={(docked ? dockedPreviewColumnResult : previewColumnResult)?.dp_summary ?? null}
           extraFakeContent={
             <div className="space-y-1.5">
               <FormField

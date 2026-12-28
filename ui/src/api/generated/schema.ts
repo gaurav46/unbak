@@ -2640,6 +2640,13 @@ export interface components {
             schema_name: string;
             table_name: string;
         };
+        CategoricalDpPreviewSummary: {
+            min_category_count: number;
+            suppressed_categories: number;
+            surviving_categories: number;
+            total_categories: number;
+            unsuitable: boolean;
+        };
         CategoricalPartitionPreviewSummary: {
             largest_group_size: number;
             max_partitions: number;
@@ -2785,6 +2792,7 @@ export interface components {
             action: components["schemas"]["ColumnAction"];
             classification: components["schemas"]["ClassificationLabel"] | null;
             column: string;
+            dp_summary?: components["schemas"]["CategoricalDpPreviewSummary"] | null;
             dropped: boolean;
             key_name: string | null;
             logical_type: string;
@@ -4853,6 +4861,9 @@ export interface components {
         TransformParams: {
             consistent?: boolean | null;
             consistent_with?: string | null;
+            differential_privacy?: boolean | null;
+            dp_epsilon?: number | null;
+            dp_min_category_count?: number | null;
             format_preserving?: boolean | null;
             generalize_over_89?: boolean | null;
             keep_last?: number | null;

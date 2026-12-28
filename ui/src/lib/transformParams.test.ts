@@ -1655,6 +1655,41 @@ describe('policyJson and policyDiff with transform_params', () => {
     });
   });
 
+  it('sanitizes DP categorical params and seeds DP defaults on lower-env PHI columns', () => {
+    expect(
+      sanitizeTransformParamsForAction('categorical', {
+        differential_privacy: true,
+        dp_epsilon: 1.5,
+        dp_min_category_count: 20,
+      }),
+    ).toEqual({
+      differential_privacy: true,
+      dp_epsilon: 1.5,
+      dp_min_category_count: 20,
+    });
+
+    // When differential_privacy is false/omitted, dp_epsilon and dp_min_category_count are stripped.
+    expect(
+      sanitizeTransformParamsForAction('categorical', {
+        differential_privacy: false,
+        dp_epsilon: 1.5,
+        dp_min_category_count: 20,
+      }),
+    ).toBeNull();
+
+    // Selecting categorical on phi.direct in lower-env seeds lower-env-safe DP defaults.
+    expect(
+      seedTransformParamsForAction('categorical', null, {
+        environment: 'lower-env',
+        classification: 'phi.direct',
+      }),
+    ).toEqual({
+      differential_privacy: true,
+      dp_epsilon: 1.0,
+      dp_min_category_count: 15,
+    });
+  });
+
   it('deep-clones params in stripConsistentWithFromParams without mutating the input or nested arrays', () => {
     const input: TransformParams = {
       consistent_with: 'account_id',

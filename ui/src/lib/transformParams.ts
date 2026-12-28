@@ -996,6 +996,15 @@ export function sanitizeTransformParamsForAction(
       if (params.max_partitions !== undefined && params.max_partitions !== null) {
         clean.max_partitions = params.max_partitions;
       }
+      if (params.differential_privacy === true) {
+        clean.differential_privacy = true;
+        if (params.dp_epsilon !== undefined && params.dp_epsilon !== null) {
+          clean.dp_epsilon = params.dp_epsilon;
+        }
+        if (params.dp_min_category_count !== undefined && params.dp_min_category_count !== null) {
+          clean.dp_min_category_count = params.dp_min_category_count;
+        }
+      }
       break;
     case 'custom_categorical':
       if (Array.isArray(params.values)) {
@@ -1285,6 +1294,20 @@ export function seedTransformParamsForAction(
       ...(sanitized?.consistent_with ? { consistent_with: sanitized.consistent_with } : {}),
     };
   }
+  if (
+    action === 'categorical' &&
+    context?.environment === 'lower-env' &&
+    (context.classification === 'phi.direct' ||
+      context.classification === 'free_text_possible_phi') &&
+    sanitized?.differential_privacy !== true
+  ) {
+    return {
+      ...(sanitized ?? {}),
+      differential_privacy: true,
+      dp_epsilon: 1.0,
+      dp_min_category_count: 15,
+    };
+  }
   if (action === 'template' && (!sanitized?.template || sanitized.template.length === 0)) {
     return {
       template: 'REDACTED',
@@ -1469,6 +1492,11 @@ export function summarizeColumnParams(
       }
       if (params?.max_partitions !== undefined && params?.max_partitions !== null) {
         parts.push(`cap ${params.max_partitions}`);
+      }
+      if (params?.differential_privacy === true) {
+        const eps = params.dp_epsilon ?? 1.0;
+        const minCount = params.dp_min_category_count ?? 15;
+        parts.push(`DP ε=${eps}, min ${minCount}`);
       }
       if (params?.consistent && consistentWith) {
         parts.push(`keyed by ${consistentWith}`);
@@ -1662,6 +1690,15 @@ export function formatTransformParamsForDiff(params: TransformParams | null | un
   }
   if (params.max_partitions !== undefined && params.max_partitions !== null) {
     parts.push(`max_partitions=${params.max_partitions}`);
+  }
+  if (params.differential_privacy === true) {
+    parts.push('differential_privacy=true');
+    if (params.dp_epsilon !== undefined && params.dp_epsilon !== null) {
+      parts.push(`dp_epsilon=${params.dp_epsilon}`);
+    }
+    if (params.dp_min_category_count !== undefined && params.dp_min_category_count !== null) {
+      parts.push(`dp_min_category_count=${params.dp_min_category_count}`);
+    }
   }
   if (params.template !== undefined && params.template !== null) {
     parts.push(`template=${JSON.stringify(params.template)}`);

@@ -779,6 +779,38 @@
         ],
         "type": "object"
       },
+      "CategoricalDpPreviewSummary": {
+        "properties": {
+          "min_category_count": {
+            "maximum": 10000,
+            "minimum": 2,
+            "type": "integer"
+          },
+          "suppressed_categories": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "surviving_categories": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "total_categories": {
+            "minimum": 0,
+            "type": "integer"
+          },
+          "unsuitable": {
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "total_categories",
+          "suppressed_categories",
+          "surviving_categories",
+          "min_category_count",
+          "unsuitable"
+        ],
+        "type": "object"
+      },
       "CategoricalPartitionPreviewSummary": {
         "properties": {
           "largest_group_size": {
@@ -1400,6 +1432,16 @@
           },
           "column": {
             "type": "string"
+          },
+          "dp_summary": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/CategoricalDpPreviewSummary"
+              },
+              {
+                "type": "null"
+              }
+            ]
           },
           "dropped": {
             "type": "boolean"
@@ -10218,6 +10260,28 @@
             "minLength": 1,
             "type": [
               "string",
+              "null"
+            ]
+          },
+          "differential_privacy": {
+            "type": [
+              "boolean",
+              "null"
+            ]
+          },
+          "dp_epsilon": {
+            "maximum": 10.0,
+            "minimum": 0.1,
+            "type": [
+              "number",
+              "null"
+            ]
+          },
+          "dp_min_category_count": {
+            "maximum": 10000,
+            "minimum": 2,
+            "type": [
+              "integer",
               "null"
             ]
           },
