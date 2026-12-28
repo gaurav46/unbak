@@ -292,7 +292,7 @@ impl BoundedHistogram {
     /// Observe a single `i128` nanosecond value in streaming Pass 1.
     pub fn observe(&mut self, value: i128) {
         let mut scratch = HistogramMergeScratch::default();
-        let _ = self.observe_with_budget(value, &mut scratch, |_| Ok(true));
+        let _ = self.observe_with_budget(value, &mut scratch, |_| Ok(()));
     }
 
     /// Single-binary-search observation that invokes `on_alloc` only when a new bin slot will
@@ -305,7 +305,7 @@ impl BoundedHistogram {
         on_alloc: F,
     ) -> Result<()>
     where
-        F: FnOnce(HistogramAllocKind) -> Result<bool>,
+        F: FnOnce(HistogramAllocKind) -> Result<()>,
     {
         if self.bins.len() >= self.max_bins {
             let out_of_range = self.bins.last().is_some_and(|last| value > last.max)
@@ -322,28 +322,25 @@ impl BoundedHistogram {
                 }
             }
 
-            self.total_count = self.total_count.saturating_add(1);
-            self.prefix_valid = false;
             if self.max_bins == 1 {
                 if let Some(bin) = self.bins.first_mut() {
                     bin.min = bin.min.min(value);
                     bin.max = bin.max.max(value);
                     bin.count = bin.count.saturating_add(1);
                 }
+                self.total_count = self.total_count.saturating_add(1);
+                self.prefix_valid = false;
                 return Ok(());
             }
 
             let pending_cap = self.max_bins;
             if self.pending.capacity() == 0 {
                 let pending_bytes = pending_cap.saturating_mul(std::mem::size_of::<i128>());
-                if on_alloc(HistogramAllocKind::PendingBuffer(pending_bytes))? {
-                    self.pending.reserve_exact(pending_cap);
-                } else {
-                    let idx = self.bins.partition_point(|bin| bin.max < value);
-                    self.insert_and_merge_closest_pair_in_place(idx, value);
-                    return Ok(());
-                }
+                on_alloc(HistogramAllocKind::PendingBuffer(pending_bytes))?;
+                self.pending.reserve_exact(pending_cap);
             }
+            self.total_count = self.total_count.saturating_add(1);
+            self.prefix_valid = false;
             self.pending.push(value);
             if self.pending.len() >= pending_cap {
                 self.flush_pending_with_scratch(scratch);
@@ -374,37 +371,6 @@ impl BoundedHistogram {
             },
         );
         Ok(())
-    }
-
-    fn insert_and_merge_closest_pair_in_place(&mut self, idx: usize, value: i128) {
-        self.bins.insert(
-            idx,
-            HistogramBin {
-                min: value,
-                max: value,
-                count: 1,
-                cumulative_count: 0,
-            },
-        );
-        if self.bins.len() < 2 {
-            return;
-        }
-        let mut best_idx = 0usize;
-        let mut best_gap = i128::MAX;
-        let mut best_weight = u64::MAX;
-        for i in 0..(self.bins.len() - 1) {
-            let gap = self.bins[i + 1].min.saturating_sub(self.bins[i].max);
-            let weight = self.bins[i].count.saturating_add(self.bins[i + 1].count);
-            if gap < best_gap || (gap == best_gap && weight < best_weight) {
-                best_gap = gap;
-                best_weight = weight;
-                best_idx = i;
-            }
-        }
-        let right = self.bins.remove(best_idx + 1);
-        let left = &mut self.bins[best_idx];
-        left.max = right.max;
-        left.count = left.count.saturating_add(right.count);
     }
 
     /// Flush buffered pending values into `self.bins` and compress back to `<= max_bins` using
@@ -616,7 +582,7 @@ fn compress_scratch_bins_with_heap(
         scratch.merged[left].max = right_bin.max;
         scratch.merged[left].count = scratch.merged[left].count.saturating_add(right_bin.count);
         scratch.version[right] = u32::MAX;
-        scratch.version[left] = scratch.version[left].wrapping_add(1);
+        scratch.version[left] = scratch.version[left].saturating_add(1);
         let new_ver = scratch.version[left];
 
         let after = scratch.next[right];
@@ -745,6 +711,7 @@ pub struct EventTimestampsProfiler {
     total_bins: usize,
     budget: ByteBudget,
     permit: Option<BudgetPermit>,
+    pending_permit: Option<BudgetPermit>,
     partitions: HashMap<Vec<u8>, PartitionTemporalAccumulator>,
     global: PartitionTemporalAccumulator,
 }
@@ -795,6 +762,7 @@ fn observe_budgeted_histogram(
     max_total_bins: usize,
     budget: &ByteBudget,
     permit: &mut Option<BudgetPermit>,
+    pending_permit: &mut Option<BudgetPermit>,
 ) -> Result<()> {
     hist.observe_with_budget(value, scratch, |kind| match kind {
         HistogramAllocKind::NewBin => {
@@ -806,10 +774,10 @@ fn observe_budgeted_histogram(
             }
             reserve_budget_bytes(budget, permit, std::mem::size_of::<HistogramBin>())?;
             *total_bins = total_bins.saturating_add(1);
-            Ok(true)
+            Ok(())
         }
         HistogramAllocKind::PendingBuffer(pending_bytes) => {
-            Ok(reserve_budget_bytes(budget, permit, pending_bytes).is_ok())
+            reserve_budget_bytes(budget, pending_permit, pending_bytes)
         }
     })
 }
@@ -826,6 +794,7 @@ fn observe_row_into_partition(
     max_total_bins: usize,
     budget: &ByteBudget,
     permit: &mut Option<BudgetPermit>,
+    pending_permit: &mut Option<BudgetPermit>,
 ) -> Result<()> {
     part_acc.row_count = part_acc.row_count.saturating_add(1);
     global.row_count = global.row_count.saturating_add(1);
@@ -846,6 +815,7 @@ fn observe_row_into_partition(
                 max_total_bins,
                 budget,
                 permit,
+                pending_permit,
             )?;
             observe_budgeted_histogram(
                 &mut global.root_histogram,
@@ -856,6 +826,7 @@ fn observe_row_into_partition(
                 max_total_bins,
                 budget,
                 permit,
+                pending_permit,
             )?;
             recorded_root = true;
         }
@@ -873,6 +844,7 @@ fn observe_row_into_partition(
                 max_total_bins,
                 budget,
                 permit,
+                pending_permit,
             )?;
             if let Some(global_dur) = global.stage_duration_histograms.get_mut(stage_idx - 1) {
                 observe_budgeted_histogram(
@@ -884,6 +856,7 @@ fn observe_row_into_partition(
                     max_total_bins,
                     budget,
                     permit,
+                    pending_permit,
                 )?;
             }
         }
@@ -934,6 +907,7 @@ impl EventTimestampsProfiler {
             total_bins: 0,
             budget,
             permit: None,
+            pending_permit: None,
             partitions: HashMap::new(),
             global: PartitionTemporalAccumulator::new(stages, bins),
         }
@@ -942,7 +916,7 @@ impl EventTimestampsProfiler {
     /// Re-bind this profiler to `budget` before Pass 1 profiling begins (no-op if permits have
     /// already been acquired).
     pub(crate) fn set_budget(&mut self, budget: ByteBudget) {
-        if self.permit.is_none() {
+        if self.permit.is_none() && self.pending_permit.is_none() {
             self.budget = budget;
         }
     }
@@ -956,7 +930,10 @@ impl EventTimestampsProfiler {
     /// Bytes currently reserved from [`ByteBudget`] by this profiler.
     #[must_use]
     pub fn reserved_bytes(&self) -> usize {
-        self.permit.as_ref().map_or(0, BudgetPermit::bytes)
+        self.permit
+            .as_ref()
+            .map_or(0, BudgetPermit::bytes)
+            .saturating_add(self.pending_permit.as_ref().map_or(0, BudgetPermit::bytes))
     }
 
     /// Observe one batch of ordered stage arrays (`stage_arrays.len() == stage_count`) and
@@ -1124,6 +1101,7 @@ impl EventTimestampsProfiler {
                 self.max_total_bins,
                 &self.budget,
                 &mut self.permit,
+                &mut self.pending_permit,
             );
         }
         if self.partitions.len() >= self.max_partitions {
@@ -1149,6 +1127,7 @@ impl EventTimestampsProfiler {
             self.max_total_bins,
             &self.budget,
             &mut self.permit,
+            &mut self.pending_permit,
         )
     }
 
@@ -1164,6 +1143,9 @@ impl EventTimestampsProfiler {
             smallest_group_size = smallest_group_size.min(acc.row_count);
         }
         self.global.finalize_with_scratch(&mut scratch);
+        // All histogram `pending` buffers were drained and dropped above; release their permits
+        // back to `ByteBudget` so the finalized profile only retains partition and bin bytes.
+        drop(self.pending_permit);
         if self.partitions.is_empty() {
             smallest_group_size = 0;
         }
@@ -1901,28 +1883,54 @@ mod tests {
     }
 
     #[test]
-    fn profiler_falls_back_gracefully_when_budget_has_room_for_bins_but_not_pending_buffer() {
-        // Exact budget for 1 partition + 2 * 4 bins (partition + global) without room for pending.
+    fn profiler_propagates_pending_buffer_budget_error_and_releases_pending_bytes_on_finish() {
         let bin_bytes = std::mem::size_of::<HistogramBin>();
         let part_bytes =
             std::mem::size_of::<Vec<u8>>() + std::mem::size_of::<PartitionTemporalAccumulator>();
-        let exact_cap = part_bytes + 8 * bin_bytes;
-        let budget = ByteBudget::new(exact_cap).expect("budget");
-        let mut profiler = EventTimestampsProfiler::with_budget(1, 4, 4, 64, budget);
+        let pending_bytes = 4 * std::mem::size_of::<i128>();
         let ts_arr: ArrayRef = Arc::new(TimestampMicrosecondArray::from(
             (0..200_i64)
                 .map(|i| Some(1_735_689_600_000_000 + i * 60_000_000))
                 .collect::<Vec<_>>(),
         ));
+
+        // Exact budget for 1 partition + 2 * 4 bins without room for pending buffers must fail
+        // closed with BudgetExceeded rather than falling back to a different merge algorithm.
+        let bins_only_cap = part_bytes + 8 * bin_bytes;
+        let tight_budget = ByteBudget::new(bins_only_cap).expect("tight budget");
+        let mut tight_profiler =
+            EventTimestampsProfiler::with_budget(1, 4, 4, 64, tight_budget.clone());
+        let err = tight_profiler
+            .observe_stage_arrays("ts", &[ts_arr.as_ref()], &[])
+            .expect_err("must propagate BudgetExceeded when PendingBuffer cannot be reserved");
+        assert!(matches!(
+            err,
+            DeidError::Core(unbak_core::Error::BudgetExceeded { .. })
+        ));
+        drop(tight_profiler);
+        assert_eq!(tight_budget.stats().in_use, 0);
+
+        // With room for both partition + global PendingBuffer allocations, Pass 1 succeeds and
+        // finish() releases the pending buffer permit bytes while retaining partition + bin bytes.
+        let full_cap = bins_only_cap + 2 * pending_bytes;
+        let full_budget = ByteBudget::new(full_cap).expect("full budget");
+        let mut profiler = EventTimestampsProfiler::with_budget(1, 4, 4, 64, full_budget.clone());
         profiler
             .observe_stage_arrays("ts", &[ts_arr.as_ref()], &[])
-            .expect(
-                "must fall back to in-place merge rather than failing ByteBudget on pending buffer",
-            );
+            .expect("must succeed when budget accommodates bins and pending buffers");
         assert_eq!(profiler.total_bins(), 8);
-        assert!(profiler.reserved_bytes() <= exact_cap);
+        assert_eq!(profiler.reserved_bytes(), full_cap);
+        assert_eq!(full_budget.stats().in_use, full_cap);
+
         let profile = profiler.finish();
         assert!(profile.global.root_histogram.prefix_valid);
         assert_eq!(profile.global.root_histogram.total_count(), 200);
+        assert_eq!(
+            full_budget.stats().in_use,
+            bins_only_cap,
+            "finish() must release PendingBuffer bytes back to ByteBudget"
+        );
+        drop(profile);
+        assert_eq!(full_budget.stats().in_use, 0);
     }
 }
