@@ -7,11 +7,11 @@ import { describe, expect, it, vi } from 'vitest';
 import type { Connection, ConnectionTestResponse, SecretRef } from '../api/types';
 import { LiveAnnouncerProvider } from '../context/LiveAnnouncerContext';
 import {
-  ConnectionStructuredFields,
   connectionToForm,
   emptyConnectionForm,
   validateAndBuildConnectionPayload,
-} from './ConnectorFormFields';
+} from '../lib/connectorFormState';
+import { ConnectionStructuredFields } from './ConnectorFormFields';
 import { ConnectorResourceSection } from './ConnectorResourceSection';
 import { useConnectorResourceCrud } from './useConnectorResourceCrud';
 

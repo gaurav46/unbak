@@ -12,13 +12,13 @@ use arrow_array::builder::GenericStringBuilder;
 use arrow_array::{Array, ArrayRef, GenericStringArray, OffsetSizeTrait};
 use arrow_schema::DataType;
 use unbak_core::Sensitive;
-use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
+use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::character_scramble::ScrambleScratch;
 use crate::csprng::CsprngStream;
 #[cfg(test)]
 use crate::date_shift::DateShiftLookupStats;
-use crate::date_shift::{DateOffsetCacheKey, DateShiftRef};
+use crate::date_shift::{DateOffsetCache, DateOffsetCacheKey, DateShiftRef};
 use crate::downcast;
 use crate::entity::{EntityKeyColumn, EntityLinkMap};
 use crate::error::{DeidError, Result};
@@ -48,11 +48,10 @@ pub(crate) struct RowTransformCtx<'a, 'b> {
     pub(crate) column: &'b str,
     pub(crate) entity_key_column: Option<&'a str>,
     pub(crate) key_row: usize,
-    pub(crate) batch_rows: usize,
     pub(crate) entity_key: Option<&'b str>,
     pub(crate) date_ref: DateShiftRef,
     pub(crate) entity_links: Option<&'b EntityLinkMap>,
-    pub(crate) date_offsets: Option<&'b mut BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>>,
+    pub(crate) date_offsets: Option<&'b mut BTreeMap<DateOffsetCacheKey<'a>, DateOffsetCache>>,
     pub(crate) linked_fake_seeds:
         Option<&'b mut BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>>,
     pub(crate) scratch: &'b mut SemiStructuredScratch,
@@ -67,10 +66,9 @@ pub(crate) struct CompositeStringExecCtx<'a, 'b> {
     pub(crate) entity_key_column: Option<&'a str>,
     pub(crate) entity_keys: Option<&'b EntityKeyColumn<'b>>,
     pub(crate) row_indices: Option<&'b [usize]>,
-    pub(crate) batch_rows: usize,
     pub(crate) date_ref: DateShiftRef,
     pub(crate) entity_links: Option<&'b EntityLinkMap>,
-    pub(crate) date_offsets: Option<&'b mut BTreeMap<DateOffsetCacheKey<'a>, Zeroizing<Vec<i32>>>>,
+    pub(crate) date_offsets: Option<&'b mut BTreeMap<DateOffsetCacheKey<'a>, DateOffsetCache>>,
     pub(crate) linked_fake_seeds:
         Option<&'b mut BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>>,
     #[cfg(test)]
@@ -133,7 +131,6 @@ where
         entity_key_column: ek_col_name,
         entity_keys: key_col.as_ref(),
         row_indices: None,
-        batch_rows: n,
         date_ref: date_shift_ref,
         entity_links,
         date_offsets: date_offsets_opt,
@@ -224,7 +221,6 @@ where
             column,
             entity_key_column: exec_ctx.entity_key_column,
             key_row,
-            batch_rows: exec_ctx.batch_rows,
             entity_key,
             date_ref: exec_ctx.date_ref,
             entity_links: exec_ctx.entity_links,

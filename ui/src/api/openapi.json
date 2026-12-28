@@ -9400,6 +9400,28 @@
         ],
         "type": "object"
       },
+      "SetTableWatermarkRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "reason": {
+            "description": "Optional operator-supplied reason recorded in the audit log",
+            "maxLength": 500,
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "watermark_value": {
+            "description": "New source watermark cursor value in integer, ISO-8601 date, or RFC 3339 timestamp format",
+            "minLength": 1,
+            "type": "string"
+          }
+        },
+        "required": [
+          "watermark_value"
+        ],
+        "type": "object"
+      },
       "SimilarColumnGroup": {
         "properties": {
           "group_id": {
@@ -20403,6 +20425,122 @@
           }
         ],
         "summary": "Fetch the committed incremental watermark for a table in a pipeline (catalog:read)",
+        "tags": [
+          "pipelines"
+        ]
+      },
+      "put": {
+        "operationId": "setPipelineTableWatermark",
+        "parameters": [
+          {
+            "description": "Resource UUID",
+            "in": "path",
+            "name": "id",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Source schema name",
+            "in": "path",
+            "name": "schema",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "description": "Source table name",
+            "in": "path",
+            "name": "table",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SetTableWatermarkRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/TableWatermark"
+                }
+              }
+            },
+            "description": "Success"
+          },
+          "401": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Unauthorized"
+          },
+          "403": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Forbidden / RBAC or four-eyes violation"
+          },
+          "404": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Resource not found"
+          },
+          "408": {
+            "description": "Request Timeout (default 30 s HTTP timeout; empty body)"
+          },
+          "409": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "State or uniqueness conflict"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ErrorEnvelope"
+                }
+              }
+            },
+            "description": "Validation error"
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "summary": "Manually set or override a table's committed incremental watermark cursor without forcing a full reload (pipelines:manage)",
         "tags": [
           "pipelines"
         ]
