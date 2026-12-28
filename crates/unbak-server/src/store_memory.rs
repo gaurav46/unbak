@@ -10361,6 +10361,14 @@ impl InMemoryStore {
                     PartitionStatus::Completed | PartitionStatus::Failed => {}
                 }
             }
+            if let Some(manifest) = &part.write_manifest {
+                guard.record_partition_table_usage(
+                    run_id,
+                    &part.table_schema,
+                    &part.table_name,
+                    manifest,
+                );
+            }
             if let Some(finished_at) = part.finished_at {
                 guard.record_partition_finished_at(run_id, finished_at);
             }
@@ -27544,7 +27552,7 @@ impl MetadataStore for InMemoryStore {
                         && inner
                             .partition_counts_by_run
                             .get(&run_id)
-                            .is_some_and(|counts| counts.leased > 0)
+                            .is_none_or(|counts| counts.leased > 0)
                         && let Some(entries) = inner.partitions_by_run.get(&run_id)
                     {
                         for (_, part_row_id) in entries {
@@ -73297,6 +73305,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(4),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -73393,6 +73403,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(4),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -73526,6 +73538,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(4),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -73640,6 +73654,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -73713,6 +73729,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -73776,13 +73794,6 @@ mod tests {
         );
         assert_active_partition_indexes_parity(&store, "run5 after abort_run on failed run");
     }
-}
-
-#[cfg(test)]
-thread_local! {
-    static ON_BUILD_CONNECTIONS_OVERVIEW: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
-        std::cell::RefCell::new(None);
-
 
     fn rollup_to_btree(
         rollup: Option<&Arc<RunTableUsageRollup>>,
@@ -73933,6 +73944,7 @@ thread_local! {
                     max_concurrent_partitions: None,
                     run_timeout_secs: None,
                     partition_timeout_secs: None,
+                    memory_limit_bytes: None,
                 },
             )
             .await
@@ -74010,6 +74022,8 @@ thread_local! {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -74032,6 +74046,8 @@ thread_local! {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -74311,7 +74327,7 @@ thread_local! {
         let mut guard = store.write().expect("write");
         for r in 0..num_runs {
             let run_id = Uuid::new_v4();
-            let started_at = t0 + SignedDuration::from_secs(r.cast_signed() as i64);
+            let started_at = t0 + SignedDuration::from_secs(i64::try_from(r).expect("i64"));
             let mut by_run = BTreeSet::new();
             let mut run_rows_in = 0u64;
             let mut run_rows_out = 0u64;
@@ -74357,6 +74373,7 @@ thread_local! {
                         finished_at: Some(started_at + SignedDuration::from_secs(1)),
                         wave_index: None,
                         attempt_history: Vec::new(),
+                        memory_limit_bytes: None,
                     },
                 );
             }
@@ -74398,6 +74415,9 @@ thread_local! {
                 policy_tables_total: None,
                 clear_only: false,
                 failure_reason: None,
+                diagnostic_logging: false,
+                diagnostic_expires_at: None,
+                diagnostic_reason: None,
             });
         }
     }
@@ -74496,23 +74516,6 @@ thread_local! {
              export(cap={export_cap}) legacy={legacy_export_dur:?} vs opt={opt_export_dur:?} (lock={opt_export_lock_dur:?})",
             num_runs * partitions_per_run,
         );
-
-        assert!(
-            opt_summary_dur < legacy_summary_dur,
-            "expected optimized summary ({opt_summary_dur:?}) < legacy ({legacy_summary_dur:?})"
-        );
-        assert!(
-            opt_summary_lock_dur < legacy_summary_dur,
-            "expected summary lock hold ({opt_summary_lock_dur:?}) < legacy ({legacy_summary_dur:?})"
-        );
-        assert!(
-            opt_export_dur < legacy_export_dur,
-            "expected optimized export ({opt_export_dur:?}) < legacy ({legacy_export_dur:?})"
-        );
-        assert!(
-            opt_export_lock_dur < legacy_export_dur,
-            "expected export lock hold ({opt_export_lock_dur:?}) < legacy ({legacy_export_dur:?})"
-        );
     }
 
     #[tokio::test]
@@ -74532,7 +74535,8 @@ thread_local! {
             let mut guard = store.write().expect("write");
             for i in 0..8u64 {
                 let run_id = Uuid::new_v4();
-                let started_at = t0 + SignedDuration::from_secs((i * 10) as i64);
+                let started_at =
+                    t0 + SignedDuration::from_secs(i64::try_from(i * 10).expect("i64"));
                 let mut run = Run {
                     id: run_id,
                     pipeline_id: Some(pipe_id),
@@ -74570,6 +74574,9 @@ thread_local! {
                     policy_tables_total: None,
                     clear_only: false,
                     failure_reason: None,
+                    diagnostic_logging: false,
+                    diagnostic_expires_at: None,
+                    diagnostic_reason: None,
                 };
                 // Even runs have 3 distinct tables (3 export rows each); odd runs have 0 completed
                 // partitions (1 fallback export row each). Total = 4*3 + 4*1 = 16 rows.

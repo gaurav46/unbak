@@ -1338,7 +1338,13 @@ fn schema_guarantees_annotated_compatibility(annotated: &Schema, input: &Schema)
             .iter()
             .zip(input.fields().iter())
             .all(|(exp, act)| {
-                exp.data_type() == act.data_type() && (exp.is_nullable() || !act.is_nullable())
+                exp.name() == act.name()
+                    && exp.data_type() == act.data_type()
+                    && (exp.is_nullable() || !act.is_nullable())
+                    && exp.metadata().get("PARQUET:field_id")
+                        == act.metadata().get("PARQUET:field_id")
+                    && exp.metadata().get(unbak_types::LOGICAL_TYPE_METADATA_KEY)
+                        == act.metadata().get(unbak_types::LOGICAL_TYPE_METADATA_KEY)
             })
 }
 

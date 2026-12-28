@@ -2405,6 +2405,7 @@ mod tests {
         let (count, fence) = merge_sorted_spill_files(&[empty_run], &merged, 16).unwrap();
         assert_eq!(count, 0);
         assert!(fence.is_none());
+    }
 
     fn make_agg_id(child_column: &str, key_cols: &[&str]) -> AggregateId {
         AggregateId {

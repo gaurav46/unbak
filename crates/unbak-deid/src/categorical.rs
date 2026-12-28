@@ -1003,6 +1003,7 @@ impl CompiledCategoricalPrefixes {
     #[must_use]
     #[expect(clippy::inline_always)]
     #[inline(always)]
+    #[cfg(test)]
     fn derive_seed(
         &self,
         entity_keys: Option<&EntityKeyColumn<'_>>,
@@ -1697,7 +1698,8 @@ fn resample_partitioned_string_array<O: OffsetSizeTrait>(
         let resolved =
             ResolvedCategoricalPrefixes::resolve(precompiled, column, domain, entity_type, secret);
         let prefixes = resolved.as_compiled();
-        let mut builder = GenericStringBuilder::<O>::with_capacity(arr.len(), arr.value_data().len());
+        let mut builder =
+            GenericStringBuilder::<O>::with_capacity(arr.len(), arr.value_data().len());
 
         if let Some(encoded) = encoded_partitions {
             resample_partitioned_consistent_encoded(

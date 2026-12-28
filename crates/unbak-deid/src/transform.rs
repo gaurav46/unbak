@@ -2110,7 +2110,12 @@ impl DeidTransform {
                 let mut partition_arrays: Vec<&dyn Array> =
                     Vec::with_capacity(effective_partition_by.len());
                 for part_col in effective_partition_by {
-                    if let Some(evaluated) = ctx.evaluated_outputs.get(part_col.as_str()) {
+                    if let Some(evaluated) = self
+                        .output_col_indices
+                        .get(part_col.as_str())
+                        .and_then(|&idx| ctx.out_slots.get(idx))
+                        .and_then(Option::as_ref)
+                    {
                         partition_arrays.push(evaluated.as_ref());
                     } else if let Some(col_arr) = ctx.batch.column_by_name(part_col) {
                         partition_arrays.push(col_arr.as_ref());
@@ -9330,6 +9335,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[expect(clippy::too_many_lines)]
     async fn partitioned_categorical_resolves_evaluated_output_and_hidden_input_partition_by() {
         let table = TableId::new("dbo", "MixedPartitionEncounters");
         let meta = TableMeta {
@@ -9364,6 +9370,9 @@ mod tests {
                             consistent_with: None,
                             partition_by: Vec::new(),
                             max_partitions: None,
+                            differential_privacy: false,
+                            dp_epsilon: None,
+                            dp_min_category_count: None,
                         },
                     ),
                     ColumnPolicy::new(
@@ -9375,6 +9384,9 @@ mod tests {
                             consistent_with: None,
                             partition_by: vec!["dept".into(), "hidden_band".into()],
                             max_partitions: Some(16),
+                            differential_privacy: false,
+                            dp_epsilon: None,
+                            dp_min_category_count: None,
                         },
                     ),
                 ],

@@ -3417,7 +3417,6 @@ async fn run_find_and_replace_benches(keys: &EnvelopeKeyProvider) {
     bench_scenario("find_and_replace_regex_4096", &t_regex, &batch);
 }
 
-
 fn build_algebraic_batch(rows: usize) -> (TableMeta, RecordBatch) {
     let table_id = TableId::new("dbo", "algebraic_bench");
     let meta = TableMeta {
