@@ -600,6 +600,186 @@ fn bench_v2_multiwindow_lob() {
     });
 }
 
+fn build_v2_colocated_and_out_of_window_lob_backup() -> (Vec<u8>, TableId, BTreeSet<(u64, usize)>) {
+    let obj_id = 520_i32;
+    let hobt_id = 520_000_u64;
+    let inrow_au_obj = 520_i32;
+    let inrow_auid = u64::from(inrow_au_obj.cast_unsigned()) << 16;
+    let lob_au_obj = 521_i32;
+    let lob_auid = u64::from(lob_au_obj.cast_unsigned()) << 16;
+
+    let mut pages = build_v2_catalog_pages(obj_id, hobt_id, inrow_auid, lob_auid);
+
+    // Place 2 shared out-of-window LOB pages early in the backup (separate chunks from data pages).
+    let shared_lob_ids = [200_i32, 201_i32];
+    let mut out_of_window_page_indices = Vec::new();
+    let mut shared_payload_lens = Vec::new();
+    for (idx, &lob_pid) in shared_lob_ids.iter().enumerate() {
+        let payload = format!("shared-oow-lob-{idx:02}-{}", "O".repeat(2048));
+        shared_payload_lens.push(payload.len());
+        out_of_window_page_indices.push(pages.len());
+        pages.push(build_mtf_lob_page(
+            1,
+            lob_pid,
+            lob_au_obj,
+            payload.as_bytes(),
+        ));
+    }
+
+    // Separate the shared out-of-window LOB pages from the data windows by > 1 chunk (64 KiB).
+    for _ in 0..16 {
+        pages.push([0u8; PAGE_SIZE]);
+    }
+
+    // Emit 32 data pages, each co-located in the same chunk/window with 4 unique in-window LOB
+    // pages while also referencing both shared out-of-window LOB pages. With a 2-page LRU cache,
+    // caching in-window LOB pages would evict the shared out-of-window pages on every data page.
+    let window_groups = 32_usize;
+    let colocated_per_group = 4_usize;
+    let first_colocated_lob_id = 400_i32;
+    let first_data_page_id = 1000_i32;
+
+    for g in 0..window_groups {
+        let mut recs = Vec::with_capacity(colocated_per_group + shared_lob_ids.len());
+        let base_row_id =
+            i32::try_from(g * (colocated_per_group + shared_lob_ids.len())).expect("i32");
+
+        for c in 0..colocated_per_group {
+            let lob_pid =
+                first_colocated_lob_id + i32::try_from(g * colocated_per_group + c).expect("i32");
+            let payload = format!("colocated-lob-{g:03}-{c:02}-{}", "C".repeat(1024));
+            pages.push(build_mtf_lob_page(
+                1,
+                lob_pid,
+                lob_au_obj,
+                payload.as_bytes(),
+            ));
+            let ptr = craft_row_overflow_pointer(
+                u32::try_from(payload.len()).expect("u32"),
+                lob_addr(lob_pid, 0),
+            );
+            recs.push(build_complex_record(
+                base_row_id + i32::try_from(c + 1).expect("i32"),
+                &ptr,
+            ));
+        }
+
+        for (s_idx, (&lob_pid, &payload_len)) in
+            shared_lob_ids.iter().zip(&shared_payload_lens).enumerate()
+        {
+            let ptr = craft_row_overflow_pointer(
+                u32::try_from(payload_len).expect("u32"),
+                lob_addr(lob_pid, 0),
+            );
+            recs.push(build_complex_record(
+                base_row_id + i32::try_from(colocated_per_group + s_idx + 1).expect("i32"),
+                &ptr,
+            ));
+        }
+
+        let data_pid = first_data_page_id + i32::try_from(g).expect("i32");
+        pages.push(build_data_page(
+            inrow_au_obj,
+            0,
+            1,
+            data_pid,
+            0,
+            BENCH_LSN,
+            &recs,
+        ));
+    }
+
+    let mtf = wrap_pages_in_mtf(&pages, 65_536);
+    let v2 = wrap_mtf_in_mssqlbak_v2(
+        &mtf,
+        MssqlBakV2Options {
+            header_size: 4096,
+            chunk_size: 65_536,
+            compression: MssqlBakCompression::Zstd,
+            trailer: MssqlBakTrailer::SeekIndex28 { stride: 1 },
+        },
+    );
+
+    let container = BakContainer::parse(&v2).expect("parse v2 container");
+    let mut oow_chunk_payloads = BTreeSet::new();
+    for page_idx in out_of_window_page_indices {
+        let mtf_off = u64::try_from(MTF_MQDA_HEADER_BYTES + page_idx * PAGE_SIZE).expect("u64");
+        for c_idx in chunks_overlapping_page(&container, mtf_off) {
+            let chunk = &container.chunks[c_idx];
+            oow_chunk_payloads.insert((
+                u64::try_from(chunk.payload_offset).expect("u64"),
+                chunk.payload_len,
+            ));
+        }
+    }
+
+    (v2, TableId::new("dbo", "docs"), oow_chunk_payloads)
+}
+
+fn bench_v2_colocated_and_out_of_window_lob() {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("tokio runtime");
+    let (v2_bytes, table_id, oow_chunk_payloads) =
+        build_v2_colocated_and_out_of_window_lob_backup();
+    let reader = LobChunkCountingReader::new(v2_bytes, oow_chunk_payloads);
+    let sel = Selection::new(
+        table_id.clone(),
+        Projection::for_table(&table_id, vec!["id".to_owned(), "note".to_owned()])
+            .expect("projection"),
+    );
+
+    // 2-page LRU cache fits both shared out-of-window LOB pages unless co-located in-window LOB
+    // pages pollute the cache and evict them.
+    let window_budget_bytes = 512 * 1024;
+    let expected_rows = 32 * 6;
+
+    rt.block_on(async {
+        let source = MssqlBakSource::from_reader(Arc::clone(&reader) as Arc<dyn BakReadAt>)
+            .with_config(MssqlBakConfig {
+                read_mode: Some(ReadMode::Streaming),
+                chunks_per_partition: 10_000,
+                lob_cache_bytes: 2 * PAGE_SIZE,
+                ..MssqlBakConfig::default()
+            });
+        let plan_ctx = Ctx::new(
+            RunId::new("lob-bench-colocated-plan"),
+            Arc::new(ByteBudget::new(16 * 1024 * 1024).expect("plan budget")),
+            CancellationToken::new(),
+        );
+        let mut plan = source.plan(&plan_ctx, &sel).await.expect("plan");
+        assert_eq!(plan.partitions.len(), 1);
+        let part = plan.partitions.remove(0);
+
+        let mut elapsed_secs = Vec::with_capacity(ROUNDS);
+        let mut last_oow_chunks = 0usize;
+        for _ in 0..ROUNDS {
+            reader.reset();
+            let budget = Arc::new(ByteBudget::new(window_budget_bytes).expect("budget"));
+            let ctx = Ctx::new(
+                RunId::new("lob-bench-colocated-run"),
+                Arc::clone(&budget),
+                CancellationToken::new(),
+            );
+            let t0 = Instant::now();
+            let stream = source.read(&ctx, &part).await.expect("read");
+            let batches: Vec<_> = stream.try_collect().await.expect("collect");
+            elapsed_secs.push(t0.elapsed().as_secs_f64());
+            let rows: usize = batches.iter().map(arrow_array::RecordBatch::num_rows).sum();
+            assert_eq!(rows, expected_rows);
+            assert_eq!(budget.stats().in_use, 0);
+            last_oow_chunks = reader.lob_chunks_read();
+            black_box(batches);
+        }
+
+        elapsed_secs.sort_by(f64::total_cmp);
+        let median_ms = elapsed_secs[ROUNDS / 2] * 1_000.0;
+        let label = "V2 colocated+OOW LOB (Streaming)";
+        println!("  {label:<36} median={median_ms:7.3} ms | oow_lob_chunk_reads={last_oow_chunks}");
+    });
+}
+
 fn main() {
     let (schema, cols) = build_schema_and_cols();
     let (pages, ro_rec, inrow_rec) = build_fixtures();
@@ -634,4 +814,5 @@ fn main() {
         reserved_bytes,
     );
     bench_v2_multiwindow_lob();
+    bench_v2_colocated_and_out_of_window_lob();
 }

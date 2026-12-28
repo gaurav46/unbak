@@ -811,16 +811,33 @@ impl LobPageLruCache {
     }
 
     /// Returns `true` if `key` is currently cached.
+    #[cfg(test)]
     #[must_use]
     pub(crate) fn contains_key(&self, key: (i16, i32)) -> bool {
         self.map.contains_key(&key)
     }
 
-    /// Look up `key` in O(1), promoting it to the MRU head on hit.
-    pub(crate) fn get(&mut self, key: (i16, i32)) -> Option<&[u8]> {
+    /// Look up `key` in O(1), promoting it to the MRU head on hit and returning its slot index
+    /// for subsequent [`Self::page_by_index`] access without a second map probe.
+    pub(crate) fn get_index(&mut self, key: (i16, i32)) -> Option<usize> {
         let idx = *self.map.get(&key)?;
         self.move_to_front(idx);
-        self.entries.get(idx).map(|e| e.page.as_slice())
+        Some(idx)
+    }
+
+    /// Borrow the cached page bytes at `idx` returned by [`Self::get_index`].
+    #[must_use]
+    pub(crate) fn page_by_index(&self, idx: usize) -> &[u8] {
+        self.entries
+            .get(idx)
+            .map_or(&[], |entry| entry.page.as_slice())
+    }
+
+    /// Look up `key` in O(1), promoting it to the MRU head on hit.
+    #[cfg(test)]
+    pub(crate) fn get(&mut self, key: (i16, i32)) -> Option<&[u8]> {
+        let idx = self.get_index(key)?;
+        Some(self.page_by_index(idx))
     }
 
     /// Insert `page_bytes` (length `PAGE_SIZE`) for `key`, evicting the LRU tail and reusing its
@@ -1430,6 +1447,34 @@ mod tests {
         assert!(cache.get((1, 20)).is_none());
         assert_eq!(cache.get((1, 10)).expect("p1 retained")[0], 0x11);
         assert_eq!(cache.get((1, 30)).expect("p3 retained")[0], 0x33);
+    }
+
+    #[test]
+    fn lob_page_lru_cache_get_index_and_page_by_index_promote_and_borrow() {
+        let mut cache = LobPageLruCache::new(2);
+        let p1 = vec![0x11u8; PAGE_SIZE];
+        let p2 = vec![0x22u8; PAGE_SIZE];
+        let p3 = vec![0x33u8; PAGE_SIZE];
+
+        let _ = cache.insert((1, 10), &p1);
+        let _ = cache.insert((1, 20), &p2);
+
+        assert!(cache.get_index((1, 99)).is_none());
+        assert_eq!(cache.page_by_index(usize::MAX), []);
+
+        // Single-probe lookup promotes (1, 10) to MRU head so (1, 20) becomes the LRU tail.
+        let idx1 = cache.get_index((1, 10)).expect("hit p1");
+        assert_eq!(cache.page_by_index(idx1), p1.as_slice());
+
+        // Inserting (1, 30) evicts (1, 20), proving get_index promoted (1, 10).
+        let _ = cache.insert((1, 30), &p3);
+        assert!(!cache.contains_key((1, 20)));
+        assert!(cache.get_index((1, 20)).is_none());
+
+        let idx1_after = cache.get_index((1, 10)).expect("p1 retained");
+        assert_eq!(cache.page_by_index(idx1_after), p1.as_slice());
+        let idx3 = cache.get_index((1, 30)).expect("p3 retained");
+        assert_eq!(cache.page_by_index(idx3), p3.as_slice());
     }
 
     #[test]
