@@ -1,0 +1,270 @@
+import type {
+  CatalogTable,
+  ClassificationLabel,
+  ClassificationSuggestion,
+  ColumnAction,
+  PolicyColumnRule,
+  PolicyDefinition,
+  PolicyEnvironment,
+  PolicyTableRule,
+} from '../api/types';
+import { getLowerEnvRecommendedSafeAction, isLowerEnvActionForbidden } from './lowerEnvGuardrails';
+import type { PipelineWizardStepParam } from './router';
+
+export type WizardStepNumber = 1 | 2 | 3 | 4 | 5;
+
+export interface WizardStepDefinition {
+  readonly number: WizardStepNumber;
+  readonly param: PipelineWizardStepParam;
+  readonly label: string;
+}
+
+export const WIZARD_STEPS: readonly WizardStepDefinition[] = [
+  { number: 1, param: '1', label: 'Source' },
+  { number: 2, param: '2', label: 'Target Sink' },
+  { number: 3, param: '3', label: 'Tables & Policy' },
+  { number: 4, param: '4', label: 'Approval Handoff' },
+  { number: 5, param: '5', label: 'Schedule' },
+];
+
+export interface PipelineWizardPersistedState {
+  activeStep: WizardStepNumber;
+  connectionId: string | null;
+  snapshotId: string | null;
+  sinkId: string | null;
+  policyId: string | null;
+  policyVersion: number | null;
+  pipelineName: string;
+}
+
+export interface PipelineWizardRouteParams {
+  step?: PipelineWizardStepParam | null;
+  connectionId?: string | null;
+  snapshotId?: string | null;
+  sinkId?: string | null;
+  policyId?: string | null;
+  version?: string | null;
+}
+
+const WIZARD_STORAGE_PREFIX = 'unbak.pipelineSetupWizard.v1:';
+
+function storageKey(userId: string): string {
+  return `${WIZARD_STORAGE_PREFIX}${userId}`;
+}
+
+export function parseWizardStep(raw: string | number | null | undefined): WizardStepNumber {
+  const num = typeof raw === 'number' ? raw : Number.parseInt(String(raw ?? ''), 10);
+  if (num === 1 || num === 2 || num === 3 || num === 4 || num === 5) {
+    return num;
+  }
+  return 1;
+}
+
+export function parsePositiveVersion(raw: string | number | null | undefined): number | null {
+  if (raw === null || raw === undefined || raw === '') return null;
+  const num = typeof raw === 'number' ? raw : Number.parseInt(String(raw), 10);
+  return Number.isInteger(num) && num > 0 ? num : null;
+}
+
+export function stepNumberToParam(step: WizardStepNumber): PipelineWizardStepParam {
+  return String(step) as PipelineWizardStepParam;
+}
+
+export function defaultWizardState(): PipelineWizardPersistedState {
+  return {
+    activeStep: 1,
+    connectionId: null,
+    snapshotId: null,
+    sinkId: null,
+    policyId: null,
+    policyVersion: null,
+    pipelineName: '',
+  };
+}
+
+function normalizeOptionalId(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+export function loadWizardState(
+  userId: string | null | undefined,
+): PipelineWizardPersistedState | null {
+  if (!userId || typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(storageKey(userId));
+    if (!raw) return null;
+    const parsed: unknown = JSON.parse(raw);
+    if (!parsed || typeof parsed !== 'object') return null;
+    const record = parsed as Record<string, unknown>;
+    return {
+      activeStep: parseWizardStep(
+        typeof record.activeStep === 'number' || typeof record.activeStep === 'string'
+          ? record.activeStep
+          : 1,
+      ),
+      connectionId: normalizeOptionalId(record.connectionId),
+      snapshotId: normalizeOptionalId(record.snapshotId),
+      sinkId: normalizeOptionalId(record.sinkId),
+      policyId: normalizeOptionalId(record.policyId),
+      policyVersion: parsePositiveVersion(
+        typeof record.policyVersion === 'number' || typeof record.policyVersion === 'string'
+          ? record.policyVersion
+          : null,
+      ),
+      pipelineName: typeof record.pipelineName === 'string' ? record.pipelineName : '',
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function saveWizardState(
+  userId: string | null | undefined,
+  state: PipelineWizardPersistedState,
+): void {
+  if (!userId || typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.setItem(storageKey(userId), JSON.stringify(state));
+  } catch {
+    // Ignore storage quota or restricted-environment errors.
+  }
+}
+
+export function clearWizardState(userId: string | null | undefined): void {
+  if (!userId || typeof window === 'undefined') return;
+  try {
+    window.sessionStorage.removeItem(storageKey(userId));
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+/**
+ * Merge route query parameters over any sessionStorage draft so URL deep-links and reloads
+ * preserve exact progress without losing in-progress edits.
+ */
+export function resolveInitialWizardState(
+  userId: string | null | undefined,
+  routeParams: PipelineWizardRouteParams,
+): PipelineWizardPersistedState {
+  const stored = loadWizardState(userId) ?? defaultWizardState();
+  const hasExplicitRoute =
+    Boolean(routeParams.step) ||
+    Boolean(routeParams.connectionId) ||
+    Boolean(routeParams.sinkId) ||
+    Boolean(routeParams.snapshotId) ||
+    Boolean(routeParams.policyId) ||
+    Boolean(routeParams.version);
+
+  if (!hasExplicitRoute) {
+    return stored;
+  }
+
+  return {
+    activeStep: routeParams.step ? parseWizardStep(routeParams.step) : stored.activeStep,
+    connectionId: normalizeOptionalId(routeParams.connectionId) ?? stored.connectionId,
+    snapshotId: normalizeOptionalId(routeParams.snapshotId) ?? stored.snapshotId,
+    sinkId: normalizeOptionalId(routeParams.sinkId) ?? stored.sinkId,
+    policyId: normalizeOptionalId(routeParams.policyId) ?? stored.policyId,
+    policyVersion: parsePositiveVersion(routeParams.version) ?? stored.policyVersion,
+    pipelineName: stored.pipelineName,
+  };
+}
+
+export function tableKey(schemaName: string, tableName: string): string {
+  return `${schemaName}.${tableName}`;
+}
+
+function resolveDefaultColumnAction(
+  environment: PolicyEnvironment,
+  label: ClassificationLabel | null,
+): ColumnAction {
+  if (!label || label === 'public') {
+    return 'keep';
+  }
+  if (environment === 'lower-env' && isLowerEnvActionForbidden(environment, label, 'keep')) {
+    return getLowerEnvRecommendedSafeAction(label);
+  }
+  if (label === 'phi.direct') return 'tokenize';
+  if (label === 'secret' || label === 'free_text_possible_phi') return 'drop';
+  if (label === 'pii' || label === 'phi.quasi') return 'redact';
+  return 'keep';
+}
+
+/**
+ * Build a deny-by-default {@link PolicyDefinition} containing only the explicitly selected
+ * catalog tables, automatically applying lower-env safe de-identification actions for detected
+ * PHI/secret columns.
+ */
+export function buildDenyByDefaultPolicyDefinition(input: {
+  tables: readonly CatalogTable[];
+  selectedTableKeys: ReadonlySet<string>;
+  classifications: readonly ClassificationSuggestion[];
+  environment: PolicyEnvironment;
+}): PolicyDefinition {
+  const { tables, selectedTableKeys, classifications, environment } = input;
+
+  const labelByColumnKey = new Map<string, ClassificationLabel>();
+  for (const suggestion of classifications) {
+    if (suggestion.status === 'rejected') continue;
+    const key = `${suggestion.table_ref}.${suggestion.column_name}`;
+    const existing = labelByColumnKey.get(key);
+    const label = suggestion.suggested_label;
+    // Prefer higher-risk labels (secret / phi.direct / free_text_possible_phi) if multiple exist.
+    if (
+      !existing ||
+      label === 'secret' ||
+      label === 'phi.direct' ||
+      label === 'free_text_possible_phi'
+    ) {
+      labelByColumnKey.set(key, label);
+    }
+  }
+
+  const policyTables: PolicyTableRule[] = [];
+  for (const table of tables) {
+    const tKey = tableKey(table.schema_name, table.table_name);
+    if (!selectedTableKeys.has(tKey)) continue;
+
+    const columns: PolicyColumnRule[] = table.columns
+      .filter((col) => !col.unsupported_reason)
+      .map((col) => {
+        const label = labelByColumnKey.get(`${tKey}.${col.name}`) ?? null;
+        const action = resolveDefaultColumnAction(environment, label);
+        return {
+          column: col.name,
+          action,
+        };
+      });
+
+    policyTables.push({
+      schema_name: table.schema_name,
+      table_name: table.table_name,
+      mode: 'de_identify',
+      columns,
+    });
+  }
+
+  return {
+    tables: policyTables,
+  };
+}
+
+export function suggestPipelineName(
+  sourceName: string | null | undefined,
+  sinkName: string | null | undefined,
+): string {
+  const clean = (value: string) =>
+    value
+      .trim()
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/^-+|-+$/g, '');
+  const src = sourceName ? clean(sourceName) : '';
+  const dst = sinkName ? clean(sinkName) : '';
+  if (src && dst) return `${src}-to-${dst}`;
+  if (src) return `${src}-pipeline`;
+  return 'guided-pipeline';
+}

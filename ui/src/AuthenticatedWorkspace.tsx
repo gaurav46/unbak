@@ -755,6 +755,13 @@ function AuthenticatedWorkspaceContent({
     );
   }, [updateScreenParams]);
 
+  const handleUpdatePipelineWizardParams = useCallback(
+    (patch: RouteParamsPatch) => {
+      updateScreenParams('pipelines', patch, { transition: 'filter', onlyIfActive: true });
+    },
+    [updateScreenParams],
+  );
+
   const handleSelectAccessTab = useCallback(
     (tab: AccessTab) => {
       updateScreenParams('users', { tab, userId: null, roleId: null }, { transition: 'tab' });
@@ -944,6 +951,16 @@ function AuthenticatedWorkspaceContent({
               selectedRunId={route.params.runId ?? null}
               selectedPipelineId={route.params.pipelineId ?? null}
               selectedPolicyId={route.params.policyId ?? null}
+              wizardActive={route.params.wizard === 'setup'}
+              wizardRouteParams={{
+                step: route.params.step ?? null,
+                connectionId: route.params.connectionId ?? null,
+                snapshotId: route.params.snapshotId ?? null,
+                sinkId: route.params.sinkId ?? null,
+                policyId: route.params.policyId ?? null,
+                version: route.params.version ?? null,
+              }}
+              onUpdateWizardParams={handleUpdatePipelineWizardParams}
               onSelectRun={handleSelectRun}
               onSelectPipeline={handleSelectPipeline}
               onClearPolicy={handleClearPipelinePolicy}

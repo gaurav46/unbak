@@ -1241,6 +1241,14 @@ export function ConnectionsSnapshotsScreen({
                   {nextStep.action.label}
                 </ActionButton>
               )}
+            {onNavigate && (
+              <OutlinedButton
+                size="sm"
+                onClick={() => onNavigate({ screen: 'pipelines', params: { wizard: 'setup' } })}
+              >
+                Guided Setup
+              </OutlinedButton>
+            )}
             {canRegister ? (
               <>
                 {hasSampleData && (
