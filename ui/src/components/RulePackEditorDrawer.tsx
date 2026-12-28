@@ -6,6 +6,7 @@ import {
   useMemo,
   useRef,
   useState,
+  type RefObject,
   type SubmitEvent,
 } from 'react';
 import { QueryClientContext } from '@tanstack/react-query';
@@ -29,6 +30,7 @@ import { formatClassificationLabel, formatColumnAction } from '../lib/presentati
 import {
   actionSupportsKeyName,
   formatTransformParamsForDiff,
+  getFindAndReplaceValidationError,
   LEAF_COLUMN_ACTIONS,
   sanitizeTransformParamsForAction,
   seedTransformParamsForAction,
@@ -136,6 +138,7 @@ export interface RulePackEditorDrawerProps {
   onSubmit: (payload: RulePackFormSubmission) => void;
   canRescan?: boolean;
   onSubmitAndRescan?: (payload: RulePackFormSubmission) => void;
+  returnFocusRef?: RefObject<HTMLElement | null>;
 }
 
 let draftKeySeq = 1;
@@ -216,6 +219,7 @@ export function RulePackEditorDrawer({
   onSubmit,
   canRescan = false,
   onSubmitAndRescan,
+  returnFocusRef,
 }: RulePackEditorDrawerProps) {
   const queryClient = useContext(QueryClientContext);
   if (!open) return null;
@@ -235,6 +239,7 @@ export function RulePackEditorDrawer({
         onSubmit={onSubmit}
         canRescan={canRescan}
         onSubmitAndRescan={onSubmitAndRescan}
+        returnFocusRef={returnFocusRef}
       />
     );
   }
@@ -251,6 +256,7 @@ export function RulePackEditorDrawer({
       onSubmit={onSubmit}
       canRescan={canRescan}
       onSubmitAndRescan={onSubmitAndRescan}
+      returnFocusRef={returnFocusRef}
       presets={[]}
       presetsLoaded={false}
       presetsError={null}
@@ -327,6 +333,7 @@ function RulePackEditorDrawerContent({
   onSubmit,
   canRescan = false,
   onSubmitAndRescan,
+  returnFocusRef,
   presets,
   presetsLoaded,
   presetsError,
@@ -642,6 +649,18 @@ function RulePackEditorDrawerContent({
       quickCreateDraft.action,
       flushedParams,
     );
+    const findAndReplaceErr = getFindAndReplaceValidationError(
+      quickCreateDraft.action,
+      sanitizedParams,
+    );
+    if (findAndReplaceErr) {
+      setQuickCreateDraft((prev) => ({
+        ...prev,
+        nameError: null,
+        submitError: findAndReplaceErr,
+      }));
+      return;
+    }
     const keyName = actionSupportsKeyName(quickCreateDraft.action, sanitizedParams)
       ? quickCreateDraft.key_name.trim() || null
       : null;
@@ -857,6 +876,7 @@ function RulePackEditorDrawerContent({
       onClose={handleRequestClose}
       labelledBy={titleId}
       initialFocusRef={nameInputRef}
+      returnFocusRef={returnFocusRef}
       preventClose={saving}
       widthClassName="max-w-[460px]"
       header={
@@ -1508,6 +1528,12 @@ function RulePackEditorDrawerContent({
                             <ActionButton
                               type="button"
                               onClick={() => void handleQuickCreateSave(rule.key)}
+                              disabled={
+                                getFindAndReplaceValidationError(
+                                  quickCreateDraft.action,
+                                  quickCreateDraft.transform_params,
+                                ) !== null
+                              }
                               pending={creatingPreset}
                               pendingLabel="Creating…"
                               size="sm"

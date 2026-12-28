@@ -4718,7 +4718,7 @@ pub(crate) fn validate_policy_definition_with_lookup(
 }
 
 /// Validate sibling references, DAG acyclicity, and `lower-env` sibling guardrails for any
-/// `template` column rules or conditional row overrides in `table`.
+/// `template` or `algebraic` column rules or conditional row overrides in `table`.
 fn validate_table_template_dag(
     table: &crate::models::PolicyTableRule,
     table_key: &str,
@@ -4727,27 +4727,51 @@ fn validate_table_template_dag(
 ) -> Result<()> {
     let mut deps_by_col: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
-    let check_template = |deps_by_col: &mut BTreeMap<String, BTreeSet<String>>,
+    let mut check_rule = |action,
+                          params: Option<&TransformParams>,
                           target_col: &str,
-                          raw_template: &str,
-                          desc: &str|
-     -> Result<()> {
-        let compiled = unbak_policy::template::CompiledTemplate::parse(raw_template)
-            .map_err(|err| ServerError::Validation(format!("{desc} invalid template: {err}")))?;
-        for dep in compiled.referenced_columns() {
+                          kind: &str| {
+        let val_err = |msg: String| {
+            ServerError::Validation(format!("{kind} `{table_key}.{target_col}` {msg}"))
+        };
+        let (deps, wrap_self_ref): (Vec<String>, bool) = match action {
+            ColumnAction::Template => {
+                let Some(raw) = params.and_then(|p| p.template.as_deref()) else {
+                    return Ok(());
+                };
+                let compiled = unbak_policy::template::CompiledTemplate::parse(raw)
+                    .map_err(|err| val_err(format!("invalid template: {err}")))?;
+                let deps = compiled.referenced_columns().iter().cloned().collect();
+                (deps, true)
+            }
+            ColumnAction::Algebraic => {
+                let Some(raw) = params.and_then(|p| p.expression.as_deref()) else {
+                    return Ok(());
+                };
+                let compiled = unbak_policy::CompiledAlgebraicExpr::parse(raw)
+                    .map_err(|err| val_err(format!("invalid algebraic expression: {err}")))?;
+                (compiled.referenced_columns_ordered().to_vec(), false)
+            }
+            _ => return Ok(()),
+        };
+
+        for dep in deps {
             if dep == target_col {
-                return Err(ServerError::Validation(format!(
-                    "{desc} cannot reference itself (`{{{{ {dep} }}}}`)"
-                )));
+                let self_ref = if wrap_self_ref {
+                    format!("{{{{ {dep} }}}}")
+                } else {
+                    dep
+                };
+                return Err(val_err(format!("cannot reference itself (`{self_ref}`)")));
             }
             let Some((dep_label, dep_action)) = col_info.get(dep.as_str()).copied() else {
-                return Err(ServerError::Validation(format!(
-                    "{desc} references unknown or unlisted sibling column `{dep}`"
+                return Err(val_err(format!(
+                    "references unknown or unlisted sibling column `{dep}`"
                 )));
             };
             if dep_action == ColumnAction::Drop {
-                return Err(ServerError::Validation(format!(
-                    "{desc} cannot reference dropped sibling column `{dep}`"
+                return Err(val_err(format!(
+                    "cannot reference dropped sibling column `{dep}`"
                 )));
             }
             let dep_params = table
@@ -4759,8 +4783,8 @@ fn validate_table_template_dag(
                 && let Some(label) = dep_label
                 && is_lower_env_action_forbidden_with_params(label, dep_action, dep_params)
             {
-                return Err(ServerError::Validation(format!(
-                    "{desc} cannot reference sibling column `{dep}` ({}) with unsafe lower-env action `{}`",
+                return Err(val_err(format!(
+                    "cannot reference sibling column `{dep}` ({}) with unsafe lower-env action `{}`",
                     label.as_str(),
                     dep_action.as_str()
                 )));
@@ -4768,105 +4792,20 @@ fn validate_table_template_dag(
             deps_by_col
                 .entry(target_col.to_owned())
                 .or_default()
-                .insert(dep.to_owned());
-        }
-        Ok(())
-    };
-
-    let check_algebraic = |deps_by_col: &mut BTreeMap<String, BTreeSet<String>>,
-                           target_col: &str,
-                           raw_expr: &str,
-                           desc: &str|
-     -> Result<()> {
-        let compiled = unbak_policy::CompiledAlgebraicExpr::parse(raw_expr).map_err(|err| {
-            ServerError::Validation(format!("{desc} invalid algebraic expression: {err}"))
-        })?;
-        for dep in compiled.referenced_columns_ordered() {
-            if dep == target_col {
-                return Err(ServerError::Validation(format!(
-                    "{desc} cannot reference itself (`{dep}`)"
-                )));
-            }
-            let Some((dep_label, dep_action)) = col_info.get(dep.as_str()).copied() else {
-                return Err(ServerError::Validation(format!(
-                    "{desc} references unknown or unlisted sibling column `{dep}`"
-                )));
-            };
-            if dep_action == ColumnAction::Drop {
-                return Err(ServerError::Validation(format!(
-                    "{desc} cannot reference dropped sibling column `{dep}`"
-                )));
-            }
-            if environment == PolicyEnvironment::LowerEnv
-                && let Some(label) = dep_label
-                && is_lower_env_action_forbidden(label, dep_action)
-            {
-                return Err(ServerError::Validation(format!(
-                    "{desc} cannot reference sibling column `{dep}` ({}) with unsafe lower-env action `{}`",
-                    label.as_str(),
-                    dep_action.as_str()
-                )));
-            }
-            deps_by_col
-                .entry(target_col.to_owned())
-                .or_default()
-                .insert(dep.clone());
+                .insert(dep);
         }
         Ok(())
     };
 
     for col in &table.columns {
-        if col.action == ColumnAction::Template
-            && let Some(raw_template) = col
-                .transform_params
-                .as_ref()
-                .and_then(|p| p.template.as_deref())
-        {
-            check_template(
-                &mut deps_by_col,
-                &col.column,
-                raw_template,
-                &format!("column `{table_key}.{}`", col.column),
-            )?;
-        }
-        if col.action == ColumnAction::Algebraic
-            && let Some(raw_expr) = col
-                .transform_params
-                .as_ref()
-                .and_then(|p| p.expression.as_deref())
-        {
-            check_algebraic(
-                &mut deps_by_col,
-                &col.column,
-                raw_expr,
-                &format!("column `{table_key}.{}`", col.column),
-            )?;
-        }
+        let params = col.transform_params.as_ref();
+        check_rule(col.action, params, &col.column, "column")?;
     }
 
     for row_rule in &table.rows {
         for (col_name, ov) in &row_rule.column_overrides {
-            if ov.action() == ColumnAction::Template
-                && let Some(raw_template) =
-                    ov.transform_params().and_then(|p| p.template.as_deref())
-            {
-                check_template(
-                    &mut deps_by_col,
-                    col_name,
-                    raw_template,
-                    &format!("row rule override `{table_key}.{col_name}`"),
-                )?;
-            }
-            if ov.action() == ColumnAction::Algebraic
-                && let Some(raw_expr) = ov.transform_params().and_then(|p| p.expression.as_deref())
-            {
-                check_algebraic(
-                    &mut deps_by_col,
-                    col_name,
-                    raw_expr,
-                    &format!("row rule override `{table_key}.{col_name}`"),
-                )?;
-            }
+            let (act, params) = (ov.action(), ov.transform_params());
+            check_rule(act, params, col_name, "row rule override")?;
         }
     }
 
@@ -13078,5 +13017,62 @@ mod tests {
         assert!(!cleaned.contains("eyJhbGciOiJIUzI1NiJ9"));
         assert_eq!(sanitize_diagnostic_reason(Some("   \n\t  ")), None);
         assert_eq!(sanitize_diagnostic_reason(None), None);
+    }
+
+    #[test]
+    fn validate_table_template_dag_unifies_template_and_algebraic_sibling_checks() {
+        use ClassificationLabel::{PhiDirect, Public};
+        use ColumnAction::{Algebraic, Drop, Keep, Template};
+        use PolicyEnvironment::{LowerEnv, ProdAnalytics};
+        let info = BTreeMap::from([
+            ("safe", (Some(Public), Keep)),
+            ("dropped", (None, Drop)),
+            ("direct", (Some(PhiDirect), Keep)),
+            ("target", (None, Keep)),
+            ("peer", (None, Keep)),
+        ]);
+        let run = |act, key: &str, raw: &str, ov: bool, env, peer: Option<&str>| {
+            let p = |s: &str| serde_json::json!({ key: s });
+            let mut cols = vec![
+                serde_json::json!({"column": "safe", "action": "keep"}),
+                serde_json::json!({"column": "dropped", "action": "drop"}),
+                serde_json::json!({"column": "target", "action": if ov { Keep } else { act }, "transform_params": (!ov).then(|| p(raw))}),
+            ];
+            cols.extend(peer.map(|pr| serde_json::json!({"column": "peer", "action": act, "transform_params": p(pr)})));
+            let rows: Vec<_> = ov.then(|| serde_json::json!({"when": "safe = 1", "column_overrides": {"target": {"action": act, "transform_params": p(raw)}}})).into_iter().collect();
+            let tbl: PolicyTableRule = serde_json::from_value(serde_json::json!({"schema_name": "dbo", "table_name": "items", "mode": "de_identify", "columns": cols, "rows": rows})).expect("table");
+            validate_table_template_dag(&tbl, "dbo.items", &info, env)
+        };
+        let r = |is_t, c: &str| {
+            if is_t {
+                format!("{{{{ {c} }}}}")
+            } else {
+                format!("{c} + 1")
+            }
+        };
+        for (act, key, is_t) in [
+            (Template, "template", true),
+            (Algebraic, "expression", false),
+        ] {
+            for (ov, d) in [
+                (false, "column `dbo.items.target`"),
+                (true, "row rule override `dbo.items.target`"),
+            ] {
+                assert!(run(act, key, &r(is_t, "safe"), ov, LowerEnv, None).is_ok());
+                assert!(run(act, key, &r(is_t, "direct"), ov, ProdAnalytics, None).is_ok());
+                for (raw, peer, want) in [
+                    (if is_t { "{{ bad".into() } else { "1 +".into() }, None, format!("{d} {}", if is_t { "invalid template:" } else { "invalid algebraic expression:" })),
+                    (r(is_t, "target"), None, format!("{d} cannot reference itself (`{}`)", if is_t { "{{ target }}" } else { "target" })),
+                    (r(is_t, "missing"), None, format!("{d} references unknown or unlisted sibling column `missing`")),
+                    (r(is_t, "dropped"), None, format!("{d} cannot reference dropped sibling column `dropped`")),
+                    (r(is_t, "direct"), None, format!("{d} cannot reference sibling column `direct` (phi.direct) with unsafe lower-env action `keep`")),
+                    (r(is_t, "peer"), Some(r(is_t, "target")), "table `dbo.items` has a cyclic template column dependency involving: peer -> target -> peer".into()),
+                    (if is_t { "{{ z }}-{{ a }}".into() } else { "z + a".into() }, None, format!("{d} references unknown or unlisted sibling column `{}`", if is_t { "a" } else { "z" })),
+                ] {
+                    let msg = run(act, key, &raw, ov, LowerEnv, peer.as_deref()).expect_err(&want).to_string();
+                    assert!(msg.contains(&want), "expected `{want}` in `{msg}`");
+                }
+            }
+        }
     }
 }

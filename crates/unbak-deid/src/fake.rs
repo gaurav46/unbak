@@ -318,15 +318,10 @@ pub(crate) fn format_fake_into(
     linked: bool,
     buf: &mut String,
 ) -> Option<&'static str> {
-    let a = u64::from_be_bytes([
-        seed[0], seed[1], seed[2], seed[3], seed[4], seed[5], seed[6], seed[7],
-    ]);
-    let b = u64::from_be_bytes([
-        seed[8], seed[9], seed[10], seed[11], seed[12], seed[13], seed[14], seed[15],
-    ]);
-    let c = u64::from_be_bytes([
-        seed[16], seed[17], seed[18], seed[19], seed[20], seed[21], seed[22], seed[23],
-    ]);
+    let (chunks, _) = seed.as_chunks::<8>();
+    let a = u64::from_be_bytes(chunks[0]);
+    let b = u64::from_be_bytes(chunks[1]);
+    let c = u64::from_be_bytes(chunks[2]);
 
     match kind {
         FakeKind::FirstName => Some(pick(&FIRST_NAMES, a)),

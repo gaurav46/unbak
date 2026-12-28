@@ -31,7 +31,7 @@ const MAX_EXACT_SCALE: u8 = 38;
 
 /// Exact scaled fixed-point number (`unscaled * 10^(-scale)`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct ScaledDec {
+pub(crate) struct ScaledDec {
     unscaled: i128,
     scale: u8,
 }
@@ -184,16 +184,20 @@ impl ScaledDec {
     }
 }
 
-fn fits_decimal128_precision(val: i128, precision: u8) -> bool {
+fn decimal128_max_abs(precision: u8) -> Option<u128> {
     if precision == 0 || precision > MAX_EXACT_SCALE {
-        return false;
+        return None;
     }
     if precision == MAX_EXACT_SCALE {
         // Decimal128 max precision is 38 digits: |val| <= 10^38 - 1.
-        return val.unsigned_abs() <= 99_999_999_999_999_999_999_999_999_999_999_999_999_u128;
+        return Some(99_999_999_999_999_999_999_999_999_999_999_999_999_u128);
     }
-    let limit = 10_u128.pow(u32::from(precision));
-    val.unsigned_abs() < limit
+    Some(10_u128.pow(u32::from(precision)) - 1)
+}
+
+#[cfg(test)]
+fn fits_decimal128_precision(val: i128, precision: u8) -> bool {
+    decimal128_max_abs(precision).is_some_and(|max_abs| val.unsigned_abs() <= max_abs)
 }
 
 /// Checked integer division with half-away-from-zero rounding.
@@ -222,6 +226,58 @@ fn div_round_half_away_from_zero(num: i128, den: i128) -> Option<i128> {
     }
 }
 
+/// Slot-indexed arithmetic expression AST bound to dense sibling indices in
+/// [`CompiledAlgebraicExpr::referenced_columns_ordered`].
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum BoundAlgebraicExpr {
+    Literal {
+        scaled: ScaledDec,
+        as_f64: f64,
+    },
+    /// Dense slot index into [`CompiledAlgebraicExpr::referenced_columns_ordered`].
+    Column(usize),
+    UnaryNeg(Box<Self>),
+    Binary {
+        op: AlgebraicOp,
+        left: Box<Self>,
+        right: Box<Self>,
+    },
+}
+
+impl BoundAlgebraicExpr {
+    pub(crate) fn bind(compiled: &CompiledAlgebraicExpr) -> Self {
+        let ordered = compiled.referenced_columns_ordered();
+        Self::bind_expr(compiled.expr(), ordered)
+    }
+
+    fn bind_expr(expr: &AlgebraicExpr, ordered: &[String]) -> Self {
+        match expr {
+            AlgebraicExpr::Literal(lit) => Self::Literal {
+                scaled: ScaledDec {
+                    unscaled: lit.unscaled,
+                    scale: lit.scale,
+                },
+                as_f64: lit.to_f64(),
+            },
+            AlgebraicExpr::Column(name) => {
+                let slot = ordered
+                    .iter()
+                    .position(|col| col == name)
+                    .unwrap_or(usize::MAX);
+                Self::Column(slot)
+            }
+            AlgebraicExpr::UnaryNeg(inner) => {
+                Self::UnaryNeg(Box::new(Self::bind_expr(inner, ordered)))
+            }
+            AlgebraicExpr::Binary { op, left, right } => Self::Binary {
+                op: *op,
+                left: Box::new(Self::bind_expr(left, ordered)),
+                right: Box::new(Self::bind_expr(right, ordered)),
+            },
+        }
+    }
+}
+
 /// Typed borrowed handle to a validated numeric sibling Arrow array.
 enum NumericColumn<'a> {
     Int8(&'a Int8Array),
@@ -234,7 +290,12 @@ enum NumericColumn<'a> {
     UInt64(&'a UInt64Array),
     Float32(&'a Float32Array),
     Float64(&'a Float64Array),
-    Decimal128(&'a Decimal128Array, i8),
+    Decimal128 {
+        array: &'a Decimal128Array,
+        scale: i8,
+        f64_divisor: f64,
+        neg_scale_factor: Option<i128>,
+    },
 }
 
 impl<'a> NumericColumn<'a> {
@@ -256,10 +317,27 @@ impl<'a> NumericColumn<'a> {
                 .as_any()
                 .downcast_ref::<Float64Array>()
                 .map(Self::Float64),
-            DataType::Decimal128(_, scale) => arr
-                .as_any()
-                .downcast_ref::<Decimal128Array>()
-                .map(|a| Self::Decimal128(a, *scale)),
+            DataType::Decimal128(_, scale) => {
+                arr.as_any().downcast_ref::<Decimal128Array>().map(|array| {
+                    let scale = *scale;
+                    let f64_divisor = if scale == 0 {
+                        1.0
+                    } else {
+                        10_f64.powi(i32::from(scale))
+                    };
+                    let neg_scale_factor = if scale < 0 {
+                        ScaledDec::checked_pow10(scale.unsigned_abs())
+                    } else {
+                        None
+                    };
+                    Self::Decimal128 {
+                        array,
+                        scale,
+                        f64_divisor,
+                        neg_scale_factor,
+                    }
+                })
+            }
             _ => None,
         }
         .ok_or_else(|| DeidError::UnsupportedType {
@@ -281,7 +359,7 @@ impl<'a> NumericColumn<'a> {
             Self::UInt64(a) => a.len(),
             Self::Float32(a) => a.len(),
             Self::Float64(a) => a.len(),
-            Self::Decimal128(a, _) => a.len(),
+            Self::Decimal128 { array, .. } => array.len(),
         }
     }
 
@@ -341,11 +419,16 @@ impl<'a> NumericColumn<'a> {
                         .ok_or_else(overflow)
                 }
             }
-            Self::Decimal128(a, scale) => {
-                if a.is_null(row) {
+            Self::Decimal128 {
+                array,
+                scale,
+                neg_scale_factor,
+                ..
+            } => {
+                if array.is_null(row) {
                     return Ok(None);
                 }
-                let raw = a.value(row);
+                let raw = array.value(row);
                 if *scale >= 0 {
                     #[expect(clippy::cast_sign_loss)]
                     Ok(Some(ScaledDec {
@@ -353,8 +436,7 @@ impl<'a> NumericColumn<'a> {
                         scale: *scale as u8,
                     }))
                 } else {
-                    let neg_scale = scale.unsigned_abs();
-                    let factor = ScaledDec::checked_pow10(neg_scale).ok_or_else(overflow)?;
+                    let factor = neg_scale_factor.ok_or_else(overflow)?;
                     let unscaled = raw.checked_mul(factor).ok_or_else(overflow)?;
                     Ok(Some(ScaledDec { unscaled, scale: 0 }))
                 }
@@ -375,23 +457,24 @@ impl<'a> NumericColumn<'a> {
             Self::UInt64(a) => (!a.is_null(row)).then(|| a.value(row) as f64),
             Self::Float32(a) => (!a.is_null(row)).then(|| f64::from(a.value(row))),
             Self::Float64(a) => (!a.is_null(row)).then(|| a.value(row)),
-            Self::Decimal128(a, scale) => (!a.is_null(row)).then(|| {
-                let raw = a.value(row) as f64;
-                if *scale == 0 {
-                    raw
-                } else {
-                    raw / 10_f64.powi(i32::from(*scale))
-                }
+            Self::Decimal128 {
+                array,
+                scale,
+                f64_divisor,
+                ..
+            } => (!array.is_null(row)).then(|| {
+                let raw = array.value(row) as f64;
+                if *scale == 0 { raw } else { raw / *f64_divisor }
             }),
         }
     }
 }
 
 fn eval_scaled_row(
-    expr: &AlgebraicExpr,
+    expr: &BoundAlgebraicExpr,
     row: usize,
     column: &str,
-    siblings: &BTreeMap<&str, NumericColumn<'_>>,
+    siblings: &[NumericColumn<'_>],
     on_null: AlgebraicNullPolicy,
     on_divide_by_zero: DivisionByZeroBehavior,
     target_scale: u8,
@@ -401,15 +484,12 @@ fn eval_scaled_row(
         operation: OP_NAME,
     };
     match expr {
-        AlgebraicExpr::Literal(lit) => Ok(Some(ScaledDec {
-            unscaled: lit.unscaled,
-            scale: lit.scale,
-        })),
-        AlgebraicExpr::Column(name) => {
+        BoundAlgebraicExpr::Literal { scaled, .. } => Ok(Some(*scaled)),
+        BoundAlgebraicExpr::Column(slot_idx) => {
             let sibling = siblings
-                .get(name.as_str())
+                .get(*slot_idx)
                 .ok_or_else(|| DeidError::MissingColumn {
-                    column: name.clone(),
+                    column: column.to_owned(),
                 })?;
             match sibling.get_scaled(row, column, target_scale)? {
                 Some(v) => Ok(Some(v)),
@@ -419,7 +499,7 @@ fn eval_scaled_row(
                 },
             }
         }
-        AlgebraicExpr::UnaryNeg(inner) => {
+        BoundAlgebraicExpr::UnaryNeg(inner) => {
             let Some(val) = eval_scaled_row(
                 inner,
                 row,
@@ -434,7 +514,7 @@ fn eval_scaled_row(
             };
             val.checked_neg().map(Some).ok_or_else(overflow)
         }
-        AlgebraicExpr::Binary { op, left, right } => {
+        BoundAlgebraicExpr::Binary { op, left, right } => {
             let Some(lhs) = eval_scaled_row(
                 left,
                 row,
@@ -484,10 +564,10 @@ fn eval_scaled_row(
 }
 
 fn eval_f64_row(
-    expr: &AlgebraicExpr,
+    expr: &BoundAlgebraicExpr,
     row: usize,
     column: &str,
-    siblings: &BTreeMap<&str, NumericColumn<'_>>,
+    siblings: &[NumericColumn<'_>],
     on_null: AlgebraicNullPolicy,
     on_divide_by_zero: DivisionByZeroBehavior,
 ) -> Result<Option<f64>> {
@@ -496,12 +576,12 @@ fn eval_f64_row(
         operation: OP_NAME,
     };
     match expr {
-        AlgebraicExpr::Literal(lit) => Ok(Some(lit.to_f64())),
-        AlgebraicExpr::Column(name) => {
+        BoundAlgebraicExpr::Literal { as_f64, .. } => Ok(Some(*as_f64)),
+        BoundAlgebraicExpr::Column(slot_idx) => {
             let sibling = siblings
-                .get(name.as_str())
+                .get(*slot_idx)
                 .ok_or_else(|| DeidError::MissingColumn {
-                    column: name.clone(),
+                    column: column.to_owned(),
                 })?;
             match sibling.get_f64(row) {
                 Some(v) => {
@@ -517,14 +597,14 @@ fn eval_f64_row(
                 },
             }
         }
-        AlgebraicExpr::UnaryNeg(inner) => {
+        BoundAlgebraicExpr::UnaryNeg(inner) => {
             let Some(val) = eval_f64_row(inner, row, column, siblings, on_null, on_divide_by_zero)?
             else {
                 return Ok(None);
             };
             Ok(Some(-val))
         }
-        AlgebraicExpr::Binary { op, left, right } => {
+        BoundAlgebraicExpr::Binary { op, left, right } => {
             let Some(lhs) = eval_f64_row(left, row, column, siblings, on_null, on_divide_by_zero)?
             else {
                 return Ok(None);
@@ -571,7 +651,7 @@ fn eval_f64_row(
 /// supported numeric Arrow type, [`DeidError::MissingColumn`] if a referenced sibling is absent,
 /// [`DeidError::DivisionByZero`] on division by zero when `on_divide_by_zero` is `Error`, or
 /// [`DeidError::IntegerOverflow`] on checked arithmetic overflow or target precision overflow.
-#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(clippy::too_many_arguments)]
 pub fn evaluate_algebraic_array(
     column: &str,
     compiled: &CompiledAlgebraicExpr,
@@ -593,10 +673,61 @@ pub fn evaluate_algebraic_array(
         });
     }
 
-    let mut siblings: BTreeMap<&str, NumericColumn<'_>> = BTreeMap::new();
-    for ref_col in compiled.referenced_columns_ordered() {
+    let ordered = compiled.referenced_columns_ordered();
+    let mut dense_siblings: Vec<&ArrayRef> = Vec::with_capacity(ordered.len());
+    for ref_col in ordered {
         let arr = sibling_arrays
             .get(ref_col.as_str())
+            .ok_or_else(|| DeidError::MissingColumn {
+                column: ref_col.clone(),
+            })?;
+        dense_siblings.push(*arr);
+    }
+    let bound_expr = BoundAlgebraicExpr::bind(compiled);
+    evaluate_algebraic_array_with_siblings(
+        column,
+        compiled,
+        &bound_expr,
+        src_arr,
+        &dense_siblings,
+        preserve_nulls,
+        on_null,
+        on_divide_by_zero,
+        row_indices,
+    )
+}
+
+/// Crate-internal batch evaluator accepting sibling arrays already ordered by
+/// `compiled.referenced_columns_ordered()` and a pre-bound [`BoundAlgebraicExpr`], avoiding
+/// per-batch `BTreeMap` allocation and per-row string lookups.
+#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) fn evaluate_algebraic_array_with_siblings(
+    column: &str,
+    compiled: &CompiledAlgebraicExpr,
+    bound_expr: &BoundAlgebraicExpr,
+    src_arr: &dyn Array,
+    sibling_arrays: &[&ArrayRef],
+    preserve_nulls: bool,
+    on_null: AlgebraicNullPolicy,
+    on_divide_by_zero: DivisionByZeroBehavior,
+    row_indices: Option<&[usize]>,
+) -> Result<ArrayRef> {
+    let n = src_arr.len();
+    if let Some(indices) = row_indices
+        && indices.len() != n
+    {
+        return Err(DeidError::LengthMismatch {
+            column: column.to_owned(),
+            expected: n,
+            actual: indices.len(),
+        });
+    }
+
+    let ordered = compiled.referenced_columns_ordered();
+    let mut siblings: Vec<NumericColumn<'_>> = Vec::with_capacity(ordered.len());
+    for (slot_idx, ref_col) in ordered.iter().enumerate() {
+        let arr = sibling_arrays
+            .get(slot_idx)
             .ok_or_else(|| DeidError::MissingColumn {
                 column: ref_col.clone(),
             })?;
@@ -616,7 +747,7 @@ pub fn evaluate_algebraic_array(
                 actual: col.len(),
             });
         }
-        siblings.insert(ref_col.as_str(), col);
+        siblings.push(col);
     }
 
     let overflow = || DeidError::IntegerOverflow {
@@ -634,7 +765,7 @@ pub fn evaluate_algebraic_array(
                 }
                 let sibling_row = row_indices.map_or(i, |idxs| idxs[i]);
                 let val = eval_scaled_row(
-                    compiled.expr(),
+                    bound_expr,
                     sibling_row,
                     column,
                     &siblings,
@@ -674,7 +805,7 @@ pub fn evaluate_algebraic_array(
                 }
                 let sibling_row = row_indices.map_or(i, |idxs| idxs[i]);
                 match eval_f64_row(
-                    compiled.expr(),
+                    bound_expr,
                     sibling_row,
                     column,
                     &siblings,
@@ -703,7 +834,7 @@ pub fn evaluate_algebraic_array(
                 }
                 let sibling_row = row_indices.map_or(i, |idxs| idxs[i]);
                 match eval_f64_row(
-                    compiled.expr(),
+                    bound_expr,
                     sibling_row,
                     column,
                     &siblings,
@@ -721,6 +852,12 @@ pub fn evaluate_algebraic_array(
             let scale = *scale;
             #[expect(clippy::cast_sign_loss)]
             let target_scale_u8 = if scale >= 0 { scale as u8 } else { 0 };
+            let max_abs = decimal128_max_abs(precision);
+            let neg_scale_divisor = if scale < 0 {
+                ScaledDec::checked_pow10(scale.unsigned_abs())
+            } else {
+                None
+            };
             let mut builder = Decimal128Builder::with_capacity(n);
             for i in 0..n {
                 if preserve_nulls && src_arr.is_null(i) {
@@ -729,7 +866,7 @@ pub fn evaluate_algebraic_array(
                 }
                 let sibling_row = row_indices.map_or(i, |idxs| idxs[i]);
                 let val = eval_scaled_row(
-                    compiled.expr(),
+                    bound_expr,
                     sibling_row,
                     column,
                     &siblings,
@@ -746,11 +883,10 @@ pub fn evaluate_algebraic_array(
                                 .unscaled
                         } else {
                             let int_val = dec.rescale_exact(0).ok_or_else(overflow)?.unscaled;
-                            let factor = ScaledDec::checked_pow10(scale.unsigned_abs())
-                                .ok_or_else(overflow)?;
+                            let factor = neg_scale_divisor.ok_or_else(overflow)?;
                             div_round_half_away_from_zero(int_val, factor).ok_or_else(overflow)?
                         };
-                        if !fits_decimal128_precision(unscaled, precision) {
+                        if max_abs.is_none_or(|max| unscaled.unsigned_abs() > max) {
                             return Err(overflow());
                         }
                         builder.append_value(unscaled);
@@ -932,6 +1068,264 @@ mod tests {
                 ref column,
                 operation: "algebraic"
             } if column == "total"
+        ));
+    }
+
+    #[test]
+    fn evaluates_bound_expr_multi_sibling_and_repeated_refs() {
+        let compiled = CompiledAlgebraicExpr::parse("-(a + b) * (a - c) + 2.5").unwrap();
+        let bound = BoundAlgebraicExpr::bind(&compiled);
+        assert_eq!(compiled.referenced_columns_ordered(), &["a", "b", "c"]);
+
+        let src: ArrayRef = Arc::new(Float64Array::from(vec![Some(0.0), Some(0.0), None]));
+        let a: ArrayRef = Arc::new(Int64Array::from(vec![Some(10), Some(4), Some(2)]));
+        let b: ArrayRef = Arc::new(Int64Array::from(vec![Some(5), Some(1), Some(3)]));
+        let c: ArrayRef = Arc::new(Int64Array::from(vec![Some(3), Some(4), Some(1)]));
+
+        let siblings = [&a, &b, &c];
+        let out = evaluate_algebraic_array_with_siblings(
+            "res",
+            &compiled,
+            &bound,
+            src.as_ref(),
+            &siblings,
+            true,
+            AlgebraicNullPolicy::PropagateNull,
+            DivisionByZeroBehavior::Null,
+            None,
+        )
+        .unwrap();
+        let out = out.as_any().downcast_ref::<Float64Array>().unwrap();
+        // row 0: -(10 + 5) * (10 - 3) + 2.5 = -15 * 7 + 2.5 = -102.5
+        assert!((out.value(0) - (-102.5)).abs() < 1e-12);
+        // row 1: -(4 + 1) * (4 - 4) + 2.5 = 2.5
+        assert!((out.value(1) - 2.5).abs() < 1e-12);
+        // row 2: preserve_nulls
+        assert!(out.is_null(2));
+
+        // Short sibling slice reports exact missing sibling column name.
+        let err = evaluate_algebraic_array_with_siblings(
+            "res",
+            &compiled,
+            &bound,
+            src.as_ref(),
+            &[&a, &b],
+            true,
+            AlgebraicNullPolicy::PropagateNull,
+            DivisionByZeroBehavior::Null,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(err, DeidError::MissingColumn { ref column } if column == "c"));
+    }
+
+    #[test]
+    fn evaluates_conditional_row_indices_and_validates_bounds() {
+        let compiled = CompiledAlgebraicExpr::parse("price * qty").unwrap();
+        let bound = BoundAlgebraicExpr::bind(&compiled);
+
+        // Full batch has 4 rows; conditional subset selects rows [3, 1].
+        let src_subset: ArrayRef = Arc::new(Int64Array::from(vec![Some(0), Some(0)]));
+        let price: ArrayRef = Arc::new(Int64Array::from(vec![
+            Some(10),
+            Some(20),
+            Some(30),
+            Some(40),
+        ]));
+        let qty: ArrayRef = Arc::new(Int64Array::from(vec![Some(1), Some(2), Some(3), Some(5)]));
+
+        let out = evaluate_algebraic_array_with_siblings(
+            "line_total",
+            &compiled,
+            &bound,
+            src_subset.as_ref(),
+            &[&price, &qty],
+            true,
+            AlgebraicNullPolicy::PropagateNull,
+            DivisionByZeroBehavior::Null,
+            Some(&[3, 1]),
+        )
+        .unwrap();
+        let out = out.as_any().downcast_ref::<Int64Array>().unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out.value(0), 200);
+        assert_eq!(out.value(1), 40);
+
+        // Out-of-bounds row index returns LengthMismatch.
+        let err = evaluate_algebraic_array_with_siblings(
+            "line_total",
+            &compiled,
+            &bound,
+            src_subset.as_ref(),
+            &[&price, &qty],
+            true,
+            AlgebraicNullPolicy::PropagateNull,
+            DivisionByZeroBehavior::Null,
+            Some(&[0, 4]),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DeidError::LengthMismatch {
+                ref column,
+                expected: 4,
+                actual: 5
+            } if column == "price"
+        ));
+
+        // Mismatched row_indices length returns LengthMismatch.
+        let err_len = evaluate_algebraic_array_with_siblings(
+            "line_total",
+            &compiled,
+            &bound,
+            src_subset.as_ref(),
+            &[&price, &qty],
+            true,
+            AlgebraicNullPolicy::PropagateNull,
+            DivisionByZeroBehavior::Null,
+            Some(&[0]),
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err_len,
+            DeidError::LengthMismatch {
+                ref column,
+                expected: 2,
+                actual: 1
+            } if column == "line_total"
+        ));
+    }
+
+    #[test]
+    fn evaluates_negative_decimal128_scales_and_float64_conversion() {
+        // Negative scale -2 means each unscaled unit represents 100.
+        let compiled = CompiledAlgebraicExpr::parse("a + b").unwrap();
+        let bound = BoundAlgebraicExpr::bind(&compiled);
+
+        let a: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(3_i128), Some(-2_i128)]) // 300, -200
+                .with_precision_and_scale(10, -2)
+                .unwrap(),
+        );
+        let b: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(150_i128), Some(-50_i128)]) // 150, -50
+                .with_precision_and_scale(10, 0)
+                .unwrap(),
+        );
+        let target_dec: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(0_i128), Some(0_i128)])
+                .with_precision_and_scale(10, -2)
+                .unwrap(),
+        );
+
+        let out_dec = evaluate_algebraic_array_with_siblings(
+            "rounded_hundreds",
+            &compiled,
+            &bound,
+            target_dec.as_ref(),
+            &[&a, &b],
+            true,
+            AlgebraicNullPolicy::PropagateNull,
+            DivisionByZeroBehavior::Null,
+            None,
+        )
+        .unwrap();
+        let out_dec = out_dec.as_any().downcast_ref::<Decimal128Array>().unwrap();
+        // 300 + 150 = 450 -> /100 half-away-from-zero => 5
+        // -200 + (-50) = -250 -> /100 half-away-from-zero => -3
+        assert_eq!(out_dec.value(0), 5);
+        assert_eq!(out_dec.value(1), -3);
+
+        // Float64 target reading Decimal128 siblings (negative and zero scale).
+        let target_f64: ArrayRef = Arc::new(Float64Array::from(vec![Some(0.0), Some(0.0)]));
+        let out_f64 = evaluate_algebraic_array_with_siblings(
+            "exact_f64",
+            &compiled,
+            &bound,
+            target_f64.as_ref(),
+            &[&a, &b],
+            true,
+            AlgebraicNullPolicy::PropagateNull,
+            DivisionByZeroBehavior::Null,
+            None,
+        )
+        .unwrap();
+        let out_f64 = out_f64.as_any().downcast_ref::<Float64Array>().unwrap();
+        assert!((out_f64.value(0) - 450.0).abs() < 1e-9);
+        assert!((out_f64.value(1) - (-250.0)).abs() < 1e-9);
+    }
+
+    #[test]
+    fn enforces_decimal128_precision_bounds_including_38() {
+        const MAX_38: i128 = 99_999_999_999_999_999_999_999_999_999_999_999_999;
+
+        assert!(!fits_decimal128_precision(0, 0));
+        assert!(!fits_decimal128_precision(0, 39));
+        assert!(fits_decimal128_precision(9, 1));
+        assert!(!fits_decimal128_precision(10, 1));
+        assert!(fits_decimal128_precision(-9, 1));
+        assert!(!fits_decimal128_precision(-10, 1));
+        assert!(fits_decimal128_precision(MAX_38, 38));
+        assert!(fits_decimal128_precision(-MAX_38, 38));
+        assert!(!fits_decimal128_precision(MAX_38 + 1, 38));
+        assert!(!fits_decimal128_precision(-MAX_38 - 1, 38));
+
+        let compiled = CompiledAlgebraicExpr::parse("a + b").unwrap();
+        let bound = BoundAlgebraicExpr::bind(&compiled);
+        let target: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(0_i128)])
+                .with_precision_and_scale(38, 0)
+                .unwrap(),
+        );
+        let max_minus_one: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(MAX_38 - 1)])
+                .with_precision_and_scale(38, 0)
+                .unwrap(),
+        );
+        let one: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(1_i128)])
+                .with_precision_and_scale(38, 0)
+                .unwrap(),
+        );
+        let two: ArrayRef = Arc::new(
+            Decimal128Array::from(vec![Some(2_i128)])
+                .with_precision_and_scale(38, 0)
+                .unwrap(),
+        );
+
+        let ok = evaluate_algebraic_array_with_siblings(
+            "p38",
+            &compiled,
+            &bound,
+            target.as_ref(),
+            &[&max_minus_one, &one],
+            true,
+            AlgebraicNullPolicy::PropagateNull,
+            DivisionByZeroBehavior::Null,
+            None,
+        )
+        .unwrap();
+        let ok = ok.as_any().downcast_ref::<Decimal128Array>().unwrap();
+        assert_eq!(ok.value(0), MAX_38);
+
+        let err = evaluate_algebraic_array_with_siblings(
+            "p38",
+            &compiled,
+            &bound,
+            target.as_ref(),
+            &[&max_minus_one, &two],
+            true,
+            AlgebraicNullPolicy::PropagateNull,
+            DivisionByZeroBehavior::Null,
+            None,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            DeidError::IntegerOverflow {
+                ref column,
+                operation: "algebraic"
+            } if column == "p38"
         ));
     }
 }

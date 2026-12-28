@@ -7,7 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
-use arrow_schema::Schema;
+use arrow_schema::{Schema, SchemaRef};
 use async_trait::async_trait;
 use futures::StreamExt;
 use unbak_core::{
@@ -581,6 +581,8 @@ impl IcebergSink {
             },
         )?;
 
+        let mut last_validated_schema: Option<SchemaRef> = None;
+
         loop {
             if ctx.is_cancelled() {
                 writer.abort_active();
@@ -600,13 +602,17 @@ impl IcebergSink {
                 break;
             };
             let batch = batch_res?;
-            validate_batch_schema(meta.arrow_schema.as_ref(), batch.schema().as_ref())?;
+            validate_batch_schema_cached(
+                &meta.arrow_schema,
+                batch.schema_ref(),
+                &mut last_validated_schema,
+            )?;
 
             if batch.num_rows() == 0 {
                 continue;
             }
 
-            if let Some(written) = writer.write_batch_tracked(ctx, &batch).await? {
+            if let Some(written) = writer.write_batch_tracked(ctx, batch).await? {
                 self.record_flushed_parquet(
                     ctx,
                     &handle.stage_id,
@@ -1539,6 +1545,23 @@ fn ensure_path_within_canonical_dir(
 fn ensure_path_within_dir(candidate: &Path, expected_dir: &Path) -> Result<()> {
     let canonical_dir = std::fs::canonicalize(expected_dir)?;
     ensure_path_within_canonical_dir(candidate, expected_dir, &canonical_dir)
+}
+
+fn validate_batch_schema_cached(
+    expected: &SchemaRef,
+    actual: &SchemaRef,
+    last_validated: &mut Option<SchemaRef>,
+) -> Result<()> {
+    if Arc::ptr_eq(actual, expected)
+        || last_validated
+            .as_ref()
+            .is_some_and(|cached| Arc::ptr_eq(actual, cached))
+    {
+        return Ok(());
+    }
+    validate_batch_schema(expected.as_ref(), actual.as_ref())?;
+    *last_validated = Some(Arc::clone(actual));
+    Ok(())
 }
 
 fn validate_batch_schema(expected: &Schema, actual: &Schema) -> Result<()> {
@@ -3498,6 +3521,197 @@ mod tests {
             (false, false, true)
         );
         assert!(out.column_by_name("status").expect("status").is_null(2));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn write_schema_cache_rejects_mismatch_after_valid_cached_batch() {
+        use futures::stream;
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{Partition, PartitionSpec, Projection, RunId, Selection};
+        use unbak_types::LogicalType;
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbak-sink-schema-cache-mismatch-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+        let sink = IcebergSink::new(
+            IcebergConfig::new(&dir, "dbo"),
+            catalog as Arc<dyn LakeCatalog>,
+        )
+        .expect("sink");
+
+        let make_schema = |score_type: LogicalType| {
+            Arc::new(Schema::new(vec![
+                LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+                score_type.to_arrow_field("score", true).expect("score"),
+            ]))
+        };
+        let prepared_schema = make_schema(LogicalType::Float64);
+        let valid_copy_schema = make_schema(LogicalType::Float64);
+        let mismatched_schema = make_schema(LogicalType::Float32);
+
+        let target = TargetSchema::new(
+            TableId::new("dbo", "CacheMismatch"),
+            Arc::clone(&prepared_schema),
+            vec!["id".to_owned()],
+        );
+        let budget = Arc::new(unbak_core::ByteBudget::new(8 * 1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(
+            RunId::new("run-schema-cache-mismatch"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let handle = sink
+            .prepare(&ctx, &target, WriteMode::Lake)
+            .await
+            .expect("prepare");
+        let part = Partition::new(
+            "mock",
+            Selection::new(
+                TableId::new("dbo", "CacheMismatch"),
+                Projection::new(vec!["id".to_owned(), "score".to_owned()]).expect("proj"),
+            ),
+            PartitionSpec::Range {
+                ordinal: 0,
+                start_offset: 0,
+                end_offset: 100,
+            },
+            Some(4),
+        );
+
+        let make_f64 = |schema: &SchemaRef, id: i64, score: f64| {
+            arrow_array::RecordBatch::try_new(
+                Arc::clone(schema),
+                vec![
+                    Arc::new(arrow_array::Int64Array::from(vec![id])),
+                    Arc::new(arrow_array::Float64Array::from(vec![Some(score)])),
+                ],
+            )
+            .expect("batch")
+        };
+        let b4_bad = arrow_array::RecordBatch::try_new(
+            mismatched_schema,
+            vec![
+                Arc::new(arrow_array::Int64Array::from(vec![4])),
+                Arc::new(arrow_array::Float32Array::from(vec![Some(4.5_f32)])),
+            ],
+        )
+        .expect("b4_bad");
+
+        let err = sink
+            .write(
+                &ctx,
+                &handle,
+                &part,
+                Box::pin(stream::iter(vec![
+                    Ok(make_f64(&prepared_schema, 1, 1.5)),
+                    Ok(make_f64(&valid_copy_schema, 2, 2.5)),
+                    Ok(make_f64(&valid_copy_schema, 3, f64::NAN)),
+                    Ok(b4_bad),
+                ])),
+            )
+            .await
+            .expect_err("schema mismatch after cached batch must fail");
+        assert!(
+            matches!(err, Error::InvalidInput { .. }),
+            "expected Error::InvalidInput on schema mismatch, got {err:?}"
+        );
+        assert_eq!(budget.stats().in_use, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn write_schema_cache_accepts_mixed_valid_schema_arcs() {
+        use futures::stream;
+        use tokio_util::sync::CancellationToken;
+        use unbak_core::{Partition, PartitionSpec, Projection, RunId, Selection};
+        use unbak_types::LogicalType;
+
+        let dir = std::env::temp_dir().join(format!(
+            "unbak-sink-schema-cache-mixed-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let catalog = Arc::new(InMemorySqlCatalog::new("unbak_lake").expect("catalog"));
+        let sink = IcebergSink::new(
+            IcebergConfig::new(&dir, "dbo"),
+            catalog as Arc<dyn LakeCatalog>,
+        )
+        .expect("sink");
+
+        let make_schema = || {
+            Arc::new(Schema::new(vec![
+                LogicalType::Int64.to_arrow_field("id", false).expect("id"),
+                LogicalType::Float64
+                    .to_arrow_field("score", true)
+                    .expect("score"),
+            ]))
+        };
+        let prepared_schema = make_schema();
+        let schema_a = make_schema();
+        let schema_b = make_schema();
+
+        let target = TargetSchema::new(
+            TableId::new("dbo", "CacheMixed"),
+            Arc::clone(&prepared_schema),
+            vec!["id".to_owned()],
+        );
+        let budget = Arc::new(unbak_core::ByteBudget::new(8 * 1024 * 1024).expect("budget"));
+        let ctx = Ctx::new(
+            RunId::new("run-schema-cache-mixed"),
+            Arc::clone(&budget),
+            CancellationToken::new(),
+        );
+        let handle = sink
+            .prepare(&ctx, &target, WriteMode::Lake)
+            .await
+            .expect("prepare");
+        let part = Partition::new(
+            "mock",
+            Selection::new(
+                TableId::new("dbo", "CacheMixed"),
+                Projection::new(vec!["id".to_owned(), "score".to_owned()]).expect("proj"),
+            ),
+            PartitionSpec::Range {
+                ordinal: 0,
+                start_offset: 0,
+                end_offset: 100,
+            },
+            Some(5),
+        );
+
+        let make_batch = |schema: &SchemaRef, id: i64, score: Option<f64>| {
+            arrow_array::RecordBatch::try_new(
+                Arc::clone(schema),
+                vec![
+                    Arc::new(arrow_array::Int64Array::from(vec![id])),
+                    Arc::new(arrow_array::Float64Array::from(vec![score])),
+                ],
+            )
+            .expect("batch")
+        };
+        let batches = vec![
+            Ok(make_batch(&prepared_schema, 1, Some(1.0))),
+            Ok(make_batch(&schema_a, 2, Some(f64::NAN))),
+            Ok(make_batch(&schema_b, 3, None)),
+            Ok(make_batch(&schema_b, 4, Some(f64::NAN))),
+            Ok(make_batch(&prepared_schema, 5, Some(5.0))),
+        ];
+
+        let written = sink
+            .write(&ctx, &handle, &part, Box::pin(stream::iter(batches)))
+            .await
+            .expect("mixed valid schema Arcs must succeed");
+        assert_eq!(written.rows_written, 5);
+        sink.commit(&ctx, handle, vec![written])
+            .await
+            .expect("commit");
+        assert_eq!(budget.stats().in_use, 0);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

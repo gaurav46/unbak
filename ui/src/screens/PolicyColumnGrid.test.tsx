@@ -140,13 +140,23 @@ describe('PolicyColumnGrid column comments and filter', () => {
     await user.click(mrnBtn);
     const popover = screen.getByTestId('column-comment-popover');
     expect(within(popover).getByText(/dbo\.Patients\.mrn/)).toBeInTheDocument();
-    expect(
-      within(popover).getByText(/shown in version diff and privacy report exports/i),
-    ).toBeInTheDocument();
+    const exportHint = within(popover).getByText(
+      /shown in version diff and privacy report exports/i,
+    );
+    expect(exportHint).toBeInTheDocument();
 
     const textarea = within(popover).getByRole('textbox', {
       name: /comment for dbo\.Patients\.mrn/i,
     });
+    const counter = within(popover).getByText('0/500');
+    expect(exportHint.id).toBeTruthy();
+    expect(counter.id).toBeTruthy();
+    expect(exportHint.id).not.toBe(counter.id);
+    expect(counter).not.toHaveAttribute('aria-live');
+    expect(textarea).toHaveAttribute('aria-describedby', `${exportHint.id} ${counter.id}`);
+    expect(textarea).toHaveAccessibleDescription(
+      'Shown in version diff and privacy report exports 0/500',
+    );
     await user.click(textarea);
     await user.paste('  Shared patient key across encounters  ');
     await user.click(within(popover).getByRole('button', { name: 'Save' }));

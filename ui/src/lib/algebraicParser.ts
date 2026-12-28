@@ -2,18 +2,57 @@ import type {
   CatalogColumn,
   CatalogTable,
   ClassificationLabel,
+  LogicalTypeParam,
   PolicyColumnRule,
   PolicyEnvironment,
   PolicyTableRule,
+  PolicyVirtualForeignKey,
 } from '../api/types';
-import { isLowerEnvActionForbidden } from './lowerEnvGuardrails';
+import { getPresetLowerEnvBlockReason, isLowerEnvActionForbidden } from './lowerEnvGuardrails';
 
 export const MAX_ALGEBRAIC_EXPR_LEN = 4096;
 export const MAX_ALGEBRAIC_AST_DEPTH = 64;
 export const MAX_ALGEBRAIC_AST_NODES = 256;
 
 const NUMERIC_TYPE_RE =
-  /^(int|int8|int16|int32|int64|uint8|uint16|uint32|uint64|bigint|smallint|tinyint|integer|float|float32|float64|double|real|decimal|numeric|number|money|smallmoney)(\s*\([^)]*\))?$/i;
+  /^(int|int8|int16|int32|int64|uint8|uint16|uint32|uint64|u_int8|bigint|smallint|tinyint|integer|float|float32|float64|double|real|decimal|numeric|number|money|smallmoney)(\s*\([^)]*\))?$/i;
+
+const CLASSIFICATION_LABELS: ReadonlySet<string> = new Set<ClassificationLabel>([
+  'phi.direct',
+  'phi.quasi',
+  'pii',
+  'secret',
+  'confidential',
+  'public',
+  'free_text_possible_phi',
+]);
+
+function isClassificationLabel(value: string | null | undefined): value is ClassificationLabel {
+  return typeof value === 'string' && CLASSIFICATION_LABELS.has(value);
+}
+
+function formatLogicalTypeParam(target: LogicalTypeParam): string {
+  if (typeof target === 'string') return target;
+  if ('decimal' in target) {
+    return `decimal(${target.decimal.precision},${target.decimal.scale})`;
+  }
+  return `fixed_size_binary(${target.fixed_size_binary})`;
+}
+
+/**
+ * Resolve a column's effective output type after accounting for `cast` rules, mirroring
+ * `crates/unbak-policy/src/subset.rs`.
+ */
+export function resolveColumnOutputType(
+  colRule: Pick<PolicyColumnRule, 'action' | 'transform_params'> | null | undefined,
+  colMeta: Pick<CatalogColumn, 'logical_type' | 'native_type'> | null | undefined,
+): string | null {
+  if (colRule?.action === 'cast' && colRule.transform_params?.target_type != null) {
+    return formatLogicalTypeParam(colRule.transform_params.target_type);
+  }
+  const metaType = colMeta?.logical_type || colMeta?.native_type;
+  return metaType || null;
+}
 
 /**
  * Return `true` when a catalog column's logical or native data type is numeric and eligible for
@@ -394,6 +433,7 @@ export interface CrossTableSumValidationContext {
   targetColumn: string;
   allTables: readonly PolicyTableRule[];
   catalogTables?: ReadonlyMap<string, CatalogTable>;
+  virtualForeignKeys?: readonly PolicyVirtualForeignKey[];
   environment: PolicyEnvironment;
 }
 
@@ -401,6 +441,71 @@ export interface CrossTableSumValidationResult {
   valid: boolean;
   errors: string[];
   warnings: string[];
+}
+
+function formatTableKey(schema: string, table: string): string {
+  return `${schema}.${table}`;
+}
+
+function isNonEmittingTableMode(mode: PolicyTableRule['mode']): boolean {
+  return mode === 'truncate' || mode === 'preserve_destination';
+}
+
+function stringArraysEqual(a: readonly string[], b: readonly string[]): boolean {
+  return a.length === b.length && a.every((v, idx) => v === b[idx]);
+}
+
+function findTablePolicy(
+  allTables: readonly PolicyTableRule[],
+  tableName: string,
+): PolicyTableRule | undefined {
+  return allTables.find(
+    (t) => formatTableKey(t.schema_name, t.table_name) === tableName || t.table_name === tableName,
+  );
+}
+
+function detectTableDepCycle(
+  deps: ReadonlyMap<string, ReadonlySet<string>>,
+  startNode?: string,
+): string[] | null {
+  const state = new Map<string, 'visiting' | 'visited'>();
+  const stack: string[] = [];
+
+  const dfs = (node: string): string[] | null => {
+    state.set(node, 'visiting');
+    stack.push(node);
+
+    for (const next of deps.get(node) ?? []) {
+      const nextState = state.get(next);
+      if (nextState === 'visiting') {
+        const pos = stack.indexOf(next);
+        if (pos !== -1) {
+          return [...stack.slice(pos), next];
+        }
+      } else if (nextState === undefined) {
+        const cycle = dfs(next);
+        if (cycle) return cycle;
+      }
+    }
+
+    stack.pop();
+    state.set(node, 'visited');
+    return null;
+  };
+
+  if (startNode && deps.has(startNode)) {
+    const cycle = dfs(startNode);
+    if (cycle) return cycle;
+  }
+
+  for (const node of deps.keys()) {
+    if (!state.has(node)) {
+      const cycle = dfs(node);
+      if (cycle) return cycle;
+    }
+  }
+
+  return null;
 }
 
 export function validateCrossTableSumConfig(
@@ -420,6 +525,7 @@ export function validateCrossTableSumConfig(
   const childColumnName = params.child_column?.trim() ?? '';
   const childKeys = params.child_key_columns ?? [];
   const parentKeys = params.parent_key_columns ?? [];
+  const fkName = params.foreign_key_name?.trim() ?? '';
 
   if (!childTableName) {
     errors.push('Select a child table to aggregate.');
@@ -433,45 +539,197 @@ export function validateCrossTableSumConfig(
     errors.push('Child key columns and parent key columns must have the same length.');
   }
 
-  const parentFullKey = `${ctx.parentTable.schema_name}.${ctx.parentTable.table_name}`;
-  if (childTableName && childTableName === parentFullKey) {
-    errors.push('Child table cannot be the same as the parent table (self-rollup cycle).');
+  const parentFullKey = formatTableKey(ctx.parentTable.schema_name, ctx.parentTable.table_name);
+  const parentCatalog = ctx.catalogTables?.get(parentFullKey);
+
+  // Target column on the parent table must be numeric (compiler.rs:2311).
+  if (parentCatalog) {
+    const targetMeta = parentCatalog.columns.find((c) => c.name === ctx.targetColumn);
+    if (targetMeta && !isNumericColumnType(targetMeta.logical_type || targetMeta.native_type)) {
+      errors.push(
+        `Target column "${ctx.targetColumn}" has non-numeric type "${targetMeta.logical_type || targetMeta.native_type}".`,
+      );
+    }
   }
 
-  if (childTableName && ctx.catalogTables) {
-    const childCatalog = ctx.catalogTables.get(childTableName);
-    if (childCatalog && childColumnName) {
-      const childColMeta = childCatalog.columns.find((c) => c.name === childColumnName);
-      if (!childColMeta) {
-        errors.push(`Column "${childColumnName}" does not exist on "${childTableName}".`);
-      } else if (!isNumericColumnType(childColMeta.logical_type || childColMeta.native_type)) {
+  const childPolicy = childTableName ? findTablePolicy(ctx.allTables, childTableName) : undefined;
+  const normalizedChildKey = childPolicy
+    ? formatTableKey(childPolicy.schema_name, childPolicy.table_name)
+    : childTableName;
+  const isSelfCycle = Boolean(normalizedChildKey && normalizedChildKey === parentFullKey);
+
+  if (isSelfCycle) {
+    errors.push('Child table cannot be the same as the parent table (self-rollup cycle).');
+  } else if (childTableName) {
+    // Child table must be allow-listed and emit rows (subset.rs:956-976).
+    if (!childPolicy) {
+      errors.push(`Child table "${childTableName}" is not allow-listed in the policy.`);
+    } else if (isNonEmittingTableMode(childPolicy.mode)) {
+      errors.push(
+        `Child table "${childTableName}" uses "${childPolicy.mode}" mode, which does not emit rows for aggregation.`,
+      );
+    }
+  }
+
+  const childCatalog = normalizedChildKey
+    ? (ctx.catalogTables?.get(normalizedChildKey) ?? ctx.catalogTables?.get(childTableName))
+    : undefined;
+  const childColMeta =
+    childCatalog && childColumnName
+      ? childCatalog.columns.find((c) => c.name === childColumnName)
+      : undefined;
+  const colRule =
+    childPolicy && childColumnName
+      ? childPolicy.columns.find((c) => c.column === childColumnName)
+      : undefined;
+
+  if (childTableName && childColumnName) {
+    if (childCatalog && !childColMeta) {
+      errors.push(`Column "${childColumnName}" does not exist on "${childTableName}".`);
+    }
+
+    if (childPolicy) {
+      if (!colRule) {
         errors.push(
-          `Child column "${childTableName}.${childColumnName}" has non-numeric type "${childColMeta.logical_type || childColMeta.native_type}".`,
+          `Child column "${childTableName}.${childColumnName}" is not allow-listed in the policy.`,
+        );
+      } else if (colRule.action === 'drop') {
+        errors.push(
+          `Child column "${childTableName}.${childColumnName}" is dropped and cannot be aggregated.`,
+        );
+      }
+    }
+
+    // Check effective child output type, accounting for `cast` (subset.rs:1020-1032).
+    const childOutputType = resolveColumnOutputType(colRule, childColMeta);
+    if (childOutputType && !isNumericColumnType(childOutputType)) {
+      errors.push(
+        `Child column "${childTableName}.${childColumnName}" has non-numeric type "${childOutputType}".`,
+      );
+    }
+
+    // Full lower-env guardrails across column rule, catalog classification, and conditional row rules (subset.rs:1035-1061).
+    if (childPolicy && colRule && ctx.environment === 'lower-env') {
+      const catalogLabel = isClassificationLabel(childColMeta?.classification_label)
+        ? childColMeta.classification_label
+        : null;
+      const childLabels: (ClassificationLabel | null | undefined)[] = [
+        colRule.classification,
+        catalogLabel,
+      ];
+
+      const colBlockReason = getPresetLowerEnvBlockReason(ctx.environment, childLabels, {
+        action: colRule.action,
+        transform_params: colRule.transform_params ?? null,
+      });
+      if (colBlockReason) {
+        errors.push(
+          `Lower-env guardrail on "${childTableName}.${childColumnName}": ${colBlockReason}.`,
+        );
+      }
+
+      for (const rowRule of childPolicy.rows ?? []) {
+        const override = rowRule.column_overrides?.[childColumnName];
+        if (!override) continue;
+        const overridePreset =
+          typeof override === 'string'
+            ? { action: override, transform_params: null }
+            : { action: override.action, transform_params: override.transform_params ?? null };
+        const rowBlockReason = getPresetLowerEnvBlockReason(
+          ctx.environment,
+          childLabels,
+          overridePreset,
+        );
+        if (rowBlockReason) {
+          errors.push(
+            `Lower-env guardrail on conditional row rule for "${childTableName}.${childColumnName}": ${rowBlockReason}.`,
+          );
+          break;
+        }
+      }
+    }
+  }
+
+  // Validate key column existence in catalog metadata and foreign_key_name match (subset.rs:1075-1121).
+  if (childKeys.length > 0 && parentKeys.length > 0 && childKeys.length === parentKeys.length) {
+    if (childCatalog) {
+      const childColNames = new Set(childCatalog.columns.map((c) => c.name));
+      for (const ck of childKeys) {
+        if (!childColNames.has(ck)) {
+          errors.push(`Child key column "${childTableName}.${ck}" does not exist in catalog.`);
+        }
+      }
+    }
+
+    if (parentCatalog) {
+      const parentColNames = new Set(parentCatalog.columns.map((c) => c.name));
+      for (const pk of parentKeys) {
+        if (!parentColNames.has(pk)) {
+          errors.push(`Parent key column "${parentFullKey}.${pk}" does not exist in catalog.`);
+        }
+      }
+    }
+
+    if (fkName && (childCatalog || ctx.virtualForeignKeys !== undefined)) {
+      const matchesPhysical =
+        childCatalog?.foreign_keys.some(
+          (fk) =>
+            fk.constraint_name === fkName &&
+            formatTableKey(fk.referenced_schema, fk.referenced_table) === parentFullKey &&
+            stringArraysEqual(fk.columns, childKeys) &&
+            stringArraysEqual(fk.referenced_columns, parentKeys),
+        ) ?? false;
+      const matchesVirtual = (ctx.virtualForeignKeys ?? []).some(
+        (vfk) =>
+          vfk.name === fkName &&
+          formatTableKey(vfk.child_schema, vfk.child_table) === normalizedChildKey &&
+          formatTableKey(vfk.parent_schema, vfk.parent_table) === parentFullKey &&
+          stringArraysEqual(vfk.child_columns, childKeys) &&
+          stringArraysEqual(vfk.parent_columns, parentKeys),
+      );
+      if (!matchesPhysical && !matchesVirtual) {
+        errors.push(
+          `Foreign key "${fkName}" does not match any physical or virtual FK from "${childTableName}" to "${parentFullKey}" with the specified key columns.`,
         );
       }
     }
   }
 
-  if (childTableName && childColumnName) {
-    const childPolicy = ctx.allTables.find(
-      (t) =>
-        `${t.schema_name}.${t.table_name}` === childTableName || t.table_name === childTableName,
-    );
-    if (childPolicy) {
-      const colRule = childPolicy.columns.find((c) => c.column === childColumnName);
-      if (colRule?.action === 'drop') {
-        errors.push(
-          `Child column "${childTableName}.${childColumnName}" is dropped and cannot be aggregated.`,
-        );
+  // Multi-table cross_table_sum cycle detection across allTables including the pending draft edge (subset.rs:1158-1222).
+  if (normalizedChildKey && !isSelfCycle) {
+    const deps = new Map<string, Set<string>>();
+    const addEdge = (from: string, to: string) => {
+      let set = deps.get(from);
+      if (!set) {
+        set = new Set<string>();
+        deps.set(from, set);
       }
-      if (colRule && colRule.action === 'keep' && ctx.environment === 'lower-env') {
-        const label = colRule.classification;
-        if (label && isLowerEnvActionForbidden(ctx.environment, label, colRule.action)) {
-          errors.push(
-            `Lower-env guardrail: child column "${childTableName}.${childColumnName}" (${label}) must be masked before cross-table summation.`,
-          );
-        }
+      set.add(to);
+    };
+
+    for (const table of ctx.allTables) {
+      if (isNonEmittingTableMode(table.mode)) continue;
+      const tableKey = formatTableKey(table.schema_name, table.table_name);
+      for (const col of table.columns) {
+        if (tableKey === parentFullKey && col.column === ctx.targetColumn) continue;
+        if (col.action !== 'cross_table_sum') continue;
+        const depRaw = col.transform_params?.child_table?.trim();
+        if (!depRaw) continue;
+        const depPolicy = findTablePolicy(ctx.allTables, depRaw);
+        const depKey = depPolicy
+          ? formatTableKey(depPolicy.schema_name, depPolicy.table_name)
+          : depRaw;
+        addEdge(tableKey, depKey);
       }
+    }
+
+    if (!isNonEmittingTableMode(ctx.parentTable.mode)) {
+      addEdge(parentFullKey, normalizedChildKey);
+    }
+
+    const cycle = detectTableDepCycle(deps, parentFullKey);
+    if (cycle) {
+      errors.push(`Cross-table sum rollup cycle detected: ${cycle.join(' -> ')}.`);
     }
   }
 

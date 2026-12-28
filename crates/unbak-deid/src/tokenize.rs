@@ -402,6 +402,7 @@ fn tokenize_binary_array<O: OffsetSizeTrait>(
 ///   classes via a deterministic joint mixed-radix Feistel FPE permutation over all ASCII
 ///   alphanumeric positions. Strings containing any non-ASCII character fall back to standard
 ///   HMAC tokenization (`"tok_..."`) so non-ASCII characters never leak verbatim.
+#[cfg(any(test, feature = "test-support"))]
 #[must_use]
 pub fn tokenize_str(
     value: &str,
@@ -687,21 +688,19 @@ fn expand_digest_into(
 }
 
 fn digest_to_positive_i32(digest: &[u8; 32]) -> i32 {
-    let raw = u32::from_be_bytes([digest[0], digest[1], digest[2], digest[3]]) & 0x7FFF_FFFF;
+    let raw = u32::from_be_bytes(digest.as_chunks::<4>().0[0]) & 0x7FFF_FFFF;
     let val = i32::try_from(raw).unwrap_or(1);
     if val == 0 { 1 } else { val }
 }
 
 fn digest_to_positive_i64(digest: &[u8; 32]) -> i64 {
-    let raw = u64::from_be_bytes([
-        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
-    ]) & 0x7FFF_FFFF_FFFF_FFFF;
+    let raw = u64::from_be_bytes(digest.as_chunks::<8>().0[0]) & 0x7FFF_FFFF_FFFF_FFFF;
     let val = i64::try_from(raw).unwrap_or(1);
     if val == 0 { 1 } else { val }
 }
 
 fn digest_to_positive_i16(digest: &[u8; 32]) -> i16 {
-    let raw = u16::from_be_bytes([digest[0], digest[1]]) & 0x7FFF;
+    let raw = u16::from_be_bytes(digest.as_chunks::<2>().0[0]) & 0x7FFF;
     i16::try_from(raw).unwrap_or(1).max(1)
 }
 

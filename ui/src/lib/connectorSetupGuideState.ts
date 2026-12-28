@@ -36,6 +36,15 @@ export function resolveConnectorGuideKind(
 
 const SETUP_GUIDE_VISIBILITY_KEY = 'unbak.connectorSetupGuide.visible.v1';
 const visibilityListeners = new Set<() => void>();
+let memoryVisibilityOverride: boolean | null = null;
+
+/**
+ * Test-only helper to clear the in-memory fallback between test cases.
+ * @testOnly
+ */
+export function resetGuideVisibilityFallback(): void {
+  memoryVisibilityOverride = null;
+}
 
 function emitVisibilityChange(): void {
   for (const listener of visibilityListeners) {
@@ -47,6 +56,7 @@ function subscribeGuideVisibility(listener: () => void): () => void {
   visibilityListeners.add(listener);
   const handleStorage = (event: StorageEvent) => {
     if (event.key === null || event.key === SETUP_GUIDE_VISIBILITY_KEY) {
+      memoryVisibilityOverride = null;
       listener();
     }
   };
@@ -62,6 +72,9 @@ function subscribeGuideVisibility(listener: () => void): () => void {
 }
 
 function readGuideVisibilitySnapshot(): boolean {
+  if (memoryVisibilityOverride !== null) {
+    return memoryVisibilityOverride;
+  }
   try {
     const raw = window.localStorage.getItem(SETUP_GUIDE_VISIBILITY_KEY);
     if (raw === 'false') return false;
@@ -74,8 +87,9 @@ function readGuideVisibilitySnapshot(): boolean {
 function writeGuideVisibility(visible: boolean): void {
   try {
     window.localStorage.setItem(SETUP_GUIDE_VISIBILITY_KEY, visible ? 'true' : 'false');
+    memoryVisibilityOverride = null;
   } catch {
-    // Ignore storage quota or restricted-environment errors; UI still toggles in memory.
+    memoryVisibilityOverride = visible;
   }
   emitVisibilityChange();
 }

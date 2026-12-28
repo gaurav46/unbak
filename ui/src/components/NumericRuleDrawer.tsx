@@ -28,6 +28,7 @@ import type {
 } from '../api/types';
 import {
   isNumericColumnType,
+  resolveColumnOutputType,
   validateAlgebraicExpression,
   validateCrossTableSumConfig,
 } from '../lib/algebraicParser';
@@ -124,27 +125,32 @@ function getChildNumericColumns(
         const rule = ruleByCol.get(c.name);
         if (!rule || rule.action === 'drop') return false;
         if (targetChildKeyColumns.includes(c.name) && c.is_primary_key) return false;
-        return isNumericColumnType(c.logical_type || c.native_type);
+        return isNumericColumnType(resolveColumnOutputType(rule, c));
       })
       .map((c) => {
         const rule = ruleByCol.get(c.name)!;
+        const outputType = resolveColumnOutputType(rule, c);
         return {
           name: c.name,
-          typeLabel: (c.native_type || c.logical_type || 'NUMERIC').toUpperCase(),
+          typeLabel: (outputType || c.native_type || c.logical_type || 'NUMERIC').toUpperCase(),
           ruleLabel: formatColumnActionLabel(rule.action),
         };
       });
   }
 
   return childPolicy.columns
-    .filter((c) => c.action !== 'drop')
+    .filter((c) => {
+      if (c.action === 'drop') return false;
+      const outputType = resolveColumnOutputType(c, null);
+      if (outputType && !isNumericColumnType(outputType)) return false;
+      return true;
+    })
     .map((c) => ({
       name: c.column,
-      typeLabel: 'NUMERIC',
+      typeLabel: (resolveColumnOutputType(c, null) || 'NUMERIC').toUpperCase(),
       ruleLabel: formatColumnActionLabel(c.action),
     }));
 }
-
 function formatSampleSourceLabel(source: PreviewSampleSource): string {
   switch (source) {
     case 'catalog_masked':
@@ -344,13 +350,12 @@ export function NumericRuleDrawer({
     [joinOptions, childTable],
   );
 
-  // Numeric columns on the selected child table that are allow-listed in childPolicy.columns
-  // and not dropped.
+  // Numeric columns on the selected child table that are allow-listed in childPolicy.columns,
+  // not dropped, and produce a numeric output type after any `cast` rule.
   const childNumericColumns = useMemo(
     () => getChildNumericColumns(childTable, childKeyColumns, allTables, catalogTables),
     [childTable, allTables, catalogTables, childKeyColumns],
   );
-
   // Auto-select first numeric column only when childColumn is empty (new rule or child table change),
   // preserving any already-saved invalid childColumn so existing broken rules stay inspectable.
   const effectiveChildColumn = useMemo(() => {
@@ -425,6 +430,7 @@ export function NumericRuleDrawer({
           targetColumn: columnRule.column,
           allTables,
           catalogTables,
+          virtualForeignKeys,
           environment,
         },
       ),
@@ -438,6 +444,7 @@ export function NumericRuleDrawer({
       columnRule.column,
       allTables,
       catalogTables,
+      virtualForeignKeys,
       environment,
     ],
   );
@@ -760,7 +767,6 @@ export function NumericRuleDrawer({
 
   const warningMessage =
     activeWarnings.length > 0 && activeErrors.length === 0 ? activeWarnings.join(' ') : null;
-
   const hasCurrentPreview = canPreview && isValid && previewState.dataKey === previewDraftKey;
   const activePreviewError = hasCurrentPreview ? previewState.error : null;
   const visiblePreviewRows =

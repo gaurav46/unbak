@@ -1,9 +1,10 @@
 import { useState } from 'react';
-import { render, screen, within } from '@testing-library/react';
+import { fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
-import type { TransformParams } from '../api/types';
+import type { SecretRef, TransformParams } from '../api/types';
 import {
+  KeyReferenceField,
   LeafTransformParamsEditor,
   type LeafTransformParamsEditorProps,
   type TableColumnOption,
@@ -785,6 +786,202 @@ describe('LeafTransformParamsEditor', () => {
         replace: 'bar',
         use_regex: true,
       });
+    });
+
+    it('validates empty find, Rust regex inline flags, lookarounds, backreferences, and UTF-8 byte limits in full mode', async () => {
+      const user = userEvent.setup();
+
+      function ValidationHarness({ initial }: { initial: TransformParams }) {
+        const [params, setParams] = useState<TransformParams | null>(initial);
+        return (
+          <LeafTransformParamsEditor
+            action="find_and_replace"
+            params={params}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="far-validation"
+            onChange={setParams}
+          />
+        );
+      }
+
+      render(<ValidationHarness initial={{ find: '', replace: '', use_regex: false }} />);
+
+      const findInput = screen.getByLabelText(/^find$/i);
+      const replaceInput = screen.getByLabelText(/^replace$/i);
+      const regexCheckbox = screen.getByLabelText(/use regular expression/i);
+
+      // Empty find shows required error immediately.
+      expect(screen.getByText(/find text is required/i)).toBeInTheDocument();
+      expect(findInput).toHaveAttribute('aria-invalid', 'true');
+
+      // 2000-byte string is valid in literal mode (<= 4096) but invalid in regex mode (> 1024).
+      fireEvent.change(findInput, { target: { value: 'a'.repeat(2000) } });
+      expect(screen.queryByText(/exceeds maximum/i)).not.toBeInTheDocument();
+      expect(findInput).not.toHaveAttribute('aria-invalid', 'true');
+
+      await user.click(regexCheckbox);
+      expect(
+        screen.getByText(/regular expression exceeds maximum of 1024 bytes/i),
+      ).toBeInTheDocument();
+      expect(findInput).toHaveAttribute('aria-invalid', 'true');
+
+      // Rust inline flags like (?i) are accepted without error.
+      fireEvent.change(findInput, { target: { value: '(?i)prod\\.example' } });
+      expect(findInput).not.toHaveAttribute('aria-invalid', 'true');
+
+      // Lookaheads and backreferences are rejected.
+      fireEvent.change(findInput, { target: { value: '(?=prod)prod' } });
+      expect(screen.getByText(/lookahead/i)).toBeInTheDocument();
+
+      fireEvent.change(findInput, { target: { value: '(prod)\\1' } });
+      expect(screen.getByText(/backreferences/i)).toBeInTheDocument();
+
+      // Oversized replace (> 4096 UTF-8 bytes) renders replaceError on Replace field.
+      fireEvent.change(findInput, { target: { value: '(?i)prod' } });
+      fireEvent.change(replaceInput, { target: { value: 'é'.repeat(2049) } });
+      expect(
+        screen.getByText(/replacement text exceeds maximum of 4096 bytes/i),
+      ).toBeInTheDocument();
+      expect(replaceInput).toHaveAttribute('aria-invalid', 'true');
+    });
+
+    it('renders compact replaceError and findError when limits are exceeded', () => {
+      renderEditor({
+        action: 'find_and_replace',
+        compact: true,
+        params: {
+          find: 'é'.repeat(2049),
+          replace: 'é'.repeat(2049),
+          use_regex: false,
+        },
+      });
+
+      expect(screen.getByText(/find text exceeds maximum of 4096 bytes/i)).toBeInTheDocument();
+      expect(
+        screen.getByText(/replacement text exceeds maximum of 4096 bytes/i),
+      ).toBeInTheDocument();
+      expect(screen.getByLabelText('Find')).toHaveAttribute('aria-invalid', 'true');
+      expect(screen.getByLabelText('Replace')).toHaveAttribute('aria-invalid', 'true');
+    });
+  });
+
+  describe('KeyReferenceField aria-describedby and hint support', () => {
+    const sampleKeys: readonly SecretRef[] = [
+      {
+        id: 'key-1',
+        name: 'patient-token-key',
+        purpose: 'tokenization',
+        algorithm: 'hmac-sha256',
+        kek_id: 'kek-1',
+        version: 1,
+        created_at: '2026-01-01T00:00:00Z',
+        used_by: [],
+      },
+    ];
+
+    it('links hint and caller aria-describedby across QueryBackedSelect, fallback TextInput with error banner, and standalone TextInput', () => {
+      const { rerender } = render(
+        <div>
+          <p id="caller-note">Caller note</p>
+          <KeyReferenceField
+            id="preset-key"
+            label="Logical key name (optional)"
+            emptyOptionLabel="No default key"
+            placeholder="e.g. patient-token-key"
+            value=""
+            tokenizationKeys={sampleKeys}
+            canReadKeys={true}
+            editable={true}
+            hint="Preserved when Consistent mode is enabled"
+            aria-describedby="caller-note"
+            onChange={vi.fn()}
+          />
+        </div>,
+      );
+
+      const select = screen.getByLabelText('Logical key name (optional)');
+      expect(select.tagName).toBe('SELECT');
+      expect(select).toHaveAttribute('aria-describedby', 'caller-note preset-key-hint');
+      expect(document.getElementById('preset-key-hint')).toHaveTextContent(
+        'Preserved when Consistent mode is enabled',
+      );
+      expect(select).toHaveAccessibleDescription(
+        'Caller note Preserved when Consistent mode is enabled',
+      );
+
+      // Query error -> renders fallback TextInput whose aria-describedby merges caller note, hint, and error banner ID.
+      rerender(
+        <div>
+          <p id="caller-note">Caller note</p>
+          <KeyReferenceField
+            id="preset-key"
+            label="Logical key name (optional)"
+            emptyOptionLabel="No default key"
+            placeholder="e.g. patient-token-key"
+            value="patient-token-key"
+            tokenizationKeys={[]}
+            canReadKeys={true}
+            keysQueryStatus={{ isLoading: false, error: new Error('Key service unavailable') }}
+            editable={true}
+            hint="Preserved when Consistent mode is enabled"
+            aria-describedby="caller-note"
+            onChange={vi.fn()}
+          />
+        </div>,
+      );
+
+      const fallbackInput = screen.getByLabelText('Logical key name (optional)');
+      expect(fallbackInput.tagName).toBe('INPUT');
+      const alert = screen.getByRole('alert');
+      expect(alert).toHaveAttribute('id', 'preset-key-error');
+      expect(fallbackInput).toHaveAttribute(
+        'aria-describedby',
+        'caller-note preset-key-hint preset-key-error',
+      );
+
+      // Standalone TextInput (canReadKeys=false, no keys).
+      rerender(
+        <div>
+          <p id="caller-note">Caller note</p>
+          <KeyReferenceField
+            id="preset-key"
+            label="Logical key name (optional)"
+            emptyOptionLabel="No default key"
+            placeholder="e.g. patient-token-key"
+            value=""
+            tokenizationKeys={[]}
+            canReadKeys={false}
+            editable={true}
+            hint="Preserved when Consistent mode is enabled"
+            aria-describedby="caller-note"
+            onChange={vi.fn()}
+          />
+        </div>,
+      );
+
+      const standaloneInput = screen.getByLabelText('Logical key name (optional)');
+      expect(standaloneInput.tagName).toBe('INPUT');
+      expect(standaloneInput).toHaveAttribute('aria-describedby', 'caller-note preset-key-hint');
+
+      // When hint and caller aria-describedby are omitted, no dangling aria-describedby is attached.
+      rerender(
+        <KeyReferenceField
+          id="preset-key"
+          label="Logical key name (optional)"
+          emptyOptionLabel="No default key"
+          placeholder="e.g. patient-token-key"
+          value=""
+          tokenizationKeys={sampleKeys}
+          canReadKeys={true}
+          editable={true}
+          onChange={vi.fn()}
+        />,
+      );
+
+      const plainSelect = screen.getByLabelText('Logical key name (optional)');
+      expect(plainSelect).not.toHaveAttribute('aria-describedby');
+      expect(document.getElementById('preset-key-hint')).toBeNull();
     });
   });
 
