@@ -6,6 +6,7 @@ interface EmptyStateAction {
   onClick?: () => void;
   href?: string;
   disabled?: boolean;
+  disabledReason?: string;
   title?: string;
   variant?: 'primary' | 'outlined';
 }
@@ -101,6 +102,7 @@ function renderEmptyStateAction(action: ReactNode | EmptyStateAction): ReactNode
       tone={variant === 'outlined' ? 'outlined' : 'primary'}
       onClick={action.onClick}
       disabled={action.disabled}
+      disabledReason={action.disabledReason}
       title={action.title}
     >
       {action.label}

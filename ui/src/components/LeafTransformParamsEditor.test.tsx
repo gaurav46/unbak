@@ -579,6 +579,69 @@ describe('LeafTransformParamsEditor', () => {
       expect(onChange).toHaveBeenLastCalledWith({ max_partitions: 20 });
     });
 
+    it('toggles Differential privacy, validates epsilon/min_category_count, and renders DP suitability preview', async () => {
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+
+      const { rerender } = render(
+        <LeafTransformParamsEditor
+          action="categorical"
+          params={null}
+          editable
+          maxKeepLast={4}
+          isLowerEnvPhiDirect
+          draftSourceKey="cat-dp-test"
+          onChange={onChange}
+        />,
+      );
+
+      const dpSwitch = screen.getByRole('switch', { name: 'Differential privacy' });
+      expect(dpSwitch).toHaveAttribute('aria-checked', 'false');
+      await user.click(dpSwitch);
+      expect(onChange).toHaveBeenLastCalledWith({
+        differential_privacy: true,
+        dp_epsilon: 1.0,
+        dp_min_category_count: 15,
+      });
+
+      rerender(
+        <LeafTransformParamsEditor
+          action="categorical"
+          params={{
+            differential_privacy: true,
+            dp_epsilon: 1.0,
+            dp_min_category_count: 15,
+          }}
+          editable
+          maxKeepLast={4}
+          isLowerEnvPhiDirect
+          draftSourceKey="cat-dp-test"
+          dpSummary={{
+            surviving_categories: 1,
+            min_category_count: 15,
+            effective_threshold: 15,
+            unsuitable: true,
+          }}
+          onChange={onChange}
+        />,
+      );
+
+      const dpCard = screen.getByTestId('dp-suitability-preview');
+      expect(dpCard).toHaveTextContent('1 surviving (low utility)');
+      expect(dpCard).toHaveTextContent('≥ 15');
+      expect(dpCard).toHaveTextContent(/tokenize, fake, or custom_categorical/i);
+
+      // Lower-env PHI rejects epsilon > 2.0 inline.
+      const epsInput = screen.getByLabelText('Privacy budget (epsilon)');
+      await user.clear(epsInput);
+      await user.type(epsInput, '3.0');
+      expect(screen.getByRole('alert')).toHaveTextContent(/Lower-env PHI requires epsilon ≤ 2/i);
+
+      // Toggling DP off clears all DP params.
+      await user.click(screen.getByRole('switch', { name: 'Differential privacy' }));
+      expect(onChange).toHaveBeenLastCalledWith(null);
+    });
+
     it('restores focus to the next chip, previous chip, or Add partition column select on removal', async () => {
       const user = userEvent.setup();
       const columns: readonly TableColumnOption[] = [
@@ -799,6 +862,154 @@ describe('LeafTransformParamsEditor', () => {
       ).toBeInTheDocument();
       expect(screen.getByLabelText('Find')).toHaveAttribute('aria-invalid', 'true');
       expect(screen.getByLabelText('Replace')).toHaveAttribute('aria-invalid', 'true');
+    });
+  });
+
+  describe('event_timestamps sequence linking, ordered chain, partitioning, and determinism', () => {
+    it('renders sequence linking controls, ordered chain, partitioning summary, and determinism toggles', async () => {
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+      const columns: readonly TableColumnOption[] = [
+        {
+          name: 'admitted_at',
+          dataType: 'timestamp',
+          action: 'event_timestamps',
+          sequence_group: 'encounter_flow',
+          sequence_order: 1,
+        },
+        {
+          name: 'triage_at',
+          dataType: 'timestamp',
+          action: 'event_timestamps',
+          sequence_group: 'encounter_flow',
+          sequence_order: 2,
+        },
+        {
+          name: 'discharged_at',
+          dataType: 'timestamp',
+          action: 'event_timestamps',
+          sequence_group: 'encounter_flow',
+          sequence_order: 3,
+        },
+        { name: 'department', dataType: 'utf8', action: 'keep' },
+        { name: 'patient_ssn', dataType: 'utf8', action: 'redact' },
+      ];
+
+      render(
+        <LeafTransformParamsEditor
+          action="event_timestamps"
+          params={{
+            sequence_group: 'encounter_flow',
+            sequence_order: 2,
+            partition_by: ['department'],
+            max_partitions: 1000,
+            consistent: true,
+            preserve_nulls: true,
+          }}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="event-ts-test"
+          tableColumns={columns}
+          currentColumnName="triage_at"
+          partitionSummary={{
+            observed_partitions: 14,
+            max_partitions: 1000,
+            largest_group_size: 80,
+            smallest_group_size: 4,
+          }}
+          onChange={onChange}
+        />,
+      );
+
+      // Ordered chain renders all three stages in order with active stage present
+      const chain = screen.getByTestId('event-timestamps-ordered-chain');
+      expect(chain).toHaveTextContent('1. admitted_at');
+      expect(chain).toHaveTextContent('2. triage_at');
+      expect(chain).toHaveTextContent('3. discharged_at');
+
+      // Observed partitions summary bar
+      const summary = screen.getByTestId('partition-cardinality-preview');
+      expect(summary).toHaveTextContent('14 / 1,000');
+
+      // Editing stage order updates params
+      const orderInput = screen.getByLabelText('Stage order');
+      await user.clear(orderInput);
+      await user.type(orderInput, '4');
+      expect(onChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          sequence_group: 'encounter_flow',
+          sequence_order: 4,
+        }),
+      );
+    });
+
+    it('warns when stage order collides with another column in the same sequence group', () => {
+      const columns: readonly TableColumnOption[] = [
+        {
+          name: 'admitted_at',
+          dataType: 'timestamp',
+          action: 'event_timestamps',
+          sequence_group: 'encounter_flow',
+          sequence_order: 1,
+        },
+        {
+          name: 'triage_at',
+          dataType: 'timestamp',
+          action: 'event_timestamps',
+          sequence_group: 'encounter_flow',
+          sequence_order: 1,
+        },
+      ];
+
+      render(
+        <LeafTransformParamsEditor
+          action="event_timestamps"
+          params={{ sequence_group: 'encounter_flow', sequence_order: 1 }}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="event-ts-conflict"
+          tableColumns={columns}
+          currentColumnName="triage_at"
+          onChange={vi.fn()}
+        />,
+      );
+
+      expect(screen.getByRole('alert')).toHaveTextContent(/Stage order 1 is already used/i);
+    });
+
+    it('accepts stage order up to 65535 and rejects values above 65535', async () => {
+      const user = userEvent.setup();
+      const onChange = vi.fn();
+
+      render(
+        <LeafTransformParamsEditor
+          action="event_timestamps"
+          params={{ sequence_group: 'encounter_flow', sequence_order: 1 }}
+          editable
+          maxKeepLast={4}
+          draftSourceKey="event-ts-bounds"
+          tableColumns={[]}
+          currentColumnName="triage_at"
+          onChange={onChange}
+        />,
+      );
+
+      const orderInput = screen.getByLabelText('Stage order');
+      expect(orderInput).toHaveAttribute('max', '65535');
+
+      await user.clear(orderInput);
+      await user.type(orderInput, '65535');
+      expect(onChange).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          sequence_group: 'encounter_flow',
+          sequence_order: 65535,
+        }),
+      );
+      expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+
+      await user.clear(orderInput);
+      await user.type(orderInput, '65536');
+      expect(screen.getByRole('alert')).toHaveTextContent(/between 1 and 65535/i);
     });
   });
 });

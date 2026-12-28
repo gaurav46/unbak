@@ -14,8 +14,9 @@ pub use unbak_classify::{ColumnRule, ColumnTypeClass, RulePack};
 pub use unbak_core::DestinationNamespaceMode;
 pub use unbak_keys::PqcEncryptedEnvelope;
 pub use unbak_policy::{
-    CustomCategoryValue, FakeKind, FiniteF64, GeneralizeMode, IncrementalWriteStrategy,
-    NoMatchFallback, NoiseMode, NullReferenceBehavior, ParseErrorFallback,
+    CustomCategoryValue, FakeKind, FiniteF64, GeneralizeMode, IncrementalReplicationMethod,
+    IncrementalWriteStrategy, NoMatchFallback, NoiseMode, NullReferenceBehavior,
+    ParseErrorFallback, WalDeleteMode,
 };
 use unbak_types::LogicalType;
 
@@ -58,6 +59,9 @@ pub enum Permission {
     /// Start, commit, and abort runs and lease/heartbeat/complete worker partitions.
     #[serde(rename = "runs:execute")]
     RunsExecute,
+    /// Enable per-run diagnostic logging and view or download unredacted diagnostic run logs (high-risk; audited).
+    #[serde(rename = "runs:diagnostic_logs")]
+    RunsDiagnosticLogs,
     /// List envelope-encrypted secret metadata references (never plaintext).
     #[serde(rename = "keys:read")]
     KeysRead,
@@ -79,8 +83,8 @@ pub enum Permission {
 }
 
 impl Permission {
-    /// All 18 control-plane permissions in canonical display order.
-    pub const ALL: [Self; 18] = [
+    /// All 19 control-plane permissions in canonical display order.
+    pub const ALL: [Self; 19] = [
         Self::CatalogRead,
         Self::ConnectionsManage,
         Self::DocsWrite,
@@ -93,6 +97,7 @@ impl Permission {
         Self::PipelinesManage,
         Self::PipelinesDryRun,
         Self::RunsExecute,
+        Self::RunsDiagnosticLogs,
         Self::KeysRead,
         Self::KeysManage,
         Self::AuditRead,
@@ -116,6 +121,7 @@ impl Permission {
             Self::PipelinesManage => "pipelines:manage",
             Self::PipelinesDryRun => "pipelines:dry_run",
             Self::RunsExecute => "runs:execute",
+            Self::RunsDiagnosticLogs => "runs:diagnostic_logs",
             Self::KeysRead => "keys:read",
             Self::KeysManage => "keys:manage",
             Self::AuditRead => "audit:read",
@@ -134,9 +140,10 @@ impl Permission {
             | Self::SamplesViewMasked
             | Self::SamplesUnmask => "Classification & Samples",
             Self::PoliciesAuthor | Self::PoliciesApprove => "Governance & Policies",
-            Self::PipelinesManage | Self::PipelinesDryRun | Self::RunsExecute => {
-                "Pipelines & Execution"
-            }
+            Self::PipelinesManage
+            | Self::PipelinesDryRun
+            | Self::RunsExecute
+            | Self::RunsDiagnosticLogs => "Pipelines & Execution",
             Self::KeysRead | Self::KeysManage | Self::AuditRead | Self::NotificationsManage => {
                 "Keys & Audit"
             }
@@ -159,6 +166,7 @@ impl Permission {
             Self::PipelinesManage => "Manage Pipelines",
             Self::PipelinesDryRun => "Dry-Run Pipelines",
             Self::RunsExecute => "Execute Runs & Workers",
+            Self::RunsDiagnosticLogs => "Access Diagnostic Run Logs",
             Self::KeysRead => "Inspect Key Metadata",
             Self::KeysManage => "Manage & Rotate Keys",
             Self::AuditRead => "Read & Verify Audit Log",
@@ -205,6 +213,9 @@ impl Permission {
             Self::RunsExecute => {
                 "Start, commit, and abort runs and lease/heartbeat/complete worker partitions."
             }
+            Self::RunsDiagnosticLogs => {
+                "Enable per-run diagnostic logging and view or download unredacted diagnostic run logs with 24-hour retention and PQC-signed audit trail."
+            }
             Self::KeysRead => "Inspect envelope-encrypted secret references (never plaintext).",
             Self::KeysManage => {
                 "Create or rotate envelope-encrypted secrets and NIST ML-KEM-768 / ML-DSA-65 keys."
@@ -230,6 +241,7 @@ impl Permission {
             self,
             Self::SamplesUnmask
                 | Self::PoliciesApprove
+                | Self::RunsDiagnosticLogs
                 | Self::KeysManage
                 | Self::UsersManage
                 | Self::RolesManage
@@ -399,6 +411,7 @@ impl Role {
                 Permission::PipelinesManage,
                 Permission::PipelinesDryRun,
                 Permission::RunsExecute,
+                Permission::RunsDiagnosticLogs,
                 Permission::NotificationsManage,
             ],
             Self::Admin => &[
@@ -2648,6 +2661,10 @@ pub enum ColumnAction {
     JsonMask,
     /// Path-targeted XML document masking (`XPath` sub-rules).
     XmlMask,
+    /// Path-targeted HTML5 fragment/document masking (lenient HTML parser + `XPath` sub-rules).
+    HtmlMask,
+    /// Index-targeted RFC 4180 CSV/delimited cell masking.
+    CsvMask,
     /// In-place character-class scrambling (letters to letters, digits to digits, preserving punctuation).
     CharacterScramble,
     /// Ordered regular expression masking with per-capture-group leaf sub-generators.
@@ -2672,11 +2689,13 @@ pub enum ColumnAction {
     Algebraic,
     /// Multi-wave cross-table sum aggregating a masked numeric child column into a parent column.
     CrossTableSum,
+    /// Two-pass empirical temporal generator with optional linked sequences and sibling-column partitioning.
+    EventTimestamps,
 }
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 26] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -2688,6 +2707,8 @@ impl ColumnAction {
         Self::Cast,
         Self::JsonMask,
         Self::XmlMask,
+        Self::HtmlMask,
+        Self::CsvMask,
         Self::CharacterScramble,
         Self::RegexMask,
         Self::FindAndReplace,
@@ -2700,6 +2721,7 @@ impl ColumnAction {
         Self::Template,
         Self::Algebraic,
         Self::CrossTableSum,
+        Self::EventTimestamps,
     ];
 
     /// Canonical snake_case wire representation.
@@ -2716,6 +2738,8 @@ impl ColumnAction {
             Self::Cast => "cast",
             Self::JsonMask => "json_mask",
             Self::XmlMask => "xml_mask",
+            Self::HtmlMask => "html_mask",
+            Self::CsvMask => "csv_mask",
             Self::CharacterScramble => "character_scramble",
             Self::RegexMask => "regex_mask",
             Self::FindAndReplace => "find_and_replace",
@@ -2728,6 +2752,7 @@ impl ColumnAction {
             Self::Template => "template",
             Self::Algebraic => "algebraic",
             Self::CrossTableSum => "cross_table_sum",
+            Self::EventTimestamps => "event_timestamps",
         }
     }
 }
@@ -2844,6 +2869,37 @@ pub struct RegexCaptureGroupParam {
     /// Leaf scalar transformation action (`regex_mask`, `json_mask`, and `xml_mask` cannot be nested).
     pub action: ColumnAction,
     /// Optional logical key reference name for keyed leaf actions (`tokenize`, `fake`, `date_shift`, or `character_scramble` with `consistent: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Optional typed transform parameters for the leaf `action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<Box<TransformParams>>,
+}
+
+/// Single ordered zero-based field index sub-rule inside [`TransformParams::index_rules`] for
+/// [`ColumnAction::CsvMask`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CsvIndexRuleParam {
+    /// Zero-based field index (`0..1024`).
+    pub index: usize,
+    /// Leaf scalar transformation action (`json_mask`, `xml_mask`, `html_mask`, `csv_mask`, `regex_mask`, `categorical`, and `template` cannot be nested).
+    pub action: ColumnAction,
+    /// Optional logical key reference name for keyed leaf actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Optional typed transform parameters for the leaf `action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<Box<TransformParams>>,
+}
+
+/// Optional fallback leaf rule applied to unmapped CSV fields in [`ColumnAction::CsvMask`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CsvDefaultRuleParam {
+    /// Leaf scalar transformation action.
+    pub action: ColumnAction,
+    /// Optional logical key reference name for keyed leaf actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_name: Option<String>,
     /// Optional typed transform parameters for the leaf `action`.
@@ -2979,6 +3035,15 @@ pub struct TransformParams {
     /// `categorical` profiling (default: `1_024`, allowed range: `1..=10_000`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_partitions: Option<usize>,
+    /// Enable differential privacy (Laplace count noise and rare-category suppression) for `categorical` (default: `false`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub differential_privacy: Option<bool>,
+    /// Optional differential privacy budget `epsilon` (`0.1..=10.0`, default: `1.0`) for `categorical`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dp_epsilon: Option<FiniteF64>,
+    /// Optional minimum observed category count before suppression (`2..=10_000`, default: `15`) for `categorical`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dp_min_category_count: Option<usize>,
     /// Liquid-subset template expression for `template` (referencing sibling columns via `{{ col }}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub template: Option<String>,
@@ -3012,6 +3077,27 @@ pub struct TransformParams {
     /// Fallback value when a parent row has zero matching child rows in `cross_table_sum` (`zero` or `null`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_empty_group: Option<unbak_policy::EmptyGroupFallback>,
+    /// Single-character field delimiter for `csv_mask` (default: `","`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delimiter: Option<String>,
+    /// Single-character quote delimiter for `csv_mask` (default: `"\""`; empty string `""` disables quoting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_char: Option<String>,
+    /// Preserve original quoting style on fields that were quoted in input for `csv_mask` (default: `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_quotes: Option<bool>,
+    /// Ordered zero-based field index leaf masking rules for `csv_mask`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_rules: Option<Vec<CsvIndexRuleParam>>,
+    /// Optional default leaf rule applied to unmapped CSV fields for `csv_mask` (`None` keeps unmapped fields verbatim).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_rule: Option<Box<CsvDefaultRuleParam>>,
+    /// Optional sequence group name linking multiple `event_timestamps` columns in chronological order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_group: Option<String>,
+    /// 1-based chronological stage position within `sequence_group` for `event_timestamps`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sequence_order: Option<u16>,
 }
 
 impl TransformParams {
@@ -3050,6 +3136,9 @@ impl TransformParams {
             && self.step.is_none()
             && self.partition_by.is_none()
             && self.max_partitions.is_none()
+            && self.differential_privacy.is_none()
+            && self.dp_epsilon.is_none()
+            && self.dp_min_category_count.is_none()
             && self.template.is_none()
             && self.on_null_reference.is_none()
             && self.expression.is_none()
@@ -3061,6 +3150,13 @@ impl TransformParams {
             && self.parent_key_columns.is_none()
             && self.foreign_key_name.is_none()
             && self.on_empty_group.is_none()
+            && self.delimiter.is_none()
+            && self.quote_char.is_none()
+            && self.preserve_quotes.is_none()
+            && self.index_rules.is_none()
+            && self.default_rule.is_none()
+            && self.sequence_group.is_none()
+            && self.sequence_order.is_none()
     }
 }
 
@@ -3510,14 +3606,22 @@ impl TableMode {
     }
 }
 
-/// Incremental watermark synchronization configuration on a [`PolicyTableRule`].
+/// Incremental synchronization configuration on a [`PolicyTableRule`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PolicyIncrementalConfig {
-    /// Monotonic source column tracked as the incremental watermark.
+    /// Incremental capture method (`watermark` column or PostgreSQL `wal_cdc`).
+    #[serde(default)]
+    pub replication_method: IncrementalReplicationMethod,
+    /// Monotonic source column tracked as the incremental watermark (required for `watermark`,
+    /// optional/empty for `wal_cdc`).
+    #[serde(default)]
     pub watermark_column: String,
     /// Destination write strategy (`upsert` by primary key or `append_only`).
     #[serde(default)]
     pub write_strategy: IncrementalWriteStrategy,
+    /// Delete propagation mode when `replication_method == wal_cdc` (`tombstone` or `hard_delete`).
+    #[serde(default)]
+    pub delete_mode: WalDeleteMode,
     /// Optional overlap lookback window in seconds subtracted from timestamp/date watermarks.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lookback_seconds: Option<u64>,
@@ -4128,6 +4232,24 @@ pub struct CategoricalPartitionPreviewSummary {
     pub smallest_group_size: usize,
 }
 
+/// Scrubbed differential privacy summary for a differentially private `categorical` column preview.
+///
+/// Contains only post-noise / public values (never exact pre-noise category counts or raw cell
+/// values) so preview responses and logs cannot leak exact histogram cardinality.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CategoricalDpPreviewSummary {
+    /// Number of distinct categories surviving post-noise DP thresholding across partitions.
+    pub surviving_categories: usize,
+    /// Configured `dp_min_category_count` threshold floor.
+    pub min_category_count: usize,
+    /// Effective calibrated threshold (`ceil(max(min_category_count, tau_dp))`) applied to noisy
+    /// counts.
+    pub effective_threshold: usize,
+    /// `true` when 0 or 1 categories survive post-noise DP thresholding (output is NULL or
+    /// collapses to a single value).
+    pub unsuitable: bool,
+}
+
 /// Side-by-side preview result for a single column rule.
 ///
 /// Custom [`fmt::Debug`] redacts sample inputs and outputs so sample values never appear in logs.
@@ -4155,6 +4277,10 @@ pub struct ColumnPreviewResult {
     /// `partition_by` is non-empty.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub partition_summary: Option<CategoricalPartitionPreviewSummary>,
+    /// Differential privacy rare-category suppression summary when `action == ColumnAction::Categorical`
+    /// and `differential_privacy` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dp_summary: Option<CategoricalDpPreviewSummary>,
 }
 
 impl fmt::Debug for ColumnPreviewResult {
@@ -4170,6 +4296,7 @@ impl fmt::Debug for ColumnPreviewResult {
             .field("dropped", &self.dropped)
             .field("warnings", &self.warnings)
             .field("partition_summary", &self.partition_summary)
+            .field("dp_summary", &self.dp_summary)
             .finish()
     }
 }
@@ -4583,6 +4710,21 @@ pub struct TableWatermark {
     /// Actor subject that reset this watermark, if applicable.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reset_by: Option<String>,
+    /// Incremental replication method associated with this checkpoint (`watermark` or `wal_cdc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication_method: Option<IncrementalReplicationMethod>,
+    /// Last committed PostgreSQL WAL LSN in canonical `X/Y` format (value-free, ADR 0006/0008).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub committed_lsn: Option<String>,
+    /// Observed PostgreSQL logical replication slot lag in bytes at the last run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub slot_lag_bytes: Option<u64>,
+    /// PostgreSQL logical replication slot name associated with this checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replication_slot: Option<String>,
+    /// PostgreSQL logical replication publication name associated with this checkpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication_name: Option<String>,
 }
 
 /// Response envelope for `GET /api/pipelines/{id}/watermarks`.
@@ -5197,6 +5339,9 @@ pub struct Pipeline {
     /// Optional per-partition lease execution timeout in seconds (`30..=86400`, `None` = unlimited).
     #[serde(default)]
     pub partition_timeout_secs: Option<u32>,
+    /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`, `None` = worker default).
+    #[serde(default)]
+    pub memory_limit_bytes: Option<u64>,
     /// Destination namespace resolution strategy (`destination_defined`, `source_defined`, or `custom`).
     #[serde(default)]
     pub destination_namespace_mode: DestinationNamespaceMode,
@@ -5279,6 +5424,9 @@ pub struct CreatePipelineRequest {
     /// Optional per-partition lease execution timeout in seconds (`30..=86400`, `None` = unlimited).
     #[serde(default)]
     pub partition_timeout_secs: Option<u32>,
+    /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`, `None` = worker default).
+    #[serde(default)]
+    pub memory_limit_bytes: Option<u64>,
     /// Optional destination namespace mode (`destination_defined`, `source_defined`, or `custom`).
     /// Defaults to `destination_defined` for ClickHouse sinks and `source_defined` for Iceberg sinks.
     #[serde(default)]
@@ -5382,6 +5530,13 @@ pub struct UpdatePipelineRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub partition_timeout_secs: Option<Option<u32>>,
+    /// Optional updated per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`; `null` clears to worker default; omitted leaves unchanged).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub memory_limit_bytes: Option<Option<u64>>,
     /// Optional updated destination namespace mode (omitted leaves unchanged).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination_namespace_mode: Option<DestinationNamespaceMode>,
@@ -5522,6 +5677,9 @@ pub struct PipelineExportConfig {
     /// Optional per-partition lease execution timeout in seconds (`30..=86400`, `None` = unlimited).
     #[serde(default)]
     pub partition_timeout_secs: Option<u32>,
+    /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`, `None` = worker default).
+    #[serde(default)]
+    pub memory_limit_bytes: Option<u64>,
     /// Destination namespace resolution strategy.
     #[serde(default)]
     pub destination_namespace_mode: DestinationNamespaceMode,
@@ -5697,6 +5855,13 @@ pub struct UpdatePipelineScheduleRequest {
         deserialize_with = "deserialize_double_option"
     )]
     pub partition_timeout_secs: Option<Option<u32>>,
+    /// Optional per-pipeline worker memory budget override in bytes (`1_048_576..=u32::MAX`; `null` clears to worker default; omitted preserves existing).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option"
+    )]
+    pub memory_limit_bytes: Option<Option<u64>>,
 }
 
 /// Outcome recorded by the scheduler timeout watchdog when an active run or leased partition
@@ -6200,6 +6365,9 @@ pub struct RunPartition {
     /// Bounded history of per-attempt lease intervals recorded for this partition.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attempt_history: Vec<PartitionAttemptInterval>,
+    /// Optional per-pipeline worker memory budget override in bytes propagated on partition lease.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory_limit_bytes: Option<u64>,
 }
 
 /// Resolved destination namespace and table name snapshotted at run start.
@@ -6310,6 +6478,15 @@ pub struct Run {
     /// Optional value-free terminal failure reason (for example, scheduler run or partition timeout).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    /// Whether opt-in diagnostic logging was enabled when this run started (always `false` by default).
+    #[serde(default)]
+    pub diagnostic_logging: bool,
+    /// UTC timestamp when envelope-encrypted diagnostic logs expire and are purged (24h after start).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_expires_at: Option<Timestamp>,
+    /// Optional operator-supplied troubleshooting reason recorded when diagnostic logging was enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_reason: Option<String>,
     /// Partition rows belonging to this run.
     pub partitions: Vec<RunPartition>,
 }
@@ -6507,6 +6684,12 @@ pub struct StartRunRequest {
     /// Optional subset of qualified `schema.table` identifiers to process (omit for all policy tables).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_tables: Option<Vec<String>>,
+    /// Opt-in flag enabling envelope-encrypted diagnostic run logs for 24 hours (requires `runs:diagnostic_logs`; default `false`).
+    #[serde(default)]
+    pub diagnostic_logging: bool,
+    /// Optional short troubleshooting reason recorded in the audit log when `diagnostic_logging` is `true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_reason: Option<String>,
 }
 
 /// Request body for `POST /api/pipelines/{id}/clear`.
@@ -6757,6 +6940,38 @@ impl RunLogLevel {
     }
 }
 
+/// Run log retrieval tier (`redacted` default or RBAC-gated `diagnostic`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunLogMode {
+    /// Default value-redacted and credential-scrubbed stream (`catalog:read`).
+    #[default]
+    Redacted,
+    /// Opt-in credential-scrubbed diagnostic stream with 24-hour TTL (`runs:diagnostic_logs`; audited).
+    Diagnostic,
+}
+
+impl RunLogMode {
+    /// Canonical lowercase wire string (`"redacted"` or `"diagnostic"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Redacted => "redacted",
+            Self::Diagnostic => "diagnostic",
+        }
+    }
+
+    /// Parse a case-insensitive log mode query parameter (`redacted` or `diagnostic`).
+    #[must_use]
+    pub fn parse_str(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "redacted" => Some(Self::Redacted),
+            "diagnostic" => Some(Self::Diagnostic),
+            _ => None,
+        }
+    }
+}
+
 /// Single value-free, redacted structured log entry persisted for a pipeline run.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct RunLogEntry {
@@ -6819,6 +7034,18 @@ pub struct PushPartitionLogsResponse {
 pub struct RunLogsResponse {
     /// Parent pipeline run UUID.
     pub run_id: Uuid,
+    /// Active log stream tier (`redacted` or `diagnostic`).
+    #[serde(default)]
+    pub mode: RunLogMode,
+    /// Whether diagnostic logging was enabled for this run.
+    #[serde(default)]
+    pub diagnostic_enabled: bool,
+    /// Whether the 24-hour diagnostic retention window has expired and diagnostic logs were purged.
+    #[serde(default)]
+    pub diagnostic_expired: bool,
+    /// UTC timestamp when diagnostic logs expire (present when `diagnostic_enabled` is `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostic_expires_at: Option<Timestamp>,
     /// Filtered log entries in ascending `seq` order.
     pub entries: Vec<RunLogEntry>,
     /// Total number of log entries currently retained in the run's ring buffer.
@@ -8289,8 +8516,8 @@ mod tests {
             assert!(!role.default_permissions().is_empty());
         }
 
-        // All 18 permissions serialize with colon namespace and expose rich metadata.
-        assert_eq!(Permission::ALL.len(), 18);
+        // All 19 permissions serialize with colon namespace and expose rich metadata.
+        assert_eq!(Permission::ALL.len(), 19);
         for perm in Permission::ALL {
             let info = perm.info();
             assert_eq!(info.permission, perm);
@@ -8303,6 +8530,7 @@ mod tests {
         assert!(Permission::UsersManage.is_high_risk());
         assert!(Permission::RolesManage.is_high_risk());
         assert!(Permission::SamplesUnmask.is_high_risk());
+        assert!(Permission::RunsDiagnosticLogs.is_high_risk());
         assert!(!Permission::CatalogRead.is_high_risk());
 
         for (label, expected) in [
@@ -8518,18 +8746,21 @@ mod tests {
                 ColumnAction::Cast => 8,
                 ColumnAction::JsonMask => 9,
                 ColumnAction::XmlMask => 10,
-                ColumnAction::CharacterScramble => 11,
-                ColumnAction::RegexMask => 12,
-                ColumnAction::FindAndReplace => 13,
-                ColumnAction::Noise => 14,
-                ColumnAction::Constant => 15,
-                ColumnAction::Categorical => 16,
-                ColumnAction::CustomCategorical => 17,
-                ColumnAction::SequentialInteger => 18,
-                ColumnAction::RandomNumber => 19,
-                ColumnAction::Template => 20,
-                ColumnAction::Algebraic => 21,
-                ColumnAction::CrossTableSum => 22,
+                ColumnAction::HtmlMask => 11,
+                ColumnAction::CsvMask => 12,
+                ColumnAction::CharacterScramble => 13,
+                ColumnAction::RegexMask => 14,
+                ColumnAction::FindAndReplace => 15,
+                ColumnAction::Noise => 16,
+                ColumnAction::Constant => 17,
+                ColumnAction::Categorical => 18,
+                ColumnAction::CustomCategorical => 19,
+                ColumnAction::SequentialInteger => 20,
+                ColumnAction::RandomNumber => 21,
+                ColumnAction::Template => 22,
+                ColumnAction::Algebraic => 23,
+                ColumnAction::CrossTableSum => 24,
+                ColumnAction::EventTimestamps => 25,
             }
         }
 

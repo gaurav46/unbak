@@ -214,6 +214,7 @@ import {
   ensureMockPqc,
   GENESIS_AUDIT_HASH,
   getLowerEnvForbiddenActions,
+  isLowerEnvActionForbiddenWithParams,
   hasFullAdminPermissions,
   MOCK_ID_KIND,
   nextAuditId,
@@ -1929,19 +1930,38 @@ function findRun(id: string): Run {
   return run;
 }
 
-function ensureMockRunLogs(run: Run): {
+function ensureMockRunLogs(
+  run: Run,
+  mode: 'redacted' | 'diagnostic' = 'redacted',
+): {
   entries: RunLogEntry[];
   truncated: boolean;
   droppedCount: number;
 } {
-  const existing = state.runLogs.get(run.id);
-  if (existing) {
-    return existing;
+  if (mode === 'diagnostic') {
+    if (!run.diagnostic_logging) {
+      return { entries: [], truncated: false, droppedCount: 0 };
+    }
+    const expiresMs = run.diagnostic_expires_at ? Date.parse(run.diagnostic_expires_at) : NaN;
+    if (Number.isFinite(expiresMs) && expiresMs <= Date.now()) {
+      state.diagnosticRunLogs.delete(run.id);
+      return { entries: [], truncated: false, droppedCount: 0 };
+    }
+    const existingDiag = state.diagnosticRunLogs.get(run.id);
+    if (existingDiag) {
+      return existingDiag;
+    }
+  } else {
+    const existing = state.runLogs.get(run.id);
+    if (existing) {
+      return existing;
+    }
   }
 
   const baseMs = Date.parse(run.started_at);
   const startMs = Number.isFinite(baseMs) ? baseMs : Date.now();
-  const entries: RunLogEntry[] = [];
+  const redactedEntries: RunLogEntry[] = [];
+  const diagnosticEntries: RunLogEntry[] = [];
   let seq = 1;
   let offsetMs = 1_100;
 
@@ -1951,19 +1971,35 @@ function ensureMockRunLogs(run: Run): {
     workerId: string,
     level: RunLogLevel,
     stage: string,
-    message: string,
+    redactedMessage: string,
+    diagnosticMessage?: string,
   ) => {
-    entries.push({
-      seq: seq++,
+    const entrySeq = seq++;
+    const ts = new Date(startMs + offsetMs).toISOString();
+    redactedEntries.push({
+      seq: entrySeq,
       run_id: run.id,
       partition_id: partitionId,
       attempt,
       worker_id: workerId,
       level,
       stage,
-      timestamp: new Date(startMs + offsetMs).toISOString(),
-      message,
+      timestamp: ts,
+      message: redactedMessage,
     });
+    if (run.diagnostic_logging) {
+      diagnosticEntries.push({
+        seq: entrySeq,
+        run_id: run.id,
+        partition_id: partitionId,
+        attempt,
+        worker_id: workerId,
+        level,
+        stage,
+        timestamp: ts,
+        message: diagnosticMessage ?? redactedMessage,
+      });
+    }
     offsetMs += 1_250;
   };
 
@@ -2028,17 +2064,25 @@ function ensureMockRunLogs(run: Run): {
         'info',
         'complete',
         `Completed partition ${part.partition_id} (${rowsOut} rows out, ${bytesWritten} bytes written)`,
+        run.diagnostic_logging
+          ? `Completed partition ${part.partition_id} (${rowsOut} rows out, ${bytesWritten} bytes written; sample BirthDate='1984-13-42' verified)`
+          : undefined,
       );
     } else if (part.status === 'failed') {
+      const redactedFail = part.error_detail
+        ? `Partition ${part.partition_id} failed: ${part.error_detail} (value=<redacted>)`
+        : `Failed to parse DOB value <redacted> in column [BirthDate] for ${part.partition_id}: Month must be between 1 and 12`;
+      const diagnosticFail = part.error_detail
+        ? `Partition ${part.partition_id} failed: ${part.error_detail} (value='1984-13-42')`
+        : `Failed to parse DOB value '1984-13-42' in column [BirthDate] for ${part.partition_id}: Month must be between 1 and 12`;
       pushEntry(
         part.partition_id,
         attempts,
         workerId,
         'error',
         'fail',
-        part.error_detail
-          ? `Partition ${part.partition_id} failed: ${part.error_detail}`
-          : `Partition ${part.partition_id} failed (${part.error_kind ?? 'execution_error'})`,
+        redactedFail,
+        diagnosticFail,
       );
     } else if (run.status === 'aborted') {
       pushEntry(
@@ -2052,9 +2096,16 @@ function ensureMockRunLogs(run: Run): {
     }
   }
 
-  const buf = { entries, truncated: false, droppedCount: 0 };
-  state.runLogs.set(run.id, buf);
-  return buf;
+  const redactedBuf = { entries: redactedEntries, truncated: false, droppedCount: 0 };
+  state.runLogs.set(run.id, redactedBuf);
+  if (run.diagnostic_logging) {
+    const diagnosticBuf = { entries: diagnosticEntries, truncated: false, droppedCount: 0 };
+    state.diagnosticRunLogs.set(run.id, diagnosticBuf);
+    if (mode === 'diagnostic') {
+      return diagnosticBuf;
+    }
+  }
+  return redactedBuf;
 }
 
 function resolveMockActor(userId: string): {
@@ -7562,6 +7613,20 @@ export const handlers: HttpHandler[] = [
             '<record><patient><name>John Smith</name><ssn>987-65-4321</ssn><dob>1971-11-03</dob></patient><encounter_id>ENC-4013</encounter_id></record>',
             '<record><patient><name>Maria Garcia</name><ssn>555-23-8901</ssn><dob>1992-02-28</dob></patient><encounter_id>ENC-4014</encounter_id></record>',
           ];
+        } else if (colRule.action === 'html_mask') {
+          sampleSource = 'synthetic';
+          inputs = [
+            '<div class="patient-card"><span data-mrn="MRN-10042">Jane Doe</span><br><span class="ssn">123-45-6789</span></div>',
+            '<div class="patient-card"><span data-mrn="MRN-10043">John Smith</span><br><span class="ssn">987-65-4321</span></div>',
+            '<div class="patient-card"><span data-mrn="MRN-10044">Maria Garcia</span><br><span class="ssn">555-23-8901</span></div>',
+          ];
+        } else if (colRule.action === 'csv_mask') {
+          sampleSource = 'synthetic';
+          inputs = [
+            '"Doe, Jane",123-45-6789,1984-06-15,ENC-4012',
+            '"Smith, John",987-65-4321,1971-11-03,ENC-4013',
+            '"Garcia, Maria",555-23-8901,1992-02-28,ENC-4014',
+          ];
         } else if (colRule.action === 'regex_mask') {
           sampleSource = 'synthetic';
           inputs = [
@@ -7970,45 +8035,101 @@ export const handlers: HttpHandler[] = [
       const partitionBy = colRule?.transform_params?.partition_by?.filter(
         (c) => c.trim().length > 0,
       );
-      if (colRule?.action !== 'categorical' || !partitionBy || partitionBy.length === 0) {
+      const dpEnabled =
+        colRule?.action === 'categorical' &&
+        colRule.transform_params?.differential_privacy === true;
+      const hasPartition =
+        (colRule?.action === 'categorical' || colRule?.action === 'event_timestamps') &&
+        Boolean(partitionBy && partitionBy.length > 0);
+      if (!hasPartition && !dpEnabled) {
         return colRes;
       }
-      const maxPartitions = colRule.transform_params?.max_partitions ?? 1024;
-      const counts = new Map<string, number>();
-      for (const row of sourceRows) {
-        const keyParts = partitionBy.map((partCol) => {
-          const val = row[partCol];
-          return val === undefined || val === null ? '\0NULL' : `\x01${val.length}:${val}`;
-        });
-        const tupleKey = keyParts.join('|');
-        counts.set(tupleKey, (counts.get(tupleKey) ?? 0) + 1);
-      }
-      let largest = 0;
-      let smallest = counts.size > 0 ? Number.MAX_SAFE_INTEGER : 0;
-      for (const count of counts.values()) {
-        if (count > largest) largest = count;
-        if (count < smallest) smallest = count;
-      }
-      const observedPartitions = counts.size;
       const warnings = [...colRes.warnings];
-      if (observedPartitions > maxPartitions) {
-        warnings.push(
-          `categorical partition limit exceeded on column \`${colRes.column}\` (max_partitions = ${maxPartitions})`,
-        );
-      } else if (observedPartitions * 10 >= maxPartitions * 8) {
-        warnings.push(
-          `preview observed ${observedPartitions} of ${maxPartitions} max_partitions on column \`${colRes.column}\`; consider reducing partition columns or increasing max_partitions`,
-        );
+      let nextCol: ColumnPreviewResult = colRes;
+
+      if (hasPartition && partitionBy && !dpEnabled) {
+        const maxPartitions =
+          colRule.transform_params?.max_partitions ??
+          (colRule.action === 'event_timestamps' ? 1000 : 1024);
+        const counts = new Map<string, number>();
+        for (const row of sourceRows) {
+          const keyParts = partitionBy.map((partCol) => {
+            const val = row[partCol];
+            return val === undefined || val === null ? '\0NULL' : `\x01${val.length}:${val}`;
+          });
+          const tupleKey = keyParts.join('|');
+          counts.set(tupleKey, (counts.get(tupleKey) ?? 0) + 1);
+        }
+        let largest = 0;
+        let smallest = counts.size > 0 ? Number.MAX_SAFE_INTEGER : 0;
+        for (const count of counts.values()) {
+          if (count > largest) largest = count;
+          if (count < smallest) smallest = count;
+        }
+        const observedPartitions = counts.size;
+        if (observedPartitions > maxPartitions) {
+          warnings.push(
+            `categorical partition limit exceeded on column \`${colRes.column}\` (max_partitions = ${maxPartitions})`,
+          );
+        } else if (observedPartitions * 10 >= maxPartitions * 8) {
+          warnings.push(
+            `preview observed ${observedPartitions} of ${maxPartitions} max_partitions on column \`${colRes.column}\`; consider reducing partition columns or increasing max_partitions`,
+          );
+        }
+        nextCol = {
+          ...nextCol,
+          partition_summary: {
+            observed_partitions: observedPartitions,
+            max_partitions: maxPartitions,
+            largest_group_size: largest,
+            smallest_group_size: smallest,
+          },
+        };
       }
+
+      if (dpEnabled) {
+        const epsilon = colRule.transform_params?.dp_epsilon ?? 1.0;
+        const minCategoryCount = colRule.transform_params?.dp_min_category_count ?? 15;
+        const calibratedFloor =
+          epsilon > 0 ? 1 + (1 / epsilon) * Math.log(1 / (2 * 1e-5)) : minCategoryCount;
+        const effectiveThreshold = Math.max(minCategoryCount, Math.ceil(calibratedFloor));
+        const valueCounts = new Map<string, number>();
+        for (const row of sourceRows) {
+          const val = row[colRes.column];
+          if (val !== undefined && val !== null) {
+            valueCounts.set(val, (valueCounts.get(val) ?? 0) + 1);
+          }
+        }
+        let survivingCategories = 0;
+        for (const count of valueCounts.values()) {
+          if (count >= effectiveThreshold) {
+            survivingCategories += 1;
+          }
+        }
+        const unsuitable = survivingCategories <= 1;
+        if (survivingCategories === 0) {
+          warnings.push(
+            `differential privacy suppressed all categories on column \`${colRes.column}\` (effective_threshold=${effectiveThreshold}); output will be NULL — consider using \`tokenize\`, \`fake\`, or \`custom_categorical\` instead`,
+          );
+        } else if (survivingCategories === 1) {
+          warnings.push(
+            `differential privacy left only 1 surviving category on column \`${colRes.column}\` (effective_threshold=${effectiveThreshold}); resampled output collapses to a single value — consider using \`tokenize\`, \`fake\`, or \`custom_categorical\` instead`,
+          );
+        }
+        nextCol = {
+          ...nextCol,
+          dp_summary: {
+            surviving_categories: survivingCategories,
+            min_category_count: minCategoryCount,
+            effective_threshold: effectiveThreshold,
+            unsuitable,
+          },
+        };
+      }
+
       return {
-        ...colRes,
+        ...nextCol,
         warnings,
-        partition_summary: {
-          observed_partitions: observedPartitions,
-          max_partitions: maxPartitions,
-          largest_group_size: largest,
-          smallest_group_size: smallest,
-        },
       };
     });
 
@@ -8081,6 +8202,7 @@ export const handlers: HttpHandler[] = [
             action: ColumnAction;
             classification: ClassificationLabel | null;
             comment: string | null;
+            transform_params?: TransformParams | null;
           }
         >;
       }
@@ -8088,13 +8210,19 @@ export const handlers: HttpHandler[] = [
     for (const t of resolvedDefinition.tables) {
       const colMap = new Map<
         string,
-        { action: ColumnAction; classification: ClassificationLabel | null; comment: string | null }
+        {
+          action: ColumnAction;
+          classification: ClassificationLabel | null;
+          comment: string | null;
+          transform_params?: TransformParams | null;
+        }
       >();
       for (const c of t.columns) {
         colMap.set(c.column, {
           action: c.action,
           classification: c.classification ?? null,
           comment: c.comment?.trim() || null,
+          transform_params: c.transform_params ?? null,
         });
       }
       tableRules.set(`${t.schema_name}.${t.table_name}`, {
@@ -8247,7 +8375,12 @@ export const handlers: HttpHandler[] = [
 
         const isForbiddenInLowerEnv =
           effectiveAction !== null &&
-          getLowerEnvForbiddenActions(policy.environment, effectiveLabel).includes(effectiveAction);
+          isLowerEnvActionForbiddenWithParams(
+            policy.environment,
+            effectiveLabel,
+            effectiveAction,
+            activeRule?.transform_params,
+          );
         if (
           emitsSourceRows &&
           (effectiveAction === null || effectiveAction === 'keep' || isForbiddenInLowerEnv)
@@ -10140,6 +10273,7 @@ export const handlers: HttpHandler[] = [
         max_concurrent_partitions: pipe.max_concurrent_partitions ?? null,
         run_timeout_secs: pipe.run_timeout_secs ?? null,
         partition_timeout_secs: pipe.partition_timeout_secs ?? null,
+        memory_limit_bytes: pipe.memory_limit_bytes ?? null,
         destination_namespace_mode: pipe.destination_namespace_mode,
         destination_namespace_format: pipe.destination_namespace_format ?? null,
         destination_table_prefix: pipe.destination_table_prefix ?? null,
@@ -10327,6 +10461,16 @@ export const handlers: HttpHandler[] = [
         on_failure: s.on_failure ?? 'fail_run',
       }));
 
+      const importedMemoryLimitBytes = cfg.memory_limit_bytes ?? null;
+      if (
+        importedMemoryLimitBytes !== null &&
+        (!Number.isInteger(importedMemoryLimitBytes) ||
+          importedMemoryLimitBytes < 1_048_576 ||
+          importedMemoryLimitBytes > 4_294_967_295)
+      ) {
+        throw validation('memory_limit_bytes must be between 1048576 and 4294967295');
+      }
+
       const nextPipe: Pipeline = {
         id: existing ? existing.id : crypto.randomUUID(),
         name: nextName,
@@ -10368,6 +10512,7 @@ export const handlers: HttpHandler[] = [
         max_concurrent_partitions: cfg.max_concurrent_partitions ?? null,
         run_timeout_secs: cfg.run_timeout_secs ?? null,
         partition_timeout_secs: cfg.partition_timeout_secs ?? null,
+        memory_limit_bytes: cfg.memory_limit_bytes ?? null,
         destination_namespace_mode: cfg.destination_namespace_mode ?? 'destination_defined',
         destination_namespace_format: cfg.destination_namespace_format ?? null,
         destination_table_prefix: cfg.destination_table_prefix ?? null,
@@ -10638,6 +10783,7 @@ export const handlers: HttpHandler[] = [
         max_concurrent_partitions: source.max_concurrent_partitions ?? null,
         run_timeout_secs: source.run_timeout_secs ?? null,
         partition_timeout_secs: source.partition_timeout_secs ?? null,
+        memory_limit_bytes: source.memory_limit_bytes ?? null,
         destination_namespace_mode: nextDestMode,
         destination_namespace_format: nextDestMode === 'custom' ? nextDestFormat : null,
         destination_table_prefix: nextDestPrefix,
@@ -10750,6 +10896,7 @@ export const handlers: HttpHandler[] = [
       const maxConcurrentPartitions = body.max_concurrent_partitions ?? null;
       const runTimeoutSecs = body.run_timeout_secs ?? null;
       const partitionTimeoutSecs = body.partition_timeout_secs ?? null;
+      const memoryLimitBytes = body.memory_limit_bytes ?? null;
       if (
         maxConcurrentPartitions !== null &&
         (!Number.isInteger(maxConcurrentPartitions) ||
@@ -10778,6 +10925,14 @@ export const handlers: HttpHandler[] = [
         partitionTimeoutSecs > runTimeoutSecs
       ) {
         throw validation('partition_timeout_secs must not exceed run_timeout_secs');
+      }
+      if (
+        memoryLimitBytes !== null &&
+        (!Number.isInteger(memoryLimitBytes) ||
+          memoryLimitBytes < 1_048_576 ||
+          memoryLimitBytes > 4_294_967_295)
+      ) {
+        throw validation('memory_limit_bytes must be between 1048576 and 4294967295');
       }
       const driftPolicy =
         body.drift_policy ?? (policy.environment === 'lower-env' ? 'block_breaking' : 'warn');
@@ -10857,6 +11012,7 @@ export const handlers: HttpHandler[] = [
         max_concurrent_partitions: maxConcurrentPartitions,
         run_timeout_secs: runTimeoutSecs,
         partition_timeout_secs: partitionTimeoutSecs,
+        memory_limit_bytes: memoryLimitBytes,
         destination_namespace_mode: destMode,
         destination_namespace_format: destFormat,
         destination_table_prefix: destPrefix,
@@ -11104,6 +11260,9 @@ export const handlers: HttpHandler[] = [
     const nextPartitionTimeoutSecs = Object.hasOwn(body, 'partition_timeout_secs')
       ? (body.partition_timeout_secs ?? null)
       : (existing.partition_timeout_secs ?? null);
+    const nextMemoryLimitBytes = Object.hasOwn(body, 'memory_limit_bytes')
+      ? (body.memory_limit_bytes ?? null)
+      : (existing.memory_limit_bytes ?? null);
     if (
       nextMaxConcurrentPartitions !== null &&
       (!Number.isInteger(nextMaxConcurrentPartitions) ||
@@ -11134,6 +11293,14 @@ export const handlers: HttpHandler[] = [
       nextPartitionTimeoutSecs > nextRunTimeoutSecs
     ) {
       throw validation('partition_timeout_secs must not exceed run_timeout_secs');
+    }
+    if (
+      nextMemoryLimitBytes !== null &&
+      (!Number.isInteger(nextMemoryLimitBytes) ||
+        nextMemoryLimitBytes < 1_048_576 ||
+        nextMemoryLimitBytes > 4_294_967_295)
+    ) {
+      throw validation('memory_limit_bytes must be between 1048576 and 4294967295');
     }
 
     const sink = state.sinks.find((s) => s.id === nextSinkId);
@@ -11192,6 +11359,7 @@ export const handlers: HttpHandler[] = [
     existing.max_concurrent_partitions = nextMaxConcurrentPartitions;
     existing.run_timeout_secs = nextRunTimeoutSecs;
     existing.partition_timeout_secs = nextPartitionTimeoutSecs;
+    existing.memory_limit_bytes = nextMemoryLimitBytes;
     existing.destination_namespace_mode = nextDestMode;
     existing.destination_namespace_format = nextDestMode === 'custom' ? nextDestFormat : null;
     existing.destination_table_prefix = nextDestPrefix;
@@ -11531,6 +11699,9 @@ export const handlers: HttpHandler[] = [
     const nextPartitionTimeoutSecs = Object.hasOwn(body, 'partition_timeout_secs')
       ? (body.partition_timeout_secs ?? null)
       : (pipe.partition_timeout_secs ?? null);
+    const nextMemoryLimitBytes = Object.hasOwn(body, 'memory_limit_bytes')
+      ? (body.memory_limit_bytes ?? null)
+      : (pipe.memory_limit_bytes ?? null);
     if (
       nextMaxConcurrentPartitions !== null &&
       (!Number.isInteger(nextMaxConcurrentPartitions) ||
@@ -11562,6 +11733,14 @@ export const handlers: HttpHandler[] = [
     ) {
       throw validation('partition_timeout_secs must not exceed run_timeout_secs');
     }
+    if (
+      nextMemoryLimitBytes !== null &&
+      (!Number.isInteger(nextMemoryLimitBytes) ||
+        nextMemoryLimitBytes < 1_048_576 ||
+        nextMemoryLimitBytes > 4_294_967_295)
+    ) {
+      throw validation('memory_limit_bytes must be between 1048576 and 4294967295');
+    }
 
     const wasEnabled = pipe.schedule_enabled;
     const wasAutoDisabled = Boolean(pipe.auto_disabled_at);
@@ -11582,6 +11761,7 @@ export const handlers: HttpHandler[] = [
     pipe.max_concurrent_partitions = nextMaxConcurrentPartitions;
     pipe.run_timeout_secs = nextRunTimeoutSecs;
     pipe.partition_timeout_secs = nextPartitionTimeoutSecs;
+    pipe.memory_limit_bytes = nextMemoryLimitBytes;
 
     if (nextCron === null) {
       pipe.auto_disabled_at = null;
@@ -12444,6 +12624,17 @@ export const handlers: HttpHandler[] = [
     async ({ request, params, caller }) => {
       requirePermission(caller, 'runs:execute');
       const body = await jsonBody<StartRunRequest>(request);
+      const diagnosticLogging = Boolean(body.diagnostic_logging);
+      if (diagnosticLogging) {
+        requirePermission(caller, 'runs:diagnostic_logs');
+      }
+      const diagnosticReason =
+        diagnosticLogging && typeof body.diagnostic_reason === 'string'
+          ? body.diagnostic_reason.trim().slice(0, 500) || null
+          : null;
+      const diagnosticExpiresAt = diagnosticLogging
+        ? new Date(Date.now() + 24 * 60 * 60 * 1000).toISOString()
+        : null;
       const rawSelected = body.selected_tables ?? null;
       const basePipeline = state.pipelines.find((p) => p.id === (params.id ?? ''));
       if (!basePipeline) throw notFound('pipeline', params.id ?? '');
@@ -12582,6 +12773,9 @@ export const handlers: HttpHandler[] = [
         wave_order: waveOrder,
         commit_id: null,
         stage_id: `stage-${runId.slice(-6)}`,
+        diagnostic_logging: diagnosticLogging,
+        diagnostic_expires_at: diagnosticExpiresAt,
+        diagnostic_reason: diagnosticReason,
       };
       state.runs.push(run);
       await appendMockAuditEntry(state, {
@@ -12596,6 +12790,9 @@ export const handlers: HttpHandler[] = [
           partition_count: run.partitions.length,
           selected_tables: rawSelected,
           policy_tables_total: policyTablesTotal,
+          diagnostic_logging: diagnosticLogging,
+          ...(diagnosticExpiresAt ? { diagnostic_expires_at: diagnosticExpiresAt } : {}),
+          ...(diagnosticReason ? { diagnostic_reason: diagnosticReason } : {}),
         },
       });
       emitMockEvent(caller, {
@@ -12988,11 +13185,37 @@ export const handlers: HttpHandler[] = [
     findRun(params.id ?? '');
     return state.lineage.filter((e) => e.run_id === params.id);
   }),
-  route('get', '/runs/{id}/logs', ({ request, params, caller }) => {
+  route('get', '/runs/{id}/logs', async ({ request, params, caller }) => {
     requirePermission(caller, 'catalog:read');
     const run = findRun(params.id ?? '');
-    const buf = ensureMockRunLogs(run);
     const url = new URL(request.url);
+    const rawMode = (url.searchParams.get('mode') ?? 'redacted').trim().toLowerCase();
+    if (rawMode !== '' && rawMode !== 'redacted' && rawMode !== 'diagnostic') {
+      throw badRequest('invalid log mode; expected `redacted` or `diagnostic`');
+    }
+    const mode: 'redacted' | 'diagnostic' = rawMode === 'diagnostic' ? 'diagnostic' : 'redacted';
+    if (mode === 'diagnostic') {
+      requirePermission(caller, 'runs:diagnostic_logs');
+    }
+    const diagnosticEnabled = Boolean(run.diagnostic_logging);
+    const expiresMs = run.diagnostic_expires_at ? Date.parse(run.diagnostic_expires_at) : NaN;
+    const diagnosticExpired =
+      diagnosticEnabled && Number.isFinite(expiresMs) && expiresMs <= Date.now();
+    const buf = ensureMockRunLogs(run, mode);
+    if (mode === 'diagnostic') {
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'run.diagnostic_logs.view',
+        resource_kind: 'run',
+        resource_id: run.id,
+        metadata: {
+          mode: 'diagnostic',
+          diagnostic_enabled: diagnosticEnabled,
+          diagnostic_expired: diagnosticExpired,
+        },
+      });
+    }
     const partitionId = url.searchParams.get('partition_id')?.trim() || null;
     const rawAttempt = url.searchParams.get('attempt');
     const attempt =
@@ -13042,6 +13265,10 @@ export const handlers: HttpHandler[] = [
 
     const resp: RunLogsResponse = {
       run_id: run.id,
+      mode,
+      diagnostic_enabled: diagnosticEnabled,
+      diagnostic_expired: diagnosticExpired,
+      diagnostic_expires_at: run.diagnostic_expires_at ?? null,
       entries: page,
       total_retained: buf.entries.length,
       total_matching: matching.length,
@@ -13053,14 +13280,26 @@ export const handlers: HttpHandler[] = [
     };
     return resp;
   }),
-  http.get(`${API_BASE}/runs/:id/logs/download`, ({ request, params }) => {
+  http.get(`${API_BASE}/runs/:id/logs/download`, async ({ request, params }) => {
     try {
       const caller = authenticate(request);
       requirePermission(caller, 'catalog:read');
       const runId = typeof params.id === 'string' ? params.id : '';
       const run = findRun(runId);
-      const buf = ensureMockRunLogs(run);
       const url = new URL(request.url);
+      const rawMode = (url.searchParams.get('mode') ?? 'redacted').trim().toLowerCase();
+      if (rawMode !== '' && rawMode !== 'redacted' && rawMode !== 'diagnostic') {
+        throw badRequest('invalid log mode; expected `redacted` or `diagnostic`');
+      }
+      const mode: 'redacted' | 'diagnostic' = rawMode === 'diagnostic' ? 'diagnostic' : 'redacted';
+      if (mode === 'diagnostic') {
+        requirePermission(caller, 'runs:diagnostic_logs');
+      }
+      const diagnosticEnabled = Boolean(run.diagnostic_logging);
+      const expiresMs = run.diagnostic_expires_at ? Date.parse(run.diagnostic_expires_at) : NaN;
+      const diagnosticExpired =
+        diagnosticEnabled && Number.isFinite(expiresMs) && expiresMs <= Date.now();
+      const buf = ensureMockRunLogs(run, mode);
       const rawFormat = (url.searchParams.get('format') ?? 'text').trim().toLowerCase();
       if (
         rawFormat !== '' &&
@@ -13073,6 +13312,21 @@ export const handlers: HttpHandler[] = [
         throw badRequest('unsupported run log download format; expected `text` or `jsonl`');
       }
       const isJsonl = rawFormat === 'jsonl' || rawFormat === 'ndjson';
+      if (mode === 'diagnostic') {
+        await appendMockAuditEntry(state, {
+          actor_id: caller.id,
+          actor_role: primaryRoleOf(caller),
+          action: 'run.diagnostic_logs.download',
+          resource_kind: 'run',
+          resource_id: run.id,
+          metadata: {
+            mode: 'diagnostic',
+            format: isJsonl ? 'jsonl' : 'text',
+            diagnostic_enabled: diagnosticEnabled,
+            diagnostic_expired: diagnosticExpired,
+          },
+        });
+      }
       const shortId = run.id.slice(0, 8);
       const body = isJsonl
         ? buf.entries.map((e) => JSON.stringify(e)).join('\n') +
@@ -13083,15 +13337,18 @@ export const handlers: HttpHandler[] = [
                 `${e.timestamp} [${e.level.toUpperCase()}] ${e.partition_id} #${e.attempt} [${e.stage}] ${e.message}\n`,
             )
             .join('');
+      const modeSuffix = mode === 'diagnostic' ? '-diagnostic' : '';
       return new HttpResponse(body, {
         status: 200,
         headers: {
           'Content-Type': isJsonl
             ? 'application/x-ndjson; charset=utf-8'
             : 'text/plain; charset=utf-8',
-          'Content-Disposition': `attachment; filename="unbak-run-${shortId}.${isJsonl ? 'jsonl' : 'log'}"`,
+          'Content-Disposition': `attachment; filename="unbak-run-${shortId}${modeSuffix}.${isJsonl ? 'jsonl' : 'log'}"`,
           'Cache-Control': 'no-store',
           'X-Run-Logs-Truncated': buf.truncated ? 'true' : 'false',
+          'X-Run-Logs-Mode': mode,
+          'X-Run-Logs-Diagnostic-Expired': diagnosticExpired ? 'true' : 'false',
         },
       });
     } catch (err) {
@@ -14648,6 +14905,212 @@ function mockTransformSamples(
         }
         return { input, output: xmlOut };
       }
+      case 'html_mask': {
+        const escapeMockHtml = (value: string): string =>
+          value
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+        const fallback = params?.on_parse_error ?? 'null';
+        if (!input.includes('<')) {
+          if (fallback === 'keep') return { input, output: input };
+          if (fallback === 'redact') {
+            return { input, output: input.replace(/[a-zA-Z0-9]/g, '*') };
+          }
+          return { input, output: null };
+        }
+        let htmlOut = input;
+        for (const sub of params?.path_rules ?? []) {
+          const segments = sub.path
+            .trim()
+            .split('/')
+            .filter((s) => s.length > 0);
+          const lastSeg = segments.at(-1);
+          if (!lastSeg) continue;
+          if (lastSeg.startsWith('@')) {
+            const attrName = lastSeg.slice(1).replace(/\[.*\]$/, '');
+            if (!attrName) continue;
+            const escapedAttr = attrName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const attrRegex = new RegExp(
+              `(\\b${escapedAttr}\\s*=\\s*)(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`,
+              'gi',
+            );
+            htmlOut = htmlOut.replace(
+              attrRegex,
+              (
+                _m,
+                prefix: string,
+                dqVal: string | undefined,
+                sqVal: string | undefined,
+                uqVal: string | undefined,
+              ) => {
+                const rawVal = dqVal ?? sqVal ?? uqVal ?? '';
+                if (sub.action === 'drop') return '';
+                const [res] = mockTransformSamples(
+                  policyId,
+                  tableRef,
+                  column,
+                  sub.action,
+                  'utf8',
+                  entityType,
+                  sub.key_name?.trim() || keyName,
+                  [rawVal],
+                  sub.transform_params ?? null,
+                );
+                const quote = dqVal !== undefined ? '"' : sqVal !== undefined ? "'" : '"';
+                return `${prefix}${quote}${escapeMockHtml(res?.output ?? '')}${quote}`;
+              },
+            );
+            continue;
+          }
+          const leafTag = lastSeg.replace(/\[.*\]$/, '');
+          if (!leafTag) continue;
+          const escapedTag = leafTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const tagRegex = new RegExp(
+            `(<${escapedTag}(?:\\s[^>]*)?>)([^<]*)(</${escapedTag}>)`,
+            'gi',
+          );
+          htmlOut = htmlOut.replace(tagRegex, (_m, open: string, text: string, close: string) => {
+            if (sub.action === 'drop') return '';
+            const [res] = mockTransformSamples(
+              policyId,
+              tableRef,
+              column,
+              sub.action,
+              'utf8',
+              entityType,
+              sub.key_name?.trim() || keyName,
+              [text],
+              sub.transform_params ?? null,
+            );
+            return `${open}${escapeMockHtml(res?.output ?? '')}${close}`;
+          });
+        }
+        return { input, output: htmlOut };
+      }
+      case 'csv_mask': {
+        const delimiter = params?.delimiter ?? ',';
+        const quoteChar = params?.quote_char === undefined ? '"' : (params.quote_char ?? '');
+        const preserveQuotes = params?.preserve_quotes ?? false;
+        const fallback = params?.on_parse_error ?? 'null';
+
+        const parsedFields: { value: string; quoted: boolean }[] = [];
+        let parseFailed = false;
+        let i = 0;
+        const len = input.length;
+        if (len === 0) {
+          parsedFields.push({ value: '', quoted: false });
+        } else {
+          while (i <= len) {
+            if (quoteChar && i < len && input[i] === quoteChar) {
+              i += 1;
+              let val = '';
+              let closed = false;
+              while (i < len) {
+                if (input[i] === quoteChar) {
+                  if (i + 1 < len && input[i + 1] === quoteChar) {
+                    val += quoteChar;
+                    i += 2;
+                  } else {
+                    i += 1;
+                    closed = true;
+                    break;
+                  }
+                } else {
+                  val += input[i]!;
+                  i += 1;
+                }
+              }
+              if (!closed || (i < len && input[i] !== delimiter)) {
+                parseFailed = true;
+                break;
+              }
+              parsedFields.push({ value: val, quoted: true });
+              if (i < len && input[i] === delimiter) {
+                i += 1;
+                if (i === len) {
+                  parsedFields.push({ value: '', quoted: false });
+                  break;
+                }
+              } else {
+                break;
+              }
+            } else {
+              let val = '';
+              while (i < len && input[i] !== delimiter) {
+                if (quoteChar && input[i] === quoteChar) {
+                  parseFailed = true;
+                  break;
+                }
+                val += input[i]!;
+                i += 1;
+              }
+              if (parseFailed) break;
+              parsedFields.push({ value: val, quoted: false });
+              if (i < len && input[i] === delimiter) {
+                i += 1;
+                if (i === len) {
+                  parsedFields.push({ value: '', quoted: false });
+                  break;
+                }
+              } else {
+                break;
+              }
+            }
+          }
+        }
+
+        if (parseFailed) {
+          if (fallback === 'keep') return { input, output: input };
+          if (fallback === 'redact') {
+            return { input, output: input.replace(/[a-zA-Z0-9]/g, '*') };
+          }
+          return { input, output: null };
+        }
+
+        const ruleByIndex = new Map((params?.index_rules ?? []).map((r) => [r.index, r]));
+        const defaultRule = params?.default_rule ?? null;
+        const outFields: string[] = [];
+        for (let fieldIdx = 0; fieldIdx < parsedFields.length; fieldIdx += 1) {
+          const field = parsedFields[fieldIdx]!;
+          const rule = ruleByIndex.get(fieldIdx) ?? defaultRule;
+          let nextVal = field.value;
+          if (rule) {
+            if (rule.action === 'drop') {
+              nextVal = '';
+            } else if (rule.action !== 'keep') {
+              const [res] = mockTransformSamples(
+                policyId,
+                tableRef,
+                column,
+                rule.action,
+                'utf8',
+                entityType,
+                rule.key_name?.trim() || keyName,
+                [field.value],
+                rule.transform_params ?? null,
+              );
+              nextVal = res?.output ?? '';
+            }
+          }
+          const needsQuoting =
+            Boolean(quoteChar) &&
+            ((preserveQuotes && field.quoted) ||
+              nextVal.includes(delimiter) ||
+              nextVal.includes(quoteChar) ||
+              nextVal.includes('\n') ||
+              nextVal.includes('\r'));
+          if (needsQuoting && quoteChar) {
+            const escaped = nextVal.split(quoteChar).join(`${quoteChar}${quoteChar}`);
+            outFields.push(`${quoteChar}${escaped}${quoteChar}`);
+          } else {
+            outFields.push(nextVal);
+          }
+        }
+        return { input, output: outFields.join(delimiter) };
+      }
       case 'character_scramble': {
         const preserveCase = params?.preserve_case !== false;
         const consistent = Boolean(params?.consistent);
@@ -14729,6 +15192,26 @@ function mockTransformSamples(
           : `${policyId}|${tableRef}|${column}|${input}|row-${idx}`;
         const pickIdx = Number.parseInt(deterministicHex(seed, 8), 16) % inputs.length;
         return { input, output: inputs[pickIdx] ?? inputs[0] ?? input };
+      }
+      case 'event_timestamps': {
+        const stageOrder = params?.sequence_order ?? 1;
+        const seqGroup = params?.sequence_group?.trim() || column;
+        const consistent = Boolean(params?.consistent);
+        const baseSeed = consistent
+          ? `${policyId}|${keyName}|${tableRef}|${seqGroup}|${idx}`
+          : `${policyId}|${tableRef}|${seqGroup}|row-${idx}`;
+        const baseOffsetMins = Number.parseInt(deterministicHex(baseSeed, 6), 16) % (30 * 24 * 60);
+        // Add monotonically increasing stage durations so stage 1 <= stage 2 <= stage 3
+        let cumulativeMins = baseOffsetMins;
+        for (let s = 2; s <= stageOrder; s += 1) {
+          const stageSeed = `${baseSeed}|stage-${s}`;
+          const deltaMins = 15 + (Number.parseInt(deterministicHex(stageSeed, 4), 16) % 180);
+          cumulativeMins += deltaMins;
+        }
+        const baseEpochMs = Date.UTC(2025, 2, 1, 8, 0, 0);
+        const dt = new Date(baseEpochMs + cumulativeMins * 60_000);
+        const iso = dt.toISOString().replace('T', ' ').slice(0, 19);
+        return { input, output: iso };
       }
       case 'custom_categorical': {
         const entries = params?.values ?? [];

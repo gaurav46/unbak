@@ -1005,7 +1005,15 @@ describe('policyJson and policyDiff with transform_params', () => {
 
   it('enforces lower-env semi-structured leaf guardrails and compliant path rule defaults', () => {
     const lowerSecret = { environment: 'lower-env' as const, classification: 'secret' as const };
-    for (const blocked of ['keep', 'cast', 'redact', 'generalize', 'noise'] as const) {
+    for (const blocked of [
+      'keep',
+      'cast',
+      'redact',
+      'generalize',
+      'noise',
+      'categorical',
+      'event_timestamps',
+    ] as const) {
       expect(isLowerEnvLeafActionBlocked(blocked, lowerSecret)).toBe(true);
       expect(allowedLowerEnvLeafActions(lowerSecret)).not.toContain(blocked);
     }
@@ -1057,7 +1065,14 @@ describe('policyJson and policyDiff with transform_params', () => {
     // Lower-env phi.direct and free_text_possible_phi block keep/cast/generalize/noise but allow redact (keep_last: 4).
     for (const phiLabel of ['phi.direct', 'free_text_possible_phi'] as const) {
       const ctx = { environment: 'lower-env' as const, classification: phiLabel };
-      for (const blocked of ['keep', 'cast', 'generalize', 'noise'] as const) {
+      for (const blocked of [
+        'keep',
+        'cast',
+        'generalize',
+        'noise',
+        'categorical',
+        'event_timestamps',
+      ] as const) {
         expect(isLowerEnvLeafActionBlocked(blocked, ctx)).toBe(true);
         expect(allowedLowerEnvLeafActions(ctx)).not.toContain(blocked);
       }
@@ -1687,6 +1702,41 @@ describe('policyJson and policyDiff with transform_params', () => {
     });
   });
 
+  it('sanitizes DP categorical params and seeds DP defaults on lower-env PHI columns', () => {
+    expect(
+      sanitizeTransformParamsForAction('categorical', {
+        differential_privacy: true,
+        dp_epsilon: 1.5,
+        dp_min_category_count: 20,
+      }),
+    ).toEqual({
+      differential_privacy: true,
+      dp_epsilon: 1.5,
+      dp_min_category_count: 20,
+    });
+
+    // When differential_privacy is false/omitted, dp_epsilon and dp_min_category_count are stripped.
+    expect(
+      sanitizeTransformParamsForAction('categorical', {
+        differential_privacy: false,
+        dp_epsilon: 1.5,
+        dp_min_category_count: 20,
+      }),
+    ).toBeNull();
+
+    // Selecting categorical on phi.direct in lower-env seeds lower-env-safe DP defaults.
+    expect(
+      seedTransformParamsForAction('categorical', null, {
+        environment: 'lower-env',
+        classification: 'phi.direct',
+      }),
+    ).toEqual({
+      differential_privacy: true,
+      dp_epsilon: 1.0,
+      dp_min_category_count: 15,
+    });
+  });
+
   it('seeds template params with an empty expression instead of silently substituting REDACTED', () => {
     expect(seedTransformParamsForAction('template', null)).toEqual({
       template: '',
@@ -1939,6 +1989,43 @@ describe('policyJson and policyDiff with transform_params', () => {
       ).toMatch(/lookahead/i);
 
       expect(
+        getFindAndReplaceValidationError('html_mask', {
+          path_rules: [
+            {
+              path: '//span/@data-host',
+              action: 'find_and_replace',
+              transform_params: { find: '(?=bad)', replace: 'x', use_regex: true },
+            },
+          ],
+          on_parse_error: 'null',
+        }),
+      ).toMatch(/lookahead/i);
+
+      expect(
+        getFindAndReplaceValidationError('csv_mask', {
+          index_rules: [
+            {
+              index: 0,
+              action: 'find_and_replace',
+              transform_params: { find: '', replace: 'x', use_regex: false },
+            },
+          ],
+          on_parse_error: 'null',
+        }),
+      ).toMatch(/find text is required/i);
+
+      expect(
+        getFindAndReplaceValidationError('csv_mask', {
+          index_rules: [],
+          default_rule: {
+            action: 'find_and_replace',
+            transform_params: { find: 'a', replace: 'x'.repeat(4097), use_regex: false },
+          },
+          on_parse_error: 'null',
+        }),
+      ).toMatch(/4096 bytes/i);
+
+      expect(
         getFindAndReplaceValidationError('regex_mask', {
           regex_rules: [
             {
@@ -2006,5 +2093,146 @@ describe('policyJson and policyDiff with transform_params', () => {
         ),
       ).toMatch(/`replace` exceeds maximum of 4096 bytes/i);
     });
+  });
+
+  it('seeds, sanitizes, and summarizes csv_mask and html_mask transform params', () => {
+    const htmlSeed = seedTransformParamsForAction('html_mask', null, {
+      environment: 'lower-env',
+      classification: 'phi.direct',
+    });
+    expect(htmlSeed?.path_rules?.length).toBeGreaterThan(0);
+    expect(htmlSeed?.path_rules?.[0]?.path.startsWith('/')).toBe(true);
+    expect(htmlSeed?.on_parse_error).toBe('null');
+    expect(
+      summarizeColumnParams({
+        column: 'clinical_note_html',
+        action: 'html_mask',
+        transform_params: htmlSeed,
+      }),
+    ).toContain('1 path');
+
+    const csvSeed = seedTransformParamsForAction('csv_mask', null, {
+      environment: 'lower-env',
+      classification: 'phi.direct',
+    });
+    expect(csvSeed?.delimiter).toBe(',');
+    expect(csvSeed?.quote_char).toBe('"');
+    expect(csvSeed?.index_rules?.length).toBeGreaterThan(0);
+    expect(csvSeed?.on_parse_error).toBe('null');
+    expect(
+      summarizeColumnParams({
+        column: 'billing_csv',
+        action: 'csv_mask',
+        transform_params: csvSeed,
+      }),
+    ).toContain('1 field');
+
+    const sanitizedCsv = sanitizeTransformParamsForAction('csv_mask', {
+      delimiter: '|',
+      quote_char: '"',
+      preserve_quotes: true,
+      index_rules: [
+        {
+          index: 1,
+          action: 'redact',
+          transform_params: { mask_char: '*', keep_last: 4, max_days: 90 },
+        },
+      ],
+      default_rule: {
+        action: 'tokenize',
+        key_name: 'k1',
+      },
+      on_parse_error: 'redact',
+      max_days: 30,
+    });
+    expect(sanitizedCsv).toEqual({
+      delimiter: '|',
+      quote_char: '"',
+      preserve_quotes: true,
+      index_rules: [
+        {
+          index: 1,
+          action: 'redact',
+          transform_params: { mask_char: '*', keep_last: 4 },
+        },
+      ],
+      default_rule: {
+        action: 'tokenize',
+        key_name: 'k1',
+      },
+      on_parse_error: 'redact',
+    });
+  });
+
+  it('summarizes, sanitizes, formats, and validates event_timestamps rules', () => {
+    expect(formatColumnActionLabel('event_timestamps')).toBe('Event Timestamps');
+    expect(actionSupportsKeyName('event_timestamps', { consistent: true })).toBe(true);
+    expect(actionSupportsKeyName('event_timestamps', { consistent: false })).toBe(false);
+    expect(actionSupportsConsistentWith('event_timestamps', { consistent: true })).toBe(true);
+    expect(actionSupportsConsistentWith('event_timestamps', { consistent: false })).toBe(false);
+
+    expect(
+      summarizeColumnParams({
+        column: 'triage_at',
+        action: 'event_timestamps',
+        transform_params: {
+          sequence_group: 'encounter_flow',
+          sequence_order: 2,
+          partition_by: ['department'],
+          consistent: true,
+        },
+      }),
+    ).toBe('encounter_flow · Stage 2 · by department');
+
+    const diffParts = formatTransformParamsForDiff({
+      sequence_group: 'encounter_flow',
+      sequence_order: 2,
+      partition_by: ['department'],
+      max_partitions: 1000,
+      consistent: true,
+      preserve_nulls: false,
+    });
+    expect(diffParts).toContain('sequence_group=encounter_flow');
+    expect(diffParts).toContain('sequence_order=2');
+
+    const sanitized = sanitizeTransformParamsForAction('event_timestamps', {
+      sequence_group: 'encounter_flow',
+      sequence_order: 2,
+      partition_by: ['department', ''],
+      max_partitions: 500,
+      consistent: true,
+      consistent_with: 'patient_id',
+      preserve_nulls: true,
+      max_days: 90,
+    });
+    expect(sanitized).toEqual({
+      sequence_group: 'encounter_flow',
+      sequence_order: 2,
+      partition_by: ['department'],
+      max_partitions: 500,
+      consistent: true,
+      consistent_with: 'patient_id',
+      preserve_nulls: true,
+    });
+
+    // Mock validator accepts valid event_timestamps and rejects unpaired sequence_group
+    expect(
+      validateTransformParams(
+        'event_timestamps',
+        'lower-env',
+        'phi.quasi',
+        { sequence_group: 'encounter_flow', sequence_order: 2, partition_by: ['department'] },
+        'dbo.Encounters.triage_at',
+      ),
+    ).toBeNull();
+    expect(
+      validateTransformParams(
+        'event_timestamps',
+        'lower-env',
+        'phi.quasi',
+        { sequence_group: 'encounter_flow' },
+        'dbo.Encounters.triage_at',
+      ),
+    ).toMatch(/requires both `sequence_group` and `sequence_order`/);
   });
 });
