@@ -81,7 +81,13 @@ pub const ENTITY_KEY_ABSENT_TAG: &[u8] = &[0x00];
 pub const ENTITY_KEY_PRESENT_TAG: &[u8] = &[0x01];
 
 #[derive(Clone)]
-struct ZeroizingKey(Zeroizing<String>);
+pub(crate) struct ZeroizingKey(Zeroizing<String>);
+
+impl ZeroizingKey {
+    pub(crate) fn new(key: &str) -> Self {
+        Self(Zeroizing::new(key.to_owned()))
+    }
+}
 
 impl PartialEq for ZeroizingKey {
     fn eq(&self, other: &Self) -> bool {

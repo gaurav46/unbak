@@ -33,9 +33,11 @@ import {
   useUpdateTransformPreset,
 } from '../api/hooks';
 import type {
+  ClassificationLabel,
   ColumnAction,
   ColumnPreviewResult,
   NoMatchFallback,
+  NullReferenceBehavior,
   ParseErrorFallback,
   PathRuleParam,
   PolicyColumnRule,
@@ -60,6 +62,7 @@ import {
 } from '../lib/lowerEnvGuardrails';
 import { POLICY_COLUMN_ACTIONS, POLICY_ROW_OVERRIDE_ACTIONS } from '../lib/policyJson';
 import { isModifiedClick, serializeRoute } from '../lib/router';
+import { validateTemplateExpression } from '../lib/templateParser';
 import {
   useDismissFocusRestore,
   useListRemovalFocus,
@@ -116,6 +119,7 @@ import { SlideOverDrawer } from './SlideOverDrawer';
 import { ScrollableRegion } from './ScrollableRegion';
 import { ClassificationBadge } from './StatusBadge';
 import { QueryBackedSelect, type PickerQueryStatus } from './PickerQueryState';
+import { TemplateEditorSection } from './TemplateEditorSection';
 import { TransformPresetOptions } from './TransformPresetOptions';
 import { useColumnPreview } from './useColumnPreview';
 import type { TablePreviewStatus } from './useTablePreview';
@@ -163,6 +167,8 @@ export interface TransformPresetDrawerProps {
   dockedPreviewColumnResult?: ColumnPreviewResult | null;
   /** Optional full catalog column list for this table (including hidden/unselected columns). */
   catalogColumns?: readonly TableColumnOption[];
+  /** Optional catalog classification labels by column name (used for template lower-env guardrails). */
+  catalogClassifications?: ReadonlyMap<string, ClassificationLabel>;
 }
 
 const INVALID_LINK_GROUP_PRESET_ERROR = 'Fix the invalid link group before saving this preset.';
@@ -312,6 +318,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   previewStatus = 'live',
   dockedPreviewColumnResult = null,
   catalogColumns,
+  catalogClassifications,
 }: TransformPresetDrawerProps) {
   const isTablePreserved = tableRule.mode === 'preserve_destination';
   const editable = editableProp && !isTablePreserved;
@@ -745,6 +752,38 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     effectiveRule,
   ]);
 
+  const isTemplateAction = effectiveRule.action === 'template';
+  const isTemplateOverride = isOverrideMode && isTemplateAction;
+  const templateExpr = effectiveRule.transform_params?.template ?? '';
+  const templatePreserveNulls = effectiveRule.transform_params?.preserve_nulls !== false;
+  const templateOnNullRef: NullReferenceBehavior =
+    effectiveRule.transform_params?.on_null_reference ?? 'empty';
+
+  const templateValidation = useMemo(
+    () =>
+      isTemplateAction
+        ? validateTemplateExpression(templateExpr, {
+            targetColumn: effectiveRule.column,
+            tableColumns: tableRule.columns,
+            environment,
+            catalogClassifications,
+            tableRows: tableRule.rows,
+            currentRowRuleIndex: conditionalOverride?.rowRuleIndex ?? null,
+          })
+        : null,
+    [
+      isTemplateAction,
+      templateExpr,
+      effectiveRule.column,
+      tableRule.columns,
+      tableRule.rows,
+      environment,
+      catalogClassifications,
+      conditionalOverride?.rowRuleIndex,
+    ],
+  );
+  const hasInvalidTemplate = isTemplateAction && !(templateValidation?.valid ?? false);
+
   const {
     preview: previewResponse,
     columnResult: previewColumnResult,
@@ -758,7 +797,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     linkedColumns: linkedPreviewColumns,
     rowRuleIndex: conditionalOverride ? conditionalOverride.rowRuleIndex : null,
     // Docked mode delegates live preview queries to the adjacent TablePreviewPanel, which drives `previewStatus`.
-    enabled: canPreview && !docked,
+    // Template mode renders its own row-aligned preview inside TemplateEditorSection.
+    enabled: canPreview && !docked && !isTemplateAction,
   });
   const previewStatusMessage = useMemo(() => {
     if (previewError) return '';
@@ -866,7 +906,8 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const isApplyOverrideDisabled =
     !draftPredicate.trim() ||
     hasActiveLinkGroupError ||
-    (canPreview && (Boolean(previewError) || isPreviewLoading));
+    hasInvalidTemplate ||
+    (!isTemplateAction && canPreview && (Boolean(previewError) || isPreviewLoading));
 
   const handleApplyOverride = () => {
     if (!conditionalOverride || !editable) return;
@@ -883,7 +924,10 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       focusFieldById(linkGroupInputId);
       return;
     }
-    if (canPreview && (Boolean(previewError) || isPreviewLoading)) {
+    if (hasInvalidTemplate) {
+      return;
+    }
+    if (!isTemplateAction && canPreview && (Boolean(previewError) || isPreviewLoading)) {
       return;
     }
     setPredicateError(null);
@@ -1411,7 +1455,11 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         }
         dialogTestId="transform-preset-drawer"
         widthClassName={
-          isSemiStructured || isRegexMask || isOverrideMode ? 'max-w-[460px]' : 'max-w-[360px]'
+          isTemplateOverride
+            ? 'max-w-[560px]'
+            : isSemiStructured || isRegexMask || isOverrideMode
+              ? 'max-w-[460px]'
+              : 'max-w-[360px]'
         }
         header={drawerHeader}
         bodyClassName="space-y-4 px-5 py-4"
@@ -1423,9 +1471,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   };
 
   return renderWrapper(
-    canPreview || isOverrideMode ? (
+    (canPreview && !isTemplateAction) || isOverrideMode ? (
       <div className="border-t border-slate-200 bg-slate-50">
-        {canPreview && (
+        {canPreview && !isTemplateAction && (
           <div data-testid="transform-preset-live-preview" className="px-5 py-4">
             <div className="rounded-lg border border-slate-200 bg-white p-3">
               <div className="mb-2 flex items-center justify-between gap-2">
@@ -2327,7 +2375,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
               </OutlinedButton>
               <ActionButton
                 type="submit"
-                disabled={hasActiveLinkGroupError}
+                disabled={hasActiveLinkGroupError || hasInvalidTemplate}
                 pending={createPreset.isPending || updatePreset.isPending}
                 pendingLabel="Saving…"
                 preserveFocusWhenPending
@@ -2378,7 +2426,52 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
       )}
 
       {/* Action-specific parameters (shared leaf parameter editor) */}
-      {!isSemiStructured && !isRegexMask && (
+      {isTemplateAction && templateValidation && (
+        <TemplateEditorSection
+          policyId={policyId}
+          snapshotId={snapshotId}
+          environment={environment}
+          tableRule={tableRule}
+          columnRule={effectiveRule}
+          catalogClassifications={catalogClassifications}
+          editable={editable}
+          canPreview={canPreview}
+          templateExpr={templateExpr}
+          preserveNulls={templatePreserveNulls}
+          onNullRef={templateOnNullRef}
+          validation={templateValidation}
+          onTemplateExprChange={(nextExpr) =>
+            updateParams({
+              template: nextExpr,
+              preserve_nulls: templatePreserveNulls,
+              on_null_reference: templateOnNullRef,
+            })
+          }
+          onPreserveNullsChange={(nextPreserveNulls) =>
+            updateParams({
+              template: templateExpr,
+              preserve_nulls: nextPreserveNulls,
+              on_null_reference: templateOnNullRef,
+            })
+          }
+          onOnNullRefChange={(nextOnNullRef) =>
+            updateParams({
+              template: templateExpr,
+              preserve_nulls: templatePreserveNulls,
+              on_null_reference: nextOnNullRef,
+            })
+          }
+          conditionalOverridePreview={
+            conditionalOverride
+              ? {
+                  rowRuleIndex: conditionalOverride.rowRuleIndex,
+                  predicate: draftPredicate,
+                }
+              : undefined
+          }
+        />
+      )}
+      {!isSemiStructured && !isRegexMask && !isTemplateAction && (
         <LeafTransformParamsEditor
           action={effectiveRule.action}
           params={params}

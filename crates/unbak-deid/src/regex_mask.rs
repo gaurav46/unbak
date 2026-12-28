@@ -646,7 +646,6 @@ mod tests {
                     column: "zlen",
                     entity_key_column: None,
                     key_row: idx,
-                    batch_rows: inputs.len(),
                     entity_key: None,
                     date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
                     entity_links: None,
@@ -757,7 +756,6 @@ mod tests {
             column: "ref",
             entity_key_column: None,
             key_row: 0,
-            batch_rows: 2,
             entity_key: Some("PAT-1"),
             date_ref: crate::date_shift::DateShiftRef::from_reference_date_days(
                 DEFAULT_REFERENCE_DATE_DAYS,
@@ -1133,7 +1131,6 @@ mod tests {
                     entity_key_column: None,
                     entity_keys: None,
                     row_indices: None,
-                    batch_rows: arr.len(),
                     date_ref,
                     entity_links: None,
                     date_offsets: None,

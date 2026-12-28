@@ -1219,7 +1219,8 @@ export interface paths {
         };
         /** Fetch the committed incremental watermark for a table in a pipeline (catalog:read) */
         get: operations["getPipelineTableWatermark"];
-        put?: never;
+        /** Manually set or override a table's committed incremental watermark cursor without forcing a full reload (pipelines:manage) */
+        put: operations["setPipelineTableWatermark"];
         post?: never;
         /** Reset a table's committed incremental watermark so the next run performs a full load without re-approving the policy (pipelines:manage) */
         delete: operations["resetPipelineTableWatermark"];
@@ -4636,6 +4637,12 @@ export interface components {
             label: components["schemas"]["ClassificationLabel"];
             recommended_action: components["schemas"]["ColumnAction"];
             v1_action: string;
+        };
+        SetTableWatermarkRequest: {
+            /** @description Optional operator-supplied reason recorded in the audit log */
+            reason?: string | null;
+            /** @description New source watermark cursor value in integer, ISO-8601 date, or RFC 3339 timestamp format */
+            watermark_value: string;
         };
         SimilarColumnGroup: {
             group_id: string;
@@ -11906,6 +11913,89 @@ export interface operations {
             cookie?: never;
         };
         requestBody?: never;
+        responses: {
+            /** @description Success */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TableWatermark"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Forbidden / RBAC or four-eyes violation */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Resource not found */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Request Timeout (default 30 s HTTP timeout; empty body) */
+            408: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description State or uniqueness conflict */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+            /** @description Validation error */
+            422: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ErrorEnvelope"];
+                };
+            };
+        };
+    };
+    setPipelineTableWatermark: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                /** @description Resource UUID */
+                id: string;
+                /** @description Source schema name */
+                schema: string;
+                /** @description Source table name */
+                table: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["SetTableWatermarkRequest"];
+            };
+        };
         responses: {
             /** @description Success */
             200: {
