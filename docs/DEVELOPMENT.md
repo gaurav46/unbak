@@ -521,6 +521,7 @@ cargo bench -p unbak-server --bench run_planning_secret_lookup
 cargo bench -p unbak-server --bench scheduled_pipeline_batch_latency
 cargo bench -p unbak-server --bench complete_discovery_contention
 cargo bench -p unbak-server --bench complete_partition_contention
+cargo bench -p unbak-server --bench timeout_watchdog_latency
 cargo bench -p unbak-server --bench transform_preset_usage_latency
 cargo bench -p unbak-worker --bench deid_pipeline_overlap
 cargo bench -p unbak-worker --bench discovery_table_concurrency
