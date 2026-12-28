@@ -1,9 +1,20 @@
-import { ArrowDown, ArrowUp, ArrowUpDown, ChartColumn, Download, Search } from 'lucide-react';
+import {
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  ChartColumn,
+  Download,
+  RefreshCw,
+  Search,
+  X,
+} from 'lucide-react';
 import { useMemo, useRef, useState } from 'react';
 import { errorMessage } from '../api/client';
 import {
+  useConnections,
   useExportUsageReport,
   usePipelines,
+  useSinks,
   useUsageSummary,
   type UsageQueryFilters,
 } from '../api/hooks';
@@ -26,6 +37,7 @@ import {
 } from '../lib/format';
 import { buildDefaultScreenAction } from '../lib/screenAccess';
 import type { ScreenId } from '../lib/screenMeta';
+import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFocusRestore';
 
 type DateRangePreset = '7d' | '30d' | '90d' | 'custom';
 type BreakdownMode = 'pipeline' | 'table';
@@ -85,26 +97,39 @@ function ReadModePill({ mode }: { mode: PlannedReadMode }) {
   );
 }
 
+function formatAnchorTime(ms: number): string {
+  return new Intl.DateTimeFormat(undefined, {
+    hour: 'numeric',
+    minute: '2-digit',
+  }).format(new Date(ms));
+}
+
+interface UsageFilterPatch {
+  pipelineId?: string | null;
+  connectionId?: string | null;
+  sinkId?: string | null;
+}
+
 export interface DataUsageScreenProps {
-  initialPipelineId?: string;
-  initialConnectionId?: string;
-  initialSinkId?: string;
+  pipelineId?: string;
+  connectionId?: string;
+  sinkId?: string;
   onSelectScreen?: (screen: ScreenId) => void;
-  onPipelineFilterChange?: (pipelineId: string | undefined) => void;
+  onFiltersChange?: (patch: UsageFilterPatch) => void;
 }
 
 export function DataUsageScreen({
-  initialPipelineId,
-  initialConnectionId,
-  initialSinkId,
+  pipelineId,
+  connectionId,
+  sinkId,
   onSelectScreen,
-  onPipelineFilterChange,
+  onFiltersChange,
 }: DataUsageScreenProps) {
   const { user, hasPermission } = useSession();
   const canReadCatalog = hasPermission('catalog:read');
+  const activePipelineId = pipelineId ?? '';
   const [datePreset, setDatePreset] = useState<DateRangePreset>('30d');
   const [{ fromDate, toDate }, setCustomDates] = useState(defaultCustomDates);
-  const [pipelineId, setPipelineId] = useState<string>(initialPipelineId ?? '');
   const [searchQuery, setSearchQuery] = useState('');
   const [breakdownMode, setBreakdownMode] = useState<BreakdownMode>('pipeline');
   const [sortColumn, setSortColumn] = useState<SortColumn>('bytes_written');
@@ -118,8 +143,10 @@ export function DataUsageScreen({
     error: unknown;
   } | null>(null);
   const [retryingPipelinesError, setRetryingPipelinesError] = useState<unknown>(null);
-  const [referenceNowMs] = useState(() => Date.now());
+  const [retryRequested, setRetryRequested] = useState(false);
+  const [windowAnchorMs, setWindowAnchorMs] = useState(() => Date.now());
   const downloadButtonRef = useRef<HTMLButtonElement>(null);
+  const pipelineSelectRef = useRef<HTMLSelectElement>(null);
 
   const customRangeInvalid =
     datePreset === 'custom' && Boolean(fromDate) && Boolean(toDate) && fromDate > toDate;
@@ -132,36 +159,69 @@ export function DataUsageScreen({
     } else {
       const preset = DATE_PRESETS.find((p) => p.id === datePreset);
       const days = preset?.days ?? 30;
-      const to = new Date(referenceNowMs);
-      const from = new Date(referenceNowMs - days * 24 * 60 * 60 * 1000);
+      const to = new Date(windowAnchorMs);
+      const from = new Date(windowAnchorMs - days * 24 * 60 * 60 * 1000);
       filters.from = from.toISOString();
       filters.to = to.toISOString();
     }
-    if (pipelineId) {
-      filters.pipeline_id = pipelineId;
+    if (activePipelineId) {
+      filters.pipeline_id = activePipelineId;
     }
-    if (initialConnectionId) {
-      filters.connection_id = initialConnectionId;
+    if (connectionId) {
+      filters.connection_id = connectionId;
     }
-    if (initialSinkId) {
-      filters.sink_id = initialSinkId;
+    if (sinkId) {
+      filters.sink_id = sinkId;
     }
     return filters;
-  }, [
-    datePreset,
-    fromDate,
-    toDate,
-    pipelineId,
-    initialConnectionId,
-    initialSinkId,
-    referenceNowMs,
-  ]);
+  }, [datePreset, fromDate, toDate, activePipelineId, connectionId, sinkId, windowAnchorMs]);
 
   const pipelinesQuery = usePipelines(canReadCatalog);
+  const connectionsQuery = useConnections({ enabled: canReadCatalog && Boolean(connectionId) });
+  const sinksQuery = useSinks({ enabled: canReadCatalog && Boolean(sinkId) });
   const usageQuery = useUsageSummary(queryFilters, {
     enabled: canReadCatalog && !customRangeInvalid,
   });
   const exportUsage = useExportUsageReport();
+
+  const activeChips = useMemo(() => {
+    const chips: {
+      key: 'connection' | 'sink';
+      kindLabel: 'Connection' | 'Sink';
+      valueLabel: string;
+      onDismiss: () => void;
+    }[] = [];
+    if (connectionId) {
+      const resolvedName =
+        connectionsQuery.data?.find((conn) => conn.id === connectionId)?.name ?? connectionId;
+      chips.push({
+        key: 'connection',
+        kindLabel: 'Connection',
+        valueLabel: resolvedName,
+        onDismiss: () => onFiltersChange?.({ connectionId: null }),
+      });
+    }
+    if (sinkId) {
+      const resolvedName = sinksQuery.data?.find((sink) => sink.id === sinkId)?.name ?? sinkId;
+      chips.push({
+        key: 'sink',
+        kindLabel: 'Sink',
+        valueLabel: resolvedName,
+        onDismiss: () => onFiltersChange?.({ sinkId: null }),
+      });
+    }
+    return chips;
+  }, [connectionId, sinkId, connectionsQuery.data, sinksQuery.data, onFiltersChange]);
+
+  const { armRemovalFocus, getItemRef: getChipRemoveButtonRef } = useListRemovalFocus({
+    itemCount: activeChips.length,
+    fallbackRef: pipelineSelectRef,
+  });
+
+  const armClearFiltersFocus = useDismissFocusRestore({
+    isVisible: activeChips.length > 0,
+    returnFocusRef: pipelineSelectRef,
+  });
 
   const summary = usageQuery.data;
   const activeSearch = searchQuery.trim().toLowerCase();
@@ -252,8 +312,26 @@ export function DataUsageScreen({
   };
 
   const handlePipelineChange = (nextId: string) => {
-    setPipelineId(nextId);
-    onPipelineFilterChange?.(nextId || undefined);
+    if (nextId) {
+      onFiltersChange?.({ pipelineId: nextId });
+    } else {
+      onFiltersChange?.({ pipelineId: null, connectionId: null, sinkId: null });
+    }
+  };
+
+  const handleClearFilters = () => {
+    armClearFiltersFocus();
+    setSearchQuery('');
+    onFiltersChange?.({ pipelineId: null, connectionId: null, sinkId: null });
+  };
+
+  const handleRefresh = () => {
+    const now = Date.now();
+    const willChangePresetWindow = datePreset !== 'custom' && now !== windowAnchorMs;
+    setWindowAnchorMs(now);
+    if (!willChangePresetWindow && !customRangeInvalid) {
+      void usageQuery.refetch();
+    }
   };
 
   const handleDownloadCsv = async () => {
@@ -323,6 +401,7 @@ export function DataUsageScreen({
 
   const activeRowsCount =
     breakdownMode === 'pipeline' ? filteredPipelines.length : filteredTables.length;
+  const hasActiveFilters = Boolean(activeSearch || activePipelineId || connectionId || sinkId);
 
   const usageQueryScope = JSON.stringify(queryFilters);
   const activeRetryingUsageError =
@@ -558,7 +637,7 @@ export function DataUsageScreen({
                             title={row.last_run_at ? formatTimestamp(row.last_run_at) : undefined}
                           >
                             {row.last_run_at
-                              ? formatRelativeTime(row.last_run_at, { nowMs: referenceNowMs })
+                              ? formatRelativeTime(row.last_run_at, { nowMs: windowAnchorMs })
                               : '—'}
                           </td>
                         </tr>
@@ -596,7 +675,7 @@ export function DataUsageScreen({
                               title={row.last_run_at ? formatTimestamp(row.last_run_at) : undefined}
                             >
                               {row.last_run_at
-                                ? formatRelativeTime(row.last_run_at, { nowMs: referenceNowMs })
+                                ? formatRelativeTime(row.last_run_at, { nowMs: windowAnchorMs })
                                 : '—'}
                             </td>
                           </tr>
@@ -623,18 +702,39 @@ export function DataUsageScreen({
             Workspace row and byte volume across committed pipeline runs
           </p>
         </div>
-        <ActionButton
-          ref={downloadButtonRef}
-          pending={exportUsage.isPending}
-          pendingLabel="Exporting…"
-          disabled={customRangeInvalid}
-          disabledReason="Fix the custom date range before downloading."
-          onClick={() => void handleDownloadCsv()}
-          icon={<Download className="h-4 w-4" aria-hidden="true" />}
-          data-testid="usage-download-csv-btn"
-        >
-          Download CSV
-        </ActionButton>
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className="text-xs font-medium text-slate-600"
+            title={formatTimestamp(new Date(windowAnchorMs).toISOString())}
+            data-testid="usage-window-anchor-label"
+          >
+            Updated {formatAnchorTime(windowAnchorMs)}
+          </span>
+          <ActionButton
+            tone="outlined"
+            pending={usageQuery.isFetching}
+            pendingLabel="Refreshing…"
+            disabled={customRangeInvalid}
+            disabledReason="Fix the custom date range before refreshing."
+            onClick={handleRefresh}
+            icon={<RefreshCw className="h-4 w-4" aria-hidden="true" />}
+            data-testid="usage-refresh-btn"
+          >
+            Refresh
+          </ActionButton>
+          <ActionButton
+            ref={downloadButtonRef}
+            pending={exportUsage.isPending}
+            pendingLabel="Exporting…"
+            disabled={customRangeInvalid}
+            disabledReason="Fix the custom date range before downloading."
+            onClick={() => void handleDownloadCsv()}
+            icon={<Download className="h-4 w-4" aria-hidden="true" />}
+            data-testid="usage-download-csv-btn"
+          >
+            Download CSV
+          </ActionButton>
+        </div>
       </div>
 
       {exportNotice && (
@@ -662,10 +762,17 @@ export function DataUsageScreen({
           fallback="The usage aggregation service did not respond."
           onRetry={() => {
             const retryScope = usageQueryScope;
-            setRetryingUsageError({ scope: retryScope, error: usageBannerError });
-            void usageQuery.refetch().finally(() => {
-              setRetryingUsageError((prev) => (prev?.scope === retryScope ? null : prev));
-            });
+            const now = Date.now();
+            const willChangePresetWindow = datePreset !== 'custom' && now !== windowAnchorMs;
+            setWindowAnchorMs(now);
+            if (!willChangePresetWindow) {
+              setRetryRequested(true);
+              setRetryingUsageError({ scope: retryScope, error: usageBannerError });
+              void usageQuery.refetch().finally(() => {
+                setRetryRequested(false);
+                setRetryingUsageError((prev) => (prev?.scope === retryScope ? null : prev));
+              });
+            }
           }}
           isRetrying={usageQuery.isFetching}
           tone="error"
@@ -775,7 +882,12 @@ export function DataUsageScreen({
                   key={preset.id}
                   type="button"
                   aria-pressed={active}
-                  onClick={() => setDatePreset(preset.id)}
+                  onClick={() => {
+                    if (preset.id !== 'custom') {
+                      setWindowAnchorMs(Date.now());
+                    }
+                    setDatePreset(preset.id);
+                  }}
                   data-testid={`usage-range-${preset.id}`}
                   className={
                     active
@@ -804,8 +916,9 @@ export function DataUsageScreen({
             />
 
             <Select
+              ref={pipelineSelectRef}
               aria-label="Filter by pipeline"
-              value={pipelineId}
+              value={activePipelineId}
               onChange={(e) => handlePipelineChange(e.target.value)}
               className="h-8 rounded-lg border border-slate-200 bg-white px-2.5 text-xs text-slate-900 w-full sm:w-48"
               data-testid="usage-pipeline-filter"
@@ -852,6 +965,49 @@ export function DataUsageScreen({
             </div>
           </div>
         </div>
+
+        {activeChips.length > 0 && (
+          <div
+            className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-2.5"
+            data-testid="usage-active-filters-strip"
+          >
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="text-xs font-medium text-slate-600">Active filters:</span>
+              {activeChips.map((chip, index) => (
+                <span
+                  key={chip.key}
+                  className="inline-flex items-center gap-1 rounded-full border border-indigo-200 bg-indigo-50 pl-2.5 pr-1 py-0.5 text-xs font-medium text-indigo-800"
+                  data-testid={`usage-filter-chip-${chip.key}`}
+                >
+                  <span>
+                    {chip.kindLabel}: {chip.valueLabel}
+                  </span>
+                  <button
+                    ref={getChipRemoveButtonRef(index)}
+                    type="button"
+                    aria-label={`Remove ${chip.kindLabel} filter: ${chip.valueLabel}`}
+                    onClick={() => {
+                      armRemovalFocus(index);
+                      chip.onDismiss();
+                    }}
+                    data-testid={`usage-filter-chip-${chip.key}-remove`}
+                    className="inline-flex h-6 w-6 items-center justify-center rounded-full text-indigo-700 hover:bg-indigo-100 hover:text-indigo-900 transition-colors focus-ring-visible cursor-pointer"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </span>
+              ))}
+            </div>
+            <button
+              type="button"
+              onClick={handleClearFilters}
+              data-testid="usage-clear-filters-btn"
+              className="px-2.5 py-1 text-xs font-medium text-slate-600 hover:text-slate-900 rounded-full transition-colors focus-ring-visible cursor-pointer"
+            >
+              Clear filters
+            </button>
+          </div>
+        )}
 
         {datePreset === 'custom' && (
           <div className="flex flex-wrap items-center gap-3 border-t border-slate-200 pt-2.5 text-xs">
