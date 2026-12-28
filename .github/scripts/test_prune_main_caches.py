@@ -9,6 +9,7 @@ import io
 import sys
 import unittest
 import urllib.error
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -540,6 +541,128 @@ class PruneMainCachesTest(unittest.TestCase):
         self.assertNotIn("::error::", output)
         self.assertIn("deleted=1 failed=0", output)
 
+    def test_find_latest_main_container_build_start_queries_completed_runs_and_uses_failed_ci_run(self) -> None:
+        requested_urls: list[str] = []
+
+        def fake_fetch(url: str, _token: str, _timeout: int) -> dict[str, Any]:
+            requested_urls.append(url)
+            if "/actions/workflows/ci.yml/runs?" in url:
+                return {
+                    "workflow_runs": [
+                        {"id": 2414, "status": "completed", "conclusion": "failure"},
+                        {"id": 2387, "status": "completed", "conclusion": "success"},
+                    ]
+                }
+            if "/actions/runs/2414/jobs?" in url:
+                return {
+                    "jobs": [
+                        {
+                            "name": "UI · unit tests",
+                            "conclusion": "failure",
+                            "started_at": "2026-12-27T23:52:24Z",
+                        },
+                        {
+                            "name": "Containers · build",
+                            "conclusion": "success",
+                            "started_at": "2026-12-27T23:52:45Z",
+                        },
+                    ]
+                }
+            raise AssertionError(f"unexpected GET {url}")
+
+        cutoff = prune_main_caches.find_latest_main_container_build_start(
+            "https://api.github.com",
+            "gaurav46/unbak",
+            "tok",
+            fetcher=fake_fetch,
+        )
+
+        self.assertEqual(cutoff, datetime(2026, 12, 27, 23, 52, 45, tzinfo=timezone.utc))
+        self.assertEqual(len(requested_urls), 2)
+        parsed = urllib.parse.urlparse(requested_urls[0])
+        params = urllib.parse.parse_qs(parsed.query)
+        self.assertEqual(params.get("branch"), ["main"])
+        self.assertEqual(params.get("event"), ["push"])
+        self.assertEqual(params.get("status"), ["completed"])
+
+    def test_find_latest_main_container_build_start_falls_back_when_newer_container_job_failed(self) -> None:
+        def fake_fetch(url: str, _token: str, _timeout: int) -> dict[str, Any]:
+            if "/actions/workflows/ci.yml/runs?" in url:
+                return {
+                    "workflow_runs": [
+                        {"id": 2415, "status": "completed", "conclusion": "failure"},
+                        {"id": 2414, "status": "completed", "conclusion": "failure"},
+                        {"id": 2387, "status": "completed", "conclusion": "success"},
+                    ]
+                }
+            if "/actions/runs/2415/jobs?" in url:
+                return {
+                    "jobs": [
+                        {
+                            "name": "Containers · build",
+                            "conclusion": "failure",
+                            "started_at": "2026-12-28T00:10:00Z",
+                        },
+                    ]
+                }
+            if "/actions/runs/2414/jobs?" in url:
+                return {
+                    "jobs": [
+                        {
+                            "name": "Containers · build",
+                            "conclusion": "skipped",
+                            "started_at": "2026-12-27T23:52:45Z",
+                        },
+                    ]
+                }
+            if "/actions/runs/2387/jobs?" in url:
+                return {
+                    "jobs": [
+                        {
+                            "name": "Containers · build",
+                            "conclusion": "success",
+                            "started_at": "2026-12-27T22:26:03Z",
+                        },
+                    ]
+                }
+            raise AssertionError(f"unexpected GET {url}")
+
+        cutoff = prune_main_caches.find_latest_main_container_build_start(
+            "https://api.github.com",
+            "gaurav46/unbak",
+            "tok",
+            fetcher=fake_fetch,
+        )
+        self.assertEqual(cutoff, datetime(2026, 12, 27, 22, 26, 3, tzinfo=timezone.utc))
+
+    def test_find_latest_main_container_build_start_returns_none_when_no_container_job_succeeded(self) -> None:
+        def fake_fetch(url: str, _token: str, _timeout: int) -> dict[str, Any]:
+            if "/actions/workflows/ci.yml/runs?" in url:
+                return {
+                    "workflow_runs": [
+                        {"id": 2415, "status": "completed", "conclusion": "failure"},
+                    ]
+                }
+            if "/actions/runs/2415/jobs?" in url:
+                return {
+                    "jobs": [
+                        {
+                            "name": "Containers · build",
+                            "conclusion": "failure",
+                            "started_at": "2026-12-28T00:10:00Z",
+                        },
+                    ]
+                }
+            raise AssertionError(f"unexpected GET {url}")
+
+        cutoff = prune_main_caches.find_latest_main_container_build_start(
+            "https://api.github.com",
+            "gaurav46/unbak",
+            "tok",
+            fetcher=fake_fetch,
+        )
+        self.assertIsNone(cutoff)
+
 
 class CachePruneWorkflowContractTest(unittest.TestCase):
     def test_cache_prune_workflow_guards_and_permissions(self) -> None:
@@ -555,8 +678,27 @@ class CachePruneWorkflowContractTest(unittest.TestCase):
         self.assertNotIn("pull_request_target", triggers)
         self.assertIn("schedule", triggers)
         self.assertIn("workflow_dispatch", triggers)
+        self.assertEqual(
+            triggers.get("workflow_run"),
+            {"workflows": ["CI"], "types": ["completed"], "branches": ["main"]},
+        )
+        self.assertEqual(
+            doc.get("concurrency"),
+            {"group": "cache-prune-main", "cancel-in-progress": False},
+        )
 
         job = doc["jobs"]["prune-main-caches"]
+        normalized_if = " ".join(str(job["if"]).split())
+        self.assertEqual(
+            normalized_if,
+            "github.event_name == 'schedule' || "
+            "github.event_name == 'workflow_dispatch' || "
+            "(github.event_name == 'workflow_run' && "
+            "github.event.workflow_run.event == 'push' && "
+            "github.event.workflow_run.head_branch == 'main' && "
+            "(github.event.workflow_run.conclusion == 'success' || "
+            "github.event.workflow_run.conclusion == 'failure'))",
+        )
         self.assertEqual(job["permissions"], {"contents": "read", "actions": "write"})
         self.assertIsInstance(job["timeout-minutes"], int)
         self.assertGreater(job["timeout-minutes"], 0)

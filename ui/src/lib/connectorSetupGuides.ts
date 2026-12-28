@@ -1,39 +1,6 @@
-import type { SshTunnelMethod } from '../components/ConnectorFormFields';
+import type { SshTunnelMethod } from './connectorFormState';
+import type { ConnectorGuideKind, GuideSectionId } from './connectorSetupGuideState';
 import { hasParentDirTraversal, hasUnsafeUriChars, parseStorageUri } from './storageUri';
-
-export type SourceConnectorKind = 'mssql-bak' | 'postgres';
-export type SinkConnectorKind = 'clickhouse' | 'iceberg';
-export type ConnectorGuideKind = SourceConnectorKind | SinkConnectorKind;
-
-export type GuideSectionId = 'prerequisites' | 'permissions' | 'tls' | 'ssh' | 'network' | 'errors';
-
-const GUIDE_SECTION_IDS: ReadonlySet<string> = new Set<GuideSectionId>([
-  'prerequisites',
-  'permissions',
-  'tls',
-  'ssh',
-  'network',
-  'errors',
-]);
-
-export function isGuideSectionId(value: unknown): value is GuideSectionId {
-  return typeof value === 'string' && GUIDE_SECTION_IDS.has(value);
-}
-
-export function resolveConnectorGuideKind(
-  kind: string,
-  fallback: ConnectorGuideKind,
-): ConnectorGuideKind {
-  switch (kind) {
-    case 'mssql-bak':
-    case 'postgres':
-    case 'clickhouse':
-    case 'iceberg':
-      return kind;
-    default:
-      return fallback;
-  }
-}
 
 export type GuidePrerequisiteStatus = 'configured' | 'unverified' | 'optional';
 
