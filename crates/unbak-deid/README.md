@@ -6,7 +6,7 @@ Arrow-native deterministic de-identification engine for unbak
 ## Purpose
 
 Implements `unbak_core::Transform` via [`DeidTransform`](src/transform.rs) operating directly on
-Arrow `RecordBatch`es with 13 de-identification techniques:
+Arrow `RecordBatch`es with 17 de-identification techniques:
 
 1. **Deterministic Tokenization** (`tokenize.rs`): domain-separated, `u32` big-endian
    length-prefixed `HMAC-SHA256` via `hmac_sha256_framed` / `FramedHmacPrefix` (`DOMAIN_TOKENIZE`
@@ -18,9 +18,10 @@ Arrow `RecordBatch`es with 13 de-identification techniques:
    `[entity_type, ENTITY_KEY_PRESENT_TAG, entity_key, column_name]`, or `ENTITY_KEY_ABSENT_TAG`
    when the key is `NULL`, using `consistency_key_column` when `consistent_with` is set, otherwise
    `entity_key_column`), or by an optional `link_group` via `fake_array_with_link_group` and
-   `DOMAIN_FAKE_LINKED` so correlated columns share a synthetic persona, covering all 16
+   `DOMAIN_FAKE_LINKED` so correlated columns share a synthetic persona, covering all 17
    `FakeKind` generators: `FirstName`, `LastName`, `FullName`, `Email` (RFC 2606
-   `@synthetic.invalid`), `Phone` (NANP `555-01xx`), `Address`, `Mrn` (`SYN-MRN-...`), `City`,
+   `@synthetic.invalid` or custom `email_domain`), `UniqueEmail` (RFC 4122 v4 UUID local part with
+   `@synthetic.invalid` or custom `email_domain`), `Phone` (NANP `555-01xx`), `Address`, `Mrn` (`SYN-MRN-...`), `City`,
    `Company`, `Ssn` (non-issued SSA `900..=999` area range), `CreditCard` (Luhn-valid 16-digit test
    BIN `400000...`), `IpAddress` (RFC 5737 documentation IPv4 `TEST-NET-1/2/3`), `Uuid` (RFC 4122
    v4), `State` (2-letter US postal code), `Zip` (5-digit US ZIP), and `Country` (ISO 3166-1 country
@@ -37,19 +38,21 @@ Arrow `RecordBatch`es with 13 de-identification techniques:
    HIPAA Safe Harbor ZIP3 (mapping all 17 low-population prefixes to `"000"`), date/timestamp
    generalization across six granularities (`YearOnly`, `MonthOnly`, `DayOnly`, `HourOnly`,
    `MinuteOnly`, and `SecondOnly`), numeric floor-bucketing, and Arrow type casting.
-5. **Semi-Structured Path Masking** (`semi_structured.rs`, `path_automaton.rs`):
-   `mask_semi_structured_array` and `SemiStructuredFormat` (JSON backed by `serde_json` and XML)
-   applying ordered path-targeted leaf transforms (`ColumnRule::JsonMask` / `ColumnRule::XmlMask`)
-   with configurable `ParseErrorFallback` handling, a per-document traversal step cap of
-   `MAX_PATH_TRAVERSAL_STEPS` (`100_000`, re-exported from `lib.rs`) that aborts with
-   `DeidError::TraversalBudgetExceeded` when exceeded, XML `ColumnRule::Drop` semantics where
-   dropping the root element emits Arrow `NULL` (`DocumentMaskOutcome::Dropped`) and `text()` drops
-   remove `Text` and `CData` children, and mutation tracking that skips re-serialization
-   (`DocumentMaskOutcome::Unmodified`) and emits original formatting verbatim when no rule mutates
-   the parsed document. Rule execution is accelerated by a compiled single-pass path trie automaton
-   (`path_automaton.rs`) that partitions ordered `JSONPath`/`XPath` rules into minimal contiguous
-   dependency epochs and evaluates each epoch in one DOM traversal using reusable, zeroized scratch
-   buffers.
+5. **Semi-Structured Path & Delimited Masking** (`semi_structured.rs`, `path_automaton.rs`):
+   `mask_semi_structured_array`, `mask_csv_array`, and `SemiStructuredFormat` (`Json` backed by
+   `serde_json`, `Xml`, `Html` HTML5 fragments/documents via `XPath`, and `Csv` RFC 4180
+   index-targeted cells) applying ordered path- or index-targeted leaf transforms
+   (`ColumnRule::JsonMask`, `ColumnRule::XmlMask`, `ColumnRule::HtmlMask`, and
+   `ColumnRule::CsvMask`) with configurable `ParseErrorFallback` handling, a per-document traversal
+   step cap of `MAX_PATH_TRAVERSAL_STEPS` (`100_000`, re-exported from `lib.rs`) that aborts with
+   `DeidError::TraversalBudgetExceeded` when exceeded, `MAX_CSV_FIELDS_PER_CELL` bounding CSV
+   field counts, XML/HTML `ColumnRule::Drop` semantics where dropping the root element emits Arrow
+   `NULL` (`DocumentMaskOutcome::Dropped`) and `text()` drops remove `Text` and `CData` children,
+   and mutation tracking that skips re-serialization (`DocumentMaskOutcome::Unmodified`) and emits
+   original formatting verbatim when no rule mutates the parsed document. Rule execution is
+   accelerated by a compiled single-pass path trie automaton (`path_automaton.rs`) that partitions
+   ordered `JSONPath`/`XPath` rules into minimal contiguous dependency epochs and evaluates each
+   epoch in one DOM traversal using reusable, zeroized scratch buffers.
 6. **Character-Class Scrambling** (`character_scramble.rs`): `character_scramble_array` replaces
    ASCII and Unicode letters with letters and digits with digits while preserving punctuation,
    whitespace, and symbols (with optional case preservation via `preserve_case`). When
@@ -77,14 +80,17 @@ Arrow `RecordBatch`es with 13 de-identification techniques:
 10. **Categorical & Custom Categorical Sampling** (`categorical.rs`): `categorical_array` and
     `categorical_array_partitioned` perform two-pass frequency-preserving resampling via
     `CategoricalProfiler` / `CategoricalProfile` (supporting optional sibling-column partitioning
-    with `CategoricalPartitionStats` summaries, enforcing `max_categories` and `max_partitions`
+    with `CategoricalPartitionStats` summaries, optional differential privacy via
+    `CategoricalDpConfig` and `CategoricalDpStats` using Laplace noise and small-category
+    suppression under `DOMAIN_CATEGORICAL_DP`, enforcing `max_categories` and `max_partitions`
     caps with `DeidError::CategoricalCardinalityExceeded` and
     `DeidError::CategoricalPartitionLimitExceeded`, and preserving `NULL`s), while
     `custom_categorical_array` performs single-pass `O(log K)` weighted sampling from a compiled
     `WeightedCategoryTable` of approved `CustomCategoryValue` entries. Both support unkeyed OS
     CSPRNG (`consistent == false`) or domain-separated HMAC-SHA256 entity seeds
-    (`DOMAIN_CATEGORICAL` / `DOMAIN_CUSTOM_CATEGORICAL` when `consistent == true`, using
-    `consistency_key_column` when `consistent_with` is set or falling back to `entity_key_column`).
+    (`DOMAIN_CATEGORICAL` / `DOMAIN_CATEGORICAL_DP` / `DOMAIN_CUSTOM_CATEGORICAL` when
+    `consistent == true`, using `consistency_key_column` when `consistent_with` is set or falling
+    back to `entity_key_column`).
 11. **Sequential Integer Generation** (`sequential.rs`): `sequential_integer_array_with_counter`
     emits strictly increasing integers (`start`, `start + step`, …) across `Int8`, `Int16`, `Int32`,
     `Int64`, and `UInt8` columns using a lock-free per-`DeidTransform` `SequentialCounter`,
@@ -103,12 +109,49 @@ Arrow `RecordBatch`es with 13 de-identification techniques:
     against already-transformed sibling columns in topological DAG order, respecting
     `preserve_nulls` and `NullReferenceBehavior` while enforcing per-row output and filter bounds
     (`MAX_RENDERED_TEMPLATE_BYTES` = `65_536` bytes and `MAX_SPLIT_PARTS` = `4_096` parts).
+14. **Find and Replace** (`find_and_replace.rs`): `find_and_replace_array` and
+    `find_and_replace_array_compiled` (via `CompiledFindAndReplacePlan`) replace every
+    non-overlapping literal substring or linear-time `regex` match with literal replacement text
+    (`regex::NoExpand`), leaving unmatched cells and `NULL`s untouched while enforcing the per-cell
+    output bound `MAX_FIND_REPLACE_OUTPUT_BYTES` (`1 MiB`).
+15. **Empirical Event Timestamp Synthesis** (`event_timestamps.rs`): two-pass
+    `EventTimestampsProfiler` / `EventTimestampsProfile` and `event_timestamps_sequence_arrays`
+    observe bounded `O(bins)` histograms (`BoundedHistogram`, capped by
+    `DEFAULT_MAX_EVENT_TIMESTAMP_TOTAL_BINS` and `DEFAULT_EVENT_TIMESTAMP_PROFILER_BUDGET_BYTES`,
+    with `EventTimestampsPartitionStats` summaries) and synthesize ordered linked multi-column
+    temporal sequences (`stage[i] <= stage[i+1]`) across `Date32`, `TimestampMicrosecond`, and
+    `TimestampNanosecond` columns using unkeyed CSPRNG or keyed HMAC-SHA256
+    (`DOMAIN_EVENT_TIMESTAMPS` / `DOMAIN_EVENT_TIMESTAMPS_REF`, optionally seeded by
+    `consistent_with`).
+16. **Checked Sibling-Column Algebraic Expressions** (`algebraic.rs`): `evaluate_algebraic_array`
+    evaluates precompiled `unbak_policy::CompiledAlgebraicExpr` formulas over already-transformed
+    sibling Arrow arrays in exact checked scaled `i128` arithmetic for integer and `Decimal128`
+    targets (and finite IEEE-754 `f64` for `Float32`/`Float64`), honoring `AlgebraicNullPolicy`
+    and `DivisionByZeroBehavior`.
+17. **Multivariate Continuous Gaussian Synthesis** (`continuous.rs`): two-pass
+    `ContinuousProfiler` / `ContinuousProfile` and `continuous_arrays_partitioned` accumulate
+    online Welford means, variances, and pairwise co-moments per partition (`O(d^2)` memory) with
+    optional approximate `(ε, δ)`-Differential Privacy clipping, Laplace noise, and small-partition
+    suppression, then sample correlated Gaussian vectors via Cholesky factorization (`L`) using
+    unkeyed CSPRNG or keyed HMAC-SHA256 (`DOMAIN_CONTINUOUS` / `DOMAIN_CONTINUOUS_LINKED` /
+    `DOMAIN_CONTINUOUS_REF` / `DOMAIN_CONTINUOUS_LINKED_REF`, optionally seeded by
+    `consistent_with`).
 
 Also enforces compiled `RowRule::ExcludeWhen` row filtering, `RowRule::ConditionalColumn` per-row
 overrides, `consistent_with` / `consistency_key_column` reference-column seeding across
-`character_scramble`, `date_shift`, `fake`, `noise`, `categorical`, `custom_categorical`, and
-`random_number`, and automatic dropping of hidden helper columns
+`character_scramble`, `date_shift`, `fake`, `noise`, `categorical`, `custom_categorical`,
+`random_number`, `continuous`, and `event_timestamps`, cross-table sum aggregate injection
+(`AGGREGATE_INJECTED_METADATA_KEY`), and automatic dropping of hidden helper columns
 (`CompiledTablePlan::hidden_columns`).
+
+## Feature Gates
+
+- **`test-support`** (`Cargo.toml`, off by default): opt-in feature enabling 11 scalar/unit helper
+  re-exports in `src/lib.rs` (`character_scramble_str`, `compute_entity_day_offset`,
+  `compute_entity_day_offset_opt`, `is_age_over_89`, `safe_harbor_over_89_bucket_day`,
+  `extract_entity_keys`, `generate_fake`, `generate_fake_opt`, `generalize_zip3_safe_harbor`,
+  `evaluate_template_array`, and `tokenize_str`) for integration tests and benchmarks without
+  exposing them in default production builds.
 
 ## Invariants
 
