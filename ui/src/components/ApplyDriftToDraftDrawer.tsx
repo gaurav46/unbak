@@ -42,6 +42,7 @@ const DRIFT_TRANSFORM_ACTIONS: readonly ColumnAction[] = [
   'generalize',
   'cast',
   'categorical',
+  'event_timestamps',
   'null',
   'keep',
 ];

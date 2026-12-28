@@ -353,7 +353,10 @@ describe('PolicyVirtualForeignKeysModal', () => {
     expect(within(dialog).getByLabelText('Child column')).toBeDisabled();
     expect(within(dialog).getByLabelText('Parent table (referenced PK)')).toBeDisabled();
     expect(within(dialog).getByLabelText('Parent column')).toBeDisabled();
-    expect(within(dialog).getByRole('button', { name: 'Add virtual foreign key' })).toBeDisabled();
+    expect(within(dialog).getByRole('button', { name: 'Add virtual foreign key' })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
   });
 
   it('rejects self-column edges and duplicate column-pair edges with FieldError and focus', async () => {

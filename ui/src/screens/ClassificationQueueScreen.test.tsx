@@ -588,11 +588,17 @@ describe('ClassificationQueueScreen', () => {
 
     // Switch status tab to Accepted -> hidden selections are pruned to 0.
     await user.click(within(filterGroup).getByRole('button', { name: /^accepted$/i }));
-    expect(screen.getByRole('button', { name: /accept selected \(0\)/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /accept selected \(0\)/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
 
     // Switching back to Pending must not restore previously pruned selections.
     await user.click(within(filterGroup).getByRole('button', { name: /^pending$/i }));
-    expect(screen.getByRole('button', { name: /accept selected \(0\)/i })).toBeDisabled();
+    expect(screen.getByRole('button', { name: /accept selected \(0\)/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
   });
 
   it('retains only failed suggestion IDs in selectedIds and focuses first failed card on partial failure', async () => {
@@ -925,7 +931,10 @@ describe('ClassificationQueueScreen', () => {
     expect(
       screen.queryByRole('button', { name: /delete clinical-custom-ids/i }),
     ).not.toBeInTheDocument();
-    expect(screen.getByRole('switch', { name: /enable clinical-custom-ids/i })).toBeDisabled();
+    expect(screen.getByRole('switch', { name: /enable clinical-custom-ids/i })).toHaveAttribute(
+      'aria-disabled',
+      'true',
+    );
   });
 
   it('validates duplicate rule IDs client-side and restores focus on Escape in RulePackEditorDrawer', async () => {
@@ -1103,7 +1112,10 @@ describe('ClassificationQueueScreen', () => {
       fireEvent.change(searchInput, { target: { value: 'no_match_column' } });
       await waitFor(() => {
         expect(requestedSearches).toEqual(['no_match_column']);
-        expect(screen.getByRole('button', { name: /accept selected \(0\)/i })).toBeDisabled();
+        expect(screen.getByRole('button', { name: /accept selected \(0\)/i })).toHaveAttribute(
+          'aria-disabled',
+          'true',
+        );
       });
     } finally {
       server.events.removeListener('request:start', onRequest);
@@ -2547,11 +2559,11 @@ describe('ClassificationQueueScreen', () => {
         expect.stringMatching(/requires the operator or admin role/i),
       );
     });
-    expect(stewardQueueBtn).toBeDisabled();
+    expect(stewardQueueBtn).toHaveAttribute('aria-disabled', 'true');
 
     await user.click(screen.getByRole('tab', { name: /custom rules/i }));
     const stewardRulesBtn = await screen.findByRole('button', { name: /re-scan sensitivity/i });
-    expect(stewardRulesBtn).toBeDisabled();
+    expect(stewardRulesBtn).toHaveAttribute('aria-disabled', 'true');
     expect(stewardRulesBtn).toHaveAttribute(
       'title',
       expect.stringMatching(/requires the operator or admin role/i),
@@ -2587,7 +2599,7 @@ describe('ClassificationQueueScreen', () => {
         expect.stringMatching(/sample dataset snapshots are pre-populated locally/i),
       );
     });
-    expect(sampleBtn).toBeDisabled();
+    expect(sampleBtn).toHaveAttribute('aria-disabled', 'true');
     sampleView.unmount();
 
     // 3. Active leased discovery job -> disabled with Scanning… label.
@@ -2641,7 +2653,7 @@ describe('ClassificationQueueScreen', () => {
         expect.stringMatching(/no source connections available to scan/i),
       );
     });
-    expect(emptyBtn).toBeDisabled();
+    expect(emptyBtn).toHaveAttribute('aria-disabled', 'true');
   });
 
   it('auto-selects the new snapshot UUID on scan completion, clears queued notice, and resets queue selection', async () => {

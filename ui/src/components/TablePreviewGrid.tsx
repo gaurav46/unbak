@@ -42,6 +42,8 @@ function actionBadgeTone(action: ColumnAction): string {
     case 'date_shift':
     case 'json_mask':
     case 'xml_mask':
+    case 'html_mask':
+    case 'csv_mask':
       return 'border-sky-200 bg-sky-50 text-sky-800';
     default:
       return 'border-slate-200 bg-slate-100 text-slate-700';

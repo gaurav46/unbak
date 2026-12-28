@@ -12,6 +12,7 @@ interface StageHandoffAction {
   label: string;
   onClick: () => void;
   disabled?: boolean;
+  disabledReason?: string;
   title?: string;
   ariaLabel?: string;
 }
@@ -166,6 +167,7 @@ export function StageHandoffBar({
             size="sm"
             onClick={action.onClick}
             disabled={action.disabled}
+            disabledReason={action.disabledReason}
             title={action.title}
             aria-label={action.ariaLabel}
             data-testid="stage-handoff-action"

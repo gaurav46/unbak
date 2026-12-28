@@ -110,6 +110,22 @@ describe('InlineConfirmAction', () => {
     expect(disabledTrigger).toBeDisabled();
     expect(disabledTrigger).toHaveAttribute('title', 'Protected item');
 
+    const { unmount: unmountReason } = render(
+      <InlineConfirmAction
+        triggerLabel="Sign out other devices"
+        triggerDisabled
+        triggerDisabledReason="No other active sessions to sign out"
+        onConfirm={vi.fn()}
+      />,
+    );
+    const softDisabledTrigger = screen.getByRole('button', { name: /sign out other devices/i });
+    expect(softDisabledTrigger).not.toBeDisabled();
+    expect(softDisabledTrigger).toHaveAttribute('aria-disabled', 'true');
+    expect(softDisabledTrigger).toHaveAccessibleDescription('No other active sessions to sign out');
+    await user.click(softDisabledTrigger);
+    expect(screen.queryByRole('group')).not.toBeInTheDocument();
+    unmountReason();
+
     const deleteTrigger = screen.getByRole('button', { name: /delete alpha/i });
     expect(deleteTrigger.className).toContain('border-rose-600');
     await user.click(deleteTrigger);

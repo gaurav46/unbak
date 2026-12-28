@@ -49,6 +49,7 @@ import {
   FormField,
   OutlinedButton,
   Select,
+  SoftDisabledButton,
   TextInput,
   focusFirstCheckbox,
   Heading,
@@ -1384,10 +1385,11 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
           <InlineConfirmAction
             triggerLabel="Sign out other devices"
             triggerDisabled={otherSessionsCount === 0 || signingOutOthers}
+            triggerDisabledReason={
+              otherSessionsCount === 0 ? 'No other active sessions to sign out' : undefined
+            }
             triggerTitle={
-              otherSessionsCount === 0
-                ? 'No other active sessions to sign out'
-                : 'Sign out all other active interactive sessions'
+              otherSessionsCount > 0 ? 'Sign out all other active interactive sessions' : undefined
             }
             confirmLabel="Confirm sign out"
             confirmPendingLabel="Signing out…"
@@ -1396,7 +1398,7 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
             pending={signingOutOthers}
             onConfirm={handleLogoutOtherSessions}
             fallbackFocusRef={sessionsHeadingRef}
-            triggerClassName="inline-flex h-9 items-center justify-center rounded-full border border-rose-600 bg-rose-50/70 px-4 text-xs font-semibold text-rose-700 hover:bg-rose-100/80 transition-colors whitespace-nowrap disabled:opacity-45 disabled:cursor-not-allowed"
+            triggerClassName="inline-flex h-9 items-center justify-center rounded-full border border-rose-600 bg-rose-50/70 px-4 text-xs font-semibold text-rose-700 hover:bg-rose-100/80 transition-colors whitespace-nowrap"
           />
         </div>
 
@@ -2268,42 +2270,54 @@ export function AccountScreen({ onRegisterDirtyGuard }: AccountScreenProps = {})
                   role="group"
                   aria-label="Scope presets"
                 >
-                  <button
+                  <SoftDisabledButton
                     type="button"
                     aria-pressed={activePreset === 'worker'}
-                    disabled={workerPresetScopes.length === 0 || createToken.isPending}
-                    title={
+                    disabled={workerPresetScopes.length === 0}
+                    pending={createToken.isPending}
+                    disabledReason={
                       workerPresetScopes.length === 0
                         ? 'Requires runs:execute permission'
-                        : 'Select only runs:execute for unbak-worker'
+                        : undefined
+                    }
+                    title={
+                      workerPresetScopes.length > 0
+                        ? 'Select only runs:execute for unbak-worker'
+                        : undefined
                     }
                     onClick={() => applyPreset('worker', workerPresetScopes)}
-                    className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                    className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
                       activePreset === 'worker'
                         ? 'bg-primary text-on-primary'
                         : 'border border-outline-variant bg-surface text-on-surface-variant hover:bg-surface-container-low'
                     }`}
                   >
                     Worker
-                  </button>
-                  <button
+                  </SoftDisabledButton>
+                  <SoftDisabledButton
                     type="button"
                     aria-pressed={activePreset === 'read_only'}
-                    disabled={readOnlyPresetScopes.length === 0 || createToken.isPending}
-                    title={
+                    disabled={readOnlyPresetScopes.length === 0}
+                    pending={createToken.isPending}
+                    disabledReason={
                       readOnlyPresetScopes.length === 0
                         ? 'No read-only permissions available on your account'
-                        : 'Select read-only permissions from your account'
+                        : undefined
+                    }
+                    title={
+                      readOnlyPresetScopes.length > 0
+                        ? 'Select read-only permissions from your account'
+                        : undefined
                     }
                     onClick={() => applyPreset('read_only', readOnlyPresetScopes)}
-                    className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors disabled:opacity-45 disabled:cursor-not-allowed ${
+                    className={`rounded-full px-3.5 py-1.5 text-xs font-semibold transition-colors ${
                       activePreset === 'read_only'
                         ? 'bg-primary text-on-primary'
                         : 'border border-outline-variant bg-surface text-on-surface-variant hover:bg-surface-container-low'
                     }`}
                   >
                     Read-only
-                  </button>
+                  </SoftDisabledButton>
                   <button
                     type="button"
                     aria-pressed={activePreset === 'all'}

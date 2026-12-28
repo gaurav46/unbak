@@ -1,6 +1,7 @@
 import type {
   ClassificationLabel,
   ColumnAction,
+  CsvIndexRuleParam,
   CustomCategoryValue,
   FakeKind,
   GeneralizeMode,
@@ -37,6 +38,24 @@ export function validateLinkGroupName(raw: string): string | null {
   }
   if (!LINK_GROUP_PATTERN.test(trimmed)) {
     return 'Link group may only contain ASCII letters, numbers, underscores, and hyphens.';
+  }
+  return null;
+}
+
+/**
+ * Validate an `event_timestamps` `sequence_group` name.
+ * Returns `null` when valid, or an actionable error message when invalid.
+ */
+export function validateSequenceGroupName(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return 'Sequence group must be non-empty.';
+  }
+  if (trimmed.length > MAX_LINK_GROUP_LEN) {
+    return `Sequence group must be at most ${MAX_LINK_GROUP_LEN} characters.`;
+  }
+  if (!LINK_GROUP_PATTERN.test(trimmed)) {
+    return 'Sequence group may only contain ASCII letters, numbers, underscores, and hyphens.';
   }
   return null;
 }
@@ -87,6 +106,10 @@ export function formatColumnActionLabel(action: ColumnAction): string {
       return 'JSON mask';
     case 'xml_mask':
       return 'XML mask';
+    case 'html_mask':
+      return 'HTML mask';
+    case 'csv_mask':
+      return 'CSV mask';
     case 'character_scramble':
       return 'Character scramble';
     case 'regex_mask':
@@ -111,6 +134,8 @@ export function formatColumnActionLabel(action: ColumnAction): string {
       return 'Algebraic';
     case 'cross_table_sum':
       return 'Cross-Table Sum';
+    case 'event_timestamps':
+      return 'Event Timestamps';
     default: {
       const _exhaustive: never = action;
       return _exhaustive;
@@ -186,7 +211,9 @@ export function isLowerEnvLeafActionBlocked(
       action === 'redact' ||
       action === 'generalize' ||
       action === 'noise' ||
-      action === 'find_and_replace'
+      action === 'find_and_replace' ||
+      action === 'categorical' ||
+      action === 'event_timestamps'
     );
   }
   if (label === 'phi.direct' || label === 'free_text_possible_phi') {
@@ -195,7 +222,9 @@ export function isLowerEnvLeafActionBlocked(
       action === 'cast' ||
       action === 'generalize' ||
       action === 'noise' ||
-      action === 'find_and_replace'
+      action === 'find_and_replace' ||
+      action === 'categorical' ||
+      action === 'event_timestamps'
     );
   }
   return false;
@@ -210,15 +239,21 @@ export function allowedLowerEnvLeafActions(context?: PolicyColumnContext): Colum
 }
 
 /**
- * Return a backend-compliant default path rule for `json_mask` or `xml_mask` given the
+ * Return a backend-compliant default path rule for `json_mask`, `xml_mask`, or `html_mask` given the
  * column's environment and classification (avoids `redact` on `lower-env` `secret` columns).
  */
 export function defaultPathRuleForAction(
-  action: 'json_mask' | 'xml_mask',
+  action: 'json_mask' | 'xml_mask' | 'html_mask',
   path?: string,
   context?: PolicyColumnContext,
 ): PathRuleParam {
-  const resolvedPath = path ?? (action === 'json_mask' ? '$.patient.ssn' : '/record/patient/ssn');
+  const resolvedPath =
+    path ??
+    (action === 'json_mask'
+      ? '$.patient.ssn'
+      : action === 'html_mask'
+        ? '//span/@data-mrn'
+        : '/record/patient/ssn');
   if (isLowerEnvLeafActionBlocked('redact', context)) {
     return {
       path: resolvedPath,
@@ -234,10 +269,32 @@ export function defaultPathRuleForAction(
 }
 
 export function defaultPathRulesForAction(
-  action: 'json_mask' | 'xml_mask',
+  action: 'json_mask' | 'xml_mask' | 'html_mask',
   context?: PolicyColumnContext,
 ): PathRuleParam[] {
   return [defaultPathRuleForAction(action, undefined, context)];
+}
+
+/**
+ * Return a backend-compliant default CSV field index rule for `csv_mask`.
+ */
+export function defaultCsvIndexRule(index = 1, context?: PolicyColumnContext): CsvIndexRuleParam {
+  if (isLowerEnvLeafActionBlocked('redact', context)) {
+    return {
+      index,
+      action: 'character_scramble',
+      transform_params: { preserve_case: true },
+    };
+  }
+  return {
+    index,
+    action: 'redact',
+    transform_params: { mask_char: '*', keep_last: 4 },
+  };
+}
+
+export function defaultCsvIndexRules(context?: PolicyColumnContext): CsvIndexRuleParam[] {
+  return [defaultCsvIndexRule(1, context)];
 }
 
 /**
@@ -768,7 +825,8 @@ export function actionSupportsKeyName(
     action === 'noise' ||
     action === 'categorical' ||
     action === 'custom_categorical' ||
-    action === 'random_number'
+    action === 'random_number' ||
+    action === 'event_timestamps'
   ) {
     return params?.consistent === true;
   }
@@ -856,8 +914,12 @@ function sanitizeCompositeLeafAction(leaf: RegexCaptureGroupParam): RegexCapture
   const leafAction: ColumnAction =
     leaf.action === 'json_mask' ||
     leaf.action === 'xml_mask' ||
+    leaf.action === 'html_mask' ||
+    leaf.action === 'csv_mask' ||
     leaf.action === 'regex_mask' ||
-    leaf.action === 'categorical'
+    leaf.action === 'categorical' ||
+    leaf.action === 'template' ||
+    leaf.action === 'event_timestamps'
       ? 'null'
       : leaf.action;
   const subParams = sanitizeTransformParamsForAction(leafAction, leaf.transform_params);
@@ -929,12 +991,37 @@ export function sanitizeTransformParamsForAction(
       }
       break;
     case 'json_mask':
-    case 'xml_mask': {
+    case 'xml_mask':
+    case 'html_mask': {
       if (Array.isArray(params.path_rules)) {
         clean.path_rules = params.path_rules.map((sub): PathRuleParam => ({
           path: sub.path,
           ...sanitizeCompositeLeafAction(sub),
         }));
+      }
+      if (params.on_parse_error !== undefined && params.on_parse_error !== null) {
+        clean.on_parse_error = params.on_parse_error;
+      }
+      break;
+    }
+    case 'csv_mask': {
+      if (params.delimiter !== undefined && params.delimiter !== null) {
+        clean.delimiter = params.delimiter;
+      }
+      if (params.quote_char !== undefined && params.quote_char !== null) {
+        clean.quote_char = params.quote_char;
+      }
+      if (params.preserve_quotes !== undefined && params.preserve_quotes !== null) {
+        clean.preserve_quotes = params.preserve_quotes;
+      }
+      if (Array.isArray(params.index_rules)) {
+        clean.index_rules = params.index_rules.map((sub): CsvIndexRuleParam => ({
+          index: sub.index,
+          ...sanitizeCompositeLeafAction(sub),
+        }));
+      }
+      if (params.default_rule !== undefined && params.default_rule !== null) {
+        clean.default_rule = sanitizeCompositeLeafAction(params.default_rule);
       }
       if (params.on_parse_error !== undefined && params.on_parse_error !== null) {
         clean.on_parse_error = params.on_parse_error;
@@ -1021,6 +1108,15 @@ export function sanitizeTransformParamsForAction(
       if (params.max_partitions !== undefined && params.max_partitions !== null) {
         clean.max_partitions = params.max_partitions;
       }
+      if (params.differential_privacy === true) {
+        clean.differential_privacy = true;
+        if (params.dp_epsilon !== undefined && params.dp_epsilon !== null) {
+          clean.dp_epsilon = params.dp_epsilon;
+        }
+        if (params.dp_min_category_count !== undefined && params.dp_min_category_count !== null) {
+          clean.dp_min_category_count = params.dp_min_category_count;
+        }
+      }
       break;
     case 'custom_categorical':
       if (Array.isArray(params.values)) {
@@ -1080,6 +1176,39 @@ export function sanitizeTransformParamsForAction(
         clean.preserve_nulls = params.preserve_nulls;
       }
       break;
+    case 'event_timestamps': {
+      if (params.sequence_group !== undefined && params.sequence_group !== null) {
+        const trimmedGroup = params.sequence_group.trim();
+        if (trimmedGroup.length > 0) {
+          clean.sequence_group = trimmedGroup;
+        }
+      }
+      if (params.sequence_order !== undefined && params.sequence_order !== null) {
+        clean.sequence_order = params.sequence_order;
+      }
+      if (Array.isArray(params.partition_by)) {
+        const seen = new Set<string>();
+        const cleanedPartitionBy: string[] = [];
+        for (const col of params.partition_by) {
+          const trimmed = col.trim();
+          if (trimmed.length > 0 && !seen.has(trimmed)) {
+            seen.add(trimmed);
+            cleanedPartitionBy.push(trimmed);
+          }
+        }
+        if (cleanedPartitionBy.length > 0) {
+          clean.partition_by = cleanedPartitionBy;
+        }
+      }
+      if (params.max_partitions !== undefined && params.max_partitions !== null) {
+        clean.max_partitions = params.max_partitions;
+      }
+      copyConsistentParams(clean, params, { requireConsistentFlag: true });
+      if (params.preserve_nulls !== undefined && params.preserve_nulls !== null) {
+        clean.preserve_nulls = params.preserve_nulls;
+      }
+      break;
+    }
     case 'sequential_integer':
       if (params.start !== undefined && params.start !== null) {
         clean.start = params.start;
@@ -1140,6 +1269,7 @@ export function actionSupportsConsistentWith(
     case 'categorical':
     case 'custom_categorical':
     case 'random_number':
+    case 'event_timestamps':
       return params?.consistent === true;
     default:
       return false;
@@ -1237,7 +1367,10 @@ export function applyPresetTransformParams(
       consistent_with: existingBinding,
     };
   }
-  if (action === 'categorical' && Array.isArray(existingParams?.partition_by)) {
+  if (
+    (action === 'categorical' || action === 'event_timestamps') &&
+    Array.isArray(existingParams?.partition_by)
+  ) {
     const cleanedPartitions = existingParams.partition_by
       .map((col) => col.trim())
       .filter((col) => col.length > 0);
@@ -1277,11 +1410,30 @@ export function seedTransformParamsForAction(
 ): TransformParams | null {
   const sanitized = sanitizeTransformParamsForAction(action, currentParams);
   if (
-    (action === 'json_mask' || action === 'xml_mask') &&
+    (action === 'json_mask' || action === 'xml_mask' || action === 'html_mask') &&
     (!sanitized?.path_rules || sanitized.path_rules.length === 0)
   ) {
     return {
       path_rules: defaultPathRulesForAction(action, context),
+      on_parse_error: sanitized?.on_parse_error ?? 'null',
+    };
+  }
+  if (
+    action === 'csv_mask' &&
+    (!sanitized?.index_rules || sanitized.index_rules.length === 0) &&
+    !sanitized?.default_rule
+  ) {
+    const requiresExplicitDefault =
+      context?.environment === 'lower-env' &&
+      (context.classification === 'phi.direct' ||
+        context.classification === 'free_text_possible_phi' ||
+        context.classification === 'secret');
+    return {
+      delimiter: sanitized?.delimiter ?? ',',
+      quote_char: sanitized?.quote_char ?? '"',
+      preserve_quotes: sanitized?.preserve_quotes ?? true,
+      index_rules: defaultCsvIndexRules(context),
+      ...(requiresExplicitDefault ? { default_rule: { action: 'null' as ColumnAction } } : {}),
       on_parse_error: sanitized?.on_parse_error ?? 'null',
     };
   }
@@ -1353,6 +1505,20 @@ export function seedTransformParamsForAction(
         ? { consistent: sanitized.consistent }
         : {}),
       ...(sanitized?.consistent_with ? { consistent_with: sanitized.consistent_with } : {}),
+    };
+  }
+  if (
+    action === 'categorical' &&
+    context?.environment === 'lower-env' &&
+    (context.classification === 'phi.direct' ||
+      context.classification === 'free_text_possible_phi') &&
+    sanitized?.differential_privacy !== true
+  ) {
+    return {
+      ...(sanitized ?? {}),
+      differential_privacy: true,
+      dp_epsilon: 1.0,
+      dp_min_category_count: 15,
     };
   }
   if (action === 'template') {
@@ -1489,11 +1655,20 @@ export function summarizeColumnParams(
       return params?.target_type ? `Cast · ${formatLogicalTypeParam(params.target_type)}` : 'Auto';
     }
     case 'json_mask':
-    case 'xml_mask': {
+    case 'xml_mask':
+    case 'html_mask': {
       const count = params?.path_rules?.length ?? 0;
       const fallback = params?.on_parse_error ?? 'null';
       const pathLabel = `${count} ${count === 1 ? 'path' : 'paths'}`;
       return `${pathLabel} · fallback: ${fallback}`;
+    }
+    case 'csv_mask': {
+      const count = params?.index_rules?.length ?? 0;
+      const delim = params?.delimiter ?? ',';
+      const delimLabel = delim === '\t' ? 'TAB' : `"${delim}"`;
+      const fallback = params?.on_parse_error ?? 'null';
+      const fieldLabel = `${count} ${count === 1 ? 'field' : 'fields'}`;
+      return `${fieldLabel} · delim ${delimLabel} · fallback: ${fallback}`;
     }
     case 'character_scramble': {
       const parts: string[] = [];
@@ -1570,6 +1745,11 @@ export function summarizeColumnParams(
       if (params?.max_partitions !== undefined && params?.max_partitions !== null) {
         parts.push(`cap ${params.max_partitions}`);
       }
+      if (params?.differential_privacy === true) {
+        const eps = params.dp_epsilon ?? 1.0;
+        const minCount = params.dp_min_category_count ?? 15;
+        parts.push(`DP ε=${eps}, min ${minCount}`);
+      }
       if (params?.consistent && consistentWith) {
         parts.push(`keyed by ${consistentWith}`);
       }
@@ -1645,6 +1825,29 @@ export function summarizeColumnParams(
         parts.push('empty -> NULL');
       } else {
         parts.push('empty -> 0');
+      }
+      return parts.join(' · ');
+    }
+    case 'event_timestamps': {
+      const parts: string[] = [];
+      const seqGroup = params?.sequence_group?.trim();
+      if (seqGroup) {
+        parts.push(
+          params?.sequence_order !== undefined && params.sequence_order !== null
+            ? `${seqGroup} · Stage ${params.sequence_order}`
+            : seqGroup,
+        );
+      } else {
+        parts.push(params?.consistent ? 'Consistent' : 'Empirical');
+      }
+      if (params?.partition_by && params.partition_by.length > 0) {
+        parts.push(`by ${params.partition_by.join(', ')}`);
+      }
+      if (params?.consistent && consistentWith) {
+        parts.push(`keyed by ${consistentWith}`);
+      }
+      if (params?.preserve_nulls === false) {
+        parts.push('overwrite nulls');
       }
       return parts.join(' · ');
     }
@@ -1787,6 +1990,25 @@ export function formatTransformParamsForDiff(params: TransformParams | null | un
   }
   if (params.max_partitions !== undefined && params.max_partitions !== null) {
     parts.push(`max_partitions=${params.max_partitions}`);
+  }
+  if (
+    params.sequence_group !== undefined &&
+    params.sequence_group !== null &&
+    params.sequence_group.trim()
+  ) {
+    parts.push(`sequence_group=${params.sequence_group.trim()}`);
+  }
+  if (params.sequence_order !== undefined && params.sequence_order !== null) {
+    parts.push(`sequence_order=${params.sequence_order}`);
+  }
+  if (params.differential_privacy === true) {
+    parts.push('differential_privacy=true');
+    if (params.dp_epsilon !== undefined && params.dp_epsilon !== null) {
+      parts.push(`dp_epsilon=${params.dp_epsilon}`);
+    }
+    if (params.dp_min_category_count !== undefined && params.dp_min_category_count !== null) {
+      parts.push(`dp_min_category_count=${params.dp_min_category_count}`);
+    }
   }
   if (params.template !== undefined && params.template !== null) {
     parts.push(`template=${JSON.stringify(params.template)}`);
