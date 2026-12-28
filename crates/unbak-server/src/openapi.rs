@@ -4265,7 +4265,7 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template", "algebraic", "cross_table_sum"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "html_mask", "csv_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template", "algebraic", "cross_table_sum"] }),
     );
     add(
         "NoiseMode",
@@ -4287,6 +4287,33 @@ fn build_schemas() -> Value {
             "additionalProperties": false,
             "properties": {
                 "path": { "type": "string", "minLength": 1 },
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "CsvIndexRuleParam",
+        json!({
+            "type": "object",
+            "required": ["index", "action"],
+            "additionalProperties": false,
+            "properties": {
+                "index": { "type": "integer", "minimum": 0, "maximum": 1023 },
+                "action": ref_schema("ColumnAction"),
+                "key_name": { "type": ["string", "null"] },
+                "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
+            }
+        }),
+    );
+    add(
+        "CsvDefaultRuleParam",
+        json!({
+            "type": "object",
+            "required": ["action"],
+            "additionalProperties": false,
+            "properties": {
                 "action": ref_schema("ColumnAction"),
                 "key_name": { "type": ["string", "null"] },
                 "transform_params": { "oneOf": [ref_schema("TransformParams"), { "type": "null" }] }
@@ -4586,6 +4613,35 @@ fn build_schemas() -> Value {
         props.insert(
             "on_empty_group".to_owned(),
             json!({ "oneOf": [ref_schema("EmptyGroupFallback"), { "type": "null" }] }),
+        );
+        props.insert(
+            "delimiter".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 1 }),
+        );
+        props.insert(
+            "quote_char".to_owned(),
+            json!({ "type": ["string", "null"], "maxLength": 1 }),
+        );
+        props.insert(
+            "preserve_quotes".to_owned(),
+            json!({ "type": ["boolean", "null"] }),
+        );
+        props.insert(
+            "index_rules".to_owned(),
+            json!({
+                "oneOf": [
+                    {
+                        "type": "array",
+                        "maxItems": 64,
+                        "items": ref_schema("CsvIndexRuleParam")
+                    },
+                    { "type": "null" }
+                ]
+            }),
+        );
+        props.insert(
+            "default_rule".to_owned(),
+            json!({ "oneOf": [ref_schema("CsvDefaultRuleParam"), { "type": "null" }] }),
         );
     }
     add("TransformParams", transform_params_schema);

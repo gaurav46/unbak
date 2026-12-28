@@ -1510,8 +1510,11 @@ export function validateTransformParams(
   context: string,
 ): string | null {
   if (!params) {
-    if (action === 'json_mask' || action === 'xml_mask') {
+    if (action === 'json_mask' || action === 'xml_mask' || action === 'html_mask') {
       return `${context}: \`${action}\` requires at least one path rule`;
+    }
+    if (action === 'csv_mask') {
+      return `${context}: \`csv_mask\` requires at least one index rule or a default rule`;
     }
     if (action === 'regex_mask') {
       return `${context}: \`regex_mask\` requires at least one regex rule`;
@@ -1537,7 +1540,14 @@ export function validateTransformParams(
   const hasDateShift = params.max_days !== undefined || params.generalize_over_89 !== undefined;
   const hasGeneralize = params.mode !== undefined;
   const hasCast = params.target_type !== undefined;
-  const hasSemiStructured = params.path_rules !== undefined || params.on_parse_error !== undefined;
+  const hasPathRules = params.path_rules !== undefined;
+  const hasOnParseError = params.on_parse_error !== undefined;
+  const hasCsvMask =
+    params.delimiter !== undefined ||
+    params.quote_char !== undefined ||
+    params.preserve_quotes !== undefined ||
+    params.index_rules !== undefined ||
+    params.default_rule !== undefined;
   const hasCharScrambleOnly = params.preserve_case !== undefined;
   const hasConsistent = params.consistent !== undefined;
   const hasCategorical =
@@ -1557,7 +1567,8 @@ export function validateTransformParams(
   const hasSequentialInteger = params.start !== undefined || params.step !== undefined;
   const hasPreserveNulls = params.preserve_nulls !== undefined;
   const hasTemplateOnly = params.template !== undefined || params.on_null_reference !== undefined;
-  const isSemiStructured = action === 'json_mask' || action === 'xml_mask';
+  const isSemiStructured =
+    action === 'json_mask' || action === 'xml_mask' || action === 'html_mask';
 
   if (hasRedact && action !== 'redact') {
     return `${context}: redact parameters (\`mask_char\`, \`keep_last\`) are only valid for action \`redact\`, not \`${action}\``;
@@ -1577,8 +1588,14 @@ export function validateTransformParams(
   if (hasCast && action !== 'cast') {
     return `${context}: cast parameter (\`target_type\`) is only valid for action \`cast\`, not \`${action}\``;
   }
-  if (hasSemiStructured && !isSemiStructured) {
-    return `${context}: semi-structured parameters (\`path_rules\`, \`on_parse_error\`) are only valid for \`json_mask\` or \`xml_mask\`, not \`${action}\``;
+  if (hasPathRules && !isSemiStructured) {
+    return `${context}: semi-structured parameter (\`path_rules\`) is only valid for \`json_mask\`, \`xml_mask\`, or \`html_mask\`, not \`${action}\``;
+  }
+  if (hasOnParseError && !isSemiStructured && action !== 'csv_mask') {
+    return `${context}: \`on_parse_error\` is only valid for \`json_mask\`, \`xml_mask\`, \`html_mask\`, or \`csv_mask\`, not \`${action}\``;
+  }
+  if (hasCsvMask && action !== 'csv_mask') {
+    return `${context}: csv_mask parameters (\`delimiter\`, \`quote_char\`, \`preserve_quotes\`, \`index_rules\`, \`default_rule\`) are only valid for action \`csv_mask\`, not \`${action}\``;
   }
   if (hasCharScrambleOnly && action !== 'character_scramble') {
     return `${context}: character_scramble parameter (\`preserve_case\`) is only valid for action \`character_scramble\`, not \`${action}\``;
@@ -1755,10 +1772,16 @@ export function validateTransformParams(
       if (action === 'json_mask' && !sub.path.trim().startsWith('$')) {
         return `${context}: path_rules[${i}] JSONPath must start with \`$\``;
       }
-      if (action === 'xml_mask' && !sub.path.trim().startsWith('/')) {
+      if ((action === 'xml_mask' || action === 'html_mask') && !sub.path.trim().startsWith('/')) {
         return `${context}: path_rules[${i}] XPath must start with \`/\``;
       }
-      if (sub.action === 'json_mask' || sub.action === 'xml_mask' || sub.action === 'regex_mask') {
+      if (
+        sub.action === 'json_mask' ||
+        sub.action === 'xml_mask' ||
+        sub.action === 'html_mask' ||
+        sub.action === 'csv_mask' ||
+        sub.action === 'regex_mask'
+      ) {
         return `${context}: path_rules[${i}] cannot nest \`${sub.action}\` inside \`${action}\``;
       }
       if (isLowerEnvLeafActionBlocked(sub.action, { environment, classification })) {
@@ -1772,6 +1795,95 @@ export function validateTransformParams(
         `${context}.path_rules[${i}]`,
       );
       if (subErr) return subErr;
+    }
+  }
+  if (action === 'csv_mask') {
+    const indexRules = params.index_rules ?? [];
+    const defaultRule = params.default_rule ?? null;
+    if (indexRules.length === 0 && !defaultRule) {
+      return `${context}: \`csv_mask\` requires at least one index rule or a default rule`;
+    }
+    if (indexRules.length > 64) {
+      return `${context}: \`csv_mask\` allows at most 64 index rules`;
+    }
+    const delimiter = params.delimiter ?? ',';
+    if ([...delimiter].length !== 1 || delimiter === '\r' || delimiter === '\n') {
+      return `${context}: \`csv_mask\` delimiter must be a single non-newline character`;
+    }
+    const quoteChar = params.quote_char;
+    if (quoteChar !== undefined && quoteChar !== null && quoteChar !== '') {
+      if ([...quoteChar].length !== 1 || quoteChar === '\r' || quoteChar === '\n') {
+        return `${context}: \`csv_mask\` quote_char must be a single non-newline character`;
+      }
+      if (quoteChar === delimiter) {
+        return `${context}: \`csv_mask\` quote_char must differ from delimiter`;
+      }
+    }
+    const fallback = params.on_parse_error ?? 'null';
+    if (
+      environment === 'lower-env' &&
+      (classification === 'phi.direct' ||
+        classification === 'free_text_possible_phi' ||
+        classification === 'secret') &&
+      fallback === 'keep'
+    ) {
+      return `${context}: lower-env policy forbids \`on_parse_error: keep\` on ${classification} columns`;
+    }
+    if (environment === 'lower-env' && classification === 'secret' && fallback === 'redact') {
+      return `${context}: lower-env policy forbids \`on_parse_error: redact\` on secret columns`;
+    }
+    const seenIndices = new Set<number>();
+    for (let i = 0; i < indexRules.length; i += 1) {
+      const sub = indexRules[i]!;
+      if (!Number.isInteger(sub.index) || sub.index < 0 || sub.index > 1024) {
+        return `${context}: index_rules[${i}] index must be an integer between 0 and 1024`;
+      }
+      if (seenIndices.has(sub.index)) {
+        return `${context}: duplicate CSV field index ${sub.index}`;
+      }
+      seenIndices.add(sub.index);
+      if (
+        sub.action === 'json_mask' ||
+        sub.action === 'xml_mask' ||
+        sub.action === 'html_mask' ||
+        sub.action === 'csv_mask' ||
+        sub.action === 'regex_mask'
+      ) {
+        return `${context}: index_rules[${i}] cannot nest \`${sub.action}\` inside \`csv_mask\``;
+      }
+      if (isLowerEnvLeafActionBlocked(sub.action, { environment, classification })) {
+        return `${context}: lower-env policy forbids CSV index rule action \`${sub.action}\` on ${classification} columns`;
+      }
+      const subErr = validateTransformParams(
+        sub.action,
+        environment,
+        classification,
+        sub.transform_params ?? null,
+        `${context}.index_rules[${i}]`,
+      );
+      if (subErr) return subErr;
+    }
+    if (defaultRule) {
+      if (
+        defaultRule.action === 'json_mask' ||
+        defaultRule.action === 'xml_mask' ||
+        defaultRule.action === 'html_mask' ||
+        defaultRule.action === 'csv_mask' ||
+        defaultRule.action === 'regex_mask'
+      ) {
+        return `${context}: default_rule cannot nest \`${defaultRule.action}\` inside \`csv_mask\``;
+      }
+      if (isLowerEnvLeafActionBlocked(defaultRule.action, { environment, classification })) {
+        return `${context}: lower-env policy forbids CSV default rule action \`${defaultRule.action}\` on ${classification} columns`;
+      }
+      const defErr = validateTransformParams(
+        defaultRule.action,
+        environment,
+        classification,
+        defaultRule.transform_params ?? null,
+        `${context}.default_rule`,
+      );
+      if (defErr) return defErr;
     }
   }
   if (action === 'regex_mask') {
@@ -1808,7 +1920,9 @@ export function validateTransformParams(
         if (
           grp.action === 'regex_mask' ||
           grp.action === 'json_mask' ||
-          grp.action === 'xml_mask'
+          grp.action === 'xml_mask' ||
+          grp.action === 'html_mask' ||
+          grp.action === 'csv_mask'
         ) {
           return `${context}: regex_rules[${i}].groups[${g}] cannot nest \`${grp.action}\` inside \`regex_mask\``;
         }

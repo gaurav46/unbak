@@ -7612,6 +7612,20 @@ export const handlers: HttpHandler[] = [
             '<record><patient><name>John Smith</name><ssn>987-65-4321</ssn><dob>1971-11-03</dob></patient><encounter_id>ENC-4013</encounter_id></record>',
             '<record><patient><name>Maria Garcia</name><ssn>555-23-8901</ssn><dob>1992-02-28</dob></patient><encounter_id>ENC-4014</encounter_id></record>',
           ];
+        } else if (colRule.action === 'html_mask') {
+          sampleSource = 'synthetic';
+          inputs = [
+            '<div class="patient-card"><span data-mrn="MRN-10042">Jane Doe</span><br><span class="ssn">123-45-6789</span></div>',
+            '<div class="patient-card"><span data-mrn="MRN-10043">John Smith</span><br><span class="ssn">987-65-4321</span></div>',
+            '<div class="patient-card"><span data-mrn="MRN-10044">Maria Garcia</span><br><span class="ssn">555-23-8901</span></div>',
+          ];
+        } else if (colRule.action === 'csv_mask') {
+          sampleSource = 'synthetic';
+          inputs = [
+            '"Doe, Jane",123-45-6789,1984-06-15,ENC-4012',
+            '"Smith, John",987-65-4321,1971-11-03,ENC-4013',
+            '"Garcia, Maria",555-23-8901,1992-02-28,ENC-4014',
+          ];
         } else if (colRule.action === 'regex_mask') {
           sampleSource = 'synthetic';
           inputs = [
@@ -14821,6 +14835,212 @@ function mockTransformSamples(
           });
         }
         return { input, output: xmlOut };
+      }
+      case 'html_mask': {
+        const escapeMockHtml = (value: string): string =>
+          value
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+            .replace(/'/g, '&#39;');
+        const fallback = params?.on_parse_error ?? 'null';
+        if (!input.includes('<')) {
+          if (fallback === 'keep') return { input, output: input };
+          if (fallback === 'redact') {
+            return { input, output: input.replace(/[a-zA-Z0-9]/g, '*') };
+          }
+          return { input, output: null };
+        }
+        let htmlOut = input;
+        for (const sub of params?.path_rules ?? []) {
+          const segments = sub.path
+            .trim()
+            .split('/')
+            .filter((s) => s.length > 0);
+          const lastSeg = segments.at(-1);
+          if (!lastSeg) continue;
+          if (lastSeg.startsWith('@')) {
+            const attrName = lastSeg.slice(1).replace(/\[.*\]$/, '');
+            if (!attrName) continue;
+            const escapedAttr = attrName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+            const attrRegex = new RegExp(
+              `(\\b${escapedAttr}\\s*=\\s*)(?:"([^"]*)"|'([^']*)'|([^\\s>]+))`,
+              'gi',
+            );
+            htmlOut = htmlOut.replace(
+              attrRegex,
+              (
+                _m,
+                prefix: string,
+                dqVal: string | undefined,
+                sqVal: string | undefined,
+                uqVal: string | undefined,
+              ) => {
+                const rawVal = dqVal ?? sqVal ?? uqVal ?? '';
+                if (sub.action === 'drop') return '';
+                const [res] = mockTransformSamples(
+                  policyId,
+                  tableRef,
+                  column,
+                  sub.action,
+                  'utf8',
+                  entityType,
+                  sub.key_name?.trim() || keyName,
+                  [rawVal],
+                  sub.transform_params ?? null,
+                );
+                const quote = dqVal !== undefined ? '"' : sqVal !== undefined ? "'" : '"';
+                return `${prefix}${quote}${escapeMockHtml(res?.output ?? '')}${quote}`;
+              },
+            );
+            continue;
+          }
+          const leafTag = lastSeg.replace(/\[.*\]$/, '');
+          if (!leafTag) continue;
+          const escapedTag = leafTag.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+          const tagRegex = new RegExp(
+            `(<${escapedTag}(?:\\s[^>]*)?>)([^<]*)(</${escapedTag}>)`,
+            'gi',
+          );
+          htmlOut = htmlOut.replace(tagRegex, (_m, open: string, text: string, close: string) => {
+            if (sub.action === 'drop') return '';
+            const [res] = mockTransformSamples(
+              policyId,
+              tableRef,
+              column,
+              sub.action,
+              'utf8',
+              entityType,
+              sub.key_name?.trim() || keyName,
+              [text],
+              sub.transform_params ?? null,
+            );
+            return `${open}${escapeMockHtml(res?.output ?? '')}${close}`;
+          });
+        }
+        return { input, output: htmlOut };
+      }
+      case 'csv_mask': {
+        const delimiter = params?.delimiter ?? ',';
+        const quoteChar = params?.quote_char === undefined ? '"' : (params.quote_char ?? '');
+        const preserveQuotes = params?.preserve_quotes ?? false;
+        const fallback = params?.on_parse_error ?? 'null';
+
+        const parsedFields: { value: string; quoted: boolean }[] = [];
+        let parseFailed = false;
+        let i = 0;
+        const len = input.length;
+        if (len === 0) {
+          parsedFields.push({ value: '', quoted: false });
+        } else {
+          while (i <= len) {
+            if (quoteChar && i < len && input[i] === quoteChar) {
+              i += 1;
+              let val = '';
+              let closed = false;
+              while (i < len) {
+                if (input[i] === quoteChar) {
+                  if (i + 1 < len && input[i + 1] === quoteChar) {
+                    val += quoteChar;
+                    i += 2;
+                  } else {
+                    i += 1;
+                    closed = true;
+                    break;
+                  }
+                } else {
+                  val += input[i]!;
+                  i += 1;
+                }
+              }
+              if (!closed || (i < len && input[i] !== delimiter)) {
+                parseFailed = true;
+                break;
+              }
+              parsedFields.push({ value: val, quoted: true });
+              if (i < len && input[i] === delimiter) {
+                i += 1;
+                if (i === len) {
+                  parsedFields.push({ value: '', quoted: false });
+                  break;
+                }
+              } else {
+                break;
+              }
+            } else {
+              let val = '';
+              while (i < len && input[i] !== delimiter) {
+                if (quoteChar && input[i] === quoteChar) {
+                  parseFailed = true;
+                  break;
+                }
+                val += input[i]!;
+                i += 1;
+              }
+              if (parseFailed) break;
+              parsedFields.push({ value: val, quoted: false });
+              if (i < len && input[i] === delimiter) {
+                i += 1;
+                if (i === len) {
+                  parsedFields.push({ value: '', quoted: false });
+                  break;
+                }
+              } else {
+                break;
+              }
+            }
+          }
+        }
+
+        if (parseFailed) {
+          if (fallback === 'keep') return { input, output: input };
+          if (fallback === 'redact') {
+            return { input, output: input.replace(/[a-zA-Z0-9]/g, '*') };
+          }
+          return { input, output: null };
+        }
+
+        const ruleByIndex = new Map((params?.index_rules ?? []).map((r) => [r.index, r]));
+        const defaultRule = params?.default_rule ?? null;
+        const outFields: string[] = [];
+        for (let fieldIdx = 0; fieldIdx < parsedFields.length; fieldIdx += 1) {
+          const field = parsedFields[fieldIdx]!;
+          const rule = ruleByIndex.get(fieldIdx) ?? defaultRule;
+          let nextVal = field.value;
+          if (rule) {
+            if (rule.action === 'drop') {
+              nextVal = '';
+            } else if (rule.action !== 'keep') {
+              const [res] = mockTransformSamples(
+                policyId,
+                tableRef,
+                column,
+                rule.action,
+                'utf8',
+                entityType,
+                rule.key_name?.trim() || keyName,
+                [field.value],
+                rule.transform_params ?? null,
+              );
+              nextVal = res?.output ?? '';
+            }
+          }
+          const needsQuoting =
+            Boolean(quoteChar) &&
+            ((preserveQuotes && field.quoted) ||
+              nextVal.includes(delimiter) ||
+              nextVal.includes(quoteChar) ||
+              nextVal.includes('\n') ||
+              nextVal.includes('\r'));
+          if (needsQuoting && quoteChar) {
+            const escaped = nextVal.split(quoteChar).join(`${quoteChar}${quoteChar}`);
+            outFields.push(`${quoteChar}${escaped}${quoteChar}`);
+          } else {
+            outFields.push(nextVal);
+          }
+        }
+        return { input, output: outFields.join(delimiter) };
       }
       case 'character_scramble': {
         const preserveCase = params?.preserve_case !== false;

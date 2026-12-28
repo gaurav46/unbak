@@ -76,7 +76,8 @@ pub use redact::{
 };
 pub use regex_mask::regex_mask_array;
 pub use semi_structured::{
-    MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat, mask_semi_structured_array,
+    MAX_CSV_FIELDS_PER_CELL, MAX_PATH_TRAVERSAL_STEPS, SemiStructuredFormat, mask_csv_array,
+    mask_semi_structured_array,
 };
 pub use sequential::{
     SequentialCounter, sequential_integer_array, sequential_integer_array_with_counter,

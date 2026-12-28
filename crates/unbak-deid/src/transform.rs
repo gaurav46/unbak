@@ -13,7 +13,7 @@ use arrow_select::take::take;
 #[cfg(test)]
 use arrow_select::zip::zip;
 use futures::stream::{self, StreamExt as _, TryStreamExt as _};
-use unbak_core::{KeyProvider, SecretBytes, Transform};
+use unbak_core::{ByteBudget, KeyProvider, SecretBytes, Transform};
 use unbak_policy::{
     BoundPredicate, ColumnRule, CompiledAlgebraicExpr, CompiledColumnPlan, CompiledConditionalRule,
     CompiledTablePlan, CompiledTemplate, DEFAULT_MAX_CATEGORICAL_DISTINCT,
@@ -282,6 +282,7 @@ pub struct DeidTransform {
     categorical_profiles: BTreeMap<String, CategoricalProfile>,
     entity_links: Option<EntityLinkMap>,
     date_ref: DateShiftRef,
+    byte_budget: Option<Arc<ByteBudget>>,
 }
 
 impl fmt::Debug for DeidTransform {
@@ -395,7 +396,16 @@ impl DeidTransform {
             categorical_profiles: BTreeMap::new(),
             entity_links: None,
             date_ref: DateShiftRef::from_reference_date_days(DEFAULT_REFERENCE_DATE_DAYS),
+            byte_budget: None,
         })
+    }
+
+    /// Attach an optional [`ByteBudget`] so per-row semi-structured DOM, CSV field-vector, and
+    /// template output allocations are accounted for against the worker's memory ceiling.
+    #[must_use]
+    pub fn with_byte_budget(mut self, budget: Arc<ByteBudget>) -> Self {
+        self.byte_budget = Some(budget);
+        self
     }
 
     /// Attach an optional `patient ↔ member` [`EntityLinkMap`] so `member` entities inherit their
@@ -1387,11 +1397,15 @@ impl DeidTransform {
             | ColumnRule::XmlMask {
                 path_rules,
                 on_parse_error,
+            }
+            | ColumnRule::HtmlMask {
+                path_rules,
+                on_parse_error,
             } => {
-                let format = if matches!(rule, ColumnRule::JsonMask { .. }) {
-                    SemiStructuredFormat::Json
-                } else {
-                    SemiStructuredFormat::Xml
+                let format = match rule {
+                    ColumnRule::JsonMask { .. } => SemiStructuredFormat::Json,
+                    ColumnRule::XmlMask { .. } => SemiStructuredFormat::Xml,
+                    _ => SemiStructuredFormat::Html,
                 };
                 let ent = entity_type.unwrap_or(&EntityType::Patient);
                 self.apply_composite_string(
@@ -1404,6 +1418,43 @@ impl DeidTransform {
                             &col_plan.name,
                             format,
                             path_rules,
+                            ent,
+                            &self.keys,
+                        )
+                    },
+                    |compiled, exec_ctx| {
+                        mask_semi_structured_array_compiled(
+                            &col_plan.name,
+                            src_arr.as_ref(),
+                            compiled,
+                            *on_parse_error,
+                            exec_ctx,
+                        )
+                    },
+                )
+            }
+            ColumnRule::CsvMask {
+                delimiter,
+                quote_char,
+                preserve_quotes,
+                index_rules,
+                default_rule,
+                on_parse_error,
+            } => {
+                let ent = entity_type.unwrap_or(&EntityType::Patient);
+                self.apply_composite_string(
+                    compiled_semi,
+                    entity_key_column,
+                    row_indices,
+                    ctx,
+                    || {
+                        CompiledSemiStructuredPlan::compile_csv(
+                            &col_plan.name,
+                            *delimiter,
+                            *quote_char,
+                            *preserve_quotes,
+                            index_rules,
+                            default_rule.as_deref(),
                             ent,
                             &self.keys,
                         )
@@ -1758,7 +1809,7 @@ impl DeidTransform {
                         *preserve_nulls,
                         *on_null_reference,
                         row_indices,
-                        None,
+                        self.byte_budget.as_deref(),
                     )
                 } else {
                     let compiled = CompiledTemplate::parse(template).map_err(|err| {
@@ -1794,7 +1845,7 @@ impl DeidTransform {
                         *preserve_nulls,
                         *on_null_reference,
                         row_indices,
-                        None,
+                        self.byte_budget.as_deref(),
                     )
                 }
             }
@@ -1878,6 +1929,7 @@ impl DeidTransform {
                 entity_links: self.entity_links.as_ref(),
                 date_offsets: Some(&mut ctx.date_offsets),
                 linked_fake_seeds: Some(&mut ctx.linked_fake_seeds),
+                byte_budget: self.byte_budget.as_deref(),
                 #[cfg(test)]
                 date_shift_stats: Some(&mut ctx.stats.date_shift),
                 #[cfg(test)]
@@ -1898,6 +1950,7 @@ impl DeidTransform {
             entity_links: self.entity_links.as_ref(),
             date_offsets: Some(&mut local_date_offsets),
             linked_fake_seeds: Some(&mut local_linked_fake_seeds),
+            byte_budget: self.byte_budget.as_deref(),
             #[cfg(test)]
             date_shift_stats: Some(&mut ctx.stats.date_shift),
             #[cfg(test)]
@@ -2010,6 +2063,32 @@ fn compile_semi_structured_for_rule(
             column,
             SemiStructuredFormat::Xml,
             path_rules,
+            entity_type,
+            keys,
+        )
+        .map(Some),
+        ColumnRule::HtmlMask { path_rules, .. } => CompiledSemiStructuredPlan::compile(
+            column,
+            SemiStructuredFormat::Html,
+            path_rules,
+            entity_type,
+            keys,
+        )
+        .map(Some),
+        ColumnRule::CsvMask {
+            delimiter,
+            quote_char,
+            preserve_quotes,
+            index_rules,
+            default_rule,
+            ..
+        } => CompiledSemiStructuredPlan::compile_csv(
+            column,
+            *delimiter,
+            *quote_char,
+            *preserve_quotes,
+            index_rules,
+            default_rule.as_deref(),
             entity_type,
             keys,
         )

@@ -11,7 +11,7 @@ use unbak_types::LogicalType;
 use crate::algebraic::CompiledAlgebraicExpr;
 use crate::error::{PolicyError, Result};
 use crate::model::{
-    AlgebraicNullPolicy, ClassificationLabel, ColumnRule, DivisionByZeroBehavior,
+    AlgebraicNullPolicy, ClassificationLabel, ColumnRule, CsvIndexMaskRule, DivisionByZeroBehavior,
     EmptyGroupFallback, EntityBinding, EntityType, EnvironmentTag, GeneralizeMode,
     IncrementalReplicationMethod, IncrementalTableConfig, IncrementalWriteStrategy,
     NoMatchFallback, NullReferenceBehavior, ParseErrorFallback, PathMaskRule, PolicySpec,
@@ -27,6 +27,8 @@ use crate::regex_mask::{
 };
 use crate::semi_structured::{
     SemiStructuredFormat, SemiStructuredLeafAction, SemiStructuredValidationError,
+    validate_csv_default_rule_action, validate_csv_index_entry, validate_csv_index_rules_bounds,
+    validate_csv_mask_config, validate_lower_env_csv_mask_rule,
     validate_lower_env_semi_structured_rule, validate_semi_structured_path_entry,
     validate_semi_structured_path_rules_bounds,
 };
@@ -896,6 +898,15 @@ fn is_lower_env_semi_structured_forbidden(
     validate_lower_env_semi_structured_rule(label, path_rules, on_parse_error).is_err()
 }
 
+fn is_lower_env_csv_mask_forbidden(
+    label: ClassificationLabel,
+    index_rules: &[CsvIndexMaskRule],
+    default_rule: Option<&ColumnRule>,
+    on_parse_error: ParseErrorFallback,
+) -> bool {
+    validate_lower_env_csv_mask_rule(label, index_rules, default_rule, on_parse_error).is_err()
+}
+
 fn map_semi_structured_error(
     table_name: &str,
     col_name: &str,
@@ -929,15 +940,18 @@ fn map_semi_structured_error(
                 format.path_kind()
             ),
         },
-        SemiStructuredValidationError::NestedMaskForbidden { index, .. } => {
-            PolicyError::InvalidRule {
-                table: table_name.to_owned(),
-                column: col_name.to_owned(),
-                reason: format!(
-                    "nested `json_mask` or `xml_mask` is forbidden at path_rules[{index}]"
-                ),
-            }
-        }
+        SemiStructuredValidationError::NestedMaskForbidden {
+            nested_format,
+            index,
+            ..
+        } => PolicyError::InvalidRule {
+            table: table_name.to_owned(),
+            column: col_name.to_owned(),
+            reason: format!(
+                "nested `{}` is forbidden at sub-rule index [{index}]",
+                nested_format.rule_label()
+            ),
+        },
         SemiStructuredValidationError::NestedRegexMaskForbidden { index, .. } => {
             PolicyError::InvalidRule {
                 table: table_name.to_owned(),
@@ -962,11 +976,24 @@ fn map_semi_structured_error(
             }
         }
         SemiStructuredValidationError::LowerEnvParseErrorFallbackForbidden { label, .. }
-        | SemiStructuredValidationError::LowerEnvSubRuleForbidden { label, .. } => {
+        | SemiStructuredValidationError::LowerEnvSubRuleForbidden { label, .. }
+        | SemiStructuredValidationError::LowerEnvDefaultRuleForbidden { label, .. } => {
             PolicyError::LowerEnvKeepForbidden {
                 table: table_name.to_owned(),
                 column: col_name.to_owned(),
                 label,
+            }
+        }
+        other @ (SemiStructuredValidationError::InvalidCsvDelimiter
+        | SemiStructuredValidationError::InvalidCsvQuoteChar
+        | SemiStructuredValidationError::CsvDelimiterEqualsQuote
+        | SemiStructuredValidationError::EmptyCsvRules
+        | SemiStructuredValidationError::TooManyCsvIndexRules { .. }
+        | SemiStructuredValidationError::CsvFieldIndexOutOfBounds { .. }) => {
+            PolicyError::InvalidRule {
+                table: table_name.to_owned(),
+                column: col_name.to_owned(),
+                reason: other.to_string(),
             }
         }
     }
@@ -1028,7 +1055,22 @@ pub(crate) fn enforce_lower_env_rule(
             | ColumnRule::XmlMask {
                 path_rules,
                 on_parse_error,
+            }
+            | ColumnRule::HtmlMask {
+                path_rules,
+                on_parse_error,
             } => is_lower_env_semi_structured_forbidden(label, path_rules, *on_parse_error),
+            ColumnRule::CsvMask {
+                index_rules,
+                default_rule,
+                on_parse_error,
+                ..
+            } => is_lower_env_csv_mask_forbidden(
+                label,
+                index_rules,
+                default_rule.as_deref(),
+                *on_parse_error,
+            ),
             ColumnRule::RegexMask {
                 regex_rules,
                 on_no_match,
@@ -1055,7 +1097,22 @@ pub(crate) fn enforce_lower_env_rule(
             | ColumnRule::XmlMask {
                 path_rules,
                 on_parse_error,
+            }
+            | ColumnRule::HtmlMask {
+                path_rules,
+                on_parse_error,
             } => is_lower_env_semi_structured_forbidden(label, path_rules, *on_parse_error),
+            ColumnRule::CsvMask {
+                index_rules,
+                default_rule,
+                on_parse_error,
+                ..
+            } => is_lower_env_csv_mask_forbidden(
+                label,
+                index_rules,
+                default_rule.as_deref(),
+                *on_parse_error,
+            ),
             ColumnRule::RegexMask {
                 regex_rules,
                 on_no_match,
@@ -1626,6 +1683,40 @@ fn validate_column_rule(
             col_meta,
             SemiStructuredFormat::Xml,
             path_rules,
+            *on_parse_error,
+            entity_override,
+            default_entity.as_ref(),
+            entity_keys,
+            required_key_refs,
+        ),
+        ColumnRule::HtmlMask {
+            path_rules,
+            on_parse_error,
+        } => validate_semi_structured_mask(
+            table_name,
+            col_meta,
+            SemiStructuredFormat::Html,
+            path_rules,
+            *on_parse_error,
+            entity_override,
+            default_entity.as_ref(),
+            entity_keys,
+            required_key_refs,
+        ),
+        ColumnRule::CsvMask {
+            delimiter,
+            quote_char,
+            index_rules,
+            default_rule,
+            on_parse_error,
+            ..
+        } => validate_csv_mask(
+            table_name,
+            col_meta,
+            *delimiter,
+            *quote_char,
+            index_rules,
+            default_rule.as_deref(),
             *on_parse_error,
             entity_override,
             default_entity.as_ref(),
@@ -2551,7 +2642,11 @@ fn validate_composite_leaf_rule(
     resolved_key_col: &mut Option<String>,
 ) -> Result<()> {
     match sub_rule {
-        ColumnRule::JsonMask { .. } | ColumnRule::XmlMask { .. } | ColumnRule::RegexMask { .. } => {
+        ColumnRule::JsonMask { .. }
+        | ColumnRule::XmlMask { .. }
+        | ColumnRule::HtmlMask { .. }
+        | ColumnRule::CsvMask { .. }
+        | ColumnRule::RegexMask { .. } => {
             unreachable!("nested composite masks are rejected before leaf validation")
         }
         ColumnRule::Keep | ColumnRule::Drop | ColumnRule::Null | ColumnRule::Constant { .. } => {}
@@ -2878,6 +2973,84 @@ fn validate_semi_structured_mask(
             &col_meta.name,
             &location,
             path_rule.rule.as_ref(),
+            entity_override,
+            default_entity,
+            entity_keys,
+            required_key_refs,
+            &mut resolved_entity,
+            &mut resolved_key_col,
+        )?;
+    }
+
+    let nullable = col_meta.nullable || matches!(on_parse_error, ParseErrorFallback::Null);
+    Ok(ValidatedColumnRule {
+        output_type: col_meta.logical_type.clone(),
+        nullable,
+        entity_type: resolved_entity,
+        entity_key_column: resolved_key_col,
+        link_group: None,
+        consistency_key_column: None,
+        partition_by_columns: Vec::new(),
+    })
+}
+
+#[expect(clippy::too_many_arguments)]
+fn validate_csv_mask(
+    table_name: &str,
+    col_meta: &ColumnMeta,
+    delimiter: char,
+    quote_char: Option<char>,
+    index_rules: &[CsvIndexMaskRule],
+    default_rule: Option<&ColumnRule>,
+    on_parse_error: ParseErrorFallback,
+    entity_override: Option<&EntityType>,
+    default_entity: Option<&EntityType>,
+    entity_keys: &BTreeMap<EntityType, String>,
+    required_key_refs: &mut BTreeSet<String>,
+) -> Result<ValidatedColumnRule> {
+    require_utf8(table_name, col_meta, "csv_mask")?;
+
+    validate_csv_mask_config(delimiter, quote_char)
+        .map_err(|err| map_semi_structured_error(table_name, &col_meta.name, err))?;
+
+    validate_csv_index_rules_bounds(index_rules.len(), default_rule.is_some())
+        .map_err(|err| map_semi_structured_error(table_name, &col_meta.name, err))?;
+
+    let mut resolved_entity: Option<EntityType> = None;
+    let mut resolved_key_col: Option<String> = None;
+
+    for (pos, index_rule) in index_rules.iter().enumerate() {
+        validate_csv_index_entry(
+            pos,
+            index_rule.index,
+            SemiStructuredLeafAction::from(index_rule.rule.as_ref()),
+        )
+        .map_err(|err| map_semi_structured_error(table_name, &col_meta.name, err))?;
+
+        let location = format!("index_rules[{pos}]");
+        validate_composite_leaf_rule(
+            table_name,
+            &col_meta.name,
+            &location,
+            index_rule.rule.as_ref(),
+            entity_override,
+            default_entity,
+            entity_keys,
+            required_key_refs,
+            &mut resolved_entity,
+            &mut resolved_key_col,
+        )?;
+    }
+
+    if let Some(default) = default_rule {
+        validate_csv_default_rule_action(SemiStructuredLeafAction::from(default))
+            .map_err(|err| map_semi_structured_error(table_name, &col_meta.name, err))?;
+
+        validate_composite_leaf_rule(
+            table_name,
+            &col_meta.name,
+            "default_rule",
+            default,
             entity_override,
             default_entity,
             entity_keys,

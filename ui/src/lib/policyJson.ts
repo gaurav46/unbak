@@ -44,6 +44,8 @@ export const POLICY_COLUMN_ACTIONS: readonly ColumnAction[] = [
   'cast',
   'json_mask',
   'xml_mask',
+  'html_mask',
+  'csv_mask',
   'character_scramble',
   'regex_mask',
   'find_and_replace',
@@ -133,6 +135,11 @@ const ALLOWED_TRANSFORM_PARAM_KEYS: ReadonlySet<string> = new Set([
   'parent_key_columns',
   'foreign_key_name',
   'on_empty_group',
+  'delimiter',
+  'quote_char',
+  'preserve_quotes',
+  'index_rules',
+  'default_rule',
 ]);
 const ALLOWED_ROW_OVERRIDE_KEYS: ReadonlySet<string> = new Set([
   'action',
@@ -391,6 +398,125 @@ function validateTransformParams(
       };
     }
     params.on_parse_error = raw.on_parse_error as ParseErrorFallback;
+  }
+  if (raw.delimiter !== undefined && raw.delimiter !== null) {
+    if (typeof raw.delimiter !== 'string' || Array.from(raw.delimiter).length !== 1) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.delimiter for ${context}: expected a single-character string.`,
+      };
+    }
+    params.delimiter = raw.delimiter;
+  }
+  if (raw.quote_char !== undefined && raw.quote_char !== null) {
+    if (typeof raw.quote_char !== 'string' || Array.from(raw.quote_char).length > 1) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.quote_char for ${context}: expected an empty or single-character string.`,
+      };
+    }
+    params.quote_char = raw.quote_char;
+  }
+  if (raw.preserve_quotes !== undefined && raw.preserve_quotes !== null) {
+    if (typeof raw.preserve_quotes !== 'boolean') {
+      return {
+        ok: false,
+        error: `Invalid transform_params.preserve_quotes for ${context}: expected a boolean.`,
+      };
+    }
+    params.preserve_quotes = raw.preserve_quotes;
+  }
+  if (raw.index_rules !== undefined && raw.index_rules !== null) {
+    if (!Array.isArray(raw.index_rules)) {
+      return {
+        ok: false,
+        error: `Invalid transform_params.index_rules for ${context}: expected an array.`,
+      };
+    }
+    const indexRules: NonNullable<TransformParams['index_rules']> = [];
+    for (let idx = 0; idx < raw.index_rules.length; idx += 1) {
+      const entry: unknown = raw.index_rules[idx];
+      const entryCtx = `${context}.index_rules[${idx}]`;
+      if (!isRecord(entry)) {
+        return {
+          ok: false,
+          error: `Invalid ${entryCtx}: expected an object.`,
+        };
+      }
+      if (
+        typeof entry.index !== 'number' ||
+        !Number.isInteger(entry.index) ||
+        entry.index < 0 ||
+        entry.index >= 1024
+      ) {
+        return {
+          ok: false,
+          error: `Invalid ${entryCtx}.index: expected an integer in 0..1023.`,
+        };
+      }
+      if (typeof entry.action !== 'string' || !LEAF_ACTION_SET.has(entry.action)) {
+        return {
+          ok: false,
+          error: `Invalid ${entryCtx}.action "${describeValue(entry.action)}".`,
+        };
+      }
+      if (!isOptionalNullableString(entry.key_name)) {
+        return {
+          ok: false,
+          error: `Invalid ${entryCtx}.key_name: expected a string or null.`,
+        };
+      }
+      const subParamsRes = validateTransformParams(entry.transform_params, entryCtx);
+      if (!subParamsRes.ok) return subParamsRes;
+      const rule: NonNullable<TransformParams['index_rules']>[number] = {
+        index: entry.index,
+        action: entry.action as ColumnAction,
+      };
+      if (entry.key_name !== undefined && entry.key_name !== null) {
+        rule.key_name = entry.key_name;
+      }
+      if (subParamsRes.value) {
+        rule.transform_params = subParamsRes.value;
+      }
+      indexRules.push(rule);
+    }
+    params.index_rules = indexRules;
+  }
+  if (raw.default_rule !== undefined && raw.default_rule !== null) {
+    const defCtx = `${context}.default_rule`;
+    if (!isRecord(raw.default_rule)) {
+      return {
+        ok: false,
+        error: `Invalid ${defCtx}: expected an object.`,
+      };
+    }
+    if (
+      typeof raw.default_rule.action !== 'string' ||
+      !LEAF_ACTION_SET.has(raw.default_rule.action)
+    ) {
+      return {
+        ok: false,
+        error: `Invalid ${defCtx}.action "${describeValue(raw.default_rule.action)}".`,
+      };
+    }
+    if (!isOptionalNullableString(raw.default_rule.key_name)) {
+      return {
+        ok: false,
+        error: `Invalid ${defCtx}.key_name: expected a string or null.`,
+      };
+    }
+    const subParamsRes = validateTransformParams(raw.default_rule.transform_params, defCtx);
+    if (!subParamsRes.ok) return subParamsRes;
+    const defRule: NonNullable<TransformParams['default_rule']> = {
+      action: raw.default_rule.action as ColumnAction,
+    };
+    if (raw.default_rule.key_name !== undefined && raw.default_rule.key_name !== null) {
+      defRule.key_name = raw.default_rule.key_name;
+    }
+    if (subParamsRes.value) {
+      defRule.transform_params = subParamsRes.value;
+    }
+    params.default_rule = defRule;
   }
   if (raw.preserve_case !== undefined && raw.preserve_case !== null) {
     if (typeof raw.preserve_case !== 'boolean') {
@@ -1103,10 +1229,20 @@ function validateRowRule(
             error: `Row override on ${tableKey}.${trimmedCol} cannot use "drop"; use "null" instead.`,
           };
         }
-        if (rawOverride === 'json_mask' || rawOverride === 'xml_mask') {
+        if (
+          rawOverride === 'json_mask' ||
+          rawOverride === 'xml_mask' ||
+          rawOverride === 'html_mask'
+        ) {
           return {
             ok: false,
             error: `Row override on ${tableKey}.${trimmedCol} with action "${rawOverride}" requires an override object with transform_params.path_rules.`,
+          };
+        }
+        if (rawOverride === 'csv_mask') {
+          return {
+            ok: false,
+            error: `Row override on ${tableKey}.${trimmedCol} with action "csv_mask" requires an override object with transform_params.index_rules or transform_params.default_rule.`,
           };
         }
         if (rawOverride === 'regex_mask') {
@@ -1170,12 +1306,22 @@ function validateRowRule(
           return paramsRes;
         }
         if (
-          (action === 'json_mask' || action === 'xml_mask') &&
+          (action === 'json_mask' || action === 'xml_mask' || action === 'html_mask') &&
           (!paramsRes.value?.path_rules || paramsRes.value.path_rules.length === 0)
         ) {
           return {
             ok: false,
             error: `Row override on ${tableKey}.${trimmedCol} with action "${action}" requires transform_params.path_rules with at least one path rule.`,
+          };
+        }
+        if (
+          action === 'csv_mask' &&
+          (!paramsRes.value?.index_rules || paramsRes.value.index_rules.length === 0) &&
+          !paramsRes.value?.default_rule
+        ) {
+          return {
+            ok: false,
+            error: `Row override on ${tableKey}.${trimmedCol} with action "csv_mask" requires transform_params.index_rules or transform_params.default_rule.`,
           };
         }
         if (

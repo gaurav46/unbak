@@ -20,16 +20,16 @@ use unbak_deid::{
     SemiStructuredFormat, cast_array, categorical_array, categorical_array_partitioned,
     character_scramble_array, civil_from_days, constant_array, custom_categorical_array,
     date_shift_array, days_from_civil, evaluate_template_row, fake_array_with_link_group,
-    generalize_array, mask_semi_structured_array, noise_array, null_array, random_number_array,
-    redact_array, regex_mask_array, sequential_integer_array, tokenize_array,
+    generalize_array, mask_csv_array, mask_semi_structured_array, noise_array, null_array,
+    random_number_array, redact_array, regex_mask_array, sequential_integer_array, tokenize_array,
 };
 use unbak_keys::derive_hybrid_kek;
 use unbak_policy::{
-    ColumnPolicy, ColumnRule, DEFAULT_MAX_CATEGORICAL_DISTINCT, DEFAULT_MAX_CATEGORICAL_PARTITIONS,
-    EntityBinding, EntityType, EnvironmentTag, FakeKind, FiniteF64, GeneralizeMode,
-    NoMatchFallback, NoiseMode, ParseErrorFallback, ParsedConstant, PathMaskRule, PolicyCompiler,
-    PolicySpec, PolicyState, RegexMaskRule, RowPredicate, RowRule, TablePolicy,
-    parse_constant_literal,
+    ColumnPolicy, ColumnRule, CsvIndexMaskRule, DEFAULT_MAX_CATEGORICAL_DISTINCT,
+    DEFAULT_MAX_CATEGORICAL_PARTITIONS, EntityBinding, EntityType, EnvironmentTag, FakeKind,
+    FiniteF64, GeneralizeMode, NoMatchFallback, NoiseMode, ParseErrorFallback, ParsedConstant,
+    PathMaskRule, PolicyCompiler, PolicySpec, PolicyState, RegexMaskRule, RowPredicate, RowRule,
+    TablePolicy, parse_constant_literal,
 };
 use unbak_types::LogicalType;
 use uuid::Uuid;
@@ -37,11 +37,11 @@ use uuid::Uuid;
 use crate::error::{Result, ServerError};
 use crate::models::{
     CatalogColumnDto, CategoricalPartitionPreviewSummary, ClassificationLabel, ColumnAction,
-    ColumnPreviewResult, MAX_PREVIEW_COLUMNS, MAX_PREVIEW_IDENTIFIER_BYTES,
-    MAX_PREVIEW_REASON_BYTES, MAX_PREVIEW_ROW_FILTER_BYTES, MAX_PREVIEW_ROWS, MAX_PREVIEW_SAMPLES,
-    PathRuleParam, PolicyColumnRule, PolicyEnvironment, PolicyPreviewRequest,
-    PolicyPreviewResponse, PolicyTableRule, PreviewRow, PreviewRowCell, PreviewSamplePair,
-    PreviewSampleSource, RegexRuleParam, RowColumnOverride, TransformParams,
+    ColumnPreviewResult, CsvDefaultRuleParam, CsvIndexRuleParam, MAX_PREVIEW_COLUMNS,
+    MAX_PREVIEW_IDENTIFIER_BYTES, MAX_PREVIEW_REASON_BYTES, MAX_PREVIEW_ROW_FILTER_BYTES,
+    MAX_PREVIEW_ROWS, MAX_PREVIEW_SAMPLES, PathRuleParam, PolicyColumnRule, PolicyEnvironment,
+    PolicyPreviewRequest, PolicyPreviewResponse, PolicyTableRule, PreviewRow, PreviewRowCell,
+    PreviewSamplePair, PreviewSampleSource, RegexRuleParam, RowColumnOverride, TransformParams,
 };
 
 /// Default ephemeral key reference name when a keyed action has no explicit `key_name`.
@@ -412,6 +412,8 @@ pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
             col.action,
             ColumnAction::JsonMask
                 | ColumnAction::XmlMask
+                | ColumnAction::HtmlMask
+                | ColumnAction::CsvMask
                 | ColumnAction::RegexMask
                 | ColumnAction::Template
                 | ColumnAction::Algebraic
@@ -482,6 +484,8 @@ pub fn validate_preview_request(req: &PolicyPreviewRequest) -> Result<()> {
                 override_spec.action(),
                 ColumnAction::JsonMask
                     | ColumnAction::XmlMask
+                    | ColumnAction::HtmlMask
+                    | ColumnAction::CsvMask
                     | ColumnAction::RegexMask
                     | ColumnAction::Template
                     | ColumnAction::Algebraic
@@ -959,6 +963,8 @@ fn execute_row_aligned_preview(
             match resolved.action {
                 ColumnAction::JsonMask => synthesize_json_preview_samples(),
                 ColumnAction::XmlMask => synthesize_xml_preview_samples(),
+                ColumnAction::HtmlMask => synthesize_html_preview_samples(),
+                ColumnAction::CsvMask => synthesize_csv_preview_samples(),
                 ColumnAction::RegexMask => synthesize_regex_preview_samples(),
                 _ => synthesize_preview_samples(
                     &col_rule.column,
@@ -1272,7 +1278,11 @@ fn execute_row_aligned_preview(
                 sample_source
             } else if !matches!(
                 resolved.action,
-                ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::RegexMask
+                ColumnAction::JsonMask
+                    | ColumnAction::XmlMask
+                    | ColumnAction::HtmlMask
+                    | ColumnAction::CsvMask
+                    | ColumnAction::RegexMask
             ) {
                 ctx.column_samples
                     .get(&col_rule.column)
@@ -1726,6 +1736,8 @@ fn resolve_source_table_rows<'a>(
         let vals = match col_rule.map(|c| c.action) {
             Some(ColumnAction::JsonMask) => synthesize_json_preview_samples(),
             Some(ColumnAction::XmlMask) => synthesize_xml_preview_samples(),
+            Some(ColumnAction::HtmlMask) => synthesize_html_preview_samples(),
+            Some(ColumnAction::CsvMask) => synthesize_csv_preview_samples(),
             Some(ColumnAction::RegexMask) => synthesize_regex_preview_samples(),
             _ => {
                 if let Some(cached_col) = ctx.column_samples.get(name) {
@@ -2071,6 +2083,8 @@ fn preview_single_column(
             match resolved.action {
                 ColumnAction::JsonMask => synthesize_json_preview_samples(),
                 ColumnAction::XmlMask => synthesize_xml_preview_samples(),
+                ColumnAction::HtmlMask => synthesize_html_preview_samples(),
+                ColumnAction::CsvMask => synthesize_csv_preview_samples(),
                 ColumnAction::RegexMask => synthesize_regex_preview_samples(),
                 _ => synthesize_preview_samples(
                     &col_rule.column,
@@ -2453,9 +2467,11 @@ fn to_policy_scalar_rule(
                 preserve_nulls: params.and_then(|p| p.preserve_nulls).unwrap_or(true),
             }
         }
-        ColumnAction::JsonMask | ColumnAction::XmlMask | ColumnAction::RegexMask => {
-            ColumnRule::Null
-        }
+        ColumnAction::JsonMask
+        | ColumnAction::XmlMask
+        | ColumnAction::HtmlMask
+        | ColumnAction::CsvMask
+        | ColumnAction::RegexMask => ColumnRule::Null,
     }
 }
 
@@ -2509,6 +2525,46 @@ fn to_policy_path_rule(sub: &PathRuleParam, entity_type: &EntityType) -> PathMas
     }
 }
 
+fn to_policy_csv_index_rule(sub: &CsvIndexRuleParam, entity_type: &EntityType) -> CsvIndexMaskRule {
+    let key_ref = sub
+        .key_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_PREVIEW_KEY_NAME)
+        .to_owned();
+    let rule = to_policy_scalar_rule(
+        sub.action,
+        sub.transform_params.as_deref(),
+        &format!("csv_field_{}", sub.index),
+        &LogicalType::Utf8,
+        entity_type,
+        key_ref,
+    );
+    CsvIndexMaskRule {
+        index: sub.index,
+        rule: Box::new(rule),
+    }
+}
+
+fn to_policy_csv_default_rule(sub: &CsvDefaultRuleParam, entity_type: &EntityType) -> ColumnRule {
+    let key_ref = sub
+        .key_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_PREVIEW_KEY_NAME)
+        .to_owned();
+    to_policy_scalar_rule(
+        sub.action,
+        sub.transform_params.as_deref(),
+        "csv_default",
+        &LogicalType::Utf8,
+        entity_type,
+        key_ref,
+    )
+}
+
 fn to_policy_rule_from_parts(
     action: ColumnAction,
     params: Option<&TransformParams>,
@@ -2549,6 +2605,51 @@ fn to_policy_rule_from_parts(
                 .and_then(|p| p.on_parse_error)
                 .unwrap_or(ParseErrorFallback::Null),
         },
+        ColumnAction::HtmlMask => ColumnRule::HtmlMask {
+            path_rules: params
+                .and_then(|p| p.path_rules.as_ref())
+                .map(|rules| {
+                    rules
+                        .iter()
+                        .map(|sub| to_policy_path_rule(sub, entity_type))
+                        .collect()
+                })
+                .unwrap_or_default(),
+            on_parse_error: params
+                .and_then(|p| p.on_parse_error)
+                .unwrap_or(ParseErrorFallback::Null),
+        },
+        ColumnAction::CsvMask => {
+            let delimiter = params
+                .and_then(|p| p.delimiter.as_deref())
+                .and_then(|s| s.chars().next())
+                .unwrap_or(',');
+            let quote_char = match params.and_then(|p| p.quote_char.as_deref()) {
+                None => Some('"'),
+                Some("") => None,
+                Some(s) => s.chars().next(),
+            };
+            ColumnRule::CsvMask {
+                delimiter,
+                quote_char,
+                preserve_quotes: params.and_then(|p| p.preserve_quotes).unwrap_or(true),
+                index_rules: params
+                    .and_then(|p| p.index_rules.as_ref())
+                    .map(|rules| {
+                        rules
+                            .iter()
+                            .map(|sub| to_policy_csv_index_rule(sub, entity_type))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                default_rule: params
+                    .and_then(|p| p.default_rule.as_deref())
+                    .map(|sub| Box::new(to_policy_csv_default_rule(sub, entity_type))),
+                on_parse_error: params
+                    .and_then(|p| p.on_parse_error)
+                    .unwrap_or(ParseErrorFallback::Null),
+            }
+        }
         ColumnAction::RegexMask => ColumnRule::RegexMask {
             regex_rules: params
                 .and_then(|p| p.regex_rules.as_ref())
@@ -3161,11 +3262,15 @@ fn apply_preview_transform_with_entity_keys(
         | ColumnRule::XmlMask {
             path_rules,
             on_parse_error,
+        }
+        | ColumnRule::HtmlMask {
+            path_rules,
+            on_parse_error,
         } => {
-            let format = if matches!(rule, ColumnRule::JsonMask { .. }) {
-                SemiStructuredFormat::Json
-            } else {
-                SemiStructuredFormat::Xml
+            let format = match rule {
+                ColumnRule::JsonMask { .. } => SemiStructuredFormat::Json,
+                ColumnRule::HtmlMask { .. } => SemiStructuredFormat::Html,
+                _ => SemiStructuredFormat::Xml,
             };
             let keys = derive_sub_rule_preview_keys(
                 policy_id,
@@ -3199,6 +3304,56 @@ fn apply_preview_transform_with_entity_keys(
                 }
                 Err(err) => {
                     warnings.push(format!("preview {}_mask failed: {err}", format.as_str()));
+                    Ok(pair_inputs_with_null_outputs(inputs))
+                }
+            }
+        }
+        ColumnRule::CsvMask {
+            delimiter,
+            quote_char,
+            preserve_quotes,
+            index_rules,
+            default_rule,
+            on_parse_error,
+        } => {
+            let keys = derive_sub_rule_preview_keys(
+                policy_id,
+                table_ref,
+                column,
+                index_rules
+                    .iter()
+                    .map(|sub| sub.rule.as_ref())
+                    .chain(default_rule.as_deref()),
+            )?;
+            let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
+            match mask_csv_array(
+                column,
+                arr.as_ref(),
+                *delimiter,
+                *quote_char,
+                *preserve_quotes,
+                index_rules,
+                default_rule.as_deref(),
+                *on_parse_error,
+                entity_type,
+                Some(entity_keys),
+                &keys,
+                DEFAULT_REFERENCE_DATE_DAYS,
+                None,
+            ) {
+                Ok(out) => Ok(pair_inputs_and_outputs(inputs, out.as_ref())),
+                Err(DeidError::ParseError {
+                    format: fmt_name,
+                    row_index,
+                    ..
+                }) => {
+                    warnings.push(format!(
+                        "{fmt_name} parse error at sample row {row_index} triggered `on_parse_error: fail_run`"
+                    ));
+                    Ok(pair_inputs_with_null_outputs(inputs))
+                }
+                Err(err) => {
+                    warnings.push(format!("preview csv_mask failed: {err}"));
                     Ok(pair_inputs_with_null_outputs(inputs))
                 }
             }
@@ -3999,6 +4154,22 @@ fn synthesize_xml_preview_samples() -> Vec<String> {
         "<record><patient><name>Jane Doe</name><ssn>123-45-6789</ssn><dob>1984-06-15</dob></patient><encounter_id>ENC-4012</encounter_id></record>".to_owned(),
         "<record><patient><name>John Smith</name><ssn>987-65-4321</ssn><dob>1971-11-03</dob></patient><encounter_id>ENC-4013</encounter_id></record>".to_owned(),
         "<record><patient><name>Maria Garcia</name><ssn>555-23-8901</ssn><dob>1992-02-28</dob></patient><encounter_id>ENC-4014</encounter_id></record>".to_owned(),
+    ]
+}
+
+fn synthesize_html_preview_samples() -> Vec<String> {
+    vec![
+        r#"<div class="card"><span data-mrn="84920194">Jane Doe</span><br><p>SSN: <b class="ssn">123-45-6789</b></p></div>"#.to_owned(),
+        r#"<div class="card"><span data-mrn="73819042">John Smith</span><br><p>SSN: <b class="ssn">987-65-4321</b></p></div>"#.to_owned(),
+        r#"<div class="card"><span data-mrn="61204958">Maria Garcia</span><br><p>SSN: <b class="ssn">555-23-8901</b></p></div>"#.to_owned(),
+    ]
+}
+
+fn synthesize_csv_preview_samples() -> Vec<String> {
+    vec![
+        r#"INV-4012,"Jane Doe",123-45-6789,2026-03-19,145.00"#.to_owned(),
+        r#"INV-4013,"John Smith",987-65-4321,2026-03-20,89.50"#.to_owned(),
+        r#"INV-4014,"Maria Garcia",555-23-8901,2026-03-21,210.25"#.to_owned(),
     ]
 }
 
@@ -4854,6 +5025,141 @@ mod tests {
             }
         }
         assert!(distinct_emergency > 0);
+    }
+
+    #[test]
+    fn preview_executes_csv_mask_and_html_mask_on_synthetic_samples() {
+        let ctx = sample_context(PolicyEnvironment::LowerEnv);
+
+        let csv_req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![PolicyColumnRule {
+                    column: "billing_csv".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::CsvMask,
+                    entity_type: None,
+                    key_name: None,
+                    comment: None,
+                    fk_override: false,
+                    preset_id: None,
+                    transform_params: Some(TransformParams {
+                        delimiter: Some(",".to_owned()),
+                        quote_char: Some("\"".to_owned()),
+                        preserve_quotes: Some(true),
+                        index_rules: Some(vec![
+                            CsvIndexRuleParam {
+                                index: 1,
+                                action: ColumnAction::Fake,
+                                key_name: Some("patient-key".to_owned()),
+                                transform_params: Some(Box::new(TransformParams {
+                                    kind: Some(FakeKind::FullName),
+                                    ..Default::default()
+                                })),
+                            },
+                            CsvIndexRuleParam {
+                                index: 2,
+                                action: ColumnAction::Redact,
+                                key_name: None,
+                                transform_params: Some(Box::new(TransformParams {
+                                    mask_char: Some("*".to_owned()),
+                                    keep_last: Some(4),
+                                    ..Default::default()
+                                })),
+                            },
+                        ]),
+                        default_rule: None,
+                        on_parse_error: Some(ParseErrorFallback::Null),
+                        ..Default::default()
+                    }),
+                }],
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let csv_resp = execute_policy_preview(&csv_req, &ctx).expect("csv_mask preview succeeds");
+        assert_eq!(csv_resp.columns.len(), 1);
+        let csv_samples = &csv_resp.columns[0].samples;
+        assert_eq!(csv_samples.len(), 3);
+        let first_csv = csv_samples[0].output.as_deref().expect("csv output");
+        assert!(first_csv.starts_with("INV-4012,\""));
+        assert!(!first_csv.contains("Jane Doe"));
+        assert!(first_csv.contains("***-**-6789"));
+
+        let html_req = PolicyPreviewRequest {
+            snapshot_id: ctx.snapshot_id,
+            table_rule: PolicyTableRule {
+                mode: crate::models::TableMode::DeIdentify,
+                incremental: None,
+                schema_name: "dbo".to_owned(),
+                table_name: "Patients".to_owned(),
+                entity_type: Some("patient".to_owned()),
+                entity_key_column: Some("patient_id".to_owned()),
+                columns: vec![PolicyColumnRule {
+                    column: "portal_html".to_owned(),
+                    classification: Some(ClassificationLabel::PhiDirect),
+                    action: ColumnAction::HtmlMask,
+                    entity_type: None,
+                    key_name: None,
+                    comment: None,
+                    fk_override: false,
+                    preset_id: None,
+                    transform_params: Some(TransformParams {
+                        path_rules: Some(vec![
+                            PathRuleParam {
+                                path: "//span/@data-mrn".to_owned(),
+                                action: ColumnAction::Tokenize,
+                                key_name: Some("patient-key".to_owned()),
+                                transform_params: Some(Box::new(TransformParams {
+                                    format_preserving: Some(true),
+                                    ..Default::default()
+                                })),
+                            },
+                            PathRuleParam {
+                                path: "//b".to_owned(),
+                                action: ColumnAction::Redact,
+                                key_name: None,
+                                transform_params: Some(Box::new(TransformParams {
+                                    mask_char: Some("*".to_owned()),
+                                    keep_last: Some(4),
+                                    ..Default::default()
+                                })),
+                            },
+                        ]),
+                        on_parse_error: Some(ParseErrorFallback::Null),
+                        ..Default::default()
+                    }),
+                }],
+                rows: Vec::new(),
+            },
+            column: None,
+            row_rule_index: None,
+            row_filter: None,
+            use_unmasked: false,
+            reason: None,
+        };
+
+        let html_resp =
+            execute_policy_preview(&html_req, &ctx).expect("html_mask preview succeeds");
+        assert_eq!(html_resp.columns.len(), 1);
+        let first_html = html_resp.columns[0].samples[0]
+            .output
+            .as_deref()
+            .expect("html output");
+        assert!(first_html.contains("<br>"));
+        assert!(!first_html.contains("84920194"));
+        assert!(first_html.contains("***-**-6789"));
     }
 
     #[test]

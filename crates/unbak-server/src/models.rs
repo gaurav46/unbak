@@ -2661,6 +2661,10 @@ pub enum ColumnAction {
     JsonMask,
     /// Path-targeted XML document masking (`XPath` sub-rules).
     XmlMask,
+    /// Path-targeted HTML5 fragment/document masking (lenient HTML parser + `XPath` sub-rules).
+    HtmlMask,
+    /// Index-targeted RFC 4180 CSV/delimited cell masking.
+    CsvMask,
     /// In-place character-class scrambling (letters to letters, digits to digits, preserving punctuation).
     CharacterScramble,
     /// Ordered regular expression masking with per-capture-group leaf sub-generators.
@@ -2689,7 +2693,7 @@ pub enum ColumnAction {
 
 impl ColumnAction {
     /// Exhaustive, canonical ordering of all [`ColumnAction`] variants.
-    pub const ALL: [Self; 23] = [
+    pub const ALL: [Self; 25] = [
         Self::Keep,
         Self::Drop,
         Self::Null,
@@ -2701,6 +2705,8 @@ impl ColumnAction {
         Self::Cast,
         Self::JsonMask,
         Self::XmlMask,
+        Self::HtmlMask,
+        Self::CsvMask,
         Self::CharacterScramble,
         Self::RegexMask,
         Self::FindAndReplace,
@@ -2729,6 +2735,8 @@ impl ColumnAction {
             Self::Cast => "cast",
             Self::JsonMask => "json_mask",
             Self::XmlMask => "xml_mask",
+            Self::HtmlMask => "html_mask",
+            Self::CsvMask => "csv_mask",
             Self::CharacterScramble => "character_scramble",
             Self::RegexMask => "regex_mask",
             Self::FindAndReplace => "find_and_replace",
@@ -2857,6 +2865,37 @@ pub struct RegexCaptureGroupParam {
     /// Leaf scalar transformation action (`regex_mask`, `json_mask`, and `xml_mask` cannot be nested).
     pub action: ColumnAction,
     /// Optional logical key reference name for keyed leaf actions (`tokenize`, `fake`, `date_shift`, or `character_scramble` with `consistent: true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Optional typed transform parameters for the leaf `action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<Box<TransformParams>>,
+}
+
+/// Single ordered zero-based field index sub-rule inside [`TransformParams::index_rules`] for
+/// [`ColumnAction::CsvMask`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CsvIndexRuleParam {
+    /// Zero-based field index (`0..1024`).
+    pub index: usize,
+    /// Leaf scalar transformation action (`json_mask`, `xml_mask`, `html_mask`, `csv_mask`, `regex_mask`, `categorical`, and `template` cannot be nested).
+    pub action: ColumnAction,
+    /// Optional logical key reference name for keyed leaf actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_name: Option<String>,
+    /// Optional typed transform parameters for the leaf `action`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transform_params: Option<Box<TransformParams>>,
+}
+
+/// Optional fallback leaf rule applied to unmapped CSV fields in [`ColumnAction::CsvMask`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CsvDefaultRuleParam {
+    /// Leaf scalar transformation action.
+    pub action: ColumnAction,
+    /// Optional logical key reference name for keyed leaf actions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub key_name: Option<String>,
     /// Optional typed transform parameters for the leaf `action`.
@@ -3025,6 +3064,21 @@ pub struct TransformParams {
     /// Fallback value when a parent row has zero matching child rows in `cross_table_sum` (`zero` or `null`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub on_empty_group: Option<unbak_policy::EmptyGroupFallback>,
+    /// Single-character field delimiter for `csv_mask` (default: `","`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub delimiter: Option<String>,
+    /// Single-character quote delimiter for `csv_mask` (default: `"\""`; empty string `""` disables quoting).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_char: Option<String>,
+    /// Preserve original quoting style on fields that were quoted in input for `csv_mask` (default: `true`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preserve_quotes: Option<bool>,
+    /// Ordered zero-based field index leaf masking rules for `csv_mask`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_rules: Option<Vec<CsvIndexRuleParam>>,
+    /// Optional default leaf rule applied to unmapped CSV fields for `csv_mask` (`None` keeps unmapped fields verbatim).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_rule: Option<Box<CsvDefaultRuleParam>>,
 }
 
 impl TransformParams {
@@ -3074,6 +3128,11 @@ impl TransformParams {
             && self.parent_key_columns.is_none()
             && self.foreign_key_name.is_none()
             && self.on_empty_group.is_none()
+            && self.delimiter.is_none()
+            && self.quote_char.is_none()
+            && self.preserve_quotes.is_none()
+            && self.index_rules.is_none()
+            && self.default_rule.is_none()
     }
 }
 
@@ -8640,18 +8699,20 @@ mod tests {
                 ColumnAction::Cast => 8,
                 ColumnAction::JsonMask => 9,
                 ColumnAction::XmlMask => 10,
-                ColumnAction::CharacterScramble => 11,
-                ColumnAction::RegexMask => 12,
-                ColumnAction::FindAndReplace => 13,
-                ColumnAction::Noise => 14,
-                ColumnAction::Constant => 15,
-                ColumnAction::Categorical => 16,
-                ColumnAction::CustomCategorical => 17,
-                ColumnAction::SequentialInteger => 18,
-                ColumnAction::RandomNumber => 19,
-                ColumnAction::Template => 20,
-                ColumnAction::Algebraic => 21,
-                ColumnAction::CrossTableSum => 22,
+                ColumnAction::HtmlMask => 11,
+                ColumnAction::CsvMask => 12,
+                ColumnAction::CharacterScramble => 13,
+                ColumnAction::RegexMask => 14,
+                ColumnAction::FindAndReplace => 15,
+                ColumnAction::Noise => 16,
+                ColumnAction::Constant => 17,
+                ColumnAction::Categorical => 18,
+                ColumnAction::CustomCategorical => 19,
+                ColumnAction::SequentialInteger => 20,
+                ColumnAction::RandomNumber => 21,
+                ColumnAction::Template => 22,
+                ColumnAction::Algebraic => 23,
+                ColumnAction::CrossTableSum => 24,
             }
         }
 

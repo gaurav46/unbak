@@ -44,7 +44,7 @@ export interface PathRuleDiffEntry {
 const key = (t: PolicyTableRule) => `${t.schema_name}.${t.table_name}`;
 
 function isSemiStructuredAction(action: PolicyColumnRule['action']): boolean {
-  return action === 'json_mask' || action === 'xml_mask';
+  return action === 'json_mask' || action === 'xml_mask' || action === 'html_mask';
 }
 
 function indexPathRules(

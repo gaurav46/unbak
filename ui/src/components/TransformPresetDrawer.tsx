@@ -36,6 +36,8 @@ import type {
   ClassificationLabel,
   ColumnAction,
   ColumnPreviewResult,
+  CsvDefaultRuleParam,
+  CsvIndexRuleParam,
   NoMatchFallback,
   NullReferenceBehavior,
   ParseErrorFallback,
@@ -78,6 +80,8 @@ import {
   applyRuleActionChange,
   compactRowOverride,
   compileRustRegexForJs,
+  defaultCsvIndexRule,
+  defaultCsvIndexRules,
   defaultPathRuleForAction,
   defaultPathRulesForAction,
   defaultRegexCaptureGroup,
@@ -332,6 +336,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const savePresetButtonRef = useRef<HTMLButtonElement | null>(null);
   const editPresetButtonRef = useRef<HTMLButtonElement | null>(null);
   const addPathRuleButtonRef = useRef<HTMLButtonElement | null>(null);
+  const addCsvRuleButtonRef = useRef<HTMLButtonElement | null>(null);
   const addRegexRuleButtonRef = useRef<HTMLButtonElement | null>(null);
   const prevRegexSampleBtnRef = useRef<HTMLButtonElement | null>(null);
   const nextRegexSampleBtnRef = useRef<HTMLButtonElement | null>(null);
@@ -347,6 +352,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const linkGroupInputId = useId();
   const linkGroupDatalistId = useId();
   const pathRuleIdPrefix = useId();
+  const csvRuleIdPrefix = useId();
   const regexRuleIdPrefix = useId();
 
   const [draftPredicate, setDraftPredicate] = useState(conditionalOverride?.predicate ?? '');
@@ -1026,7 +1032,10 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   };
 
   const isSemiStructured =
-    effectiveRule.action === 'json_mask' || effectiveRule.action === 'xml_mask';
+    effectiveRule.action === 'json_mask' ||
+    effectiveRule.action === 'xml_mask' ||
+    effectiveRule.action === 'html_mask';
+  const isCsvMask = effectiveRule.action === 'csv_mask';
   const isRegexMask = effectiveRule.action === 'regex_mask';
   const activeConsistentWith = actionSupportsConsistentWith(effectiveRule.action, params)
     ? getConsistentWithFromParams(params)
@@ -1058,7 +1067,7 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
         ? pathRulesParam
         : isSemiStructured
           ? defaultPathRulesForAction(
-              effectiveRule.action as 'json_mask' | 'xml_mask',
+              effectiveRule.action as 'json_mask' | 'xml_mask' | 'html_mask',
               columnContext,
             )
           : [],
@@ -1107,11 +1116,15 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
   const handleAddPathRule = () => {
     if (!isSemiStructured) return;
     const defaultPath =
-      effectiveRule.action === 'json_mask' ? '$.patient.name' : '/record/patient/name';
+      effectiveRule.action === 'json_mask'
+        ? '$.patient.name'
+        : effectiveRule.action === 'html_mask'
+          ? '//span/@data-mrn'
+          : '/record/patient/name';
     updateSemiStructuredParams([
       ...currentPathRules,
       defaultPathRuleForAction(
-        effectiveRule.action as 'json_mask' | 'xml_mask',
+        effectiveRule.action as 'json_mask' | 'xml_mask' | 'html_mask',
         defaultPath,
         columnContext,
       ),
@@ -1153,6 +1166,131 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
     armPathRuleRemovalFocus(index);
     const next = currentPathRules.filter((_, i) => i !== index);
     updateSemiStructuredParams(next);
+  };
+
+  const csvIndexRulesParam = params?.index_rules;
+  const csvDefaultRuleParam = params?.default_rule ?? null;
+  const currentCsvDelimiter = params?.delimiter ?? ',';
+  const currentCsvQuoteChar = params?.quote_char === undefined ? '"' : (params.quote_char ?? '');
+  const currentCsvPreserveQuotes = params?.preserve_quotes ?? false;
+  const currentCsvIndexRules: CsvIndexRuleParam[] = useMemo(
+    () =>
+      isCsvMask && csvIndexRulesParam && csvIndexRulesParam.length > 0
+        ? csvIndexRulesParam
+        : isCsvMask && !csvDefaultRuleParam
+          ? defaultCsvIndexRules(columnContext)
+          : (csvIndexRulesParam ?? []),
+    [isCsvMask, csvIndexRulesParam, csvDefaultRuleParam, columnContext],
+  );
+  const currentCsvDefaultRule: CsvDefaultRuleParam | null = isCsvMask ? csvDefaultRuleParam : null;
+
+  const { armRemovalFocus: armCsvRuleRemovalFocus, getItemRef: getCsvRuleDeleteBtnRef } =
+    useListRemovalFocus({
+      itemCount: currentCsvIndexRules.length,
+      fallbackRef: addCsvRuleButtonRef,
+      fallbackRefs: [closeButtonRef],
+      fallbackToMainContent: false,
+    });
+  const csvRuleReorderFocus = useListReorderFocus({
+    fallbackRef: addCsvRuleButtonRef,
+    fallbackRefs: [closeButtonRef],
+    fallbackToMainContent: false,
+  });
+
+  const updateCsvMaskParams = (patch: Partial<TransformParams>) => {
+    const nextDelimiter = patch.delimiter !== undefined ? patch.delimiter : currentCsvDelimiter;
+    const nextQuoteChar = patch.quote_char !== undefined ? patch.quote_char : currentCsvQuoteChar;
+    const nextPreserveQuotes =
+      patch.preserve_quotes !== undefined ? patch.preserve_quotes : currentCsvPreserveQuotes;
+    const nextIndexRules =
+      patch.index_rules !== undefined ? patch.index_rules : currentCsvIndexRules;
+    const nextDefaultRule =
+      patch.default_rule !== undefined ? patch.default_rule : currentCsvDefaultRule;
+    const nextFallback =
+      patch.on_parse_error !== undefined ? patch.on_parse_error : currentParseErrorFallback;
+    const next: TransformParams = {
+      delimiter: nextDelimiter,
+      quote_char: nextQuoteChar === '' ? null : nextQuoteChar,
+      preserve_quotes: nextPreserveQuotes,
+      index_rules: nextIndexRules,
+      on_parse_error: nextFallback,
+    };
+    if (nextDefaultRule) {
+      next.default_rule = nextDefaultRule;
+    }
+    updateParams(next);
+  };
+
+  const handleAddCsvIndexRule = () => {
+    if (!isCsvMask) return;
+    const usedIndices = new Set(currentCsvIndexRules.map((r) => r.index));
+    let nextIndex = 0;
+    while (usedIndices.has(nextIndex) && nextIndex < 1023) {
+      nextIndex += 1;
+    }
+    updateCsvMaskParams({
+      index_rules: [...currentCsvIndexRules, defaultCsvIndexRule(nextIndex, columnContext)],
+    });
+  };
+
+  const handleUpdateCsvIndexRule = (rulePos: number, patch: Partial<CsvIndexRuleParam>) => {
+    const next = currentCsvIndexRules.map((rule, i) => {
+      if (i !== rulePos) return rule;
+      const merged: CsvIndexRuleParam = { ...rule, ...patch };
+      if (patch.action && patch.action !== rule.action) {
+        const seededSub = seedTransformParamsForAction(
+          patch.action,
+          merged.transform_params,
+          columnContext,
+        );
+        merged.transform_params = seededSub ?? undefined;
+      }
+      if (!actionSupportsKeyName(merged.action, merged.transform_params)) {
+        delete merged.key_name;
+      }
+      return merged;
+    });
+    updateCsvMaskParams({ index_rules: next });
+  };
+
+  const handleMoveCsvIndexRule = (rulePos: number, delta: -1 | 1) => {
+    const target = rulePos + delta;
+    if (target < 0 || target >= currentCsvIndexRules.length) return;
+    const next = [...currentCsvIndexRules];
+    const [moved] = next.splice(rulePos, 1);
+    if (!moved) return;
+    next.splice(target, 0, moved);
+    updateCsvMaskParams({ index_rules: next });
+  };
+
+  const handleDeleteCsvIndexRule = (rulePos: number) => {
+    if (currentCsvIndexRules.length <= 1 && !currentCsvDefaultRule) return;
+    armCsvRuleRemovalFocus(rulePos);
+    const next = currentCsvIndexRules.filter((_, i) => i !== rulePos);
+    updateCsvMaskParams({ index_rules: next });
+  };
+
+  const handleUpdateCsvDefaultRule = (patch: Partial<CsvDefaultRuleParam> | null) => {
+    if (patch === null) {
+      updateCsvMaskParams({ default_rule: null });
+      return;
+    }
+    const base: CsvDefaultRuleParam = currentCsvDefaultRule ?? {
+      action: allowedLowerEnvLeafActions(columnContext)[0] ?? 'redact',
+    };
+    const merged: CsvDefaultRuleParam = { ...base, ...patch };
+    if (patch.action && patch.action !== base.action) {
+      const seededSub = seedTransformParamsForAction(
+        patch.action,
+        merged.transform_params,
+        columnContext,
+      );
+      merged.transform_params = seededSub ?? undefined;
+    }
+    if (!actionSupportsKeyName(merged.action, merged.transform_params)) {
+      delete merged.key_name;
+    }
+    updateCsvMaskParams({ default_rule: merged });
   };
 
   const regexColumnContext = columnContext;
@@ -2475,8 +2613,10 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
               Evaluated in order using{' '}
               {effectiveRule.action === 'json_mask'
                 ? 'JSONPath (e.g. $.patient.ssn)'
-                : 'XPath (e.g. /record/patient/ssn)'}
-              . Nested semi-structured rules are not allowed.
+                : effectiveRule.action === 'html_mask'
+                  ? 'lenient HTML5 XPath (e.g. //span/@data-mrn; supports void tags, boolean/unquoted attrs, case-insensitive matching)'
+                  : 'XPath (e.g. /record/patient/ssn)'}
+              . Nested composite rules are not allowed.
             </p>
             {isLowerEnvSensitive && (
               <p
@@ -2502,7 +2642,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                   ? 'Path expression is required.'
                   : effectiveRule.action === 'json_mask' && !trimmedPath.startsWith('$')
                     ? 'JSONPath must start with `$`.'
-                    : effectiveRule.action === 'xml_mask' && !trimmedPath.startsWith('/')
+                    : (effectiveRule.action === 'xml_mask' ||
+                          effectiveRule.action === 'html_mask') &&
+                        !trimmedPath.startsWith('/')
                       ? 'XPath must start with `/`.'
                       : null;
 
@@ -2574,7 +2716,9 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                         placeholder={
                           effectiveRule.action === 'json_mask'
                             ? '$.patient.ssn'
-                            : '/record/patient/ssn'
+                            : effectiveRule.action === 'html_mask'
+                              ? '//span/@data-mrn'
+                              : '/record/patient/ssn'
                         }
                         onChange={(e) => handleUpdatePathRule(idx, { path: e.target.value })}
                         className="w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
@@ -2722,6 +2866,454 @@ export const TransformPresetDrawer = memo(function TransformPresetDrawer({
                 value={currentParseErrorFallback}
                 onChange={(e) =>
                   updateSemiStructuredParams(currentPathRules, e.target.value as ParseErrorFallback)
+                }
+                className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+              >
+                {PARSE_ERROR_FALLBACKS.map((fb) => {
+                  const disabledOption =
+                    (isLowerEnvSensitive && fb === 'keep') || (isLowerEnvSecret && fb === 'redact');
+                  return (
+                    <option key={fb} value={fb} disabled={disabledOption}>
+                      {formatParseErrorFallback(fb)}
+                      {disabledOption ? ' (blocked in lower-env)' : ''}
+                    </option>
+                  );
+                })}
+              </Select>
+            </label>
+            {isLowerEnvSensitive && (
+              <p className="text-[11px] text-slate-500">
+                In <span className="font-mono">lower-env</span>,{' '}
+                {isLowerEnvSecret
+                  ? 'raw passthrough and redaction on parse errors are blocked for secret columns.'
+                  : 'raw passthrough on parse errors is blocked for sensitive columns.'}
+              </p>
+            )}
+          </div>
+        </div>
+      )}
+      {isCsvMask && (
+        <div data-testid="csv-mask-rules" className="space-y-4">
+          {/* Delimiter & Quoting Controls */}
+          <div className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3">
+            <div className="grid grid-cols-2 gap-2.5">
+              <FormField
+                id={`${csvRuleIdPrefix}-delimiter`}
+                label="Delimiter"
+                labelClassName="text-[11px]"
+                error={
+                  [...currentCsvDelimiter].length !== 1 ||
+                  currentCsvDelimiter === '\r' ||
+                  currentCsvDelimiter === '\n'
+                    ? 'Must be a single non-newline character.'
+                    : null
+                }
+                errorLive="polite"
+                className="space-y-1"
+              >
+                {(controlProps) => (
+                  <TextInput
+                    {...controlProps}
+                    data-testid="csv-delimiter-input"
+                    disabled={!editable}
+                    value={currentCsvDelimiter}
+                    placeholder=","
+                    onChange={(e) => updateCsvMaskParams({ delimiter: e.target.value })}
+                    className="w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
+                  />
+                )}
+              </FormField>
+
+              <FormField
+                id={`${csvRuleIdPrefix}-quote`}
+                label="Quote"
+                labelClassName="text-[11px]"
+                error={
+                  currentCsvQuoteChar !== '' &&
+                  ([...currentCsvQuoteChar].length !== 1 ||
+                    currentCsvQuoteChar === '\r' ||
+                    currentCsvQuoteChar === '\n' ||
+                    currentCsvQuoteChar === currentCsvDelimiter)
+                    ? 'Single character differing from delimiter, or empty to disable.'
+                    : null
+                }
+                errorLive="polite"
+                className="space-y-1"
+              >
+                {(controlProps) => (
+                  <TextInput
+                    {...controlProps}
+                    data-testid="csv-quote-input"
+                    disabled={!editable}
+                    value={currentCsvQuoteChar}
+                    placeholder='"'
+                    onChange={(e) => updateCsvMaskParams({ quote_char: e.target.value })}
+                    className="w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
+                  />
+                )}
+              </FormField>
+            </div>
+
+            <label className="flex items-center gap-2 text-xs text-slate-700">
+              <Checkbox
+                data-testid="csv-preserve-quotes-checkbox"
+                disabled={!editable || currentCsvQuoteChar === ''}
+                checked={currentCsvPreserveQuotes}
+                onChange={(e) => updateCsvMaskParams({ preserve_quotes: e.target.checked })}
+              />
+              <span>Preserve quotes on originally quoted fields</span>
+            </label>
+          </div>
+
+          {/* Field Index Rules Header */}
+          <div className="space-y-2">
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                  Field index rules
+                </span>
+                <span className="rounded-full bg-indigo-50 px-2 py-0.5 text-[11px] font-medium text-indigo-700">
+                  {currentCsvIndexRules.length}{' '}
+                  {currentCsvIndexRules.length === 1 ? 'rule' : 'rules'}
+                </span>
+              </div>
+              {editable && (
+                <OutlinedButton
+                  ref={addCsvRuleButtonRef}
+                  type="button"
+                  data-testid="add-csv-index-rule-button"
+                  onClick={handleAddCsvIndexRule}
+                  size="sm"
+                >
+                  <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                  Add rule
+                </OutlinedButton>
+              )}
+            </div>
+            <p className="text-[11px] text-slate-500">
+              Mask RFC 4180 delimited fields by zero-based index (0..1023). Nested composite rules
+              are not allowed.
+            </p>
+            {isLowerEnvSensitive && (
+              <p data-testid="csv-mask-lower-env-guardrail" className="text-[11px] text-slate-500">
+                In <span className="font-mono">lower-env</span>,{' '}
+                <span className="font-mono">{effectiveRule.classification}</span> columns block{' '}
+                {isLowerEnvSecret
+                  ? 'keep, cast, redact, generalize, and noise leaf actions.'
+                  : 'keep, cast, generalize, and noise leaf actions (redact keep_last is capped at 4).'}
+              </p>
+            )}
+          </div>
+
+          {/* Ordered Field Index Rule Cards */}
+          <div className="space-y-2.5">
+            {currentCsvIndexRules.map((sub, idx) => {
+              const subParams = sub.transform_params ?? null;
+              const isDuplicateIndex = currentCsvIndexRules.some(
+                (other, otherIdx) => otherIdx !== idx && other.index === sub.index,
+              );
+              const indexSyntaxHint =
+                !Number.isInteger(sub.index) || sub.index < 0 || sub.index > 1023
+                  ? 'Field index must be an integer between 0 and 1023.'
+                  : isDuplicateIndex
+                    ? `Duplicate field index ${sub.index}.`
+                    : null;
+              const csvDeleteRef = getCsvRuleDeleteBtnRef(idx);
+              const csvFallbackRef = csvRuleReorderFocus.getItemFallbackRef(idx);
+              const setCsvDeleteBtnRef = (node: HTMLButtonElement | null) => {
+                csvDeleteRef(node);
+                csvFallbackRef(node);
+              };
+              const isLeafActionBlocked = isLowerEnvLeafActionBlocked(sub.action, columnContext);
+              const leafActionBlockedId = `${csvRuleIdPrefix}-${idx}-blocked-action`;
+
+              return (
+                <div
+                  key={`csv-index-rule-${idx}`}
+                  data-testid={`csv-index-rule-${idx}`}
+                  className="space-y-2.5 rounded-lg border border-slate-200 bg-slate-50/70 p-3"
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="inline-flex items-center rounded bg-slate-200/80 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-700">
+                      #{idx + 1}
+                    </span>
+                    {editable && (
+                      <div className="flex items-center gap-1">
+                        <ReorderButtons
+                          index={idx}
+                          totalCount={currentCsvIndexRules.length}
+                          moveUpLabel={`Move CSV index rule ${idx + 1} up`}
+                          moveDownLabel={`Move CSV index rule ${idx + 1} down`}
+                          itemLabel={`CSV field ${sub.index}`}
+                          onMove={(delta) => handleMoveCsvIndexRule(idx, delta)}
+                          reorderFocus={csvRuleReorderFocus}
+                          variant="ghost"
+                        />
+                        <button
+                          ref={setCsvDeleteBtnRef}
+                          type="button"
+                          aria-label={`Delete CSV index rule ${idx + 1}`}
+                          disabled={currentCsvIndexRules.length <= 1 && !currentCsvDefaultRule}
+                          onClick={() => handleDeleteCsvIndexRule(idx)}
+                          className="rounded p-1 text-slate-500 hover:bg-rose-50 hover:text-rose-700 disabled:opacity-35"
+                        >
+                          <Trash className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
+                    <FormField
+                      id={`${csvRuleIdPrefix}-${idx}-index`}
+                      label="Field index (0-based)"
+                      labelClassName="text-[11px]"
+                      error={indexSyntaxHint}
+                      errorLive="polite"
+                      className="space-y-1"
+                    >
+                      {(controlProps) => (
+                        <TextInput
+                          {...controlProps}
+                          type="number"
+                          min={0}
+                          max={1023}
+                          step={1}
+                          disabled={!editable}
+                          value={String(sub.index)}
+                          onChange={(e) => {
+                            const parsed = Number.parseInt(e.target.value, 10);
+                            handleUpdateCsvIndexRule(idx, {
+                              index: Number.isNaN(parsed) ? 0 : parsed,
+                            });
+                          }}
+                          className="w-full rounded-md bg-white px-2.5 py-1.5 font-mono text-xs"
+                        />
+                      )}
+                    </FormField>
+
+                    <label className="block text-[11px] font-medium text-slate-700">
+                      Leaf action
+                      <Select
+                        disabled={!editable}
+                        aria-invalid={isLeafActionBlocked || undefined}
+                        aria-describedby={isLeafActionBlocked ? leafActionBlockedId : undefined}
+                        value={sub.action}
+                        onChange={(e) =>
+                          handleUpdateCsvIndexRule(idx, {
+                            action: e.target.value as ColumnAction,
+                          })
+                        }
+                        className="mt-1 w-full rounded-md bg-white px-2 py-1.5 text-xs"
+                      >
+                        {LEAF_COLUMN_ACTIONS.map((leaf) => {
+                          const disabledOption = !allowedLowerEnvLeafActionSet.has(leaf);
+                          return (
+                            <option key={leaf} value={leaf} disabled={disabledOption}>
+                              {leaf}
+                              {disabledOption ? ' (blocked in lower-env)' : ''}
+                            </option>
+                          );
+                        })}
+                      </Select>
+                    </label>
+                  </div>
+
+                  {actionSupportsKeyName(sub.action, subParams) && (
+                    <KeyReferenceField
+                      label="Key reference"
+                      emptyOptionLabel="Default preview key"
+                      placeholder="patient-key"
+                      value={sub.key_name}
+                      tokenizationKeys={tokenizationKeys}
+                      canReadKeys={canReadKeys}
+                      keysQueryStatus={keysQueryStatus}
+                      editable={editable}
+                      compact
+                      showUnregisteredBadge
+                      onChange={(nextKey) =>
+                        handleUpdateCsvIndexRule(idx, {
+                          key_name: nextKey?.trim() || undefined,
+                        })
+                      }
+                    />
+                  )}
+
+                  {isLeafActionBlocked && (
+                    <p
+                      id={leafActionBlockedId}
+                      role="alert"
+                      data-testid={`csv-index-rule-${idx}-blocked-action-warning`}
+                      className="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900"
+                    >
+                      <TriangleExclamationPoint
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        Leaf action <span className="font-mono">{sub.action}</span> is blocked in{' '}
+                        <span className="font-mono">lower-env</span> for{' '}
+                        <span className="font-mono">{effectiveRule.classification}</span> columns.
+                        Choose an allowed action before saving.
+                      </span>
+                    </p>
+                  )}
+
+                  <LeafTransformParamsEditor
+                    action={sub.action}
+                    params={subParams}
+                    editable={editable}
+                    maxKeepLast={maxKeepLast}
+                    isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+                    draftSourceKey={`${draftSourceKey}:csv-${idx}`}
+                    compact
+                    onChange={(nextSubParams) =>
+                      handleUpdateCsvIndexRule(idx, {
+                        transform_params: nextSubParams ?? undefined,
+                      })
+                    }
+                  />
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Default Rule for Unmapped Fields */}
+          <div className="space-y-2.5 border-t border-slate-200 pt-3">
+            {(() => {
+              const isDefaultRuleBlocked =
+                (isLowerEnvSensitive && !currentCsvDefaultRule) ||
+                (currentCsvDefaultRule !== null &&
+                  isLowerEnvLeafActionBlocked(currentCsvDefaultRule.action, columnContext));
+              const defaultRuleBlockedId = `${csvRuleIdPrefix}-default-blocked-action`;
+              return (
+                <>
+                  <label className="block text-xs font-medium text-slate-700">
+                    Default rule for unmapped fields
+                    <Select
+                      data-testid="csv-default-rule-select"
+                      disabled={!editable}
+                      aria-invalid={isDefaultRuleBlocked || undefined}
+                      aria-describedby={isDefaultRuleBlocked ? defaultRuleBlockedId : undefined}
+                      value={currentCsvDefaultRule ? currentCsvDefaultRule.action : '__none__'}
+                      onChange={(e) => {
+                        const val = e.target.value;
+                        if (val === '__none__') {
+                          handleUpdateCsvDefaultRule(null);
+                        } else {
+                          handleUpdateCsvDefaultRule({ action: val as ColumnAction });
+                        }
+                      }}
+                      className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
+                    >
+                      <option value="__none__" disabled={isLowerEnvSensitive}>
+                        Keep (unmasked)
+                        {isLowerEnvSensitive ? ' (blocked in lower-env)' : ''}
+                      </option>
+                      {LEAF_COLUMN_ACTIONS.map((leaf) => {
+                        const disabledOption = !allowedLowerEnvLeafActionSet.has(leaf);
+                        return (
+                          <option key={leaf} value={leaf} disabled={disabledOption}>
+                            {leaf}
+                            {disabledOption ? ' (blocked in lower-env)' : ''}
+                          </option>
+                        );
+                      })}
+                    </Select>
+                  </label>
+
+                  {isDefaultRuleBlocked && (
+                    <p
+                      id={defaultRuleBlockedId}
+                      role="alert"
+                      data-testid="csv-default-rule-blocked-warning"
+                      className="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-900"
+                    >
+                      <TriangleExclamationPoint
+                        className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-600"
+                        aria-hidden="true"
+                      />
+                      <span>
+                        {currentCsvDefaultRule ? (
+                          <>
+                            Default rule action{' '}
+                            <span className="font-mono">{currentCsvDefaultRule.action}</span> is
+                            blocked in <span className="font-mono">lower-env</span> for{' '}
+                            <span className="font-mono">{effectiveRule.classification}</span>{' '}
+                            columns. Choose an allowed action before saving.
+                          </>
+                        ) : (
+                          <>
+                            Leaving unmapped CSV fields unmasked (
+                            <span className="font-mono">keep</span>) is blocked in{' '}
+                            <span className="font-mono">lower-env</span> for{' '}
+                            <span className="font-mono">{effectiveRule.classification}</span>{' '}
+                            columns. Choose an explicit default rule (such as{' '}
+                            <span className="font-mono">null</span> or{' '}
+                            <span className="font-mono">drop</span>) before saving.
+                          </>
+                        )}
+                      </span>
+                    </p>
+                  )}
+                </>
+              );
+            })()}
+
+            {currentCsvDefaultRule && (
+              <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/70 p-2.5">
+                {actionSupportsKeyName(
+                  currentCsvDefaultRule.action,
+                  currentCsvDefaultRule.transform_params ?? null,
+                ) && (
+                  <KeyReferenceField
+                    label="Default rule key reference"
+                    emptyOptionLabel="Default preview key"
+                    placeholder="patient-key"
+                    value={currentCsvDefaultRule.key_name}
+                    tokenizationKeys={tokenizationKeys}
+                    canReadKeys={canReadKeys}
+                    keysQueryStatus={keysQueryStatus}
+                    editable={editable}
+                    compact
+                    showUnregisteredBadge
+                    onChange={(nextKey) =>
+                      handleUpdateCsvDefaultRule({
+                        key_name: nextKey?.trim() || undefined,
+                      })
+                    }
+                  />
+                )}
+                <LeafTransformParamsEditor
+                  action={currentCsvDefaultRule.action}
+                  params={currentCsvDefaultRule.transform_params ?? null}
+                  editable={editable}
+                  maxKeepLast={maxKeepLast}
+                  isLowerEnvPhiDirect={isLowerEnvPhiDirect}
+                  draftSourceKey={`${draftSourceKey}:csv-default`}
+                  compact
+                  onChange={(nextSubParams) =>
+                    handleUpdateCsvDefaultRule({
+                      transform_params: nextSubParams ?? undefined,
+                    })
+                  }
+                />
+              </div>
+            )}
+          </div>
+
+          {/* Parse Error Fallback Selector */}
+          <div className="space-y-1.5 border-t border-slate-200 pt-3">
+            <label className="block text-xs font-medium text-slate-700">
+              Parse error fallback
+              <Select
+                data-testid="csv-parse-error-fallback-select"
+                disabled={!editable}
+                value={currentParseErrorFallback}
+                onChange={(e) =>
+                  updateCsvMaskParams({
+                    on_parse_error: e.target.value as ParseErrorFallback,
+                  })
                 }
                 className="mt-1 w-full rounded-md px-2.5 py-1.5 text-xs"
               >
