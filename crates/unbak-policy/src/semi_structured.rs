@@ -75,6 +75,8 @@ pub enum SemiStructuredLeafAction {
     XmlMask,
     /// Nested `regex_mask` (always forbidden inside a semi-structured mask).
     RegexMask,
+    /// Substring or regex find-and-replace (`find_and_replace`).
+    FindAndReplace,
     /// Two-pass `categorical` frequency resampling (forbidden inside a semi-structured mask).
     Categorical,
     /// Single-pass `custom_categorical` weighted sampling.
@@ -85,6 +87,10 @@ pub enum SemiStructuredLeafAction {
     RandomNumber,
     /// Cross-column `template` composition (forbidden as a semi-structured leaf action).
     Template,
+    /// Cross-column `algebraic` numeric formula (forbidden as a semi-structured leaf action).
+    Algebraic,
+    /// Cross-table `cross_table_sum` rollup (forbidden as a semi-structured leaf action).
+    CrossTableSum,
 }
 
 impl SemiStructuredLeafAction {
@@ -107,11 +113,14 @@ impl SemiStructuredLeafAction {
             Self::JsonMask => "json_mask",
             Self::XmlMask => "xml_mask",
             Self::RegexMask => "regex_mask",
+            Self::FindAndReplace => "find_and_replace",
             Self::Categorical => "categorical",
             Self::CustomCategorical => "custom_categorical",
             Self::SequentialInteger => "sequential_integer",
             Self::RandomNumber => "random_number",
             Self::Template => "template",
+            Self::Algebraic => "algebraic",
+            Self::CrossTableSum => "cross_table_sum",
         }
     }
 
@@ -147,11 +156,14 @@ impl From<&ColumnRule> for SemiStructuredLeafAction {
             ColumnRule::JsonMask { .. } => Self::JsonMask,
             ColumnRule::XmlMask { .. } => Self::XmlMask,
             ColumnRule::RegexMask { .. } => Self::RegexMask,
+            ColumnRule::FindAndReplace { .. } => Self::FindAndReplace,
             ColumnRule::Categorical { .. } => Self::Categorical,
             ColumnRule::CustomCategorical { .. } => Self::CustomCategorical,
             ColumnRule::SequentialInteger { .. } => Self::SequentialInteger,
             ColumnRule::RandomNumber { .. } => Self::RandomNumber,
             ColumnRule::Template { .. } => Self::Template,
+            ColumnRule::Algebraic { .. } => Self::Algebraic,
+            ColumnRule::CrossTableSum { .. } => Self::CrossTableSum,
         }
     }
 }
@@ -398,7 +410,12 @@ pub fn validate_semi_structured_path_entry(
             index,
         });
     }
-    if matches!(action, SemiStructuredLeafAction::Template) {
+    if matches!(
+        action,
+        SemiStructuredLeafAction::Template
+            | SemiStructuredLeafAction::Algebraic
+            | SemiStructuredLeafAction::CrossTableSum
+    ) {
         return Err(SemiStructuredValidationError::NestedTemplateForbidden {
             outer_format: format,
             index,
@@ -485,7 +502,8 @@ pub(crate) const fn is_lower_env_leaf_action_forbidden(
             SemiStructuredLeafAction::Keep
             | SemiStructuredLeafAction::Cast
             | SemiStructuredLeafAction::Generalize
-            | SemiStructuredLeafAction::Noise => true,
+            | SemiStructuredLeafAction::Noise
+            | SemiStructuredLeafAction::FindAndReplace => true,
             SemiStructuredLeafAction::Redact { keep_last } => {
                 keep_last > MAX_LOWER_ENV_PHI_DIRECT_KEEP_LAST
             }
@@ -498,6 +516,7 @@ pub(crate) const fn is_lower_env_leaf_action_forbidden(
                 | SemiStructuredLeafAction::Redact { .. }
                 | SemiStructuredLeafAction::Generalize
                 | SemiStructuredLeafAction::Noise
+                | SemiStructuredLeafAction::FindAndReplace
         ),
         ClassificationLabel::PhiQuasi
         | ClassificationLabel::Pii

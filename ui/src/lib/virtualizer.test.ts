@@ -1,6 +1,6 @@
 import { Virtualizer, type Rect } from '@tanstack/react-virtual';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { observeElementRectWithFallback } from './virtualizer';
+import { observeElementRectWithFallback, observeWindowRectWithFallback } from './virtualizer';
 
 function makeElementWithRect(width: number, height: number): HTMLDivElement {
   const element = document.createElement('div');
@@ -194,5 +194,64 @@ describe('observeElementRectWithFallback', () => {
     expect(cleanup).toBeTypeOf('function');
     cleanup?.();
     expect(record?.disconnected).toBe(true);
+  });
+});
+
+describe('observeWindowRectWithFallback', () => {
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  function makeWindowVirtualizer(
+    win: Window | null,
+    initialRect?: Rect,
+  ): Virtualizer<Window, HTMLElement> {
+    const instance = new Virtualizer<Window, HTMLElement>({
+      count: 0,
+      getScrollElement: () => win,
+      estimateSize: () => 220,
+      scrollToFn: () => undefined,
+      observeElementRect: observeWindowRectWithFallback,
+      observeElementOffset: () => undefined,
+      initialRect,
+    });
+    instance.scrollElement = win;
+    return instance;
+  }
+
+  it('returns early when scrollElement is null', () => {
+    const cb = vi.fn<(rect: Rect) => void>();
+    const instance = makeWindowVirtualizer(null, { width: 1024, height: 768 });
+
+    const cleanup = observeWindowRectWithFallback(instance, cb);
+
+    expect(cleanup).toBeUndefined();
+    expect(cb).not.toHaveBeenCalled();
+  });
+
+  it('falls back per axis to initialRect when window dimensions are non-positive and updates on resize', () => {
+    const cb = vi.fn<(rect: Rect) => void>();
+    let innerWidth = 0;
+    let innerHeight = 0;
+    vi.spyOn(window, 'innerWidth', 'get').mockImplementation(() => innerWidth);
+    vi.spyOn(window, 'innerHeight', 'get').mockImplementation(() => innerHeight);
+
+    const instance = makeWindowVirtualizer(window, { width: 1024, height: 768 });
+    const cleanup = observeWindowRectWithFallback(instance, cb);
+
+    expect(cb).toHaveBeenCalledTimes(1);
+    expect(cb).toHaveBeenLastCalledWith({ width: 1024, height: 768 });
+
+    innerWidth = 1280;
+    innerHeight = 900;
+    window.dispatchEvent(new Event('resize'));
+
+    expect(cb).toHaveBeenCalledTimes(2);
+    expect(cb).toHaveBeenLastCalledWith({ width: 1280, height: 900 });
+
+    cleanup?.();
+    innerWidth = 800;
+    window.dispatchEvent(new Event('resize'));
+    expect(cb).toHaveBeenCalledTimes(2);
   });
 });

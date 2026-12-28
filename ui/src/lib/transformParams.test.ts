@@ -138,6 +138,36 @@ describe('transformParams helpers', () => {
     expect(formatColumnActionLabel('json_mask')).toBe('JSON mask');
     expect(formatColumnActionLabel('xml_mask')).toBe('XML mask');
     expect(formatColumnActionLabel('regex_mask')).toBe('Regex mask');
+    expect(formatColumnActionLabel('find_and_replace')).toBe('Find and Replace');
+
+    expect(
+      sanitizeTransformParamsForAction('find_and_replace', {
+        find: 'prod.example.test',
+        replace: 'staging.example.test',
+        use_regex: false,
+        scale: 5,
+      }),
+    ).toEqual({
+      find: 'prod.example.test',
+      replace: 'staging.example.test',
+      use_regex: false,
+    });
+    expect(seedTransformParamsForAction('find_and_replace', null)).toEqual({
+      find: '',
+      replace: '',
+      use_regex: false,
+    });
+    expect(
+      summarizeColumnParams({
+        column: 'webhook_url',
+        action: 'find_and_replace',
+        transform_params: {
+          find: 'prod.example.test',
+          replace: 'staging.example.test',
+          use_regex: false,
+        },
+      }),
+    ).toBe('"prod.example.test" → "staging.example.test" · literal');
 
     for (const action of POLICY_COLUMN_ACTIONS) {
       const label = formatColumnActionLabel(action);

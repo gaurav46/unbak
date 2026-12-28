@@ -634,6 +634,74 @@ impl NullReferenceBehavior {
     }
 }
 
+/// Behavior when a sibling column referenced by [`ColumnRule::Algebraic`] evaluates to `NULL`
+/// on a row.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AlgebraicNullPolicy {
+    /// Propagate `NULL`: emit `NULL` when any referenced sibling column is `NULL` (default).
+    #[default]
+    PropagateNull,
+    /// Substitute `0` for `NULL` sibling column values before evaluating the formula.
+    Zero,
+}
+
+impl AlgebraicNullPolicy {
+    /// Canonical `snake_case` wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::PropagateNull => "propagate_null",
+            Self::Zero => "zero",
+        }
+    }
+}
+
+/// Behavior when a [`ColumnRule::Algebraic`] division encounters a zero divisor on a row.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DivisionByZeroBehavior {
+    /// Emit `NULL` for rows where a division by zero occurs (default).
+    #[default]
+    Null,
+    /// Fail the batch with a structured error (never embedding raw cell values).
+    Error,
+}
+
+impl DivisionByZeroBehavior {
+    /// Canonical `snake_case` wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Null => "null",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Fallback value emitted by [`ColumnRule::CrossTableSum`] when a parent key has zero matching
+/// non-null child rows.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EmptyGroupFallback {
+    /// Emit `0` (or `0.00` at the target decimal scale) when a parent has no matching child rows (default).
+    #[default]
+    Zero,
+    /// Emit `NULL` when a parent has no matching child rows.
+    Null,
+}
+
+impl EmptyGroupFallback {
+    /// Canonical `snake_case` wire representation.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Zero => "zero",
+            Self::Null => "null",
+        }
+    }
+}
+
 /// A single path-targeted sub-rule inside [`ColumnRule::JsonMask`] or [`ColumnRule::XmlMask`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PathMaskRule {
@@ -757,6 +825,23 @@ pub enum ColumnRule {
         /// Fallback applied when no regex pattern matches a non-null cell.
         #[serde(default)]
         on_no_match: NoMatchFallback,
+    },
+    /// Replace all non-overlapping occurrences of a literal substring or linear-time regular
+    /// expression while leaving unmatched rows and `NULL` cells intact.
+    ///
+    /// Forbidden on `phi.direct`, `free_text_possible_phi`, and `secret` columns in `lower-env`
+    /// because unmatched cells pass through unchanged.
+    FindAndReplace {
+        /// Non-empty literal substring or regular expression pattern to search for.
+        find: String,
+        /// Replacement string (may be empty to delete matched substrings; treated literally even
+        /// when `use_regex` is `true`).
+        #[serde(default)]
+        replace: String,
+        /// Interpret `find` as a linear-time Rust `regex` pattern when `true`, or a literal
+        /// substring when `false` (default: `false`).
+        #[serde(default)]
+        use_regex: bool,
     },
     /// Numeric perturbation (`additive` or `multiplicative`) preserving realistic distributions
     /// on integer, floating-point, and `Decimal` columns.
@@ -916,6 +1001,45 @@ pub enum ColumnRule {
         /// (`empty` or `propagate_null`, default: `empty`).
         #[serde(default)]
         on_null_reference: NullReferenceBehavior,
+    },
+    /// Compute a numeric column from transformed sibling numeric columns in the same row using
+    /// a safe arithmetic expression (`+`, `-`, `*`, `/`, unary `-`, parentheses).
+    Algebraic {
+        /// Arithmetic expression referencing sibling numeric columns (e.g. `"subtotal + tax - discount"`).
+        expression: String,
+        /// Preserve existing `NULL` values in the target column when `true` (default: `true`);
+        /// evaluate the expression even when the target cell is `NULL` when `false`.
+        #[serde(default = "default_true")]
+        preserve_nulls: bool,
+        /// Behavior when a referenced sibling column's transformed value is `NULL` on a row
+        /// (`propagate_null` or `zero`, default: `propagate_null`).
+        #[serde(default)]
+        on_null_reference: AlgebraicNullPolicy,
+        /// Behavior when division by zero occurs on a row (`null` or `error`, default: `null`).
+        #[serde(default)]
+        on_divide_by_zero: DivisionByZeroBehavior,
+    },
+    /// Recompute a parent numeric rollup column as the exact sum of masked child numeric rows
+    /// joined by foreign key and primary key across execution waves.
+    CrossTableSum {
+        /// Child table whose masked numeric column is accumulated.
+        #[serde(with = "table_id_serde")]
+        child_table: TableId,
+        /// Numeric column on `child_table` whose masked values are summed.
+        child_column: String,
+        /// Ordered foreign-key columns on `child_table`.
+        child_key_columns: Vec<String>,
+        /// Ordered key columns on this parent table matching `child_key_columns`.
+        parent_key_columns: Vec<String>,
+        /// Optional named physical or virtual foreign-key constraint.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        foreign_key_name: Option<String>,
+        /// Fallback when a parent key has zero matching non-null child rows (`zero` or `null`, default: `zero`).
+        #[serde(default)]
+        on_empty_group: EmptyGroupFallback,
+        /// Preserve existing `NULL` values in the target column when `true` (default: `false`).
+        #[serde(default)]
+        preserve_nulls: bool,
     },
 }
 
