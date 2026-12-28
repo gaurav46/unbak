@@ -255,13 +255,24 @@ export function DataUsageScreen({
         : null,
     [activePipelineId, pipelinesQuery.data],
   );
+  const matchedSummaryPipelineName = useMemo(
+    () =>
+      activePipelineId
+        ? (summary?.pipelines.find((p) => p.pipeline_id === activePipelineId)?.pipeline_name ??
+          null)
+        : null,
+    [activePipelineId, summary?.pipelines],
+  );
   const isPipelineUnmatched = Boolean(activePipelineId) && matchedCatalogPipeline === null;
   const resolvedActivePipelineLabel = useMemo(() => {
     if (!activePipelineId) return null;
     if (matchedCatalogPipeline) return matchedCatalogPipeline.name;
-    const summaryMatch = summary?.pipelines.find((p) => p.pipeline_id === activePipelineId);
-    return summaryMatch?.pipeline_name ?? activePipelineId;
-  }, [activePipelineId, matchedCatalogPipeline, summary?.pipelines]);
+    return matchedSummaryPipelineName ?? activePipelineId;
+  }, [activePipelineId, matchedCatalogPipeline, matchedSummaryPipelineName]);
+  const fallbackPipelineOptionLabel =
+    pipelinesQuery.isPending && !hasPipelinesError
+      ? (matchedSummaryPipelineName ?? 'Loading pipeline…')
+      : resolvedActivePipelineLabel;
   const showPipelineChip =
     Boolean(activePipelineId) &&
     (hasPipelinesError || (!pipelinesQuery.isPending && isPipelineUnmatched));
@@ -1124,7 +1135,7 @@ export function DataUsageScreen({
             >
               <option value="">All pipelines</option>
               {isPipelineUnmatched && (
-                <option value={activePipelineId}>{resolvedActivePipelineLabel}</option>
+                <option value={activePipelineId}>{fallbackPipelineOptionLabel}</option>
               )}
               {(pipelinesQuery.data ?? []).map((p) => (
                 <option key={p.id} value={p.id}>

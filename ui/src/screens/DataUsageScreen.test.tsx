@@ -1190,8 +1190,10 @@ describe('DataUsageScreen', () => {
     const { unmount } = renderAppAs('casey.admin');
 
     const pipelineSelect = await screen.findByTestId('usage-pipeline-filter');
-    expect(pipelineSelect).toHaveValue('pipe-deleted-99');
-    expect(within(pipelineSelect).getByRole('option', { name: 'pipe-deleted-99' })).toBeTruthy();
+    await waitFor(() => {
+      expect(pipelineSelect).toHaveValue('pipe-deleted-99');
+      expect(within(pipelineSelect).getByRole('option', { name: 'pipe-deleted-99' })).toBeTruthy();
+    });
 
     expect(await screen.findByTestId('usage-filter-chip-pipeline')).toHaveTextContent(
       'Pipeline: pipe-deleted-99',
@@ -1243,5 +1245,135 @@ describe('DataUsageScreen', () => {
     });
     expect(window.location.search).toBe('');
     expect(failedSelect).toHaveFocus();
+  });
+
+  it('does not leak previous window KPI totals or breakdown rows when switching between 7d, 90d, and custom date windows', async () => {
+    const user = userEvent.setup();
+    let requestCount = 0;
+    let release90d: (() => void) | null = null;
+    let releaseCustom: (() => void) | null = null;
+    let release7d: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, async () => {
+        requestCount += 1;
+        if (requestCount === 1) {
+          return HttpResponse.json(SAMPLE_SUMMARY);
+        }
+        if (requestCount === 2) {
+          await new Promise<void>((resolve) => {
+            release90d = resolve;
+          });
+          return HttpResponse.json({
+            ...SAMPLE_SUMMARY,
+            total_runs: 90,
+            rows_in: 90_000_000,
+          });
+        }
+        if (requestCount === 3) {
+          await new Promise<void>((resolve) => {
+            releaseCustom = resolve;
+          });
+          return HttpResponse.json({
+            ...SAMPLE_SUMMARY,
+            total_runs: 42,
+            rows_in: 42_000,
+          });
+        }
+        await new Promise<void>((resolve) => {
+          release7d = resolve;
+        });
+        return HttpResponse.json({
+          ...SAMPLE_SUMMARY,
+          total_runs: 7,
+          rows_in: 7_000,
+        });
+      }),
+    );
+
+    renderAppAs('casey.admin', 'usage');
+    expect(await screen.findByTestId('usage-metric-rows-in')).toHaveTextContent('12,450,000');
+
+    // Switch 30d -> 90d: previous 30d KPI totals and rows must not leak while 90d is loading.
+    await user.click(screen.getByTestId('usage-range-90d'));
+    await waitFor(() => {
+      expect(release90d).not.toBeNull();
+    });
+    expect(screen.queryByTestId('usage-metric-rows-in')).not.toBeInTheDocument();
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+
+    release90d!();
+    expect(await screen.findByTestId('usage-metric-rows-in')).toHaveTextContent('90,000,000');
+
+    // Switch 90d -> custom: previous 90d KPI totals and rows must not leak while custom is loading.
+    await user.click(screen.getByTestId('usage-range-custom'));
+    await waitFor(() => {
+      expect(releaseCustom).not.toBeNull();
+    });
+    expect(screen.queryByTestId('usage-metric-rows-in')).not.toBeInTheDocument();
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+
+    releaseCustom!();
+    expect(await screen.findByTestId('usage-metric-rows-in')).toHaveTextContent('42,000');
+
+    // Switch custom -> 7d: previous custom KPI totals and rows must not leak while 7d is loading.
+    await user.click(screen.getByTestId('usage-range-7d'));
+    await waitFor(() => {
+      expect(release7d).not.toBeNull();
+    });
+    expect(screen.queryByTestId('usage-metric-rows-in')).not.toBeInTheDocument();
+    expect(screen.queryByRole('table')).not.toBeInTheDocument();
+
+    release7d!();
+    expect(await screen.findByTestId('usage-metric-rows-in')).toHaveTextContent('7,000');
+  });
+
+  it('does not flash raw activePipelineId in the fallback select option while pipelinesQuery is pending', async () => {
+    let releasePipelines: (() => void) | null = null;
+    let releaseUsage: (() => void) | null = null;
+
+    server.use(
+      http.get(`${API_BASE}/usage/summary`, async () => {
+        await new Promise<void>((resolve) => {
+          releaseUsage = resolve;
+        });
+        return HttpResponse.json(SAMPLE_SUMMARY);
+      }),
+      http.get(`${API_BASE}/pipelines`, async () => {
+        await new Promise<void>((resolve) => {
+          releasePipelines = resolve;
+        });
+        return HttpResponse.json([{ id: 'pipe-1', name: 'prod-orders-nightly' }]);
+      }),
+    );
+
+    renderStandaloneUsage({ pipelineId: 'pipe-1' });
+
+    const pipelineSelect = await screen.findByTestId('usage-pipeline-filter');
+    await waitFor(() => {
+      expect(releasePipelines).not.toBeNull();
+      expect(releaseUsage).not.toBeNull();
+    });
+
+    // While pipelinesQuery is pending (and before summary resolves), show a neutral loading option
+    // instead of flashing the raw pipeline ID or falling back to "All pipelines".
+    expect(pipelineSelect).toHaveValue('pipe-1');
+    expect(within(pipelineSelect).getByRole('option', { name: 'Loading pipeline…' })).toBeTruthy();
+    expect(
+      within(pipelineSelect).queryByRole('option', { name: 'pipe-1' }),
+    ).not.toBeInTheDocument();
+
+    releasePipelines!();
+    releaseUsage!();
+
+    await waitFor(() => {
+      expect(
+        within(pipelineSelect).getByRole('option', { name: 'prod-orders-nightly' }),
+      ).toBeTruthy();
+    });
+    expect(pipelineSelect).toHaveValue('pipe-1');
+    expect(
+      within(pipelineSelect).queryByRole('option', { name: 'Loading pipeline…' }),
+    ).not.toBeInTheDocument();
   });
 });

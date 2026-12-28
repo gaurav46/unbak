@@ -2755,7 +2755,11 @@ function compactUsageQuery(filters?: UsageQueryFilters): UsageQueryFilters | und
   return Object.keys(out).length > 0 ? out : undefined;
 }
 
+const USAGE_PRESET_DAY_MS = 24 * 60 * 60 * 1000;
+
 function extractUsageQueryKeyScope(queryKey: readonly unknown[] | undefined): {
+  from?: string;
+  to?: string;
   pipeline_id?: string;
   connection_id?: string;
   sink_id?: string;
@@ -2765,6 +2769,8 @@ function extractUsageQueryKeyScope(queryKey: readonly unknown[] | undefined): {
   if (typeof raw !== 'object' || raw === null) {
     return { include_non_committed: false };
   }
+  const from = 'from' in raw && typeof raw.from === 'string' ? raw.from : undefined;
+  const to = 'to' in raw && typeof raw.to === 'string' ? raw.to : undefined;
   const pipeline_id =
     'pipeline_id' in raw && typeof raw.pipeline_id === 'string' ? raw.pipeline_id : undefined;
   const connection_id =
@@ -2772,7 +2778,40 @@ function extractUsageQueryKeyScope(queryKey: readonly unknown[] | undefined): {
   const sink_id = 'sink_id' in raw && typeof raw.sink_id === 'string' ? raw.sink_id : undefined;
   const include_non_committed =
     'include_non_committed' in raw && raw.include_non_committed === true;
-  return { pipeline_id, connection_id, sink_id, include_non_committed };
+  return { from, to, pipeline_id, connection_id, sink_id, include_non_committed };
+}
+
+function isSameUsageDateWindow(
+  prev: { from?: string; to?: string },
+  next: { from?: string; to?: string } | undefined,
+): boolean {
+  if (prev.from === next?.from && prev.to === next?.to) {
+    return true;
+  }
+  if (!prev.from || !prev.to || !next?.from || !next?.to) {
+    return false;
+  }
+  const prevFromMs = Date.parse(prev.from);
+  const prevToMs = Date.parse(prev.to);
+  const nextFromMs = Date.parse(next.from);
+  const nextToMs = Date.parse(next.to);
+  if (
+    Number.isNaN(prevFromMs) ||
+    Number.isNaN(prevToMs) ||
+    Number.isNaN(nextFromMs) ||
+    Number.isNaN(nextToMs)
+  ) {
+    return false;
+  }
+  const prevSpanMs = prevToMs - prevFromMs;
+  const nextSpanMs = nextToMs - nextFromMs;
+  return (
+    prevSpanMs > 0 &&
+    prevSpanMs === nextSpanMs &&
+    prevSpanMs % USAGE_PRESET_DAY_MS === 0 &&
+    nextToMs > prevFromMs &&
+    prevToMs > nextFromMs
+  );
 }
 
 type UsageSummaryApiResponse = Awaited<ReturnType<typeof apiCall<'/usage/summary', 'get'>>>;
@@ -2787,11 +2826,12 @@ export function useUsageSummary(filters?: UsageQueryFilters, options?: { enabled
       }
       const prev = extractUsageQueryKeyScope(previousQuery?.queryKey);
       const sameScope =
+        isSameUsageDateWindow(prev, compact) &&
         prev.pipeline_id === compact?.pipeline_id &&
         prev.connection_id === compact?.connection_id &&
         prev.sink_id === compact?.sink_id &&
         prev.include_non_committed === Boolean(compact?.include_non_committed);
-      return sameScope ? keepPreviousData(previousData) : undefined;
+      return sameScope ? previousData : undefined;
     },
     queryFn: ({ signal }) =>
       apiCall('get', '/usage/summary', {
