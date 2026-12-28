@@ -14,6 +14,8 @@ export interface LiveStatusAction {
 }
 
 export interface LiveStatusRegionProps {
+  /** Optional `id` forwarded to the persistent `role="status"` element (e.g. for `aria-describedby`). */
+  id?: string;
   /** Current status or error message. Pass `null` or `""` when idle. */
   message: string | null;
   /** Visual and semantic tone. `'error'` uses `role="alert"`; others use `role="status"`. */
@@ -107,6 +109,7 @@ function ToneIcon({ tone }: { tone: LiveStatusTone }) {
  * collide with concurrent WebSocket notifications.
  */
 export function LiveStatusRegion({
+  id,
   message,
   tone = 'success',
   variant = 'banner',
@@ -213,6 +216,7 @@ export function LiveStatusRegion({
         <div className={politeMessage ? politeContentClass : undefined}>
           {politeMessage && resolvedIcon}
           <div
+            id={id}
             ref={statusRef}
             tabIndex={statusRef ? -1 : undefined}
             role="status"

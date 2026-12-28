@@ -289,7 +289,8 @@ describe('NumericRuleDrawer', () => {
 
     const dialog = screen.getByRole('dialog', { name: /Discard numeric rule changes\?/i });
     const applyAndCloseBtn = within(dialog).getByRole('button', { name: /Apply and close/i });
-    expect(applyAndCloseBtn).toBeDisabled();
+    expect(applyAndCloseBtn).toHaveAttribute('aria-disabled', 'true');
+    expect(applyAndCloseBtn).not.toBeDisabled();
     expect(applyAndCloseBtn).toHaveAccessibleDescription(/Unexpected end of expression\./i);
     expect(
       within(dialog).getAllByText(/Unexpected end of expression\./i).length,
@@ -332,11 +333,15 @@ describe('NumericRuleDrawer', () => {
     expect(crossTableTab).toHaveAttribute('tabindex', '0');
     expect(algebraicTab).toHaveAttribute('aria-selected', 'false');
     expect(algebraicTab).toHaveAttribute('tabindex', '-1');
-    expect(algebraicTab).not.toHaveAttribute('aria-controls');
 
     const initialPanel = screen.getByRole('tabpanel');
     expect(initialPanel).toHaveAttribute('aria-labelledby', crossTableTab.id);
     expect(crossTableTab).toHaveAttribute('aria-controls', initialPanel.id);
+    const hiddenAlgebraicPanel = document.getElementById(
+      algebraicTab.getAttribute('aria-controls')!,
+    );
+    expect(hiddenAlgebraicPanel).toHaveAttribute('role', 'tabpanel');
+    expect(hiddenAlgebraicPanel).toHaveAttribute('hidden');
 
     // ArrowRight -> Algebraic
     crossTableTab.focus();
@@ -346,11 +351,15 @@ describe('NumericRuleDrawer', () => {
     expect(algebraicTab).toHaveAttribute('tabindex', '0');
     expect(crossTableTab).toHaveAttribute('aria-selected', 'false');
     expect(crossTableTab).toHaveAttribute('tabindex', '-1');
-    expect(crossTableTab).not.toHaveAttribute('aria-controls');
 
     const algebraicPanel = screen.getByRole('tabpanel');
     expect(algebraicPanel).toHaveAttribute('aria-labelledby', algebraicTab.id);
     expect(algebraicTab).toHaveAttribute('aria-controls', algebraicPanel.id);
+    const hiddenCrossTablePanel = document.getElementById(
+      crossTableTab.getAttribute('aria-controls')!,
+    );
+    expect(hiddenCrossTablePanel).toHaveAttribute('role', 'tabpanel');
+    expect(hiddenCrossTablePanel).toHaveAttribute('hidden');
 
     // ArrowLeft -> Cross-Table Sum
     fireEvent.keyDown(algebraicTab, { key: 'ArrowLeft' });
