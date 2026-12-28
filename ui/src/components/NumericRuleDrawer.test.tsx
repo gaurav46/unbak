@@ -1,10 +1,45 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
-import { describe, expect, it, vi } from 'vitest';
-import type { CatalogTable, PolicyColumnRule, PolicyTableRule } from '../api/types';
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { previewPolicyColumns } from '../api/hooks';
+import type {
+  CatalogTable,
+  PolicyColumnRule,
+  PolicyPreviewResponse,
+  PolicyTableRule,
+  PolicyVirtualForeignKey,
+} from '../api/types';
 import { NumericRuleDrawer } from './NumericRuleDrawer';
 
 vi.mock('../api/hooks', () => ({
-  previewPolicyColumns: vi.fn().mockResolvedValue({
+  previewPolicyColumns: vi.fn(),
+}));
+
+function makePreviewResponse(
+  overrides: Partial<PolicyPreviewResponse> = {},
+): PolicyPreviewResponse {
+  return {
+    policy_id: 'pol-1',
+    snapshot_id: 'snap-1',
+    schema_name: 'dbo',
+    table_name: 'customers',
+    sample_source: 'catalog_masked',
+    audit_entry_id: null,
+    total_cached_rows: 10,
+    matched_rows: 1,
+    columns: [
+      {
+        column: 'total_sales',
+        action: 'cross_table_sum',
+        classification: 'pii',
+        dropped: false,
+        key_name: null,
+        logical_type: 'Decimal(12,2)',
+        sample_source: 'catalog_masked',
+        samples: [{ input: '999.99', output: '1,284.50' }],
+        warnings: [],
+      },
+    ],
     rows: [
       {
         row_index: 0,
@@ -15,8 +50,13 @@ vi.mock('../api/hooks', () => ({
         },
       },
     ],
-  }),
-}));
+    ...overrides,
+  };
+}
+
+beforeEach(() => {
+  vi.mocked(previewPolicyColumns).mockReset().mockResolvedValue(makePreviewResponse());
+});
 
 const customersTable: PolicyTableRule = {
   schema_name: 'dbo',

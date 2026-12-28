@@ -28,6 +28,7 @@ import type {
 } from '../api/types';
 import {
   isNumericColumnType,
+  resolveColumnOutputType,
   validateAlgebraicExpression,
   validateCrossTableSumConfig,
 } from '../lib/algebraicParser';
@@ -124,23 +125,29 @@ function getChildNumericColumns(
         const rule = ruleByCol.get(c.name);
         if (!rule || rule.action === 'drop') return false;
         if (targetChildKeyColumns.includes(c.name) && c.is_primary_key) return false;
-        return isNumericColumnType(c.logical_type || c.native_type);
+        return isNumericColumnType(resolveColumnOutputType(rule, c));
       })
       .map((c) => {
         const rule = ruleByCol.get(c.name)!;
+        const outputType = resolveColumnOutputType(rule, c);
         return {
           name: c.name,
-          typeLabel: (c.native_type || c.logical_type || 'NUMERIC').toUpperCase(),
+          typeLabel: (outputType || c.native_type || c.logical_type || 'NUMERIC').toUpperCase(),
           ruleLabel: formatColumnActionLabel(rule.action),
         };
       });
   }
 
   return childPolicy.columns
-    .filter((c) => c.action !== 'drop')
+    .filter((c) => {
+      if (c.action === 'drop') return false;
+      const outputType = resolveColumnOutputType(c, null);
+      if (outputType && !isNumericColumnType(outputType)) return false;
+      return true;
+    })
     .map((c) => ({
       name: c.column,
-      typeLabel: 'NUMERIC',
+      typeLabel: (resolveColumnOutputType(c, null) || 'NUMERIC').toUpperCase(),
       ruleLabel: formatColumnActionLabel(c.action),
     }));
 }

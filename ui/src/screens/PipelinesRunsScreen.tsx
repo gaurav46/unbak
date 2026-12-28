@@ -3120,7 +3120,6 @@ const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
     overscan: PIPELINE_GRID_OVERSCAN,
     gap: PIPELINE_GRID_ROW_GAP_PX,
     scrollMargin,
-    rangeExtractor,
   });
 
   useLayoutEffect(() => {
