@@ -217,18 +217,24 @@ describe('QueryBackedSelect', () => {
     );
     expect(container.querySelectorAll('#signing-secret-select')).toHaveLength(1);
 
-    // Error with fallbackContent carrying the same id: renders fallbackContent only (no duplicate id).
+    // Error with fallbackContent carrying the same id: renders fallbackContent only (no duplicate id) and applies errorId to the alert banner.
     rerender(
       <div>
         <label htmlFor="signing-secret-select">Signing secret</label>
         <QueryBackedSelect
           id="signing-secret-select"
+          errorId="signing-secret-select-error"
           isLoading={false}
           error={new Error('Key service down')}
           onRetry={onRetry}
           errorTitle="Could not load signing secrets"
           fallbackContent={
-            <input id="signing-secret-select" type="text" defaultValue="sec-existing" />
+            <input
+              id="signing-secret-select"
+              aria-describedby="signing-secret-hint signing-secret-select-error"
+              type="text"
+              defaultValue="sec-existing"
+            />
           }
         >
           <option value="">None</option>
@@ -239,6 +245,11 @@ describe('QueryBackedSelect', () => {
     const fallbackInput = screen.getByLabelText('Signing secret');
     expect(fallbackInput.tagName).toBe('INPUT');
     expect(fallbackInput).toHaveValue('sec-existing');
+    expect(fallbackInput).toHaveAttribute(
+      'aria-describedby',
+      'signing-secret-hint signing-secret-select-error',
+    );
+    expect(screen.getByRole('alert')).toHaveAttribute('id', 'signing-secret-select-error');
     expect(container.querySelectorAll('#signing-secret-select')).toHaveLength(1);
     await user.click(screen.getByRole('button', { name: 'Retry' }));
     expect(onRetry).toHaveBeenCalledTimes(1);

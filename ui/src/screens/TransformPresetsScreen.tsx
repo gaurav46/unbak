@@ -1857,24 +1857,22 @@ export function TransformPresetsScreen({
         </FormField>
 
         {actionSupportsKeyName(draftAction, draftParams) && (
-          <div className="space-y-1">
-            <KeyReferenceField
-              label="Logical key name (optional)"
-              emptyOptionLabel="No default key (use policy/column key)"
-              placeholder="e.g. patient-token-key"
-              value={draftKeyName}
-              tokenizationKeys={tokenizationKeys}
-              canReadKeys={canReadKeys}
-              keysQueryStatus={keysQueryStatus}
-              editable={true}
-              onChange={setDraftKeyName}
-            />
-            {draftParams?.consistent === true && (
-              <p className="text-[11px] text-slate-500">
-                Preserved when Consistent mode is enabled
-              </p>
-            )}
-          </div>
+          <KeyReferenceField
+            label="Logical key name (optional)"
+            emptyOptionLabel="No default key (use policy/column key)"
+            placeholder="e.g. patient-token-key"
+            value={draftKeyName}
+            tokenizationKeys={tokenizationKeys}
+            canReadKeys={canReadKeys}
+            keysQueryStatus={keysQueryStatus}
+            editable={true}
+            hint={
+              draftParams?.consistent === true
+                ? 'Preserved when Consistent mode is enabled'
+                : undefined
+            }
+            onChange={setDraftKeyName}
+          />
         )}
 
         <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3.5">

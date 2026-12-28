@@ -1914,4 +1914,40 @@ describe('TransformPresetsScreen', () => {
       include_overrides: false,
     });
   });
+
+  it('links consistent-mode hint to KeyReferenceField via aria-describedby only when Consistent mode is enabled', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'presets');
+
+    await screen.findByRole('button', { name: /Clinical Patient Token/i });
+    await user.click(screen.getByRole('button', { name: /new preset/i }));
+    const dialog = await screen.findByRole('dialog');
+
+    await user.selectOptions(
+      within(dialog).getByLabelText(/transform action/i),
+      'character_scramble',
+    );
+
+    // Consistent mode starts disabled: no key field yet until Consistent mode is toggled on.
+    const consistentCheckbox = within(dialog).getByRole('checkbox', { name: /consistent/i });
+    expect(consistentCheckbox).not.toBeChecked();
+    await user.click(consistentCheckbox);
+    expect(consistentCheckbox).toBeChecked();
+
+    const keyControl = await within(dialog).findByLabelText(/logical key name \(optional\)/i);
+    const hint = within(dialog).getByText('Preserved when Consistent mode is enabled');
+    expect(hint.id).toBeTruthy();
+    expect(keyControl).toHaveAttribute('aria-describedby', hint.id);
+    expect(keyControl).toHaveAccessibleDescription('Preserved when Consistent mode is enabled');
+
+    // Switching to tokenize (where consistent is not enabled) keeps KeyReferenceField without a dangling hint ID.
+    await user.selectOptions(within(dialog).getByLabelText(/transform action/i), 'tokenize');
+    const tokenizeKeyControl = await within(dialog).findByLabelText(
+      /logical key name \(optional\)/i,
+    );
+    expect(
+      within(dialog).queryByText('Preserved when Consistent mode is enabled'),
+    ).not.toBeInTheDocument();
+    expect(tokenizeKeyControl).not.toHaveAttribute('aria-describedby');
+  });
 });
