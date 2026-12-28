@@ -534,7 +534,8 @@ describe('LeafTransformParamsEditor', () => {
       );
 
       // Select dropdown should include Keep, Categorical, and hidden columns, excluding self and redact.
-      const addSelect = screen.getByLabelText('Add partition column');
+      const addSelect = screen.getByRole('combobox', { name: 'Partition by' });
+      expect(addSelect).not.toHaveAttribute('aria-label');
       const optionValues = Array.from(addSelect.querySelectorAll('option')).map((o) =>
         o.getAttribute('value'),
       );
@@ -643,7 +644,7 @@ describe('LeafTransformParamsEditor', () => {
       expect(onChange).toHaveBeenLastCalledWith(null);
     });
 
-    it('restores focus to the next chip, previous chip, or Add partition column select on removal', async () => {
+    it('restores focus to the next chip, previous chip, or Partition by select on removal', async () => {
       const user = userEvent.setup();
       const columns: readonly TableColumnOption[] = [
         { name: 'diagnosis_code', dataType: 'utf8', action: 'categorical' },
@@ -695,9 +696,9 @@ describe('LeafTransformParamsEditor', () => {
         screen.getByRole('button', { name: 'Remove partition column age_band' }),
       );
 
-      // Removing the final remaining chip moves focus to the Add partition column select, not Close drawer or body.
+      // Removing the final remaining chip moves focus to the Partition by select, not Close drawer or body.
       await user.keyboard('{Enter}');
-      const addSelect = screen.getByLabelText('Add partition column');
+      const addSelect = screen.getByRole('combobox', { name: 'Partition by' });
       expect(document.activeElement).toBe(addSelect);
       expect(document.activeElement).not.toBe(screen.getByRole('button', { name: 'Close drawer' }));
       expect(document.activeElement).not.toBe(document.body);
@@ -726,6 +727,10 @@ describe('LeafTransformParamsEditor', () => {
           onChange={onChange}
         />,
       );
+
+      // Partition select exposes the visible "Partition by" label as its accessible name.
+      const partitionSelect = screen.getByRole('combobox', { name: 'Partition by' });
+      expect(partitionSelect).not.toHaveAttribute('aria-label');
 
       // Toggle Differential privacy ON.
       const dpSwitch = screen.getByRole('switch', { name: 'Differential privacy' });
@@ -1147,6 +1152,10 @@ describe('LeafTransformParamsEditor', () => {
       expect(chain).toHaveTextContent('2. triage_at');
       expect(chain).toHaveTextContent('3. discharged_at');
 
+      // Partition select exposes the visible "Partition by" label as its accessible name
+      const partitionSelect = screen.getByRole('combobox', { name: 'Partition by' });
+      expect(partitionSelect).not.toHaveAttribute('aria-label');
+
       // Observed partitions summary bar
       const summary = screen.getByTestId('partition-cardinality-preview');
       expect(summary).toHaveTextContent('14 / 1,000');
@@ -1194,7 +1203,79 @@ describe('LeafTransformParamsEditor', () => {
         />,
       );
 
-      expect(screen.getByRole('alert')).toHaveTextContent(/Stage order 1 is already used/i);
+      const conflictAlert = screen.getByRole('alert');
+      expect(conflictAlert).toHaveTextContent(/Stage order 1 is already used/i);
+      expect(conflictAlert.id).toMatch(/-duplicate-order-conflict$/);
+      expect(conflictAlert.querySelector('svg[aria-hidden="true"]')).not.toBeNull();
+
+      const orderInput = screen.getByLabelText('Stage order');
+      expect(orderInput).toHaveAttribute('aria-invalid', 'true');
+      expect(orderInput).toHaveAttribute('aria-describedby', conflictAlert.id);
+      expect(orderInput).toHaveAccessibleDescription(/Stage order 1 is already used/i);
+    });
+
+    it('keeps a persistent polite status region for pairingWarning and links active warnings via aria-describedby', async () => {
+      const user = userEvent.setup();
+
+      function EventTimestampsPairingHarness() {
+        const [params, setParams] = useState<TransformParams | null>(null);
+        return (
+          <LeafTransformParamsEditor
+            action="event_timestamps"
+            params={params}
+            editable
+            maxKeepLast={4}
+            draftSourceKey="event-ts-pairing"
+            tableColumns={[]}
+            currentColumnName="triage_at"
+            onChange={setParams}
+          />
+        );
+      }
+
+      render(<EventTimestampsPairingHarness />);
+
+      const groupInput = screen.getByLabelText('Sequence group');
+      const orderInput = screen.getByLabelText('Stage order');
+      const statusRegion = screen.getByRole('status');
+
+      // Persistent status region is mounted before any warning appears, and valid inputs do not reference it.
+      expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+      expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+      expect(statusRegion.id).toMatch(/-sequence-pairing-warning$/);
+      expect(statusRegion).toBeEmptyDOMElement();
+      expect(statusRegion).toHaveClass('sr-only');
+      expect(groupInput).not.toHaveAttribute('aria-describedby');
+      expect(orderInput).not.toHaveAttribute('aria-describedby');
+
+      // Entering Sequence group without Stage order updates the same persistent status node in place.
+      await user.type(groupInput, 'encounter_flow');
+      expect(screen.getByRole('status')).toBe(statusRegion);
+      expect(statusRegion).toHaveTextContent(/Enter a stage order/i);
+      expect(statusRegion).not.toHaveClass('sr-only');
+      expect(groupInput).toHaveAttribute('aria-describedby', statusRegion.id);
+      expect(orderInput).toHaveAttribute('aria-describedby', statusRegion.id);
+
+      // Completing Stage order clears the warning and removes aria-describedby linkage.
+      await user.type(orderInput, '2');
+      expect(screen.getByRole('status')).toBe(statusRegion);
+      expect(statusRegion).toBeEmptyDOMElement();
+      expect(statusRegion).toHaveClass('sr-only');
+      expect(groupInput).not.toHaveAttribute('aria-describedby');
+      expect(orderInput).not.toHaveAttribute('aria-describedby');
+
+      // Clearing Sequence group while Stage order is invalid merges sequenceOrderError and pairingWarning IDs.
+      await user.clear(groupInput);
+      await user.clear(orderInput);
+      await user.type(orderInput, '65536');
+      const orderErrorAlert = screen.getByRole('alert');
+      expect(orderErrorAlert).toHaveTextContent(/between 1 and 65535/i);
+      expect(statusRegion).toHaveTextContent(/Enter a sequence group name/i);
+      expect(groupInput).toHaveAttribute('aria-describedby', statusRegion.id);
+      expect(orderInput).toHaveAttribute(
+        'aria-describedby',
+        `${orderErrorAlert.id} ${statusRegion.id}`,
+      );
     });
 
     it('accepts stage order up to 65535 and rejects values above 65535', async () => {
@@ -1230,6 +1311,215 @@ describe('LeafTransformParamsEditor', () => {
       await user.clear(orderInput);
       await user.type(orderInput, '65536');
       expect(screen.getByRole('alert')).toHaveTextContent(/between 1 and 65535/i);
+    });
+
+    it('filters hidden, non-keep/categorical, and lower-env sensitive columns out of event_timestamps partition_by picker without (hidden) suffix', () => {
+      const columns: readonly TableColumnOption[] = [
+        { name: 'admitted_at', dataType: 'timestamp', action: 'event_timestamps' },
+        { name: 'department', dataType: 'utf8', action: 'keep', classification: 'public' },
+        { name: 'care_unit', dataType: 'utf8', action: 'categorical', classification: 'phi.quasi' },
+        { name: 'hidden_ward', dataType: 'utf8', classification: 'public' },
+        { name: 'dropped_flag', dataType: 'utf8', action: 'drop', classification: 'public' },
+        { name: 'patient_ssn', dataType: 'utf8', action: 'redact', classification: 'phi.direct' },
+        {
+          name: 'direct_phi_cat',
+          dataType: 'utf8',
+          action: 'categorical',
+          classification: 'phi.direct',
+        },
+        {
+          name: 'notes_cat',
+          dataType: 'utf8',
+          action: 'categorical',
+          classification: 'free_text_possible_phi',
+        },
+        {
+          name: 'api_secret_cat',
+          dataType: 'utf8',
+          action: 'categorical',
+          classification: 'secret',
+        },
+      ];
+
+      render(
+        <LeafTransformParamsEditor
+          action="event_timestamps"
+          params={{}}
+          editable
+          maxKeepLast={4}
+          environment="lower-env"
+          draftSourceKey="event-ts-lower-env-filter"
+          tableColumns={columns}
+          currentColumnName="admitted_at"
+          onChange={vi.fn()}
+        />,
+      );
+
+      const select = screen.getByLabelText<HTMLSelectElement>('Partition by');
+      const optionValues = Array.from(select.options).map((o) => o.value);
+      const optionLabels = Array.from(select.options).map((o) => o.textContent ?? '');
+
+      expect(optionValues).toEqual(['', 'department', 'care_unit']);
+      expect(optionLabels.some((label) => label.includes('(hidden)'))).toBe(false);
+      expect(screen.getByTestId('event-timestamps-partition-by-hint')).toHaveTextContent(
+        /Only included keep or categorical columns are eligible; sensitive columns are excluded in lower-env/i,
+      );
+    });
+
+    it('keeps included keep and categorical columns selectable in prod-analytics regardless of classification', () => {
+      const columns: readonly TableColumnOption[] = [
+        { name: 'admitted_at', dataType: 'timestamp', action: 'event_timestamps' },
+        { name: 'department', dataType: 'utf8', action: 'keep', classification: 'phi.direct' },
+        {
+          name: 'notes_cat',
+          dataType: 'utf8',
+          action: 'categorical',
+          classification: 'free_text_possible_phi',
+        },
+        {
+          name: 'api_secret_cat',
+          dataType: 'utf8',
+          action: 'categorical',
+          classification: 'secret',
+        },
+        { name: 'hidden_ward', dataType: 'utf8', classification: 'public' },
+      ];
+
+      render(
+        <LeafTransformParamsEditor
+          action="event_timestamps"
+          params={{}}
+          editable
+          maxKeepLast={4}
+          environment="prod-analytics"
+          draftSourceKey="event-ts-prod-filter"
+          tableColumns={columns}
+          currentColumnName="admitted_at"
+          onChange={vi.fn()}
+        />,
+      );
+
+      const select = screen.getByLabelText<HTMLSelectElement>('Partition by');
+      const optionValues = Array.from(select.options).map((o) => o.value);
+
+      expect(optionValues).toEqual(['', 'department', 'notes_cat', 'api_secret_cat']);
+    });
+
+    it('hides the exclusion helper note when all sibling columns are eligible', () => {
+      const columns: readonly TableColumnOption[] = [
+        { name: 'admitted_at', dataType: 'timestamp', action: 'event_timestamps' },
+        { name: 'department', dataType: 'utf8', action: 'keep', classification: 'public' },
+        { name: 'care_unit', dataType: 'utf8', action: 'categorical', classification: 'public' },
+      ];
+
+      render(
+        <LeafTransformParamsEditor
+          action="event_timestamps"
+          params={{}}
+          editable
+          maxKeepLast={4}
+          environment="lower-env"
+          draftSourceKey="event-ts-no-exclusions"
+          tableColumns={columns}
+          currentColumnName="admitted_at"
+          onChange={vi.fn()}
+        />,
+      );
+
+      expect(screen.queryByTestId('event-timestamps-partition-by-hint')).not.toBeInTheDocument();
+    });
+
+    it('flags pre-existing invalid partition_by chips inline with rose styling, alert text, working removal, and focus restoration', async () => {
+      const user = userEvent.setup();
+      const columns: readonly TableColumnOption[] = [
+        { name: 'admitted_at', dataType: 'timestamp', action: 'event_timestamps' },
+        { name: 'department', dataType: 'utf8', action: 'keep', classification: 'public' },
+        { name: 'hidden_ward', dataType: 'utf8', classification: 'public' },
+        { name: 'dropped_col', dataType: 'utf8', action: 'drop', classification: 'public' },
+        { name: 'redacted_col', dataType: 'utf8', action: 'redact', classification: 'public' },
+        {
+          name: 'direct_phi_cat',
+          dataType: 'utf8',
+          action: 'categorical',
+          classification: 'phi.direct',
+        },
+      ];
+
+      function ControlledHarness() {
+        const [params, setParams] = useState<TransformParams | null>({
+          partition_by: [
+            'department',
+            'hidden_ward',
+            'dropped_col',
+            'redacted_col',
+            'direct_phi_cat',
+            'ghost_col',
+          ],
+        });
+        return (
+          <LeafTransformParamsEditor
+            action="event_timestamps"
+            params={params}
+            editable
+            maxKeepLast={4}
+            environment="lower-env"
+            draftSourceKey="event-ts-invalid-chips"
+            tableColumns={columns}
+            currentColumnName="admitted_at"
+            onChange={setParams}
+          />
+        );
+      }
+
+      render(<ControlledHarness />);
+
+      const list = screen.getByRole('list', { name: 'Selected partition columns' });
+      const items = within(list).getAllByRole('listitem');
+      expect(items).toHaveLength(6);
+
+      // Valid chip uses indigo styling and no data-invalid attribute
+      expect(items[0]).not.toHaveAttribute('data-invalid');
+      expect(items[0]?.className).toContain('border-indigo-200');
+
+      // Invalid chips use rose styling and data-invalid="true"
+      for (const invalidItem of items.slice(1)) {
+        expect(invalidItem).toHaveAttribute('data-invalid', 'true');
+        expect(invalidItem.className).toContain('border-rose-300');
+      }
+
+      const alert = screen.getByTestId('event-timestamps-partition-by-error');
+      expect(alert).toHaveAttribute('role', 'alert');
+      expect(alert).toHaveTextContent(/hidden_ward.*hidden/i);
+      expect(alert).toHaveTextContent(/dropped_col.*dropped/i);
+      expect(alert).toHaveTextContent(/redacted_col.*uses redact/i);
+      expect(alert).toHaveTextContent(/direct_phi_cat.*phi\.direct/i);
+      expect(alert).toHaveTextContent(/ghost_col.*unknown or not listed/i);
+
+      // Removing an invalid chip removes it and moves focus to the next chip's remove button
+      const removeHiddenBtn = screen.getByRole('button', {
+        name: 'Remove partition column hidden_ward',
+      });
+      await user.click(removeHiddenBtn);
+
+      expect(
+        screen.queryByRole('button', { name: 'Remove partition column hidden_ward' }),
+      ).not.toBeInTheDocument();
+      expect(
+        screen.getByRole('button', { name: 'Remove partition column dropped_col' }),
+      ).toHaveFocus();
+
+      // Remove remaining invalid chips; alert clears once only valid `department` remains
+      await user.click(screen.getByRole('button', { name: 'Remove partition column dropped_col' }));
+      await user.click(
+        screen.getByRole('button', { name: 'Remove partition column redacted_col' }),
+      );
+      await user.click(
+        screen.getByRole('button', { name: 'Remove partition column direct_phi_cat' }),
+      );
+      await user.click(screen.getByRole('button', { name: 'Remove partition column ghost_col' }));
+
+      expect(screen.queryByTestId('event-timestamps-partition-by-error')).not.toBeInTheDocument();
+      expect(within(list).getAllByRole('listitem')).toHaveLength(1);
     });
   });
 });

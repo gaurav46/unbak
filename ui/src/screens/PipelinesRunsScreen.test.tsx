@@ -9989,7 +9989,7 @@ describe('PipelinesRunsScreen', () => {
     expect(within(checklist).getByRole('checkbox', { name: /dbo\.Patients/i })).not.toBeChecked();
     expect(within(dialog).queryByTestId('run-options-missing-tables-warning')).toBeNull();
     const emptyStatusRegions = within(dialog).getAllByRole('status');
-    expect(emptyStatusRegions).toHaveLength(2);
+    expect(emptyStatusRegions).toHaveLength(3);
     for (const emptyStatusRegion of emptyStatusRegions) {
       expect(emptyStatusRegion).toHaveAttribute('aria-live', 'polite');
       expect(emptyStatusRegion).toHaveAttribute('aria-atomic', 'true');

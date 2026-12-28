@@ -11,6 +11,7 @@ import {
   useState,
   type Dispatch,
   type FocusEvent,
+  type KeyboardEvent as ReactKeyboardEvent,
   type RefObject,
   type SetStateAction,
   type SubmitEvent,
@@ -198,6 +199,7 @@ import { StageHandoffBar } from '../components/StageHandoffBar';
 import { PostJobScriptStatusBadge, RunStatusBadge } from '../components/StatusBadge';
 import { Tabs, type TabItem } from '../components/Tabs';
 import { useLiveAnnounce } from '../context/LiveAnnouncerContext';
+import { useRealtimeConnectionState } from '../context/RealtimeContext';
 import { useSession } from '../context/SessionContext';
 import { sameStringSet, type RegisterDirtyGuard, type RequestNavigation } from '../lib/dirtyGuard';
 import { resolveStageSelectHandler, useGovernanceStageReadiness } from '../lib/governanceStages';
@@ -5027,11 +5029,12 @@ function RunOptionsModal({
           </div>
         </div>
 
-        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3 space-y-2.5">
+        <div className="rounded-lg border border-slate-200 bg-slate-50/70 p-3">
           <div className="flex items-start gap-2.5">
             <Checkbox
               id="run-options-diagnostic-checkbox"
               data-testid="run-options-diagnostic-checkbox"
+              aria-describedby="run-options-diagnostic-helper"
               checked={canEnableDiagnosticLogs && diagnosticLogging}
               disabled={!canEnableDiagnosticLogs || isSubmitting}
               onChange={(e) => {
@@ -5049,7 +5052,7 @@ function RunOptionsModal({
               >
                 Enable diagnostic logging
               </label>
-              <p className="text-[11px] text-slate-600">
+              <p id="run-options-diagnostic-helper" className="text-[11px] text-slate-600">
                 {canEnableDiagnosticLogs
                   ? 'Retains unredacted data values in envelope-encrypted storage for 24 hours. Credentials stay scrubbed and every diagnostic view or download is audited.'
                   : 'Requires the runs:diagnostic_logs permission to capture unredacted diagnostic logs.'}
@@ -5058,8 +5061,12 @@ function RunOptionsModal({
           </div>
 
           {canEnableDiagnosticLogs && diagnosticLogging && (
-            <div className="space-y-2 pl-6">
-              <FormField id="run-options-diagnostic-reason" label="Diagnostic reason (optional)">
+            <div className="mt-2.5 pl-6">
+              <FormField
+                id="run-options-diagnostic-reason"
+                label="Diagnostic reason (optional)"
+                extraDescribedBy="run-options-diagnostic-expiry"
+              >
                 {(fieldProps) => (
                   <TextInput
                     {...fieldProps}
@@ -5073,18 +5080,26 @@ function RunOptionsModal({
                   />
                 )}
               </FormField>
-              <div className="flex items-start gap-1.5 rounded-md border border-amber-200 bg-amber-50 px-2.5 py-1.5 text-[11px] text-amber-950">
-                <TriangleExclamationPoint
-                  className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
-                  aria-hidden="true"
-                />
-                <span>
-                  Diagnostic logs expire automatically after 24 hours and are purged while standard
-                  redacted logs remain available.
-                </span>
-              </div>
             </div>
           )}
+
+          <LiveStatusRegion
+            id="run-options-diagnostic-expiry"
+            tone="warning"
+            variant="compact"
+            icon={
+              <TriangleExclamationPoint
+                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
+                aria-hidden="true"
+              />
+            }
+            className="mt-2 ml-6 max-w-[calc(100%-1.5rem)] rounded-md px-2.5 py-1.5 text-[11px] font-normal"
+            message={
+              canEnableDiagnosticLogs && diagnosticLogging
+                ? 'Diagnostic logs expire automatically after 24 hours and are purged while standard redacted logs remain available.'
+                : null
+            }
+          />
         </div>
 
         {submitError && (
@@ -10407,6 +10422,7 @@ function RunDetail({
   onCopyId,
 }: RunDetailProps) {
   const announce = useLiveAnnounce();
+  const queryClient = useQueryClient();
   const runQuery = useRun(runId);
   const run = runQuery.data;
   const committed = run?.status === 'committed' || Boolean(run?.data_committed);
@@ -10455,6 +10471,27 @@ function RunDetail({
   const runPartitions = run?.partitions;
   const runStatus = run?.status;
   const runFinishedAt = run?.finished_at;
+  const diagnosticEnabled = Boolean(run?.diagnostic_logging);
+  const { isExpired: diagnosticExpired } = useDiagnosticTtlStatus(
+    diagnosticEnabled,
+    run?.diagnostic_expires_at,
+  );
+  const prevDiagnosticExpiryRef = useRef<{ runId: string | undefined; expired: boolean }>({
+    runId: run?.id,
+    expired: diagnosticExpired,
+  });
+
+  useEffect(() => {
+    const prev = prevDiagnosticExpiryRef.current;
+    prevDiagnosticExpiryRef.current = { runId: run?.id, expired: diagnosticExpired };
+    if (run?.id && prev.runId === run.id && !prev.expired && diagnosticExpired) {
+      queryClient.removeQueries({
+        queryKey: ['runs', run.id, 'logs'],
+        predicate: (query) =>
+          (query.queryKey[3] as RunLogsFilterParams | undefined)?.mode === 'diagnostic',
+      });
+    }
+  }, [run?.id, diagnosticExpired, queryClient]);
 
   const resolvedParentPipeline = useMemo(
     () => (run?.pipeline_id ? pipelines.find((p) => p.id === run.pipeline_id) : undefined),
@@ -10878,11 +10915,6 @@ function RunDetail({
       },
     );
   };
-
-  const diagnosticEnabled = Boolean(run.diagnostic_logging);
-  const diagnosticRemaining = formatDiagnosticRemainingTime(run.diagnostic_expires_at);
-  const diagnosticExpired =
-    diagnosticEnabled && Boolean(run.diagnostic_expires_at) && diagnosticRemaining === null;
 
   const handleDownloadLogs = (
     format: 'text' | 'jsonl',
@@ -12520,11 +12552,16 @@ function isAbortError(error: unknown): boolean {
   return (error instanceof DOMException || error instanceof Error) && error.name === 'AbortError';
 }
 
-function formatDiagnosticRemainingTime(expiresAt: string | null | undefined): string | null {
+const DIAGNOSTIC_TTL_CLOCK_INTERVAL_MS = 60_000;
+
+function formatDiagnosticRemainingTime(
+  expiresAt: string | null | undefined,
+  nowMs: number = Date.now(),
+): string | null {
   if (!expiresAt) return null;
   const expiresMs = Date.parse(expiresAt);
   if (!Number.isFinite(expiresMs)) return null;
-  const remainingMs = expiresMs - Date.now();
+  const remainingMs = expiresMs - nowMs;
   if (remainingMs <= 0) return null;
   const totalMinutes = Math.floor(remainingMs / 60_000);
   if (totalMinutes < 1) return '<1m';
@@ -12532,6 +12569,27 @@ function formatDiagnosticRemainingTime(expiresAt: string | null | undefined): st
   const minutes = totalMinutes % 60;
   if (hours === 0) return `${minutes}m`;
   return `${hours}h ${minutes}m`;
+}
+
+const JOB_LOG_MODE_OPTIONS: readonly RunLogMode[] = ['redacted', 'diagnostic'];
+
+function useDiagnosticTtlStatus(
+  diagnosticEnabled: boolean,
+  expiresAt: string | null | undefined,
+  serverExpired = false,
+): { remaining: string | null; isExpired: boolean } {
+  const initialRemaining = diagnosticEnabled ? formatDiagnosticRemainingTime(expiresAt) : null;
+  const shouldTick =
+    diagnosticEnabled && !serverExpired && Boolean(expiresAt) && initialRemaining !== null;
+  const nowMs = useLiveClock(shouldTick, DIAGNOSTIC_TTL_CLOCK_INTERVAL_MS);
+  const remaining = diagnosticEnabled
+    ? serverExpired
+      ? null
+      : formatDiagnosticRemainingTime(expiresAt, nowMs ?? undefined)
+    : null;
+  const isExpired =
+    diagnosticEnabled && (serverExpired || (Boolean(expiresAt) && remaining === null));
+  return { remaining, isExpired };
 }
 
 interface JobLogPanelProps {
@@ -12545,6 +12603,7 @@ const JobLogPanel = memo(function JobLogPanel({
 }: JobLogPanelProps) {
   const queryClient = useQueryClient();
   const [logMode, setLogMode] = useState<RunLogMode>('redacted');
+  const logModeButtonRefs = useRef<Map<RunLogMode, HTMLButtonElement>>(new Map());
   const [partitionFilter, setPartitionFilter] = useState('');
   const [attemptFilter, setAttemptFilter] = useState('');
   const [levelFilter, setLevelFilter] = useState<'' | RunLogLevel>('');
@@ -12608,9 +12667,31 @@ const JobLogPanel = memo(function JobLogPanel({
     activeFilters.q ?? null,
   ]);
 
+  const [serverExpiredRunId, setServerExpiredRunId] = useState<string | null>(null);
+  const serverDiagnosticExpired = serverExpiredRunId === run.id;
   const runIsActive = isRunActive(run);
-  const logsQuery = useRunLogs(run.id, activeFilters, true, runIsActive);
+  const connectionState = useRealtimeConnectionState();
+  const runDiagnosticTtl = useDiagnosticTtlStatus(
+    Boolean(run.diagnostic_logging),
+    run.diagnostic_expires_at,
+    serverDiagnosticExpired,
+  );
+  const logsQueryEnabled = !(
+    effectiveLogMode === 'diagnostic' &&
+    (runDiagnosticTtl.isExpired || serverDiagnosticExpired)
+  );
+  const logsQuery = useRunLogs(run.id, activeFilters, logsQueryEnabled, runIsActive);
   const data = logsQuery.data;
+  const isDiagnosticExpired =
+    Boolean(run.diagnostic_logging) &&
+    (serverDiagnosticExpired || Boolean(data?.diagnostic_expired) || runDiagnosticTtl.isExpired);
+  const diagnosticRemaining = isDiagnosticExpired ? null : runDiagnosticTtl.remaining;
+  const isDiagnosticExpiredView = effectiveLogMode === 'diagnostic' && isDiagnosticExpired;
+  const showManualDiagnosticRefresh =
+    effectiveLogMode === 'diagnostic' &&
+    !isDiagnosticExpired &&
+    runIsActive &&
+    connectionState !== 'connected';
 
   const activeAppendedPages =
     appendedPages && appendedPages.filterKey === activeFilterKey ? appendedPages : null;
@@ -12633,6 +12714,72 @@ const JobLogPanel = memo(function JobLogPanel({
     setLoadMoreError(null);
     setTailStatus(null);
   }, [cancelPendingLoadMore]);
+
+  const selectLogMode = (nextMode: RunLogMode) => {
+    if (effectiveLogMode === nextMode) return;
+    setLogMode(nextMode);
+    resetPagination();
+    if (effectiveLogMode === 'diagnostic') {
+      evictDiagnosticLogQueries();
+    }
+  };
+
+  const handleLogModeKeyDown = (
+    event: ReactKeyboardEvent<HTMLButtonElement>,
+    currentIndex: number,
+  ) => {
+    let nextIndex: number;
+    switch (event.key) {
+      case 'ArrowRight':
+      case 'ArrowDown':
+        nextIndex = (currentIndex + 1) % JOB_LOG_MODE_OPTIONS.length;
+        break;
+      case 'ArrowLeft':
+      case 'ArrowUp':
+        nextIndex = (currentIndex - 1 + JOB_LOG_MODE_OPTIONS.length) % JOB_LOG_MODE_OPTIONS.length;
+        break;
+      case 'Home':
+        nextIndex = 0;
+        break;
+      case 'End':
+        nextIndex = JOB_LOG_MODE_OPTIONS.length - 1;
+        break;
+      default:
+        return;
+    }
+
+    event.preventDefault();
+    const nextMode = JOB_LOG_MODE_OPTIONS[nextIndex];
+    if (!nextMode) return;
+    selectLogMode(nextMode);
+    logModeButtonRefs.current.get(nextMode)?.focus();
+  };
+
+  const handleSwitchToRedacted = useCallback(() => {
+    if (effectiveLogMode !== 'redacted') {
+      setLogMode('redacted');
+      resetPagination();
+      evictDiagnosticLogQueries();
+    }
+  }, [effectiveLogMode, resetPagination, evictDiagnosticLogQueries]);
+
+  if (
+    Boolean(run.diagnostic_logging) &&
+    Boolean(data?.diagnostic_expired) &&
+    serverExpiredRunId !== run.id
+  ) {
+    setServerExpiredRunId(run.id);
+  }
+
+  const prevDiagnosticExpiredRef = useRef(isDiagnosticExpired);
+  useEffect(() => {
+    const wasExpired = prevDiagnosticExpiredRef.current;
+    prevDiagnosticExpiredRef.current = isDiagnosticExpired;
+    if (!wasExpired && isDiagnosticExpired) {
+      resetPagination();
+      evictDiagnosticLogQueries();
+    }
+  }, [isDiagnosticExpired, resetPagination, evictDiagnosticLogQueries]);
 
   useEffect(() => {
     return () => {
@@ -12781,6 +12928,7 @@ const JobLogPanel = memo(function JobLogPanel({
           <Select
             aria-label="Filter logs by partition"
             value={partitionFilter}
+            disabled={isDiagnosticExpiredView}
             onChange={(e) => {
               setPartitionFilter(e.target.value);
               resetPagination();
@@ -12798,6 +12946,7 @@ const JobLogPanel = memo(function JobLogPanel({
           <Select
             aria-label="Filter logs by attempt"
             value={attemptFilter}
+            disabled={isDiagnosticExpiredView}
             onChange={(e) => {
               setAttemptFilter(e.target.value);
               resetPagination();
@@ -12815,6 +12964,7 @@ const JobLogPanel = memo(function JobLogPanel({
           <Select
             aria-label="Filter logs by level"
             value={levelFilter}
+            disabled={isDiagnosticExpiredView}
             onChange={(e) => {
               setLevelFilter(e.target.value as '' | RunLogLevel);
               resetPagination();
@@ -12835,6 +12985,7 @@ const JobLogPanel = memo(function JobLogPanel({
             <TextInput
               aria-label="Search job logs"
               value={searchInput}
+              disabled={isDiagnosticExpiredView}
               onChange={(e) => {
                 const nextValue = e.target.value;
                 setSearchInput(nextValue);
@@ -12856,104 +13007,110 @@ const JobLogPanel = memo(function JobLogPanel({
               data-testid="job-log-mode-switcher"
               className="inline-flex items-center rounded-lg border border-slate-200 bg-slate-100 p-0.5 text-xs"
             >
-              <button
-                type="button"
-                role="radio"
-                aria-checked={effectiveLogMode === 'redacted'}
-                data-testid="job-log-mode-redacted"
-                onClick={() => {
-                  if (effectiveLogMode !== 'redacted') {
-                    setLogMode('redacted');
-                    resetPagination();
-                    evictDiagnosticLogQueries();
-                  }
-                }}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors focus-ring-visible ${
-                  effectiveLogMode === 'redacted'
-                    ? 'bg-white text-slate-900 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Redacted
-              </button>
-              <button
-                type="button"
-                role="radio"
-                aria-checked={effectiveLogMode === 'diagnostic'}
-                data-testid="job-log-mode-diagnostic"
-                onClick={() => {
-                  if (effectiveLogMode !== 'diagnostic') {
-                    setLogMode('diagnostic');
-                    resetPagination();
-                  }
-                }}
-                className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors focus-ring-visible ${
-                  effectiveLogMode === 'diagnostic'
-                    ? 'bg-amber-100 text-amber-950 shadow-xs'
-                    : 'text-slate-600 hover:text-slate-900'
-                }`}
-              >
-                Diagnostic
-              </button>
+              {JOB_LOG_MODE_OPTIONS.map((mode, index) => {
+                const isSelected = effectiveLogMode === mode;
+                const isDiagnostic = mode === 'diagnostic';
+                return (
+                  <button
+                    key={mode}
+                    ref={(el) => {
+                      if (el) {
+                        logModeButtonRefs.current.set(mode, el);
+                      } else {
+                        logModeButtonRefs.current.delete(mode);
+                      }
+                    }}
+                    type="button"
+                    role="radio"
+                    aria-checked={isSelected}
+                    tabIndex={isSelected ? 0 : -1}
+                    data-testid={isDiagnostic ? 'job-log-mode-diagnostic' : 'job-log-mode-redacted'}
+                    onClick={() => selectLogMode(mode)}
+                    onKeyDown={(event) => handleLogModeKeyDown(event, index)}
+                    className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors focus-ring-visible ${
+                      isSelected
+                        ? isDiagnostic
+                          ? 'bg-amber-100 text-amber-950 shadow-xs'
+                          : 'bg-white text-slate-900 shadow-xs'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    {isDiagnostic ? 'Diagnostic' : 'Redacted'}
+                  </button>
+                );
+              })}
             </div>
           )}
 
-          <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700 tabular-nums">
-            {effectiveLogMode === 'diagnostic' ? 'Diagnostic' : 'Redacted'} ·{' '}
-            {formatNumber(totalMatching)} {totalMatching === 1 ? 'line' : 'lines'}
+          <span
+            data-testid="job-log-count-pill"
+            className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2.5 py-0.5 text-[11px] font-medium text-slate-700 tabular-nums"
+          >
+            {isDiagnosticExpiredView ? (
+              'Diagnostic · Expired'
+            ) : (
+              <>
+                {effectiveLogMode === 'diagnostic' ? 'Diagnostic' : 'Redacted'} ·{' '}
+                {formatNumber(totalMatching)} {totalMatching === 1 ? 'line' : 'lines'}
+              </>
+            )}
           </span>
         </div>
       </div>
 
-      {effectiveLogMode === 'diagnostic' &&
+      {canSwitchToDiagnostic &&
         (() => {
-          const expiresAt = data?.diagnostic_expires_at ?? run.diagnostic_expires_at;
-          const remaining = formatDiagnosticRemainingTime(expiresAt);
-          const isExpired = Boolean(data?.diagnostic_expired) || (Boolean(expiresAt) && !remaining);
-          if (isExpired) {
-            return (
-              <div
-                role="status"
-                data-testid="diagnostic-logs-expired-banner"
-                className="flex items-start gap-2 rounded-lg border border-slate-300 bg-slate-100 px-3 py-2 text-xs text-slate-800"
-              >
-                <Clock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-slate-600" aria-hidden="true" />
-                <p className="min-w-0">
-                  Diagnostic logs expired after the 24-hour retention window and have been purged.
-                  Switch back to <strong>Redacted</strong> to inspect standard execution logs.
-                </p>
-              </div>
-            );
-          }
+          const diagnosticMessage =
+            effectiveLogMode !== 'diagnostic'
+              ? null
+              : isDiagnosticExpired
+                ? 'Diagnostic logs expired after the 24-hour retention window and have been purged. Switch back to Redacted to inspect standard execution logs.'
+                : [
+                    'Viewing unredacted diagnostic logs. Access is recorded in the audit log.',
+                    diagnosticRemaining ? `Expires in ${diagnosticRemaining}.` : null,
+                    run.diagnostic_reason ? `Reason: ${run.diagnostic_reason}` : null,
+                  ]
+                    .filter((part): part is string => part !== null)
+                    .join(' ');
           return (
-            <div
-              role="status"
-              data-testid="diagnostic-logs-warning-banner"
-              className="flex items-start gap-2 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-xs text-amber-950"
-            >
-              <TriangleExclamationPoint
-                className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
-                aria-hidden="true"
-              />
-              <p className="min-w-0">
-                Viewing unredacted diagnostic logs. Access is recorded in the audit log.
-                {remaining ? (
-                  <>
-                    {' '}
-                    Expires in <strong className="tabular-nums">{remaining}</strong>.
-                  </>
-                ) : null}
-                {run.diagnostic_reason ? (
-                  <span className="ml-1.5 text-amber-900">
-                    Reason: <span className="font-medium">{run.diagnostic_reason}</span>
-                  </span>
-                ) : null}
-              </p>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div className="min-w-0 flex-1">
+                <LiveStatusRegion
+                  message={diagnosticMessage}
+                  tone={isDiagnosticExpired ? 'info' : 'warning'}
+                  icon={
+                    isDiagnosticExpired ? (
+                      <Clock className="h-4 w-4 shrink-0 text-indigo-700" aria-hidden="true" />
+                    ) : undefined
+                  }
+                  testId="diagnostic-logs-status-region"
+                  bannerTestId={
+                    isDiagnosticExpired
+                      ? 'diagnostic-logs-expired-banner'
+                      : 'diagnostic-logs-warning-banner'
+                  }
+                />
+              </div>
+              {showManualDiagnosticRefresh && (
+                <ActionButton
+                  tone="outlined"
+                  size="sm"
+                  pending={logsQuery.isFetching}
+                  pendingLabel="Refreshing…"
+                  preserveFocusWhenPending
+                  onClick={() => void logsQuery.refetch()}
+                  icon={<RefreshCw className="h-3 w-3 shrink-0" aria-hidden="true" />}
+                  data-testid="refresh-diagnostic-logs-btn"
+                  className="shrink-0"
+                >
+                  Refresh diagnostic logs
+                </ActionButton>
+              )}
             </div>
           );
         })()}
 
-      {data?.truncated && (
+      {!isDiagnosticExpiredView && data?.truncated && (
         <div className="flex items-start gap-2 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-950">
           <TriangleExclamationPoint
             className="mt-0.5 h-3.5 w-3.5 shrink-0 text-amber-700"
@@ -12967,7 +13124,20 @@ const JobLogPanel = memo(function JobLogPanel({
         </div>
       )}
 
-      {logsQuery.isLoading ? (
+      {isDiagnosticExpiredView ? (
+        <EmptyState
+          testId="diagnostic-logs-expired-empty-state"
+          icon={Clock}
+          iconTone="warning"
+          title="Diagnostic logs expired"
+          description="Unredacted diagnostic logs are purged after the 24-hour retention window. Standard redacted execution logs remain available for this run."
+          action={{
+            label: 'Switch to Redacted Logs',
+            onClick: handleSwitchToRedacted,
+            variant: 'primary',
+          }}
+        />
+      ) : logsQuery.isLoading ? (
         <LoadingStatus as="p" className="py-4 text-xs text-slate-500">
           Loading job logs…
         </LoadingStatus>
