@@ -471,6 +471,15 @@ pub fn fake_array_with_link_group(
 ///
 /// Preserves `NULL` cells.
 ///
+/// # Preconditions & Semantics
+/// - `email_domain`, when `Some`, is expected to be pre-validated and normalized (for example via
+///   `unbak_policy::validate_email_domain`) by the caller or policy compiler; it is appended
+///   verbatim after `@` for [`FakeKind::Email`] and [`FakeKind::UniqueEmail`] without re-validating
+///   on every row.
+/// - Rows whose entity key is `NULL` (absent) share a single deterministic absent-key value
+///   derived from `ENTITY_KEY_ABSENT_TAG`; for [`FakeKind::UniqueEmail`], that means rows with
+///   `NULL` entity keys share one deterministic UUID email rather than distinct per-row UUIDs.
+///
 /// # Errors
 /// Returns [`DeidError::LengthMismatch`] if `entity_keys.len() != array.len()`, or
 /// [`DeidError::UnsupportedType`] for non-UTF-8 columns.

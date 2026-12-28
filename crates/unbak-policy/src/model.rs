@@ -222,7 +222,7 @@ pub fn validate_email_domain(raw: &str) -> std::result::Result<String, &'static 
                 "`fake` email_domain must contain only ASCII letters, digits, hyphens, and dots",
             );
         }
-        label_count += 1;
+        label_count = label_count.saturating_add(1);
         last_label = label;
     }
     if label_count < 2
@@ -591,7 +591,8 @@ pub enum FakeKind {
     /// Synthetic RFC 2606 `@synthetic.invalid` (or custom-domain) email address.
     Email,
     /// Synthetic deterministic RFC 4122 v4 UUID email address (`{uuid}@{domain}`) safe for
-    /// `UNIQUE` constraints.
+    /// `UNIQUE` constraints on non-`NULL` entity keys. Rows with a `NULL` entity key share a
+    /// single deterministic absent-entity UUID email.
     UniqueEmail,
     /// Synthetic NANP 555-01xx phone number.
     Phone,

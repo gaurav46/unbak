@@ -403,13 +403,15 @@ impl PolicyCompiler {
             )?;
 
             let compiled_rule = register_helpers_and_rewrite_rule(
+                &table_name,
+                &col_pol.name,
                 &mut helper_cols,
                 &col_pol.rule,
                 entity_key_column.as_deref(),
                 consistency_key_column.as_deref(),
                 link_group.clone(),
                 partition_by_columns,
-            );
+            )?;
 
             output_columns.push(CompiledColumnPlan {
                 name: col_pol.name.clone(),
@@ -737,13 +739,15 @@ impl PolicyCompiler {
                     output_columns[target_idx].nullable |= cond_nullable;
 
                     let compiled_rule = register_helpers_and_rewrite_rule(
+                        &table_name,
+                        column,
                         &mut helper_cols,
                         rule,
                         entity_key_column.as_deref(),
                         consistency_key_column.as_deref(),
                         link_group,
                         partition_by_columns,
-                    );
+                    )?;
 
                     conditional_rules.push(CompiledConditionalRule {
                         when: when.clone(),
@@ -854,14 +858,17 @@ impl PolicyCompiler {
     }
 }
 
+#[expect(clippy::too_many_arguments)]
 fn register_helpers_and_rewrite_rule(
+    table_name: &str,
+    col_name: &str,
     helper_cols: &mut BTreeSet<String>,
     rule: &ColumnRule,
     entity_key_column: Option<&str>,
     consistency_key_column: Option<&str>,
     link_group: Option<String>,
     partition_by_columns: Vec<String>,
-) -> ColumnRule {
+) -> Result<ColumnRule> {
     if let Some(key_col) = entity_key_column {
         helper_cols.insert(key_col.to_owned());
     }
@@ -872,7 +879,7 @@ fn register_helpers_and_rewrite_rule(
         helper_cols.insert(part_col.clone());
     }
 
-    match rule {
+    Ok(match rule {
         ColumnRule::Fake {
             key_ref,
             kind,
@@ -885,7 +892,14 @@ fn register_helpers_and_rewrite_rule(
             consistent_with: consistency_key_column.map(str::to_owned),
             email_domain: email_domain
                 .as_deref()
-                .and_then(|raw| validate_email_domain(raw).ok()),
+                .map(|raw| {
+                    validate_email_domain(raw).map_err(|reason| PolicyError::InvalidRule {
+                        table: table_name.to_owned(),
+                        column: col_name.to_owned(),
+                        reason: reason.to_owned(),
+                    })
+                })
+                .transpose()?,
         },
         ColumnRule::Categorical {
             consistent,
@@ -951,7 +965,7 @@ fn register_helpers_and_rewrite_rule(
             preserve_nulls: *preserve_nulls,
         },
         other => other.clone(),
-    }
+    })
 }
 
 fn build_entity_key_map(

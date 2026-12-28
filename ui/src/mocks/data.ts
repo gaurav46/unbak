@@ -1545,7 +1545,7 @@ export function validateTransformParams(
   const hasRedact = params.mask_char !== undefined || params.keep_last !== undefined;
   const hasTokenize = params.format_preserving !== undefined;
   const hasFakeKind = params.kind !== undefined;
-  const hasEmailDomain = params.email_domain !== undefined;
+  const hasEmailDomain = params.email_domain !== undefined && params.email_domain !== null;
   const hasLinkGroup = params.link_group !== undefined;
   const hasDateShift = params.max_days !== undefined || params.generalize_over_89 !== undefined;
   const hasGeneralize = params.mode !== undefined;
@@ -1601,7 +1601,7 @@ export function validateTransformParams(
   if (hasEmailDomain && params.kind !== 'email' && params.kind !== 'unique_email') {
     return `${context}: \`email_domain\` requires \`fake\` kind \`email\` or \`unique_email\``;
   }
-  if (hasEmailDomain && params.email_domain !== null && params.email_domain !== undefined) {
+  if (hasEmailDomain && typeof params.email_domain === 'string') {
     const emailDomainErr = validateEmailDomain(params.email_domain);
     if (emailDomainErr) {
       return `${context}: invalid \`email_domain\`: ${emailDomainErr}`;

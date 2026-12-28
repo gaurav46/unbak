@@ -3182,7 +3182,7 @@ fn to_policy_scalar_rule(
             consistent_with,
             email_domain: params
                 .and_then(|p| p.email_domain.as_deref())
-                .and_then(|raw| unbak_policy::validate_email_domain(raw).ok()),
+                .map(str::to_owned),
         },
         ColumnAction::DateShift => ColumnRule::DateShift {
             key_ref,
@@ -4105,6 +4105,16 @@ fn apply_preview_transform_with_entity_keys(
                 key_scope.as_deref().unwrap_or(column),
                 key_name,
             )?;
+            let normalized_domain = email_domain
+                .as_deref()
+                .map(|raw| {
+                    unbak_policy::validate_email_domain(raw).map_err(|reason| {
+                        ServerError::Validation(format!(
+                            "preview fake invalid email_domain for `{column}`: {reason}"
+                        ))
+                    })
+                })
+                .transpose()?;
             let arr: ArrayRef = Arc::new(StringArray::from(inputs.to_vec()));
             let out = fake_array_with_options(
                 column,
@@ -4113,7 +4123,7 @@ fn apply_preview_transform_with_entity_keys(
                 entity_type,
                 entity_keys,
                 link_group.as_deref(),
-                email_domain.as_deref(),
+                normalized_domain.as_deref(),
                 &key,
             )
             .map_err(|e| {

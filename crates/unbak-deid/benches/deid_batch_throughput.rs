@@ -3718,8 +3718,9 @@ fn main() {
                     key_ref: KEY_FAKE.to_owned(),
                     kind: FakeKind::FullName,
                     link_group: None,
-                 consistent_with: None,
-email_domain: None, },
+                    consistent_with: None,
+                    email_domain: None,
+                },
             },
         ];
         let t_sparse = build_transform(&meta_i64, &keys, sparse_rules).await;
