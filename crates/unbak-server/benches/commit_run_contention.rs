@@ -105,6 +105,9 @@ fn build_completed_run(
         policy_tables_total: None,
         clear_only: false,
         failure_reason: None,
+        diagnostic_logging: false,
+        diagnostic_expires_at: None,
+        diagnostic_reason: None,
     }
 }
 
@@ -127,6 +130,8 @@ async fn bench_case(partition_count: usize) {
                 snapshot_id: None,
                 partition_count: Some(8),
                 selected_tables: None,
+                diagnostic_logging: false,
+                diagnostic_reason: None,
             },
         )
         .await

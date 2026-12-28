@@ -42,6 +42,8 @@ async fn run_benchmark() {
                 snapshot_id: None,
                 partition_count: Some(64),
                 selected_tables: None,
+                diagnostic_logging: false,
+                diagnostic_reason: None,
             },
         )
         .await
@@ -345,6 +347,8 @@ async fn run_capped_pipeline_benchmark() {
                 snapshot_id: None,
                 partition_count: Some(1_000),
                 selected_tables: None,
+                diagnostic_logging: false,
+                diagnostic_reason: None,
             },
         )
         .await
@@ -359,6 +363,8 @@ async fn run_capped_pipeline_benchmark() {
                 snapshot_id: None,
                 partition_count: Some(64),
                 selected_tables: Some(vec!["dbo.events_0".to_owned()]),
+                diagnostic_logging: false,
+                diagnostic_reason: None,
             },
         )
         .await

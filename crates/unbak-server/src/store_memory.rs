@@ -43145,6 +43145,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -43248,6 +43250,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -43329,6 +43333,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(3),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -43341,6 +43347,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(3),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -43353,6 +43361,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(3),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -43436,6 +43446,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(4),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -43684,6 +43696,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(3),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -72120,6 +72134,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(4),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -72305,6 +72321,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(3),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -72405,6 +72423,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -72455,6 +72475,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
@@ -72552,6 +72574,8 @@ mod tests {
                     snapshot_id: None,
                     partition_count: Some(2),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await

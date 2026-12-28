@@ -273,6 +273,8 @@ async fn bench_start_run_and_heartbeat_contention() {
                 snapshot_id: None,
                 partition_count: Some(1),
                 selected_tables: None,
+                diagnostic_logging: false,
+                diagnostic_reason: None,
             },
         )
         .await
@@ -307,6 +309,8 @@ async fn bench_start_run_and_heartbeat_contention() {
                     snapshot_id: None,
                     partition_count: Some(1),
                     selected_tables: None,
+                    diagnostic_logging: false,
+                    diagnostic_reason: None,
                 },
             )
             .await
