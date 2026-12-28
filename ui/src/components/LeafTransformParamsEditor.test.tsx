@@ -1274,18 +1274,21 @@ describe('LeafTransformParamsEditor', () => {
         />,
       );
 
-      const select = screen.getByLabelText<HTMLSelectElement>('Add partition column');
+      const select = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Partition by' });
+      expect(select).not.toHaveAttribute('aria-label');
       const optionValues = Array.from(select.options).map((o) => o.value);
       const optionLabels = Array.from(select.options).map((o) => o.textContent ?? '');
 
       expect(optionValues).toEqual(['', 'department', 'care_unit']);
       expect(optionLabels.some((label) => label.includes('(hidden)'))).toBe(false);
-      expect(screen.getByTestId('event-timestamps-partition-by-hint')).toHaveTextContent(
-        /Only included keep or categorical columns are eligible; sensitive columns are excluded in lower-env/i,
+      const hint = screen.getByTestId('event-timestamps-partition-by-hint');
+      expect(hint).toHaveTextContent(
+        /Only included keep or categorical columns are eligible; sensitive columns are excluded in lower-env\./i,
       );
+      expect(select).toHaveAttribute('aria-describedby', hint.id);
     });
 
-    it('keeps included keep and categorical columns selectable in prod-analytics regardless of classification', () => {
+    it('keeps included keep and categorical columns selectable in prod-analytics regardless of classification and omits lower-env hint clause', () => {
       const columns: readonly TableColumnOption[] = [
         { name: 'admitted_at', dataType: 'timestamp', action: 'event_timestamps' },
         { name: 'department', dataType: 'utf8', action: 'keep', classification: 'phi.direct' },
@@ -1318,10 +1321,15 @@ describe('LeafTransformParamsEditor', () => {
         />,
       );
 
-      const select = screen.getByLabelText<HTMLSelectElement>('Add partition column');
+      const select = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Partition by' });
+      expect(select).not.toHaveAttribute('aria-label');
       const optionValues = Array.from(select.options).map((o) => o.value);
 
       expect(optionValues).toEqual(['', 'department', 'notes_cat', 'api_secret_cat']);
+      const hint = screen.getByTestId('event-timestamps-partition-by-hint');
+      expect(hint).toHaveTextContent(/^Only included keep or categorical columns are eligible\.$/i);
+      expect(hint).not.toHaveTextContent(/lower-env/i);
+      expect(select).toHaveAttribute('aria-describedby', hint.id);
     });
 
     it('hides the exclusion helper note when all sibling columns are eligible', () => {
@@ -1348,7 +1356,7 @@ describe('LeafTransformParamsEditor', () => {
       expect(screen.queryByTestId('event-timestamps-partition-by-hint')).not.toBeInTheDocument();
     });
 
-    it('flags pre-existing invalid partition_by chips inline with rose styling, alert text, working removal, and focus restoration', async () => {
+    it('flags pre-existing invalid partition_by chips inline with rose styling, alert text, aria-describedby linkage, working removal, and focus restoration', async () => {
       const user = userEvent.setup();
       const columns: readonly TableColumnOption[] = [
         { name: 'admitted_at', dataType: 'timestamp', action: 'event_timestamps' },
@@ -1408,11 +1416,17 @@ describe('LeafTransformParamsEditor', () => {
 
       const alert = screen.getByTestId('event-timestamps-partition-by-error');
       expect(alert).toHaveAttribute('role', 'alert');
+      expect(alert.id).toMatch(/-partition-by-error$/);
       expect(alert).toHaveTextContent(/hidden_ward.*hidden/i);
       expect(alert).toHaveTextContent(/dropped_col.*dropped/i);
       expect(alert).toHaveTextContent(/redacted_col.*uses redact/i);
       expect(alert).toHaveTextContent(/direct_phi_cat.*phi\.direct/i);
       expect(alert).toHaveTextContent(/ghost_col.*unknown or not listed/i);
+
+      const select = screen.getByRole<HTMLSelectElement>('combobox', { name: 'Partition by' });
+      expect(select).toHaveAttribute('aria-invalid', 'true');
+      expect(select.getAttribute('aria-describedby')?.split(/\s+/)).toContain(alert.id);
+      expect(select).toHaveAccessibleDescription(/hidden_ward.*hidden/i);
 
       // Removing an invalid chip removes it and moves focus to the next chip's remove button
       const removeHiddenBtn = screen.getByRole('button', {
@@ -1439,6 +1453,8 @@ describe('LeafTransformParamsEditor', () => {
 
       expect(screen.queryByTestId('event-timestamps-partition-by-error')).not.toBeInTheDocument();
       expect(within(list).getAllByRole('listitem')).toHaveLength(1);
+      expect(select).not.toHaveAttribute('aria-invalid', 'true');
+      expect(select.getAttribute('aria-describedby')?.split(/\s+/) ?? []).not.toContain(alert.id);
     });
   });
 });

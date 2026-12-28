@@ -4108,6 +4108,8 @@ export function LeafTransformParamsEditor({
         : null;
     const maxPartitionsErrorId = `${editorIdPrefix}-max-partitions-error`;
     const partitionSelectId = `${editorIdPrefix}-partition-by-add`;
+    const partitionErrorId = `${editorIdPrefix}-partition-by-error`;
+    const partitionHintId = `${editorIdPrefix}-partition-by-hint`;
 
     const selectedPartitionSet = new Set(selectedPartitionBy);
     const tableColumnsByName = new Map(tableColumns.map((col) => [col.name, col]));
@@ -4414,6 +4416,7 @@ export function LeafTransformParamsEditor({
 
               {invalidSelectedPartitions.length > 0 && (
                 <div
+                  id={partitionErrorId}
                   role="alert"
                   data-testid="event-timestamps-partition-by-error"
                   className="space-y-1 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] font-medium text-rose-800"
@@ -4428,8 +4431,12 @@ export function LeafTransformParamsEditor({
                 ref={partitionAddSelectRef}
                 id={partitionSelectId}
                 disabled={!editable || eligiblePartitionColumns.length === 0}
+                invalid={invalidSelectedPartitions.length > 0}
+                aria-describedby={mergeDescribedBy(
+                  invalidSelectedPartitions.length > 0 ? partitionErrorId : undefined,
+                  excludedPartitionColumnCount > 0 ? partitionHintId : undefined,
+                )}
                 value=""
-                aria-label="Add partition column"
                 onChange={(e) => {
                   if (e.target.value) {
                     handleAddPartitionColumn(e.target.value);
@@ -4453,12 +4460,19 @@ export function LeafTransformParamsEditor({
 
               {excludedPartitionColumnCount > 0 && (
                 <p
+                  id={partitionHintId}
                   data-testid="event-timestamps-partition-by-hint"
                   className="text-[11px] text-slate-500"
                 >
                   Only included <code className="font-mono">keep</code> or{' '}
-                  <code className="font-mono">categorical</code> columns are eligible; sensitive
-                  columns are excluded in <code className="font-mono">lower-env</code>.
+                  <code className="font-mono">categorical</code> columns are eligible
+                  {environment === 'lower-env' ? (
+                    <>
+                      ; sensitive columns are excluded in{' '}
+                      <code className="font-mono">lower-env</code>
+                    </>
+                  ) : null}
+                  .
                 </p>
               )}
             </div>
