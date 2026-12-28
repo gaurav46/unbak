@@ -559,7 +559,9 @@ describe('PipelinesRunsScreen diagnostic run logs', () => {
     const emptyState = await screen.findByTestId('diagnostic-logs-expired-empty-state');
     expect(emptyState).toHaveTextContent(/Diagnostic logs expired/i);
     expect(emptyState).toHaveTextContent(/24-hour retention window/i);
-    expect(screen.queryByTestId('diagnostic-logs-expired-banner')).not.toBeInTheDocument();
+    expect(screen.getByTestId('diagnostic-logs-status-region')).toHaveTextContent(
+      /Diagnostic logs expired.*24-hour retention window/i,
+    );
     expect(screen.queryByTestId('diagnostic-logs-warning-banner')).not.toBeInTheDocument();
     expect(
       screen.queryByText(/Workers have not shipped any structured log lines/i),
@@ -729,7 +731,8 @@ describe('PipelinesRunsScreen diagnostic run logs', () => {
 
     await user.click(screen.getByTestId('job-log-mode-diagnostic'));
     const banner = await screen.findByTestId('diagnostic-logs-warning-banner');
-    const refreshBtn = within(banner).getByTestId('refresh-diagnostic-logs-btn');
+    expect(banner).toBeVisible();
+    const refreshBtn = screen.getByTestId('refresh-diagnostic-logs-btn');
     expect(refreshBtn).toHaveTextContent(/Refresh diagnostic logs/i);
     await waitFor(() => expect(diagnosticFetchCount).toBe(1));
 

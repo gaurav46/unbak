@@ -7123,7 +7123,7 @@ describe('TransformPresetDrawer', () => {
     );
 
     const dialog = screen.getByRole('dialog');
-    const select = within(dialog).getByLabelText<HTMLSelectElement>('Add partition column');
+    const select = within(dialog).getByLabelText<HTMLSelectElement>('Partition by');
     const optionValues = Array.from(select.options).map((o) => o.value);
     // Only unselected eligible column (`care_unit`) appears; `secret_cat` and `hidden_ward` are filtered out
     expect(optionValues).toEqual(['', 'care_unit']);

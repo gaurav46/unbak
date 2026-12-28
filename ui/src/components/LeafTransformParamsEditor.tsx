@@ -4426,6 +4426,7 @@ export function LeafTransformParamsEditor({
 
               {invalidSelectedPartitions.length > 0 && (
                 <div
+                  id={`${partitionSelectId}-error`}
                   role="alert"
                   data-testid="event-timestamps-partition-by-error"
                   className="space-y-1 rounded-md border border-rose-200 bg-rose-50 px-2.5 py-2 text-[11px] font-medium text-rose-800"
@@ -4440,6 +4441,10 @@ export function LeafTransformParamsEditor({
                 ref={partitionAddSelectRef}
                 id={partitionSelectId}
                 disabled={!editable || eligiblePartitionColumns.length === 0}
+                aria-invalid={invalidSelectedPartitions.length > 0 || undefined}
+                aria-describedby={
+                  invalidSelectedPartitions.length > 0 ? `${partitionSelectId}-error` : undefined
+                }
                 value=""
                 onChange={(e) => {
                   if (e.target.value) {
@@ -4468,8 +4473,14 @@ export function LeafTransformParamsEditor({
                   className="text-[11px] text-slate-500"
                 >
                   Only included <code className="font-mono">keep</code> or{' '}
-                  <code className="font-mono">categorical</code> columns are eligible; sensitive
-                  columns are excluded in <code className="font-mono">lower-env</code>.
+                  <code className="font-mono">categorical</code> columns are eligible
+                  {environment === 'lower-env' ? (
+                    <>
+                      ; sensitive columns are excluded in{' '}
+                      <code className="font-mono">lower-env</code>
+                    </>
+                  ) : null}
+                  .
                 </p>
               )}
             </div>

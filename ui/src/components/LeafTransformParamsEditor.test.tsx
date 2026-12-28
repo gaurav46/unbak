@@ -1355,7 +1355,7 @@ describe('LeafTransformParamsEditor', () => {
         />,
       );
 
-      const select = screen.getByLabelText<HTMLSelectElement>('Add partition column');
+      const select = screen.getByLabelText<HTMLSelectElement>('Partition by');
       const optionValues = Array.from(select.options).map((o) => o.value);
       const optionLabels = Array.from(select.options).map((o) => o.textContent ?? '');
 
@@ -1399,7 +1399,7 @@ describe('LeafTransformParamsEditor', () => {
         />,
       );
 
-      const select = screen.getByLabelText<HTMLSelectElement>('Add partition column');
+      const select = screen.getByLabelText<HTMLSelectElement>('Partition by');
       const optionValues = Array.from(select.options).map((o) => o.value);
 
       expect(optionValues).toEqual(['', 'department', 'notes_cat', 'api_secret_cat']);

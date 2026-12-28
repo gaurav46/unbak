@@ -225,15 +225,6 @@ export function DataUsageScreen({
     return filters;
   }, [datePreset, fromDate, toDate, activePipelineId, connectionId, sinkId, windowAnchorMs]);
 
-  const pipelinesQuery = usePipelines(canReadCatalog);
-  const connectionsQuery = useConnections({ enabled: canReadCatalog && Boolean(connectionId) });
-  const sinksQuery = useSinks({ enabled: canReadCatalog && Boolean(sinkId) });
-  const usageQuery = useUsageSummary(queryFilters, {
-    enabled: canReadCatalog && !customRangeInvalid,
-  });
-  const exportUsage = useExportUsageReport();
-
-  const summary = usageQuery.data;
   const usageQueryScope = buildUsageQueryScope({
     datePreset,
     fromDate,
@@ -243,6 +234,24 @@ export function DataUsageScreen({
     connectionId,
     sinkId,
   });
+  const usagePlaceholderScope = JSON.stringify({
+    datePreset,
+    fromDate: datePreset === 'custom' ? fromDate : '',
+    toDate: datePreset === 'custom' ? toDate : '',
+    activePipelineId,
+    connectionId: connectionId ?? '',
+    sinkId: sinkId ?? '',
+  });
+  const pipelinesQuery = usePipelines(canReadCatalog);
+  const connectionsQuery = useConnections({ enabled: canReadCatalog && Boolean(connectionId) });
+  const sinksQuery = useSinks({ enabled: canReadCatalog && Boolean(sinkId) });
+  const usageQuery = useUsageSummary(queryFilters, {
+    enabled: canReadCatalog && !customRangeInvalid,
+    placeholderScope: usagePlaceholderScope,
+  });
+  const exportUsage = useExportUsageReport();
+
+  const summary = usageQuery.data;
 
   const pipelinesBannerError =
     pipelinesQuery.error ?? (pipelinesQuery.isFetching ? retryingPipelinesError : null);
