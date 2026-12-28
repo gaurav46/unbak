@@ -382,21 +382,6 @@ fn collect_top_level_capture_group_indices(hir: &Hir) -> Vec<usize> {
     top_level
 }
 
-/// Parses a Rust `regex` pattern via `regex-syntax` HIR and returns the 1-based capture-group
-/// indices of all top-level capturing groups (`(...)` not nested inside another capturing group).
-///
-/// Because this uses the same parser as the `regex` crate, it accurately handles backslash escapes
-/// (`\(`), character classes (`[...]`, including nested classes and `#` inside `(?x)` mode),
-/// non-capturing groups (`(?:...)`), flag groups (`(?i:...)`, `(?x:...)`, `(?-x:...)`), inline
-/// flags (`(?x)` / `(?-x)`), and extended-mode `#` comments.
-#[must_use]
-pub fn find_top_level_capture_group_indices(pattern: &str) -> Vec<usize> {
-    let Ok(hir) = regex_syntax::Parser::new().parse(pattern) else {
-        return Vec::new();
-    };
-    collect_top_level_capture_group_indices(&hir)
-}
-
 /// Validate that a capture-group leaf action is not a nested composite mask (`regex_mask`,
 /// `json_mask`, or `xml_mask`).
 ///
@@ -635,26 +620,33 @@ mod tests {
         PolicyCompiler::compile(&policy, &table, &classifications)
     }
 
+    fn parse_top_level_capture_group_indices(pattern: &str) -> Vec<usize> {
+        let hir = regex_syntax::Parser::new()
+            .parse(pattern)
+            .expect("test pattern parses into HIR");
+        collect_top_level_capture_group_indices(&hir)
+    }
+
     #[test]
     fn top_level_capture_group_scanner_handles_escapes_classes_and_non_capturing() {
         assert_eq!(
-            find_top_level_capture_group_indices(r"^ProductId:([0-9]{3})-BuyerId:([0-9]{3})$"),
+            parse_top_level_capture_group_indices(r"^ProductId:([0-9]{3})-BuyerId:([0-9]{3})$"),
             vec![1, 2]
         );
         assert_eq!(
-            find_top_level_capture_group_indices(r"(?:ProductId:)([0-9]{3})\((a)\)[()]"),
+            parse_top_level_capture_group_indices(r"(?:ProductId:)([0-9]{3})\((a)\)[()]"),
             vec![1, 2]
         );
         assert_eq!(
-            find_top_level_capture_group_indices(r"(([a-z]+)-([0-9]+))-([A-Z]+)"),
+            parse_top_level_capture_group_indices(r"(([a-z]+)-([0-9]+))-([A-Z]+)"),
             vec![1, 4]
         );
         assert_eq!(
-            find_top_level_capture_group_indices(r"(?i:prefix)-([0-9]+)"),
+            parse_top_level_capture_group_indices(r"(?i:prefix)-([0-9]+)"),
             vec![1]
         );
         assert_eq!(
-            find_top_level_capture_group_indices(r"^[a-z]+$"),
+            parse_top_level_capture_group_indices(r"^[a-z]+$"),
             Vec::<usize>::new()
         );
     }
@@ -663,30 +655,30 @@ mod tests {
     fn top_level_capture_group_hir_handles_extended_mode_comments_flags_and_classes() {
         // Brackets and parentheses inside `(?x)` comments must not desync capture detection.
         assert_eq!(
-            find_top_level_capture_group_indices("(?x)\n(\\d)\n# [\n(\\d{3}$)"),
+            parse_top_level_capture_group_indices("(?x)\n(\\d)\n# [\n(\\d{3}$)"),
             vec![1, 2]
         );
         assert_eq!(
-            find_top_level_capture_group_indices("(?x)\n# ( [ ] )\n([a-z]+)\n# (((\n([0-9]+)"),
+            parse_top_level_capture_group_indices("(?x)\n# ( [ ] )\n([a-z]+)\n# (((\n([0-9]+)"),
             vec![1, 2]
         );
         // Scoped `(?x:...)` and `(?-x)` flag toggles.
         assert_eq!(
-            find_top_level_capture_group_indices("(?x:\n# [\n(\\d+)\n)#not-comment-([a-z]+)"),
+            parse_top_level_capture_group_indices("(?x:\n# [\n(\\d+)\n)#not-comment-([a-z]+)"),
             vec![1, 2]
         );
         assert_eq!(
-            find_top_level_capture_group_indices("(?x)(\\d+)\n# [\n(?-x)#([a-z]+)"),
+            parse_top_level_capture_group_indices("(?x)(\\d+)\n# [\n(?-x)#([a-z]+)"),
             vec![1, 2]
         );
         // In Rust regex `(?x)` mode, `#` starts a comment even inside `[...]`; literal `#` must
         // be escaped as `[\#]`, while an unescaped `#` comments until newline inside the class.
         assert_eq!(
-            find_top_level_capture_group_indices("(?x)[\\#](\\d+) # [comment]\n([a-z]+)"),
+            parse_top_level_capture_group_indices("(?x)[\\#](\\d+) # [comment]\n([a-z]+)"),
             vec![1, 2]
         );
         assert_eq!(
-            find_top_level_capture_group_indices("(?x)[a # ([\n](\\d+)([a-z]+)"),
+            parse_top_level_capture_group_indices("(?x)[a # ([\n](\\d+)([a-z]+)"),
             vec![1, 2]
         );
         assert!(
@@ -695,7 +687,7 @@ mod tests {
         );
         // Nested capture groups inside alternations and repetitions.
         assert_eq!(
-            find_top_level_capture_group_indices(r"(?:(([a-z]+)|([0-9]+))|([A-Z]+))+"),
+            parse_top_level_capture_group_indices(r"(?:(([a-z]+)|([0-9]+))|([A-Z]+))+"),
             vec![1, 4]
         );
     }
