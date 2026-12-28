@@ -163,7 +163,6 @@ struct BatchDeidContext<'a> {
     batch: &'a RecordBatch,
     out_slots: Vec<Option<ArrayRef>>,
     entity_keys: BTreeMap<&'a str, EntityKeyColumn<'a>>,
-    evaluated_outputs: BTreeMap<&'a str, ArrayRef>,
     date_offsets: BTreeMap<DateOffsetCacheKey<'a>, DateOffsetCache>,
     linked_fake_seeds: BTreeMap<LinkedFakeSeedCacheKey<'a>, LinkedFakeSeedCache>,
     partition_keys: BTreeMap<Vec<(&'a str, bool)>, EncodedPartitionKeys>,
@@ -181,7 +180,6 @@ impl<'a> BatchDeidContext<'a> {
             batch,
             out_slots: vec![None; output_col_count],
             entity_keys: BTreeMap::new(),
-            evaluated_outputs: BTreeMap::new(),
             date_offsets: BTreeMap::new(),
             linked_fake_seeds: BTreeMap::new(),
             partition_keys: BTreeMap::new(),
@@ -195,20 +193,33 @@ impl<'a> BatchDeidContext<'a> {
     }
 }
 
+#[cfg_attr(test, expect(clippy::too_many_arguments))]
 fn resolve_encoded_partition_keys<'a, 'b>(
     cache: &'b mut BTreeMap<Vec<(&'a str, bool)>, EncodedPartitionKeys>,
     batch: &RecordBatch,
-    evaluated_outputs: &BTreeMap<&'a str, ArrayRef>,
+    output_col_indices: &BTreeMap<String, usize>,
+    out_slots: &[Option<ArrayRef>],
     column: &str,
     partition_by: &'a [String],
     use_evaluated: bool,
     #[cfg(test)] encode_counter: &mut usize,
 ) -> Result<&'b EncodedPartitionKeys> {
+    let evaluated_col = |part_col: &str| -> Option<&ArrayRef> {
+        if !use_evaluated {
+            return None;
+        }
+        output_col_indices
+            .get(part_col)
+            .and_then(|&idx| out_slots.get(idx))
+            .and_then(Option::as_ref)
+    };
     let cache_key: Vec<(&'a str, bool)> = partition_by
         .iter()
         .map(|part_col| {
-            let is_eval = use_evaluated && evaluated_outputs.contains_key(part_col.as_str());
-            (part_col.as_str(), is_eval)
+            (
+                part_col.as_str(),
+                evaluated_col(part_col.as_str()).is_some(),
+            )
         })
         .collect();
     match cache.entry(cache_key) {
@@ -216,7 +227,7 @@ fn resolve_encoded_partition_keys<'a, 'b>(
         Entry::Vacant(vac) => {
             let mut partition_arrays: Vec<&dyn Array> = Vec::with_capacity(partition_by.len());
             for part_col in partition_by {
-                if use_evaluated && let Some(evaluated) = evaluated_outputs.get(part_col.as_str()) {
+                if let Some(evaluated) = evaluated_col(part_col.as_str()) {
                     partition_arrays.push(evaluated.as_ref());
                 } else if let Some(col_arr) = batch.column_by_name(part_col) {
                     partition_arrays.push(col_arr.as_ref());
@@ -834,8 +845,6 @@ impl DeidTransform {
                 n,
                 ctx,
             )?;
-            ctx.evaluated_outputs
-                .insert(col_plan.name.as_str(), Arc::clone(&out_col));
             ctx.out_slots[col_idx] = Some(out_col);
         }
 
@@ -1743,7 +1752,8 @@ impl DeidTransform {
                         let encoded_raw = resolve_encoded_partition_keys(
                             &mut ctx.partition_keys,
                             ctx.batch,
-                            &ctx.evaluated_outputs,
+                            &self.output_col_indices,
+                            &ctx.out_slots,
                             &col_plan.name,
                             partition_by,
                             false,
@@ -1791,7 +1801,8 @@ impl DeidTransform {
                     Some(resolve_encoded_partition_keys(
                         &mut ctx.partition_keys,
                         ctx.batch,
-                        &ctx.evaluated_outputs,
+                        &self.output_col_indices,
+                        &ctx.out_slots,
                         &col_plan.name,
                         partition_by,
                         true,
@@ -9270,6 +9281,109 @@ mod tests {
                 "Onc" => assert_eq!(out_diag.value(row), "C50"),
                 other => panic!("unexpected evaluated dept {other}"),
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn partitioned_categorical_resolves_evaluated_output_and_hidden_input_partition_by() {
+        let table = TableId::new("dbo", "MixedPartitionEncounters");
+        let meta = TableMeta {
+            id: table.clone(),
+            columns: vec![
+                col_meta(0, "hidden_band", LogicalType::Utf8, false),
+                col_meta(1, "dept", LogicalType::Utf8, false),
+                col_meta(2, "diag", LogicalType::Utf8, true),
+            ],
+            primary_key: Vec::new(),
+            foreign_keys: Vec::new(),
+            estimated_rows: None,
+            estimated_bytes: None,
+        };
+        let spec = PolicySpec {
+            subsetting: None,
+            virtual_foreign_keys: Vec::new(),
+            id: "mixed-partition-by".into(),
+            version: 1,
+            state: PolicyState::Approved,
+            environment: EnvironmentTag::LowerEnv,
+            tables: vec![TablePolicy {
+                mode: TableMode::DeIdentify,
+                table,
+                columns: vec![
+                    ColumnPolicy::new(
+                        "dept",
+                        ColumnRule::Categorical {
+                            max_categories: Some(64),
+                            consistent: true,
+                            key_ref: Some("k-fake".into()),
+                            consistent_with: None,
+                            partition_by: Vec::new(),
+                            max_partitions: None,
+                        },
+                    ),
+                    ColumnPolicy::new(
+                        "diag",
+                        ColumnRule::Categorical {
+                            max_categories: Some(64),
+                            consistent: true,
+                            key_ref: Some("k-fake".into()),
+                            consistent_with: None,
+                            partition_by: vec!["dept".into(), "hidden_band".into()],
+                            max_partitions: Some(16),
+                        },
+                    ),
+                ],
+                row_rules: Vec::new(),
+                entity_binding: None,
+                extra_entity_keys: BTreeMap::new(),
+                incremental: None,
+            }],
+        };
+        let cls = BTreeMap::from([
+            ("hidden_band".to_owned(), ClassificationLabel::PhiQuasi),
+            ("dept".to_owned(), ClassificationLabel::PhiQuasi),
+            ("diag".to_owned(), ClassificationLabel::PhiQuasi),
+        ]);
+        let table_plan = PolicyCompiler::compile(&spec, &meta, &cls).expect("compile");
+        assert!(table_plan.hidden_columns.iter().any(|c| c == "hidden_band"));
+        let transform = DeidTransform::from_plan(table_plan, &test_keys().await)
+            .await
+            .unwrap();
+
+        let raw_bands = ["A", "A", "B", "B"];
+        let batch = RecordBatch::try_new(
+            Arc::new(Schema::new(vec![
+                Field::new("hidden_band", DataType::Utf8, false),
+                Field::new("dept", DataType::Utf8, false),
+                Field::new("diag", DataType::Utf8, true),
+            ])),
+            vec![
+                Arc::new(StringArray::from(raw_bands.to_vec())),
+                Arc::new(StringArray::from(vec!["Cardio", "Onc", "Cardio", "Onc"])),
+                Arc::new(StringArray::from(vec![
+                    "A-Cardio", "A-Onc", "B-Cardio", "B-Onc",
+                ])),
+            ],
+        )
+        .unwrap();
+
+        let (out, stats) = transform.apply_inner_with_stats(&batch).expect("apply");
+        assert_eq!(out.num_columns(), 2);
+        assert!(out.schema().index_of("hidden_band").is_err());
+        assert_eq!(stats.partition_key_encodes, 2);
+
+        let col_str = |idx| {
+            out.column(idx)
+                .as_any()
+                .downcast_ref::<StringArray>()
+                .unwrap()
+        };
+        let (out_dept, out_diag) = (col_str(0), col_str(1));
+        for (row, band) in raw_bands.iter().enumerate() {
+            assert_eq!(
+                out_diag.value(row),
+                format!("{band}-{}", out_dept.value(row))
+            );
         }
     }
 }
