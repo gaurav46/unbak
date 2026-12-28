@@ -4042,6 +4042,7 @@ struct StoreInner {
     partitions_by_run: BTreeMap<Uuid, BTreeSet<(String, Uuid)>>,
     partition_counts_by_run: HashMap<Uuid, RunPartitionStatusCounts>,
     latest_partition_finished_by_run: HashMap<Uuid, Timestamp>,
+    table_usage_by_run: HashMap<Uuid, Arc<RunTableUsageRollup>>,
     pending_partitions: BTreeSet<(String, Uuid)>,
     pending_by_run: BTreeMap<Uuid, BTreeSet<(String, Uuid)>>,
     delayed_retries: BTreeSet<(Timestamp, Uuid)>,
@@ -4078,6 +4079,81 @@ struct RunPartitionStatusCounts {
     leased: u32,
     failed: u32,
     completed: u32,
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct TableUsageTotals {
+    rows_in: u64,
+    rows_out: u64,
+    bytes_written: u64,
+}
+
+/// Pre-aggregated per-run table usage counters keyed by `(table_schema, table_name)`.
+///
+/// Uses a two-level `BTreeMap<schema, BTreeMap<table, TableUsageTotals>>` so updates for
+/// existing tables perform zero heap allocations while preserving lexicographical
+/// `(table_schema, table_name)` iteration order and `O(1)` distinct-table counts.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct RunTableUsageRollup {
+    by_schema: BTreeMap<String, BTreeMap<String, TableUsageTotals>>,
+    table_count: usize,
+}
+
+impl RunTableUsageRollup {
+    fn len(&self) -> usize {
+        self.table_count
+    }
+
+    fn is_empty(&self) -> bool {
+        self.table_count == 0
+    }
+
+    fn record(
+        &mut self,
+        table_schema: &str,
+        table_name: &str,
+        rows_in: u64,
+        rows_out: u64,
+        bytes_written: u64,
+    ) {
+        if let Some(tables) = self.by_schema.get_mut(table_schema) {
+            if let Some(totals) = tables.get_mut(table_name) {
+                totals.rows_in = totals.rows_in.saturating_add(rows_in);
+                totals.rows_out = totals.rows_out.saturating_add(rows_out);
+                totals.bytes_written = totals.bytes_written.saturating_add(bytes_written);
+                return;
+            }
+            tables.insert(
+                table_name.to_owned(),
+                TableUsageTotals {
+                    rows_in,
+                    rows_out,
+                    bytes_written,
+                },
+            );
+            self.table_count = self.table_count.saturating_add(1);
+            return;
+        }
+        let mut tables = BTreeMap::new();
+        tables.insert(
+            table_name.to_owned(),
+            TableUsageTotals {
+                rows_in,
+                rows_out,
+                bytes_written,
+            },
+        );
+        self.by_schema.insert(table_schema.to_owned(), tables);
+        self.table_count = self.table_count.saturating_add(1);
+    }
+
+    fn iter(&self) -> impl Iterator<Item = (&str, &str, TableUsageTotals)> {
+        self.by_schema.iter().flat_map(|(schema, tables)| {
+            tables
+                .iter()
+                .map(move |(table, &totals)| (schema.as_str(), table.as_str(), totals))
+        })
+    }
 }
 
 #[derive(Debug, Default)]
@@ -4440,6 +4516,7 @@ impl StoreInner {
             partitions_by_run: BTreeMap::new(),
             partition_counts_by_run: HashMap::new(),
             latest_partition_finished_by_run: HashMap::new(),
+            table_usage_by_run: HashMap::new(),
             pending_partitions: BTreeSet::new(),
             pending_by_run: BTreeMap::new(),
             delayed_retries: BTreeSet::new(),
@@ -7532,6 +7609,23 @@ impl StoreInner {
             .or_insert(finished_at);
     }
 
+    fn record_partition_table_usage(
+        &mut self,
+        run_id: Uuid,
+        table_schema: &str,
+        table_name: &str,
+        manifest: &crate::models::PartitionWriteManifest,
+    ) {
+        let rollup = Arc::make_mut(self.table_usage_by_run.entry(run_id).or_default());
+        rollup.record(
+            table_schema,
+            table_name,
+            manifest.rows_in,
+            manifest.rows_out,
+            manifest.bytes_written,
+        );
+    }
+
     fn recompute_latest_partition_finished_at(&mut self, run_id: Uuid) {
         if let Some(latest) = self
             .run_partitions_iter(run_id)
@@ -10172,6 +10266,8 @@ pub struct InMemoryStore {
     run_planning_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
     #[cfg(test)]
     pipeline_validation_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
+    #[cfg(test)]
+    usage_query_blocking_gate: Arc<StdMutex<Option<AuditVerifyBlockingGate>>>,
 }
 
 impl Default for InMemoryStore {
@@ -10409,6 +10505,8 @@ impl InMemoryStore {
             run_planning_blocking_gate: Arc::new(StdMutex::new(None)),
             #[cfg(test)]
             pipeline_validation_blocking_gate: Arc::new(StdMutex::new(None)),
+            #[cfg(test)]
+            usage_query_blocking_gate: Arc::new(StdMutex::new(None)),
         };
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             store.spawn_audit_worker_on(&handle);
@@ -10584,6 +10682,19 @@ impl InMemoryStore {
         gate: Option<AuditVerifyBlockingGate>,
     ) {
         if let Ok(mut slot) = self.dry_run_estimate_blocking_gate.lock() {
+            *slot = gate;
+        }
+    }
+
+    /// Test helper: install `(entered, release)` barriers executed inside the
+    /// `spawn_blocking` aggregation closure of `get_usage_summary` and `list_usage_export`
+    /// to deterministically verify that `StoreInner` read lock is not held during aggregation.
+    #[cfg(test)]
+    pub(crate) fn set_usage_query_blocking_gate_for_test(
+        &self,
+        gate: Option<AuditVerifyBlockingGate>,
+    ) {
+        if let Ok(mut slot) = self.usage_query_blocking_gate.lock() {
             *slot = gate;
         }
     }
@@ -11079,6 +11190,7 @@ impl InMemoryStore {
         guard.partitions_by_run.remove(&run_id);
         guard.partition_counts_by_run.remove(&run_id);
         guard.latest_partition_finished_by_run.remove(&run_id);
+        guard.table_usage_by_run.remove(&run_id);
         guard.pending_by_run.remove(&run_id);
         Ok((count, planned.key_versions))
     }
@@ -16039,6 +16151,7 @@ fn resolve_usage_pipeline_identity(guard: &StoreInner, run: &Run) -> (String, bo
     (name, true)
 }
 
+#[cfg(test)]
 fn aggregate_run_partition_tables(
     guard: &StoreInner,
     run_id: Uuid,
@@ -16064,44 +16177,110 @@ fn aggregate_run_partition_tables(
     per_table
 }
 
-fn build_usage_summary(
+struct UsageSummaryRunSnapshot {
+    pipeline_id: Option<Uuid>,
+    pipeline_name: Arc<str>,
+    deleted: bool,
+    connection_id: Option<Uuid>,
+    sink_id: Option<Uuid>,
+    read_mode: PlannedReadMode,
+    started_at: Timestamp,
+    rows_in: u64,
+    rows_out: u64,
+    bytes_written: u64,
+    table_rollup: Option<Arc<RunTableUsageRollup>>,
+}
+
+struct UsageExportRunSnapshot {
+    run_id: Uuid,
+    pipeline_name: Arc<str>,
+    read_mode: PlannedReadMode,
+    status: RunStatus,
+    started_at: Timestamp,
+    finished_at: Option<Timestamp>,
+    rows_in: u64,
+    rows_out: u64,
+    bytes_written: u64,
+    table_rollup: Option<Arc<RunTableUsageRollup>>,
+}
+
+fn resolve_usage_pipeline_identity_cached(
+    guard: &StoreInner,
+    run: &Run,
+    active_names: &mut HashMap<Uuid, Arc<str>>,
+) -> (Arc<str>, bool) {
+    if let Some(pid) = run.pipeline_id
+        && let Some(pipeline) = guard.pipelines.get(&pid)
+    {
+        let name = active_names
+            .entry(pid)
+            .or_insert_with(|| Arc::from(pipeline.name.as_str()));
+        return (Arc::clone(name), false);
+    }
+    let (name, deleted) = resolve_usage_pipeline_identity(guard, run);
+    (Arc::from(name), deleted)
+}
+
+fn collect_usage_summary_snapshots(
     guard: &StoreInner,
     params: NormalizedUsageQueryParams,
-) -> UsageSummaryResponse {
+) -> Vec<UsageSummaryRunSnapshot> {
     let matched_runs = matching_usage_runs(guard, params);
+    let mut active_names: HashMap<Uuid, Arc<str>> = HashMap::new();
+    let mut snapshots = Vec::with_capacity(matched_runs.len());
+    for run in matched_runs {
+        let (pipeline_name, deleted) =
+            resolve_usage_pipeline_identity_cached(guard, run, &mut active_names);
+        let active_pipeline = run.pipeline_id.and_then(|pid| guard.pipelines.get(&pid));
+        let connection_id = run
+            .connection_id
+            .or_else(|| active_pipeline.map(|p| p.connection_id));
+        let sink_id = run.sink_id.or_else(|| active_pipeline.map(|p| p.sink_id));
+        let table_rollup = guard.table_usage_by_run.get(&run.id).map(Arc::clone);
+        snapshots.push(UsageSummaryRunSnapshot {
+            pipeline_id: if deleted { None } else { run.pipeline_id },
+            pipeline_name,
+            deleted,
+            connection_id,
+            sink_id,
+            read_mode: run.read_mode,
+            started_at: run.started_at,
+            rows_in: run.rows_in,
+            rows_out: run.rows_out,
+            bytes_written: run.bytes_written,
+            table_rollup,
+        });
+    }
+    snapshots
+}
+
+fn build_usage_summary_from_snapshots(
+    snapshots: &[UsageSummaryRunSnapshot],
+    params: NormalizedUsageQueryParams,
+) -> UsageSummaryResponse {
     let mut total_runs = 0u64;
     let mut total_rows_in = 0u64;
     let mut total_rows_out = 0u64;
     let mut total_bytes_written = 0u64;
 
-    let mut pipeline_map: BTreeMap<(Option<Uuid>, String), PipelineUsageRollup> = BTreeMap::new();
-    let mut table_map: BTreeMap<(String, String, PlannedReadMode), TableUsageRollup> =
-        BTreeMap::new();
+    let mut pipeline_map: BTreeMap<(Option<Uuid>, &str), PipelineUsageRollup> = BTreeMap::new();
+    let mut table_map: BTreeMap<(&str, &str, PlannedReadMode), TableUsageRollup> = BTreeMap::new();
 
-    for run in matched_runs {
+    for run in snapshots {
         total_runs = total_runs.saturating_add(1);
         total_rows_in = total_rows_in.saturating_add(run.rows_in);
         total_rows_out = total_rows_out.saturating_add(run.rows_out);
         total_bytes_written = total_bytes_written.saturating_add(run.bytes_written);
 
-        let (pipeline_name, deleted) = resolve_usage_pipeline_identity(guard, run);
-        let active_pipeline = run.pipeline_id.and_then(|pid| guard.pipelines.get(&pid));
-        let conn_id = run
-            .connection_id
-            .or_else(|| active_pipeline.map(|p| p.connection_id));
-        let sink_id = run.sink_id.or_else(|| active_pipeline.map(|p| p.sink_id));
-        let p_key = (
-            if deleted { None } else { run.pipeline_id },
-            pipeline_name.clone(),
-        );
+        let p_key = (run.pipeline_id, run.pipeline_name.as_ref());
         let p_entry = pipeline_map
             .entry(p_key)
             .or_insert_with(|| PipelineUsageRollup {
-                pipeline_id: if deleted { None } else { run.pipeline_id },
-                pipeline_name,
-                deleted,
-                connection_id: conn_id,
-                sink_id,
+                pipeline_id: run.pipeline_id,
+                pipeline_name: run.pipeline_name.as_ref().to_owned(),
+                deleted: run.deleted,
+                connection_id: run.connection_id,
+                sink_id: run.sink_id,
                 read_mode: run.read_mode,
                 run_count: 0,
                 rows_in: 0,
@@ -16119,37 +16298,37 @@ fn build_usage_summary(
         {
             p_entry.last_run_at = Some(run.started_at);
             p_entry.read_mode = run.read_mode;
-            if conn_id.is_some() {
-                p_entry.connection_id = conn_id;
+            if run.connection_id.is_some() {
+                p_entry.connection_id = run.connection_id;
             }
-            if sink_id.is_some() {
-                p_entry.sink_id = sink_id;
+            if run.sink_id.is_some() {
+                p_entry.sink_id = run.sink_id;
             }
         }
 
-        for ((schema, table), (r_in, r_out, b_written)) in
-            aggregate_run_partition_tables(guard, run.id)
-        {
-            let t_key = (schema.clone(), table.clone(), run.read_mode);
-            let t_entry = table_map.entry(t_key).or_insert_with(|| TableUsageRollup {
-                table_schema: schema,
-                table_name: table,
-                read_mode: run.read_mode,
-                run_count: 0,
-                rows_in: 0,
-                rows_out: 0,
-                bytes_written: 0,
-                last_run_at: None,
-            });
-            t_entry.run_count = t_entry.run_count.saturating_add(1);
-            t_entry.rows_in = t_entry.rows_in.saturating_add(r_in);
-            t_entry.rows_out = t_entry.rows_out.saturating_add(r_out);
-            t_entry.bytes_written = t_entry.bytes_written.saturating_add(b_written);
-            if t_entry
-                .last_run_at
-                .is_none_or(|prev| run.started_at >= prev)
-            {
-                t_entry.last_run_at = Some(run.started_at);
+        if let Some(rollup) = run.table_rollup.as_deref() {
+            for (schema, table, totals) in rollup.iter() {
+                let t_key = (schema, table, run.read_mode);
+                let t_entry = table_map.entry(t_key).or_insert_with(|| TableUsageRollup {
+                    table_schema: schema.to_owned(),
+                    table_name: table.to_owned(),
+                    read_mode: run.read_mode,
+                    run_count: 0,
+                    rows_in: 0,
+                    rows_out: 0,
+                    bytes_written: 0,
+                    last_run_at: None,
+                });
+                t_entry.run_count = t_entry.run_count.saturating_add(1);
+                t_entry.rows_in = t_entry.rows_in.saturating_add(totals.rows_in);
+                t_entry.rows_out = t_entry.rows_out.saturating_add(totals.rows_out);
+                t_entry.bytes_written = t_entry.bytes_written.saturating_add(totals.bytes_written);
+                if t_entry
+                    .last_run_at
+                    .is_none_or(|prev| run.started_at >= prev)
+                {
+                    t_entry.last_run_at = Some(run.started_at);
+                }
             }
         }
     }
@@ -16184,54 +16363,102 @@ fn build_usage_summary(
     }
 }
 
-fn build_usage_export(
+#[cfg(test)]
+fn build_usage_summary(
+    guard: &StoreInner,
+    params: NormalizedUsageQueryParams,
+) -> UsageSummaryResponse {
+    let snapshots = collect_usage_summary_snapshots(guard, params);
+    build_usage_summary_from_snapshots(&snapshots, params)
+}
+
+fn collect_usage_export_snapshots(
     guard: &StoreInner,
     params: NormalizedUsageQueryParams,
     cap: usize,
-) -> UsageExportResult {
+) -> (Vec<UsageExportRunSnapshot>, usize) {
     let matched_runs = matching_usage_runs(guard, params);
-    let mut rows = Vec::with_capacity(matched_runs.len().min(cap));
-    let mut total_matching = 0usize;
+    let mut active_names: HashMap<Uuid, Arc<str>> = HashMap::new();
+    let mut snapshots = Vec::with_capacity(matched_runs.len().min(cap));
+    let mut remaining_cap = cap;
+    let mut overflow_matching = 0usize;
 
     for run in matched_runs {
-        let (pipeline_name, _) = resolve_usage_pipeline_identity(guard, run);
-        let per_table = aggregate_run_partition_tables(guard, run.id);
-        if per_table.is_empty() {
+        let rollup_opt = guard.table_usage_by_run.get(&run.id);
+        let run_row_count = rollup_opt.map_or(1, |rollup| rollup.len().max(1));
+        if remaining_cap == 0 {
+            overflow_matching = overflow_matching.saturating_add(run_row_count);
+            continue;
+        }
+        let (pipeline_name, _) =
+            resolve_usage_pipeline_identity_cached(guard, run, &mut active_names);
+        snapshots.push(UsageExportRunSnapshot {
+            run_id: run.id,
+            pipeline_name,
+            read_mode: run.read_mode,
+            status: run.status,
+            started_at: run.started_at,
+            finished_at: run.finished_at,
+            rows_in: run.rows_in,
+            rows_out: run.rows_out,
+            bytes_written: run.bytes_written,
+            table_rollup: rollup_opt.map(Arc::clone),
+        });
+        remaining_cap = remaining_cap.saturating_sub(run_row_count);
+    }
+
+    (snapshots, overflow_matching)
+}
+
+fn build_usage_export_from_snapshots(
+    snapshots: &[UsageExportRunSnapshot],
+    overflow_matching: usize,
+    params: NormalizedUsageQueryParams,
+    cap: usize,
+) -> UsageExportResult {
+    let mut rows = Vec::with_capacity(snapshots.len().min(cap));
+    let mut total_matching = overflow_matching;
+
+    for run in snapshots {
+        let rollup_opt = run.table_rollup.as_deref().filter(|r| !r.is_empty());
+        if rows.len() == cap {
+            let run_rows = rollup_opt.map_or(1, |rollup| rollup.len().max(1));
+            total_matching = total_matching.saturating_add(run_rows);
+            continue;
+        }
+        let Some(rollup) = rollup_opt else {
             total_matching = total_matching.saturating_add(1);
-            if rows.len() < cap {
-                rows.push(UsageExportRow {
-                    run_id: run.id,
-                    pipeline_name,
-                    read_mode: run.read_mode,
-                    table_schema: String::new(),
-                    table_name: String::new(),
-                    status: run.status,
-                    started_at: run.started_at,
-                    finished_at: run.finished_at,
-                    rows_in: run.rows_in,
-                    rows_out: run.rows_out,
-                    bytes_written: run.bytes_written,
-                });
-            }
-        } else {
-            for ((table_schema, table_name), (rows_in, rows_out, bytes_written)) in per_table {
-                total_matching = total_matching.saturating_add(1);
-                if rows.len() < cap {
-                    rows.push(UsageExportRow {
-                        run_id: run.id,
-                        pipeline_name: pipeline_name.clone(),
-                        read_mode: run.read_mode,
-                        table_schema,
-                        table_name,
-                        status: run.status,
-                        started_at: run.started_at,
-                        finished_at: run.finished_at,
-                        rows_in,
-                        rows_out,
-                        bytes_written,
-                    });
-                }
-            }
+            rows.push(UsageExportRow {
+                run_id: run.run_id,
+                pipeline_name: run.pipeline_name.as_ref().to_owned(),
+                read_mode: run.read_mode,
+                table_schema: String::new(),
+                table_name: String::new(),
+                status: run.status,
+                started_at: run.started_at,
+                finished_at: run.finished_at,
+                rows_in: run.rows_in,
+                rows_out: run.rows_out,
+                bytes_written: run.bytes_written,
+            });
+            continue;
+        };
+        total_matching = total_matching.saturating_add(rollup.len());
+        let remaining = cap.saturating_sub(rows.len());
+        for (table_schema, table_name, totals) in rollup.iter().take(remaining) {
+            rows.push(UsageExportRow {
+                run_id: run.run_id,
+                pipeline_name: run.pipeline_name.as_ref().to_owned(),
+                read_mode: run.read_mode,
+                table_schema: table_schema.to_owned(),
+                table_name: table_name.to_owned(),
+                status: run.status,
+                started_at: run.started_at,
+                finished_at: run.finished_at,
+                rows_in: totals.rows_in,
+                rows_out: totals.rows_out,
+                bytes_written: totals.bytes_written,
+            });
         }
     }
 
@@ -16242,6 +16469,16 @@ fn build_usage_export(
         from: params.from,
         to: params.to,
     }
+}
+
+#[cfg(test)]
+fn build_usage_export(
+    guard: &StoreInner,
+    params: NormalizedUsageQueryParams,
+    cap: usize,
+) -> UsageExportResult {
+    let (snapshots, overflow_matching) = collect_usage_export_snapshots(guard, params, cap);
+    build_usage_export_from_snapshots(&snapshots, overflow_matching, params, cap)
 }
 
 #[async_trait]
@@ -28725,8 +28962,27 @@ impl MetadataStore for InMemoryStore {
 
     async fn get_usage_summary(&self, params: UsageQueryParams) -> Result<UsageSummaryResponse> {
         let normalized = params.normalized(Timestamp::now())?;
-        let guard = self.read()?;
-        Ok(build_usage_summary(&guard, normalized))
+        let store = self.clone();
+        #[cfg(test)]
+        let gate = self
+            .usage_query_blocking_gate
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        tokio::task::spawn_blocking(move || {
+            let snapshots = {
+                let guard = store.read()?;
+                collect_usage_summary_snapshots(&guard, normalized)
+            };
+            #[cfg(test)]
+            if let Some((entered, release)) = gate {
+                entered.wait();
+                release.wait();
+            }
+            Ok(build_usage_summary_from_snapshots(&snapshots, normalized))
+        })
+        .await
+        .map_err(|err| ServerError::Internal(format!("usage summary task failed: {err}")))?
     }
 
     async fn list_usage_export(
@@ -28736,8 +28992,32 @@ impl MetadataStore for InMemoryStore {
     ) -> Result<UsageExportResult> {
         let normalized = params.normalized(Timestamp::now())?;
         let cap = max_rows.clamp(1, MAX_USAGE_EXPORT_LIMIT);
-        let guard = self.read()?;
-        Ok(build_usage_export(&guard, normalized, cap))
+        let store = self.clone();
+        #[cfg(test)]
+        let gate = self
+            .usage_query_blocking_gate
+            .lock()
+            .ok()
+            .and_then(|slot| slot.clone());
+        tokio::task::spawn_blocking(move || {
+            let (snapshots, overflow_matching) = {
+                let guard = store.read()?;
+                collect_usage_export_snapshots(&guard, normalized, cap)
+            };
+            #[cfg(test)]
+            if let Some((entered, release)) = gate {
+                entered.wait();
+                release.wait();
+            }
+            Ok(build_usage_export_from_snapshots(
+                &snapshots,
+                overflow_matching,
+                normalized,
+                cap,
+            ))
+        })
+        .await
+        .map_err(|err| ServerError::Internal(format!("usage export task failed: {err}")))?
     }
 
     async fn verify_audit_log(&self) -> Result<AuditVerifyResponse> {
@@ -32369,7 +32649,7 @@ impl InMemoryStore {
             (part.run_id, false)
         };
 
-        let (old_exp, old_attempt_started, finished_at, completed) = {
+        let (old_exp, old_attempt_started, finished_at, had_write_manifest, completed) = {
             let part =
                 guard
                     .partitions
@@ -32380,6 +32660,7 @@ impl InMemoryStore {
                     })?;
             let old_exp = part.lease_expires_at;
             let old_attempt_started = current_attempt_started_at(part);
+            let had_write_manifest = part.write_manifest.is_some();
             part.status = PartitionStatus::Completed;
             part.write_manifest = Some(req.write_manifest.clone());
             part.lease_owner = None;
@@ -32391,7 +32672,13 @@ impl InMemoryStore {
                 PartitionAttemptOutcome::Completed,
                 None,
             );
-            (old_exp, old_attempt_started, finished_at, part.clone())
+            (
+                old_exp,
+                old_attempt_started,
+                finished_at,
+                had_write_manifest,
+                part.clone(),
+            )
         };
         guard.record_partition_status_transition(
             run_id,
@@ -32419,6 +32706,14 @@ impl InMemoryStore {
             } else {
                 None
             };
+            if !had_write_manifest {
+                guard.record_partition_table_usage(
+                    run_id,
+                    &completed.table_schema,
+                    &completed.table_name,
+                    &req.write_manifest,
+                );
+            }
 
             if let Some(pvid) = policy_version_id
                 && !req.lineage_edges.is_empty()
@@ -73480,6 +73775,890 @@ mod tests {
             Some("aborted")
         );
         assert_active_partition_indexes_parity(&store, "run5 after abort_run on failed run");
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    static ON_BUILD_CONNECTIONS_OVERVIEW: std::cell::RefCell<Option<Box<dyn FnMut()>>> =
+        std::cell::RefCell::new(None);
+
+
+    fn rollup_to_btree(
+        rollup: Option<&Arc<RunTableUsageRollup>>,
+    ) -> BTreeMap<(String, String), (u64, u64, u64)> {
+        let Some(rollup) = rollup else {
+            return BTreeMap::new();
+        };
+        rollup
+            .iter()
+            .map(|(s, t, totals)| {
+                (
+                    (s.to_owned(), t.to_owned()),
+                    (totals.rows_in, totals.rows_out, totals.bytes_written),
+                )
+            })
+            .collect()
+    }
+
+    async fn setup_multi_table_usage_pipeline(
+        store: &InMemoryStore,
+        op: &AuthUser,
+        approver: &AuthUser,
+    ) -> Uuid {
+        use crate::models::{PolicyColumnRule, PolicyDefinition, PolicyTableRule};
+
+        let conn = store
+            .create_connection(
+                op,
+                CreateConnectionRequest {
+                    name: "usage-rollup-src".to_owned(),
+                    kind: "postgres".to_owned(),
+                    config: json!({"host": "pg-synth.local", "database": "synth"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("conn");
+        let sink = store
+            .create_sink(
+                op,
+                CreateSinkRequest {
+                    name: "usage-rollup-sink".to_owned(),
+                    kind: "clickhouse".to_owned(),
+                    object_store_url: None,
+                    config: json!({"host": "ch-synth.local", "database": "synth"}),
+                    secret_id: None,
+                    ssh_tunnel_secret_id: None,
+                },
+            )
+            .await
+            .expect("sink");
+        let policy = store
+            .create_policy(
+                op,
+                CreatePolicyRequest {
+                    name: "usage-rollup-policy".to_owned(),
+                    description: "synthetic usage rollup policy".to_owned(),
+                    connection_id: conn.id,
+                    sink_id: sink.id,
+                    environment: PolicyEnvironment::LowerEnv,
+                    target_mode: TargetMode::Raw,
+                },
+            )
+            .await
+            .expect("policy");
+        let tables = [
+            ("dbo", "orders"),
+            ("dbo", "accounts"),
+            ("analytics", "events"),
+        ]
+        .into_iter()
+        .map(|(schema, name)| PolicyTableRule {
+            mode: crate::models::TableMode::DeIdentify,
+            incremental: None,
+            schema_name: schema.to_owned(),
+            table_name: name.to_owned(),
+            entity_type: None,
+            entity_key_column: None,
+            columns: vec![PolicyColumnRule {
+                column: "id".to_owned(),
+                classification: Some(ClassificationLabel::Public),
+                action: ColumnAction::Keep,
+                entity_type: None,
+                key_name: None,
+                transform_params: None,
+                preset_id: None,
+                comment: None,
+                fk_override: false,
+            }],
+            rows: Vec::new(),
+        })
+        .collect();
+        let pv = store
+            .create_policy_version(
+                op,
+                policy.id,
+                CreatePolicyVersionRequest {
+                    definition: PolicyDefinition {
+                        subsetting: None,
+                        tables,
+                        virtual_foreign_keys: Vec::new(),
+                    },
+                },
+            )
+            .await
+            .expect("pv");
+        store
+            .submit_policy_version(op, policy.id, pv.version)
+            .await
+            .expect("submit");
+        store
+            .approve_policy_version(
+                approver,
+                policy.id,
+                pv.version,
+                ApprovalDecisionRequest {
+                    comment: "approved for synthetic usage rollup test".to_owned(),
+                },
+            )
+            .await
+            .expect("approve");
+        let pipe = store
+            .create_pipeline(
+                op,
+                CreatePipelineRequest {
+                    name: "usage-rollup-pipe".to_owned(),
+                    connection_id: conn.id,
+                    policy_id: policy.id,
+                    policy_version: pv.version,
+                    sink_id: sink.id,
+                    target_mode: TargetMode::Raw,
+                    drift_policy: Some(DriftPolicy::Warn),
+                    pre_run_freshness_check_enabled: None,
+                    pre_run_freshness_limit_secs: None,
+                    schedule_cron: None,
+                    schedule_timezone: None,
+                    schedules: None,
+                    post_job_scripts: Vec::new(),
+                    retry_max_attempts: None,
+                    retry_initial_delay_secs: None,
+                    retry_max_delay_secs: None,
+                    retry_backoff_multiplier: None,
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    tag_ids: Vec::new(),
+                    max_concurrent_partitions: None,
+                    run_timeout_secs: None,
+                    partition_timeout_secs: None,
+                },
+            )
+            .await
+            .expect("pipe");
+        pipe.id
+    }
+
+    async fn complete_all_run_partitions_and_verify_rollup(
+        store: &InMemoryStore,
+        run_id: Uuid,
+        t0: Timestamp,
+    ) -> Vec<(Uuid, crate::models::PartitionWriteManifest)> {
+        use crate::models::{CompletePartitionRequest, PartitionWriteManifest};
+
+        let mut completed_parts = Vec::new();
+        let mut idx = 0u64;
+        while let Some(part) = store
+            .lease_next_partition(lease_req("worker-usage", run_id, 120), t0)
+            .await
+            .expect("lease")
+        {
+            idx += 1;
+            let manifest = PartitionWriteManifest {
+                partition_id: part.partition_id.clone(),
+                rows_in: idx * 100,
+                rows_out: idx * 90,
+                bytes_written: idx * 1024,
+                artifact_ids: vec![format!("art-{idx}")],
+            };
+            store
+                .complete_partition_at(
+                    part.id,
+                    CompletePartitionRequest {
+                        worker_id: "worker-usage".to_owned(),
+                        write_manifest: manifest.clone(),
+                        lineage_edges: Vec::new(),
+                        log_entries: Vec::new(),
+                    },
+                    t0 + SignedDuration::from_secs(idx.cast_signed()),
+                )
+                .await
+                .expect("complete");
+            completed_parts.push((part.id, manifest));
+
+            let guard = store.read().expect("read");
+            assert_eq!(
+                rollup_to_btree(guard.table_usage_by_run.get(&run_id)),
+                aggregate_run_partition_tables(&guard, run_id),
+            );
+        }
+        completed_parts
+    }
+
+    #[tokio::test]
+    async fn table_usage_by_run_matches_partition_scan_across_completions_replays_and_multi_table_runs()
+     {
+        use crate::models::CompletePartitionRequest;
+
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(
+            &store,
+            "op-usage-rollup",
+            vec![Role::DataSteward, Role::Operator],
+        )
+        .await;
+        let approver = mk_fast_user(&store, "app-usage-rollup", vec![Role::Approver]).await;
+        let pipe_id = setup_multi_table_usage_pipeline(&store, &op, &approver).await;
+
+        // Run 1: no completed partitions -> empty rollup matching scan.
+        let run_empty = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("start run_empty");
+        {
+            let guard = store.read().expect("read");
+            assert_eq!(
+                rollup_to_btree(guard.table_usage_by_run.get(&run_empty.id)),
+                aggregate_run_partition_tables(&guard, run_empty.id),
+            );
+            assert!(!guard.table_usage_by_run.contains_key(&run_empty.id));
+        }
+
+        // Run 2: multi-table, multi-partition run with idempotent replay and conflicting replay.
+        let run = store
+            .start_run(
+                &op,
+                pipe_id,
+                StartRunRequest {
+                    snapshot_id: None,
+                    partition_count: Some(2),
+                    selected_tables: None,
+                },
+            )
+            .await
+            .expect("start run");
+        let completed_parts =
+            complete_all_run_partitions_and_verify_rollup(&store, run.id, run.started_at).await;
+        assert_eq!(completed_parts.len(), 6);
+
+        // Idempotent replay must not double-count.
+        let (first_id, first_manifest) = completed_parts[0].clone();
+        store
+            .complete_partition_at(
+                first_id,
+                CompletePartitionRequest {
+                    worker_id: "worker-usage".to_owned(),
+                    write_manifest: first_manifest.clone(),
+                    lineage_edges: Vec::new(),
+                    log_entries: Vec::new(),
+                },
+                run.started_at + SignedDuration::from_secs(99),
+            )
+            .await
+            .expect("idempotent replay");
+
+        // Conflicting replay with a different manifest must fail and leave rollup intact.
+        let mut altered = first_manifest;
+        altered.rows_in += 1;
+        assert!(
+            store
+                .complete_partition_at(
+                    first_id,
+                    CompletePartitionRequest {
+                        worker_id: "worker-usage".to_owned(),
+                        write_manifest: altered,
+                        lineage_edges: Vec::new(),
+                        log_entries: Vec::new(),
+                    },
+                    run.started_at + SignedDuration::from_secs(100),
+                )
+                .await
+                .is_err()
+        );
+
+        let expected_from_scan = {
+            let guard = store.read().expect("read");
+            let from_scan = aggregate_run_partition_tables(&guard, run.id);
+            assert_eq!(
+                rollup_to_btree(guard.table_usage_by_run.get(&run.id)),
+                from_scan,
+            );
+            from_scan
+        };
+        assert_eq!(expected_from_scan.len(), 3);
+
+        // Clear partitions_by_run to prove build_usage_summary and build_usage_export do not scan it.
+        let query = UsageQueryParams {
+            include_non_committed: true,
+            ..Default::default()
+        };
+        let summary_before = store
+            .get_usage_summary(query.clone())
+            .await
+            .expect("summary before");
+        let export_before = store
+            .list_usage_export(query.clone(), 100)
+            .await
+            .expect("export before");
+        {
+            let mut guard = store.write().expect("write");
+            guard.partitions_by_run.clear();
+        }
+        let summary_after = store
+            .get_usage_summary(query.clone())
+            .await
+            .expect("summary after");
+        let export_after = store
+            .list_usage_export(query, 100)
+            .await
+            .expect("export after");
+        assert_eq!(summary_before.tables, summary_after.tables);
+        assert_eq!(summary_before.pipelines, summary_after.pipelines);
+        assert_eq!(export_before.rows.len(), export_after.rows.len());
+        assert_eq!(export_before.total_matching, export_after.total_matching);
+        assert_eq!(export_before.total_matching, 4); // 1 empty run + 3 tables in run 2
+    }
+
+    fn legacy_build_usage_summary(
+        guard: &StoreInner,
+        params: NormalizedUsageQueryParams,
+    ) -> UsageSummaryResponse {
+        let matched_runs = matching_usage_runs(guard, params);
+        let mut total_runs = 0u64;
+        let mut total_rows_in = 0u64;
+        let mut total_rows_out = 0u64;
+        let mut total_bytes_written = 0u64;
+        let mut pipeline_map: BTreeMap<(Option<Uuid>, String), PipelineUsageRollup> =
+            BTreeMap::new();
+        let mut table_map: BTreeMap<(String, String, PlannedReadMode), TableUsageRollup> =
+            BTreeMap::new();
+
+        for run in matched_runs {
+            total_runs = total_runs.saturating_add(1);
+            total_rows_in = total_rows_in.saturating_add(run.rows_in);
+            total_rows_out = total_rows_out.saturating_add(run.rows_out);
+            total_bytes_written = total_bytes_written.saturating_add(run.bytes_written);
+            let (pipeline_name, deleted) = resolve_usage_pipeline_identity(guard, run);
+            let active_pipeline = run.pipeline_id.and_then(|pid| guard.pipelines.get(&pid));
+            let conn_id = run
+                .connection_id
+                .or_else(|| active_pipeline.map(|p| p.connection_id));
+            let sink_id = run.sink_id.or_else(|| active_pipeline.map(|p| p.sink_id));
+            let p_key = (
+                if deleted { None } else { run.pipeline_id },
+                pipeline_name.clone(),
+            );
+            let p_entry = pipeline_map
+                .entry(p_key)
+                .or_insert_with(|| PipelineUsageRollup {
+                    pipeline_id: if deleted { None } else { run.pipeline_id },
+                    pipeline_name,
+                    deleted,
+                    connection_id: conn_id,
+                    sink_id,
+                    read_mode: run.read_mode,
+                    run_count: 0,
+                    rows_in: 0,
+                    rows_out: 0,
+                    bytes_written: 0,
+                    last_run_at: None,
+                });
+            p_entry.run_count = p_entry.run_count.saturating_add(1);
+            p_entry.rows_in = p_entry.rows_in.saturating_add(run.rows_in);
+            p_entry.rows_out = p_entry.rows_out.saturating_add(run.rows_out);
+            p_entry.bytes_written = p_entry.bytes_written.saturating_add(run.bytes_written);
+            if p_entry
+                .last_run_at
+                .is_none_or(|prev| run.started_at >= prev)
+            {
+                p_entry.last_run_at = Some(run.started_at);
+                p_entry.read_mode = run.read_mode;
+                if conn_id.is_some() {
+                    p_entry.connection_id = conn_id;
+                }
+                if sink_id.is_some() {
+                    p_entry.sink_id = sink_id;
+                }
+            }
+            for ((schema, table), (r_in, r_out, b_written)) in
+                aggregate_run_partition_tables(guard, run.id)
+            {
+                let t_key = (schema.clone(), table.clone(), run.read_mode);
+                let t_entry = table_map.entry(t_key).or_insert_with(|| TableUsageRollup {
+                    table_schema: schema,
+                    table_name: table,
+                    read_mode: run.read_mode,
+                    run_count: 0,
+                    rows_in: 0,
+                    rows_out: 0,
+                    bytes_written: 0,
+                    last_run_at: None,
+                });
+                t_entry.run_count = t_entry.run_count.saturating_add(1);
+                t_entry.rows_in = t_entry.rows_in.saturating_add(r_in);
+                t_entry.rows_out = t_entry.rows_out.saturating_add(r_out);
+                t_entry.bytes_written = t_entry.bytes_written.saturating_add(b_written);
+                if t_entry
+                    .last_run_at
+                    .is_none_or(|prev| run.started_at >= prev)
+                {
+                    t_entry.last_run_at = Some(run.started_at);
+                }
+            }
+        }
+        let mut pipelines: Vec<PipelineUsageRollup> = pipeline_map.into_values().collect();
+        pipelines.sort_by(|a, b| {
+            b.bytes_written
+                .cmp(&a.bytes_written)
+                .then_with(|| b.rows_out.cmp(&a.rows_out))
+                .then_with(|| a.pipeline_name.cmp(&b.pipeline_name))
+        });
+        let mut tables: Vec<TableUsageRollup> = table_map.into_values().collect();
+        tables.sort_by(|a, b| {
+            b.bytes_written
+                .cmp(&a.bytes_written)
+                .then_with(|| b.rows_out.cmp(&a.rows_out))
+                .then_with(|| a.table_schema.cmp(&b.table_schema))
+                .then_with(|| a.table_name.cmp(&b.table_name))
+        });
+        UsageSummaryResponse {
+            from: params.from,
+            to: params.to,
+            include_non_committed: params.include_non_committed,
+            total_runs,
+            rows_in: total_rows_in,
+            rows_out: total_rows_out,
+            bytes_written: total_bytes_written,
+            pipelines,
+            tables,
+        }
+    }
+
+    fn legacy_build_usage_export(
+        guard: &StoreInner,
+        params: NormalizedUsageQueryParams,
+        cap: usize,
+    ) -> UsageExportResult {
+        let matched_runs = matching_usage_runs(guard, params);
+        let mut rows = Vec::with_capacity(matched_runs.len().min(cap));
+        let mut total_matching = 0usize;
+        for run in matched_runs {
+            let (pipeline_name, _) = resolve_usage_pipeline_identity(guard, run);
+            let per_table = aggregate_run_partition_tables(guard, run.id);
+            if per_table.is_empty() {
+                total_matching = total_matching.saturating_add(1);
+                if rows.len() < cap {
+                    rows.push(UsageExportRow {
+                        run_id: run.id,
+                        pipeline_name,
+                        read_mode: run.read_mode,
+                        table_schema: String::new(),
+                        table_name: String::new(),
+                        status: run.status,
+                        started_at: run.started_at,
+                        finished_at: run.finished_at,
+                        rows_in: run.rows_in,
+                        rows_out: run.rows_out,
+                        bytes_written: run.bytes_written,
+                    });
+                }
+            } else {
+                for ((table_schema, table_name), (rows_in, rows_out, bytes_written)) in per_table {
+                    total_matching = total_matching.saturating_add(1);
+                    if rows.len() < cap {
+                        rows.push(UsageExportRow {
+                            run_id: run.id,
+                            pipeline_name: pipeline_name.clone(),
+                            read_mode: run.read_mode,
+                            table_schema,
+                            table_name,
+                            status: run.status,
+                            started_at: run.started_at,
+                            finished_at: run.finished_at,
+                            rows_in,
+                            rows_out,
+                            bytes_written,
+                        });
+                    }
+                }
+            }
+        }
+        UsageExportResult {
+            truncated: total_matching > rows.len(),
+            total_matching,
+            rows,
+            from: params.from,
+            to: params.to,
+        }
+    }
+
+    fn seed_usage_benchmark_history(
+        store: &InMemoryStore,
+        pipe_id: Uuid,
+        actor_id: Uuid,
+        num_runs: usize,
+        partitions_per_run: usize,
+    ) {
+        use crate::models::PartitionWriteManifest;
+
+        let tables = [
+            ("dbo", "orders"),
+            ("dbo", "accounts"),
+            ("dbo", "invoices"),
+            ("analytics", "events"),
+            ("analytics", "sessions"),
+        ];
+        let t0 = Timestamp::now() - SignedDuration::from_hours(24);
+        let mut guard = store.write().expect("write");
+        for r in 0..num_runs {
+            let run_id = Uuid::new_v4();
+            let started_at = t0 + SignedDuration::from_secs(r.cast_signed() as i64);
+            let mut by_run = BTreeSet::new();
+            let mut run_rows_in = 0u64;
+            let mut run_rows_out = 0u64;
+            let mut run_bytes = 0u64;
+            for p in 0..partitions_per_run {
+                let (schema, table) = tables[p % tables.len()];
+                let part_id = Uuid::new_v4();
+                let part_key = format!("{schema}.{table}:p{p:04}");
+                let manifest = PartitionWriteManifest {
+                    partition_id: part_key.clone(),
+                    rows_in: 100,
+                    rows_out: 95,
+                    bytes_written: 4096,
+                    artifact_ids: Vec::new(),
+                };
+                run_rows_in += manifest.rows_in;
+                run_rows_out += manifest.rows_out;
+                run_bytes += manifest.bytes_written;
+                guard.record_partition_table_usage(run_id, schema, table, &manifest);
+                by_run.insert((part_key.clone(), part_id));
+                guard.partitions.insert(
+                    part_id,
+                    RunPartition {
+                        id: part_id,
+                        run_id,
+                        partition_id: part_key,
+                        table_schema: schema.to_owned(),
+                        table_name: table.to_owned(),
+                        spec: json!({}),
+                        status: PartitionStatus::Completed,
+                        lease_owner: None,
+                        lease_expires_at: None,
+                        next_attempt_at: None,
+                        attempts: 1,
+                        max_attempts: DEFAULT_MAX_ATTEMPTS,
+                        checkpoint: None,
+                        write_manifest: Some(manifest),
+                        error_kind: None,
+                        error_detail: None,
+                        failure_origin: None,
+                        error_category: None,
+                        started_at: Some(started_at),
+                        finished_at: Some(started_at + SignedDuration::from_secs(1)),
+                        wave_index: None,
+                        attempt_history: Vec::new(),
+                    },
+                );
+            }
+            guard.partitions_by_run.insert(run_id, by_run);
+            guard.insert_run(Run {
+                id: run_id,
+                pipeline_id: Some(pipe_id),
+                pipeline_name: Some("bench-pipe".to_owned()),
+                connection_id: None,
+                sink_id: None,
+                policy_id: None,
+                snapshot_id: None,
+                policy_version_id: Uuid::new_v4(),
+                status: RunStatus::Committed,
+                read_mode: PlannedReadMode::Selective,
+                stage_id: None,
+                commit_id: None,
+                key_versions: BTreeMap::new(),
+                rows_in: run_rows_in,
+                rows_out: run_rows_out,
+                bytes_written: run_bytes,
+                triggered_by: actor_id,
+                started_at,
+                finished_at: Some(started_at + SignedDuration::from_secs(2)),
+                commit_started_at: None,
+                commit_finished_at: None,
+                post_job_started_at: None,
+                wave_order: Vec::new(),
+                partitions_total: u32::try_from(partitions_per_run).unwrap_or(u32::MAX),
+                partitions_completed: u32::try_from(partitions_per_run).unwrap_or(u32::MAX),
+                data_committed: true,
+                post_job_results: Vec::new(),
+                partitions: Vec::new(),
+                destination_namespace_mode: None,
+                destination_namespace_format: None,
+                destination_table_prefix: None,
+                destination_targets: Vec::new(),
+                selected_tables: None,
+                policy_tables_total: None,
+                clear_only: false,
+                failure_reason: None,
+            });
+        }
+    }
+
+    #[tokio::test]
+    async fn usage_table_rollups_outperform_partition_scan_for_summary_and_export() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(
+            &store,
+            "op-usage-bench",
+            vec![Role::DataSteward, Role::Operator],
+        )
+        .await;
+        let approver = mk_fast_user(&store, "app-usage-bench", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "ubench").await;
+
+        let (num_runs, partitions_per_run) = if cfg!(debug_assertions) {
+            (2_000usize, 100usize)
+        } else {
+            (2_000usize, 200usize)
+        };
+        seed_usage_benchmark_history(&store, pipe_id, op.id(), num_runs, partitions_per_run);
+
+        let params = UsageQueryParams::default();
+        let normalized = params.normalized(Timestamp::now()).expect("normalize");
+        let export_cap = 500usize;
+
+        // Baseline (legacy partition scan holding StoreInner read lock across full aggregation)
+        let t_legacy_summary = std::time::Instant::now();
+        let legacy_summary = {
+            let guard = store.read().expect("read");
+            legacy_build_usage_summary(&guard, normalized)
+        };
+        let legacy_summary_dur = t_legacy_summary.elapsed();
+
+        let t_legacy_export = std::time::Instant::now();
+        let legacy_export = {
+            let guard = store.read().expect("read");
+            legacy_build_usage_export(&guard, normalized, export_cap)
+        };
+        let legacy_export_dur = t_legacy_export.elapsed();
+
+        // Optimized: measure short read-lock hold time + full async query latency
+        let t_opt_summary_lock = std::time::Instant::now();
+        let summary_snaps = {
+            let guard = store.read().expect("read");
+            collect_usage_summary_snapshots(&guard, normalized)
+        };
+        let opt_summary_lock_dur = t_opt_summary_lock.elapsed();
+        drop(summary_snaps);
+
+        let t_opt_summary = std::time::Instant::now();
+        let opt_summary = store
+            .get_usage_summary(params.clone())
+            .await
+            .expect("opt summary");
+        let opt_summary_dur = t_opt_summary.elapsed();
+
+        let t_opt_export_lock = std::time::Instant::now();
+        let export_snaps = {
+            let guard = store.read().expect("read");
+            collect_usage_export_snapshots(&guard, normalized, export_cap)
+        };
+        let opt_export_lock_dur = t_opt_export_lock.elapsed();
+        drop(export_snaps);
+
+        let t_opt_export = std::time::Instant::now();
+        let opt_export = store
+            .list_usage_export(params, export_cap)
+            .await
+            .expect("opt export");
+        let opt_export_dur = t_opt_export.elapsed();
+
+        // Also verify synchronous build_usage_summary helper matches.
+        let sync_summary = {
+            let guard = store.read().expect("read");
+            build_usage_summary(&guard, normalized)
+        };
+
+        assert_eq!(opt_summary.total_runs, legacy_summary.total_runs);
+        assert_eq!(opt_summary.rows_in, legacy_summary.rows_in);
+        assert_eq!(opt_summary.rows_out, legacy_summary.rows_out);
+        assert_eq!(opt_summary.bytes_written, legacy_summary.bytes_written);
+        assert_eq!(opt_summary.pipelines, legacy_summary.pipelines);
+        assert_eq!(opt_summary.tables, legacy_summary.tables);
+        assert_eq!(sync_summary.tables, legacy_summary.tables);
+
+        assert_eq!(opt_export.total_matching, legacy_export.total_matching);
+        assert_eq!(opt_export.truncated, legacy_export.truncated);
+        assert_eq!(opt_export.rows.len(), legacy_export.rows.len());
+        assert_eq!(opt_export.total_matching, num_runs * 5);
+
+        eprintln!(
+            "usage benchmark ({num_runs} runs x {partitions_per_run} parts = {} total parts): \
+             summary legacy={legacy_summary_dur:?} vs opt={opt_summary_dur:?} (lock={opt_summary_lock_dur:?}); \
+             export(cap={export_cap}) legacy={legacy_export_dur:?} vs opt={opt_export_dur:?} (lock={opt_export_lock_dur:?})",
+            num_runs * partitions_per_run,
+        );
+
+        assert!(
+            opt_summary_dur < legacy_summary_dur,
+            "expected optimized summary ({opt_summary_dur:?}) < legacy ({legacy_summary_dur:?})"
+        );
+        assert!(
+            opt_summary_lock_dur < legacy_summary_dur,
+            "expected summary lock hold ({opt_summary_lock_dur:?}) < legacy ({legacy_summary_dur:?})"
+        );
+        assert!(
+            opt_export_dur < legacy_export_dur,
+            "expected optimized export ({opt_export_dur:?}) < legacy ({legacy_export_dur:?})"
+        );
+        assert!(
+            opt_export_lock_dur < legacy_export_dur,
+            "expected export lock hold ({opt_export_lock_dur:?}) < legacy ({legacy_export_dur:?})"
+        );
+    }
+
+    #[tokio::test]
+    async fn build_usage_export_preserves_exact_total_matching_and_truncated_when_exceeding_cap() {
+        let store = InMemoryStore::new();
+        let op = mk_fast_user(
+            &store,
+            "op-exp-cap",
+            vec![Role::DataSteward, Role::Operator],
+        )
+        .await;
+        let approver = mk_fast_user(&store, "app-exp-cap", vec![Role::Approver]).await;
+        let (pipe_id, _, _) = setup_retry_test_pipeline(&store, &op, &approver, "expcap").await;
+
+        let t0 = Timestamp::now() - SignedDuration::from_hours(1);
+        {
+            let mut guard = store.write().expect("write");
+            for i in 0..8u64 {
+                let run_id = Uuid::new_v4();
+                let started_at = t0 + SignedDuration::from_secs((i * 10) as i64);
+                let mut run = Run {
+                    id: run_id,
+                    pipeline_id: Some(pipe_id),
+                    pipeline_name: Some("expcap".to_owned()),
+                    connection_id: None,
+                    sink_id: None,
+                    policy_id: None,
+                    snapshot_id: None,
+                    policy_version_id: Uuid::new_v4(),
+                    status: RunStatus::Committed,
+                    read_mode: PlannedReadMode::Selective,
+                    stage_id: None,
+                    commit_id: None,
+                    key_versions: BTreeMap::new(),
+                    rows_in: 100,
+                    rows_out: 100,
+                    bytes_written: 1024,
+                    triggered_by: op.id(),
+                    started_at,
+                    finished_at: Some(started_at + SignedDuration::from_secs(5)),
+                    commit_started_at: None,
+                    commit_finished_at: None,
+                    post_job_started_at: None,
+                    wave_order: Vec::new(),
+                    partitions_total: 3,
+                    partitions_completed: 3,
+                    data_committed: true,
+                    post_job_results: Vec::new(),
+                    partitions: Vec::new(),
+                    destination_namespace_mode: None,
+                    destination_namespace_format: None,
+                    destination_table_prefix: None,
+                    destination_targets: Vec::new(),
+                    selected_tables: None,
+                    policy_tables_total: None,
+                    clear_only: false,
+                    failure_reason: None,
+                };
+                // Even runs have 3 distinct tables (3 export rows each); odd runs have 0 completed
+                // partitions (1 fallback export row each). Total = 4*3 + 4*1 = 16 rows.
+                if i % 2 == 0 {
+                    let mut rollup = RunTableUsageRollup::default();
+                    rollup.record("analytics", "events", 10, 10, 100);
+                    rollup.record("dbo", "accounts", 20, 20, 200);
+                    rollup.record("dbo", "orders", 30, 30, 300);
+                    guard.table_usage_by_run.insert(run_id, Arc::new(rollup));
+                } else {
+                    run.partitions_completed = 0;
+                }
+                guard.insert_run(run);
+            }
+        }
+
+        let normalized = UsageQueryParams::default()
+            .normalized(Timestamp::now())
+            .expect("normalize");
+        let full = {
+            let guard = store.read().expect("read");
+            build_usage_export(&guard, normalized, 100)
+        };
+        assert_eq!(full.total_matching, 16);
+        assert_eq!(full.rows.len(), 16);
+        assert!(!full.truncated);
+
+        // Test cap values including splitting a 3-table run mid-way (cap = 2, 5), exact boundary (16),
+        // and cap = 1.
+        for cap in [1usize, 2, 4, 5, 15, 16, 17] {
+            let res = store
+                .list_usage_export(UsageQueryParams::default(), cap)
+                .await
+                .expect("export");
+            assert_eq!(res.total_matching, 16, "cap={cap}");
+            assert_eq!(res.rows.len(), cap.min(16), "cap={cap}");
+            assert_eq!(res.truncated, cap < 16, "cap={cap}");
+            for (actual, expected) in res.rows.iter().zip(full.rows.iter()) {
+                assert_eq!(actual.run_id, expected.run_id, "cap={cap}");
+                assert_eq!(actual.table_schema, expected.table_schema, "cap={cap}");
+                assert_eq!(actual.table_name, expected.table_name, "cap={cap}");
+                assert_eq!(actual.bytes_written, expected.bytes_written, "cap={cap}");
+            }
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn usage_queries_release_store_lock_before_off_lock_aggregation() {
+        let store = InMemoryStore::new();
+
+        for is_export in [false, true] {
+            let entered = Arc::new(std::sync::Barrier::new(2));
+            let release = Arc::new(std::sync::Barrier::new(2));
+            store.set_usage_query_blocking_gate_for_test(Some((
+                Arc::clone(&entered),
+                Arc::clone(&release),
+            )));
+
+            let store_task = store.clone();
+            let handle = tokio::spawn(async move {
+                if is_export {
+                    store_task
+                        .list_usage_export(UsageQueryParams::default(), 100)
+                        .await
+                        .map(|_| ())
+                } else {
+                    store_task
+                        .get_usage_summary(UsageQueryParams::default())
+                        .await
+                        .map(|_| ())
+                }
+            });
+
+            tokio::task::spawn_blocking(move || entered.wait())
+                .await
+                .expect("entered wait");
+
+            // While aggregation runs inside spawn_blocking, StoreInner write lock must be unblocked.
+            assert!(
+                store.inner.try_write().is_ok(),
+                "StoreInner write lock must not be held during off-lock usage aggregation (is_export={is_export})"
+            );
+
+            store.set_usage_query_blocking_gate_for_test(None);
+            tokio::task::spawn_blocking(move || release.wait())
+                .await
+                .expect("release wait");
+            handle.await.expect("join").expect("query ok");
+        }
     }
 }
 
