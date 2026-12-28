@@ -24,6 +24,7 @@ use arrow_array::{
 };
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use arrow_select::filter::filter_record_batch;
+use futures::TryStreamExt as _;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::{Digest, Sha256};
 use tokio::task::{JoinError, JoinSet};
@@ -34,11 +35,13 @@ use unbak_core::{
     WriteMode, validate_destination_naming_config,
 };
 use unbak_policy::{
-    BoundPredicate, CompiledPolicyPlan, CompiledTablePlan, ForeignKeyFilter, KeySetExport,
-    KeySetId, RowPredicate, SubsetTableRole, TableMode,
+    AggregateId, BoundPredicate, CompiledPolicyPlan, CompiledTablePlan, ForeignKeyFilter,
+    KeySetExport, KeySetId, RowPredicate, SubsetTableRole, TableMode,
 };
 use uuid::Uuid;
 use zeroize::Zeroizing;
+
+use crate::aggregate::{AggregateAccumulatingTransform, AggregateInjectTransform, AggregateStore};
 
 use crate::error::{Result, WorkerError};
 use crate::lineage::PartitionExecutionReport;
@@ -83,7 +86,7 @@ type HmacSha256 = Hmac<Sha256>;
 /// Uses lock-free `pread` (`FileExt::read_exact_at`) on Unix and a mutex-guarded `seek` +
 /// `read_exact` fallback on non-Unix targets while preserving `#![forbid(unsafe_code)]`.
 #[derive(Debug)]
-struct PositionalFile {
+pub(crate) struct PositionalFile {
     #[cfg(unix)]
     file: File,
     #[cfg(not(unix))]
@@ -91,7 +94,7 @@ struct PositionalFile {
 }
 
 impl PositionalFile {
-    fn open_read_only(path: &Path) -> std::io::Result<Self> {
+    pub(crate) fn open_read_only(path: &Path) -> std::io::Result<Self> {
         let file = File::open(path)?;
         Ok(Self {
             #[cfg(unix)]
@@ -101,7 +104,7 @@ impl PositionalFile {
         })
     }
 
-    fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    pub(crate) fn read_exact_at(&self, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
         #[cfg(unix)]
         {
             self.file.read_exact_at(buf, offset)
@@ -166,7 +169,7 @@ fn binary_search_page(page_bytes: &[u8], record_count: usize, target: &KeyDigest
     false
 }
 
-fn create_private_spill_file(path: &Path) -> std::io::Result<File> {
+pub(crate) fn create_private_spill_file(path: &Path) -> std::io::Result<File> {
     let mut opts = OpenOptions::new();
     opts.write(true).create_new(true);
     #[cfg(unix)]
@@ -2216,12 +2219,15 @@ impl<'a> TypedKeyColumn<'a> {
 
 /// Batch-level canonical key encoder resolved once per [`RecordBatch`] and writing into a
 /// caller-owned reusable scratch buffer.
-struct BatchKeyEncoder<'a> {
+pub(crate) struct BatchKeyEncoder<'a> {
     columns: Vec<TypedKeyColumn<'a>>,
 }
 
 impl<'a> BatchKeyEncoder<'a> {
-    fn try_new(batch: &'a RecordBatch, col_indices: &[usize]) -> unbak_core::Result<Self> {
+    pub(crate) fn try_new(
+        batch: &'a RecordBatch,
+        col_indices: &[usize],
+    ) -> unbak_core::Result<Self> {
         let mut columns = Vec::with_capacity(col_indices.len());
         for &col_idx in col_indices {
             columns.push(TypedKeyColumn::from_array(batch.column(col_idx).as_ref())?);
@@ -2232,7 +2238,11 @@ impl<'a> BatchKeyEncoder<'a> {
     /// Encode the key tuple at `row_idx` into `out`, clearing `out` first.
     /// Returns `Ok(false)` if any key column is `NULL` at `row_idx`.
     #[inline]
-    fn encode_row_into(&self, row_idx: usize, out: &mut Vec<u8>) -> unbak_core::Result<bool> {
+    pub(crate) fn encode_row_into(
+        &self,
+        row_idx: usize,
+        out: &mut Vec<u8>,
+    ) -> unbak_core::Result<bool> {
         out.clear();
         for col in &self.columns {
             if col.is_null(row_idx) {
@@ -2244,7 +2254,10 @@ impl<'a> BatchKeyEncoder<'a> {
     }
 }
 
-fn resolve_col_indices(schema: &SchemaRef, columns: &[String]) -> unbak_core::Result<Vec<usize>> {
+pub(crate) fn resolve_col_indices(
+    schema: &SchemaRef,
+    columns: &[String],
+) -> unbak_core::Result<Vec<usize>> {
     let mut indices = Vec::with_capacity(columns.len());
     for name in columns {
         let idx = schema
@@ -2255,7 +2268,7 @@ fn resolve_col_indices(schema: &SchemaRef, columns: &[String]) -> unbak_core::Re
     Ok(indices)
 }
 
-struct BoundPredicateList {
+pub(crate) struct BoundPredicateList {
     schema: SchemaRef,
     predicates: Vec<BoundPredicate>,
 }
@@ -2344,7 +2357,7 @@ fn get_or_bind_single_predicate(
     Ok(entry)
 }
 
-fn evaluate_exclusions(
+pub(crate) fn evaluate_exclusions(
     batch: &RecordBatch,
     exclude_predicates: &[RowPredicate],
     cache: &RwLock<Option<Arc<BoundPredicateList>>>,
@@ -2407,7 +2420,10 @@ fn export_kept_keys(
     Ok(())
 }
 
-fn filter_batch_by_vec(batch: &RecordBatch, keep: &[bool]) -> unbak_core::Result<RecordBatch> {
+pub(crate) fn filter_batch_by_vec(
+    batch: &RecordBatch,
+    keep: &[bool],
+) -> unbak_core::Result<RecordBatch> {
     let mut builder = BooleanBuilder::with_capacity(keep.len());
     for &flag in keep {
         builder.append_value(flag);
@@ -2985,6 +3001,13 @@ enum ValidatedWaveStep {
     PreserveDestination {
         table: TableId,
     },
+    KeyScanOnly {
+        table: TableId,
+        mode: TableMode,
+        selection: Selection,
+        transforms: Arc<Vec<Arc<dyn Transform>>>,
+        emit_key_sets: Vec<KeySetId>,
+    },
     DeIdentify {
         table: TableId,
         mode: TableMode,
@@ -2993,6 +3016,7 @@ enum ValidatedWaveStep {
         write_mode_override: Option<WriteMode>,
         transforms: Arc<Vec<Arc<dyn Transform>>>,
         emit_key_sets: Vec<KeySetId>,
+        emit_aggregates: Vec<AggregateId>,
         incremental: Option<Box<IncrementalStepContext>>,
     },
 }
@@ -3000,9 +3024,10 @@ enum ValidatedWaveStep {
 struct PreparedDeIdentifyTable {
     table: TableId,
     mode: TableMode,
-    stage: StageHandle,
+    stage: Option<StageHandle>,
     transforms: Arc<Vec<Arc<dyn Transform>>>,
     emit_key_sets: Vec<KeySetId>,
+    emit_aggregates: Vec<AggregateId>,
     partitions: Vec<Partition>,
     incremental: Option<IncrementalStepContext>,
 }
@@ -3017,7 +3042,7 @@ enum PrepareStepOutcome {
 }
 
 struct WaveTableContext {
-    stage: StageHandle,
+    stage: Option<StageHandle>,
     transforms: Arc<Vec<Arc<dyn Transform>>>,
 }
 
@@ -3032,6 +3057,7 @@ async fn validate_wave_steps(
     wave: &unbak_policy::ExecutionWave,
     table_transforms: &BTreeMap<TableId, Vec<Arc<dyn Transform>>>,
     key_store: &Arc<KeptKeyStore>,
+    aggregate_store: &Arc<AggregateStore>,
     destination_naming: Option<&DestinationNamingConfig>,
     clear_only: bool,
     selected_tables: Option<&std::collections::HashSet<TableId>>,
@@ -3187,7 +3213,36 @@ async fn validate_wave_steps(
             | SubsetTableRole::PreserveDestination => {}
         }
 
-        if let Some(extra) = table_transforms.get(&step.table) {
+        if step.key_scan_only {
+            validated.push(ValidatedWaveStep::KeyScanOnly {
+                table: step.table.clone(),
+                mode: step.mode,
+                selection,
+                transforms: Arc::new(chain),
+                emit_key_sets: step.emit_key_sets.iter().map(|e| e.id.clone()).collect(),
+            });
+            continue;
+        }
+
+        if !step.import_aggregates.is_empty() {
+            chain.push(Arc::new(AggregateInjectTransform::new(
+                step.import_aggregates.clone(),
+                Arc::clone(aggregate_store),
+            )));
+        }
+
+        if !step.emit_aggregates.is_empty() {
+            let inner = table_transforms
+                .get(&step.table)
+                .cloned()
+                .unwrap_or_default();
+            chain.push(Arc::new(AggregateAccumulatingTransform::new(
+                table_plan.exclude_predicates.clone(),
+                inner,
+                step.emit_aggregates.clone(),
+                Arc::clone(aggregate_store),
+            )));
+        } else if let Some(extra) = table_transforms.get(&step.table) {
             chain.extend(extra.iter().cloned());
         }
 
@@ -3206,6 +3261,7 @@ async fn validate_wave_steps(
             write_mode_override,
             transforms: Arc::new(chain),
             emit_key_sets: step.emit_key_sets.iter().map(|e| e.id.clone()).collect(),
+            emit_aggregates: step.emit_aggregates.iter().map(|e| e.id.clone()).collect(),
             incremental: incremental_ctx.map(Box::new),
         });
     }
@@ -3388,6 +3444,31 @@ async fn prepare_wave_steps(
                             committed_watermark: None,
                         }));
                     }
+                    ValidatedWaveStep::KeyScanOnly {
+                        table,
+                        mode,
+                        selection,
+                        transforms,
+                        emit_key_sets,
+                    } => {
+                        let read_plan = source.plan(&task_ctx, &selection).await?;
+                        if task_ctx.is_cancelled() {
+                            return Err(WorkerError::Core(Error::Cancelled));
+                        }
+                        outcomes.push(PrepareStepOutcome::DeIdentify {
+                            step_idx,
+                            prepared: PreparedDeIdentifyTable {
+                                table,
+                                mode,
+                                stage: None,
+                                transforms,
+                                emit_key_sets,
+                                emit_aggregates: Vec::new(),
+                                partitions: read_plan.partitions,
+                                incremental: None,
+                            },
+                        });
+                    }
                     ValidatedWaveStep::DeIdentify {
                         table,
                         mode,
@@ -3396,6 +3477,7 @@ async fn prepare_wave_steps(
                         write_mode_override,
                         transforms,
                         emit_key_sets,
+                        emit_aggregates,
                         incremental,
                     } => {
                         let read_plan = source.plan(&task_ctx, &selection).await?;
@@ -3415,9 +3497,10 @@ async fn prepare_wave_steps(
                             prepared: PreparedDeIdentifyTable {
                                 table,
                                 mode,
-                                stage,
+                                stage: Some(stage),
                                 transforms,
                                 emit_key_sets,
+                                emit_aggregates,
                                 partitions: read_plan.partitions,
                                 incremental: incremental.map(|ctx| *ctx),
                             },
@@ -3554,17 +3637,31 @@ async fn execute_wave_partitions(
                 "wave partition queue lock poisoned",
             )? {
                 let WaveTableContext { stage, transforms } = &table_contexts[task.table_idx];
-                let report = runner
-                    .execute_partition(
-                        &worker_ctx,
-                        source.as_ref(),
-                        transforms.as_slice(),
-                        sink.as_ref(),
-                        stage,
-                        &task.partition,
-                    )
-                    .await?;
-                local_reports.push((task.table_idx, report));
+                if let Some(stage) = stage {
+                    let report = runner
+                        .execute_partition(
+                            &worker_ctx,
+                            source.as_ref(),
+                            transforms.as_slice(),
+                            sink.as_ref(),
+                            stage,
+                            &task.partition,
+                        )
+                        .await?;
+                    local_reports.push((task.table_idx, report));
+                } else {
+                    // Lightweight key-scan-only pass (no sink writes): drain source batches
+                    // through subsetting transforms to populate `KeptKeyStore`.
+                    let mut stream = source.read(&worker_ctx, &task.partition).await?;
+                    while let Some(mut batch) = stream.try_next().await? {
+                        if worker_ctx.is_cancelled() {
+                            return Err(WorkerError::Core(Error::Cancelled));
+                        }
+                        for transform in transforms.iter() {
+                            batch = transform.apply(batch)?;
+                        }
+                    }
+                }
             }
             Ok(local_reports)
         });
@@ -3604,17 +3701,27 @@ async fn commit_wave_tables(
     reports_by_table: Vec<Vec<PartitionExecutionReport>>,
     uncommitted_stages: &Arc<Mutex<BTreeMap<TableId, StageHandle>>>,
     watermark_context: Option<(Uuid, Arc<dyn WatermarkStore>)>,
-) -> Result<(Vec<TableExecutionReport>, BTreeSet<KeySetId>)> {
+) -> Result<(
+    Vec<TableExecutionReport>,
+    BTreeSet<KeySetId>,
+    BTreeSet<AggregateId>,
+)> {
     let mut exported_key_sets = BTreeSet::new();
+    let mut exported_aggregates = BTreeSet::new();
     let mut commit_jobs = VecDeque::with_capacity(prepared_tables.len());
     for (table, partition_reports) in prepared_tables.into_iter().zip(reports_by_table) {
         exported_key_sets.extend(table.emit_key_sets);
+        exported_aggregates.extend(table.emit_aggregates);
+        let Some(stage) = table.stage else {
+            // Key-scan-only pass has no sink stage to commit.
+            continue;
+        };
         let writes: Vec<PartitionWrite> =
             partition_reports.iter().map(|r| r.write.clone()).collect();
         commit_jobs.push_back((
             table.table,
             table.mode,
-            table.stage,
+            stage,
             writes,
             partition_reports,
             table.incremental,
@@ -3622,7 +3729,7 @@ async fn commit_wave_tables(
     }
 
     if commit_jobs.is_empty() {
-        return Ok((Vec::new(), exported_key_sets));
+        return Ok((Vec::new(), exported_key_sets, exported_aggregates));
     }
 
     let task_count = worker_count.min(commit_jobs.len());
@@ -3709,7 +3816,57 @@ async fn commit_wave_tables(
     )
     .await?;
 
-    Ok((committed_reports, exported_key_sets))
+    Ok((committed_reports, exported_key_sets, exported_aggregates))
+}
+
+async fn seal_wave_aggregates(
+    ctx: &Ctx,
+    wave_cancel: &CancellationToken,
+    worker_count: usize,
+    sink: &Arc<dyn Sink>,
+    aggregate_store: &Arc<AggregateStore>,
+    exported_aggregates: BTreeSet<AggregateId>,
+    uncommitted_stages: &Arc<Mutex<BTreeMap<TableId, StageHandle>>>,
+) -> Result<()> {
+    if exported_aggregates.is_empty() {
+        return Ok(());
+    }
+
+    let task_count = worker_count.min(exported_aggregates.len());
+    let queue: Arc<Mutex<VecDeque<AggregateId>>> =
+        Arc::new(Mutex::new(exported_aggregates.into_iter().collect()));
+    let mut join_set: JoinSet<Result<()>> = JoinSet::new();
+
+    for _ in 0..task_count {
+        let queue = Arc::clone(&queue);
+        let store = Arc::clone(aggregate_store);
+        let cancel = wave_cancel.child_token();
+
+        join_set.spawn_blocking(move || {
+            while let Some(agg_id) =
+                pop_wave_queue_item(&cancel, &queue, "wave aggregate seal queue lock poisoned")?
+            {
+                store.seal_aggregate(&agg_id)?;
+            }
+            Ok(())
+        });
+    }
+
+    drain_wave_join_set(
+        ctx,
+        wave_cancel,
+        &mut join_set,
+        sink,
+        uncommitted_stages,
+        |()| {},
+        |join_err| {
+            WorkerError::Core(Error::transient(
+                "aggregate_seal_join",
+                format!("aggregate sealing task failed: {join_err}"),
+            ))
+        },
+    )
+    .await
 }
 
 async fn seal_wave_key_sets(
@@ -3926,6 +4083,7 @@ impl WorkerRunner {
         }
 
         let key_store = Arc::new(KeptKeyStore::in_temp_dir(kept_key_memory_budget_bytes)?);
+        let aggregate_store = Arc::new(AggregateStore::in_temp_dir(kept_key_memory_budget_bytes)?);
         let mut table_reports = BTreeMap::new();
         let mut wave_order = Vec::with_capacity(plan.waves.len());
 
@@ -3947,6 +4105,7 @@ impl WorkerRunner {
                 wave,
                 table_transforms,
                 &key_store,
+                &aggregate_store,
                 destination_naming,
                 clear_only,
                 selected_tables,
@@ -3993,7 +4152,7 @@ impl WorkerRunner {
             )
             .await?;
 
-            let (committed_reports, exported_key_sets) = commit_wave_tables(
+            let (committed_reports, exported_key_sets, exported_aggregates) = commit_wave_tables(
                 ctx,
                 &wave_ctx,
                 &wave_cancel,
@@ -4020,6 +4179,17 @@ impl WorkerRunner {
                 &sink,
                 &key_store,
                 exported_key_sets,
+                &uncommitted_stages,
+            )
+            .await?;
+
+            seal_wave_aggregates(
+                ctx,
+                &wave_cancel,
+                worker_count,
+                &sink,
+                &aggregate_store,
+                exported_aggregates,
                 &uncommitted_stages,
             )
             .await?;

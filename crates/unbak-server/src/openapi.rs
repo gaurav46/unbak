@@ -2296,6 +2296,103 @@ fn build_paths() -> Value {
         }
     }));
     add("/api/audit/export", json!({ "get": export_audit_op }));
+    let usage_query_params = json!([
+        {
+            "name": "from",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "format": "date-time" },
+            "description": "Inclusive ISO-8601 UTC start timestamp (defaults to 30 days before `to`)"
+        },
+        {
+            "name": "to",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "format": "date-time" },
+            "description": "Inclusive ISO-8601 UTC end timestamp (defaults to now)"
+        },
+        {
+            "name": "pipeline_id",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "format": "uuid" },
+            "description": "Optional active pipeline UUID filter"
+        },
+        {
+            "name": "connection_id",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "format": "uuid" },
+            "description": "Optional source connection UUID filter"
+        },
+        {
+            "name": "sink_id",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "string", "format": "uuid" },
+            "description": "Optional target sink UUID filter"
+        },
+        {
+            "name": "include_non_committed",
+            "in": "query",
+            "required": false,
+            "schema": { "type": "boolean" },
+            "description": "Whether to include non-committed runs in addition to committed runs (defaults to false)"
+        }
+    ]);
+    add(
+        "/api/usage/summary",
+        json!({
+            "get": op(
+                "getUsageSummary",
+                "usage",
+                "Aggregate workspace row and byte usage on demand across runs and partition manifests (catalog:read)",
+                true,
+                usage_query_params.clone(),
+                None,
+                "200",
+                ref_schema("UsageSummaryResponse")
+            )
+        }),
+    );
+    let export_usage_op = with_rate_limit_response(json!({
+        "operationId": "exportUsageReport",
+        "tags": ["usage"],
+        "summary": "Download workspace usage report as formula-sanitized RFC 4180 CSV (catalog:read; records usage.export audit event)",
+        "security": [{ "bearerAuth": [] }],
+        "parameters": usage_query_params,
+        "responses": {
+            "200": {
+                "description": "Usage report CSV attachment (bounded to 10,000 rows and 16 MiB)",
+                "headers": {
+                    "Content-Disposition": {
+                        "description": "Attachment filename (`unbak-usage-report.csv`)",
+                        "schema": { "type": "string" }
+                    },
+                    "X-Usage-Export-Truncated": {
+                        "description": "Set to `true` when additional matching rows were omitted due to row or byte bounds",
+                        "schema": { "type": "string", "enum": ["true", "false"] }
+                    }
+                },
+                "content": {
+                    "text/csv": { "schema": { "type": "string" } }
+                }
+            },
+            "401": {
+                "description": "Authentication required",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            },
+            "403": {
+                "description": "Insufficient permissions (requires catalog:read)",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            },
+            "422": {
+                "description": "Invalid query parameter or inverted date range (from > to)",
+                "content": { "application/json": { "schema": ref_schema("ErrorEnvelope") } }
+            }
+        }
+    }));
+    add("/api/usage/export", json!({ "get": export_usage_op }));
     add(
         "/api/audit/verify",
         json!({
@@ -4144,7 +4241,7 @@ fn build_schemas() -> Value {
     );
     add(
         "ColumnAction",
-        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "character_scramble", "regex_mask", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template", "event_timestamps"] }),
+        json!({ "type": "string", "enum": ["keep", "drop", "null", "redact", "tokenize", "fake", "date_shift", "generalize", "cast", "json_mask", "xml_mask", "character_scramble", "regex_mask", "find_and_replace", "noise", "constant", "categorical", "custom_categorical", "sequential_integer", "random_number", "template", "event_timestamps", "algebraic", "cross_table_sum"] }),
     );
     add(
         "NoiseMode",
@@ -4321,85 +4418,172 @@ fn build_schemas() -> Value {
         "NullReferenceBehavior",
         json!({ "type": "string", "enum": ["empty", "propagate_null"] }),
     );
+    let mut transform_params_schema = json!({
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+            "mask_char": { "type": ["string", "null"] },
+            "keep_last": { "type": ["integer", "null"], "minimum": 0, "maximum": 8 },
+            "format_preserving": { "type": ["boolean", "null"] },
+            "kind": { "oneOf": [ref_schema("FakeKind"), { "type": "null" }] },
+            "link_group": { "type": ["string", "null"], "minLength": 1, "maxLength": 64 },
+            "max_days": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
+            "generalize_over_89": { "type": ["boolean", "null"] },
+            "mode": { "oneOf": [ref_schema("GeneralizeMode"), { "type": "null" }] },
+            "target_type": { "oneOf": [ref_schema("LogicalTypeParam"), { "type": "null" }] },
+            "path_rules": {
+                "oneOf": [
+                    {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 64,
+                        "items": ref_schema("PathRuleParam")
+                    },
+                    { "type": "null" }
+                ]
+            },
+            "on_parse_error": { "oneOf": [ref_schema("ParseErrorFallback"), { "type": "null" }] },
+            "preserve_case": { "type": ["boolean", "null"] },
+            "consistent": { "type": ["boolean", "null"] },
+            "consistent_with": { "type": ["string", "null"], "minLength": 1 },
+            "regex_rules": {
+                "oneOf": [
+                    {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 32,
+                        "items": ref_schema("RegexRuleParam")
+                    },
+                    { "type": "null" }
+                ]
+            },
+            "replace_all": { "type": ["boolean", "null"] },
+            "on_no_match": { "oneOf": [ref_schema("NoMatchFallback"), { "type": "null" }] },
+            "noise_mode": { "oneOf": [ref_schema("NoiseMode"), { "type": "null" }] },
+            "scale": { "type": ["number", "null"], "exclusiveMinimum": 0 },
+            "min": { "type": ["number", "null"] },
+            "max": { "type": ["number", "null"] },
+            "value": { "type": ["string", "null"] },
+            "preserve_nulls": { "type": ["boolean", "null"] },
+            "values": {
+                "oneOf": [
+                    {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 1024,
+                        "items": ref_schema("CustomCategoryValue")
+                    },
+                    { "type": "null" }
+                ]
+            },
+            "max_categories": { "type": ["integer", "null"], "minimum": 1, "maximum": 100000 },
+            "start": { "type": ["integer", "null"], "format": "int64" },
+            "step": { "type": ["integer", "null"], "format": "int64", "minimum": 1 },
+            "partition_by": {
+                "oneOf": [
+                    {
+                        "type": "array",
+                        "items": { "type": "string", "minLength": 1 }
+                    },
+                    { "type": "null" }
+                ]
+            },
+            "max_partitions": { "type": ["integer", "null"], "minimum": 1, "maximum": 10000 },
+            "template": { "type": ["string", "null"], "maxLength": 4096 },
+            "on_null_reference": { "oneOf": [ref_schema("NullReferenceBehavior"), { "type": "null" }] }
+        }
+    });
+    if let Some(props) = transform_params_schema
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+    {
+        props.insert(
+            "find".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 4096 }),
+        );
+        props.insert(
+            "replace".to_owned(),
+            json!({ "type": ["string", "null"], "maxLength": 4096 }),
+        );
+        props.insert(
+            "use_regex".to_owned(),
+            json!({ "type": ["boolean", "null"] }),
+        );
+        props.insert(
+            "expression".to_owned(),
+            json!({ "type": ["string", "null"], "maxLength": 4096 }),
+        );
+        props.insert(
+            "algebraic_on_null".to_owned(),
+            json!({ "oneOf": [ref_schema("AlgebraicNullPolicy"), { "type": "null" }] }),
+        );
+        props.insert(
+            "on_divide_by_zero".to_owned(),
+            json!({ "oneOf": [ref_schema("DivisionByZeroBehavior"), { "type": "null" }] }),
+        );
+        props.insert(
+            "child_table".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1 }),
+        );
+        props.insert(
+            "child_column".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1 }),
+        );
+        props.insert(
+            "child_key_columns".to_owned(),
+            json!({
+                "oneOf": [
+                    {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": { "type": "string", "minLength": 1 }
+                    },
+                    { "type": "null" }
+                ]
+            }),
+        );
+        props.insert(
+            "parent_key_columns".to_owned(),
+            json!({
+                "oneOf": [
+                    {
+                        "type": "array",
+                        "minItems": 1,
+                        "items": { "type": "string", "minLength": 1 }
+                    },
+                    { "type": "null" }
+                ]
+            }),
+        );
+        props.insert(
+            "foreign_key_name".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1 }),
+        );
+        props.insert(
+            "on_empty_group".to_owned(),
+            json!({ "oneOf": [ref_schema("EmptyGroupFallback"), { "type": "null" }] }),
+        );
+        props.insert(
+            "sequence_group".to_owned(),
+            json!({ "type": ["string", "null"], "minLength": 1, "maxLength": 64 }),
+        );
+        props.insert(
+            "sequence_order".to_owned(),
+            json!({ "type": ["integer", "null"], "minimum": 1, "maximum": 65535 }),
+        );
+    }
+    add("TransformParams", transform_params_schema);
     add(
-        "TransformParams",
-        json!({
-            "type": "object",
-            "additionalProperties": false,
-            "properties": {
-                "mask_char": { "type": ["string", "null"] },
-                "keep_last": { "type": ["integer", "null"], "minimum": 0, "maximum": 8 },
-                "format_preserving": { "type": ["boolean", "null"] },
-                "kind": { "oneOf": [ref_schema("FakeKind"), { "type": "null" }] },
-                "link_group": { "type": ["string", "null"], "minLength": 1, "maxLength": 64 },
-                "max_days": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 },
-                "generalize_over_89": { "type": ["boolean", "null"] },
-                "mode": { "oneOf": [ref_schema("GeneralizeMode"), { "type": "null" }] },
-                "target_type": { "oneOf": [ref_schema("LogicalTypeParam"), { "type": "null" }] },
-                "path_rules": {
-                    "oneOf": [
-                        {
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": 64,
-                            "items": ref_schema("PathRuleParam")
-                        },
-                        { "type": "null" }
-                    ]
-                },
-                "on_parse_error": { "oneOf": [ref_schema("ParseErrorFallback"), { "type": "null" }] },
-                "preserve_case": { "type": ["boolean", "null"] },
-                "consistent": { "type": ["boolean", "null"] },
-                "consistent_with": { "type": ["string", "null"], "minLength": 1 },
-                "regex_rules": {
-                    "oneOf": [
-                        {
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": 32,
-                            "items": ref_schema("RegexRuleParam")
-                        },
-                        { "type": "null" }
-                    ]
-                },
-                "replace_all": { "type": ["boolean", "null"] },
-                "on_no_match": { "oneOf": [ref_schema("NoMatchFallback"), { "type": "null" }] },
-                "noise_mode": { "oneOf": [ref_schema("NoiseMode"), { "type": "null" }] },
-                "scale": { "type": ["number", "null"], "exclusiveMinimum": 0 },
-                "min": { "type": ["number", "null"] },
-                "max": { "type": ["number", "null"] },
-                "value": { "type": ["string", "null"] },
-                "preserve_nulls": { "type": ["boolean", "null"] },
-                "values": {
-                    "oneOf": [
-                        {
-                            "type": "array",
-                            "minItems": 1,
-                            "maxItems": 1024,
-                            "items": ref_schema("CustomCategoryValue")
-                        },
-                        { "type": "null" }
-                    ]
-                },
-                "max_categories": { "type": ["integer", "null"], "minimum": 1, "maximum": 100000 },
-                "start": { "type": ["integer", "null"], "format": "int64" },
-                "step": { "type": ["integer", "null"], "format": "int64", "minimum": 1 },
-                "partition_by": {
-                    "oneOf": [
-                        {
-                            "type": "array",
-                            "items": { "type": "string", "minLength": 1 }
-                        },
-                        { "type": "null" }
-                    ]
-                },
-                "max_partitions": { "type": ["integer", "null"], "minimum": 1, "maximum": 10000 },
-                "template": { "type": ["string", "null"], "maxLength": 4096 },
-                "on_null_reference": { "oneOf": [ref_schema("NullReferenceBehavior"), { "type": "null" }] },
-                "sequence_group": { "type": ["string", "null"], "minLength": 1, "maxLength": 64 },
-                "sequence_order": { "type": ["integer", "null"], "minimum": 1, "maximum": 65535 }
-            }
-        }),
+        "AlgebraicNullPolicy",
+        json!({ "type": "string", "enum": ["propagate_null", "zero"] }),
+    );
+    add(
+        "DivisionByZeroBehavior",
+        json!({ "type": "string", "enum": ["null", "error"] }),
+    );
+    add(
+        "EmptyGroupFallback",
+        json!({ "type": "string", "enum": ["zero", "null"] }),
     );
     add(
         "TransformPresetRecord",
@@ -6392,6 +6576,93 @@ fn build_schemas() -> Value {
             "properties": {
                 "counts": ref_schema("PipelineHealthCounts"),
                 "pipelines": { "type": "array", "items": ref_schema("PipelineHealthItem") }
+            }
+        }),
+    );
+    add(
+        "PipelineUsageRollup",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "pipeline_id",
+                "pipeline_name",
+                "deleted",
+                "read_mode",
+                "run_count",
+                "rows_in",
+                "rows_out",
+                "bytes_written",
+                "last_run_at"
+            ],
+            "properties": {
+                "pipeline_id": { "type": ["string", "null"], "format": "uuid" },
+                "pipeline_name": { "type": "string" },
+                "deleted": { "type": "boolean" },
+                "connection_id": { "type": ["string", "null"], "format": "uuid" },
+                "sink_id": { "type": ["string", "null"], "format": "uuid" },
+                "read_mode": ref_schema("PlannedReadMode"),
+                "run_count": { "type": "integer", "format": "uint64", "minimum": 0 },
+                "rows_in": { "type": "integer", "format": "uint64", "minimum": 0 },
+                "rows_out": { "type": "integer", "format": "uint64", "minimum": 0 },
+                "bytes_written": { "type": "integer", "format": "uint64", "minimum": 0 },
+                "last_run_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "TableUsageRollup",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "table_schema",
+                "table_name",
+                "read_mode",
+                "run_count",
+                "rows_in",
+                "rows_out",
+                "bytes_written",
+                "last_run_at"
+            ],
+            "properties": {
+                "table_schema": { "type": "string" },
+                "table_name": { "type": "string" },
+                "read_mode": ref_schema("PlannedReadMode"),
+                "run_count": { "type": "integer", "format": "uint64", "minimum": 0 },
+                "rows_in": { "type": "integer", "format": "uint64", "minimum": 0 },
+                "rows_out": { "type": "integer", "format": "uint64", "minimum": 0 },
+                "bytes_written": { "type": "integer", "format": "uint64", "minimum": 0 },
+                "last_run_at": { "type": ["string", "null"], "format": "date-time" }
+            }
+        }),
+    );
+    add(
+        "UsageSummaryResponse",
+        json!({
+            "type": "object",
+            "additionalProperties": false,
+            "required": [
+                "from",
+                "to",
+                "include_non_committed",
+                "total_runs",
+                "rows_in",
+                "rows_out",
+                "bytes_written",
+                "pipelines",
+                "tables"
+            ],
+            "properties": {
+                "from": { "type": "string", "format": "date-time" },
+                "to": { "type": "string", "format": "date-time" },
+                "include_non_committed": { "type": "boolean" },
+                "total_runs": { "type": "integer", "format": "uint64", "minimum": 0 },
+                "rows_in": { "type": "integer", "format": "uint64", "minimum": 0 },
+                "rows_out": { "type": "integer", "format": "uint64", "minimum": 0 },
+                "bytes_written": { "type": "integer", "format": "uint64", "minimum": 0 },
+                "pipelines": { "type": "array", "items": ref_schema("PipelineUsageRollup") },
+                "tables": { "type": "array", "items": ref_schema("TableUsageRollup") }
             }
         }),
     );

@@ -180,16 +180,38 @@ describe('GlobalCommandPalette', () => {
     expect(options[1]).toHaveAttribute('aria-selected', 'true');
     expect(combobox).toHaveAttribute('aria-activedescendant', options[1]!.id);
 
+    const scrollRegion = within(dialog).getByRole('region', { name: /command palette results/i });
+    Object.defineProperties(scrollRegion, {
+      clientHeight: { configurable: true, value: 480 },
+      scrollHeight: { configurable: true, value: 1200 },
+    });
+    scrollRegion.scrollTo = vi.fn((optionsOrX?: ScrollToOptions | number, y?: number) => {
+      scrollRegion.scrollTop = typeof optionsOrX === 'number' ? (y ?? 0) : (optionsOrX?.top ?? 0);
+      queueMicrotask(() => {
+        scrollRegion.dispatchEvent(new Event('scroll'));
+      });
+    });
+
     await user.keyboard('{End}');
-    const lastOption = options.at(-1)!;
-    expect(lastOption).toHaveAttribute('aria-selected', 'true');
-    expect(combobox).toHaveAttribute('aria-activedescendant', lastOption.id);
+    let lastOptionId = '';
+    await waitFor(() => {
+      const last = within(listbox).getByRole('option', { selected: true });
+      expect(last).toHaveAttribute('aria-posinset', last.getAttribute('aria-setsize')!);
+      lastOptionId = last.id;
+      expect(combobox).toHaveAttribute('aria-activedescendant', lastOptionId);
+    });
 
     await user.keyboard('{Home}');
-    expect(options[0]).toHaveAttribute('aria-selected', 'true');
+    await waitFor(() => {
+      const first = within(listbox).getByRole('option', { selected: true });
+      expect(first).toHaveAttribute('aria-posinset', '1');
+    });
 
     await user.keyboard('{ArrowUp}');
-    expect(lastOption).toHaveAttribute('aria-selected', 'true');
+    await waitFor(() => {
+      const wrapped = within(listbox).getByRole('option', { selected: true });
+      expect(wrapped.id).toBe(lastOptionId);
+    });
 
     // Filter case-insensitively by policy description and press Enter to navigate.
     await user.clear(combobox);
@@ -468,8 +490,7 @@ describe('GlobalCommandPalette', () => {
     expect(statusRegion).toHaveClass('sr-only');
 
     await within(dialog).findByRole('option', { name: /prod-pg-nightly-mask/i });
-    const initialOptionCount = within(dialog).getAllByRole('option').length;
-    expect(statusRegion).toHaveTextContent(`${initialOptionCount} results available.`);
+    expect(statusRegion).toHaveTextContent('18 results available.');
 
     const combobox = within(dialog).getByRole('combobox');
     await user.paste('prod-pii-strict-v4');
@@ -524,13 +545,13 @@ describe('GlobalCommandPalette', () => {
     const scrollRegion = within(dialog).getByRole('region', { name: /command palette results/i });
     const listbox = within(dialog).getByRole('listbox', { name: /command palette results/i });
 
-    // Wait for the 600 resources + 13 screens (613 total options) to load.
+    // Wait for the 600 resources + 14 screens (614 total options) to load.
     expect(
       await within(listbox).findByRole('option', { name: /prod-pipeline-000/i }),
     ).toBeVisible();
 
     const statusRegion = within(dialog).getByRole('status');
-    expect(statusRegion).toHaveTextContent('613 results available.');
+    expect(statusRegion).toHaveTextContent('614 results available.');
 
     // Category groups retain role="group" with aria-labelledby referencing the mounted section header.
     const pipelinesGroup = within(listbox).getByRole('group', { name: 'Pipelines' });
@@ -542,13 +563,13 @@ describe('GlobalCommandPalette', () => {
       within(pipelinesGroup).getByRole('option', { name: /prod-pipeline-000/i }),
     ).toBeVisible();
 
-    // Virtualization must bound mounted option buttons to viewport + overscan rather than 613.
+    // Virtualization must bound mounted option buttons to viewport + overscan rather than 614.
     const mountedOptions = within(listbox).getAllByRole('option');
     expect(mountedOptions.length).toBeGreaterThan(0);
     expect(mountedOptions.length).toBeLessThan(40);
 
     // Every mounted option exposes accurate aria-setsize and 1-based aria-posinset.
-    expect(mountedOptions[0]).toHaveAttribute('aria-setsize', '613');
+    expect(mountedOptions[0]).toHaveAttribute('aria-setsize', '614');
     expect(mountedOptions[0]).toHaveAttribute('aria-posinset', '1');
     expect(mountedOptions[0]).toHaveAttribute('aria-selected', 'true');
     expect(combobox).toHaveAttribute('aria-activedescendant', mountedOptions[0]!.id);
@@ -594,8 +615,8 @@ describe('GlobalCommandPalette', () => {
       const activeEl = document.getElementById(activeId!);
       expect(activeEl).not.toBeNull();
       expect(activeEl).toHaveAttribute('aria-selected', 'true');
-      expect(activeEl).toHaveAttribute('aria-posinset', '613');
-      expect(activeEl).toHaveAttribute('aria-setsize', '613');
+      expect(activeEl).toHaveAttribute('aria-posinset', '614');
+      expect(activeEl).toHaveAttribute('aria-setsize', '614');
     });
     expect(scrollRegion.scrollTop).toBeGreaterThan(0);
 
@@ -622,7 +643,7 @@ describe('GlobalCommandPalette', () => {
       expect(activeEl).toHaveAttribute('aria-selected', 'true');
     });
 
-    // Filtering narrows the 613-item catalog accurately, resets scroll offset, and selects on Enter.
+    // Filtering narrows the 614-item catalog accurately, resets scroll offset, and selects on Enter.
     await user.paste('prod-sink-149');
     const matchedSink = within(listbox).getByRole('option', { name: /prod-sink-149/i });
     expect(matchedSink).toHaveAttribute('aria-selected', 'true');

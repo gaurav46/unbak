@@ -421,6 +421,23 @@ function renderScreenBody(screen: ScreenId | undefined): ReactNode {
         </>
       );
 
+    case 'usage':
+      return (
+        <>
+          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+            {Array.from({ length: 4 }, (_, idx) => (
+              <div key={idx} className="rounded-xl border border-slate-200 bg-white p-4 space-y-2">
+                <SkeletonBlock className="h-3 w-20" />
+                <SkeletonBlock className="h-7 w-28" />
+              </div>
+            ))}
+          </div>
+          <div className="rounded-xl border border-slate-200 bg-white p-5 space-y-4">
+            <SkeletonListRows rows={5} bare />
+          </div>
+        </>
+      );
+
     default: {
       const _exhaustive: never = screen;
       return _exhaustive;

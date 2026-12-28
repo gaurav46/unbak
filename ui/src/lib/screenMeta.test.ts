@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { NAV_GROUPS, NAV_SCREEN_META } from './screenMeta';
 
 describe('screenMeta', () => {
-  it('organizes primary navigation into Workflow (7) and Administration (5) groups', () => {
+  it('organizes primary navigation into Workflow (7) and Administration (6) groups', () => {
     expect(NAV_GROUPS).toEqual([
       { id: 'workflow', label: 'Workflow' },
       { id: 'administration', label: 'Administration' },
@@ -24,7 +24,7 @@ describe('screenMeta', () => {
       'approvals',
       'pipelines',
     ]);
-    expect(adminIds).toEqual(['keys', 'users', 'alerts', 'security', 'system']);
+    expect(adminIds).toEqual(['usage', 'keys', 'users', 'alerts', 'security', 'system']);
   });
 
   it('keeps every shortLabel contained within its accessible label for WCAG 2.5.3 compliance', () => {

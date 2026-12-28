@@ -562,6 +562,113 @@ describe('FormControls', () => {
     expect(callerBusyBtn).toHaveAttribute('aria-busy', 'true');
   });
 
+  it('switches aria-label to pendingAriaLabel while pending on OutlinedButton and ActionButton without leaking the prop', () => {
+    const { rerender } = render(
+      <div>
+        <OutlinedButton
+          pending={false}
+          aria-label="Export JSON for clinical-lowerenv"
+          pendingAriaLabel="Exporting… JSON for clinical-lowerenv"
+        >
+          Export JSON
+        </OutlinedButton>
+        <ActionButton
+          pending={false}
+          pendingLabel="Sending…"
+          aria-label="Send test for ops-slack"
+          pendingAriaLabel="Sending… test for ops-slack"
+        >
+          Send test
+        </ActionButton>
+      </div>,
+    );
+
+    const idleOutlined = screen.getByRole('button', { name: 'Export JSON for clinical-lowerenv' });
+    expect(idleOutlined).toHaveAttribute('aria-label', 'Export JSON for clinical-lowerenv');
+    expect(idleOutlined).not.toHaveAttribute('pendingAriaLabel');
+    expect(idleOutlined).not.toHaveAttribute('pendingarialabel');
+
+    const idleAction = screen.getByRole('button', { name: 'Send test for ops-slack' });
+    expect(idleAction).toHaveAttribute('aria-label', 'Send test for ops-slack');
+
+    rerender(
+      <div>
+        <OutlinedButton
+          pending
+          aria-label="Export JSON for clinical-lowerenv"
+          pendingAriaLabel="Exporting… JSON for clinical-lowerenv"
+        >
+          Exporting…
+        </OutlinedButton>
+        <ActionButton
+          pending
+          pendingLabel="Sending…"
+          aria-label="Send test for ops-slack"
+          pendingAriaLabel="Sending… test for ops-slack"
+        >
+          Send test
+        </ActionButton>
+      </div>,
+    );
+
+    const pendingOutlined = screen.getByRole('button', {
+      name: 'Exporting… JSON for clinical-lowerenv',
+    });
+    expect(pendingOutlined).toHaveAttribute('aria-label', 'Exporting… JSON for clinical-lowerenv');
+    expect(pendingOutlined).toHaveAttribute('aria-busy', 'true');
+    expect(pendingOutlined).toHaveAttribute('aria-disabled', 'true');
+
+    const pendingAction = screen.getByRole('button', { name: 'Sending… test for ops-slack' });
+    expect(pendingAction).toHaveAttribute('aria-label', 'Sending… test for ops-slack');
+    expect(pendingAction).toHaveAttribute('aria-busy', 'true');
+    expect(pendingAction).toHaveAttribute('aria-disabled', 'true');
+    expect(pendingAction).toHaveTextContent('Sending…');
+  });
+
+  it('omits stale static aria-label in ActionButton while pending with pendingLabel when pendingAriaLabel is absent', () => {
+    const { rerender } = render(
+      <ActionButton
+        pending={false}
+        pendingLabel="Scanning…"
+        // eslint-disable-next-line no-restricted-syntax -- testing runtime fallback when pendingAriaLabel is omitted
+        aria-label="Scan for snapshots on prod-mssql"
+      >
+        Scan for Snapshots
+      </ActionButton>,
+    );
+
+    const idleBtn = screen.getByRole('button', { name: 'Scan for snapshots on prod-mssql' });
+    expect(idleBtn).toHaveAttribute('aria-label', 'Scan for snapshots on prod-mssql');
+
+    rerender(
+      <ActionButton
+        pending
+        pendingLabel="Scanning…"
+        // eslint-disable-next-line no-restricted-syntax -- testing runtime fallback when pendingAriaLabel is omitted
+        aria-label="Scan for snapshots on prod-mssql"
+      >
+        Scan for Snapshots
+      </ActionButton>,
+    );
+
+    const pendingBtn = screen.getByRole('button', { name: 'Scanning…' });
+    expect(pendingBtn).not.toHaveAttribute('aria-label');
+    expect(pendingBtn).toHaveAttribute('aria-busy', 'true');
+    expect(pendingBtn).toHaveAttribute('aria-disabled', 'true');
+
+    // When pendingLabel is omitted, the visible text stays unchanged so aria-label is preserved.
+    rerender(
+      <ActionButton pending aria-label="Scan for snapshots on prod-mssql">
+        Scan for Snapshots
+      </ActionButton>,
+    );
+
+    const sameLabelPendingBtn = screen.getByRole('button', {
+      name: 'Scan for snapshots on prod-mssql',
+    });
+    expect(sameLabelPendingBtn).toHaveAttribute('aria-label', 'Scan for snapshots on prod-mssql');
+  });
+
   it('blocks duplicate form submissions on pending type="submit" ActionButton while keeping focus', async () => {
     const user = userEvent.setup();
     const onSubmit = vi.fn((e: React.SubmitEvent<HTMLFormElement>) => e.preventDefault());

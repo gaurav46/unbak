@@ -37,6 +37,7 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   xml_mask: 'XML Mask',
   character_scramble: 'Character Scramble',
   regex_mask: 'Regex Mask',
+  find_and_replace: 'Find and Replace',
   noise: 'Noise',
   constant: 'Constant',
   categorical: 'Categorical',
@@ -45,6 +46,8 @@ const COLUMN_ACTION_LABELS: Record<ColumnAction, string> = {
   random_number: 'Random Number',
   template: 'Template',
   event_timestamps: 'Event Timestamps',
+  algebraic: 'Algebraic',
+  cross_table_sum: 'Cross-Table Sum',
 };
 
 const TABLE_MODE_LABELS: Record<TableMode, string> = {

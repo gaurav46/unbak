@@ -41,13 +41,22 @@ pub enum DeidError {
         column: String,
     },
 
-    /// Integer arithmetic overflowed during numeric sequence generation.
+    /// Integer arithmetic overflowed during numeric sequence generation or algebraic evaluation.
     #[error("integer overflow during `{operation}` on column `{column}`")]
     IntegerOverflow {
         /// Column name.
         column: String,
         /// Static operation name.
         operation: &'static str,
+    },
+
+    /// Division by zero occurred during algebraic evaluation with `on_divide_by_zero = error`.
+    #[error("division by zero during `algebraic` on column `{column}` at row {row_index}")]
+    DivisionByZero {
+        /// Column name.
+        column: String,
+        /// Zero-based row index within the current Arrow batch.
+        row_index: usize,
     },
 
     /// Entity key slice length did not match target Arrow array length.

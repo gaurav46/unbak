@@ -26,7 +26,8 @@ export function isLowerEnvActionForbidden(
       action === 'cast' ||
       action === 'noise' ||
       action === 'categorical' ||
-      action === 'event_timestamps'
+      action === 'event_timestamps' ||
+      action === 'find_and_replace'
     );
   }
   if (label === 'secret') {
@@ -37,7 +38,8 @@ export function isLowerEnvActionForbidden(
       action === 'cast' ||
       action === 'noise' ||
       action === 'categorical' ||
-      action === 'event_timestamps'
+      action === 'event_timestamps' ||
+      action === 'find_and_replace'
     );
   }
   return false;

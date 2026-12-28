@@ -1898,4 +1898,96 @@ describe('Schema drift ledger UI', () => {
     await user.click(screen.getAllByRole('button', { name: /clear filters/i })[0]!);
     expect(announcer).toHaveTextContent('Showing 4 of 4 schema changes.');
   });
+
+  it.each([
+    { label: 'Enter', key: '{Enter}' },
+    { label: 'Space', key: ' ' },
+  ])(
+    'restores focus to Filter schema changes when toolbar Clear Filters is activated with $label',
+    async ({ key }) => {
+      const user = userEvent.setup();
+      renderAppAs('alex.steward', 'catalog');
+
+      await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+      expect(await screen.findByText('legacy_mrn')).toBeInTheDocument();
+
+      const searchInput = screen.getByRole('searchbox', { name: /filter schema changes/i });
+      const severitySelect = screen.getByLabelText(/filter by severity/i);
+      const announcer = screen.getByTestId('live-announcer');
+
+      await user.selectOptions(severitySelect, 'breaking');
+      expect(screen.queryByText('preferred_pronouns')).not.toBeInTheDocument();
+
+      const clearFiltersBtn = screen.getByRole('button', { name: /clear filters/i });
+      clearFiltersBtn.focus();
+      expect(clearFiltersBtn).toHaveFocus();
+
+      await user.keyboard(key);
+
+      await waitFor(() => {
+        expect(searchInput).toHaveFocus();
+      });
+      expect(severitySelect).toHaveValue('all');
+      expect(screen.queryByRole('button', { name: /clear filters/i })).not.toBeInTheDocument();
+      expect(screen.getByText('preferred_pronouns')).toBeInTheDocument();
+      expect(announcer).toHaveTextContent('Showing 4 of 4 schema changes.');
+    },
+  );
+
+  it.each([
+    { label: 'Enter', key: '{Enter}' },
+    { label: 'Space', key: ' ' },
+  ])(
+    'restores focus to Filter schema changes when empty-state Clear Filters is activated with $label',
+    async ({ key }) => {
+      const user = userEvent.setup();
+      renderAppAs('alex.steward', 'catalog');
+
+      await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+      expect(await screen.findByText('legacy_mrn')).toBeInTheDocument();
+
+      const searchInput = screen.getByRole('searchbox', { name: /filter schema changes/i });
+      const announcer = screen.getByTestId('live-announcer');
+
+      await user.type(searchInput, 'no-matching-drift-xyz');
+      expect(screen.getByText(/no schema changes match the current filters/i)).toBeInTheDocument();
+
+      const clearButtons = screen.getAllByRole('button', { name: /clear filters/i });
+      expect(clearButtons).toHaveLength(2);
+      const emptyStateClearBtn = clearButtons[1]!;
+      emptyStateClearBtn.focus();
+      expect(emptyStateClearBtn).toHaveFocus();
+
+      await user.keyboard(key);
+
+      await waitFor(() => {
+        expect(searchInput).toHaveFocus();
+      });
+      expect(searchInput).toHaveValue('');
+      expect(screen.queryByRole('button', { name: /clear filters/i })).not.toBeInTheDocument();
+      expect(screen.getByText('preferred_pronouns')).toBeInTheDocument();
+      expect(announcer).toHaveTextContent('Showing 4 of 4 schema changes.');
+    },
+  );
+
+  it('keeps focus on the active filter dropdown when manually resetting filters to all', async () => {
+    const user = userEvent.setup();
+    renderAppAs('alex.steward', 'catalog');
+
+    await user.click(await screen.findByRole('tab', { name: /schema changes/i }));
+    expect(await screen.findByText('legacy_mrn')).toBeInTheDocument();
+
+    const searchInput = screen.getByRole('searchbox', { name: /filter schema changes/i });
+    const severitySelect = screen.getByLabelText(/filter by severity/i);
+
+    await user.selectOptions(severitySelect, 'breaking');
+    expect(screen.getByRole('button', { name: /clear filters/i })).toBeInTheDocument();
+
+    severitySelect.focus();
+    await user.selectOptions(severitySelect, 'all');
+
+    expect(screen.queryByRole('button', { name: /clear filters/i })).not.toBeInTheDocument();
+    expect(severitySelect).toHaveFocus();
+    expect(searchInput).not.toHaveFocus();
+  });
 });

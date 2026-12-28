@@ -98,6 +98,8 @@ import type {
   PipelineTimelineCategory,
   PipelineTimelineItem,
   PipelineTimelineResponse,
+  PipelineUsageRollup,
+  PlannedReadMode,
   PolicyColumnRule,
   TableMode,
   TableSyncStatus,
@@ -181,10 +183,12 @@ import type {
   UpdateTransformPresetRequest,
   UpdateUserRequest,
   UpdateWorkspaceSmtpSettingsRequest,
+  UsageSummaryResponse,
   RequestPasswordResetRequest,
   UserProfile,
   WorkerFleetStatus,
   WorkerStatus,
+  TableUsageRollup,
 } from '../api/types';
 import { isValidTimeZone, validateCronExpression } from '../lib/cron';
 import { toCsv } from '../lib/export';
@@ -4550,6 +4554,330 @@ export const handlers: HttpHandler[] = [
     requirePermission(caller, 'audit:read');
     return verifyMockAuditEntries();
   }),
+  route('get', '/usage/summary', ({ caller, url }) => {
+    requirePermission(caller, 'catalog:read');
+    const now = new Date();
+    const rawTo = url.searchParams.get('to')?.trim();
+    const rawFrom = url.searchParams.get('from')?.trim();
+    const toDate = rawTo ? new Date(rawTo) : now;
+    if (Number.isNaN(toDate.getTime())) {
+      throw badRequest('invalid `to` timestamp');
+    }
+    const fromDate = rawFrom
+      ? new Date(rawFrom)
+      : new Date(toDate.getTime() - 30 * 24 * 60 * 60 * 1000);
+    if (Number.isNaN(fromDate.getTime())) {
+      throw badRequest('invalid `from` timestamp');
+    }
+    if (fromDate.getTime() > toDate.getTime()) {
+      throw badRequest('`from` must be less than or equal to `to`');
+    }
+    const pipelineIdFilter = url.searchParams.get('pipeline_id')?.trim() || null;
+    const connectionIdFilter = url.searchParams.get('connection_id')?.trim() || null;
+    const sinkIdFilter = url.searchParams.get('sink_id')?.trim() || null;
+    const includeNonCommitted =
+      url.searchParams.get('include_non_committed')?.trim().toLowerCase() === 'true';
+
+    const pipelinesById = new Map(state.pipelines.map((p) => [p.id, p]));
+    const matchingRuns = state.runs.filter((run) => {
+      if (!includeNonCommitted && run.status !== 'committed') return false;
+      const startedMs = Date.parse(run.started_at);
+      if (Number.isNaN(startedMs)) return false;
+      if (startedMs < fromDate.getTime() || startedMs > toDate.getTime()) return false;
+      if (pipelineIdFilter && run.pipeline_id !== pipelineIdFilter) return false;
+      const pipeline = run.pipeline_id ? pipelinesById.get(run.pipeline_id) : undefined;
+      if (connectionIdFilter) {
+        const snap = run.snapshot_id
+          ? state.snapshots.find((s) => s.id === run.snapshot_id)
+          : undefined;
+        const runConnId = pipeline?.connection_id ?? snap?.connection_id ?? null;
+        if (runConnId !== connectionIdFilter) return false;
+      }
+      if (sinkIdFilter) {
+        if (!pipeline || pipeline.sink_id !== sinkIdFilter) return false;
+      }
+      return true;
+    });
+
+    const pipelineMap = new Map<string, PipelineUsageRollup>();
+    const tableMap = new Map<string, TableUsageRollup>();
+    let totalRowsIn = 0;
+    let totalRowsOut = 0;
+    let totalBytesWritten = 0;
+
+    for (const run of matchingRuns) {
+      totalRowsIn += run.rows_in;
+      totalRowsOut += run.rows_out;
+      totalBytesWritten += run.bytes_written;
+
+      const pipeline = run.pipeline_id ? pipelinesById.get(run.pipeline_id) : undefined;
+      const resolvedId = pipeline?.id ?? null;
+      const resolvedName = pipeline?.name ?? run.pipeline_name ?? 'Deleted pipeline';
+      const pipeMode: PlannedReadMode = 'streaming';
+      const pipeKey = resolvedId ? `id:${resolvedId}` : `deleted:${resolvedName}`;
+      const existingPipe = pipelineMap.get(pipeKey);
+      if (existingPipe) {
+        existingPipe.run_count += 1;
+        existingPipe.rows_in += run.rows_in;
+        existingPipe.rows_out += run.rows_out;
+        existingPipe.bytes_written += run.bytes_written;
+        if (!existingPipe.last_run_at || run.started_at > existingPipe.last_run_at) {
+          existingPipe.last_run_at = run.started_at;
+        }
+      } else {
+        pipelineMap.set(pipeKey, {
+          pipeline_id: resolvedId,
+          pipeline_name: resolvedName,
+          connection_id: pipeline?.connection_id ?? null,
+          sink_id: pipeline?.sink_id ?? null,
+          read_mode: pipeMode,
+          deleted: !pipeline,
+          run_count: 1,
+          rows_in: run.rows_in,
+          rows_out: run.rows_out,
+          bytes_written: run.bytes_written,
+          last_run_at: run.started_at,
+        });
+      }
+
+      const runTableSeen = new Set<string>();
+      for (const part of run.partitions) {
+        if (!part.write_manifest) continue;
+        const mode: PlannedReadMode = 'streaming';
+        const tblKey = `${part.table_schema}\0${part.table_name}\0${mode}`;
+        const existingTbl = tableMap.get(tblKey);
+        const firstForRun = !runTableSeen.has(tblKey);
+        runTableSeen.add(tblKey);
+        if (existingTbl) {
+          if (firstForRun) existingTbl.run_count += 1;
+          existingTbl.rows_in += part.write_manifest.rows_in;
+          existingTbl.rows_out += part.write_manifest.rows_out;
+          existingTbl.bytes_written += part.write_manifest.bytes_written;
+          if (!existingTbl.last_run_at || run.started_at > existingTbl.last_run_at) {
+            existingTbl.last_run_at = run.started_at;
+          }
+        } else {
+          tableMap.set(tblKey, {
+            table_schema: part.table_schema,
+            table_name: part.table_name,
+            read_mode: mode,
+            run_count: 1,
+            rows_in: part.write_manifest.rows_in,
+            rows_out: part.write_manifest.rows_out,
+            bytes_written: part.write_manifest.bytes_written,
+            last_run_at: run.started_at,
+          });
+        }
+      }
+    }
+
+    const pipelines = [...pipelineMap.values()].sort(
+      (a, b) =>
+        b.bytes_written - a.bytes_written ||
+        b.rows_out - a.rows_out ||
+        a.pipeline_name.localeCompare(b.pipeline_name),
+    );
+    const tables = [...tableMap.values()].sort(
+      (a, b) =>
+        b.bytes_written - a.bytes_written ||
+        b.rows_out - a.rows_out ||
+        a.table_schema.localeCompare(b.table_schema) ||
+        a.table_name.localeCompare(b.table_name),
+    );
+
+    const response: UsageSummaryResponse = {
+      from: fromDate.toISOString(),
+      to: toDate.toISOString(),
+      include_non_committed: includeNonCommitted,
+      total_runs: matchingRuns.length,
+      rows_in: totalRowsIn,
+      rows_out: totalRowsOut,
+      bytes_written: totalBytesWritten,
+      pipelines,
+      tables,
+    };
+    return response;
+  }),
+  http.get(`${API_BASE}/usage/export`, async ({ request }) => {
+    try {
+      const caller = authenticate(request);
+      requirePermission(caller, 'catalog:read');
+      const url = new URL(request.url);
+      const now = new Date();
+      const rawTo = url.searchParams.get('to')?.trim();
+      const rawFrom = url.searchParams.get('from')?.trim();
+      const toDate = rawTo ? new Date(rawTo) : now;
+      if (Number.isNaN(toDate.getTime())) {
+        throw badRequest('invalid `to` timestamp');
+      }
+      const fromDate = rawFrom
+        ? new Date(rawFrom)
+        : new Date(toDate.getTime() - 30 * 24 * 60 * 60 * 1000);
+      if (Number.isNaN(fromDate.getTime())) {
+        throw badRequest('invalid `from` timestamp');
+      }
+      if (fromDate.getTime() > toDate.getTime()) {
+        throw badRequest('`from` must be less than or equal to `to`');
+      }
+      const pipelineIdFilter = url.searchParams.get('pipeline_id')?.trim() || null;
+      const connectionIdFilter = url.searchParams.get('connection_id')?.trim() || null;
+      const sinkIdFilter = url.searchParams.get('sink_id')?.trim() || null;
+      const includeNonCommitted =
+        url.searchParams.get('include_non_committed')?.trim().toLowerCase() === 'true';
+
+      const pipelinesById = new Map(state.pipelines.map((p) => [p.id, p]));
+      const matchingRuns = state.runs
+        .filter((run) => {
+          if (!includeNonCommitted && run.status !== 'committed') return false;
+          const startedMs = Date.parse(run.started_at);
+          if (Number.isNaN(startedMs)) return false;
+          if (startedMs < fromDate.getTime() || startedMs > toDate.getTime()) return false;
+          if (pipelineIdFilter && run.pipeline_id !== pipelineIdFilter) return false;
+          const pipeline = run.pipeline_id ? pipelinesById.get(run.pipeline_id) : undefined;
+          if (connectionIdFilter) {
+            const snap = run.snapshot_id
+              ? state.snapshots.find((s) => s.id === run.snapshot_id)
+              : undefined;
+            const runConnId = pipeline?.connection_id ?? snap?.connection_id ?? null;
+            if (runConnId !== connectionIdFilter) return false;
+          }
+          if (sinkIdFilter) {
+            if (!pipeline || pipeline.sink_id !== sinkIdFilter) return false;
+          }
+          return true;
+        })
+        .sort((a, b) => b.started_at.localeCompare(a.started_at));
+
+      const exportRows: (string | number)[][] = [];
+      for (const run of matchingRuns) {
+        const pipeline = run.pipeline_id ? pipelinesById.get(run.pipeline_id) : undefined;
+        const pipelineName = pipeline?.name ?? run.pipeline_name ?? 'Deleted pipeline';
+        const pipelineDeleted = pipeline ? 'false' : 'true';
+        const perTable = new Map<
+          string,
+          {
+            schema: string;
+            table: string;
+            mode: string;
+            rowsIn: number;
+            rowsOut: number;
+            bytes: number;
+          }
+        >();
+        for (const part of run.partitions) {
+          if (!part.write_manifest) continue;
+          const mode = 'streaming';
+          const key = `${part.table_schema}\0${part.table_name}\0${mode}`;
+          const prev = perTable.get(key) ?? {
+            schema: part.table_schema,
+            table: part.table_name,
+            mode,
+            rowsIn: 0,
+            rowsOut: 0,
+            bytes: 0,
+          };
+          prev.rowsIn += part.write_manifest.rows_in;
+          prev.rowsOut += part.write_manifest.rows_out;
+          prev.bytes += part.write_manifest.bytes_written;
+          perTable.set(key, prev);
+        }
+        if (perTable.size === 0) {
+          exportRows.push([
+            run.id,
+            run.started_at,
+            run.finished_at ?? '',
+            run.status,
+            pipeline?.id ?? '',
+            pipelineName,
+            pipelineDeleted,
+            '',
+            '',
+            '',
+            run.rows_in,
+            run.rows_out,
+            run.bytes_written,
+          ]);
+        } else {
+          for (const t of perTable.values()) {
+            exportRows.push([
+              run.id,
+              run.started_at,
+              run.finished_at ?? '',
+              run.status,
+              pipeline?.id ?? '',
+              pipelineName,
+              pipelineDeleted,
+              t.schema,
+              t.table,
+              t.mode,
+              t.rowsIn,
+              t.rowsOut,
+              t.bytes,
+            ]);
+          }
+        }
+      }
+
+      const cap = 10_000;
+      const truncated = exportRows.length > cap;
+      const cappedRows = exportRows.slice(0, cap);
+
+      await appendMockAuditEntry(state, {
+        actor_id: caller.id,
+        actor_role: primaryRoleOf(caller),
+        action: 'usage.export',
+        resource_kind: 'usage_report',
+        resource_id: 'csv',
+        metadata: {
+          format: 'csv',
+          exported_count: cappedRows.length,
+          total_matching: exportRows.length,
+          truncated,
+          from: fromDate.toISOString(),
+          to: toDate.toISOString(),
+          pipeline_id: pipelineIdFilter,
+          connection_id: connectionIdFilter,
+          sink_id: sinkIdFilter,
+          include_non_committed: includeNonCommitted,
+        },
+      });
+
+      const csvBody = toCsv(
+        [
+          'run_id',
+          'pipeline_name',
+          'read_mode',
+          'table_schema',
+          'table_name',
+          'status',
+          'started_at',
+          'finished_at',
+          'rows_in',
+          'rows_out',
+          'bytes_written',
+        ],
+        cappedRows,
+      );
+
+      return new HttpResponse(csvBody, {
+        status: 200,
+        headers: {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="unbak-usage-report.csv"',
+          'Cache-Control': 'no-store',
+          'X-Usage-Export-Truncated': truncated ? 'true' : 'false',
+        },
+      });
+    } catch (err) {
+      if (err instanceof MockHttpError) {
+        return HttpResponse.json(
+          { error: { code: err.code, message: err.message } },
+          { status: err.status },
+        );
+      }
+      throw err;
+    }
+  }),
 
   // --- connections, sinks, snapshots, catalog -------------------------------------------------
   route('get', '/connections', ({ caller }) => {
@@ -7481,6 +7809,83 @@ export const handlers: HttpHandler[] = [
               );
             }
           }
+        } else if (effectiveColRule.action === 'algebraic') {
+          const preserveNulls = effectiveColRule.transform_params?.preserve_nulls === true;
+          if (rawVal === null && preserveNulls) {
+            outputVal = null;
+          } else {
+            const expr = effectiveColRule.transform_params?.expression ?? '';
+            const onNull = effectiveColRule.transform_params?.algebraic_on_null ?? 'propagate_null';
+            let hadNull = false;
+            const substituted = expr.replace(/\b[A-Za-z_][A-Za-z0-9_]*\b/g, (ident) => {
+              const siblingRaw = cells[ident]?.output ?? cells[ident]?.input ?? null;
+              if (siblingRaw === null) {
+                if (onNull === 'zero') return '0';
+                hadNull = true;
+                return 'NaN';
+              }
+              const parsedNum = Number(String(siblingRaw).replace(/,/g, ''));
+              return Number.isFinite(parsedNum) ? String(parsedNum) : '0';
+            });
+            if (hadNull) {
+              outputVal = null;
+            } else {
+              const tokens = substituted.match(/\d+(?:\.\d+)?|[+\-*/()]/g) ?? [];
+              let p = 0;
+              const parseAdd = (): number => {
+                let lhs = parseMul();
+                while (tokens[p] === '+' || tokens[p] === '-') {
+                  const op = tokens[p++];
+                  const rhs = parseMul();
+                  lhs = op === '+' ? lhs + rhs : lhs - rhs;
+                }
+                return lhs;
+              };
+              const parseMul = (): number => {
+                let lhs = parseUnary();
+                while (tokens[p] === '*' || tokens[p] === '/') {
+                  const op = tokens[p++];
+                  const rhs = parseUnary();
+                  lhs = op === '*' ? lhs * rhs : rhs === 0 ? Number.NaN : lhs / rhs;
+                }
+                return lhs;
+              };
+              const parseUnary = (): number => {
+                if (tokens[p] === '-') {
+                  p += 1;
+                  return -parseUnary();
+                }
+                if (tokens[p] === '+') {
+                  p += 1;
+                  return parseUnary();
+                }
+                if (tokens[p] === '(') {
+                  p += 1;
+                  const inner = parseAdd();
+                  if (tokens[p] === ')') p += 1;
+                  return inner;
+                }
+                return Number(tokens[p++] ?? 'NaN');
+              };
+              const val = tokens.length > 0 ? parseAdd() : Number.NaN;
+              outputVal = Number.isFinite(val)
+                ? Number.isInteger(val)
+                  ? String(val)
+                  : val.toFixed(2)
+                : null;
+            }
+          }
+        } else if (effectiveColRule.action === 'cross_table_sum') {
+          const onEmpty = effectiveColRule.transform_params?.on_empty_group ?? 'zero';
+          const preserveNulls = effectiveColRule.transform_params?.preserve_nulls === true;
+          if (rawVal === null && preserveNulls) {
+            outputVal = null;
+          } else if (rowIndex === 2) {
+            outputVal = onEmpty === 'null' ? null : '0.00';
+          } else {
+            const base = rowIndex === 0 ? 1284.5 : 640.0 + rowIndex * 185.25;
+            outputVal = base.toFixed(2);
+          }
         } else if (
           rawVal !== null &&
           effectiveColRule.action !== 'drop' &&
@@ -7519,9 +7924,13 @@ export const handlers: HttpHandler[] = [
       };
     });
 
-    // Synchronize template column sample pairs with row-aligned DAG outputs.
+    // Synchronize template, algebraic, and cross_table_sum sample pairs with row-aligned DAG outputs.
     for (const colResult of results) {
-      if (colResult.action === 'template') {
+      if (
+        colResult.action === 'template' ||
+        colResult.action === 'algebraic' ||
+        colResult.action === 'cross_table_sum'
+      ) {
         colResult.samples = previewRows.map((row) => ({
           input: row.cells[colResult.column]?.input ?? 'NULL',
           output: row.cells[colResult.column]?.output ?? null,
@@ -14313,7 +14722,9 @@ function mockTransformSamples(
       case 'constant': {
         return { input, output: params?.value ?? '' };
       }
-      case 'template': {
+      case 'template':
+      case 'algebraic':
+      case 'cross_table_sum': {
         return { input, output: null };
       }
       case 'categorical': {
@@ -14385,6 +14796,23 @@ function mockTransformSamples(
         const decimals = input.includes('.') ? (input.split('.')[1]?.length ?? 2) : 0;
         const formatted = decimals > 0 ? rawVal.toFixed(decimals) : String(Math.floor(rawVal));
         return { input, output: formatted };
+      }
+      case 'find_and_replace': {
+        const find = params?.find ?? '';
+        const replace = params?.replace ?? '';
+        if (!find) {
+          return { input, output: input };
+        }
+        if (params?.use_regex) {
+          try {
+            const re = new RegExp(find, 'g');
+            // Use replacer function so `$` sequences in `replace` stay literal (matching regex::NoExpand).
+            return { input, output: input.replace(re, () => replace) };
+          } catch {
+            return { input, output: null };
+          }
+        }
+        return { input, output: input.split(find).join(replace) };
       }
       case 'regex_mask': {
         const rules = params?.regex_rules ?? [];

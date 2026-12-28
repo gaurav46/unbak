@@ -4,6 +4,7 @@ import {
   Suspense,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -14,7 +15,7 @@ import {
   type SubmitEvent,
 } from 'react';
 import { flushSync } from 'react-dom';
-import { useVirtualizer } from '@tanstack/react-virtual';
+import { useVirtualizer, useWindowVirtualizer, type Virtualizer } from '@tanstack/react-virtual';
 import {
   Activity,
   ChartColumn,
@@ -116,9 +117,11 @@ import type {
   DryRunResponse,
   LineageEdge,
   Pipeline,
+  PipelineHealthItem,
   PipelineHealthStatus,
   PipelineScheduleEntryInput,
   PipelineScheduleStatus,
+  PipelineTag,
   Policy,
   Run,
   RunDestinationTarget,
@@ -191,7 +194,7 @@ import { useDismissFocusRestore, useListRemovalFocus } from '../lib/useDismissFo
 import { useFocusHandoff } from '../lib/useFocusHandoff';
 import { usePendingSet } from '../lib/usePendingSet';
 import { useSubmissionLock } from '../lib/useSubmissionLock';
-import { observeElementRectWithFallback } from '../lib/virtualizer';
+import { observeElementRectWithFallback, observeWindowRectWithFallback } from '../lib/virtualizer';
 import {
   DEFAULT_PRESET_CRON,
   SCHEDULE_INTERVAL_PRESETS,
@@ -625,7 +628,27 @@ export function PipelinesRunsScreen({
   }
 
   const policiesQuery = usePolicies(canReadCatalog);
-  const policies = policiesQuery.data ?? [];
+  const policies = useMemo(() => policiesQuery.data ?? [], [policiesQuery.data]);
+  const connectionsById = useMemo(
+    () => new Map(connections.map((conn) => [conn.id, conn.name])),
+    [connections],
+  );
+  const policiesById = useMemo(
+    () => new Map(policies.map((policy) => [policy.id, policy.name])),
+    [policies],
+  );
+  const sinksById = useMemo(() => new Map(sinks.map((sink) => [sink.id, sink.name])), [sinks]);
+  const pipelinesById = useMemo(
+    () => new Map(pipelines.map((pipe) => [pipe.id, pipe.name])),
+    [pipelines],
+  );
+  const scheduleSummaryByPipelineId = useMemo(() => {
+    const map = new Map<string, PipelineScheduleSummary>();
+    for (const pipe of filteredPipelines) {
+      map.set(pipe.id, summarizePipelineSchedules(pipe));
+    }
+    return map;
+  }, [filteredPipelines]);
   const dryRun = useDryRunPipeline();
   const startRun = useStartRun();
   const clearPipeline = useClearPipeline();
@@ -633,6 +656,13 @@ export function PipelinesRunsScreen({
   const updatePipelineTags = useUpdatePipeline();
   const updateSchedule = useUpdatePipelineSchedule();
   const bulkSchedule = useBulkUpdatePipelineSchedule();
+  const { mutate: dryRunMutate } = dryRun;
+  const { mutate: startRunMutate } = startRun;
+  const { mutate: clearPipelineMutate } = clearPipeline;
+  const { mutateAsync: updatePipelineTagsMutateAsync } = updatePipelineTags;
+  const { mutate: updateScheduleMutate } = updateSchedule;
+  const { mutateAsync: exportPipelineMutateAsync } = exportPipeline;
+  const { run: runExportPipeline } = exportingPipelines;
   const announce = useLiveAnnounce();
   useEffect(() => {
     if (!lastPrunedSelection || lastPrunedSelection.id === lastAnnouncedPruneIdRef.current) {
@@ -643,11 +673,6 @@ export function PipelinesRunsScreen({
       `Cleared ${lastPrunedSelection.count} hidden ${lastPrunedSelection.count === 1 ? 'selection' : 'selections'} after updating filters.`,
     );
   }, [lastPrunedSelection, announce]);
-  const { copiedValue: copiedId, copy } = useCopyFeedback();
-  const copyRunId = (value: string) => {
-    void copy(value);
-    announce(`Copied run ID ${value} to clipboard.`);
-  };
 
   const [showCreate, setShowCreate] = useState(() => Boolean(selectedPolicyId && canCreate));
   const [trackedPolicyId, setTrackedPolicyId] = useState<string | null>(selectedPolicyId);
@@ -685,184 +710,23 @@ export function PipelinesRunsScreen({
   const [expandedStatusPipelineIds, setExpandedStatusPipelineIds] = useState<ReadonlySet<string>>(
     () => new Set(),
   );
-  const runDetailRef = useRef<HTMLDivElement | null>(null);
-  const pendingScrollToRunDetailRef = useRef(false);
   const [localPipelineFilter, setLocalPipelineFilter] = useState(routePipelineId ?? '');
   const pipelineFilter = onSelectPipeline ? (routePipelineId ?? '') : localPipelineFilter;
-  const [runsOffset, setRunsOffset] = useState(0);
-  const [trackedRoutePipelineId, setTrackedRoutePipelineId] = useState<string | null>(
-    routePipelineId,
-  );
-  if (trackedRoutePipelineId !== routePipelineId) {
-    setTrackedRoutePipelineId(routePipelineId);
-    setRunsOffset(0);
-  }
-  const updatePipelineFilter = (next: string) => {
-    setRunsOffset(0);
-    if (onSelectPipeline) {
-      onSelectPipeline(next || null);
-    } else {
-      setLocalPipelineFilter(next);
-    }
-  };
-  const [statusFilter, setStatusFilter] = useState<RunStatus | ''>('');
-  const [startDate, setStartDate] = useState('');
-  const [endDate, setEndDate] = useState('');
-  const [lookupId, setLookupId] = useState('');
-  const [submittedLookupId, setSubmittedLookupId] = useState<string | null>(null);
-  const [pendingLookupSubmit, setPendingLookupSubmit] = useState(false);
-  const [lookupFeedback, setLookupFeedback] = useState<string | null>(null);
-  const [localSelectedRunId, setLocalSelectedRunId] = useState<string | null>(null);
-  const [pinnedRunId, setPinnedRunId] = useState<string | null>(null);
-  const [pendingAutoSelect, setPendingAutoSelect] = useState<{
-    id: number;
-    runId: string;
-  } | null>(null);
-  const lastAutoSelectedIdRef = useRef(0);
-
-  const trimmedLookupId = lookupId.trim();
-  const debouncedRunSearch = useDebouncedValue(trimmedLookupId, {
-    flushImmediately: trimmedLookupId === '' || trimmedLookupId === submittedLookupId,
-  });
-
-  const dateRangeInvalid = Boolean(startDate && endDate && startDate > endDate);
-
-  const runsQuery = useRuns(
-    {
-      pipeline_id: pipelineFilter || undefined,
-      status: statusFilter || undefined,
-      q: debouncedRunSearch || undefined,
-      from: startDate ? `${startDate}T00:00:00Z` : undefined,
-      to: endDate ? `${endDate}T23:59:59.999Z` : undefined,
-      limit: RUNS_PAGE_SIZE,
-      offset: runsOffset,
-      include_partitions: false,
-    },
-    { enabled: canReadCatalog && !dateRangeInvalid },
-  );
-
-  const runsPage = runsQuery.data;
-  const allFetchedRuns = dateRangeInvalid ? [] : (runsPage?.runs ?? []);
-  const totalRuns = dateRangeInvalid ? 0 : (runsPage?.total ?? allFetchedRuns.length);
-  const effectiveRunsLimit = runsPage?.limit ?? RUNS_PAGE_SIZE;
-  const effectiveRunsOffset = runsPage?.offset ?? runsOffset;
-  const hasMoreRuns = runsPage?.has_more ?? effectiveRunsOffset + allFetchedRuns.length < totalRuns;
-  const currentRunsPage = Math.floor(effectiveRunsOffset / effectiveRunsLimit) + 1;
-  const totalRunsPages = Math.max(1, Math.ceil(totalRuns / effectiveRunsLimit));
-  const runsRangeStart = totalRuns === 0 ? 0 : effectiveRunsOffset + 1;
-  const runsRangeEnd = Math.min(effectiveRunsOffset + allFetchedRuns.length, totalRuns);
-  const visibleRuns = allFetchedRuns;
-
-  const prevRunsPageButtonRef = useRef<HTMLButtonElement | null>(null);
-  const nextRunsPageButtonRef = useRef<HTMLButtonElement | null>(null);
-  const runsPaginationSummaryRef = useRef<HTMLSpanElement | null>(null);
-  const armPreviousRunsPageFocus = useDismissFocusRestore({
-    isVisible: effectiveRunsOffset > 0,
-    returnFocusRef: nextRunsPageButtonRef,
-    fallbackRef: runsPaginationSummaryRef,
-  });
-  const armNextRunsPageFocus = useDismissFocusRestore({
-    isVisible: hasMoreRuns,
-    returnFocusRef: prevRunsPageButtonRef,
-    fallbackRef: runsPaginationSummaryRef,
-  });
-
-  const isLookupSearching =
-    Boolean(trimmedLookupId) &&
-    (trimmedLookupId !== debouncedRunSearch || runsQuery.isFetching || runsQuery.isPlaceholderData);
-  const isLookupQuerySettled =
-    canReadCatalog &&
-    !dateRangeInvalid &&
-    Boolean(submittedLookupId) &&
-    trimmedLookupId === submittedLookupId &&
-    debouncedRunSearch === submittedLookupId &&
-    !runsQuery.isFetching &&
-    !runsQuery.isPlaceholderData &&
-    (runsQuery.isSuccess || runsQuery.isError);
-
-  if (pendingLookupSubmit && isLookupQuerySettled && submittedLookupId) {
-    setPendingLookupSubmit(false);
-    if (runsQuery.isError) {
-      setLookupFeedback(null);
-    } else {
-      const onlyMatch = visibleRuns[0];
-      if (totalRuns === 1 && onlyMatch) {
-        setLookupFeedback(null);
-        setPinnedRunId(onlyMatch.id);
-        if (!onSelectRun) {
-          setLocalSelectedRunId(onlyMatch.id);
-        } else {
-          setPendingAutoSelect((prev) => ({
-            id: (prev?.id ?? 0) + 1,
-            runId: onlyMatch.id,
-          }));
-        }
-      } else if (totalRuns > 1) {
-        setLookupFeedback(
-          `Multiple runs (${totalRuns}) match "${submittedLookupId}". Select a row from the table below or enter a full run UUID.`,
-        );
+  const updatePipelineFilter = useCallback(
+    (next: string) => {
+      if (onSelectPipeline) {
+        onSelectPipeline(next || null);
       } else {
-        setLookupFeedback(
-          `No runs match "${submittedLookupId}". Adjust your search or enter a full run UUID.`,
-        );
+        setLocalPipelineFilter(next);
       }
-    }
-  }
-
-  useEffect(() => {
-    if (!pendingAutoSelect || pendingAutoSelect.id === lastAutoSelectedIdRef.current) {
-      return;
-    }
-    lastAutoSelectedIdRef.current = pendingAutoSelect.id;
-    onSelectRun?.(pendingAutoSelect.runId);
-  }, [pendingAutoSelect, onSelectRun]);
-
-  const hasActiveFilters = Boolean(
-    pipelineFilter || statusFilter || startDate || endDate || trimmedLookupId,
+    },
+    [onSelectPipeline],
   );
-  const resetRunsFilters = () => {
-    setPinnedRunId(null);
-    setLookupFeedback(null);
-    setSubmittedLookupId(null);
-    setPendingLookupSubmit(false);
-    updatePipelineFilter('');
-    setStatusFilter('');
-    setStartDate('');
-    setEndDate('');
-    setLookupId('');
-    setRunsOffset(0);
-  };
+  const [localSelectedRunId, setLocalSelectedRunId] = useState<string | null>(null);
   const effectiveSelectedRunId = onSelectRun ? routeRunId : localSelectedRunId;
-
-  // Preserve active run selection across filter changes when it still matches; fall back to
-  // the newest matching run otherwise. Pinned IDs (explicit Open lookup or newly started runs)
-  // and URL-selected runs stay selected until the operator clicks another row or a filter excludes them.
-  const activeRunId =
-    pinnedRunId ??
-    (effectiveSelectedRunId &&
-    (!hasActiveFilters || visibleRuns.some((run) => run.id === effectiveSelectedRunId))
-      ? effectiveSelectedRunId
-      : (visibleRuns[0]?.id ?? null));
-
-  useEffect(() => {
-    if (
-      pendingScrollToRunDetailRef.current &&
-      activeRunId &&
-      runDetailRef.current &&
-      typeof runDetailRef.current.scrollIntoView === 'function'
-    ) {
-      pendingScrollToRunDetailRef.current = false;
-      runDetailRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
-  }, [activeRunId]);
-
-  const nameOf = (list: { id: string; name: string }[], id: string) =>
-    list.find((x) => x.id === id)?.name ?? id.slice(-8);
-
-  const pipelineNameForRun = (run: Run) =>
-    (run.pipeline_id ? pipelines.find((p) => p.id === run.pipeline_id)?.name : undefined) ??
-    run.pipeline_name ??
-    (run.pipeline_id ? run.pipeline_id.slice(-8) : 'Deleted pipeline');
+  const [activeRunId, setActiveRunId] = useState<string | null>(effectiveSelectedRunId);
+  const [externalRunSelection, setExternalRunSelection] =
+    useState<ExternalRunSelectionRequest | null>(null);
 
   const handleConfirmDeletePipeline = () => {
     if (!deleteTarget) return;
@@ -889,38 +753,44 @@ export function PipelinesRunsScreen({
     });
   };
 
-  const selectRun = (runId: string | null) => {
-    if (onSelectRun) {
-      onSelectRun(runId);
-    } else {
-      setLocalSelectedRunId(runId);
-    }
-  };
+  const selectRun = useCallback(
+    (runId: string | null) => {
+      if (onSelectRun) {
+        onSelectRun(runId);
+      } else {
+        setLocalSelectedRunId(runId);
+      }
+    },
+    [onSelectRun],
+  );
 
-  const selectRunFromTable = (runId: string) => {
-    setPinnedRunId(null);
-    setLookupFeedback(null);
-    setPendingLookupSubmit(false);
-    selectRun(runId);
-  };
+  const selectNewRun = useCallback(
+    (runId: string) => {
+      setActiveRunId(runId);
+      setExternalRunSelection((prev) => ({
+        seq: (prev?.seq ?? 0) + 1,
+        runId,
+        scrollToDetail: false,
+      }));
+      selectRun(runId);
+    },
+    [selectRun],
+  );
 
-  const selectNewRun = (runId: string) => {
-    setPinnedRunId(runId);
-    setLookupFeedback(null);
-    setPendingLookupSubmit(false);
-    selectRun(runId);
-  };
+  const selectRunFromSummary = useCallback(
+    (runId: string) => {
+      setActiveRunId(runId);
+      setExternalRunSelection((prev) => ({
+        seq: (prev?.seq ?? 0) + 1,
+        runId,
+        scrollToDetail: true,
+      }));
+      selectRun(runId);
+    },
+    [selectRun],
+  );
 
-  const selectRunFromSummary = (runId: string) => {
-    pendingScrollToRunDetailRef.current = true;
-    selectNewRun(runId);
-    if (runDetailRef.current && typeof runDetailRef.current.scrollIntoView === 'function') {
-      pendingScrollToRunDetailRef.current = false;
-      runDetailRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
-    }
-  };
-
-  const togglePipelineStatusPanel = (pipelineId: string) => {
+  const togglePipelineStatusPanel = useCallback((pipelineId: string) => {
     setExpandedStatusPipelineIds((prev) => {
       const next = new Set(prev);
       if (next.has(pipelineId)) {
@@ -930,110 +800,169 @@ export function PipelinesRunsScreen({
       }
       return next;
     });
-  };
+  }, []);
 
-  const handleLookupSubmit = (e: SubmitEvent<HTMLFormElement>) => {
-    e.preventDefault();
-    const trimmed = lookupId.trim();
-    if (!trimmed) {
-      setLookupFeedback(null);
-      setPendingLookupSubmit(false);
-      return;
-    }
-    const candidateUuid = trimmed.replace(/^run-/i, '');
-    if (UUID_PATTERN.test(candidateUuid)) {
-      setLookupFeedback(null);
-      setPendingLookupSubmit(false);
-      selectNewRun(candidateUuid.toLowerCase());
-      return;
-    }
-    if (dateRangeInvalid) {
-      setLookupFeedback(null);
-      setPendingLookupSubmit(false);
-      return;
-    }
-    if (
-      trimmed !== debouncedRunSearch ||
-      runsQuery.isFetching ||
-      runsQuery.isPlaceholderData ||
-      runsQuery.isPending
-    ) {
-      setSubmittedLookupId(trimmed);
-      setPendingLookupSubmit(true);
-      setRunsOffset(0);
-      setLookupFeedback(null);
-      return;
-    }
-    setPendingLookupSubmit(false);
-    if (runsQuery.isError) {
-      setLookupFeedback(null);
-      return;
-    }
-    const onlyMatch = visibleRuns[0];
-    if (totalRuns === 1 && onlyMatch) {
-      setLookupFeedback(null);
-      selectNewRun(onlyMatch.id);
-      return;
-    }
-    if (totalRuns > 1) {
-      setLookupFeedback(
-        `Multiple runs (${totalRuns}) match "${trimmed}". Select a row from the table below or enter a full run UUID.`,
-      );
-      return;
-    }
-    setLookupFeedback(`No runs match "${trimmed}". Adjust your search or enter a full run UUID.`);
-  };
-
-  const handleDryRun = (pipeline: Pipeline) => {
+  const handleEditOpenChange = useCallback((pipelineId: string, nextOpen: boolean) => {
     setActionError(null);
-    setPendingDryRunIds((prev) => new Set(prev).add(pipeline.id));
-    dryRun.mutate(pipeline.id, {
-      onSuccess: setPlan,
-      onError: (err) => setActionError(errorMessage(err)),
-      onSettled: () => {
-        setPendingDryRunIds((prev) => {
-          const next = new Set(prev);
-          next.delete(pipeline.id);
-          return next;
-        });
-      },
-    });
-  };
-
-  const handleStart = (
-    pipeline: Pipeline,
-    body: StartRunRequest = {},
-    callbacks?: { onSuccess?: (run: Run) => void; onError?: (message: string) => void },
-  ) => {
-    if (!callbacks?.onError) {
-      setActionError(null);
+    if (nextOpen) {
+      setEditingScheduleId(null);
+      setEditingPipelineId(pipelineId);
+    } else {
+      setEditingPipelineId((cur) => (cur === pipelineId ? null : cur));
     }
-    setPendingStartIds((prev) => new Set(prev).add(pipeline.id));
-    startRun.mutate(
-      { pipelineId: pipeline.id, body },
-      {
-        onSuccess: (run) => {
-          selectNewRun(run.id);
-          callbacks?.onSuccess?.(run);
-        },
-        onError: (err) => {
-          const message = errorMessage(err);
-          if (callbacks?.onError) {
-            callbacks.onError(message);
-          } else {
-            setActionError(message);
-          }
-        },
+  }, []);
+
+  const handleScheduleOpenChange = useCallback((pipelineId: string, nextOpen: boolean) => {
+    if (nextOpen) {
+      setEditingPipelineId(null);
+      setEditingScheduleId(pipelineId);
+    } else {
+      setEditingScheduleId((cur) => (cur === pipelineId ? null : cur));
+    }
+  }, []);
+
+  const handleCloseEdit = useCallback(() => {
+    setEditingPipelineId(null);
+  }, []);
+
+  const handleCloseSchedule = useCallback(() => {
+    setEditingScheduleId(null);
+  }, []);
+
+  const handleExportPipeline = useCallback(
+    (pipe: Pipeline) => {
+      void runExportPipeline(pipe.id, async () => {
+        setActionError(null);
+        try {
+          const exported = await exportPipelineMutateAsync(pipe.id);
+          const slug =
+            pipe.name.replace(/[^a-zA-Z0-9._-]+/g, '-').replace(/^-+|-+$/g, '') || 'pipeline';
+          triggerBlobDownload(
+            `${JSON.stringify(exported, null, 2)}\n`,
+            `${slug}.json`,
+            'application/json;charset=utf-8',
+          );
+          announce(`Exported pipeline "${pipe.name}" to ${slug}.json.`);
+        } catch (err) {
+          setActionError(errorMessage(err));
+        }
+      });
+    },
+    [runExportPipeline, exportPipelineMutateAsync, announce],
+  );
+
+  const handleClonePipeline = useCallback((pipe: Pipeline) => {
+    setActionError(null);
+    setCloneSource(pipe);
+  }, []);
+
+  const handleDeletePipeline = useCallback((target: { id: string; name: string }) => {
+    setDeleteError(null);
+    setDeleteTarget(target);
+  }, []);
+
+  const handleOpenRunOptionsForPipeline = useCallback((pipe: Pipeline) => {
+    setActionError(null);
+    setRunOptionsTarget({ pipeline: pipe });
+  }, []);
+
+  const handleOpenClearDestinationForPipeline = useCallback(
+    (pipe: Pipeline, initialSelectedTables?: readonly string[]) => {
+      setActionError(null);
+      setClearTarget(
+        initialSelectedTables ? { pipeline: pipe, initialSelectedTables } : { pipeline: pipe },
+      );
+    },
+    [],
+  );
+
+  const handleOpenRunOptionsFromDetail = useCallback(
+    (
+      pipeline: Pipeline,
+      options: { initialSelectedTables?: readonly string[]; initialSnapshotId?: string | null },
+    ) => {
+      setRunOptionsTarget({
+        pipeline,
+        initialSelectedTables: options.initialSelectedTables,
+        initialSnapshotId: options.initialSnapshotId,
+      });
+    },
+    [],
+  );
+
+  const handleOpenClearDestinationFromDetail = useCallback(
+    (pipeline: Pipeline, options?: { initialSelectedTables?: readonly string[] }) => {
+      setClearTarget({
+        pipeline,
+        initialSelectedTables: options?.initialSelectedTables,
+      });
+    },
+    [],
+  );
+
+  const handleDryRun = useCallback(
+    (pipeline: Pipeline) => {
+      setActionError(null);
+      setPendingDryRunIds((prev) => new Set(prev).add(pipeline.id));
+      dryRunMutate(pipeline.id, {
+        onSuccess: setPlan,
+        onError: (err) => setActionError(errorMessage(err)),
         onSettled: () => {
-          setPendingStartIds((prev) => {
+          setPendingDryRunIds((prev) => {
             const next = new Set(prev);
             next.delete(pipeline.id);
             return next;
           });
         },
-      },
-    );
-  };
+      });
+    },
+    [dryRunMutate],
+  );
+
+  const handleStart = useCallback(
+    (
+      pipeline: Pipeline,
+      body: StartRunRequest = {},
+      callbacks?: { onSuccess?: (run: Run) => void; onError?: (message: string) => void },
+    ) => {
+      if (!callbacks?.onError) {
+        setActionError(null);
+      }
+      setPendingStartIds((prev) => new Set(prev).add(pipeline.id));
+      startRunMutate(
+        { pipelineId: pipeline.id, body },
+        {
+          onSuccess: (run) => {
+            selectNewRun(run.id);
+            callbacks?.onSuccess?.(run);
+          },
+          onError: (err) => {
+            const message = errorMessage(err);
+            if (callbacks?.onError) {
+              callbacks.onError(message);
+            } else {
+              setActionError(message);
+            }
+          },
+          onSettled: () => {
+            setPendingStartIds((prev) => {
+              const next = new Set(prev);
+              next.delete(pipeline.id);
+              return next;
+            });
+          },
+        },
+      );
+    },
+    [startRunMutate, selectNewRun],
+  );
+
+  const handleStartPipeline = useCallback(
+    (pipeline: Pipeline) => {
+      handleStart(pipeline);
+    },
+    [handleStart],
+  );
 
   const handleToggleTagFilter = (tagId: string) => {
     setSelectedTagIds((prev) =>
@@ -1041,107 +970,119 @@ export function PipelinesRunsScreen({
     );
   };
 
-  const handleSavePipelineTags = async (pipelineId: string, nextTagIds: string[]) => {
-    setPendingTagPipelineIds((prev) => new Set(prev).add(pipelineId));
-    try {
-      await updatePipelineTags.mutateAsync({
-        pipelineId,
-        body: { tag_ids: nextTagIds },
-      });
-    } finally {
-      setPendingTagPipelineIds((prev) => {
-        const next = new Set(prev);
-        next.delete(pipelineId);
-        return next;
-      });
-    }
-  };
+  const handleSavePipelineTags = useCallback(
+    async (pipelineId: string, nextTagIds: string[]) => {
+      setPendingTagPipelineIds((prev) => new Set(prev).add(pipelineId));
+      try {
+        await updatePipelineTagsMutateAsync({
+          pipelineId,
+          body: { tag_ids: nextTagIds },
+        });
+      } finally {
+        setPendingTagPipelineIds((prev) => {
+          const next = new Set(prev);
+          next.delete(pipelineId);
+          return next;
+        });
+      }
+    },
+    [updatePipelineTagsMutateAsync],
+  );
 
-  const handleClear = (
-    pipeline: Pipeline,
-    body: ClearPipelineRequest,
-    callbacks?: { onSuccess?: (run: Run) => void; onError?: (message: string) => void },
-  ) => {
-    if (!callbacks?.onError) {
+  const handleClear = useCallback(
+    (
+      pipeline: Pipeline,
+      body: ClearPipelineRequest,
+      callbacks?: { onSuccess?: (run: Run) => void; onError?: (message: string) => void },
+    ) => {
+      if (!callbacks?.onError) {
+        setActionError(null);
+      }
+      setPendingClearIds((prev) => new Set(prev).add(pipeline.id));
+      clearPipelineMutate(
+        { pipelineId: pipeline.id, body },
+        {
+          onSuccess: (run) => {
+            selectNewRun(run.id);
+            const count = run.partitions.length;
+            announce(
+              `Queued destination clear run for ${pipeline.name} (${count} ${count === 1 ? 'table' : 'tables'}).`,
+            );
+            callbacks?.onSuccess?.(run);
+          },
+          onError: (err) => {
+            const message = errorMessage(err);
+            if (callbacks?.onError) {
+              callbacks.onError(message);
+            } else {
+              setActionError(message);
+            }
+          },
+          onSettled: () => {
+            setPendingClearIds((prev) => {
+              const next = new Set(prev);
+              next.delete(pipeline.id);
+              return next;
+            });
+          },
+        },
+      );
+    },
+    [clearPipelineMutate, selectNewRun, announce],
+  );
+
+  const handleToggleSchedule = useCallback(
+    (pipeline: Pipeline, hasEnabledSchedule: boolean) => {
       setActionError(null);
-    }
-    setPendingClearIds((prev) => new Set(prev).add(pipeline.id));
-    clearPipeline.mutate(
-      { pipelineId: pipeline.id, body },
-      {
-        onSuccess: (run) => {
-          selectNewRun(run.id);
-          const count = run.partitions.length;
-          announce(
-            `Queued destination clear run for ${pipeline.name} (${count} ${count === 1 ? 'table' : 'tables'}).`,
-          );
-          callbacks?.onSuccess?.(run);
+      setPendingScheduleIds((prev) => new Set(prev).add(pipeline.id));
+      updateScheduleMutate(
+        {
+          pipelineId: pipeline.id,
+          body: { schedule_enabled: !hasEnabledSchedule },
         },
-        onError: (err) => {
-          const message = errorMessage(err);
-          if (callbacks?.onError) {
-            callbacks.onError(message);
-          } else {
-            setActionError(message);
-          }
+        {
+          onError: (err) => setActionError(errorMessage(err)),
+          onSettled: () => {
+            setPendingScheduleIds((prev) => {
+              const next = new Set(prev);
+              next.delete(pipeline.id);
+              return next;
+            });
+          },
         },
-        onSettled: () => {
-          setPendingClearIds((prev) => {
-            const next = new Set(prev);
-            next.delete(pipeline.id);
-            return next;
-          });
-        },
-      },
-    );
-  };
-  const handleToggleSchedule = (pipeline: Pipeline) => {
-    const scheduleSummary = summarizePipelineSchedules(pipeline);
-    setActionError(null);
-    setPendingScheduleIds((prev) => new Set(prev).add(pipeline.id));
-    updateSchedule.mutate(
-      {
-        pipelineId: pipeline.id,
-        body: { schedule_enabled: !scheduleSummary.hasEnabledSchedule },
-      },
-      {
-        onError: (err) => setActionError(errorMessage(err)),
-        onSettled: () => {
-          setPendingScheduleIds((prev) => {
-            const next = new Set(prev);
-            next.delete(pipeline.id);
-            return next;
-          });
-        },
-      },
-    );
-  };
+      );
+    },
+    [updateScheduleMutate],
+  );
 
-  const handleResetAndResume = (pipeline: Pipeline) => {
-    setActionError(null);
-    setPendingScheduleIds((prev) => new Set(prev).add(pipeline.id));
-    updateSchedule.mutate(
-      {
-        pipelineId: pipeline.id,
-        body: { schedule_enabled: true },
-      },
-      {
-        onSuccess: () => {
-          announce(`Reset failure streak and resumed schedule for ${pipeline.name}.`);
+  const handleResetAndResume = useCallback(
+    (pipeline: Pipeline) => {
+      setActionError(null);
+      setPendingScheduleIds((prev) => new Set(prev).add(pipeline.id));
+      updateScheduleMutate(
+        {
+          pipelineId: pipeline.id,
+          body: { schedule_enabled: true },
         },
-        onError: (err) => setActionError(errorMessage(err)),
-        onSettled: () => {
-          setPendingScheduleIds((prev) => {
-            const next = new Set(prev);
-            next.delete(pipeline.id);
-            return next;
-          });
+        {
+          onSuccess: () => {
+            announce(`Reset failure streak and resumed schedule for ${pipeline.name}.`);
+          },
+          onError: (err) => setActionError(errorMessage(err)),
+          onSettled: () => {
+            setPendingScheduleIds((prev) => {
+              const next = new Set(prev);
+              next.delete(pipeline.id);
+              return next;
+            });
+          },
         },
-      },
-    );
-  };
+      );
+    },
+    [updateScheduleMutate, announce],
+  );
 
-  const togglePipelineSelection = (pipelineId: string) => {
+  const togglePipelineSelection = useCallback((pipelineId: string) => {
     setSelectedPipelineIds((prev) => {
       const next = new Set(prev);
       if (next.has(pipelineId)) {
@@ -1151,7 +1092,7 @@ export function PipelinesRunsScreen({
       }
       return next;
     });
-  };
+  }, []);
 
   const handleSelectAllVisible = () => {
     setSelectedPipelineIds(new Set(filteredPipelines.map((pipe) => pipe.id)));
@@ -1388,6 +1329,24 @@ export function PipelinesRunsScreen({
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-2 min-w-0">
+                    {onNavigate && (
+                      <OutlinedButton
+                        data-testid="pipelines-usage-report-btn"
+                        onClick={() => {
+                          const params: Record<string, string> = {};
+                          if (routePipelineId) params.pipelineId = routePipelineId;
+                          if (effectiveConnectionFilter) {
+                            params.connectionId = effectiveConnectionFilter;
+                          }
+                          if (effectiveSinkFilter) params.sinkId = effectiveSinkFilter;
+                          onNavigate({ screen: 'usage', params });
+                        }}
+                        className="whitespace-nowrap shrink-0"
+                      >
+                        <ChartColumn className="h-3.5 w-3.5" aria-hidden="true" />
+                        Usage report
+                      </OutlinedButton>
+                    )}
                     <OutlinedButton
                       ref={importJsonButtonRef}
                       disabled={!canCreate}
@@ -1524,7 +1483,7 @@ export function PipelinesRunsScreen({
                       <p className={hasErrors ? 'text-rose-800' : 'text-slate-700'}>
                         Skipped:{' '}
                         {bulkScheduleResult.response.skipped
-                          .map((s) => `${nameOf(pipelines, s.pipeline_id)} (${s.reason})`)
+                          .map((s) => `${lookupName(pipelinesById, s.pipeline_id)} (${s.reason})`)
                           .join('; ')}
                       </p>
                     )}
@@ -1535,8 +1494,9 @@ export function PipelinesRunsScreen({
                           <Fragment key={`${e.pipeline_id}-${e.code}`}>
                             {idx > 0 ? '; ' : ''}
                             <span className="font-mono">
-                              {nameOf(pipelines, e.pipeline_id)}
-                            </span>: {e.message}
+                              {lookupName(pipelinesById, e.pipeline_id)}
+                            </span>
+                            : {e.message}
                           </Fragment>
                         ))}
                       </p>
@@ -1660,571 +1620,51 @@ export function PipelinesRunsScreen({
             )
           }
         >
-          <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 items-start">
-            {filteredPipelines.map((pipe) => {
-              const isPlanning = pendingDryRunIds.has(pipe.id);
-              const isStarting = pendingStartIds.has(pipe.id);
-              const isEditing = editingPipelineId === pipe.id;
-              const isTogglingSchedule = pendingScheduleIds.has(pipe.id);
-              const isEditingSchedule = editingScheduleId === pipe.id;
-              const isStatusExpanded = expandedStatusPipelineIds.has(pipe.id);
-              const statusPanelId = `pipeline-status-panel-${pipe.id}`;
-              const isAutoPaused = Boolean(pipe.auto_disabled_at);
-              const scheduleSummary = summarizePipelineSchedules(pipe);
-              const showWarningStreak =
-                !isAutoPaused &&
-                pipe.consecutive_failures > 0 &&
-                pipe.failure_warning_count !== null &&
-                pipe.failure_warning_count !== undefined;
-              const warningReached =
-                showWarningStreak &&
-                (Boolean(pipe.failure_warning_sent_at) ||
-                  pipe.consecutive_failures >= (pipe.failure_warning_count ?? 0));
-              const isSelected = visibleSelectedPipelineIds.has(pipe.id);
-              const healthItem = healthByPipelineId.get(pipe.id);
-              return (
-                <InlineDisclosure
-                  key={pipe.id}
-                  open={isEditing}
-                  onOpenChange={(nextOpen) => {
-                    setActionError(null);
-                    if (nextOpen) {
-                      setEditingScheduleId(null);
-                      setEditingPipelineId(pipe.id);
-                    } else {
-                      setEditingPipelineId((cur) => (cur === pipe.id ? null : cur));
-                    }
-                  }}
-                >
-                  {({
-                    open: isEditOpen,
-                    triggerRef: editTriggerRef,
-                    triggerProps: editTriggerProps,
-                    panelProps: editPanelProps,
-                    toggle: toggleEdit,
-                  }) => (
-                    <InlineDisclosure
-                      open={canCreate && isEditingSchedule}
-                      onOpenChange={(nextOpen) => {
-                        if (nextOpen) {
-                          setEditingPipelineId(null);
-                          setEditingScheduleId(pipe.id);
-                        } else {
-                          setEditingScheduleId((cur) => (cur === pipe.id ? null : cur));
-                        }
-                      }}
-                      fallbackFocusRef={editTriggerRef}
-                    >
-                      {({
-                        open: isScheduleOpen,
-                        triggerProps: scheduleTriggerProps,
-                        panelProps: schedulePanelProps,
-                        toggle: toggleSchedule,
-                      }) => (
-                        <div
-                          className={`rounded-xl border bg-white p-4 sm:p-5 shadow-xs space-y-3 ${
-                            isStatusExpanded || isScheduleOpen ? 'lg:col-span-2' : ''
-                          } ${
-                            isSelected
-                              ? 'border-indigo-500 ring-1 ring-indigo-500/30'
-                              : 'border-slate-200'
-                          }`}
-                        >
-                          <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
-                            <div className="flex items-start gap-2.5 min-w-0 flex-1">
-                              <input
-                                type="checkbox"
-                                checked={isSelected}
-                                disabled={!canCreate}
-                                title={
-                                  !canCreate
-                                    ? 'Managing pipeline schedules requires the Operator or Admin role.'
-                                    : undefined
-                                }
-                                aria-label={`Select pipeline ${pipe.name}`}
-                                onChange={() => togglePipelineSelection(pipe.id)}
-                                className="mt-0.5 h-4 w-4 shrink-0 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
-                              />
-                              <div className="min-w-0 space-y-1.5">
-                                <div className="flex flex-wrap items-center gap-2">
-                                  {healthItem && (
-                                    <span
-                                      role="img"
-                                      data-testid={`pipeline-health-dot-${pipe.id}`}
-                                      title={healthStatusLabel(healthItem.health_status)}
-                                      aria-label={`Health status: ${healthStatusLabel(healthItem.health_status)}`}
-                                      className={`h-2 w-2 rounded-full shrink-0 ${healthStatusDotClass(healthItem.health_status)}`}
-                                    />
-                                  )}
-                                  <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
-                                    {pipe.name}
-                                  </h3>
-                                  {pipe.pending_freshness_discovery_job_id && (
-                                    <span
-                                      data-testid={`pipeline-checking-schema-${pipe.id}`}
-                                      className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800"
-                                    >
-                                      <RefreshCw
-                                        className="h-3 w-3 animate-spin text-amber-600"
-                                        aria-hidden="true"
-                                      />
-                                      Checking schema…
-                                    </span>
-                                  )}
-                                </div>
-                                <p className="text-xs text-slate-600">
-                                  {nameOf(connections, pipe.connection_id)} → policy{' '}
-                                  <strong>
-                                    {nameOf(policies, pipe.policy_id)} v{pipe.policy_version}
-                                  </strong>{' '}
-                                  → {nameOf(sinks, pipe.sink_id)} (
-                                  {formatTargetMode(pipe.target_mode)})
-                                </p>
-                                <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
-                                  <span
-                                    data-testid={`pipeline-drift-policy-${pipe.id}`}
-                                    className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
-                                      pipe.drift_policy === 'warn'
-                                        ? 'border-slate-300 bg-slate-50 text-slate-700'
-                                        : 'border-indigo-200 bg-indigo-50 text-indigo-800'
-                                    }`}
-                                  >
-                                    Drift gate: {formatDriftPolicy(pipe.drift_policy)}
-                                  </span>
-                                  {scheduleSummary.hasSchedules ? (
-                                    <>
-                                      <span
-                                        className={
-                                          isAutoPaused
-                                            ? 'inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800'
-                                            : scheduleSummary.hasEnabledSchedule
-                                              ? 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800'
-                                              : 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800'
-                                        }
-                                      >
-                                        <span
-                                          className={
-                                            isAutoPaused
-                                              ? 'h-1.5 w-1.5 rounded-full bg-rose-600'
-                                              : scheduleSummary.hasEnabledSchedule
-                                                ? 'h-1.5 w-1.5 rounded-full bg-emerald-600'
-                                                : 'h-1.5 w-1.5 rounded-full bg-amber-600'
-                                          }
-                                          aria-hidden="true"
-                                        />
-                                        {isAutoPaused
-                                          ? 'Auto-paused'
-                                          : scheduleSummary.hasEnabledSchedule
-                                            ? scheduleSummary.pausedCount > 0
-                                              ? `Active (${scheduleSummary.activeCount}/${scheduleSummary.totalCount})`
-                                              : 'Active'
-                                            : 'Paused'}
-                                      </span>
-                                      <span className="inline-flex items-center gap-1 font-mono text-slate-700">
-                                        <Clock
-                                          className="h-3 w-3 text-slate-500"
-                                          aria-hidden="true"
-                                        />
-                                        {scheduleSummary.primaryCron} (
-                                        {scheduleSummary.primaryTimezone ?? 'UTC'})
-                                      </span>
-                                      {scheduleSummary.totalCount > 1 && (
-                                        <DetailPopover
-                                          heading="All schedules"
-                                          content={scheduleSummary.entries
-                                            .map(
-                                              (entry, idx) =>
-                                                `${entry.label || `Schedule ${idx + 1}`}: ${entry.cron} (${entry.timezone ?? 'UTC'})${entry.enabled ? '' : ' [paused]'}`,
-                                            )
-                                            .join('\n')}
-                                          ariaLabel={`All schedules for ${pipe.name}`}
-                                          triggerTestId={`pipeline-extra-schedules-${pipe.id}`}
-                                          triggerClassName="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100 cursor-pointer focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
-                                        >
-                                          +{scheduleSummary.totalCount - 1} more
-                                        </DetailPopover>
-                                      )}
-                                      {scheduleSummary.hasEnabledSchedule &&
-                                      scheduleSummary.nextRunAt ? (
-                                        <span className="text-slate-500">
-                                          · Next run:{' '}
-                                          {formatScheduleTime(
-                                            scheduleSummary.nextRunAt,
-                                            scheduleSummary.nextRunTimezone,
-                                          )}
-                                        </span>
-                                      ) : !isAutoPaused ? (
-                                        <span className="text-slate-500">
-                                          {scheduleSummary.totalCount > 1
-                                            ? `· All ${scheduleSummary.totalCount} schedules paused`
-                                            : '· Schedule paused'}
-                                        </span>
-                                      ) : null}
-                                      <span
-                                        data-testid={`pipeline-freshness-meta-${pipe.id}`}
-                                        className="text-slate-500"
-                                      >
-                                        · Pre-run check:{' '}
-                                        {pipe.pre_run_freshness_check_enabled
-                                          ? formatFreshnessLimitCompact(
-                                              pipe.pre_run_freshness_limit_secs,
-                                            )
-                                          : 'Off'}
-                                      </span>
-                                      {showWarningStreak && (
-                                        <span
-                                          data-testid={`pipeline-failure-streak-${pipe.id}`}
-                                          className="font-medium text-rose-700"
-                                        >
-                                          {pipe.consecutive_failures} of{' '}
-                                          {pipe.failure_warning_count} failures (
-                                          {warningReached
-                                            ? 'warning threshold reached'
-                                            : 'warning threshold approaching'}
-                                          )
-                                        </span>
-                                      )}
-                                    </>
-                                  ) : (
-                                    <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
-                                      Manual only
-                                    </span>
-                                  )}
-                                  {(() => {
-                                    const limitsLabel = formatPipelineExecutionLimitsBadge(pipe);
-                                    if (!limitsLabel) return null;
-                                    return (
-                                      <span
-                                        data-testid={`pipeline-execution-limits-meta-${pipe.id}`}
-                                        className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50/70 px-1.5 py-0.5 font-mono text-[11px] font-medium text-emerald-800"
-                                      >
-                                        {limitsLabel}
-                                      </span>
-                                    );
-                                  })()}
-                                </div>
-                                <div
-                                  data-testid={`pipeline-tags-row-${pipe.id}`}
-                                  className="flex flex-wrap items-center gap-1.5 pt-0.5"
-                                >
-                                  {(pipe.tags ?? []).map((tag) => (
-                                    <PipelineTagPill key={tag.id} tag={tag} />
-                                  ))}
-                                  <InlinePipelineTagPicker
-                                    pipelineId={pipe.id}
-                                    pipelineName={pipe.name}
-                                    assignedTags={pipe.tags ?? []}
-                                    workspaceTags={workspaceTags}
-                                    canManage={canCreate}
-                                    isUpdating={pendingTagPipelineIds.has(pipe.id)}
-                                    onSaveTagIds={(nextTagIds) =>
-                                      handleSavePipelineTags(pipe.id, nextTagIds)
-                                    }
-                                    onOpenManage={handleOpenManageTags}
-                                  />
-                                </div>
-                                <div className="pt-0.5">
-                                  <PipelineRunSparkline
-                                    pipelineId={pipe.id}
-                                    pipelineName={pipe.name}
-                                    healthItem={healthItem}
-                                    queryState={healthQueryState}
-                                    isExpanded={isStatusExpanded}
-                                    controlsId={statusPanelId}
-                                    onOpenHistory={() => togglePipelineStatusPanel(pipe.id)}
-                                  />
-                                </div>
-                                {pipe.pending_freshness_discovery_job_id && (
-                                  <PendingFreshnessBanner
-                                    pipelineId={pipe.id}
-                                    snapshotAt={pipe.pending_freshness_snapshot_at}
-                                    limitSecs={pipe.pre_run_freshness_limit_secs}
-                                  />
-                                )}
-                              </div>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
-                              <OutlinedButton
-                                disabled={!canReadCatalog}
-                                disabledReason="Exporting pipeline JSON requires catalog read access."
-                                pending={exportingPipelines.isPending(pipe.id)}
-                                onClick={() => {
-                                  void exportingPipelines.run(pipe.id, async () => {
-                                    setActionError(null);
-                                    try {
-                                      const exported = await exportPipeline.mutateAsync(pipe.id);
-                                      const slug =
-                                        pipe.name
-                                          .replace(/[^a-zA-Z0-9._-]+/g, '-')
-                                          .replace(/^-+|-+$/g, '') || 'pipeline';
-                                      triggerBlobDownload(
-                                        `${JSON.stringify(exported, null, 2)}\n`,
-                                        `${slug}.json`,
-                                        'application/json;charset=utf-8',
-                                      );
-                                      announce(`Exported pipeline "${pipe.name}" to ${slug}.json.`);
-                                    } catch (err) {
-                                      setActionError(errorMessage(err));
-                                    }
-                                  });
-                                }}
-                                aria-label={`Export JSON for ${pipe.name}`}
-                                size="sm"
-                              >
-                                <Download className="h-3 w-3" aria-hidden="true" />
-                                {exportingPipelines.isPending(pipe.id)
-                                  ? 'Exporting…'
-                                  : 'Export JSON'}
-                              </OutlinedButton>
-                              <OutlinedButton
-                                disabled={!canCreate}
-                                disabledReason="Cloning pipelines requires the Operator or Admin role."
-                                onClick={() => {
-                                  setActionError(null);
-                                  setCloneSource(pipe);
-                                }}
-                                aria-label={`Clone ${pipe.name}`}
-                                size="sm"
-                              >
-                                <Copy className="h-3 w-3" aria-hidden="true" />
-                                Clone
-                              </OutlinedButton>
-                              <OutlinedButton
-                                {...editTriggerProps}
-                                disabled={!canCreate}
-                                disabledReason="Editing pipelines requires the Operator or Admin role."
-                                onClick={toggleEdit}
-                                aria-label={`Edit ${pipe.name}`}
-                                size="sm"
-                                className={`${isEditOpen ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''}`}
-                              >
-                                <Pencil className="h-3 w-3" aria-hidden="true" />
-                                Edit
-                              </OutlinedButton>
-                              <OutlinedButton
-                                tone="danger"
-                                disabled={!canCreate}
-                                disabledReason="Deleting pipelines requires the Operator or Admin role."
-                                onClick={() => {
-                                  setDeleteError(null);
-                                  setDeleteTarget({ id: pipe.id, name: pipe.name });
-                                }}
-                                aria-label={`Delete ${pipe.name}`}
-                                iconOnly
-                              >
-                                <Trash className="h-3.5 w-3.5" aria-hidden="true" />
-                              </OutlinedButton>
-                            </div>
-                          </div>
-                          <div className="flex flex-wrap gap-2">
-                            <ActionButton
-                              tone="outlined"
-                              disabled={!canDryRun}
-                              disabledReason={DRY_RUN_DISABLED_REASON}
-                              pending={isPlanning}
-                              pendingLabel="Planning…"
-                              onClick={() => handleDryRun(pipe)}
-                              aria-label={
-                                isPlanning
-                                  ? `Planning dry run ${pipe.name}`
-                                  : `Dry run (plan) ${pipe.name}`
-                              }
-                              icon={<ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />}
-                            >
-                              Dry Run (Plan)
-                            </ActionButton>
-                            <ActionButton
-                              disabled={!canStart}
-                              disabledReason="Starting a run requires the Operator or Admin role."
-                              pending={isStarting}
-                              pendingLabel="Starting…"
-                              onClick={() => handleStart(pipe)}
-                              aria-label={
-                                isStarting ? `Starting run ${pipe.name}` : `Start run ${pipe.name}`
-                              }
-                              icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
-                            >
-                              Start Run
-                            </ActionButton>
-                            <OutlinedButton
-                              disabled={!canStart || isStarting}
-                              disabledReason={
-                                !canStart
-                                  ? 'Starting a run requires the Operator or Admin role.'
-                                  : 'A run is already starting for this pipeline.'
-                              }
-                              onClick={() => {
-                                setActionError(null);
-                                setRunOptionsTarget({ pipeline: pipe });
-                              }}
-                              aria-label={`Run with options ${pipe.name}`}
-                            >
-                              <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
-                              Run with Options
-                            </OutlinedButton>
-                            <OutlinedButton
-                              aria-expanded={isStatusExpanded}
-                              aria-controls={isStatusExpanded ? statusPanelId : undefined}
-                              aria-label={`Status & History for ${pipe.name}`}
-                              data-testid={`pipeline-status-toggle-${pipe.id}`}
-                              onClick={() => togglePipelineStatusPanel(pipe.id)}
-                              className={`${
-                                isStatusExpanded
-                                  ? 'border-indigo-600 bg-indigo-50 text-indigo-700'
-                                  : ''
-                              }`}
-                            >
-                              <ChartColumn className="h-3.5 w-3.5" aria-hidden="true" />
-                              Status &amp; History
-                            </OutlinedButton>
-                            {canCreate && (
-                              <>
-                                {scheduleSummary.hasSchedules && !isAutoPaused && (
-                                  <ActionButton
-                                    tone="outlined"
-                                    pending={isTogglingSchedule}
-                                    pendingLabel={
-                                      scheduleSummary.hasEnabledSchedule ? 'Pausing…' : 'Resuming…'
-                                    }
-                                    onClick={() => handleToggleSchedule(pipe)}
-                                    aria-label={
-                                      scheduleSummary.hasEnabledSchedule
-                                        ? `Pause schedule for ${pipe.name}`
-                                        : `Resume schedule for ${pipe.name}`
-                                    }
-                                    icon={
-                                      scheduleSummary.hasEnabledSchedule ? (
-                                        <Pause className="h-3.5 w-3.5" aria-hidden="true" />
-                                      ) : (
-                                        <Play className="h-3.5 w-3.5" aria-hidden="true" />
-                                      )
-                                    }
-                                  >
-                                    {scheduleSummary.hasEnabledSchedule ? 'Pause' : 'Resume'}
-                                  </ActionButton>
-                                )}
-                                <OutlinedButton
-                                  {...scheduleTriggerProps}
-                                  aria-label={
-                                    scheduleSummary.hasSchedules
-                                      ? `Edit schedule for ${pipe.name}`
-                                      : `Add schedule for ${pipe.name}`
-                                  }
-                                  onClick={toggleSchedule}
-                                >
-                                  {scheduleSummary.hasSchedules ? (
-                                    <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                                  ) : (
-                                    <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-                                  )}
-                                  {scheduleSummary.hasSchedules ? 'Edit Schedule' : 'Add Schedule'}
-                                </OutlinedButton>
-                              </>
-                            )}
-                            <OutlinedButton
-                              tone="danger"
-                              disabled={!canStart || pendingClearIds.has(pipe.id)}
-                              disabledReason={
-                                !canStart
-                                  ? CLEAR_DESTINATION_DISABLED_REASON
-                                  : 'A clear run is already starting for this pipeline.'
-                              }
-                              onClick={() => {
-                                setActionError(null);
-                                setClearTarget({ pipeline: pipe });
-                              }}
-                              aria-label={`Clear destination ${pipe.name}`}
-                              data-testid={`clear-destination-btn-${pipe.id}`}
-                            >
-                              <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
-                              Clear Destination
-                            </OutlinedButton>
-                          </div>
-                          {isAutoPaused && (
-                            <div
-                              role="alert"
-                              data-testid={`pipeline-auto-paused-banner-${pipe.id}`}
-                              className="rounded-lg border border-rose-200 bg-rose-50/70 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
-                            >
-                              <div className="flex items-start gap-2.5 min-w-0">
-                                <TriangleExclamationPoint
-                                  className="h-4 w-4 text-rose-700 shrink-0 mt-0.5"
-                                  aria-hidden="true"
-                                />
-                                <p className="text-xs text-rose-900 leading-relaxed">
-                                  {pipe.auto_disable_reason ??
-                                    `Schedule auto-paused after ${pipe.consecutive_failures} consecutive failures.`}
-                                </p>
-                              </div>
-                              {canCreate && (
-                                <ActionButton
-                                  tone="outlined"
-                                  pending={isTogglingSchedule}
-                                  pendingLabel="Resuming…"
-                                  onClick={() => handleResetAndResume(pipe)}
-                                  aria-label={`Reset and resume schedule for ${pipe.name}`}
-                                  className="shrink-0 border-rose-600 bg-white text-rose-800 hover:bg-rose-50"
-                                >
-                                  Reset and Resume
-                                </ActionButton>
-                              )}
-                            </div>
-                          )}
-                          {isEditOpen && (
-                            <div {...editPanelProps}>
-                              <EditPipelineForm
-                                key={pipe.id}
-                                pipeline={pipe}
-                                workspaceTags={workspaceTags}
-                                workspaceTagsReady={pipelineTagsQuery.isSuccess}
-                                onOpenManageTags={canCreate ? handleOpenManageTags : undefined}
-                                onDone={() => setEditingPipelineId(null)}
-                              />
-                            </div>
-                          )}
-                          {isScheduleOpen && (
-                            <div {...schedulePanelProps}>
-                              <InlineScheduleEditor
-                                key={pipe.id}
-                                pipeline={pipe}
-                                onClose={() => setEditingScheduleId(null)}
-                              />
-                            </div>
-                          )}
-                          {isStatusExpanded && (
-                            <div id={statusPanelId}>
-                              <LazyInlineSection
-                                loader={PipelineSyncStatusPanel}
-                                title="Unable to load Pipeline Sync Status."
-                                loadingLabel="Loading pipeline sync status…"
-                                headingLevel="h4"
-                              >
-                                <PipelineSyncStatusPanel
-                                  pipelineId={pipe.id}
-                                  pipelineName={pipe.name}
-                                  selectedRunId={activeRunId}
-                                  onSelectRun={selectRunFromSummary}
-                                  canClear={canStart}
-                                  clearDisabledReason={CLEAR_DESTINATION_DISABLED_REASON}
-                                  onClearTable={(tableName) => {
-                                    setActionError(null);
-                                    setClearTarget({
-                                      pipeline: pipe,
-                                      initialSelectedTables: [tableName],
-                                    });
-                                  }}
-                                />
-                              </LazyInlineSection>
-                            </div>
-                          )}
-                        </div>
-                      )}
-                    </InlineDisclosure>
-                  )}
-                </InlineDisclosure>
-              );
-            })}
-          </div>
+          <VirtualizedPipelinesGrid
+            pipelines={filteredPipelines}
+            connectionsById={connectionsById}
+            policiesById={policiesById}
+            sinksById={sinksById}
+            scheduleSummaryByPipelineId={scheduleSummaryByPipelineId}
+            healthByPipelineId={healthByPipelineId}
+            healthQueryState={healthQueryState}
+            workspaceTags={workspaceTags}
+            workspaceTagsReady={pipelineTagsQuery.isSuccess}
+            canReadCatalog={canReadCatalog}
+            canCreate={canCreate}
+            canDryRun={canDryRun}
+            canStart={canStart}
+            visibleSelectedPipelineIds={visibleSelectedPipelineIds}
+            pendingDryRunIds={pendingDryRunIds}
+            pendingStartIds={pendingStartIds}
+            pendingClearIds={pendingClearIds}
+            pendingScheduleIds={pendingScheduleIds}
+            pendingTagPipelineIds={pendingTagPipelineIds}
+            exportingPipelineIds={exportingPipelines.pendingIds}
+            editingPipelineId={editingPipelineId}
+            editingScheduleId={editingScheduleId}
+            expandedStatusPipelineIds={expandedStatusPipelineIds}
+            activeRunId={activeRunId}
+            layoutSyncKey={`${showCreate ? 1 : 0}:${actionError ? 1 : 0}:${isBulkScheduleBarVisible ? 1 : 0}:${bulkScheduleResult ? 1 : 0}:${editingPipelineId ?? ''}:${editingScheduleId ?? ''}:${expandedStatusPipelineIds.size}`}
+            onToggleSelection={togglePipelineSelection}
+            onToggleStatusPanel={togglePipelineStatusPanel}
+            onEditOpenChange={handleEditOpenChange}
+            onScheduleOpenChange={handleScheduleOpenChange}
+            onCloseEdit={handleCloseEdit}
+            onCloseSchedule={handleCloseSchedule}
+            onExport={handleExportPipeline}
+            onClone={handleClonePipeline}
+            onDelete={handleDeletePipeline}
+            onDryRun={handleDryRun}
+            onStart={handleStartPipeline}
+            onOpenRunOptions={handleOpenRunOptionsForPipeline}
+            onOpenClearDestination={handleOpenClearDestinationForPipeline}
+            onToggleSchedule={handleToggleSchedule}
+            onResetAndResume={handleResetAndResume}
+            onSavePipelineTags={handleSavePipelineTags}
+            onOpenManageTags={handleOpenManageTags}
+            onSelectRunFromSummary={selectRunFromSummary}
+          />
         </AsyncSection>
       </section>
 
@@ -2235,7 +1675,7 @@ export function PipelinesRunsScreen({
         >
           <div className="flex flex-wrap items-center justify-between gap-2">
             <h3 className="text-sm font-semibold text-indigo-950">
-              Dry-run plan · {nameOf(pipelines, plan.pipeline_id)}
+              Dry-run plan · {lookupName(pipelinesById, plan.pipeline_id)}
             </h3>
             <span
               data-testid="dry-run-provenance"
@@ -2276,433 +1716,24 @@ export function PipelinesRunsScreen({
         </section>
       )}
 
-      <section aria-labelledby="runs-heading" className="space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
-          <Heading level="section" id="runs-heading">
-            Runs
-          </Heading>
-          <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
-            <label htmlFor="runs-filter-start-date" className="sr-only">
-              Start date
-            </label>
-            <TextInput
-              id="runs-filter-start-date"
-              type="date"
-              aria-label="Start date"
-              value={startDate}
-              onChange={(e) => {
-                setPinnedRunId(null);
-                setPendingLookupSubmit(false);
-                setStartDate(e.target.value);
-                setRunsOffset(0);
-              }}
-              className="h-8 rounded-lg px-2.5 text-xs"
-            />
-            <label htmlFor="runs-filter-end-date" className="sr-only">
-              End date
-            </label>
-            <TextInput
-              id="runs-filter-end-date"
-              type="date"
-              aria-label="End date"
-              value={endDate}
-              onChange={(e) => {
-                setPinnedRunId(null);
-                setPendingLookupSubmit(false);
-                setEndDate(e.target.value);
-                setRunsOffset(0);
-              }}
-              className="h-8 rounded-lg px-2.5 text-xs"
-            />
-            <Select
-              aria-label="Filter by pipeline"
-              value={pipelineFilter}
-              onChange={(e) => {
-                setPinnedRunId(null);
-                setPendingLookupSubmit(false);
-                updatePipelineFilter(e.target.value);
-              }}
-              className="h-8 rounded-lg px-2.5 text-xs min-w-[150px]"
-            >
-              <option value="">All pipelines</option>
-              {pipelines.map((pipe) => (
-                <option key={pipe.id} value={pipe.id}>
-                  {pipe.name}
-                </option>
-              ))}
-            </Select>
-            <Select
-              aria-label="Filter by status"
-              value={statusFilter}
-              onChange={(e) => {
-                setPinnedRunId(null);
-                setPendingLookupSubmit(false);
-                setStatusFilter(e.target.value as RunStatus | '');
-                setRunsOffset(0);
-              }}
-              className="h-8 rounded-lg px-2.5 text-xs"
-            >
-              <option value="">All statuses</option>
-              {RUN_STATUS_OPTIONS.map((status) => (
-                <option key={status} value={status}>
-                  {formatRunStatus(status)}
-                </option>
-              ))}
-            </Select>
-            <form
-              className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto"
-              onSubmit={handleLookupSubmit}
-            >
-              <label htmlFor="run-lookup" className="sr-only">
-                Open run by ID
-              </label>
-              <ClearableTextInput
-                id="run-lookup"
-                value={lookupId}
-                onChange={(e) => {
-                  setPinnedRunId(null);
-                  setLookupFeedback(null);
-                  setSubmittedLookupId(null);
-                  setPendingLookupSubmit(false);
-                  setLookupId(e.target.value);
-                  setRunsOffset(0);
-                }}
-                onClear={() => {
-                  setPinnedRunId(null);
-                  setLookupFeedback(null);
-                  setSubmittedLookupId(null);
-                  setPendingLookupSubmit(false);
-                  setLookupId('');
-                  setRunsOffset(0);
-                }}
-                clearLabel="Clear run ID search"
-                leadingIcon={<Search className="h-3.5 w-3.5" />}
-                placeholder="Search run ID"
-                containerClassName="flex-1 min-w-0 sm:w-52 sm:flex-none"
-                className="h-8 rounded-lg pr-2.5 font-mono text-xs"
-              />
-              <OutlinedButton type="submit" size="sm" className="shrink-0">
-                Open
-              </OutlinedButton>
-            </form>
-            <button
-              type="button"
-              disabled={!hasActiveFilters}
-              onClick={resetRunsFilters}
-              className="h-8 rounded-lg px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40 transition-colors"
-            >
-              Reset filters
-            </button>
-          </div>
-        </div>
-
-        {!dateRangeInvalid &&
-          ((Boolean(trimmedLookupId) && (isLookupSearching || runsQuery.isSuccess)) ||
-            (Boolean(lookupFeedback) && !runsQuery.isError)) && (
-            <div className="flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
-              {lookupFeedback && !runsQuery.isError && (
-                <div
-                  role="status"
-                  aria-live="polite"
-                  className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-amber-900 flex items-center gap-1.5"
-                >
-                  <TriangleExclamationPoint
-                    className="h-3.5 w-3.5 shrink-0 text-amber-700"
-                    aria-hidden="true"
-                  />
-                  <span>{lookupFeedback}</span>
-                </div>
-              )}
-              {trimmedLookupId && (isLookupSearching || runsQuery.isSuccess) && (
-                <p role="status" aria-live="polite" className="ml-auto text-slate-600">
-                  {isLookupSearching ? (
-                    <>
-                      Searching full run history for{' '}
-                      <span className="font-mono text-slate-900">{trimmedLookupId}</span>…
-                    </>
-                  ) : totalRuns === 0 ? (
-                    <>
-                      No matching runs for{' '}
-                      <span className="font-mono text-slate-900">{trimmedLookupId}</span>
-                    </>
-                  ) : (
-                    <>
-                      Showing {totalRuns.toLocaleString()} matching{' '}
-                      {totalRuns === 1 ? 'run' : 'runs'} for{' '}
-                      <span className="font-mono text-slate-900">{trimmedLookupId}</span>
-                    </>
-                  )}
-                </p>
-              )}
-            </div>
-          )}
-
-        {dateRangeInvalid && (
-          <div
-            role="alert"
-            className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2 print:hidden"
-          >
-            <TriangleExclamationPoint
-              className="h-4 w-4 shrink-0 text-rose-700"
-              aria-hidden="true"
-            />
-            <span>Start date must be on or before end date.</span>
-          </div>
-        )}
-
-        {!dateRangeInvalid && (
-          <AsyncSection
-            isLoading={runsQuery.isLoading}
-            error={runsQuery.error}
-            isEmpty={visibleRuns.length === 0}
-            onRetry={() => void runsQuery.refetch()}
-            isRetrying={runsQuery.isFetching}
-            loadingLabel="Loading runs…"
-            loadingVariant="table"
-            loadingCount={5}
-            errorTitle="Unable to load runs."
-            empty={
-              <EmptyState
-                icon={<Activity className="h-5 w-5" />}
-                title={
-                  hasActiveFilters ? 'No runs match the current filters' : 'No run selected yet'
-                }
-                description={
-                  hasActiveFilters
-                    ? 'Clear or adjust the date range, pipeline, status, or run ID filters above to view runs.'
-                    : canStart
-                      ? 'Start a pipeline run above or enter a run ID to inspect partition progress, compliance reports, and column lineage.'
-                      : 'Enter a run ID above to inspect partition progress, compliance reports, and column lineage. Starting a run requires the Operator or Admin role.'
-                }
-              />
-            }
-          >
-            <div className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden print:hidden">
-              <ScrollableRegion ariaLabel="Run history table">
-                <table className="min-w-full text-left text-xs" aria-label="Run history">
-                  <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
-                    <tr>
-                      <th scope="col" className="px-4 py-2.5">
-                        Run ID
-                      </th>
-                      <th scope="col" className="px-4 py-2.5">
-                        Pipeline
-                      </th>
-                      <th scope="col" className="px-4 py-2.5">
-                        Status
-                      </th>
-                      <th scope="col" className="px-4 py-2.5">
-                        Partitions
-                      </th>
-                      <th scope="col" className="px-4 py-2.5">
-                        Rows / Bytes
-                      </th>
-                      <th scope="col" className="px-4 py-2.5">
-                        Started
-                      </th>
-                      <th scope="col" className="px-4 py-2.5">
-                        Duration
-                      </th>
-                      <th scope="col" className="px-4 py-2.5">
-                        Throughput
-                      </th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-200/80">
-                    {visibleRuns.map((run) => {
-                      const isSelected = activeRunId === run.id;
-                      const completedParts = run.partitions_completed;
-                      const totalParts = run.partitions_total;
-                      const isCopied = copiedId === run.id;
-                      const runThroughput = formatRunThroughput(run);
-
-                      return (
-                        <tr
-                          key={run.id}
-                          data-selected={isSelected ? 'true' : undefined}
-                          className={
-                            isSelected
-                              ? 'bg-indigo-50/70 transition-colors'
-                              : 'hover:bg-slate-50/80 transition-colors'
-                          }
-                        >
-                          <td className="px-4 py-2.5 whitespace-nowrap">
-                            <div className="inline-flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                aria-pressed={isSelected}
-                                onClick={() => selectRunFromTable(run.id)}
-                                title={run.id}
-                                className={`font-mono text-xs text-left underline-offset-2 hover:underline ${
-                                  isSelected
-                                    ? 'font-bold text-indigo-900'
-                                    : 'font-semibold text-slate-900'
-                                }`}
-                              >
-                                {formatShortRunId(run.id)}
-                              </button>
-                              <OutlinedButton
-                                onClick={() => copyRunId(run.id)}
-                                aria-label={`Copy run ID ${run.id}`}
-                                title={isCopied ? 'Copied run ID' : `Copy ${run.id}`}
-                                size="sm"
-                                iconOnly
-                                className="text-slate-600"
-                              >
-                                {isCopied ? (
-                                  <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
-                                ) : (
-                                  <Copy className="h-3 w-3" aria-hidden="true" />
-                                )}
-                              </OutlinedButton>
-                            </div>
-                          </td>
-                          <td className="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">
-                            <div className="inline-flex items-center gap-2">
-                              <span>{pipelineNameForRun(run)}</span>
-                              {run.clear_only && (
-                                <span
-                                  data-testid={`run-clear-badge-${run.id}`}
-                                  className="inline-flex items-center rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 font-sans text-[11px] font-medium text-rose-700"
-                                >
-                                  Clear only
-                                </span>
-                              )}
-                              {(() => {
-                                const scopeLabel = formatRunTableScope(run);
-                                if (!scopeLabel) return null;
-                                return (
-                                  <span
-                                    data-testid={`run-scope-badge-${run.id}`}
-                                    title={
-                                      run.selected_tables?.length
-                                        ? `Selective run: ${run.selected_tables.join(', ')}`
-                                        : undefined
-                                    }
-                                    className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-sans text-[11px] font-medium text-indigo-800"
-                                  >
-                                    {scopeLabel}
-                                  </span>
-                                );
-                              })()}
-                            </div>
-                          </td>
-                          <td className="px-4 py-2.5 whitespace-nowrap">
-                            <div className="flex flex-col items-start gap-0.5">
-                              <RunStatusBadge status={run.status} />
-                              {run.status === 'failed' && run.failure_reason && (
-                                <span
-                                  data-testid={`run-failure-reason-${run.id}`}
-                                  title={run.failure_reason}
-                                  className="max-w-[240px] truncate text-[11px] text-rose-700"
-                                >
-                                  {run.failure_reason}
-                                </span>
-                              )}
-                            </div>
-                          </td>
-                          <td className="px-4 py-2.5 tabular-nums text-slate-700 whitespace-nowrap">
-                            {completedParts} / {totalParts}
-                          </td>
-                          <td className="px-4 py-2.5 text-slate-700 whitespace-nowrap">
-                            {formatNumber(run.rows_out)} rows · {formatBytes(run.bytes_written)}
-                          </td>
-                          <td className="px-4 py-2.5 text-slate-600 whitespace-nowrap">
-                            {formatTimestamp(run.started_at)}
-                          </td>
-                          <td className="px-4 py-2.5 tabular-nums text-slate-600 whitespace-nowrap">
-                            {formatRunDuration(run)}
-                          </td>
-                          <td className="px-4 py-2.5 tabular-nums text-slate-600 whitespace-nowrap">
-                            {runThroughput.combined}
-                          </td>
-                        </tr>
-                      );
-                    })}
-                  </tbody>
-                </table>
-              </ScrollableRegion>
-              <nav
-                aria-label="Run history pagination"
-                className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-white px-4 py-3 text-xs text-slate-600"
-              >
-                <span
-                  ref={runsPaginationSummaryRef}
-                  tabIndex={-1}
-                  role="status"
-                  aria-live="polite"
-                  aria-atomic="true"
-                >
-                  Page <strong>{currentRunsPage}</strong> of <strong>{totalRunsPages}</strong> ·
-                  Showing {runsRangeStart}–{runsRangeEnd} of {totalRuns}{' '}
-                  {totalRuns === 1 ? 'run' : 'runs'}
-                </span>
-                <div className="flex items-center gap-2">
-                  <OutlinedButton
-                    ref={prevRunsPageButtonRef}
-                    disabled={effectiveRunsOffset === 0}
-                    pending={runsQuery.isPlaceholderData}
-                    onClick={() => {
-                      armPreviousRunsPageFocus();
-                      armNextRunsPageFocus();
-                      setRunsOffset(Math.max(0, effectiveRunsOffset - effectiveRunsLimit));
-                    }}
-                  >
-                    Previous
-                  </OutlinedButton>
-                  <OutlinedButton
-                    ref={nextRunsPageButtonRef}
-                    disabled={!hasMoreRuns}
-                    pending={runsQuery.isPlaceholderData}
-                    onClick={() => {
-                      armNextRunsPageFocus();
-                      armPreviousRunsPageFocus();
-                      setRunsOffset(effectiveRunsOffset + effectiveRunsLimit);
-                    }}
-                  >
-                    Next
-                  </OutlinedButton>
-                </div>
-              </nav>
-            </div>
-          </AsyncSection>
-        )}
-
-        {activeRunId && (
-          <div ref={runDetailRef} data-testid="run-detail-container">
-            <RunDetail
-              key={activeRunId}
-              runId={activeRunId}
-              pipelines={pipelines}
-              connections={connections}
-              sinks={sinks}
-              policies={policies}
-              canExecute={canStart}
-              canReadCatalog={canReadCatalog}
-              onNavigate={onNavigate}
-              onRunStarted={selectNewRun}
-              onOpenRunOptions={(pipeline, options) => {
-                setRunOptionsTarget({
-                  pipeline,
-                  initialSelectedTables: options.initialSelectedTables,
-                  initialSnapshotId: options.initialSnapshotId,
-                });
-              }}
-              onOpenClearDestination={(pipeline, options) => {
-                setClearTarget({
-                  pipeline,
-                  initialSelectedTables: options?.initialSelectedTables,
-                });
-              }}
-              copiedId={copiedId}
-              onCopyValue={(value) => {
-                void copy(value);
-              }}
-              onCopyId={copyRunId}
-            />
-          </div>
-        )}
-      </section>
+      <RunsHistorySection
+        canReadCatalog={canReadCatalog}
+        canStart={canStart}
+        pipelines={pipelines}
+        pipelinesById={pipelinesById}
+        connections={connections}
+        sinks={sinks}
+        policies={policies}
+        pipelineFilter={pipelineFilter}
+        onChangePipelineFilter={updatePipelineFilter}
+        effectiveSelectedRunId={effectiveSelectedRunId}
+        onSelectRun={selectRun}
+        externalRunSelection={externalRunSelection}
+        onActiveRunIdChange={setActiveRunId}
+        onNavigate={onNavigate}
+        onOpenRunOptions={handleOpenRunOptionsFromDetail}
+        onOpenClearDestination={handleOpenClearDestinationFromDetail}
+      />
 
       <DeleteResourceDialog
         key={deleteTarget?.id ?? 'closed'}
@@ -2826,7 +1857,7 @@ export function PipelinesRunsScreen({
             : 'clear-destination-closed'
         }
         pipeline={clearTarget?.pipeline ?? null}
-        sinkName={clearTarget ? nameOf(sinks, clearTarget.pipeline.sink_id) : ''}
+        sinkName={clearTarget ? lookupName(sinksById, clearTarget.pipeline.sink_id) : ''}
         initialSelectedTables={clearTarget?.initialSelectedTables}
         isSubmitting={clearTarget !== null && pendingClearIds.has(clearTarget.pipeline.id)}
         onClose={() => setClearTarget(null)}
@@ -2842,6 +1873,1811 @@ export function PipelinesRunsScreen({
     </div>
   );
 }
+
+interface ExternalRunSelectionRequest {
+  readonly seq: number;
+  readonly runId: string;
+  readonly scrollToDetail: boolean;
+}
+
+type PipelineCardRenderObserverEvent = {
+  readonly type: 'PipelineCard' | 'summarizePipelineSchedules';
+  readonly pipelineId: string;
+};
+
+type PipelineCardRenderObserver = (event: PipelineCardRenderObserverEvent) => void;
+
+let pipelineCardRenderObserver: PipelineCardRenderObserver | null = null;
+
+/**
+ * Registers a render/computation observer for PipelineCard and summarizePipelineSchedules
+ * performance regression tests.
+ * @testOnly
+ */
+export function setPipelineCardRenderObserver(observer: PipelineCardRenderObserver | null): void {
+  pipelineCardRenderObserver = observer;
+}
+
+function lookupName(map: ReadonlyMap<string, string>, id: string): string {
+  return map.get(id) ?? id.slice(-8);
+}
+
+const LG_BREAKPOINT_PX = 1024;
+const LG_MEDIA_QUERY = `(min-width: ${LG_BREAKPOINT_PX}px)`;
+const PIPELINE_COLLAPSED_ROW_ESTIMATE_PX = 220;
+const PIPELINE_EXPANDED_ROW_ESTIMATE_PX = 520;
+const PIPELINE_GRID_ROW_GAP_PX = 16;
+const PIPELINE_GRID_OVERSCAN = 3;
+const PIPELINE_GRID_FALLBACK_RECT = { width: 1024, height: 768 } as const;
+
+function measureDocumentOffsetTop(node: HTMLElement): number {
+  let top = node.offsetTop;
+  let parent = node.offsetParent;
+  while (parent instanceof HTMLElement) {
+    top += parent.offsetTop;
+    parent = parent.offsetParent;
+  }
+  return top;
+}
+
+function readIsTwoColumnViewport(): boolean {
+  if (typeof window === 'undefined') return true;
+  if (typeof window.matchMedia === 'function') {
+    return window.matchMedia(LG_MEDIA_QUERY).matches;
+  }
+  return (window.innerWidth || LG_BREAKPOINT_PX) >= LG_BREAKPOINT_PX;
+}
+
+function measureSingleElementHeight(element: Element, entry?: ResizeObserverEntry): number {
+  const boxSize = entry?.borderBoxSize?.[0]?.blockSize;
+  if (boxSize && boxSize > 0) {
+    return Math.round(boxSize);
+  }
+  const rectHeight = element.getBoundingClientRect().height;
+  if (rectHeight > 0) {
+    return Math.round(rectHeight);
+  }
+  if (element instanceof HTMLElement && element.offsetHeight > 0) {
+    return element.offsetHeight;
+  }
+  return 0;
+}
+
+function measurePipelineRowElement(
+  element: Element,
+  entry: ResizeObserverEntry | undefined,
+  instance: Virtualizer<Window, Element>,
+): number {
+  const indexAttr = element.getAttribute('data-index');
+  let maxHeight = measureSingleElementHeight(element, entry);
+
+  if (indexAttr !== null && element.parentElement) {
+    const rowSiblings = element.parentElement.querySelectorAll(`[data-row-index="${indexAttr}"]`);
+    for (const sibling of rowSiblings) {
+      if (sibling === element) continue;
+      const siblingHeight = measureSingleElementHeight(sibling);
+      if (siblingHeight > maxHeight) {
+        maxHeight = siblingHeight;
+      }
+    }
+  }
+
+  if (maxHeight > 0) {
+    return maxHeight;
+  }
+
+  if (indexAttr !== null) {
+    const index = Number(indexAttr);
+    if (Number.isInteger(index) && index >= 0) {
+      return instance.options.estimateSize(index);
+    }
+  }
+  return PIPELINE_COLLAPSED_ROW_ESTIMATE_PX;
+}
+
+type PipelineGridRow =
+  | { readonly kind: 'full'; readonly key: string; readonly pipelines: readonly [Pipeline] }
+  | {
+      readonly kind: 'pair';
+      readonly key: string;
+      readonly pipelines: readonly [Pipeline] | readonly [Pipeline, Pipeline];
+    };
+
+function buildPipelineGridRows(
+  pipelines: readonly Pipeline[],
+  expandedStatusPipelineIds: ReadonlySet<string>,
+  editingScheduleId: string | null,
+  canCreate: boolean,
+  isTwoColumn: boolean,
+): PipelineGridRow[] {
+  const rows: PipelineGridRow[] = [];
+  let pendingCollapsed: Pipeline | null = null;
+
+  const flushPending = () => {
+    if (pendingCollapsed) {
+      rows.push({
+        kind: 'pair',
+        key: pendingCollapsed.id,
+        pipelines: [pendingCollapsed],
+      });
+      pendingCollapsed = null;
+    }
+  };
+
+  for (const pipe of pipelines) {
+    const isExpanded =
+      expandedStatusPipelineIds.has(pipe.id) || (canCreate && editingScheduleId === pipe.id);
+
+    if (!isTwoColumn || isExpanded) {
+      flushPending();
+      rows.push({
+        kind: 'full',
+        key: pipe.id,
+        pipelines: [pipe],
+      });
+      continue;
+    }
+
+    if (pendingCollapsed) {
+      rows.push({
+        kind: 'pair',
+        key: pendingCollapsed.id,
+        pipelines: [pendingCollapsed, pipe],
+      });
+      pendingCollapsed = null;
+    } else {
+      pendingCollapsed = pipe;
+    }
+  }
+
+  flushPending();
+  return rows;
+}
+
+interface PipelineCardProps {
+  pipeline: Pipeline;
+  connectionName: string;
+  policyName: string;
+  sinkName: string;
+  scheduleSummary: PipelineScheduleSummary;
+  healthItem: PipelineHealthItem | undefined;
+  healthQueryState: HealthQueryState;
+  workspaceTags: readonly PipelineTag[];
+  workspaceTagsReady: boolean;
+  canReadCatalog: boolean;
+  canCreate: boolean;
+  canDryRun: boolean;
+  canStart: boolean;
+  isSelected: boolean;
+  isPlanning: boolean;
+  isStarting: boolean;
+  isClearing: boolean;
+  isEditing: boolean;
+  isEditingSchedule: boolean;
+  isTogglingSchedule: boolean;
+  isStatusExpanded: boolean;
+  isUpdatingTags: boolean;
+  isExporting: boolean;
+  selectedRunId: string | null;
+  onToggleSelection: (pipelineId: string) => void;
+  onToggleStatusPanel: (pipelineId: string) => void;
+  onEditOpenChange: (pipelineId: string, nextOpen: boolean) => void;
+  onScheduleOpenChange: (pipelineId: string, nextOpen: boolean) => void;
+  onCloseEdit: () => void;
+  onCloseSchedule: () => void;
+  onExport: (pipeline: Pipeline) => void;
+  onClone: (pipeline: Pipeline) => void;
+  onDelete: (target: { id: string; name: string }) => void;
+  onDryRun: (pipeline: Pipeline) => void;
+  onStart: (pipeline: Pipeline) => void;
+  onOpenRunOptions: (pipeline: Pipeline) => void;
+  onOpenClearDestination: (pipeline: Pipeline, initialSelectedTables?: readonly string[]) => void;
+  onToggleSchedule: (pipeline: Pipeline, hasEnabledSchedule: boolean) => void;
+  onResetAndResume: (pipeline: Pipeline) => void;
+  onSavePipelineTags: (pipelineId: string, nextTagIds: string[]) => Promise<void>;
+  onOpenManageTags: (returnFocusTo?: HTMLElement | null) => void;
+  onSelectRunFromSummary: (runId: string) => void;
+}
+
+const PipelineCard = memo(function PipelineCard({
+  pipeline: pipe,
+  connectionName,
+  policyName,
+  sinkName,
+  scheduleSummary,
+  healthItem,
+  healthQueryState,
+  workspaceTags,
+  workspaceTagsReady,
+  canReadCatalog,
+  canCreate,
+  canDryRun,
+  canStart,
+  isSelected,
+  isPlanning,
+  isStarting,
+  isClearing,
+  isEditing,
+  isEditingSchedule,
+  isTogglingSchedule,
+  isStatusExpanded,
+  isUpdatingTags,
+  isExporting,
+  selectedRunId,
+  onToggleSelection,
+  onToggleStatusPanel,
+  onEditOpenChange,
+  onScheduleOpenChange,
+  onCloseEdit,
+  onCloseSchedule,
+  onExport,
+  onClone,
+  onDelete,
+  onDryRun,
+  onStart,
+  onOpenRunOptions,
+  onOpenClearDestination,
+  onToggleSchedule,
+  onResetAndResume,
+  onSavePipelineTags,
+  onOpenManageTags,
+  onSelectRunFromSummary,
+}: PipelineCardProps) {
+  useEffect(() => {
+    pipelineCardRenderObserver?.({ type: 'PipelineCard', pipelineId: pipe.id });
+  });
+
+  const statusPanelId = `pipeline-status-panel-${pipe.id}`;
+  const isAutoPaused = Boolean(pipe.auto_disabled_at);
+  const showWarningStreak =
+    !isAutoPaused &&
+    pipe.consecutive_failures > 0 &&
+    pipe.failure_warning_count !== null &&
+    pipe.failure_warning_count !== undefined;
+  const warningReached =
+    showWarningStreak &&
+    (Boolean(pipe.failure_warning_sent_at) ||
+      pipe.consecutive_failures >= (pipe.failure_warning_count ?? 0));
+
+  const handleEditDisclosureChange = useCallback(
+    (nextOpen: boolean) => {
+      onEditOpenChange(pipe.id, nextOpen);
+    },
+    [onEditOpenChange, pipe.id],
+  );
+
+  const handleScheduleDisclosureChange = useCallback(
+    (nextOpen: boolean) => {
+      onScheduleOpenChange(pipe.id, nextOpen);
+    },
+    [onScheduleOpenChange, pipe.id],
+  );
+
+  return (
+    <InlineDisclosure open={isEditing} onOpenChange={handleEditDisclosureChange}>
+      {({
+        open: isEditOpen,
+        triggerRef: editTriggerRef,
+        triggerProps: editTriggerProps,
+        panelProps: editPanelProps,
+        toggle: toggleEdit,
+      }) => (
+        <InlineDisclosure
+          open={canCreate && isEditingSchedule}
+          onOpenChange={handleScheduleDisclosureChange}
+          fallbackFocusRef={editTriggerRef}
+        >
+          {({
+            open: isScheduleOpen,
+            triggerProps: scheduleTriggerProps,
+            panelProps: schedulePanelProps,
+            toggle: toggleSchedule,
+          }) => (
+            <div
+              data-testid={`pipeline-card-${pipe.id}`}
+              className={`rounded-xl border bg-white p-4 sm:p-5 shadow-xs space-y-3 ${
+                isStatusExpanded || isScheduleOpen ? 'lg:col-span-2' : ''
+              } ${isSelected ? 'border-indigo-500 ring-1 ring-indigo-500/30' : 'border-slate-200'}`}
+            >
+              <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0 flex-1">
+                  <input
+                    type="checkbox"
+                    checked={isSelected}
+                    disabled={!canCreate}
+                    title={
+                      !canCreate
+                        ? 'Managing pipeline schedules requires the Operator or Admin role.'
+                        : undefined
+                    }
+                    aria-label={`Select pipeline ${pipe.name}`}
+                    onChange={() => onToggleSelection(pipe.id)}
+                    className="mt-0.5 h-4 w-4 shrink-0 rounded border border-outline accent-indigo-600 focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600 disabled:cursor-not-allowed disabled:opacity-50"
+                  />
+                  <div className="min-w-0 space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-2">
+                      {healthItem && (
+                        <span
+                          role="img"
+                          data-testid={`pipeline-health-dot-${pipe.id}`}
+                          title={healthStatusLabel(healthItem.health_status)}
+                          aria-label={`Health status: ${healthStatusLabel(healthItem.health_status)}`}
+                          className={`h-2 w-2 rounded-full shrink-0 ${healthStatusDotClass(healthItem.health_status)}`}
+                        />
+                      )}
+                      <h3 className="font-mono text-sm font-bold text-slate-900 break-all sm:break-normal">
+                        {pipe.name}
+                      </h3>
+                      {pipe.pending_freshness_discovery_job_id && (
+                        <span
+                          data-testid={`pipeline-checking-schema-${pipe.id}`}
+                          className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800"
+                        >
+                          <RefreshCw
+                            className="h-3 w-3 animate-spin text-amber-600"
+                            aria-hidden="true"
+                          />
+                          Checking schema…
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-xs text-slate-600">
+                      {connectionName} → policy{' '}
+                      <strong>
+                        {policyName} v{pipe.policy_version}
+                      </strong>{' '}
+                      → {sinkName} ({formatTargetMode(pipe.target_mode)})
+                    </p>
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs">
+                      <span
+                        data-testid={`pipeline-drift-policy-${pipe.id}`}
+                        className={`inline-flex items-center rounded-full border px-2 py-0.5 text-[11px] font-semibold ${
+                          pipe.drift_policy === 'warn'
+                            ? 'border-slate-300 bg-slate-50 text-slate-700'
+                            : 'border-indigo-200 bg-indigo-50 text-indigo-800'
+                        }`}
+                      >
+                        Drift gate: {formatDriftPolicy(pipe.drift_policy)}
+                      </span>
+                      {scheduleSummary.hasSchedules ? (
+                        <>
+                          <span
+                            className={
+                              isAutoPaused
+                                ? 'inline-flex items-center gap-1 rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 text-[11px] font-semibold text-rose-800'
+                                : scheduleSummary.hasEnabledSchedule
+                                  ? 'inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800'
+                                  : 'inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-800'
+                            }
+                          >
+                            <span
+                              className={
+                                isAutoPaused
+                                  ? 'h-1.5 w-1.5 rounded-full bg-rose-600'
+                                  : scheduleSummary.hasEnabledSchedule
+                                    ? 'h-1.5 w-1.5 rounded-full bg-emerald-600'
+                                    : 'h-1.5 w-1.5 rounded-full bg-amber-600'
+                              }
+                              aria-hidden="true"
+                            />
+                            {isAutoPaused
+                              ? 'Auto-paused'
+                              : scheduleSummary.hasEnabledSchedule
+                                ? scheduleSummary.pausedCount > 0
+                                  ? `Active (${scheduleSummary.activeCount}/${scheduleSummary.totalCount})`
+                                  : 'Active'
+                                : 'Paused'}
+                          </span>
+                          <span className="inline-flex items-center gap-1 font-mono text-slate-700">
+                            <Clock className="h-3 w-3 text-slate-500" aria-hidden="true" />
+                            {scheduleSummary.primaryCron} (
+                            {scheduleSummary.primaryTimezone ?? 'UTC'})
+                          </span>
+                          {scheduleSummary.totalCount > 1 && (
+                            <DetailPopover
+                              heading="All schedules"
+                              content={scheduleSummary.entries
+                                .map(
+                                  (entry, idx) =>
+                                    `${entry.label || `Schedule ${idx + 1}`}: ${entry.cron} (${entry.timezone ?? 'UTC'})${entry.enabled ? '' : ' [paused]'}`,
+                                )
+                                .join('\n')}
+                              ariaLabel={`All schedules for ${pipe.name}`}
+                              triggerTestId={`pipeline-extra-schedules-${pipe.id}`}
+                              triggerClassName="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 text-[10px] font-semibold text-indigo-700 hover:bg-indigo-100 cursor-pointer focus-visible:outline-solid focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-indigo-600"
+                            >
+                              +{scheduleSummary.totalCount - 1} more
+                            </DetailPopover>
+                          )}
+                          {scheduleSummary.hasEnabledSchedule && scheduleSummary.nextRunAt ? (
+                            <span className="text-slate-500">
+                              · Next run:{' '}
+                              {formatScheduleTime(
+                                scheduleSummary.nextRunAt,
+                                scheduleSummary.nextRunTimezone,
+                              )}
+                            </span>
+                          ) : !isAutoPaused ? (
+                            <span className="text-slate-500">
+                              {scheduleSummary.totalCount > 1
+                                ? `· All ${scheduleSummary.totalCount} schedules paused`
+                                : '· Schedule paused'}
+                            </span>
+                          ) : null}
+                          <span
+                            data-testid={`pipeline-freshness-meta-${pipe.id}`}
+                            className="text-slate-500"
+                          >
+                            · Pre-run check:{' '}
+                            {pipe.pre_run_freshness_check_enabled
+                              ? formatFreshnessLimitCompact(pipe.pre_run_freshness_limit_secs)
+                              : 'Off'}
+                          </span>
+                          {showWarningStreak && (
+                            <span
+                              data-testid={`pipeline-failure-streak-${pipe.id}`}
+                              className="font-medium text-rose-700"
+                            >
+                              {pipe.consecutive_failures} of {pipe.failure_warning_count} failures (
+                              {warningReached
+                                ? 'warning threshold reached'
+                                : 'warning threshold approaching'}
+                              )
+                            </span>
+                          )}
+                        </>
+                      ) : (
+                        <span className="inline-flex items-center rounded-full border border-slate-200 bg-slate-100 px-2 py-0.5 text-[11px] font-medium text-slate-600">
+                          Manual only
+                        </span>
+                      )}
+                      {(() => {
+                        const limitsLabel = formatPipelineExecutionLimitsBadge(pipe);
+                        if (!limitsLabel) return null;
+                        return (
+                          <span
+                            data-testid={`pipeline-execution-limits-meta-${pipe.id}`}
+                            className="inline-flex items-center rounded-md border border-emerald-200 bg-emerald-50/70 px-1.5 py-0.5 font-mono text-[11px] font-medium text-emerald-800"
+                          >
+                            {limitsLabel}
+                          </span>
+                        );
+                      })()}
+                    </div>
+                    <div
+                      data-testid={`pipeline-tags-row-${pipe.id}`}
+                      className="flex flex-wrap items-center gap-1.5 pt-0.5"
+                    >
+                      {(pipe.tags ?? []).map((tag) => (
+                        <PipelineTagPill key={tag.id} tag={tag} />
+                      ))}
+                      <InlinePipelineTagPicker
+                        pipelineId={pipe.id}
+                        pipelineName={pipe.name}
+                        assignedTags={pipe.tags ?? []}
+                        workspaceTags={workspaceTags}
+                        canManage={canCreate}
+                        isUpdating={isUpdatingTags}
+                        onSaveTagIds={(nextTagIds) => onSavePipelineTags(pipe.id, nextTagIds)}
+                        onOpenManage={onOpenManageTags}
+                      />
+                    </div>
+                    <div className="pt-0.5">
+                      <PipelineRunSparkline
+                        pipelineId={pipe.id}
+                        pipelineName={pipe.name}
+                        healthItem={healthItem}
+                        queryState={healthQueryState}
+                        isExpanded={isStatusExpanded}
+                        controlsId={statusPanelId}
+                        onOpenHistory={() => onToggleStatusPanel(pipe.id)}
+                      />
+                    </div>
+                    {pipe.pending_freshness_discovery_job_id && (
+                      <PendingFreshnessBanner
+                        pipelineId={pipe.id}
+                        snapshotAt={pipe.pending_freshness_snapshot_at}
+                        limitSecs={pipe.pre_run_freshness_limit_secs}
+                      />
+                    )}
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center gap-1.5 sm:shrink-0">
+                  <OutlinedButton
+                    disabled={!canReadCatalog}
+                    disabledReason="Exporting pipeline JSON requires catalog read access."
+                    pending={isExporting}
+                    onClick={() => onExport(pipe)}
+                    aria-label={`Export JSON for ${pipe.name}`}
+                    pendingAriaLabel={`Exporting… JSON for ${pipe.name}`}
+                    size="sm"
+                  >
+                    <Download className="h-3 w-3" aria-hidden="true" />
+                    {isExporting ? 'Exporting…' : 'Export JSON'}
+                  </OutlinedButton>
+                  <OutlinedButton
+                    disabled={!canCreate}
+                    disabledReason="Cloning pipelines requires the Operator or Admin role."
+                    onClick={() => onClone(pipe)}
+                    aria-label={`Clone ${pipe.name}`}
+                    size="sm"
+                  >
+                    <Copy className="h-3 w-3" aria-hidden="true" />
+                    Clone
+                  </OutlinedButton>
+                  <OutlinedButton
+                    {...editTriggerProps}
+                    data-pipeline-edit-trigger={pipe.id}
+                    disabled={!canCreate}
+                    disabledReason="Editing pipelines requires the Operator or Admin role."
+                    onClick={toggleEdit}
+                    aria-label={`Edit ${pipe.name}`}
+                    size="sm"
+                    className={`${isEditOpen ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''}`}
+                  >
+                    <Pencil className="h-3 w-3" aria-hidden="true" />
+                    Edit
+                  </OutlinedButton>
+                  <OutlinedButton
+                    tone="danger"
+                    disabled={!canCreate}
+                    disabledReason="Deleting pipelines requires the Operator or Admin role."
+                    onClick={() => onDelete({ id: pipe.id, name: pipe.name })}
+                    aria-label={`Delete ${pipe.name}`}
+                    iconOnly
+                  >
+                    <Trash className="h-3.5 w-3.5" aria-hidden="true" />
+                  </OutlinedButton>
+                </div>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <ActionButton
+                  tone="outlined"
+                  disabled={!canDryRun}
+                  disabledReason={DRY_RUN_DISABLED_REASON}
+                  pending={isPlanning}
+                  pendingLabel="Planning…"
+                  onClick={() => onDryRun(pipe)}
+                  aria-label={`Dry run (plan) ${pipe.name}`}
+                  pendingAriaLabel={`Planning dry run ${pipe.name}`}
+                  icon={<ScanSearch className="h-3.5 w-3.5" aria-hidden="true" />}
+                >
+                  Dry Run (Plan)
+                </ActionButton>
+                <ActionButton
+                  disabled={!canStart}
+                  disabledReason="Starting a run requires the Operator or Admin role."
+                  pending={isStarting}
+                  pendingLabel="Starting…"
+                  onClick={() => onStart(pipe)}
+                  aria-label={`Start run ${pipe.name}`}
+                  pendingAriaLabel={`Starting run ${pipe.name}`}
+                  icon={<Play className="h-3.5 w-3.5" aria-hidden="true" />}
+                >
+                  Start Run
+                </ActionButton>
+                <OutlinedButton
+                  disabled={!canStart || isStarting}
+                  disabledReason={
+                    !canStart
+                      ? 'Starting a run requires the Operator or Admin role.'
+                      : 'A run is already starting for this pipeline.'
+                  }
+                  onClick={() => onOpenRunOptions(pipe)}
+                  aria-label={`Run with options ${pipe.name}`}
+                >
+                  <SlidersHorizontal className="h-3.5 w-3.5" aria-hidden="true" />
+                  Run with Options
+                </OutlinedButton>
+                <OutlinedButton
+                  aria-expanded={isStatusExpanded}
+                  aria-controls={isStatusExpanded ? statusPanelId : undefined}
+                  aria-label={`Status & History for ${pipe.name}`}
+                  data-testid={`pipeline-status-toggle-${pipe.id}`}
+                  onClick={() => onToggleStatusPanel(pipe.id)}
+                  className={`${
+                    isStatusExpanded ? 'border-indigo-600 bg-indigo-50 text-indigo-700' : ''
+                  }`}
+                >
+                  <ChartColumn className="h-3.5 w-3.5" aria-hidden="true" />
+                  Status &amp; History
+                </OutlinedButton>
+                {canCreate && (
+                  <>
+                    {scheduleSummary.hasSchedules && !isAutoPaused && (
+                      <ActionButton
+                        tone="outlined"
+                        pending={isTogglingSchedule}
+                        pendingLabel={scheduleSummary.hasEnabledSchedule ? 'Pausing…' : 'Resuming…'}
+                        onClick={() => onToggleSchedule(pipe, scheduleSummary.hasEnabledSchedule)}
+                        aria-label={
+                          scheduleSummary.hasEnabledSchedule
+                            ? `Pause schedule for ${pipe.name}`
+                            : `Resume schedule for ${pipe.name}`
+                        }
+                        pendingAriaLabel={
+                          scheduleSummary.hasEnabledSchedule
+                            ? `Pausing… schedule for ${pipe.name}`
+                            : `Resuming… schedule for ${pipe.name}`
+                        }
+                        icon={
+                          scheduleSummary.hasEnabledSchedule ? (
+                            <Pause className="h-3.5 w-3.5" aria-hidden="true" />
+                          ) : (
+                            <Play className="h-3.5 w-3.5" aria-hidden="true" />
+                          )
+                        }
+                      >
+                        {scheduleSummary.hasEnabledSchedule ? 'Pause' : 'Resume'}
+                      </ActionButton>
+                    )}
+                    <OutlinedButton
+                      {...scheduleTriggerProps}
+                      data-pipeline-schedule-trigger={pipe.id}
+                      aria-label={
+                        scheduleSummary.hasSchedules
+                          ? `Edit schedule for ${pipe.name}`
+                          : `Add schedule for ${pipe.name}`
+                      }
+                      onClick={toggleSchedule}
+                    >
+                      {scheduleSummary.hasSchedules ? (
+                        <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                      ) : (
+                        <Plus className="h-3.5 w-3.5" aria-hidden="true" />
+                      )}
+                      {scheduleSummary.hasSchedules ? 'Edit Schedule' : 'Add Schedule'}
+                    </OutlinedButton>
+                  </>
+                )}
+                <OutlinedButton
+                  tone="danger"
+                  disabled={!canStart || isClearing}
+                  disabledReason={
+                    !canStart
+                      ? CLEAR_DESTINATION_DISABLED_REASON
+                      : 'A clear run is already starting for this pipeline.'
+                  }
+                  onClick={() => onOpenClearDestination(pipe)}
+                  aria-label={`Clear destination ${pipe.name}`}
+                  data-testid={`clear-destination-btn-${pipe.id}`}
+                >
+                  <Eraser className="h-3.5 w-3.5" aria-hidden="true" />
+                  Clear Destination
+                </OutlinedButton>
+              </div>
+              {isAutoPaused && (
+                <div
+                  role="alert"
+                  data-testid={`pipeline-auto-paused-banner-${pipe.id}`}
+                  className="rounded-lg border border-rose-200 bg-rose-50/70 p-3.5 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                >
+                  <div className="flex items-start gap-2.5 min-w-0">
+                    <TriangleExclamationPoint
+                      className="h-4 w-4 text-rose-700 shrink-0 mt-0.5"
+                      aria-hidden="true"
+                    />
+                    <p className="text-xs text-rose-900 leading-relaxed">
+                      {pipe.auto_disable_reason ??
+                        `Schedule auto-paused after ${pipe.consecutive_failures} consecutive failures.`}
+                    </p>
+                  </div>
+                  {canCreate && (
+                    <ActionButton
+                      tone="outlined"
+                      pending={isTogglingSchedule}
+                      pendingLabel="Resuming…"
+                      onClick={() => onResetAndResume(pipe)}
+                      aria-label={`Reset and resume schedule for ${pipe.name}`}
+                      pendingAriaLabel={`Resuming… schedule for ${pipe.name}`}
+                      className="shrink-0 border-rose-600 bg-white text-rose-800 hover:bg-rose-50"
+                    >
+                      Reset and Resume
+                    </ActionButton>
+                  )}
+                </div>
+              )}
+              {isEditOpen && (
+                <div {...editPanelProps}>
+                  <EditPipelineForm
+                    key={pipe.id}
+                    pipeline={pipe}
+                    workspaceTags={workspaceTags}
+                    workspaceTagsReady={workspaceTagsReady}
+                    onOpenManageTags={canCreate ? onOpenManageTags : undefined}
+                    onDone={onCloseEdit}
+                  />
+                </div>
+              )}
+              {isScheduleOpen && (
+                <div {...schedulePanelProps} data-pipeline-schedule-panel={pipe.id}>
+                  <InlineScheduleEditor key={pipe.id} pipeline={pipe} onClose={onCloseSchedule} />
+                </div>
+              )}
+              {isStatusExpanded && (
+                <div id={statusPanelId}>
+                  <LazyInlineSection
+                    loader={PipelineSyncStatusPanel}
+                    title="Unable to load Pipeline Sync Status."
+                    loadingLabel="Loading pipeline sync status…"
+                    headingLevel="h4"
+                  >
+                    <PipelineSyncStatusPanel
+                      pipelineId={pipe.id}
+                      pipelineName={pipe.name}
+                      selectedRunId={selectedRunId}
+                      onSelectRun={onSelectRunFromSummary}
+                      canClear={canStart}
+                      clearDisabledReason={CLEAR_DESTINATION_DISABLED_REASON}
+                      onClearTable={(tableName) => {
+                        onOpenClearDestination(pipe, [tableName]);
+                      }}
+                    />
+                  </LazyInlineSection>
+                </div>
+              )}
+            </div>
+          )}
+        </InlineDisclosure>
+      )}
+    </InlineDisclosure>
+  );
+});
+
+interface VirtualizedPipelinesGridProps {
+  pipelines: readonly Pipeline[];
+  connectionsById: ReadonlyMap<string, string>;
+  policiesById: ReadonlyMap<string, string>;
+  sinksById: ReadonlyMap<string, string>;
+  scheduleSummaryByPipelineId: ReadonlyMap<string, PipelineScheduleSummary>;
+  healthByPipelineId: ReadonlyMap<string, PipelineHealthItem>;
+  healthQueryState: HealthQueryState;
+  workspaceTags: readonly PipelineTag[];
+  workspaceTagsReady: boolean;
+  canReadCatalog: boolean;
+  canCreate: boolean;
+  canDryRun: boolean;
+  canStart: boolean;
+  visibleSelectedPipelineIds: ReadonlySet<string>;
+  pendingDryRunIds: ReadonlySet<string>;
+  pendingStartIds: ReadonlySet<string>;
+  pendingClearIds: ReadonlySet<string>;
+  pendingScheduleIds: ReadonlySet<string>;
+  pendingTagPipelineIds: ReadonlySet<string>;
+  exportingPipelineIds: ReadonlySet<string>;
+  editingPipelineId: string | null;
+  editingScheduleId: string | null;
+  expandedStatusPipelineIds: ReadonlySet<string>;
+  activeRunId: string | null;
+  layoutSyncKey: string;
+  onToggleSelection: (pipelineId: string) => void;
+  onToggleStatusPanel: (pipelineId: string) => void;
+  onEditOpenChange: (pipelineId: string, nextOpen: boolean) => void;
+  onScheduleOpenChange: (pipelineId: string, nextOpen: boolean) => void;
+  onCloseEdit: () => void;
+  onCloseSchedule: () => void;
+  onExport: (pipeline: Pipeline) => void;
+  onClone: (pipeline: Pipeline) => void;
+  onDelete: (target: { id: string; name: string }) => void;
+  onDryRun: (pipeline: Pipeline) => void;
+  onStart: (pipeline: Pipeline) => void;
+  onOpenRunOptions: (pipeline: Pipeline) => void;
+  onOpenClearDestination: (pipeline: Pipeline, initialSelectedTables?: readonly string[]) => void;
+  onToggleSchedule: (pipeline: Pipeline, hasEnabledSchedule: boolean) => void;
+  onResetAndResume: (pipeline: Pipeline) => void;
+  onSavePipelineTags: (pipelineId: string, nextTagIds: string[]) => Promise<void>;
+  onOpenManageTags: (returnFocusTo?: HTMLElement | null) => void;
+  onSelectRunFromSummary: (runId: string) => void;
+}
+
+const VirtualizedPipelinesGrid = memo(function VirtualizedPipelinesGrid({
+  pipelines,
+  connectionsById,
+  policiesById,
+  sinksById,
+  scheduleSummaryByPipelineId,
+  healthByPipelineId,
+  healthQueryState,
+  workspaceTags,
+  workspaceTagsReady,
+  canReadCatalog,
+  canCreate,
+  canDryRun,
+  canStart,
+  visibleSelectedPipelineIds,
+  pendingDryRunIds,
+  pendingStartIds,
+  pendingClearIds,
+  pendingScheduleIds,
+  pendingTagPipelineIds,
+  exportingPipelineIds,
+  editingPipelineId,
+  editingScheduleId,
+  expandedStatusPipelineIds,
+  activeRunId,
+  layoutSyncKey,
+  onToggleSelection,
+  onToggleStatusPanel,
+  onEditOpenChange,
+  onScheduleOpenChange,
+  onCloseEdit,
+  onCloseSchedule,
+  onExport,
+  onClone,
+  onDelete,
+  onDryRun,
+  onStart,
+  onOpenRunOptions,
+  onOpenClearDestination,
+  onToggleSchedule,
+  onResetAndResume,
+  onSavePipelineTags,
+  onOpenManageTags,
+  onSelectRunFromSummary,
+}: VirtualizedPipelinesGridProps) {
+  const gridRef = useRef<HTMLDivElement | null>(null);
+  const lastWidthRef = useRef<number | null>(null);
+  const [scrollMargin, setScrollMargin] = useState(0);
+  const [isTwoColumn, setIsTwoColumn] = useState<boolean>(readIsTwoColumnViewport);
+
+  useEffect(() => {
+    const syncViewportColumns = () => {
+      setIsTwoColumn(readIsTwoColumnViewport());
+    };
+    const mediaQuery =
+      typeof window !== 'undefined' && typeof window.matchMedia === 'function'
+        ? window.matchMedia(LG_MEDIA_QUERY)
+        : null;
+    mediaQuery?.addEventListener('change', syncViewportColumns);
+    window.addEventListener('resize', syncViewportColumns);
+    return () => {
+      mediaQuery?.removeEventListener('change', syncViewportColumns);
+      window.removeEventListener('resize', syncViewportColumns);
+    };
+  }, []);
+
+  const visualRows = useMemo(
+    () =>
+      buildPipelineGridRows(
+        pipelines,
+        expandedStatusPipelineIds,
+        editingScheduleId,
+        canCreate,
+        isTwoColumn,
+      ),
+    [pipelines, expandedStatusPipelineIds, editingScheduleId, canCreate, isTwoColumn],
+  );
+
+  const virtualizer = useWindowVirtualizer({
+    count: visualRows.length,
+    getItemKey: (index) => {
+      const row = visualRows[index];
+      if (!row) return index;
+      return `${row.kind}:${row.pipelines.map((p) => p.id).join(',')}`;
+    },
+    estimateSize: (index) => {
+      const row = visualRows[index];
+      return row?.kind === 'full' && isTwoColumn
+        ? PIPELINE_EXPANDED_ROW_ESTIMATE_PX
+        : PIPELINE_COLLAPSED_ROW_ESTIMATE_PX;
+    },
+    measureElement: measurePipelineRowElement,
+    observeElementRect: observeWindowRectWithFallback,
+    initialRect: PIPELINE_GRID_FALLBACK_RECT,
+    overscan: PIPELINE_GRID_OVERSCAN,
+    gap: PIPELINE_GRID_ROW_GAP_PX,
+    scrollMargin,
+  });
+
+  const syncGridGeometry = useCallback(
+    (forceMeasure = false) => {
+      const node = gridRef.current;
+      if (!node) return;
+
+      const nextMargin = measureDocumentOffsetTop(node);
+      setScrollMargin((prev) => (prev === nextMargin ? prev : nextMargin));
+
+      const nextWidth = node.getBoundingClientRect().width || node.offsetWidth;
+      const widthChanged = lastWidthRef.current !== null && lastWidthRef.current !== nextWidth;
+      lastWidthRef.current = nextWidth;
+
+      if (forceMeasure || widthChanged) {
+        virtualizer.measure();
+      }
+    },
+    [virtualizer],
+  );
+
+  const previousLayoutSyncRef = useRef(`${layoutSyncKey}:${isTwoColumn ? 2 : 1}`);
+  useLayoutEffect(() => {
+    const nextKey = `${layoutSyncKey}:${isTwoColumn ? 2 : 1}`;
+    const layoutChanged = previousLayoutSyncRef.current !== nextKey;
+    previousLayoutSyncRef.current = nextKey;
+    syncGridGeometry(layoutChanged);
+  }, [layoutSyncKey, isTwoColumn, syncGridGeometry]);
+
+  useLayoutEffect(() => {
+    const node = gridRef.current;
+    if (!node) return;
+
+    const handleResize = () => {
+      syncGridGeometry(true);
+    };
+
+    const observer =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            syncGridGeometry(false);
+          })
+        : null;
+
+    observer?.observe(node);
+    if (node.parentElement) {
+      observer?.observe(node.parentElement);
+    }
+    if (node.parentElement?.parentElement) {
+      observer?.observe(node.parentElement.parentElement);
+    }
+    window.addEventListener('resize', handleResize);
+    return () => {
+      observer?.disconnect();
+      window.removeEventListener('resize', handleResize);
+    };
+  }, [syncGridGeometry]);
+
+  // Observe right-column cards in paired rows so dynamic height changes (e.g. opening
+  // EditPipelineForm on the right-hand card) trigger row height re-measurement on the row's
+  // primary measured element.
+  const secondaryCardNodesRef = useRef<Set<HTMLElement>>(new Set());
+  const secondaryResizeObserverRef = useRef<ResizeObserver | null>(null);
+
+  useLayoutEffect(() => {
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver((entries) => {
+      const container = gridRef.current;
+      if (!container) return;
+      for (const entry of entries) {
+        const rowIndex = entry.target.getAttribute('data-row-index');
+        if (rowIndex === null) continue;
+        const primary = container.querySelector<HTMLElement>(`[data-index="${rowIndex}"]`);
+        if (primary) {
+          virtualizer.measureElement(primary);
+        }
+      }
+    });
+    secondaryResizeObserverRef.current = observer;
+    for (const node of secondaryCardNodesRef.current) {
+      observer.observe(node);
+    }
+    return () => {
+      observer.disconnect();
+      secondaryResizeObserverRef.current = null;
+    };
+  }, [virtualizer]);
+
+  const registerSecondaryCardRef = useCallback((node: HTMLDivElement | null) => {
+    if (!node) return;
+    secondaryCardNodesRef.current.add(node);
+    secondaryResizeObserverRef.current?.observe(node);
+    return () => {
+      secondaryCardNodesRef.current.delete(node);
+      secondaryResizeObserverRef.current?.unobserve(node);
+    };
+  }, []);
+
+  const rowStartIndices = useMemo(() => {
+    const starts: number[] = [];
+    let offset = 0;
+    for (const row of visualRows) {
+      starts.push(offset);
+      offset += row.pipelines.length;
+    }
+    return starts;
+  }, [visualRows]);
+
+  const virtualItems = virtualizer.getVirtualItems();
+
+  return (
+    <div
+      ref={gridRef}
+      role="list"
+      aria-label="Pipelines"
+      data-testid="virtualized-pipelines-grid"
+      data-scroll-margin={scrollMargin}
+      style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative' }}
+    >
+      {virtualItems.flatMap((virtualRow) => {
+        const row = visualRows[virtualRow.index];
+        if (!row) return [];
+        const translateY = virtualRow.start - virtualizer.options.scrollMargin;
+        const rowStartIndex = rowStartIndices[virtualRow.index] ?? 0;
+        return row.pipelines.map((pipe, colIndex) => {
+          const isStatusExpanded = expandedStatusPipelineIds.has(pipe.id);
+          const scheduleSummary =
+            scheduleSummaryByPipelineId.get(pipe.id) ?? summarizePipelineSchedules(pipe);
+          const isPrimaryInRow = colIndex === 0;
+          const isPairedColumn = row.kind === 'pair' && isTwoColumn;
+          return (
+            <div
+              key={pipe.id}
+              role="listitem"
+              aria-setsize={pipelines.length}
+              aria-posinset={rowStartIndex + colIndex + 1}
+              data-index={isPrimaryInRow ? virtualRow.index : undefined}
+              data-row-index={virtualRow.index}
+              data-row-kind={row.kind}
+              data-col-index={colIndex}
+              ref={isPrimaryInRow ? virtualizer.measureElement : registerSecondaryCardRef}
+              style={{
+                position: 'absolute',
+                top: 0,
+                left: isPairedColumn && colIndex === 1 ? 'calc(50% + 8px)' : 0,
+                width: isPairedColumn ? 'calc(50% - 8px)' : '100%',
+                transform: `translateY(${translateY}px)`,
+              }}
+            >
+              <PipelineCard
+                pipeline={pipe}
+                connectionName={lookupName(connectionsById, pipe.connection_id)}
+                policyName={lookupName(policiesById, pipe.policy_id)}
+                sinkName={lookupName(sinksById, pipe.sink_id)}
+                scheduleSummary={scheduleSummary}
+                healthItem={healthByPipelineId.get(pipe.id)}
+                healthQueryState={healthQueryState}
+                workspaceTags={workspaceTags}
+                workspaceTagsReady={workspaceTagsReady}
+                canReadCatalog={canReadCatalog}
+                canCreate={canCreate}
+                canDryRun={canDryRun}
+                canStart={canStart}
+                isSelected={visibleSelectedPipelineIds.has(pipe.id)}
+                isPlanning={pendingDryRunIds.has(pipe.id)}
+                isStarting={pendingStartIds.has(pipe.id)}
+                isClearing={pendingClearIds.has(pipe.id)}
+                isEditing={editingPipelineId === pipe.id}
+                isEditingSchedule={editingScheduleId === pipe.id}
+                isTogglingSchedule={pendingScheduleIds.has(pipe.id)}
+                isStatusExpanded={isStatusExpanded}
+                isUpdatingTags={pendingTagPipelineIds.has(pipe.id)}
+                isExporting={exportingPipelineIds.has(pipe.id)}
+                selectedRunId={isStatusExpanded ? activeRunId : null}
+                onToggleSelection={onToggleSelection}
+                onToggleStatusPanel={onToggleStatusPanel}
+                onEditOpenChange={onEditOpenChange}
+                onScheduleOpenChange={onScheduleOpenChange}
+                onCloseEdit={onCloseEdit}
+                onCloseSchedule={onCloseSchedule}
+                onExport={onExport}
+                onClone={onClone}
+                onDelete={onDelete}
+                onDryRun={onDryRun}
+                onStart={onStart}
+                onOpenRunOptions={onOpenRunOptions}
+                onOpenClearDestination={onOpenClearDestination}
+                onToggleSchedule={onToggleSchedule}
+                onResetAndResume={onResetAndResume}
+                onSavePipelineTags={onSavePipelineTags}
+                onOpenManageTags={onOpenManageTags}
+                onSelectRunFromSummary={onSelectRunFromSummary}
+              />
+            </div>
+          );
+        });
+      })}
+    </div>
+  );
+});
+
+interface RunsHistorySectionProps {
+  canReadCatalog: boolean;
+  canStart: boolean;
+  pipelines: readonly Pipeline[];
+  pipelinesById: ReadonlyMap<string, string>;
+  connections: readonly Connection[];
+  sinks: readonly SinkRecord[];
+  policies: readonly Policy[];
+  pipelineFilter: string;
+  onChangePipelineFilter: (next: string) => void;
+  effectiveSelectedRunId: string | null;
+  onSelectRun: (runId: string | null) => void;
+  externalRunSelection: ExternalRunSelectionRequest | null;
+  onActiveRunIdChange: (runId: string | null) => void;
+  onNavigate?: (route: AppRoute) => boolean;
+  onOpenRunOptions: (
+    pipeline: Pipeline,
+    options: { initialSelectedTables?: readonly string[]; initialSnapshotId?: string | null },
+  ) => void;
+  onOpenClearDestination: (
+    pipeline: Pipeline,
+    options?: { initialSelectedTables?: readonly string[] },
+  ) => void;
+}
+
+const RunsHistorySection = memo(function RunsHistorySection({
+  canReadCatalog,
+  canStart,
+  pipelines,
+  pipelinesById,
+  connections,
+  sinks,
+  policies,
+  pipelineFilter,
+  onChangePipelineFilter,
+  effectiveSelectedRunId,
+  onSelectRun,
+  externalRunSelection,
+  onActiveRunIdChange,
+  onNavigate,
+  onOpenRunOptions,
+  onOpenClearDestination,
+}: RunsHistorySectionProps) {
+  const announce = useLiveAnnounce();
+  const { copiedValue: copiedId, copy } = useCopyFeedback();
+  const copyRunId = useCallback(
+    (value: string) => {
+      void copy(value);
+      announce(`Copied run ID ${value} to clipboard.`);
+    },
+    [copy, announce],
+  );
+
+  const runDetailRef = useRef<HTMLDivElement | null>(null);
+  const lastScrolledExternalSeqRef = useRef(0);
+
+  const [runsOffset, setRunsOffset] = useState(0);
+  const [trackedPipelineFilter, setTrackedPipelineFilter] = useState(pipelineFilter);
+  if (trackedPipelineFilter !== pipelineFilter) {
+    setTrackedPipelineFilter(pipelineFilter);
+    setRunsOffset(0);
+  }
+
+  const [statusFilter, setStatusFilter] = useState<RunStatus | ''>('');
+  const [startDate, setStartDate] = useState('');
+  const [endDate, setEndDate] = useState('');
+  const [lookupId, setLookupId] = useState('');
+  const [submittedLookupId, setSubmittedLookupId] = useState<string | null>(null);
+  const [pendingLookupSubmit, setPendingLookupSubmit] = useState(false);
+  const [lookupFeedback, setLookupFeedback] = useState<string | null>(null);
+  const [pinnedRunId, setPinnedRunId] = useState<string | null>(null);
+  const [pendingAutoSelect, setPendingAutoSelect] = useState<{
+    id: number;
+    runId: string;
+  } | null>(null);
+  const lastAutoSelectedIdRef = useRef(0);
+
+  const [trackedExternalSeq, setTrackedExternalSeq] = useState(0);
+  if (externalRunSelection && externalRunSelection.seq !== trackedExternalSeq) {
+    setTrackedExternalSeq(externalRunSelection.seq);
+    setPinnedRunId(externalRunSelection.runId);
+    setLookupFeedback(null);
+    setPendingLookupSubmit(false);
+  }
+
+  const trimmedLookupId = lookupId.trim();
+  const debouncedRunSearch = useDebouncedValue(trimmedLookupId, {
+    flushImmediately: trimmedLookupId === '' || trimmedLookupId === submittedLookupId,
+  });
+
+  const dateRangeInvalid = Boolean(startDate && endDate && startDate > endDate);
+
+  const runsQuery = useRuns(
+    {
+      pipeline_id: pipelineFilter || undefined,
+      status: statusFilter || undefined,
+      q: debouncedRunSearch || undefined,
+      from: startDate ? `${startDate}T00:00:00Z` : undefined,
+      to: endDate ? `${endDate}T23:59:59.999Z` : undefined,
+      limit: RUNS_PAGE_SIZE,
+      offset: runsOffset,
+      include_partitions: false,
+    },
+    { enabled: canReadCatalog && !dateRangeInvalid },
+  );
+
+  const runsPage = runsQuery.data;
+  const allFetchedRuns = dateRangeInvalid ? [] : (runsPage?.runs ?? []);
+  const totalRuns = dateRangeInvalid ? 0 : (runsPage?.total ?? allFetchedRuns.length);
+  const effectiveRunsLimit = runsPage?.limit ?? RUNS_PAGE_SIZE;
+  const effectiveRunsOffset = runsPage?.offset ?? runsOffset;
+  const hasMoreRuns = runsPage?.has_more ?? effectiveRunsOffset + allFetchedRuns.length < totalRuns;
+  const currentRunsPage = Math.floor(effectiveRunsOffset / effectiveRunsLimit) + 1;
+  const totalRunsPages = Math.max(1, Math.ceil(totalRuns / effectiveRunsLimit));
+  const runsRangeStart = totalRuns === 0 ? 0 : effectiveRunsOffset + 1;
+  const runsRangeEnd = Math.min(effectiveRunsOffset + allFetchedRuns.length, totalRuns);
+  const visibleRuns = allFetchedRuns;
+
+  const prevRunsPageButtonRef = useRef<HTMLButtonElement | null>(null);
+  const nextRunsPageButtonRef = useRef<HTMLButtonElement | null>(null);
+  const runsPaginationSummaryRef = useRef<HTMLSpanElement | null>(null);
+  const armPreviousRunsPageFocus = useDismissFocusRestore({
+    isVisible: effectiveRunsOffset > 0,
+    returnFocusRef: nextRunsPageButtonRef,
+    fallbackRef: runsPaginationSummaryRef,
+  });
+  const armNextRunsPageFocus = useDismissFocusRestore({
+    isVisible: hasMoreRuns,
+    returnFocusRef: prevRunsPageButtonRef,
+    fallbackRef: runsPaginationSummaryRef,
+  });
+
+  const isLookupSearching =
+    Boolean(trimmedLookupId) &&
+    (trimmedLookupId !== debouncedRunSearch || runsQuery.isFetching || runsQuery.isPlaceholderData);
+  const isLookupQuerySettled =
+    canReadCatalog &&
+    !dateRangeInvalid &&
+    Boolean(submittedLookupId) &&
+    trimmedLookupId === submittedLookupId &&
+    debouncedRunSearch === submittedLookupId &&
+    !runsQuery.isFetching &&
+    !runsQuery.isPlaceholderData &&
+    (runsQuery.isSuccess || runsQuery.isError);
+
+  if (pendingLookupSubmit && isLookupQuerySettled && submittedLookupId) {
+    setPendingLookupSubmit(false);
+    if (runsQuery.isError) {
+      setLookupFeedback(null);
+    } else {
+      const onlyMatch = visibleRuns[0];
+      if (totalRuns === 1 && onlyMatch) {
+        setLookupFeedback(null);
+        setPinnedRunId(onlyMatch.id);
+        setPendingAutoSelect((prev) => ({
+          id: (prev?.id ?? 0) + 1,
+          runId: onlyMatch.id,
+        }));
+      } else if (totalRuns > 1) {
+        setLookupFeedback(
+          `Multiple runs (${totalRuns}) match "${submittedLookupId}". Select a row from the table below or enter a full run UUID.`,
+        );
+      } else {
+        setLookupFeedback(
+          `No runs match "${submittedLookupId}". Adjust your search or enter a full run UUID.`,
+        );
+      }
+    }
+  }
+
+  useEffect(() => {
+    if (!pendingAutoSelect || pendingAutoSelect.id === lastAutoSelectedIdRef.current) {
+      return;
+    }
+    lastAutoSelectedIdRef.current = pendingAutoSelect.id;
+    onSelectRun(pendingAutoSelect.runId);
+  }, [pendingAutoSelect, onSelectRun]);
+
+  const hasActiveFilters = Boolean(
+    pipelineFilter || statusFilter || startDate || endDate || trimmedLookupId,
+  );
+  const resetRunsFilters = () => {
+    setPinnedRunId(null);
+    setLookupFeedback(null);
+    setSubmittedLookupId(null);
+    setPendingLookupSubmit(false);
+    onChangePipelineFilter('');
+    setStatusFilter('');
+    setStartDate('');
+    setEndDate('');
+    setLookupId('');
+    setRunsOffset(0);
+  };
+
+  // Preserve active run selection across filter changes when it still matches; fall back to
+  // the newest matching run otherwise. Pinned IDs (explicit Open lookup or newly started runs)
+  // and URL-selected runs stay selected until the operator clicks another row or a filter excludes them.
+  const activeRunId =
+    pinnedRunId ??
+    (effectiveSelectedRunId &&
+    (!hasActiveFilters || visibleRuns.some((run) => run.id === effectiveSelectedRunId))
+      ? effectiveSelectedRunId
+      : (visibleRuns[0]?.id ?? null));
+
+  useEffect(() => {
+    onActiveRunIdChange(activeRunId);
+  }, [activeRunId, onActiveRunIdChange]);
+
+  useEffect(() => {
+    if (
+      externalRunSelection &&
+      externalRunSelection.scrollToDetail &&
+      externalRunSelection.seq !== lastScrolledExternalSeqRef.current &&
+      activeRunId &&
+      runDetailRef.current &&
+      typeof runDetailRef.current.scrollIntoView === 'function'
+    ) {
+      lastScrolledExternalSeqRef.current = externalRunSelection.seq;
+      runDetailRef.current.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }, [activeRunId, externalRunSelection]);
+
+  const pipelineNameForRun = (run: Run) =>
+    (run.pipeline_id ? pipelinesById.get(run.pipeline_id) : undefined) ??
+    run.pipeline_name ??
+    (run.pipeline_id ? run.pipeline_id.slice(-8) : 'Deleted pipeline');
+
+  const selectRunFromTable = (runId: string) => {
+    setPinnedRunId(null);
+    setLookupFeedback(null);
+    setPendingLookupSubmit(false);
+    onSelectRun(runId);
+  };
+
+  const selectNewRun = useCallback(
+    (runId: string) => {
+      setPinnedRunId(runId);
+      setLookupFeedback(null);
+      setPendingLookupSubmit(false);
+      onSelectRun(runId);
+    },
+    [onSelectRun],
+  );
+
+  const handleLookupSubmit = (e: SubmitEvent<HTMLFormElement>) => {
+    e.preventDefault();
+    const trimmed = lookupId.trim();
+    if (!trimmed) {
+      setLookupFeedback(null);
+      setPendingLookupSubmit(false);
+      return;
+    }
+    const candidateUuid = trimmed.replace(/^run-/i, '');
+    if (UUID_PATTERN.test(candidateUuid)) {
+      setLookupFeedback(null);
+      setPendingLookupSubmit(false);
+      selectNewRun(candidateUuid.toLowerCase());
+      return;
+    }
+    if (dateRangeInvalid) {
+      setLookupFeedback(null);
+      setPendingLookupSubmit(false);
+      return;
+    }
+    if (
+      trimmed !== debouncedRunSearch ||
+      runsQuery.isFetching ||
+      runsQuery.isPlaceholderData ||
+      runsQuery.isPending
+    ) {
+      setSubmittedLookupId(trimmed);
+      setPendingLookupSubmit(true);
+      setRunsOffset(0);
+      setLookupFeedback(null);
+      return;
+    }
+    setPendingLookupSubmit(false);
+    if (runsQuery.isError) {
+      setLookupFeedback(null);
+      return;
+    }
+    const onlyMatch = visibleRuns[0];
+    if (totalRuns === 1 && onlyMatch) {
+      setLookupFeedback(null);
+      selectNewRun(onlyMatch.id);
+      return;
+    }
+    if (totalRuns > 1) {
+      setLookupFeedback(
+        `Multiple runs (${totalRuns}) match "${trimmed}". Select a row from the table below or enter a full run UUID.`,
+      );
+      return;
+    }
+    setLookupFeedback(`No runs match "${trimmed}". Adjust your search or enter a full run UUID.`);
+  };
+
+  return (
+    <section aria-labelledby="runs-heading" className="space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-3 print:hidden">
+        <Heading level="section" id="runs-heading">
+          Runs
+        </Heading>
+        <div className="flex flex-wrap items-center gap-2 w-full sm:w-auto">
+          <label htmlFor="runs-filter-start-date" className="sr-only">
+            Start date
+          </label>
+          <TextInput
+            id="runs-filter-start-date"
+            type="date"
+            aria-label="Start date"
+            value={startDate}
+            onChange={(e) => {
+              setPinnedRunId(null);
+              setPendingLookupSubmit(false);
+              setStartDate(e.target.value);
+              setRunsOffset(0);
+            }}
+            className="h-8 rounded-lg px-2.5 text-xs"
+          />
+          <label htmlFor="runs-filter-end-date" className="sr-only">
+            End date
+          </label>
+          <TextInput
+            id="runs-filter-end-date"
+            type="date"
+            aria-label="End date"
+            value={endDate}
+            onChange={(e) => {
+              setPinnedRunId(null);
+              setPendingLookupSubmit(false);
+              setEndDate(e.target.value);
+              setRunsOffset(0);
+            }}
+            className="h-8 rounded-lg px-2.5 text-xs"
+          />
+          <Select
+            aria-label="Filter by pipeline"
+            value={pipelineFilter}
+            onChange={(e) => {
+              setPinnedRunId(null);
+              setPendingLookupSubmit(false);
+              setRunsOffset(0);
+              onChangePipelineFilter(e.target.value);
+            }}
+            className="h-8 rounded-lg px-2.5 text-xs min-w-[150px]"
+          >
+            <option value="">All pipelines</option>
+            {pipelines.map((pipe) => (
+              <option key={pipe.id} value={pipe.id}>
+                {pipe.name}
+              </option>
+            ))}
+          </Select>
+          <Select
+            aria-label="Filter by status"
+            value={statusFilter}
+            onChange={(e) => {
+              setPinnedRunId(null);
+              setPendingLookupSubmit(false);
+              setStatusFilter(e.target.value as RunStatus | '');
+              setRunsOffset(0);
+            }}
+            className="h-8 rounded-lg px-2.5 text-xs"
+          >
+            <option value="">All statuses</option>
+            {RUN_STATUS_OPTIONS.map((status) => (
+              <option key={status} value={status}>
+                {formatRunStatus(status)}
+              </option>
+            ))}
+          </Select>
+          <form
+            className="flex flex-wrap items-center gap-1.5 w-full sm:w-auto"
+            onSubmit={handleLookupSubmit}
+          >
+            <label htmlFor="run-lookup" className="sr-only">
+              Open run by ID
+            </label>
+            <ClearableTextInput
+              id="run-lookup"
+              value={lookupId}
+              onChange={(e) => {
+                setPinnedRunId(null);
+                setLookupFeedback(null);
+                setSubmittedLookupId(null);
+                setPendingLookupSubmit(false);
+                setLookupId(e.target.value);
+                setRunsOffset(0);
+              }}
+              onClear={() => {
+                setPinnedRunId(null);
+                setLookupFeedback(null);
+                setSubmittedLookupId(null);
+                setPendingLookupSubmit(false);
+                setLookupId('');
+                setRunsOffset(0);
+              }}
+              clearLabel="Clear run ID search"
+              leadingIcon={<Search className="h-3.5 w-3.5" />}
+              placeholder="Search run ID"
+              containerClassName="flex-1 min-w-0 sm:w-52 sm:flex-none"
+              className="h-8 rounded-lg pr-2.5 font-mono text-xs"
+            />
+            <OutlinedButton type="submit" size="sm" className="shrink-0">
+              Open
+            </OutlinedButton>
+          </form>
+          <button
+            type="button"
+            disabled={!hasActiveFilters}
+            onClick={resetRunsFilters}
+            className="h-8 rounded-lg px-2.5 text-xs font-medium text-slate-600 hover:bg-slate-100 hover:text-slate-900 disabled:cursor-not-allowed disabled:opacity-40 transition-colors"
+          >
+            Reset filters
+          </button>
+        </div>
+      </div>
+
+      {!dateRangeInvalid &&
+        ((Boolean(trimmedLookupId) && (isLookupSearching || runsQuery.isSuccess)) ||
+          (Boolean(lookupFeedback) && !runsQuery.isError)) && (
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs print:hidden">
+            {lookupFeedback && !runsQuery.isError && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="rounded-lg border border-amber-200 bg-amber-50 px-3 py-1.5 text-amber-900 flex items-center gap-1.5"
+              >
+                <TriangleExclamationPoint
+                  className="h-3.5 w-3.5 shrink-0 text-amber-700"
+                  aria-hidden="true"
+                />
+                <span>{lookupFeedback}</span>
+              </div>
+            )}
+            {trimmedLookupId && (isLookupSearching || runsQuery.isSuccess) && (
+              <p role="status" aria-live="polite" className="ml-auto text-slate-600">
+                {isLookupSearching ? (
+                  <>
+                    Searching full run history for{' '}
+                    <span className="font-mono text-slate-900">{trimmedLookupId}</span>…
+                  </>
+                ) : totalRuns === 0 ? (
+                  <>
+                    No matching runs for{' '}
+                    <span className="font-mono text-slate-900">{trimmedLookupId}</span>
+                  </>
+                ) : (
+                  <>
+                    Showing {totalRuns.toLocaleString()} matching {totalRuns === 1 ? 'run' : 'runs'}{' '}
+                    for <span className="font-mono text-slate-900">{trimmedLookupId}</span>
+                  </>
+                )}
+              </p>
+            )}
+          </div>
+        )}
+
+      {dateRangeInvalid && (
+        <div
+          role="alert"
+          className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-2.5 text-xs text-rose-900 flex items-center gap-2 print:hidden"
+        >
+          <TriangleExclamationPoint className="h-4 w-4 shrink-0 text-rose-700" aria-hidden="true" />
+          <span>Start date must be on or before end date.</span>
+        </div>
+      )}
+
+      {!dateRangeInvalid && (
+        <AsyncSection
+          isLoading={runsQuery.isLoading}
+          error={runsQuery.error}
+          isEmpty={visibleRuns.length === 0}
+          onRetry={() => void runsQuery.refetch()}
+          isRetrying={runsQuery.isFetching}
+          loadingLabel="Loading runs…"
+          loadingVariant="table"
+          loadingCount={5}
+          errorTitle="Unable to load runs."
+          empty={
+            <EmptyState
+              icon={<Activity className="h-5 w-5" />}
+              title={hasActiveFilters ? 'No runs match the current filters' : 'No run selected yet'}
+              description={
+                hasActiveFilters
+                  ? 'Clear or adjust the date range, pipeline, status, or run ID filters above to view runs.'
+                  : canStart
+                    ? 'Start a pipeline run above or enter a run ID to inspect partition progress, compliance reports, and column lineage.'
+                    : 'Enter a run ID above to inspect partition progress, compliance reports, and column lineage. Starting a run requires the Operator or Admin role.'
+              }
+            />
+          }
+        >
+          <div className="rounded-xl border border-slate-200 bg-white shadow-xs overflow-hidden print:hidden">
+            <ScrollableRegion ariaLabel="Run history table">
+              <table className="min-w-full text-left text-xs" aria-label="Run history">
+                <thead className="bg-slate-50 border-b border-slate-200 text-[11px] font-semibold uppercase tracking-wider text-slate-600">
+                  <tr>
+                    <th scope="col" className="px-4 py-2.5">
+                      Run ID
+                    </th>
+                    <th scope="col" className="px-4 py-2.5">
+                      Pipeline
+                    </th>
+                    <th scope="col" className="px-4 py-2.5">
+                      Status
+                    </th>
+                    <th scope="col" className="px-4 py-2.5">
+                      Partitions
+                    </th>
+                    <th scope="col" className="px-4 py-2.5">
+                      Rows / Bytes
+                    </th>
+                    <th scope="col" className="px-4 py-2.5">
+                      Started
+                    </th>
+                    <th scope="col" className="px-4 py-2.5">
+                      Duration
+                    </th>
+                    <th scope="col" className="px-4 py-2.5">
+                      Throughput
+                    </th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-200/80">
+                  {visibleRuns.map((run) => {
+                    const isSelected = activeRunId === run.id;
+                    const completedParts = run.partitions_completed;
+                    const totalParts = run.partitions_total;
+                    const isCopied = copiedId === run.id;
+                    const runThroughput = formatRunThroughput(run);
+
+                    return (
+                      <tr
+                        key={run.id}
+                        data-selected={isSelected ? 'true' : undefined}
+                        className={
+                          isSelected
+                            ? 'bg-indigo-50/70 transition-colors'
+                            : 'hover:bg-slate-50/80 transition-colors'
+                        }
+                      >
+                        <td className="px-4 py-2.5 whitespace-nowrap">
+                          <div className="inline-flex items-center gap-1.5">
+                            <button
+                              type="button"
+                              aria-pressed={isSelected}
+                              onClick={() => selectRunFromTable(run.id)}
+                              title={run.id}
+                              className={`font-mono text-xs text-left underline-offset-2 hover:underline ${
+                                isSelected
+                                  ? 'font-bold text-indigo-900'
+                                  : 'font-semibold text-slate-900'
+                              }`}
+                            >
+                              {formatShortRunId(run.id)}
+                            </button>
+                            <OutlinedButton
+                              onClick={() => copyRunId(run.id)}
+                              aria-label={`Copy run ID ${run.id}`}
+                              title={isCopied ? 'Copied run ID' : `Copy ${run.id}`}
+                              size="sm"
+                              iconOnly
+                              className="text-slate-600"
+                            >
+                              {isCopied ? (
+                                <Check className="h-3 w-3 text-emerald-700" aria-hidden="true" />
+                              ) : (
+                                <Copy className="h-3 w-3" aria-hidden="true" />
+                              )}
+                            </OutlinedButton>
+                          </div>
+                        </td>
+                        <td className="px-4 py-2.5 font-mono text-slate-700 whitespace-nowrap">
+                          <div className="inline-flex items-center gap-2">
+                            <span>{pipelineNameForRun(run)}</span>
+                            {run.clear_only && (
+                              <span
+                                data-testid={`run-clear-badge-${run.id}`}
+                                className="inline-flex items-center rounded-full border border-rose-200 bg-rose-50 px-2 py-0.5 font-sans text-[11px] font-medium text-rose-700"
+                              >
+                                Clear only
+                              </span>
+                            )}
+                            {(() => {
+                              const scopeLabel = formatRunTableScope(run);
+                              if (!scopeLabel) return null;
+                              return (
+                                <span
+                                  data-testid={`run-scope-badge-${run.id}`}
+                                  title={
+                                    run.selected_tables?.length
+                                      ? `Selective run: ${run.selected_tables.join(', ')}`
+                                      : undefined
+                                  }
+                                  className="inline-flex items-center rounded-full border border-indigo-200 bg-indigo-50 px-2 py-0.5 font-sans text-[11px] font-medium text-indigo-800"
+                                >
+                                  {scopeLabel}
+                                </span>
+                              );
+                            })()}
+                          </div>
+                        </td>
+                        <td className="px-4 py-2.5 whitespace-nowrap">
+                          <div className="flex flex-col items-start gap-0.5">
+                            <RunStatusBadge status={run.status} />
+                            {run.status === 'failed' && run.failure_reason && (
+                              <span
+                                data-testid={`run-failure-reason-${run.id}`}
+                                title={run.failure_reason}
+                                className="max-w-[240px] truncate text-[11px] text-rose-700"
+                              >
+                                {run.failure_reason}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-4 py-2.5 tabular-nums text-slate-700 whitespace-nowrap">
+                          {completedParts} / {totalParts}
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-700 whitespace-nowrap">
+                          {formatNumber(run.rows_out)} rows · {formatBytes(run.bytes_written)}
+                        </td>
+                        <td className="px-4 py-2.5 text-slate-600 whitespace-nowrap">
+                          {formatTimestamp(run.started_at)}
+                        </td>
+                        <td className="px-4 py-2.5 tabular-nums text-slate-600 whitespace-nowrap">
+                          {formatRunDuration(run)}
+                        </td>
+                        <td className="px-4 py-2.5 tabular-nums text-slate-600 whitespace-nowrap">
+                          {runThroughput.combined}
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </ScrollableRegion>
+            <nav
+              aria-label="Run history pagination"
+              className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 bg-white px-4 py-3 text-xs text-slate-600"
+            >
+              <span
+                ref={runsPaginationSummaryRef}
+                tabIndex={-1}
+                role="status"
+                aria-live="polite"
+                aria-atomic="true"
+              >
+                Page <strong>{currentRunsPage}</strong> of <strong>{totalRunsPages}</strong> ·
+                Showing {runsRangeStart}–{runsRangeEnd} of {totalRuns}{' '}
+                {totalRuns === 1 ? 'run' : 'runs'}
+              </span>
+              <div className="flex items-center gap-2">
+                <OutlinedButton
+                  ref={prevRunsPageButtonRef}
+                  disabled={effectiveRunsOffset === 0}
+                  pending={runsQuery.isPlaceholderData}
+                  onClick={() => {
+                    armPreviousRunsPageFocus();
+                    armNextRunsPageFocus();
+                    setRunsOffset(Math.max(0, effectiveRunsOffset - effectiveRunsLimit));
+                  }}
+                >
+                  Previous
+                </OutlinedButton>
+                <OutlinedButton
+                  ref={nextRunsPageButtonRef}
+                  disabled={!hasMoreRuns}
+                  pending={runsQuery.isPlaceholderData}
+                  onClick={() => {
+                    armNextRunsPageFocus();
+                    armPreviousRunsPageFocus();
+                    setRunsOffset(effectiveRunsOffset + effectiveRunsLimit);
+                  }}
+                >
+                  Next
+                </OutlinedButton>
+              </div>
+            </nav>
+          </div>
+        </AsyncSection>
+      )}
+
+      {activeRunId && (
+        <div ref={runDetailRef} data-testid="run-detail-container">
+          <RunDetail
+            key={activeRunId}
+            runId={activeRunId}
+            pipelines={pipelines}
+            connections={connections}
+            sinks={sinks}
+            policies={policies}
+            canExecute={canStart}
+            canReadCatalog={canReadCatalog}
+            onNavigate={onNavigate}
+            onRunStarted={selectNewRun}
+            onOpenRunOptions={onOpenRunOptions}
+            onOpenClearDestination={onOpenClearDestination}
+            copiedId={copiedId}
+            onCopyValue={(value) => {
+              void copy(value);
+            }}
+            onCopyId={copyRunId}
+          />
+        </div>
+      )}
+    </section>
+  );
+});
 
 const DEFAULT_PARTITION_COUNT = 4;
 const MIN_PARTITION_COUNT = 1;
@@ -5394,6 +6230,7 @@ interface PipelineScheduleSummary {
 }
 
 function summarizePipelineSchedules(pipe: Pipeline): PipelineScheduleSummary {
+  pipelineCardRenderObserver?.({ type: 'summarizePipelineSchedules', pipelineId: pipe.id });
   const entries: PipelineScheduleSummaryEntry[] =
     pipe.schedules && pipe.schedules.length > 0
       ? pipe.schedules.map((entry) => ({
@@ -7780,6 +8617,11 @@ function PartitionResetStateControl({
       confirmLabel="Reset"
       confirmAriaLabel={`Reset checkpoint for partition ${partition.partition_id}`}
       confirmPendingLabel={isResettingThisPartition ? 'Resetting…' : undefined}
+      confirmPendingAriaLabel={
+        isResettingThisPartition
+          ? `Resetting… checkpoint for partition ${partition.partition_id}`
+          : undefined
+      }
       confirmGroupLabel={`Confirm reset checkpoint for partition ${partition.partition_id}`}
       confirmSummary={
         <span className="text-[11px] font-medium text-slate-700">Reset checkpoint to row 0?</span>
@@ -7798,7 +8640,10 @@ function PartitionResetStateControl({
 
 interface PartitionRowActionsProps {
   partition: Pick<RunPartition, 'id' | 'partition_id' | 'status' | 'checkpoint'>;
-  display: Pick<PartitionDisplayState, 'canRetryRow' | 'retryAriaLabel' | 'retryButtonLabel'>;
+  display: Pick<
+    PartitionDisplayState,
+    'canRetryRow' | 'retryAriaLabel' | 'retryPendingAriaLabel' | 'retryButtonLabel'
+  >;
   canRetryStatus: boolean;
   canExecute: boolean;
   hasActiveStage: boolean;
@@ -7872,6 +8717,7 @@ function PartitionRowActions({
           pendingLabel="Retrying…"
           onClick={onRetry}
           aria-label={display.retryAriaLabel}
+          pendingAriaLabel={display.retryPendingAriaLabel}
           size="sm"
         >
           {display.retryButtonLabel}
@@ -7929,6 +8775,7 @@ interface PartitionDisplayState {
   errorDetailColorClass: string;
   retryButtonLabel: 'Retry Now' | 'Retry';
   retryAriaLabel: string;
+  retryPendingAriaLabel: string;
 }
 
 function getPartitionDisplayState(
@@ -7984,6 +8831,7 @@ function getPartitionDisplayState(
     retryAriaLabel: isActiveRetrying
       ? `Retry Now for partition ${partition.partition_id}`
       : `Retry partition ${partition.partition_id}`,
+    retryPendingAriaLabel: `Retrying… partition ${partition.partition_id}`,
   };
 }
 
@@ -9999,6 +10847,7 @@ function RunDetail({
                                           handleRetryTable(table.tableKey, tableFailedIds)
                                         }
                                         aria-label={`Retry table ${table.tableKey}`}
+                                        pendingAriaLabel={`Retrying… table ${table.tableKey}`}
                                         size="sm"
                                       >
                                         Retry table
