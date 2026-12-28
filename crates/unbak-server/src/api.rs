@@ -5191,7 +5191,8 @@ async fn download_run_logs(
     };
 
     let download = state.store.list_run_logs_for_download(run_id, mode).await?;
-    if mode == RunLogMode::Diagnostic {
+    if mode == RunLogMode::Diagnostic && download.diagnostic_enabled && !download.diagnostic_expired
+    {
         state
             .store
             .append_audit(AuditEvent {

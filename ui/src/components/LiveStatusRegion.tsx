@@ -11,6 +11,14 @@ export type LiveStatusVariant = 'banner' | 'compact' | 'inline';
 export interface LiveStatusAction {
   label: string;
   onClick: () => void;
+  /** Optional `data-testid` applied to the action button. */
+  testId?: string;
+  /** Optional leading icon rendered inside the action button. */
+  icon?: ReactNode;
+  /** When true, marks the action button busy/disabled without dropping focus. */
+  pending?: boolean;
+  /** Optional label shown while `pending` is true. */
+  pendingLabel?: string;
 }
 
 export interface LiveStatusRegionProps {
@@ -48,6 +56,8 @@ export interface LiveStatusRegionProps {
   alertTestId?: string;
   /** Optional ref forwarded to the persistent `role="status"` element for focus handoff. */
   statusRef?: Ref<HTMLDivElement>;
+  /** When true, keeps the polite live region visually hidden (`sr-only`) while still announcing `message` to assistive technologies. */
+  visuallyHidden?: boolean;
 }
 
 const BANNER_STYLES: Record<
@@ -126,12 +136,14 @@ export function LiveStatusRegion({
   bannerTestId,
   alertTestId,
   statusRef,
+  visuallyHidden = false,
 }: LiveStatusRegionProps) {
   const text = message?.trim() ? message : null;
   const isVisible = text !== null;
   const isError = tone === 'error';
   const politeMessage = !isError ? text : null;
   const alertMessage = isError ? text : null;
+  const showVisualPoliteBanner = Boolean(politeMessage && !visuallyHidden);
   const styles = BANNER_STYLES[tone];
 
   const resolvedIcon =
@@ -166,7 +178,7 @@ export function LiveStatusRegion({
   });
 
   const armPoliteActionFocusRestore = useDismissFocusRestore({
-    isVisible: Boolean(politeMessage && action),
+    isVisible: Boolean(showVisualPoliteBanner && action),
     returnFocusRef,
     fallbackRef,
     fallbackToMainContent,
@@ -208,13 +220,19 @@ export function LiveStatusRegion({
   return (
     <>
       <div
-        data-testid={politeMessage ? bannerTestId : undefined}
+        data-testid={showVisualPoliteBanner ? bannerTestId : undefined}
         className={
-          variant === 'inline' ? undefined : politeMessage ? politeContainerClass : 'sr-only'
+          visuallyHidden
+            ? 'sr-only'
+            : variant === 'inline'
+              ? undefined
+              : politeMessage
+                ? politeContainerClass
+                : 'sr-only'
         }
       >
-        <div className={politeMessage ? politeContentClass : undefined}>
-          {politeMessage && resolvedIcon}
+        <div className={showVisualPoliteBanner ? politeContentClass : undefined}>
+          {showVisualPoliteBanner && resolvedIcon}
           <div
             ref={statusRef}
             id={!isError ? id : undefined}
@@ -228,16 +246,24 @@ export function LiveStatusRegion({
             {politeMessage}
           </div>
         </div>
-        {politeMessage && (action || onDismiss) && (
+        {showVisualPoliteBanner && (action || onDismiss) && (
           <div className="flex flex-wrap items-center gap-2 shrink-0">
             {action && (
               <button
                 ref={actionRef}
                 type="button"
-                onClick={handlePoliteAction}
-                className={`rounded-full border px-3 py-1 text-xs font-semibold transition-colors shrink-0 ${styles.actionButton}`}
+                data-testid={action.testId}
+                aria-busy={action.pending || undefined}
+                aria-disabled={action.pending || undefined}
+                onClick={() => {
+                  if (!action.pending) handlePoliteAction();
+                }}
+                className={`inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-xs font-semibold transition-colors shrink-0 ${
+                  action.pending ? 'opacity-60 cursor-not-allowed' : ''
+                } ${styles.actionButton}`}
               >
-                {action.label}
+                {action.icon}
+                {action.pending && action.pendingLabel ? action.pendingLabel : action.label}
               </button>
             )}
             {onDismiss && (

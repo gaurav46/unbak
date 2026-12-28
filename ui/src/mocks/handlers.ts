@@ -13460,7 +13460,7 @@ export const handlers: HttpHandler[] = [
         throw badRequest('unsupported run log download format; expected `text` or `jsonl`');
       }
       const isJsonl = rawFormat === 'jsonl' || rawFormat === 'ndjson';
-      if (mode === 'diagnostic') {
+      if (mode === 'diagnostic' && diagnosticEnabled && !diagnosticExpired) {
         await appendMockAuditEntry(state, {
           actor_id: caller.id,
           actor_role: primaryRoleOf(caller),

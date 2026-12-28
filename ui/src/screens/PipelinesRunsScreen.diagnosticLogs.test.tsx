@@ -321,6 +321,13 @@ describe('PipelinesRunsScreen diagnostic run logs', () => {
     await user.click(screen.getByRole('tab', { name: /job log/i }));
     expect(await screen.findByText(/DOB value <redacted>/i)).toBeInTheDocument();
 
+    // Persistent role="status" live region is mounted before switching modes.
+    const statusRegion = screen.getByTestId('diagnostic-logs-status-region');
+    expect(statusRegion).toHaveAttribute('role', 'status');
+    expect(statusRegion).toHaveAttribute('aria-live', 'polite');
+    expect(statusRegion).toHaveAttribute('aria-atomic', 'true');
+    expect(statusRegion).toHaveTextContent('');
+
     // Switch to Diagnostic mode on expired run.
     await user.click(screen.getByTestId('job-log-mode-diagnostic'));
 
@@ -330,6 +337,8 @@ describe('PipelinesRunsScreen diagnostic run logs', () => {
     expect(emptyState).toHaveTextContent(/24-hour retention window/i);
     expect(screen.queryByTestId('diagnostic-logs-expired-banner')).not.toBeInTheDocument();
     expect(screen.queryByTestId('diagnostic-logs-warning-banner')).not.toBeInTheDocument();
+    expect(screen.getByTestId('diagnostic-logs-status-region')).toBe(statusRegion);
+    expect(statusRegion).toHaveTextContent(/Diagnostic logs expired/i);
     expect(
       screen.queryByText(/Workers have not shipped any structured log lines/i),
     ).not.toBeInTheDocument();
@@ -511,5 +520,144 @@ describe('PipelinesRunsScreen diagnostic run logs', () => {
     // Clicking the manual refresh button fetches diagnostic logs once on demand.
     await user.click(refreshBtn);
     await waitFor(() => expect(diagnosticFetchCount).toBe(2));
+  });
+
+  it('latches server-reported expiry per run.id without triggering an infinite refetch loop', async () => {
+    const user = userEvent.setup();
+    const run = makeDiagnosticFailedRun({
+      // Client clock still thinks diagnostic logs have 2 hours remaining, but server reports expired.
+      diagnostic_expires_at: new Date(Date.now() + 2 * 60 * 60 * 1000).toISOString(),
+    });
+    let diagnosticFetchCount = 0;
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json({ runs: [run], total: 1, limit: 50, offset: 0, has_more: false }),
+      ),
+      http.get(`${API_BASE}/runs/${run.id}`, () => HttpResponse.json(run)),
+      http.get(`${API_BASE}/runs/${run.id}/logs`, ({ request }) => {
+        const mode =
+          new URL(request.url).searchParams.get('mode') === 'diagnostic'
+            ? 'diagnostic'
+            : 'redacted';
+        if (mode === 'diagnostic') {
+          diagnosticFetchCount += 1;
+          return HttpResponse.json({
+            ...makeLogsResponse(run, 'diagnostic'),
+            diagnostic_expired: true,
+            entries: [],
+            total_retained: 0,
+            total_matching: 0,
+            next_cursor: null,
+          });
+        }
+        return HttpResponse.json(makeLogsResponse(run, 'redacted'));
+      }),
+    );
+
+    window.history.replaceState({}, '', `/pipelines?runId=${run.id}`);
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByTestId('run-detail-diagnostic-badge');
+    await user.click(screen.getByRole('tab', { name: /job log/i }));
+    await screen.findByText(/DOB value <redacted>/i);
+
+    const statusRegion = screen.getByTestId('diagnostic-logs-status-region');
+    await user.click(screen.getByTestId('job-log-mode-diagnostic'));
+
+    expect(await screen.findByTestId('diagnostic-logs-expired-empty-state')).toBeInTheDocument();
+    expect(screen.getByTestId('diagnostic-logs-status-region')).toBe(statusRegion);
+    expect(statusRegion).toHaveTextContent(/Diagnostic logs expired/i);
+    expect(diagnosticFetchCount).toBe(1);
+
+    // Wait briefly to confirm evicting the diagnostic query does NOT re-trigger a refetch loop.
+    await act(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 120));
+    });
+    expect(diagnosticFetchCount).toBe(1);
+    expect(screen.getByTestId('diagnostic-logs-expired-empty-state')).toBeInTheDocument();
+  });
+
+  it('clears plaintext appendedPages entries when diagnostic TTL expires', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'setInterval', 'clearInterval'] });
+    const baseTime = new Date('2026-12-28T12:00:00Z').getTime();
+    vi.setSystemTime(baseTime);
+
+    const user = userEvent.setup();
+    const run = makeDiagnosticFailedRun({
+      diagnostic_expires_at: new Date(baseTime + 2 * 60 * 1000).toISOString(),
+    });
+
+    server.use(
+      http.get(`${API_BASE}/runs`, () =>
+        HttpResponse.json({ runs: [run], total: 1, limit: 50, offset: 0, has_more: false }),
+      ),
+      http.get(`${API_BASE}/runs/${run.id}`, () => HttpResponse.json(run)),
+      http.get(`${API_BASE}/runs/${run.id}/logs`, ({ request }) => {
+        const url = new URL(request.url);
+        const mode = url.searchParams.get('mode') === 'diagnostic' ? 'diagnostic' : 'redacted';
+        const cursor = url.searchParams.get('cursor');
+        if (mode === 'diagnostic' && cursor === '2') {
+          return HttpResponse.json({
+            ...makeLogsResponse(run, 'diagnostic'),
+            entries: [
+              {
+                seq: 3,
+                run_id: run.id,
+                partition_id: 'dbo.Patients#0',
+                attempt: 1,
+                worker_id: 'worker-01',
+                level: 'error',
+                stage: 'transform',
+                message: "Page-2 diagnostic plaintext DOB '1991-07-19'",
+                timestamp: '2026-12-28T02:14:20Z',
+              },
+            ],
+            total_retained: 3,
+            total_matching: 3,
+            next_cursor: null,
+          });
+        }
+        if (mode === 'diagnostic') {
+          return HttpResponse.json({
+            ...makeLogsResponse(run, 'diagnostic'),
+            total_retained: 3,
+            total_matching: 3,
+            next_cursor: 2,
+          });
+        }
+        return HttpResponse.json(makeLogsResponse(run, 'redacted'));
+      }),
+    );
+
+    window.history.replaceState({}, '', `/pipelines?runId=${run.id}`);
+    renderAppAs('riley.operator', 'pipelines');
+
+    await screen.findByTestId('run-detail-diagnostic-badge');
+    await user.click(screen.getByRole('tab', { name: /job log/i }));
+    await screen.findByText(/DOB value <redacted>/i);
+
+    const statusRegion = screen.getByTestId('diagnostic-logs-status-region');
+    await user.click(screen.getByTestId('job-log-mode-diagnostic'));
+    expect(await screen.findByText(/DOB value '1984-13-42'/i)).toBeInTheDocument();
+
+    // Load page 2 into appendedPages.
+    await user.click(screen.getByRole('button', { name: /load more/i }));
+    expect(
+      await screen.findByText(/Page-2 diagnostic plaintext DOB '1991-07-19'/i),
+    ).toBeInTheDocument();
+
+    // Advance past diagnostic_expires_at: both first-page and appended plaintext entries are cleared.
+    act(() => {
+      vi.advanceTimersByTime(3 * 60_000);
+    });
+
+    expect(screen.getByTestId('diagnostic-logs-expired-empty-state')).toBeInTheDocument();
+    expect(screen.queryByText(/DOB value '1984-13-42'/i)).not.toBeInTheDocument();
+    expect(
+      screen.queryByText(/Page-2 diagnostic plaintext DOB '1991-07-19'/i),
+    ).not.toBeInTheDocument();
+    expect(screen.getByTestId('diagnostic-logs-status-region')).toBe(statusRegion);
+    expect(statusRegion).toHaveTextContent(/Diagnostic logs expired/i);
   });
 });
